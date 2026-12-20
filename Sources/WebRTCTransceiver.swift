@@ -405,14 +405,19 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         }
         self.peerConnection = pc
 
-        // 1. Audio track (m=audio, Opus, .sendRecv, native AEC + NS + AGC)
+        // 1. Audio track (m=audio, Opus, .sendRecv, native AEC + NS + AGC + speaker echo isolation)
         let audioConstraints = LKRTCMediaConstraints(
             mandatoryConstraints: nil,
             optionalConstraints: [
                 "googEchoCancellation": "true",
+                "googEchoCancellation2": "true",
+                "googDAEchoCancellation": "true",
                 "googAutoGainControl": "true",
+                "googAutoGainControl2": "true",
                 "googNoiseSuppression": "true",
-                "googHighpassFilter": "true"
+                "googNoiseSuppression2": "true",
+                "googHighpassFilter": "true",
+                "googTypingNoiseDetection": "true"
             ]
         )
         let audioSource = factory.audioSource(with: audioConstraints)

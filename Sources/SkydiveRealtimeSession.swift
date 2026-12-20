@@ -55,9 +55,9 @@ actor WebRTCReservationPool {
             "instructions": instructions,
             "turn_detection": [
                 "type": "server_vad",
-                "threshold": 0.4,
-                "prefix_padding_ms": 200,
-                "silence_duration_ms": 450
+                "threshold": 0.68,
+                "prefix_padding_ms": 180,
+                "silence_duration_ms": 480
             ],
             "tools": []
         ]
@@ -364,11 +364,11 @@ final class SkydiveRealtimeCoordinator {
         await stopSession(preserveReservation: true)
         try Task.checkCancellation()
         let validated = try prefs.validated()
-        let endpoint = validated.activeEndpoint
-        let model = validated.model
+        let endpoint = validated.effectiveWebRTCEndpoint
+        let model = validated.effectiveWebRTCModel
         let overrideURL = validated.activeProvider.realtimeURLOverride
-        guard !model.trimmed.isEmpty else { throw DiveError("请先在设置中填写实时多模态模型（如 qwen3.8-omni-flash-realtime）。") }
-        let apiKey = try Vault.key(for: endpoint)
+        guard !model.trimmed.isEmpty else { throw DiveError("请先在设置中填写实时语音多模态模型（如 qwen3.5-omni-plus-realtime）。") }
+        let apiKey = try Vault.speechKey(for: endpoint)
         let appNames = catalog.names
         // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
         let voiceReply = false

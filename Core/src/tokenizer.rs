@@ -857,13 +857,25 @@ fn parse_angle_val(v: &Value) -> Option<f64> {
 fn parse_line_dsl(s: &str) -> Value {
     let mut commands = Vec::new();
     let mut repaired = false;
-    for raw_line in s.lines() {
+    let mut saw_executable = false;
+    let mut lines_iter = s.lines().peekable();
+    while let Some(raw_line) = lines_iter.next() {
         let line = raw_line.trim();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with("```") {
             continue;
         }
         if line.starts_with('{') {
-            let one = parse_json_object(line.as_bytes());
+            let mut buf = String::from(line);
+            while !json_braces_balanced(&buf) {
+                let Some(next_raw) = lines_iter.next() else { break };
+                let next_trimmed = next_raw.trim();
+                if next_trimmed.starts_with("```") {
+                    break;
+                }
+                buf.push('\n');
+                buf.push_str(next_trimmed);
+            }
+            let one = parse_json_object(buf.as_bytes());
             if one.get("error").is_some() {
                 return one;
             }
@@ -871,19 +883,70 @@ fn parse_line_dsl(s: &str) -> Value {
                 repaired = true;
             }
             if let Some(arr) = one.get("commands").and_then(|v| v.as_array()) {
-                commands.extend(arr.iter().cloned());
+                for item in arr {
+                    if matches!(item.get("type").and_then(|t| t.as_str()), Some("action" | "drawing")) {
+                        saw_executable = true;
+                    }
+                    commands.push(item.clone());
+                }
             }
             continue;
         }
         match parse_single_dsl_line(line) {
-            Ok(cmd) => commands.push(cmd),
-            Err(e) => return err_json(&e),
+            Ok(cmd) => {
+                saw_executable = true;
+                commands.push(cmd);
+            }
+            Err(e) => {
+                // Allow a non-ASCII natural-language spoken preamble line only when accompanied by a valid DSL/JSON command
+                let has_more = lines_iter.peek().is_some();
+                if !line.is_ascii() && (has_more || saw_executable) && clean(line, 160) && !secret(line) {
+                    commands.push(json!({ "type": "speech", "text": line }));
+                } else {
+                    return err_json(&e);
+                }
+            }
         }
     }
-    if commands.is_empty() {
+    if commands.is_empty() || !saw_executable {
         return err_json("未找到有效指令。");
     }
     json!({ "commands": commands, "repaired": repaired })
+}
+
+fn json_braces_balanced(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut saw_open = false;
+    for &b in bytes {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                depth += 1;
+                saw_open = true;
+            }
+            b'}' => {
+                depth -= 1;
+                if saw_open && depth == 0 {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn split_first_word(s: &str) -> (&str, &str) {

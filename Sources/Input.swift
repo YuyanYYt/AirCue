@@ -856,25 +856,48 @@ struct InputExecutor {
             return "已移动指针到 (\(Int(target.x)), \(Int(target.y)))"
 
         case .click, .clickElement:
-            guard let point else { throw DiveError("未找到点击位置。") }
-            let fresh = try await recheck(hit, at: point, in: frame, stage: "prepress",
+            guard var clickPoint = point else { throw DiveError("未找到点击位置。") }
+            var fresh = try await recheck(hit, at: clickPoint, in: frame, stage: "prepress",
                                           verifyLink: a.isVisualTap ? verifyLink : nil, report: reportRecheck)
             let addressed = frame.ax.items.first(where: { $0.id == a.id })
             if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
                 throw TargetMoved.hitChanged("address " + AXItem.comparison(addressed, fresh))
             }
             let buttonName = a.button?.lowercased() ?? "left"
-            if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed {
+            // Magnetic Small-Control Snap: when a visual click lands within 12pt of a small pressable AX control
+            // (e.g., browser '+' new-tab/window button or compact app toolbar icon) without directly hitting another pressable item,
+            // snap to the AX control's exact center and allow AXPress/pixel delivery on target.
+            var snappedSmallControl: AXItem? = nil
+            if a.kind == .click, preferAX, (a.count ?? 1) == 1, buttonName == "left",
+               (fresh == nil || fresh?.canPress == false) {
+                let smallRoles: Set<String> = ["AXButton", "AXTab", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox", "AXSwitch"]
+                let candidates = frame.ax.items.compactMap { item -> (AXItem, CGFloat)? in
+                    guard !item.windowControl, item.canPress, smallRoles.contains(item.role),
+                          item.frame.width >= 8, item.frame.width <= 72,
+                          item.frame.height >= 8, item.frame.height <= 52 else { return nil }
+                    let expanded = item.frame.insetBy(dx: -12, dy: -12)
+                    guard expanded.contains(clickPoint) else { return nil }
+                    let dist = hypot(item.frame.midX - clickPoint.x, item.frame.midY - clickPoint.y)
+                    return dist <= 16 ? (item, dist) : nil
+                }.sorted { $0.1 < $1.1 }
+                if let best = candidates.first,
+                   (candidates.count == 1 || candidates[1].1 - best.1 >= 4) {
+                    snappedSmallControl = best.0
+                    clickPoint = best.0.frame.center
+                    fresh = best.0
+                }
+            }
+            if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed ?? snappedSmallControl {
                 let isRowContainer = addressed.map { ["AXRow", "AXCell"].contains($0.role) } == true
                 let editable = !isRowContainer && ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item.role)
                 if editable, isolated, frame.ax.focusedFrame?.close(to: item.frame) != true,
-                   inspector.focusInput(item, at: point, pid: frame.pid) {
+                   inspector.focusInput(item, at: clickPoint, pid: frame.pid) {
                     try await pacing.waitQuietPeriod(.click)
                     return "已定位输入框，等待核对"
                 }
-                if !editable, item.canPress, (a.kind == .clickElement || (isolated && ["AXButton", "AXLink", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch"].contains(item.role))) {
-                    try DesktopCapture.ensure(frame, point: point)
-                    switch inspector.press(pid: frame.pid, item: item, at: point) {
+                if !editable, item.canPress, (a.kind == .clickElement || snappedSmallControl != nil || (isolated && ["AXButton", "AXLink", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuButton", "AXPopUpButton"].contains(item.role))) {
+                    try DesktopCapture.ensure(frame, point: clickPoint)
+                    switch inspector.press(pid: frame.pid, item: item, at: clickPoint) {
                     case .accepted:
                         try await pacing.waitQuietPeriod(.click)
                         return "已调用控件，等待核对"
@@ -882,29 +905,36 @@ struct InputExecutor {
                         try await pacing.waitQuietPeriod(.click)
                         return "已调用控件，系统响应超时。先核对新画面，不要重复点击"
                     case .notDispatched:
-                        if let expectedHit = fresh ?? hit {
-                            _ = try await recheck(expectedHit, at: point, in: frame, stage: "fallback", report: reportRecheck)
+                        if snappedSmallControl == nil, let expectedHit = fresh ?? hit {
+                            _ = try await recheck(expectedHit, at: clickPoint, in: frame, stage: "fallback", report: reportRecheck)
                         }
                     }
                 }
             }
             guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
             let spec = Self.mouseTypes(for: buttonName)
-            try await preflight(frame, at: point)
+            try await preflight(frame, at: clickPoint)
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: point) }
-            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            // Sync WindowServer hardware cursor to clickPoint before mouseDown so Chromium Views,
+            // Catalyst controls, and AppKit toolbar buttons verify NSEvent.mouseLocation inside bounds on mouseUp.
+            let shouldSyncHardwareCursor = AXIsProcessTrusted()
+            if shouldSyncHardwareCursor {
+                _ = CGWarpMouseCursorPosition(clickPoint)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+            }
+            defer { restore(saved, after: clickPoint) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(24))
             let clicks = max(1, min(a.count ?? 1, 3))
             for n in 1...clicks {
                 try Task.checkCancellation()
-                if n == 1 { try await preflight(frame, at: point) }
-                else { try ready(frame, at: point) }
-                let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: n)
-                let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: n)
+                if n == 1 { try await preflight(frame, at: clickPoint) }
+                else { try ready(frame, at: clickPoint) }
+                let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
+                let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 try post(downEv, payload: downPayload)
-                heldState.recordMouseDown(spec.button, at: point)
+                heldState.recordMouseDown(spec.button, at: clickPoint)
                 var released = false
                 defer {
                     if !released {
@@ -917,8 +947,8 @@ struct InputExecutor {
                 try post(upEv, payload: upPayload)
                 heldState.recordMouseUp(spec.button)
                 released = true
-                // Allow out-of-process WebKit/Tauri/Electron/Flutter views to finish mouseup->click synthesis before cursor warp.
-                try? await Task.sleep(for: .milliseconds(42))
+                // Allow out-of-process WebKit/Tauri/Electron/Flutter/Chromium views to finish mouseup->click synthesis before cursor warp.
+                try? await Task.sleep(for: .milliseconds(46))
                 try Task.checkCancellation()
                 if n < clicks { try await Task.sleep(for: .milliseconds(65)) }
             }

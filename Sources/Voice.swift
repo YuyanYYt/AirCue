@@ -502,6 +502,16 @@ final class VoiceInput:ObservableObject {
             let engine=AVAudioEngine()
             self.engine=engine
             let input=engine.inputNode
+            // Enable macOS CoreAudio hardware Acoustic Echo Cancellation (AEC) & Voice Isolation
+            // so system music / video audio playing through Mac speakers is subtracted from the mic signal
+            // without ducking media playback volume.
+            if #available(macOS 14.0, *) {
+                try? input.setVoiceProcessingEnabled(true)
+                input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                    enableAdvancedDucking: false,
+                    duckingLevel: .min
+                )
+            }
             let format=input.outputFormat(forBus:0)
             guard format.sampleRate>0,format.channelCount>0 else {throw DiveError("没有可用的麦克风。")}
             let encoder=try cloud ? PCM16Encoder(source:format) : nil
@@ -514,7 +524,7 @@ final class VoiceInput:ObservableObject {
                 stream=pair.continuation
                 guard let account=try prefs.recognition.credentials(in:prefs) else {throw DiveError("语音配置无效。")}
                 let lookup=Date()
-                let key=try Vault.key(for:account)
+                let key=try Vault.speechKey(for:account)
                 onTiming?("asr.credentials",lookup,"语音凭据读取完成")
                 let transport:any SpeechTransport
                 if prefs.recognition == .ark {transport=try ArkSpeech(key:key)}

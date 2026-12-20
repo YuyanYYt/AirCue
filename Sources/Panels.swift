@@ -132,28 +132,105 @@ final class ScreenSharingMonitor {
     }
 }
 
+/// Organic multi-petal cloud orb matching Skydive's native top floating voice indicator.
+private struct SkydiveCloudOrb: View {
+    let active: Bool
+    let level: CGFloat
+    let reduceMotion: Bool
+
+    var body: some View {
+        Canvas { ctx, sz in
+            let cx = sz.width / 2
+            let cy = sz.height / 2
+            let boost = reduceMotion ? 0 : min(1.0, max(0, level)) * 3.2
+            let baseR: CGFloat = 11.5 + boost * 0.6
+
+            let offsets: [(CGFloat, CGFloat, CGFloat)] = [
+                (0, -4.2, 1.02),
+                (-5.0, -1.0, 0.95),
+                (5.0, -0.8, 0.96),
+                (-3.4, 3.8, 0.92),
+                (3.6, 3.6, 0.92)
+            ]
+
+            for (dx, dy, scale) in offsets {
+                let r = baseR * scale
+                let rect = CGRect(x: cx + dx - r, y: cy + dy - r, width: r * 2, height: r * 2)
+                let petal = Path(ellipseIn: rect)
+                if active {
+                    ctx.fill(
+                        petal,
+                        with: .radialGradient(
+                            Gradient(colors: [
+                                Color(rgb: 0xBAE6FD).opacity(0.82),
+                                Color(rgb: 0x38BDF8).opacity(0.76),
+                                Color(rgb: 0x0284C7).opacity(0.28)
+                            ]),
+                            center: CGPoint(x: rect.midX, y: rect.midY),
+                            startRadius: 1,
+                            endRadius: r
+                        )
+                    )
+                } else {
+                    ctx.fill(
+                        petal,
+                        with: .radialGradient(
+                            Gradient(colors: [
+                                Color(rgb: 0xCBD5E1).opacity(0.42),
+                                Color(rgb: 0x64748B).opacity(0.32),
+                                Color(rgb: 0x334155).opacity(0.14)
+                            ]),
+                            center: CGPoint(x: rect.midX, y: rect.midY),
+                            startRadius: 1,
+                            endRadius: r
+                        )
+                    )
+                }
+            }
+
+            let coreR: CGFloat = active ? 8.5 : 7.0
+            let coreRect = CGRect(x: cx - coreR, y: cy - coreR, width: coreR * 2, height: coreR * 2)
+            ctx.fill(
+                Path(ellipseIn: coreRect),
+                with: .radialGradient(
+                    Gradient(colors: [
+                        Color.white.opacity(active ? 0.65 : 0.24),
+                        (active ? Color(rgb: 0x38BDF8) : Color(rgb: 0x94A3B8)).opacity(0.05)
+                    ]),
+                    center: CGPoint(x: cx, y: cy),
+                    startRadius: 0.5,
+                    endRadius: coreR
+                )
+            )
+        }
+        .frame(width: 44, height: 42)
+        .scaleEffect(reduceMotion ? 1.0 : (1.0 + min(0.12, level * 0.14)))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: level)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: active)
+    }
+}
+
 struct HUD: View {
     @ObservedObject var state: Session
     @ObservedObject var voice: VoiceInput
 
-    static let capsuleWidth: CGFloat = 416
+    static let canvasWidth: CGFloat = 336
 
     static func preferredSize(for state: Session) -> NSSize {
-        var height: CGFloat = 48 // Top capsule bar (46pt) + shadow breathing room
-        if !state.hudBanner.isEmpty {
-            height += 30
+        let reply = state.bubbleReply.trimmed
+        let isIdleBar = !state.listening && !state.busy && reply.isEmpty && state.hudBanner.isEmpty
+        if isIdleBar {
+            return NSSize(width: 212, height: 38)
         }
-        let userText = activeUserText(for: state)
-        if !userText.isEmpty {
-            let lines = estimatedLines(for: userText, charsPerLine: 22, maxLines: 2)
-            height += 6 + 20 + CGFloat(lines) * 17
+        var height: CGFloat = 66 // Cloud orb (42) + overlapping 24pt micro-pill
+        if !state.hudBanner.isEmpty || state.slowConnection {
+            height += 25
         }
-        let replyText = activeReplyText(for: state)
-        if !replyText.isEmpty {
-            let lines = estimatedLines(for: replyText, charsPerLine: 23, maxLines: 5)
-            height += 6 + 34 + CGFloat(lines) * 18
+        if !reply.isEmpty {
+            let lines = estimatedLines(for: reply, charsPerLine: 20, maxLines: 4)
+            height += 8 + 20 + CGFloat(lines) * 18
         }
-        return NSSize(width: capsuleWidth, height: ceil(height + 6))
+        return NSSize(width: canvasWidth, height: ceil(height + 8))
     }
 
     private static func estimatedLines(for text: String, charsPerLine: Int, maxLines: Int) -> Int {
@@ -168,344 +245,185 @@ struct HUD: View {
         return min(maxLines, lines)
     }
 
-    private static func activeUserText(for state: Session) -> String {
-        let live = state.heard.trimmed
-        if !live.isEmpty && (state.listening || state.heardAt >= state.finishedAt) {
-            return live
-        }
-        return state.lastUserUtterance.trimmed
-    }
-
-    private static func activeReplyText(for state: Session) -> String {
-        let bubble = state.bubbleReply.trimmed
-        if !bubble.isEmpty { return bubble }
-        if state.busy {
-            return state.currentApp.isEmpty ? state.phase.title : "\(state.phase.title) · \(state.currentApp)"
-        }
-        let res = state.result.trimmed
-        if !res.isEmpty, res != "已停止" {
-            return res
-        }
-        return ""
-    }
-
     private var liveLevel: CGFloat {
-        state.prefs.apiProtocol == .webrtc ? state.webrtcLevel : voice.level
-    }
-
-    private var isActivelySpeaking: Bool {
-        state.listening && (!state.heard.trimmed.isEmpty && state.heardAt > state.finishedAt || liveLevel > 0.08)
-    }
-
-    private var userBubbleText: String {
-        Self.activeUserText(for: state)
-    }
-
-    private var replyBubbleText: String {
-        Self.activeReplyText(for: state)
-    }
-
-    var body: some View {
-        VStack(spacing: 6) {
-            if !state.hudBanner.isEmpty {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.cyan)
-                        .frame(width: 6, height: 6)
-                    Text(state.hudBanner)
-                        .font(.system(size: 11, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 4.5)
-                .background(Color(rgb: 0x0F1117).opacity(0.94), in: Capsule())
-                .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 0.85))
-            }
-
-            // 1. Top Dynamic-Island Conversational Capsule Bar
-            HStack(spacing: 9) {
-                Button { state.startVoice(global: true) } label: {
-                    ZStack {
-                        Circle()
-                            .fill(
-                                state.listening
-                                ? LinearGradient(
-                                    colors: [Color(rgb: 0x38BDF8), Color.accentBlue],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                                : LinearGradient(
-                                    colors: [Color.white.opacity(0.14), Color.white.opacity(0.06)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 30, height: 30)
-                            .overlay(
-                                Circle().stroke(Color.white.opacity(state.listening ? 0.36 : 0.14), lineWidth: 0.75)
-                            )
-
-                        if state.listening {
-                            HStack(spacing: 2) {
-                                ForEach(0..<5, id: \.self) { i in
-                                    let ratio = [0.42, 0.80, 1.0, 0.76, 0.46][i]
-                                    Capsule()
-                                        .fill(Color.white)
-                                        .frame(width: 2.1, height: 4.5 + (4.5 + 11 * liveLevel) * ratio)
-                                }
-                            }
-                            .animation(state.reduceMotion ? nil : .linear(duration: 0.08), value: liveLevel)
-                        } else {
-                            Image(systemName: "mic.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .help(state.listening ? "点击暂停语音聆听" : "点击开启对话胶囊聆听")
-
-                Button {
-                    state.toggleComposer?()
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(capsuleBadgeTitle)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(capsuleBadgeTint)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2)
-                            .background(capsuleBadgeTint.opacity(0.16), in: Capsule())
-
-                        Text(primaryCapsuleText)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.95))
-                            .lineLimit(1)
-                            .truncationMode(isShowingLiveTranscript ? .head : .tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("点击输入文字与 AirCue 交流或下达指令 (⌥Space)")
-
-                if !state.backlog.isEmpty {
-                    Text("+\(state.backlog.count)")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color(rgb: 0x7DD3FC))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentBlue.opacity(0.22), in: Capsule())
-                }
-
-                Button {
-                    state.toggleComposer?()
-                } label: {
-                    Image(systemName: "character.bubble.fill")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.78))
-                        .frame(width: 26, height: 26)
-                        .background(Color.white.opacity(0.09), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("打字交流 / 纠偏")
-
-                if state.busy || state.listening {
-                    Button { state.stop() } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(Color(rgb: 0x0F1117))
-                            .frame(width: 25, height: 25)
-                            .background(Color.white, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("停止语音与当前操作")
-                } else {
-                    Button { state.onCloseHUD?() } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.75))
-                            .frame(width: 25, height: 25)
-                            .background(Color.white.opacity(0.08), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("收起对话胶囊")
-                }
-            }
-            .padding(.leading, 8)
-            .padding(.trailing, 9)
-            .frame(height: 46)
-            .frame(maxWidth: .infinity)
-            .background {
-                ZStack {
-                    Color(rgb: 0x0E1016).opacity(state.reduceTransparency ? 1.0 : 0.91)
-                    LinearGradient(
-                        colors: [
-                            isActivelySpeaking ? Color(rgb: 0x38BDF8).opacity(0.16) : Color.accentBlue.opacity(state.listening ? 0.10 : 0.03),
-                            Color.clear
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                }
-                .clipShape(Capsule())
-            }
-            .overlay(
-                Capsule().stroke(
-                    LinearGradient(
-                        colors: capsuleRimColors,
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: isActivelySpeaking || state.busy ? 1.15 : 0.85
-                )
-            )
-            .foregroundStyle(Color.white)
-
-            // 2. Floating User Utterance Bubble (Right-aligned sapphire pill)
-            if !userBubbleText.isEmpty {
-                HStack {
-                    Spacer(minLength: 36)
-                    HStack(spacing: 6) {
-                        Image(systemName: state.heard.trimmed.isEmpty ? "waveform" : "mic.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color(rgb: 0x7DD3FC))
-                        Text(userBubbleText)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7.5)
-                    .background {
-                        ZStack {
-                            Color(rgb: 0x101522).opacity(state.reduceTransparency ? 1.0 : 0.92)
-                            LinearGradient(
-                                colors: [Color.accentBlue.opacity(0.32), Color(rgb: 0x0284C7).opacity(0.18)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color(rgb: 0x38BDF8).opacity(0.42), lineWidth: 0.85)
-                    )
-                }
-                .padding(.horizontal, 4)
-            }
-
-            // 3. Skydive-Style Real-Time Conversational Feedback Bubble
-            if !replyBubbleText.isEmpty {
-                HStack(alignment: .top, spacing: 9) {
-                    AirCueMark(size: 20)
-                        .padding(.top, 1)
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Text(state.busy ? "AirCue · 实时执行" : "AirCue · 对话反馈")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Color(rgb: 0x93C5FD))
-                            if state.busy {
-                                Circle()
-                                    .fill(Color(rgb: 0x38BDF8))
-                                    .frame(width: 5, height: 5)
-                            }
-                            Spacer()
-                            if !state.busy {
-                                Button {
-                                    state.bubbleReply = ""
-                                    state.lastUserUtterance = ""
-                                    state.result = ""
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(Color.white.opacity(0.48))
-                                        .frame(width: 16, height: 16)
-                                }
-                                .buttonStyle(.plain)
-                                .help("清空对话气泡")
-                            }
-                        }
-
-                        Text(replyBubbleText)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.96))
-                            .lineSpacing(2.5)
-                            .lineLimit(5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    Color(rgb: 0x0E1015).opacity(state.reduceTransparency ? 1.0 : 0.94),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.85
-                        )
-                )
-                .padding(.horizontal, 2)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        state.prefs.usesWebRTCVoiceSession ? state.webrtcLevel : voice.level
     }
 
     private var isShowingLiveTranscript: Bool {
         state.listening && !state.heard.trimmed.isEmpty && state.heardAt >= state.finishedAt
     }
 
-    private var capsuleBadgeTitle: String {
-        if isShowingLiveTranscript || isActivelySpeaking { return "正在说" }
-        if state.busy { return "执行中" }
-        if state.listening { return "聆听中" }
-        return "待机"
+    private var orbActive: Bool {
+        state.busy || isShowingLiveTranscript || liveLevel > 0.07 || !state.bubbleReply.trimmed.isEmpty
     }
 
-    private var capsuleBadgeTint: Color {
-        if isShowingLiveTranscript || isActivelySpeaking { return Color(rgb: 0x38BDF8) }
-        if state.busy { return Color(rgb: 0x60A5FA) }
-        if state.listening { return Color(rgb: 0x34D399) }
-        return Color.white.opacity(0.70)
-    }
-
-    private var capsuleRimColors: [Color] {
-        if isActivelySpeaking {
-            return [Color(rgb: 0x38BDF8).opacity(0.85), Color.accentBlue.opacity(0.55)]
+    private var microPillLabel: String {
+        if state.phase == .opening {
+            return "Connecting..."
         }
-        if state.busy {
-            return [Color.accentBlue.opacity(0.78), Color(rgb: 0x818CF8).opacity(0.45)]
-        }
-        if state.listening {
-            return [Color.white.opacity(0.28), Color.accentBlue.opacity(0.32)]
-        }
-        return [Color.white.opacity(0.20), Color.white.opacity(0.08)]
-    }
-
-    private var primaryCapsuleText: String {
         if isShowingLiveTranscript {
             return state.heard.trimmed
         }
         if state.busy {
-            return state.currentApp.isEmpty ? state.phase.title : "\(state.phase.title) · \(state.currentApp)"
+            let tag = state.capsuleIntentTag.trimmed
+            return tag.isEmpty ? "Working" : tag
         }
         if state.listening {
-            return "直接开口对话，或下达桌面操作指令"
+            return "Listening"
         }
-        return state.result.isEmpty ? "点击麦克风说话，或点此打字交流" : state.result
+        return "Control computer"
+    }
+
+    private var secondaryMicroPillText: String? {
+        if !state.hudBanner.trimmed.isEmpty {
+            return state.hudBanner.trimmed
+        }
+        if state.slowConnection && (state.busy || state.listening) {
+            return "Slow connection"
+        }
+        return nil
+    }
+
+    var body: some View {
+        let replyText = state.bubbleReply.trimmed
+        let showIdleLauncherPill = !state.listening && !state.busy && replyText.isEmpty && state.hudBanner.isEmpty
+
+        VStack(spacing: 5) {
+            if showIdleLauncherPill {
+                // Native Skydive idle micro-pill ("Control computer   🎤")
+                HStack(spacing: 10) {
+                    Button {
+                        state.toggleComposer?()
+                    } label: {
+                        Text("Control computer")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.86))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        state.startVoice(global: true)
+                    } label: {
+                        Image(systemName: "mic")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.86))
+                    }
+                    .buttonStyle(.plain)
+                    .help("开启语音")
+                }
+                .padding(.horizontal, 13)
+                .frame(width: 196, height: 30)
+                .background(Color(rgb: 0x16181D).opacity(state.reduceTransparency ? 1.0 : 0.88), in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.75))
+            } else {
+                // 1. Organic Cloud Orb + Overlapping Auto-Width Tiny Micro-Capsule
+                VStack(spacing: -7) {
+                    Button {
+                        if state.busy {
+                            state.toggleComposer?()
+                        } else {
+                            state.startVoice(global: true)
+                        }
+                    } label: {
+                        SkydiveCloudOrb(active: orbActive, level: liveLevel, reduceMotion: state.reduceMotion)
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击说话或输入文字指令")
+
+                    HStack(spacing: 6) {
+                        Button {
+                            state.toggleComposer?()
+                        } label: {
+                            Text(microPillLabel)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .truncationMode(isShowingLiveTranscript ? .head : .tail)
+                                .frame(maxWidth: 168)
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击打字输入指令 (⌥Space)")
+
+                        Button {
+                            if state.busy || state.listening {
+                                state.stop()
+                            } else {
+                                state.onCloseHUD?()
+                            }
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: 15, height: 15)
+                                RoundedRectangle(cornerRadius: 1.4, style: .continuous)
+                                    .fill(Color(rgb: 0x14161B))
+                                    .frame(width: 5.5, height: 5.5)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("停止")
+                    }
+                    .padding(.leading, 10)
+                    .padding(.trailing, 5.5)
+                    .frame(height: 24)
+                    .background(Color(rgb: 0x15171C).opacity(state.reduceTransparency ? 1.0 : 0.92), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+                }
+
+                // 2. Independent Tiny Status Micro-Pill (e.g. "Slow connection" or transient notice)
+                if let subPill = secondaryMicroPillText {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: state.slowConnection ? "wifi.exclamationmark" : "sparkles")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.75))
+                        Text(subPill)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 20)
+                    .background(Color(rgb: 0x15171C).opacity(state.reduceTransparency ? 1.0 : 0.84), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.13), lineWidth: 0.65))
+                }
+
+                // 3. Pure Headerless Skydive Conversational Reply Bubble
+                if !replyText.isEmpty {
+                    HStack(spacing: 0) {
+                        (Text(replyText)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(Color(rgb: 0x111318))
+                        + Text(state.busy ? " ●" : "")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(Color(rgb: 0x111318)))
+                        .lineSpacing(2.5)
+                        .lineLimit(4)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(
+                        Color.white.opacity(state.reduceTransparency ? 1.0 : 0.96),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.black.opacity(0.08), lineWidth: 0.7)
+                    )
+                    .shadow(color: Color.black.opacity(0.18), radius: 8, y: 3)
+                    .frame(maxWidth: 316)
+                    .onTapGesture {
+                        if !state.busy {
+                            state.bubbleReply = ""
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 

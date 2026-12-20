@@ -817,6 +817,8 @@ struct CompatibleCall {
     question: Option<String>,
     #[serde(rename = "reason", alias = "explanation", alias = "description", alias = "note", alias = "thought")]
     _reason: Option<String>,
+    #[serde(default, rename = "intent", alias = "intent_tag", alias = "target")]
+    _intent: Option<String>,
 }
 
 fn compatible(bytes: &[u8]) -> Option<Action> {
@@ -836,6 +838,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "draw" | "highlight" if has_annotate_payload => ("annotate".into(), None, None),
         "clear_annotations" | "clear_annotate" | "clear" => ("clear_annotations".into(), None, None),
         "click" if c.id.is_some() && c.x.is_none() && c.y.is_none() => ("click_element".into(), None, None),
+        "click_point" | "tap" | "left_click" => ("click".into(), None, None),
         "mouse_move" | "move_mouse" => ("move".into(), None, None),
         "mousedown" => ("mouse_down".into(), None, None),
         "mouseup" => ("mouse_up".into(), None, None),

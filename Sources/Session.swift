@@ -104,6 +104,11 @@ final class Session: ObservableObject {
     @Published var heard=""
     @Published var lastUserUtterance=""
     @Published var bubbleReply=""
+    @Published var capsuleIntentTag=""
+    @Published var lastThought=""
+    @Published var slowConnection=false
+    private var bubbleDismissTask:Task<Void,Never>?
+    private var lastMediaToggle:(intent:MediaIntent,at:Date)?
     @Published private(set) var heardAt:Date = .distantPast
     @Published private(set) var finishedAt:Date = .distantPast
     @Published var backlog=[String]()
@@ -190,7 +195,9 @@ final class Session: ObservableObject {
     var frontName:String { apps.first(where:{$0.id==selectedID})?.name ?? "选择应用" }
     var voiceReady:Bool {
         guard mic else {return false}
-        if prefs.apiProtocol == .webrtc { return configured && screen && access }
+        if prefs.usesWebRTCVoiceSession {
+            return Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) && configured && screen && access
+        }
         switch prefs.recognition {
         case .system:return speech
         case .ark:return arkConfigured
@@ -301,7 +308,7 @@ final class Session: ObservableObject {
         webrtc.onModelSubtitle = { [weak self] text in
             guard let self else { return }
             self.result = text
-            self.bubbleReply = text
+            self.presentConversationalBubble(text, autoFadeAfter: 3.6)
         }
         webrtc.onMicLevel = { [weak self] level in
             self?.webrtcLevel = level
@@ -382,14 +389,25 @@ final class Session: ObservableObject {
             self.warmUpRealtimeIfNeeded()
         }
     }
+    private func presentConversationalBubble(_ text: String, autoFadeAfter seconds: Double? = nil) {
+        bubbleDismissTask?.cancel()
+        let clean = text.trimmed
+        bubbleReply = clean
+        guard !clean.isEmpty, let seconds else { return }
+        bubbleDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(seconds * 1000)))
+            guard !Task.isCancelled else { return }
+            self?.bubbleReply = ""
+        }
+    }
     private func checkConnections() {
         configured=Vault.configured(prefs.activeEndpoint)
-        arkConfigured=Vault.configured(ArkSpeech.planURL)
-        bailianConfigured=(try? BailianSpeech.address(prefs.endpoint)) != nil && Vault.configured(prefs.endpoint)
+        arkConfigured=Vault.speechConfigured(ArkSpeech.planURL)
+        bailianConfigured=(try? BailianSpeech.address(prefs.endpoint)) != nil && Vault.speechConfigured(prefs.endpoint)
     }
     private func warmUpRealtimeIfNeeded() {
         guard configured, !busy else { return }
-        if prefs.apiProtocol == .webrtc && !listening {
+        if prefs.usesWebRTCVoiceSession && !listening && Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) {
             webrtc.warmReserve(prefs: prefs, apps: catalog.names, store: store)
         }
         guard prefs.apiProtocol.isRealtimeProtocol else { return }
@@ -581,8 +599,11 @@ final class Session: ObservableObject {
             _ = try Endpoint.webrtcURL(baseURL: p.activeEndpoint, model: p.model, override: p.activeProvider.realtimeURLOverride)
         }
         if !key.trimmed.isEmpty { try Vault.put(key,for:p.activeEndpoint) }
-        if !speechKey.trimmed.isEmpty { try Vault.put(speechKey,for:p.endpoint) }
-        if !arkKey.trimmed.isEmpty { try Vault.put(arkKey,for:ArkSpeech.planURL) }
+        if !speechKey.trimmed.isEmpty {
+            let speechTarget = p.usesWebRTCVoiceSession ? p.effectiveWebRTCEndpoint : p.endpoint
+            try Vault.putSpeechKey(speechKey, for: speechTarget)
+        }
+        if !arkKey.trimmed.isEmpty { try Vault.putSpeechKey(arkKey, for: ArkSpeech.planURL) }
         try files.save(p)
         prefs=p
         checkConnections()
@@ -798,18 +819,20 @@ final class Session: ObservableObject {
         guard !practiceMode || !busy else {return}
         voiceAppID=global ? activeID() : selectedID
         permissions()
-        if prefs.apiProtocol == .webrtc {
-            guard configured else {
-                page = .settings; flash = "请先保存 API 密钥与实时模型。"; onLauncherClose?(); onMain?(); return
+        if prefs.usesWebRTCVoiceSession {
+            guard configured && Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) else {
+                page = .settings; flash = "请先保存主模型与实时语音通道的 API 密钥。"; onLauncherClose?(); onMain?(); return
             }
             guard mic, screen, access else {
-                page = .access; flash = "WebRTC 1:1 全双工模式需要麦克风、屏幕录制与辅助功能权限。"; onLauncherClose?(); onMain?(); return
+                page = .access; flash = "WebRTC 实时模式需要麦克风、屏幕录制与辅助功能权限。"; onLauncherClose?(); onMain?(); return
             }
             refreshApps()
             flash = ""
             heard = ""
             lastUserUtterance = ""
             bubbleReply = ""
+            capsuleIntentTag = ""
+            slowConnection = false
             result = ""
             heardAt = .distantPast
             finishedAt = .distantPast
@@ -909,7 +932,7 @@ final class Session: ObservableObject {
               SpeechBargeIn.isStop(text,partial:true) else {return}
         // Commit just the matched stop phrase. A command after the comma
         // remains available when recognition completes this sentence.
-        if prefs.apiProtocol == .webrtc {
+        if prefs.usesWebRTCVoiceSession {
             webrtc.commitLivePartial()
         } else {
             voice.commitLivePartial()
@@ -950,6 +973,16 @@ final class Session: ObservableObject {
     private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool) {
         for (i,phrase) in phrases.enumerated() {
             var request=phrase
+            // Guard against speaker audio reverb / background song echo re-triggering the exact same media toggle within 5.5s.
+            if !literal, let toggle = MediaIntent.parse(phrase),
+               let prev = lastMediaToggle, prev.intent == toggle,
+               Date().timeIntervalSince(prev.at) < 5.5 {
+                voiceEvent("voice.dedup", "已忽略扬声器回声引起的重复播放/暂停指令")
+                continue
+            }
+            if !literal, let toggle = MediaIntent.parse(phrase) {
+                lastMediaToggle = (toggle, Date())
+            }
             if i==0 {
                 let decision=steering.classify(phrase,active:busy ? activeGoal:nil,queued:backlog.last,
                     target:currentTarget,apps:apps,dictating:literal)
@@ -1179,8 +1212,12 @@ final class Session: ObservableObject {
         selectedWhileActive=false
         currentApp=name
         activeGoal=goal
+        capsuleIntentTag=""
+        lastThought=""
+        slowConnection=false
         if !simulation {
             lastUserUtterance=goal
+            bubbleDismissTask?.cancel()
             bubbleReply=""
         }
         practiceMode=simulation
@@ -1248,12 +1285,6 @@ final class Session: ObservableObject {
     private func log(_ text:String,detail:String="",icon:String="circle",ms:Int=0) {
         let row=Trace(text:text.redacted,detail:detail.redacted,symbol:icon,elapsed:ms)
         trace.append(row)
-        if busy && !practiceMode {
-            let summaryText = detail.trimmed.isEmpty ? text.redacted : "\(text.redacted) · \(detail.redacted)"
-            if bubbleReply.trimmed.isEmpty || icon == "cursorarrow.click" || icon == "keyboard" || icon == "macwindow.on.rectangle" || icon == "magnifyingglass" {
-                bubbleReply = summaryText
-            }
-        }
         if let recordingRun {
             store?.enqueueEvent(row,run:recordingRun) { [weak self] in self?.flash="部分记录无法保存。" }
         }
@@ -1311,8 +1342,13 @@ final class Session: ObservableObject {
         recordingRun=nil
         task=nil
         result=message
-        if !message.trimmed.isEmpty {
-            bubbleReply=message
+        capsuleIntentTag=""
+        slowConnection=false
+        let isConversationalReply = state == .question || (!practiceMode && step <= 1 && state == .completed && SpeechCommands.isConversationalSpeech(activeGoal))
+        if isConversationalReply && !message.trimmed.isEmpty {
+            presentConversationalBubble(message, autoFadeAfter: state == .question ? 8.0 : 4.2)
+        } else if state == .failed && !message.trimmed.isEmpty {
+            presentConversationalBubble(message, autoFadeAfter: 4.5)
         }
         finishedAt=Date()
         if listening { heard="" }
@@ -1999,6 +2035,7 @@ extension Session {
         var escalated=false
         var unverifiedTypedCommand=false
         var pendingStepActions=[Action]()
+        var previousStepJPEG:Data? = nil
         var stale=TargetRefreshBudget()
         var fence=StepFence()
         var rejected=0
@@ -2077,7 +2114,11 @@ extension Session {
                 ordinalHint=true
                 history.append("这里的第几项指画面中内容区按视觉顺序排列的结果。控件编号不是排序。排除窗口按钮、导航、工具栏、分类和广告。请在结果卡片的标题或图片内部用 click 给出坐标。不能确定请 ask。")
             }
-            let visualOnly = (!practiceMode && frame.isDesktop) || ordinal || episode != nil || linkArea != nil || (site != nil && !siteEntered)
+            let nonWindowAX = frame.ax.items.filter { !$0.windowControl }
+            let hasRichAX = nonWindowAX.count >= 3 || nonWindowAX.contains { item in
+                ["AXButton", "AXTextField", "AXSearchField", "AXTab", "AXLink", "AXMenuItem", "AXMenuButton", "AXPopUpButton"].contains(item.role)
+            }
+            let visualOnly = (!practiceMode && frame.isDesktop && !hasRichAX) || ordinal || episode != nil || linkArea != nil || (site != nil && !siteEntered)
             let planningFrame = visualOnly ? frame.withoutElementNumbers() : frame
             let basePlanningGoal=confirmBeforeFollowUp.map {
                 "只读核实当前画面是否已显示「\($0)」的实际搜索结果列表。有明确结果条目时只返回 done，摘要必须含原搜索词和‘搜索结果’。只有历史、搜索框、联想、无结果、加载中或不确定则 ask。不可操作。"
@@ -2095,10 +2136,17 @@ extension Session {
             }
             func runPlan(_ prov: Provider, planHistory: [String]) async throws -> Action? {
                 let speechTracker = StreamedSpeechTracker()
+                let slowTimer = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(3200))
+                    guard let self, !Task.isCancelled, self.attempt == id, self.busy else { return }
+                    self.slowConnection = true
+                }
+                defer { slowTimer.cancel() }
                 let cmds = try await client.planStreaming(
                     provider: prov,
                     goal: planningGoal,
                     frame: planningFrame,
+                    previousImage: step > 1 ? previousStepJPEG : nil,
                     history: planHistory,
                     apps: names
                 ) { [weak self] event in
@@ -2107,17 +2155,27 @@ extension Session {
                     case .spokenDelta(let delta):
                         if !delta.isEmpty {
                             if !speechTracker.didStream {
+                                self.bubbleDismissTask?.cancel()
                                 self.bubbleReply = ""
                             }
                             speechTracker.didStream = true
                             self.bubbleReply += delta
                         }
+                    case .thinking(let intent, let thought):
+                        if let intent, !intent.isEmpty {
+                            self.capsuleIntentTag = intent
+                        }
+                        if let thought, !thought.isEmpty {
+                            self.lastThought = thought
+                            self.log("思考核验", detail: thought, icon: "brain")
+                        }
                     case .command(let cmd):
                         if case .speech(let spoken) = cmd, !speechTracker.didStream {
-                            self.bubbleReply = spoken
+                            self.presentConversationalBubble(spoken, autoFadeAfter: 3.2)
                         }
                     }
                 }
+                self.slowConnection = false
                 _ = speakStream
                 var actions = [Action]()
                 for cmd in cmds {
@@ -2490,6 +2548,19 @@ extension Session {
             }
             phase = .checking
             let plannedFrame=frame
+            previousStepJPEG = frame.picture.jpeg
+            if capsuleIntentTag.isEmpty {
+                switch a.kind {
+                case .activate: capsuleIntentTag = a.app.map { "打开\($0.prefix(5))" } ?? "切换应用"
+                case .key: capsuleIntentTag = (a.keys?.contains("ESC") == true || a.keys?.contains("ESCAPE") == true) ? "关闭弹窗" : "快捷键"
+                case .text: capsuleIntentTag = "输入文字"
+                case .search: capsuleIntentTag = "搜索内容"
+                case .scroll: capsuleIntentTag = "滚动页面"
+                case .click, .clickElement:
+                    capsuleIntentTag = (a.button?.lowercased() == "right") ? "右键菜单" : ""
+                default: break
+                }
+            }
             if a.effect && !practiceMode {
                 var lightVerified=false
                 if !review && !strictForRun {

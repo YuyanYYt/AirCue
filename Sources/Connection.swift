@@ -250,7 +250,31 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
 
     static func isRealtimeVision(_ rawID: String) -> Bool {
         let m = rawID.trimmed.lowercased()
-        return m.contains("omni") && m.contains("realtime")
+        return (m.contains("omni") && m.contains("realtime")) || m.hasPrefix("gpt-4o-realtime") || m.hasPrefix("gpt-realtime") || m.contains("gemini-live")
+    }
+
+    static func isSpeechASR(_ rawID: String) -> Bool {
+        let m = rawID.trimmed.lowercased()
+        return m.contains("asr") || m.contains("whisper") || m.contains("paraformer") || m.contains("qwen-audio") || m.contains("sauc")
+    }
+
+    var isSpeechModel: Bool {
+        Self.isSpeechASR(id) || capability == .realtime
+    }
+
+    var canImportAsMainBrain: Bool {
+        capability == .vision || capability == .realtime || capability == .general
+    }
+
+    var importBadgeText: String {
+        if capability == .realtime { return "✓ 可导入 · 实时音视频流" }
+        if Self.isSpeechASR(id) { return "✓ 可导入 · 语音识别ASR" }
+        switch capability {
+        case .realtime: return "✓ 可导入 · 实时音视频流"
+        case .vision: return "✓ 可导入 · 多模态视觉"
+        case .general: return "可导入 · 通用推理"
+        case .textOnly: return "纯文本 · 不支持看图"
+        }
     }
 
     private static func hasBoundaryPrefix(_ s: String, _ prefix: String) -> Bool {
@@ -332,6 +356,30 @@ struct Preferences: Codable, Equatable, Sendable {
     var keyboardQuietPeriodMs: Int = 40
     var pointerQuietPeriodMs: Int = 25
     var textEventMilliseconds: Double = 0.25
+    /// Optional dedicated WebRTC realtime voice+video channel running independently of the primary thinking/vision brain.
+    var useWebRTCSpeechChannel: Bool = false
+    var speechModel: String = "qwen3.5-omni-plus-realtime"
+
+    var usesWebRTCVoiceSession: Bool {
+        apiProtocol == .webrtc || useWebRTCSpeechChannel
+    }
+
+    var effectiveWebRTCEndpoint: String {
+        if useWebRTCSpeechChannel && !bailianSpeechEndpoint.trimmed.isEmpty {
+            return bailianSpeechEndpoint
+        }
+        return apiProtocol == .webrtc ? activeEndpoint : endpoint
+    }
+
+    var effectiveWebRTCModel: String {
+        if useWebRTCSpeechChannel && !speechModel.trimmed.isEmpty {
+            return speechModel.trimmed
+        }
+        if DiscoveredModel.isRealtimeVision(model) {
+            return model
+        }
+        return speechModel.trimmed.isEmpty ? "qwen3.5-omni-plus-realtime" : speechModel.trimmed
+    }
 
     var activeProvider: ProviderPreset {
         get {
@@ -409,6 +457,10 @@ struct Preferences: Codable, Equatable, Sendable {
         if !p.bailianSpeechEndpoint.trimmed.isEmpty {
             p.bailianSpeechEndpoint = try Endpoint.normalize(p.bailianSpeechEndpoint)
         }
+        p.speechModel = p.speechModel.trimmed
+        guard p.speechModel.count <= 180, p.speechModel == p.speechModel.redacted else {
+            throw DiveError("请检查语音模型名称格式，避免填入密钥。")
+        }
         guard (3...40).contains(p.maxSteps), (100...1200).contains(p.settle) else {
             throw DiveError("请检查最大步数（3–40）和动作间隔（100–1200ms）。")
         }
@@ -448,6 +500,8 @@ extension Preferences {
         keyboardQuietPeriodMs = try c.decodeIfPresent(Int.self, forKey: .keyboardQuietPeriodMs) ?? defaults.keyboardQuietPeriodMs
         pointerQuietPeriodMs = try c.decodeIfPresent(Int.self, forKey: .pointerQuietPeriodMs) ?? defaults.pointerQuietPeriodMs
         textEventMilliseconds = try c.decodeIfPresent(Double.self, forKey: .textEventMilliseconds) ?? defaults.textEventMilliseconds
+        useWebRTCSpeechChannel = try c.decodeIfPresent(Bool.self, forKey: .useWebRTCSpeechChannel) ?? defaults.useWebRTCSpeechChannel
+        speechModel = try c.decodeIfPresent(String.self, forKey: .speechModel) ?? defaults.speechModel
     }
 }
 
@@ -721,6 +775,71 @@ enum Vault {
             guard let v = loadLocked()[normalized] else { return false }
             return !v.isEmpty
         }
+    }
+
+    private static func speechSlotKey(for normalizedEndpoint: String) -> String {
+        "speech|" + normalizedEndpoint
+    }
+
+    /// Save an independent API key dedicated to the speech / realtime voice channel without overwriting the primary LLM/Vision key.
+    static func putSpeechKey(_ value: String, for endpoint: String) throws {
+        let trimmed = value.trimmed
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096,
+              !trimmed.contains(where: \.isWhitespace) else { throw DiveError("语音密钥为空、太长或包含空格。") }
+        let normalized = try Endpoint.normalize(endpoint)
+        try lock.withLock {
+            var map = loadLocked()
+            map[speechSlotKey(for: normalized)] = trimmed
+            if map[normalized] == nil {
+                map[normalized] = trimmed
+            }
+            try saveLocked(map)
+        }
+    }
+
+    static func clearSpeechKey(for endpoint: String) {
+        guard let normalized = try? Endpoint.normalize(endpoint) else { return }
+        lock.withLock {
+            var map = loadLocked()
+            map.removeValue(forKey: speechSlotKey(for: normalized))
+            try? saveLocked(map)
+        }
+    }
+
+    static func hasDedicatedSpeechKey(_ endpoint: String) -> Bool {
+        guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
+        return lock.withLock {
+            guard let v = loadLocked()[speechSlotKey(for: normalized)] else { return false }
+            return !v.isEmpty
+        }
+    }
+
+    static func speechConfigured(_ endpoint: String) -> Bool {
+        if Endpoint.isLocal(endpoint) { return true }
+        guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
+        return lock.withLock {
+            let map = loadLocked()
+            if let dedicated = map[speechSlotKey(for: normalized)], !dedicated.isEmpty { return true }
+            if let shared = map[normalized], !shared.isEmpty { return true }
+            return false
+        }
+    }
+
+    static func speechKey(for endpoint: String) throws -> String {
+        let normalized = try Endpoint.normalize(endpoint)
+        let resolved: String? = lock.withLock {
+            let map = loadLocked()
+            if let dedicated = map[speechSlotKey(for: normalized)], !dedicated.isEmpty {
+                return dedicated
+            }
+            if let shared = map[normalized], !shared.isEmpty {
+                return shared
+            }
+            return nil
+        }
+        if let resolved { return resolved }
+        if Endpoint.isLocal(normalized) { return "" }
+        throw DiveError("请先在设置中为语音服务保存 API 密钥。")
     }
 }
 
@@ -1337,6 +1456,28 @@ struct ReplyStream {
         return try CommandTokenizer.parse(cleaned)
     }
 
+    func thinkingMetadata() -> (intent: String?, thought: String?) {
+        let rawSource = !arguments.trimmed.isEmpty ? arguments.trimmed : Self.stripCodeFence(text.trimmed)
+        guard let start = rawSource.firstIndex(of: "{"),
+              let end = rawSource.lastIndex(of: "}"),
+              start <= end else { return (nil, nil) }
+        let slice = String(rawSource[start...end])
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(slice.utf8)) as? [String: Any] else {
+            return (nil, nil)
+        }
+        let rawIntent = ((obj["intent"] as? String) ?? (obj["intent_tag"] as? String))?.trimmed
+        let rawThought = ((obj["thought"] as? String) ?? (obj["reason"] as? String))?.trimmed
+        let cleanIntent = rawIntent.flatMap { s -> String? in
+            let compact = String(s.prefix(10)).trimmed
+            return compact.isEmpty ? nil : compact
+        }
+        let cleanThought = rawThought.flatMap { s -> String? in
+            let compact = String(s.prefix(120)).trimmed
+            return compact.isEmpty ? nil : compact
+        }
+        return (cleanIntent, cleanThought)
+    }
+
     private static func stripCodeFence(_ raw: String) -> String {
         guard raw.hasPrefix("```") else { return raw }
         var lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -1348,6 +1489,7 @@ struct ReplyStream {
 
 enum PlannerStreamEvent: Sendable {
     case spokenDelta(String)
+    case thinking(intent: String?, thought: String?)
     case command(DecodedCommand)
 }
 
@@ -1357,6 +1499,7 @@ protocol ActionPlanner: Sendable {
         provider: Provider,
         goal: String,
         frame: Observation,
+        previousImage: Data?,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
@@ -1372,10 +1515,12 @@ extension ActionPlanner {
         provider: Provider,
         goal: String,
         frame: Observation,
+        previousImage: Data? = nil,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
+        _ = previousImage
         let action = try await plan(provider: provider, goal: goal, frame: frame, history: history, apps: apps)
         let cmd = DecodedCommand.action(action)
         await onEvent(.command(cmd))
@@ -1432,7 +1577,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     {"kind":"wait","ms":400}
     {"kind":"ask","question":"需要用户补充什么？"}
     {"kind":"done","summary":"简短说明已观察到的结果"}
-    需要在当前应用中找具体对象且看见搜索框时，优先用 search 一次完成定位、替换与搜索，不要猜测工具栏坐标。搜索词只含用于定位的实体名，多个实体之间用空格。画面已清晰可见目标时直接用 click 坐标或 click_element 点击，不要反复调用 inspect 或多余的 wait。根据最新画面核对对象、类型和同名项再执行后续请求。不要在聊天框、地址栏或编辑器正文用 search。某动作没有产生预期变化时，优先换用控件编号或键盘快捷键，切勿重复提交。只能在看见预期结果时报告完成。
+    需要在当前应用中找具体对象且看见搜索框时，优先用 search 一次完成定位、替换与搜索，不要猜测工具栏坐标。搜索词只含用于定位的实体名，多个实体之间用空格。画面已清晰可见目标时优先用 click_element（若有对应 AX 控件 id）或用 click 坐标点击，不要反复调用 inspect 或多余的 wait。
+    思考与自我纠错规范：
+    1) 每次决定下一步前，先对比上一帧与最新画面：若上一步点击弹出了错误的菜单/下拉框（例如目标是新建文件夹却误开了新建文件类型选择框），必须立即按 ESC 关闭错误弹窗，再改用正确入口（如 CMD+O 打开系统访达面板点左下角「新建文件夹」，或在列表项上用 click 的 button="right" 打开右键菜单执行删除/重命名）。
+    2) 在浏览器中要求「新建窗口」时优先按 ["CMD","N"]，要求「新建标签页/新建页面」时优先按 ["CMD","T"]，聚焦地址栏优先按 ["CMD","L"]，输入网址或搜索词后按 ["RETURN"]，避免盲点顶栏极小的加号坐标（除非明确提供了该按钮的 AX 控件 id）。
+    3) 注意切换型控件（播放/暂停、静音、开关）：当用户要求「播放」而画面按钮已显示为暂停图标（⏸ 或文字「暂停/Pause」），说明已经在播放中，必须立即返回 done，严禁再次点击导致切回暂停！
+    4) 调用 operate 工具时，可附带 intent（2 到 6 个字描述当前子目标，如「新建文件夹」「关闭误触弹窗」「输入网址」「右键菜单」，用于顶部迷你胶囊显示）与 thought（一句简短的视觉核对与纠错思考）。
     用户明确要求全网搜索或浏览器是空白新标签页，才使用地址栏。用户要求在某个页面里搜索，或者刚进入网站后继续说搜索时，必须在该网站正文内找搜索框，不能切到浏览器地址栏、新建标签页或用页面查找快捷键。先看到所需网站的结果区，再按顺序点选条目。输入框已经显示目标文字时，不重复输入也不点击清除按钮；需要提交搜索请直接按 RETURN。已提交搜索后，若结果还未加载请等待，不要再次按回车或重复点搜索。搜索框里的文字、最近搜索、历史记录、热搜和联想下拉不能证明搜索成功。看到实际结果区、明确的无匹配提示或实时筛选列表才可报告完成，在 summary 简述看到的结果。用户只要求搜索时，不要打开某个条目。若用户在和你对话、提问（如数学计算、询问当前屏幕内容、闲聊或确认状态）且不需要点击或键入，请直接一步返回 {"kind":"done","summary":"直接自然友好的中文回答"}（若需反问用户则用 ask），不要点击任何屏幕位置。
     可以使用的 macOS 原生按键包括 RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[、CMD+]、CMD+=、CMD+-、CMD+0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。组合键要拆成数组。向下滚动 dy 为负。
     """
@@ -1479,7 +1629,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             "dx": ["type": "integer"], "dy": ["type": "integer"], "from": point, "to": point,
             "duration_ms": ["type": "integer"], "ms": ["type": "integer"],
             "speed": ["type": "number"], "relative": ["type": "boolean"],
-            "summary": ["type": "string"], "question": ["type": "string"]
+            "summary": ["type": "string"], "question": ["type": "string"],
+            "intent": ["type": "string", "description": "2-6字当前子目标短签（如：新建文件夹、关闭弹窗）"],
+            "thought": ["type": "string", "description": "一句简短的画面变化核对与推理"]
         ]
         if withElements {
             properties["id"] = ["type": "integer", "minimum": 1]
@@ -1514,7 +1666,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "from": point, "to": point,
                 "duration_ms": ["type": "integer"], "ms": ["type": "integer"],
                 "speed": ["type": "number"], "relative": ["type": "boolean"],
-                "summary": ["type": "string"], "question": ["type": "string"]
+                "summary": ["type": "string"], "question": ["type": "string"],
+                "intent": ["type": "string"], "thought": ["type": "string"]
             ]
             params = ["type": "object", "properties": properties, "required": ["kind"], "additionalProperties": false]
         }
@@ -1525,7 +1678,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         ["type": "function", "name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements)]
     }
 
-    func request(provider: Provider, input: String, image: Data?, withElements: Bool = true) throws -> URLRequest {
+    func request(provider: Provider, input: String, image: Data?, previousImage: Data? = nil, withElements: Bool = true) throws -> URLRequest {
         let preset = provider.preferences.activeProvider
         let guideMode = provider.preferences.guideMode
         let speakWhileExecuting = provider.preferences.speakWhileExecuting
@@ -1534,9 +1687,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let body: [String: Any]
         switch preset.apiProtocol {
         case .chat:
-            body = chatBody(preset: preset, guideMode: guideMode, withElements: withElements, speakWhileExecuting: speakWhileExecuting, input: input, image: image)
+            body = chatBody(preset: preset, guideMode: guideMode, withElements: withElements, speakWhileExecuting: speakWhileExecuting, input: input, image: image, previousImage: previousImage)
         case .responses:
-            body = responsesBody(preset: preset, guideMode: guideMode, withElements: withElements, speakWhileExecuting: speakWhileExecuting, input: input, image: image)
+            body = responsesBody(preset: preset, guideMode: guideMode, withElements: withElements, speakWhileExecuting: speakWhileExecuting, input: input, image: image, previousImage: previousImage)
         case .realtime, .webrtc:
             throw DiveError("实时流 / WebRTC 模式不走 HTTP 请求。")
         }
@@ -1550,8 +1703,13 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return request
     }
 
-    private func chatBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, speakWhileExecuting: Bool, input: String, image: Data?) -> [String: Any] {
+    private func chatBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, speakWhileExecuting: Bool, input: String, image: Data?, previousImage: Data? = nil) -> [String: Any] {
         var items: [[String: Any]] = [["type": "text", "text": input]]
+        if let previousImage {
+            items.append(["type": "text", "text": "【上一帧画面（上一步动作前，供对比核验弹窗与状态变化）】"])
+            items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + previousImage.base64EncodedString()]])
+            items.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准决定下一步）】"])
+        }
         if let image {
             items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
         }
@@ -1583,8 +1741,13 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return body
     }
 
-    private func responsesBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, speakWhileExecuting: Bool, input: String, image: Data?) -> [String: Any] {
+    private func responsesBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, speakWhileExecuting: Bool, input: String, image: Data?, previousImage: Data? = nil) -> [String: Any] {
         var content: [[String: Any]] = [["type": "input_text", "text": input]]
+        if let previousImage {
+            content.append(["type": "input_text", "text": "【上一帧画面（动作前对比）】"])
+            content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + previousImage.base64EncodedString()])
+            content.append(["type": "input_text", "text": "【当前最新画面】"])
+        }
         if let image {
             content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()])
         }
@@ -1679,11 +1842,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         provider: Provider,
         input: String,
         image: Data?,
+        previousImage: Data? = nil,
         withElements: Bool = true,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
-        var reply = try await streamReply(provider: provider, input: input, image: image, withElements: withElements) { delta in
+        var reply = try await streamReply(provider: provider, input: input, image: image, previousImage: previousImage, withElements: withElements) { delta in
             onEvent(.spokenDelta(delta))
+        }
+        let meta = reply.thinkingMetadata()
+        if meta.intent != nil || meta.thought != nil {
+            await onEvent(.thinking(intent: meta.intent, thought: meta.thought))
         }
         let commands = try reply.commands()
         let emitSpoken = provider.preferences.speakWhileExecuting
@@ -1700,10 +1868,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         provider: Provider,
         input: String,
         image: Data?,
+        previousImage: Data? = nil,
         withElements: Bool,
         onSpokenDelta: (@MainActor (String) -> Void)?
     ) async throws -> ReplyStream {
-        let request = try request(provider: provider, input: input, image: image, withElements: withElements)
+        let request = try request(provider: provider, input: input, image: image, previousImage: previousImage, withElements: withElements)
         try Task.checkCancellation()
         let (stream, response) = try await session.bytes(for: request)
         defer { stream.task.cancel() }
@@ -1771,6 +1940,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         provider: Provider,
         goal: String,
         frame: Observation,
+        previousImage: Data? = nil,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
@@ -1789,7 +1959,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         \(frame.modelContext)
         """
         let withElements = !frame.ax.items.isEmpty || provider.preferences.guideMode
-        return try await nextStreaming(provider: provider, input: input, image: frame.picture.jpeg, withElements: withElements, onEvent: onEvent)
+        return try await nextStreaming(provider: provider, input: input, image: frame.picture.jpeg, previousImage: previousImage, withElements: withElements, onEvent: onEvent)
     }
 
     func resetSession() async {

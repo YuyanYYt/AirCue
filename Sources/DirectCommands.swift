@@ -70,7 +70,19 @@ enum MediaIntent:Equatable {
             if rest=="吧" || rest=="就行了" {rest=rest.dropFirst(rest.count)}
             if rest.isEmpty {return .pause}
         }
-        if ["播放","继续播放","恢复播放","继续播放音乐","继续播放视频","恢复播放音乐","play","resume"].contains(s){return .resume}
+        if ["播放","播放吧","播放一下","播放一下吧","开始播放","开始播放吧","继续播放","继续播放吧","恢复播放","恢复播放吧","继续播放音乐","继续播放视频","恢复播放音乐","play","resume"].contains(s){return .resume}
+        if rest.hasPrefix("播放") || rest.hasPrefix("继续播放") || rest.hasPrefix("开始播放") || rest.hasPrefix("恢复播放") {
+            for p in ["继续播放","开始播放","恢复播放","播放"] where rest.hasPrefix(p) {
+                rest=rest.dropFirst(p.count)
+                break
+            }
+            if rest.hasPrefix("一下") {rest=rest.dropFirst(2)}
+            if let tail=["音乐","视频","歌曲","音频"].first(where:rest.hasPrefix) {
+                rest=rest.dropFirst(tail.count)
+            }
+            if rest=="吧" || rest=="就行了" || rest=="就可以了" {rest=rest.dropFirst(rest.count)}
+            if rest.isEmpty {return .resume}
+        }
         return nil
     }
     static func action(_ label:String)->Self? {

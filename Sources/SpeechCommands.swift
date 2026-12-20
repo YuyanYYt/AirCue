@@ -75,19 +75,22 @@ struct SpeechCommands {
         guard let held=held(at:now) else {return false}
         return openQuote(held) || Self.dictationLeads.contains(where:held.hasSuffix)
     }
-    private static let ambientMarkers = ["大家","各位","观众","小伙伴","看过了","欢迎来到","本期视频","点赞关注","一键三连","我跟你说","跟你讲"]
+    private static let ambientMarkers = ["大家","各位","观众","小伙伴","看过了","欢迎来到","本期视频","点赞关注","一键三连","我跟你说","跟你讲","作词","作曲","编曲","歌词"]
     /// Recognizes free-form user conversation, questions, math queries, or remarks spoken to the capsule
-    /// while filtering ambient video narration and single-syllable noise.
+    /// while strictly rejecting background song lyrics, TV dialogue, and ambient noise.
     static func isConversationalSpeech(_ raw: String) -> Bool {
         let trimmed = raw.trimmed
         guard !trimmed.isEmpty, trimmed.count <= 400, trimmed == trimmed.redacted else { return false }
         guard !ambientMarkers.contains(where: trimmed.contains) else { return false }
         let norm = TranscriptCursor.normalized(trimmed)
         guard norm.count >= 2, !fillers.contains(norm) else { return false }
-        if ["？","?","吗","呢","多少","什么","怎么","为什么","你好","在吗","你是","能看","看到","屏幕","计算","算一","乘以","除以","加上","减去","等于","不对","还没","聊聊","说说","告诉我","解释","总结","翻译"].contains(where: trimmed.contains) {
-            return true
-        }
-        return norm.count >= 4
+        let chatMarkers = [
+            "？", "?", "吗", "呢", "多少", "什么", "怎么", "为什么", "哪", "谁",
+            "你好", "您好", "嗨", "在吗", "你是", "你能", "你会", "能做", "可以帮",
+            "能看", "看到", "屏幕", "界面", "计算", "算一", "几乘", "几加", "乘以", "除以", "加上", "减去", "等于",
+            "聊聊", "说说", "告诉我", "请问", "解释", "总结", "翻译", "介绍", "建议", "觉得"
+        ]
+        return chatMarkers.contains(where: trimmed.contains)
     }
     /// A nearby turn is required to give a fragment a referent. Preserve the
     /// exact correction for the model rather than guessing homophones.

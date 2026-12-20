@@ -26,6 +26,7 @@ enum SkydiveParityTests {
         try await testGate2SpokenStreamingAndEchoGate(key: key)
         try await testGate2ExecutionAndViewModelRegressions(base: base, key: key)
         try await testFinalPurificationRegressions()
+        try await testUserLiveScenarioRegressions(base: base, key: key)
         print("PASS Skydive Parity Acceptance & Regression Suite (R1-R4)")
     }
 }
@@ -282,6 +283,7 @@ private extension SkydiveParityTests {
         let commands = try await client.nextStreaming(provider: provider, input: "点一下", image: nil) { ev in
             switch ev {
             case .spokenDelta(let text): streamEvents.append("spoken:\(text)")
+            case .thinking: break
             case .command(let cmd):
                 if case .action(let act) = cmd { streamEvents.append("action:\(act.kind.rawValue)") }
             }
@@ -907,6 +909,7 @@ private extension SkydiveParityTests {
         ) { ev in
             switch ev {
             case .spokenDelta(let s): spokenEvents.append(s)
+            case .thinking: break
             case .command(let cmd):
                 switch cmd {
                 case .speech(let s): speechCommands.append(s)
@@ -1087,5 +1090,115 @@ private extension SkydiveParityTests {
                       hidBox.payloads.contains(where: { $0.kind == .scrollWheel && $0.scrollDeltaY == -400 }),
                       "scroll dy=-400 dispatches via VirtualInput first rather than bypassing to AXScrollByPage")
         }
+    }
+
+    /// Permanent regression tests for live user-reported scenarios:
+    /// 1) Pretty-printed multi-line JSON preceded by spoken preamble + stringified coords + `click_point` + `intent`/`thought`;
+    /// 2) Music playback toggle ("播放吧" / "播放一下吧") deterministic MediaIntent + background song-lyric rejection;
+    /// 3) Independent dual-API Vault slots (`Vault.put` vs `Vault.putSpeechKey`) + model import readiness badges;
+    /// 4) Multi-frame visual self-correction request payload (`previousImage` + current `image`) + Skydive mini-capsule sizing.
+    @MainActor
+    static func testUserLiveScenarioRegressions(base: URL, key: String) async throws {
+        // 1. Multi-line pretty-printed JSON after spoken preamble + `click_point` + stringified coordinates + `intent`/`thought`
+        let prettyWithPreamble = """
+        正在新建标签页打开哔哩哔哩
+        {
+          "kind": "click_point",
+          "x": "703",
+          "y": "45",
+          "intent": "新建标签页",
+          "thought": "先点击新建标签按钮或改用快捷键 CMD+T"
+        }
+        """
+        let parsedCmds = try CommandTokenizer.parse(prettyWithPreamble)
+        try check(parsedCmds.count == 2, "preamble + pretty multi-line JSON parses into 2 commands, got \(parsedCmds.count)")
+        if case .action(let act) = parsedCmds[1] {
+            try check(act.kind == .click && act.x == 703 && act.y == 45,
+                      "click_point with stringified x/y normalizes to click(703,45)")
+        } else {
+            throw Failure.failed("expected second command to be .action")
+        }
+
+        // Verify ReplyStream extracts `intent` and `thought` for the Skydive mini-capsule thinking loop
+        var rs = ReplyStream()
+        let chunk = try JSONSerialization.data(withJSONObject: [
+            "choices": [[
+                "message": [
+                    "tool_calls": [[
+                        "index": 0,
+                        "id": "call_think_1",
+                        "function": [
+                            "name": "operate",
+                            "arguments": #"{"kind":"key","keys":["ESC"],"intent":"关闭误触弹窗","thought":"误开了新建文件框，先按ESC关闭"}"#
+                        ]
+                    ]]
+                ],
+                "finish_reason": "tool_calls"
+            ]]
+        ])
+        try rs.add(chunk)
+        let meta = rs.thinkingMetadata()
+        try check(meta.intent == "关闭误触弹窗" && meta.thought?.contains("ESC") == true,
+                  "ReplyStream extracts intent and thought metadata: \(meta)")
+        let escAct = try rs.action()
+        try check(escAct.kind == .key && escAct.keys == ["ESC"], "compatible action parses cleanly alongside intent/thought")
+
+        // 2. Music playback toggle ("播放吧") & song-lyric ambient filter
+        try check(MediaIntent.parse("播放吧") == .resume &&
+                  MediaIntent.parse("播放一下吧") == .resume &&
+                  MediaIntent.parse("开始播放音乐吧") == .resume &&
+                  MediaIntent.parse("暂停一下吧") == .pause,
+                  "MediaIntent recognizes colloquial '播放吧' / '播放一下吧' so transport never loops Play/Pause")
+        try check(!SpeechCommands.isConversationalSpeech("假如把犯得起的错能错的都错过") &&
+                  !SpeechCommands.isConversationalSpeech("应该还来得及去悔过"),
+                  "ambient song lyrics without assistant/question markers are rejected")
+        try check(SpeechCommands.isConversationalSpeech("你能做什么？") &&
+                  SpeechCommands.isConversationalSpeech("128乘以4等于多少"),
+                  "genuine user conversational questions are accepted")
+
+        // 3. Independent Dual-API Vault isolation (Brain Key vs Speech Key, even on same or separate endpoints)
+        let vaultDir = base.appendingPathComponent("dual_vault_test", isDirectory: true)
+        Vault.setDirectoryForTesting(vaultDir)
+        defer { Vault.setDirectoryForTesting(nil) }
+        let sameHost = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        let arkHost = "https://ark.cn-beijing.volces.com/api/plan/v3"
+        try Vault.put("sk-brain-primary-123456789", for: arkHost)
+        try Vault.put("sk-bailian-brain-123456789", for: sameHost)
+        try Vault.putSpeechKey("sk-bailian-speech-987654321", for: sameHost)
+        try check(try Vault.key(for: arkHost) == "sk-brain-primary-123456789", "Ark brain key isolated")
+        try check(try Vault.key(for: sameHost) == "sk-bailian-brain-123456789", "Bailian brain key untouched by speech key")
+        try check(try Vault.speechKey(for: sameHost) == "sk-bailian-speech-987654321", "Dedicated speech key isolated on same host")
+        Vault.clearSpeechKey(for: sameHost)
+        try check(try Vault.speechKey(for: sameHost) == "sk-bailian-brain-123456789", "Clearing dedicated speech key falls back cleanly")
+
+        // Model import readiness badges
+        try check(DiscoveredModel(id: "qwen3.5-omni-plus-realtime", capability: .realtime).importBadgeText.contains("可导入") &&
+                  DiscoveredModel(id: "qwen4-max", capability: .vision).importBadgeText.contains("多模态视觉") &&
+                  DiscoveredModel(id: "qwen-audio-3.1-asr-flash", capability: .textOnly).importBadgeText.contains("语音识别ASR"),
+                  "DiscoveredModel import readiness badges distinguish realtime, vision, and speech ASR")
+
+        // 4. Multi-frame visual self-correction request payload & Skydive mini-capsule compact sizing
+        let client = ModelClient()
+        var multiPrefs = Preferences()
+        multiPrefs.activeProvider.useToolCalls = true
+        let req = try client.request(
+            provider: Provider(multiPrefs, token: key),
+            input: "新建文件夹",
+            image: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            previousImage: Data([0xFF, 0xD8, 0x00, 0xD9])
+        )
+        let reqJSON = try JSONSerialization.jsonObject(with: req.httpBody!) as? [String: Any]
+        let msgs = reqJSON?["messages"] as? [[String: Any]]
+        let userBlocks = msgs?.last?["content"] as? [[String: Any]] ?? []
+        let imageBlocks = userBlocks.filter { ($0["type"] as? String) == "image_url" }
+        try check(imageBlocks.count == 2, "Multi-frame visual self-correction sends both previousImage and current image (\(imageBlocks.count))")
+
+        let s = Session(directory: base, ephemeral: true, client: LegacyActionPlannerStub(), resolveProvider: { try Provider($0, token: key) })
+        let idleHUDSize = HUD.preferredSize(for: s)
+        try check(idleHUDSize.width <= 240 && idleHUDSize.height <= 44, "Idle Skydive micro-pill stays ultra-compact: \(idleHUDSize)")
+        s.listening = true
+        s.capsuleIntentTag = "新建文件夹"
+        let activeHUDSize = HUD.preferredSize(for: s)
+        try check(activeHUDSize.width <= 340 && activeHUDSize.height <= 80, "Active thinking micro-capsule stays compact without reply bubble: \(activeHUDSize)")
     }
 }
