@@ -468,12 +468,16 @@ struct DesktopCapture: Sendable {
             appName = "桌面"
         }
 
-        if effectivePID > 0, inspector.secureInput(pid: effectivePID) {
+        if effectivePID > 0, inspector.focusProtection(pid: effectivePID) == .protected {
             throw WindowTransition.focusUnavailable
         }
 
         let frontWin = effectivePID > 0 ? Self.window(for: effectivePID) : nil
-        let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        var available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        for delayMs in [120, 240] where available.displays.isEmpty {
+            try await Task.sleep(for: .milliseconds(delayMs))
+            available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        }
         let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
         let display = available.displays.first(where: { $0.frame.contains(refPoint) })
             ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
@@ -498,7 +502,8 @@ struct DesktopCapture: Sendable {
         }
         try Task.checkCancellation()
         let ax = await context
-        guard !ax.secure, (effectivePID == 0 || !inspector.secureInput(pid: effectivePID)) else {
+        guard !ax.secure, !IsSecureEventInputEnabled(),
+              (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
             throw DiveError("检测到安全输入，已停止。")
         }
         let frame = Observation(

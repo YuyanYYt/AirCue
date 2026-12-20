@@ -115,7 +115,11 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
                maxLongEdge: Int = 1280,
                excludedWindowIDs: Set<CGWindowID> = []) async throws {
         await stop()
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        for delayMs in [120, 240, 400] where content.displays.isEmpty {
+            try await Task.sleep(for: .milliseconds(delayMs))
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        }
         let activeDisplayID: CGDirectDisplayID? = targetID ?? Self.activeMouseDisplayID()
         guard let display = content.displays.first(where: { $0.displayID == activeDisplayID }) ?? content.displays.first else {
             throw DiveError("未找到可采集的显示器。")
@@ -410,14 +414,9 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
             mandatoryConstraints: nil,
             optionalConstraints: [
                 "googEchoCancellation": "true",
-                "googEchoCancellation2": "true",
-                "googDAEchoCancellation": "true",
                 "googAutoGainControl": "true",
-                "googAutoGainControl2": "true",
                 "googNoiseSuppression": "true",
-                "googNoiseSuppression2": "true",
-                "googHighpassFilter": "true",
-                "googTypingNoiseDetection": "true"
+                "googHighpassFilter": "true"
             ]
         )
         let audioSource = factory.audioSource(with: audioConstraints)

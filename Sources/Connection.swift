@@ -358,7 +358,7 @@ struct Preferences: Codable, Equatable, Sendable {
     var textEventMilliseconds: Double = 0.25
     /// Optional dedicated WebRTC realtime voice+video channel running independently of the primary thinking/vision brain.
     var useWebRTCSpeechChannel: Bool = false
-    var speechModel: String = "qwen3.5-omni-plus-realtime"
+    var speechModel: String = "qwen3.8-omni-flash-realtime"
 
     var usesWebRTCVoiceSession: Bool {
         apiProtocol == .webrtc || useWebRTCSpeechChannel
@@ -378,7 +378,7 @@ struct Preferences: Codable, Equatable, Sendable {
         if DiscoveredModel.isRealtimeVision(model) {
             return model
         }
-        return speechModel.trimmed.isEmpty ? "qwen3.5-omni-plus-realtime" : speechModel.trimmed
+        return speechModel.trimmed.isEmpty ? "qwen3.8-omni-flash-realtime" : speechModel.trimmed
     }
 
     var activeProvider: ProviderPreset {

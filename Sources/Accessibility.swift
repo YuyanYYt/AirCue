@@ -37,9 +37,10 @@ struct AXItem: Identifiable, Equatable, Sendable {
     /// such as sidebar mailbox/folder items in Mail, Finder, Notes, or Music.
     func containsChildHit(_ other: AXItem) -> Bool {
         guard !windowControl, !other.windowControl,
-              ["AXRow","AXCell","AXButton","AXTab","AXRadioButton","AXLink"].contains(role),
-              ["AXTextField","AXStaticText","AXCell","AXImage","AXGroup"].contains(other.role),
-              frame.insetBy(dx: -3, dy: -3).contains(other.frame) else { return false }
+              ["AXRow","AXCell","AXButton","AXTab","AXRadioButton","AXLink","AXGroup"].contains(role),
+              ["AXTextField","AXStaticText","AXCell","AXImage","AXGroup","AXLink","AXButton"].contains(other.role),
+              (role != other.role || label.isEmpty || other.label.isEmpty || label == other.label),
+              frame.insetBy(dx: -4, dy: -4).contains(other.frame) else { return false }
         return true
     }
     static func sameHit(_ a:AXItem?,_ b:AXItem?)->Bool {
@@ -47,8 +48,16 @@ struct AXItem: Identifiable, Equatable, Sendable {
         return a==nil && b==nil
     }
     static func linkAppearedOrDisappeared(_ old:AXItem?,_ new:AXItem?,at point:CGPoint)->Bool {
-        guard (old == nil) != (new == nil),let link=old ?? new else {return false}
-        return link.role=="AXLink" && !link.windowControl && link.frame.contains(point)
+        if (old == nil) != (new == nil), let link = old ?? new {
+            return link.role == "AXLink" && !link.windowControl && link.frame.contains(point)
+        }
+        if let old, let new, old.role == "AXLink", new.role == "AXLink",
+           !old.windowControl, !new.windowControl,
+           (old.label.isEmpty || new.label.isEmpty || old.label == new.label),
+           old.frame.contains(point) && new.frame.contains(point) {
+            return true
+        }
+        return false
     }
     /// Log which constraint failed without storing any control text or URL.
     static func comparison(_ a:AXItem?,_ b:AXItem?)->String {
@@ -464,15 +473,19 @@ final class AXInspector: Sendable {
         guard x.isFinite, y.isFinite,
               AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
               let hit else { return nil }
-        if let owned=element(hit,pid:pid) {return owned}
-        // Our nonactivating HUD or click-through pointer may cover an AX hit.
-        // Never look through a different application.
-        var owner:pid_t=0
-        guard AXUIElementGetPid(hit,&owner) == .success,owner==getpid() else {return nil}
-        var local:AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid),x,y,&local) == .success,
-              let local else {return nil}
-        return element(local,pid:pid)
+        // Verify z-order first: never look through a third-party application,
+        // only accept `pid` itself or our own click-through overlay (`getpid()`).
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(hit, &owner) == .success,
+              owner == pid || owner == getpid() else { return nil }
+        // Always resolve via `AXUIElementCreateApplication(pid)` first so the returned
+        // Chromium/Electron AX node is 100% invariant before and after our pointer glides onto `point`.
+        var local: AXUIElement?
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local) == .success,
+           let local, let resolved = element(local, pid: pid) {
+            return resolved
+        }
+        return owner == pid ? element(hit, pid: pid) : nil
     }
 
     private func isTarget(_ element: AXUIElement, hit: AXUIElement, pid: pid_t,

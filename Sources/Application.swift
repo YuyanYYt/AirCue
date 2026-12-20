@@ -10,6 +10,10 @@ final class Panel: NSPanel {
     var onCancel: (() -> Void)?
     override var canBecomeKey: Bool { typing }
     override var canBecomeMain: Bool { false }
+    override func isAccessibilityElement() -> Bool { typing }
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        typing ? super.accessibilityHitTest(point) : nil
+    }
     override func cancelOperation(_ sender: Any?) {
         if let onCancel {
             onCancel()
@@ -252,7 +256,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentSize = NSSize(width: 376, height: 486)
+        popover.contentSize = NSSize(width: 400, height: 504)
         let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state))
         popoverHost.sizingOptions = []
         popover.contentViewController = popoverHost
@@ -561,7 +565,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         syncReviewPanel()
         guard let button = status?.button else { return }
         state.permissions()
-        popover.contentSize = NSSize(width: 376, height: 486)
+        popover.contentSize = NSSize(width: 400, height: 504)
         NSApp.activate(ignoringOtherApps: true)
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -945,10 +949,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
 
         do {
-            // 1. Menu-bar .accessory & Compact MenuPopoverView (376x486) & Quick Menu
+            // 1. Menu-bar .accessory & Compact Apple-Native Frosted MenuPopoverView (400x504) & Quick Menu
             try checkTest(NSApp.activationPolicy() == .accessory, "Expected .accessory activation policy")
             try checkTest(status?.button?.image?.isTemplate == true, "Expected template status bar image")
-            try checkTest(popover.contentSize == NSSize(width: 376, height: 486), "Expected compact 376x486 popover")
+            try checkTest(popover.contentSize == NSSize(width: 400, height: 504), "Expected compact 400x504 popover")
             state.permissions()
 
             let quickMenuTitles = buildQuickMenu().items.map(\.title).filter { !$0.isEmpty }
@@ -976,7 +980,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             cancelLauncher()
             try? await Task.sleep(for: .milliseconds(120))
             try checkTest(!launcher.isVisible, "Launcher did not close")
-            logTest("[1/4] Commercial CoLink-Style MenuPopoverView (376x486) & QuickMenu OK")
+            logTest("[1/4] Apple-Native Frosted MenuPopoverView (400x504) & QuickMenu OK")
 
             // 2. CapsuleVisibilityController Local Screen-Sharing Auto-Hide & WebRTC User-Visible Capsule
             screenSharingMonitor?.stop()

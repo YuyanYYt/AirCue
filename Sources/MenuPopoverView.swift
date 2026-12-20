@@ -39,10 +39,23 @@ enum VoiceChannelChoice: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .webrtcRealtime: return "WebRTC 实时流"
-        case .bailianASR: return "百炼流式 ASR"
-        case .doubaoASR: return "豆包流式 2.0"
-        case .macSystem: return "本机免密钥"
+        case .webrtcRealtime: return "WebRTC 实时"
+        case .bailianASR: return "百炼流式"
+        case .doubaoASR: return "豆包 2.0"
+        case .macSystem: return "本机听写"
+        }
+    }
+
+    var guideText: String {
+        switch self {
+        case .webrtcRealtime:
+            return "全双工边说边做（需支持 WebRTC Realtime 的接口与模型，可配置独立密钥）。"
+        case .bailianASR:
+            return "阿里云百炼流式语音识别（无需主模型支持 Realtime，可配置独立密钥）。"
+        case .doubaoASR:
+            return "火山引擎豆包流式语音识别 2.0（填入火山 Ark API Key 即可使用）。"
+        case .macSystem:
+            return "macOS 原生设备端中文听写，免密钥开箱即用。"
         }
     }
 }
@@ -54,8 +67,8 @@ enum ConfigChannelTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .brain: return "① 视觉与思考主模型"
-        case .speech: return "② 独立语音输入通道"
+        case .brain: return "主视觉模型"
+        case .speech: return "独立语音通道"
         }
     }
 }
@@ -120,7 +133,7 @@ final class ModelConfigViewModel: ObservableObject {
                     form.bailianSpeechEndpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
                 }
                 if form.speechModel.trimmed.isEmpty {
-                    form.speechModel = "qwen3.5-omni-plus-realtime"
+                    form.speechModel = "qwen3.8-omni-flash-realtime"
                 }
             case .bailianASR:
                 form.useWebRTCSpeechChannel = false
@@ -154,12 +167,44 @@ final class ModelConfigViewModel: ObservableObject {
     }
 }
 
-private enum CoLinkPalette {
-    static let mint = Color(rgb: 0x64DFD0)
-    static let mintDeep = Color(rgb: 0x4CC9BA)
-    static let cardFill = Color.adaptive(0xE4E7EC, 0x1F2227, lightAlpha: 0.78, darkAlpha: 0.78)
-    static let innerPill = Color.adaptive(0xD6DAE2, 0x2C3037, lightAlpha: 0.85, darkAlpha: 0.85)
-    static let segmentTrack = Color.adaptive(0xDADDE4, 0x2B2E35, lightAlpha: 0.88, darkAlpha: 0.88)
+private enum WorkbenchSection: String, CaseIterable, Identifiable {
+    case home
+    case models
+    case permissions
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .home: return "控制台"
+        case .models: return "模型"
+        case .permissions: return "权限"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .home: return "sparkles"
+        case .models: return "slider.horizontal.3"
+        case .permissions: return "lock.shield"
+        }
+    }
+
+    init(page: Page) {
+        switch page {
+        case .access: self = .permissions
+        case .settings: self = .models
+        default: self = .home
+        }
+    }
+
+    var page: Page {
+        switch self {
+        case .home: return .home
+        case .models: return .settings
+        case .permissions: return .access
+        }
+    }
 }
 
 struct MenuPopoverView: View {
@@ -167,8 +212,23 @@ struct MenuPopoverView: View {
     @StateObject private var modelConfigVM = ModelConfigViewModel()
     @ViewState private var selectedTab: PopoverTab = .modelConfig
 
-    private var isHome: Bool {
-        state.page == .home
+    private var activeSection: WorkbenchSection {
+        WorkbenchSection(page: state.page)
+    }
+
+    private func selectSection(_ section: WorkbenchSection) {
+        switch section {
+        case .home:
+            state.page = .home
+            state.refreshApps()
+        case .models:
+            selectedTab = .modelConfig
+            state.page = .settings
+        case .permissions:
+            selectedTab = .permissions
+            state.page = .access
+            state.permissions()
+        }
     }
 
     var body: some View {
@@ -179,119 +239,158 @@ struct MenuPopoverView: View {
                 reduceTransparency: state.reduceTransparency
             )
 
-            if isHome {
-                CoLinkHomeView(
-                    state: state,
-                    onOpenSettings: {
-                        selectedTab = .modelConfig
-                        state.page = .settings
-                    },
-                    onOpenPermissions: {
-                        selectedTab = .permissions
-                        state.page = .access
-                        state.permissions()
+            VStack(spacing: 0) {
+                // Clean Apple-native Header
+                HStack(spacing: 9) {
+                    Button {
+                        selectSection(.home)
+                    } label: {
+                        HStack(spacing: 7) {
+                            AirCueMark(size: 23)
+                            Text("AirCue")
+                                .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                        }
+                        .contentShape(Rectangle())
                     }
-                )
-            } else {
-                VStack(spacing: 0) {
-                    // Subpage Navigation Header
-                    HStack(spacing: 8) {
+                    .buttonStyle(.plain)
+
+                    if state.listening || state.busy {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.accentBlue)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(state.busy ? "执行中" : "聆听中")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.accentBlue)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.lightSea, in: Capsule())
+                    }
+
+                    Spacer()
+
+                    if state.busy || state.listening {
                         Button {
-                            state.page = .home
+                            state.stop()
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                Text("主面板")
-                                    .font(.system(size: 12.5, weight: .medium))
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "stop.fill").font(.system(size: 8.5))
+                                Text("停止").font(.system(size: 11, weight: .semibold))
                             }
-                            .foregroundStyle(Color.ink)
-                            .padding(.horizontal, 9)
-                            .frame(height: 27)
-                            .background(CoLinkPalette.innerPill, in: Capsule())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8.5)
+                            .frame(height: 24)
+                            .background(Color.red.opacity(0.88), in: Capsule())
                         }
                         .buttonStyle(.plain)
-
-                        Spacer()
-
-                        // 2-Tab Pill Switcher (ModelConfig | Permissions)
-                        HStack(spacing: 3) {
-                            ForEach(PopoverTab.allCases) { tab in
-                                let active = selectedTab == tab
-                                Button {
-                                    selectedTab = tab
-                                    state.page = tab.sessionPage
-                                    if tab == .permissions { state.permissions() }
-                                } label: {
-                                    Text(tab.title)
-                                        .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                                        .foregroundStyle(active ? Color(rgb: 0x0E1517) : Color.quiet)
-                                        .padding(.horizontal, 11)
-                                        .frame(height: 25)
-                                        .background(
-                                            Group {
-                                                if active {
-                                                    Capsule().fill(CoLinkPalette.mint)
-                                                }
-                                            }
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
+                    } else {
+                        Button {
+                            state.toggleComposer?()
+                        } label: {
+                            Image(systemName: "command")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.quiet)
+                                .frame(width: 25, height: 25)
+                                .background(Color.tile, in: Circle())
+                                .overlay(Circle().stroke(Color.rule, lineWidth: 0.7))
                         }
-                        .padding(2.5)
-                        .background(CoLinkPalette.segmentTrack, in: Capsule())
+                        .buttonStyle(.plain)
+                        .help("呼出悬浮指令条 (\(state.keys.showLabel))")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 13)
-                    .padding(.bottom, 9)
-
-                    if !state.flash.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.orange)
-                            Text(state.flash)
-                                .font(.system(size: 11))
-                                .lineLimit(2)
-                            Spacer()
-                            Button { state.flash = "" } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(Color.quiet)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 6)
-                    }
-
-                    Group {
-                        switch selectedTab {
-                        case .modelConfig:
-                            ModelConfigView(state: state, viewModel: modelConfigVM)
-                        case .permissions:
-                            PermissionGuideView(state: state)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 13)
+                .padding(.bottom, 9)
+
+                // Restrained Classic 3-Segment Frosted Navigation Bar
+                HStack(spacing: 4) {
+                    ForEach(WorkbenchSection.allCases) { item in
+                        let selected = activeSection == item
+                        Button {
+                            selectSection(item)
+                        } label: {
+                            HStack(spacing: 4.5) {
+                                Image(systemName: item.icon)
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(item.title)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            }
+                            .foregroundStyle(selected ? Color.accentBlue : Color.quiet)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 27)
+                            .background(selected ? Color.tile : Color.clear, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                                    .stroke(selected ? Color.rule : Color.clear, lineWidth: 0.7)
+                            )
+                            .overlay(alignment: .topTrailing) {
+                                if item == .permissions && (!state.ready || !state.voiceReady) {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 5, height: 5)
+                                        .padding(4)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(Color.pane, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.rule, lineWidth: 0.7))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+
+                if !state.flash.isEmpty {
+                    HStack(spacing: 7) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.orange)
+                        Text(state.flash)
+                            .font(.system(size: 11.5))
+                            .lineLimit(2)
+                        Spacer()
+                        Button { state.flash = "" } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.quiet)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.orange.opacity(0.11), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous).stroke(Color.orange.opacity(0.24), lineWidth: 0.7))
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                }
+
+                Group {
+                    switch activeSection {
+                    case .home:
+                        ClassicConsoleView(
+                            state: state,
+                            onOpenModels: { selectSection(.models) },
+                            onOpenPermissions: { selectSection(.permissions) }
+                        )
+                    case .models:
+                        ModelConfigView(state: state, viewModel: modelConfigVM)
+                    case .permissions:
+                        PermissionGuideView(state: state)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 376, height: 486)
+        .frame(width: 400, height: 504)
         .foregroundStyle(Color.ink)
-        .tint(CoLinkPalette.mintDeep)
+        .tint(Color.accentBlue)
         .onAppear {
-            selectedTab = PopoverTab(page: state.page)
             modelConfigVM.loadIfNeeded(from: state)
+            selectedTab = PopoverTab(page: state.page)
             state.permissions()
-        }
-        .onDisappear {
-            modelConfigVM.apiKeyInput = ""
-            modelConfigVM.speechKeyInput = ""
         }
         .onChange(of: state.page) { _, nextPage in
             let mapped = PopoverTab(page: nextPage)
@@ -302,429 +401,383 @@ struct MenuPopoverView: View {
     }
 }
 
-// MARK: - CoLink-Inspired Commercial Main Dashboard
+// MARK: - Classic Apple-Native Console View (Restored & Refined from Pre-Decompile UI)
 
-private struct CoLinkHomeView: View {
+private struct ClassicConsoleView: View {
     @ObservedObject var state: Session
-    let onOpenSettings: () -> Void
+    let onOpenModels: () -> Void
     let onOpenPermissions: () -> Void
+    @FocusState private var typing: Bool
 
-    private enum OperatingMode: String, CaseIterable, Identifiable {
-        case autoControl = "自动操控"
-        case guideOnly = "引导只标"
-        case deepThink = "深度思考"
-        var id: String { rawValue }
-    }
-
-    private var currentOperatingMode: OperatingMode {
-        if state.prefs.guideMode { return .guideOnly }
-        if state.prefs.effectiveThinking != .off && state.prefs.effectiveThinking != .providerDefault {
-            return .deepThink
-        }
-        return .autoControl
-    }
-
-    private var isRunning: Bool {
-        state.listening || state.busy
-    }
-
-    private var statusTitle: String {
+    private var headlineText: String {
         if state.busy {
-            let tag = state.capsuleIntentTag.trimmed
-            return tag.isEmpty ? "思考执行中" : tag
+            return state.currentApp.isEmpty ? state.phase.title : "\(state.phase.title) · \(state.currentApp)"
         }
         if state.listening {
             return "正在聆听"
         }
-        return "已待机"
+        return state.prefs.guideMode ? "引导模式 · 只标不点" : "点一下，开始说话"
     }
 
-    private var primaryBrainTitle: String {
-        let m = state.prefs.model.trimmed
-        return m.isEmpty ? "未配置视觉主模型" : m
-    }
-
-    private var primaryBrainSubtitle: String {
-        "\(state.prefs.apiProtocol.shortTitle) · \(state.configuredHost)"
-    }
-
-    private var speechSummaryTitle: String {
-        if state.prefs.usesWebRTCVoiceSession {
-            return "WebRTC · \(state.prefs.effectiveWebRTCModel)"
+    private var subheadlineText: String {
+        if state.listening && !state.heard.trimmed.isEmpty {
+            return state.heard.trimmed
         }
-        return state.prefs.recognition.label
+        if !state.bubbleReply.trimmed.isEmpty {
+            return state.bubbleReply.trimmed
+        }
+        if !state.result.trimmed.isEmpty {
+            return state.result.trimmed
+        }
+        return "支持边说边执行、多步桌面操作与实时对话"
+    }
+
+    private var voiceSummary: String {
+        if state.prefs.usesWebRTCVoiceSession { return "WebRTC 实时语音" }
+        switch state.prefs.recognition {
+        case .qwen, .fun: return "百炼流式语音"
+        case .ark: return "豆包流式 2.0"
+        case .system: return "本机中文听写"
+        }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            // 1. Top Brand Header (CoLink layout)
-            HStack(spacing: 12) {
-                AirCueMark(size: 42)
+        VStack(spacing: 0) {
+            Spacer(minLength: 12)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("AirCue")
-                        .font(.system(size: 18.5, weight: .bold, design: .rounded))
-                    Text("桌面级智能语音操控")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.quiet)
+            VoiceOrb(state: state, voice: state.voice)
+
+            Text(headlineText)
+                .font(.system(size: 18.5, weight: .semibold, design: .rounded))
+                .padding(.top, 14)
+
+            Text(subheadlineText)
+                .font(.system(size: 12.5))
+                .foregroundStyle((state.listening && !state.heard.trimmed.isEmpty) ? Color.accentBlue : Color.quiet)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(minHeight: 34)
+                .padding(.horizontal, 20)
+                .padding(.top, 4)
+
+            // Frosted Desktop Command Input Bar
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.accentBlue)
+                    .padding(.leading, 4)
+
+                TextField(
+                    state.busy ? "输入补充或纠偏指令，回车切换…" : "输入桌面指令或问题，回车执行…",
+                    text: $state.instruction
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .focused($typing)
+                .onSubmit { submit() }
+
+                if !state.instruction.isEmpty {
+                    Button { state.instruction = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Color.quiet)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button { submit() } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                        .foregroundStyle(state.instruction.trimmed.isEmpty ? Color.quiet : Color.white)
+                        .background(state.instruction.trimmed.isEmpty ? Color.pane : Color.accentBlue, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(state.instruction.trimmed.isEmpty)
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 7)
+            .frame(height: 44)
+            .background(Color.tile, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(typing ? Color.accentBlue.opacity(0.60) : Color.rule, lineWidth: 0.9)
+            )
+            .shadow(color: .black.opacity(0.05), radius: 8, y: 2)
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+
+            // Subtle Quick Toggles & Shortcut Hints
+            HStack(spacing: 8) {
+                Button {
+                    state.toggleGuideMode()
+                } label: {
+                    HStack(spacing: 4.5) {
+                        Image(systemName: state.prefs.guideMode ? "highlighter" : "hand.point.up.left")
+                            .font(.system(size: 11))
+                        Text(state.prefs.guideMode ? "引导模式：开" : "引导模式：关")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(state.prefs.guideMode ? Color.accentBlue : Color.ink)
+                    .padding(.horizontal, 10)
+                    .frame(height: 27)
+                    .background(state.prefs.guideMode ? Color.lightSea : Color.tile, in: Capsule())
+                    .overlay(
+                        Capsule().stroke(state.prefs.guideMode ? Color.accentBlue.opacity(0.32) : Color.rule, lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if !state.annotations.isEmpty {
+                    Button {
+                        state.clearAnnotations()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "eraser").font(.system(size: 10.5))
+                            Text("清标注").font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 9)
+                        .frame(height: 27)
+                        .background(Color.tile, in: Capsule())
+                        .overlay(Capsule().stroke(Color.rule, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 Spacer()
 
-                Button(action: onOpenPermissions) {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 15.5, weight: .medium))
-                            .foregroundStyle(Color.quiet)
-                            .frame(width: 28, height: 28)
-                        if state.accessCount < 4 {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 6.5, height: 6.5)
-                                .offset(x: 1, y: 1)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .help("系统权限引导 (\(state.accessCount)/4)")
-
-                Button(action: onOpenSettings) {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 16, weight: .medium))
+                HStack(spacing: 5) {
+                    Text("语音")
+                        .font(.system(size: 11))
                         .foregroundStyle(Color.quiet)
-                        .frame(width: 28, height: 28)
+                    KeyHint(title: state.keys.voiceLabel)
                 }
-                .buttonStyle(.plain)
-                .help("模式与双 API 配置")
             }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
 
-            // 2. Large Commercial Status Headline
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(isRunning ? CoLinkPalette.mint : Color.ink.opacity(0.85))
-                    .frame(width: 8.5, height: 8.5)
-                Text(statusTitle)
-                    .font(.system(size: 22, weight: .bold))
-                    .lineLimit(1)
-            }
-            .padding(.top, 2)
-
-            // 3. Smoked-Glass Dual-Engine Summary Card
-            VStack(alignment: .leading, spacing: 11) {
-                Text("双通道模型引擎")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.quiet)
-
-                HStack(spacing: 11) {
-                    Image(systemName: "cpu.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(CoLinkPalette.mint)
-                        .frame(width: 30)
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(primaryBrainTitle)
-                            .font(.system(size: 13.5, weight: .bold, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text("思考与视觉：\(primaryBrainSubtitle)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color.quiet)
-                            .lineLimit(1)
+            if !state.ready || !state.voiceReady || !state.configured {
+                Button {
+                    if !state.configured {
+                        onOpenModels()
+                    } else {
+                        onOpenPermissions()
                     }
-                    Spacer(minLength: 0)
-                }
-
-                HStack(spacing: 11) {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(CoLinkPalette.mint)
-                        .frame(width: 30)
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(speechSummaryTitle)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(state.voiceReady ? "语音与回声隔离已就绪" : "点击下方检查语音密钥或权限")
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: !state.configured ? "key.fill" : "lock.open.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(Color.quiet)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-
-                Button(action: onOpenSettings) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "key.horizontal")
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text("配置模式与双通道 API")
-                            .font(.system(size: 12.5, weight: .medium))
+                        Text(!state.configured ? "点击配置模型与 API 密钥" : "点击完成系统权限授权")
+                            .font(.system(size: 11.5, weight: .medium))
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.quiet)
+                            .font(.system(size: 10, weight: .semibold))
                     }
-                    .foregroundStyle(Color.ink)
+                    .foregroundStyle(Color.accentBlue)
                     .padding(.horizontal, 12)
-                    .frame(height: 36)
-                    .background(CoLinkPalette.innerPill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .frame(height: 30)
+                    .background(Color.lightSea, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.accentBlue.opacity(0.25), lineWidth: 0.7))
                 }
                 .buttonStyle(.plain)
-
-                Button(action: onOpenPermissions) {
-                    HStack(spacing: 6) {
-                        Image(systemName: state.accessCount == 4 ? "checkmark.seal.fill" : "exclamationmark.shield")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("系统权限状态（\(state.accessCount)/4 已授权）")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(CoLinkPalette.mint)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 1)
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
             }
-            .padding(15)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(CoLinkPalette.cardFill, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
 
-            // 4. 3-Segment Commercial Mode Pill (CoLink style)
-            HStack(spacing: 4) {
-                ForEach(OperatingMode.allCases) { mode in
-                    let active = currentOperatingMode == mode
-                    Button {
-                        applyOperatingMode(mode)
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? Color(rgb: 0x0E1517) : Color.quiet)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 32)
-                            .background(
-                                Group {
-                                    if active {
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .fill(CoLinkPalette.mint.opacity(0.88))
-                                    }
-                                }
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(3.5)
-            .background(CoLinkPalette.segmentTrack, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Spacer(minLength: 10)
 
-            // 5. Dual Big Primary Action Buttons (▶ 启动 | ⏻ 关闭)
-            HStack(spacing: 12) {
+            Divider()
+                .padding(.horizontal, 16)
+
+            // Clean Footer Status Bar
+            HStack(spacing: 6) {
                 Button {
-                    if !state.listening {
-                        state.startVoice(global: true)
-                    } else {
-                        state.onHideMain?()
-                        state.onHUD?()
-                    }
+                    onOpenModels()
                 } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: state.listening ? "waveform" : "play.fill")
-                            .font(.system(size: 13, weight: .bold))
-                        Text(state.listening ? "运行中" : "启动")
-                            .font(.system(size: 14, weight: .bold))
+                    HStack(spacing: 5.5) {
+                        Circle()
+                            .fill(state.configured ? Color.accentBlue : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text(state.prefs.model.isEmpty ? "未选择模型" : state.prefs.model)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text("·")
+                            .foregroundStyle(Color.quiet)
+                        Text(voiceSummary)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.quiet)
+                            .lineLimit(1)
                     }
-                    .foregroundStyle(Color(rgb: 0x0B1214))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                    .background(CoLinkPalette.mint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("点击切换主模型与语音通道")
+
+                Spacer()
 
                 Button {
-                    state.stop()
+                    NSApplication.shared.terminate(nil)
                 } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: "power")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text("关闭")
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    .foregroundStyle(isRunning ? Color.ink : Color.quiet.opacity(0.65))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                    .background(CoLinkPalette.segmentTrack, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(!isRunning)
-            }
-
-            Spacer(minLength: 0)
-
-            // 6. Clean Commercial Footer
-            VStack(spacing: 9) {
-                Divider().opacity(0.55)
-                HStack {
-                    Button {
-                        state.onHideMain?()
-                        state.toggleComposer?()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.right")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("文字指令 (⌥Space)")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
+                    Text("退出")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Color.quiet)
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Button("退出应用") {
-                        NSApp.terminate(nil)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.quiet)
                 }
+                .buttonStyle(.plain)
             }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 18)
-        .padding(.bottom, 14)
     }
 
-    private func applyOperatingMode(_ mode: OperatingMode) {
-        if state.busy || state.listening {
-            if mode == .guideOnly {
-                state.toggleGuideMode(true)
-            } else if state.prefs.guideMode {
-                state.toggleGuideMode(false)
-            }
-            return
+    private func submit() {
+        let text = state.instruction.trimmed
+        guard !text.isEmpty else { return }
+        typing = false
+        if state.busy || state.pending != nil {
+            state.instruction = ""
+            state.steerFromLauncher(text)
+        } else {
+            state.start()
         }
-        var next = state.prefs
-        switch mode {
-        case .autoControl:
-            next.guideMode = false
-            next.activeProvider.thinking = .off
-        case .guideOnly:
-            next.guideMode = true
-        case .deepThink:
-            next.guideMode = false
-            next.activeProvider.thinking = .on
-        }
-        try? state.save(next, key: "")
     }
 }
 
-// MARK: - Dual-API Model Configuration & Mode Guide
+// MARK: - Dual Independent API Model & Speech Configuration View
 
 struct ModelConfigView: View {
     @ObservedObject var state: Session
     @ObservedObject var viewModel: ModelConfigViewModel
 
-    private var activeBrainHasKey: Bool {
+    private var activeHasKey: Bool {
         _ = viewModel.keyRefreshToken
         return Vault.configured(viewModel.form.activeEndpoint)
     }
 
     private var activeSpeechEndpoint: String {
         switch viewModel.voiceChoice {
-        case .webrtcRealtime:
-            return viewModel.form.effectiveWebRTCEndpoint
-        case .bailianASR:
-            return viewModel.form.endpoint
         case .doubaoASR:
             return ArkSpeech.planURL
+        case .webrtcRealtime, .bailianASR:
+            let ep = viewModel.form.bailianSpeechEndpoint.trimmed
+            return ep.isEmpty ? viewModel.form.activeEndpoint : ep
         case .macSystem:
             return ""
         }
     }
 
-    private var activeSpeechHasKey: Bool {
+    private var speechHasDedicatedKey: Bool {
         _ = viewModel.keyRefreshToken
-        if viewModel.voiceChoice == .macSystem { return true }
-        return Vault.speechConfigured(activeSpeechEndpoint)
+        let ep = activeSpeechEndpoint
+        guard !ep.isEmpty else { return true }
+        return Vault.hasDedicatedSpeechKey(ep)
     }
 
-    private var filteredModels: [DiscoveredModel] {
-        ModelCatalogClient.filter(viewModel.modelQuery, capability: viewModel.capabilityFilter, in: viewModel.discoveredModels)
+    private var speechHasEffectiveKey: Bool {
+        _ = viewModel.keyRefreshToken
+        let ep = activeSpeechEndpoint
+        guard !ep.isEmpty else { return true }
+        return Vault.speechConfigured(ep)
     }
 
-    private var speechImportCandidates: [DiscoveredModel] {
-        let source = viewModel.discoveredSpeechModels.isEmpty ? viewModel.discoveredModels : viewModel.discoveredSpeechModels
-        return source.filter { $0.capability == .realtime || $0.isSpeechModel }
+    private var filteredBrainModels: [DiscoveredModel] {
+        let q = viewModel.modelQuery.trimmed.lowercased()
+        return viewModel.discoveredModels.filter { m in
+            let matchesCap: Bool = {
+                switch viewModel.capabilityFilter {
+                case .all: return true
+                case .visionCapable, .vision: return m.capability == .vision || m.capability == .realtime
+                case .realtime: return m.capability == .realtime
+                case .general: return m.capability == .general
+                case .textOnly: return m.capability == .textOnly
+                }
+            }()
+            let matchesQuery = q.isEmpty || m.id.lowercased().contains(q)
+            return matchesCap && matchesQuery
+        }
+    }
+
+    private var protocolGuideText: String {
+        switch viewModel.form.activeProvider.apiProtocol {
+        case .webrtc:
+            return "WebRTC 全双工音视频直连（边说边做）；下方「定位模型」负责高精度视觉坐标点击。"
+        case .realtime:
+            return "WebSocket 长连接实时多模态流，适合支持 Realtime 接口的视觉/全模态模型。"
+        case .chat:
+            return "通用 Chat 图文多模态接口（无需 Realtime 模型），语音由「独立语音通道」负责。"
+        case .responses:
+            return "Responses 多模态接口（无需 Realtime 模型），语音由「独立语音通道」负责。"
+        }
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            // Sub-channel switcher: Brain vs Independent Speech
+            Picker("", selection: $viewModel.channelTab) {
+                ForEach(ConfigChannelTab.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    protocolGuideCard
-
-                    // Sub-channel switcher: ① 视觉与思考主模型 | ② 独立语音输入通道
-                    HStack(spacing: 4) {
-                        ForEach(ConfigChannelTab.allCases) { tab in
-                            let active = viewModel.channelTab == tab
-                            Button {
-                                viewModel.channelTab = tab
-                            } label: {
-                                Text(tab.title)
-                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                                    .foregroundStyle(active ? Color(rgb: 0x0E1517) : Color.quiet)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 28)
-                                    .background(
-                                        Group {
-                                            if active {
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .fill(CoLinkPalette.mint)
-                                            }
-                                        }
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(3)
-                    .background(CoLinkPalette.segmentTrack, in: RoundedRectangle(cornerRadius: 10.5, style: .continuous))
-
+                VStack(alignment: .leading, spacing: 11) {
                     if viewModel.channelTab == .brain {
-                        brainAPICard
+                        brainProviderCard
+                        brainModelCard
                     } else {
-                        speechAPICard
+                        speechChannelCard
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 10)
+                .padding(.bottom, 12)
             }
 
-            Divider().opacity(0.55)
+            Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                if let banner = activeStatusBanner {
-                    Text(banner.text)
+            // Sticky Save Bar
+            HStack(spacing: 8) {
+                if state.busy || state.listening {
+                    Text("请先停止当前任务后再保存")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(1)
+                } else if let fb = viewModel.feedback {
+                    Text(fb.text)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(banner.isPositive ? CoLinkPalette.mint : Color.orange)
-                        .lineLimit(2)
-                        .textSelection(.enabled)
+                        .foregroundStyle(fb.isPositive ? Color.accentBlue : Color.orange)
+                        .lineLimit(1)
+                } else if !state.notice.isEmpty {
+                    Text(state.notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
+                } else {
+                    Text("密钥仅保存在本机 0600 文件，不弹钥匙串")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
                 }
 
-                HStack(spacing: 8) {
-                    Button(state.testing ? "检测中…" : "测试定位连接") {
-                        viewModel.feedback = nil
-                        state.notice = ""
-                        state.test(viewModel.form, key: viewModel.apiKeyInput)
-                    }
-                    .buttonStyle(Soft(emphasis: true))
-                    .disabled(state.testing)
+                Spacer()
 
-                    Spacer()
-
-                    Button("保存配置") {
-                        saveAllConfiguration()
-                    }
-                    .buttonStyle(Filled(color: CoLinkPalette.mintDeep, small: true))
-                    .disabled(state.busy || state.listening)
+                Button("还原") {
+                    viewModel.syncSavedForm(from: state)
+                    viewModel.feedback = nil
+                    state.notice = ""
                 }
+                .buttonStyle(Soft())
+                .disabled(state.busy || state.listening)
+
+                Button("保存设置") {
+                    saveAllConfiguration()
+                }
+                .buttonStyle(Filled(small: true))
+                .disabled(state.busy || state.listening)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 9)
@@ -734,514 +787,446 @@ struct ModelConfigView: View {
         }
     }
 
-    // Dynamic Mode & API Requirement Guide Card
-    private var protocolGuideCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 4) {
-                ForEach(APIProtocol.allCases) { proto in
-                    let active = viewModel.form.activeProvider.apiProtocol == proto
+    // MARK: - Brain Provider Card
+
+    private var brainProviderCard: some View {
+        Card(10) {
+            HStack {
+                Label("主模型接口", systemImage: "cpu")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                statusBadge(
+                    ready: activeHasKey,
+                    readyText: Endpoint.isLocal(viewModel.form.activeEndpoint) ? "本地免密钥" : "密钥已就绪",
+                    missingText: "未保存密钥"
+                )
+            }
+
+            HStack(spacing: 6) {
+                Picker("预设", selection: Binding(
+                    get: { viewModel.form.activeProviderID },
+                    set: { nextID in
+                        viewModel.form.activeProviderID = nextID
+                        viewModel.apiKeyInput = ""
+                        viewModel.discoveredModels = []
+                        viewModel.catalogStatus = ""
+                        viewModel.feedback = nil
+                        state.notice = ""
+                    }
+                )) {
+                    ForEach(viewModel.form.providers) { preset in
+                        Text("\(preset.name) · \(preset.apiProtocol.shortTitle)").tag(preset.id)
+                    }
+                }
+                .labelsHidden()
+
+                Button {
+                    viewModel.isAddingCustom.toggle()
+                } label: {
+                    Image(systemName: viewModel.isAddingCustom ? "minus" : "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(Soft())
+                .help("新增自定义接口")
+
+                if !viewModel.form.activeProvider.builtIn && viewModel.form.providers.count > 1 {
                     Button {
+                        deleteActiveProvider()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(Soft())
+                    .help("删除当前自定义预设")
+                }
+            }
+
+            if viewModel.isAddingCustom {
+                VStack(spacing: 7) {
+                    TextField("自定义名称（如：百炼 / DeepSeek）", text: $viewModel.customName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    HStack(spacing: 6) {
+                        TextField("https://api.example.com/v1", text: $viewModel.customURL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                        Button("添加") { addCustomProvider() }
+                            .buttonStyle(Soft(emphasis: true))
+                    }
+                }
+                .padding(9)
+                .background(Color.pane, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            labeledField("接口地址") {
+                TextField("https://.../v1", text: Binding(
+                    get: { viewModel.form.activeProvider.baseURL },
+                    set: { nextURL in
+                        var p = viewModel.form.activeProvider
+                        p.baseURL = nextURL
+                        viewModel.form.activeProvider = p
+                        viewModel.feedback = nil
+                    }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
+            }
+
+            labeledField("API 密钥") {
+                HStack(spacing: 6) {
+                    SecureField(
+                        activeHasKey ? "已保存在本机，留空不修改" : "粘贴主模型 API Key",
+                        text: $viewModel.apiKeyInput
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5))
+
+                    if !viewModel.apiKeyInput.trimmed.isEmpty {
+                        Button("暂存") { saveBrainKeyOnly() }
+                            .buttonStyle(Soft(emphasis: true))
+                    } else if activeHasKey && !Endpoint.isLocal(viewModel.form.activeEndpoint) {
+                        Button("清除") {
+                            state.clearKey(for: viewModel.form.activeEndpoint)
+                            viewModel.apiKeyInput = ""
+                            viewModel.keyRefreshToken += 1
+                            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除主模型密钥", isPositive: true)
+                        }
+                        .buttonStyle(Soft())
+                    }
+                }
+            }
+
+            labeledField("传输协议") {
+                Picker("协议", selection: Binding(
+                    get: { viewModel.form.activeProvider.apiProtocol },
+                    set: { proto in
                         var p = viewModel.form.activeProvider
                         p.apiProtocol = proto
                         if proto.isRealtimeProtocol { p.useToolCalls = true }
                         viewModel.form.activeProvider = p
-                        if proto == .webrtc {
-                            viewModel.form.useWebRTCSpeechChannel = false
-                        }
-                        viewModel.feedback = nil
-                        state.notice = ""
-                    } label: {
-                        Text(proto.shortTitle)
-                            .font(.system(size: 11, weight: active ? .bold : .medium))
-                            .foregroundStyle(active ? Color(rgb: 0x0E1517) : Color.ink)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 25)
-                            .background(
-                                Group {
-                                    if active {
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(CoLinkPalette.mint)
-                                    }
-                                }
-                            )
                     }
-                    .buttonStyle(.plain)
+                )) {
+                    ForEach(APIProtocol.allCases) { proto in
+                        Text(proto.shortTitle).tag(proto)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
-            .padding(3)
-            .background(CoLinkPalette.segmentTrack, in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 2.5) {
-                Text(modeGuideTitle)
-                    .font(.system(size: 11.5, weight: .bold))
-                    .foregroundStyle(CoLinkPalette.mint)
-                Text(modeGuideDetail)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Color.quiet)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 3)
-        }
-        .padding(10)
-        .background(CoLinkPalette.cardFill, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-    }
-
-    private var modeGuideTitle: String {
-        switch viewModel.form.activeProvider.apiProtocol {
-        case .webrtc:
-            return "WebRTC 实时双工模式 · 可配 1 个或 2 个 API"
-        case .realtime:
-            return "WS 长连接实时流 · 持久连接免重复握手"
-        case .responses:
-            return "Responses 高清推理 · 主模型无需语音实时模型"
-        case .chat:
-            return "Chat 通用多模态 · 支持任意视觉主脑 + 独立语音 API"
+            Text(protocolGuideText)
+                .font(.system(size: 11))
+                .foregroundStyle(Color.quiet)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private var modeGuideDetail: String {
-        switch viewModel.form.activeProvider.apiProtocol {
-        case .webrtc:
-            return "主模型需选带 [可导入·实时音视频流] 标记的 *-realtime 模型（1个API全包）；建议在「备选/精定位模型」填高智商视觉模型（如 qwen3.5-omni-plus 或 qwen4-max）兼顾极速收音与精准思考。"
-        case .realtime:
-            return "适用代理/内网限制 UDP 时替代 WebRTC，通过单条 wss 长连接持续推画面帧。主模型需选 *-realtime；语音输入可在右侧「② 独立语音通道」任选本机听写或豆包/百炼流式 ASR。"
-        case .responses:
-            return "面向 OpenAI / 火山方舟 / 高清推理模型，不需要实时音视频流模型。仅打字或用本机听写只需 1 个 API；若用云端流式语音或独立 WebRTC 收音，在「② 独立语音通道」填第 2 个 API。"
-        case .chat:
-            return "最灵活的双 API 组合：在「① 主模型」配高智力视觉模型（如 qwen4-max、qwen3.5-omni-plus、豆包 2.1 Pro），在「② 独立语音通道」单独配另一家的语音 API（或用本机听写免第 2 个 Key）。"
-        }
-    }
+    // MARK: - Brain Model & Discovery Card
 
-    // Channel 1: Vision & Thinking Main Brain API Card
-    private var brainAPICard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+    private var brainModelCard: some View {
+        Card(10) {
             HStack {
-                Text("主模型服务商与密钥")
-                    .font(.system(size: 12, weight: .bold))
+                Label("模型选择与获取", systemImage: "sparkles.rectangle.stack")
+                    .font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Button(viewModel.isAddingCustom ? "收起" : "+ 自定义") {
-                    viewModel.isAddingCustom.toggle()
-                    if viewModel.isAddingCustom {
-                        viewModel.customName = ""
-                        viewModel.customURL = "https://api.openai.com/v1"
-                    }
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(CoLinkPalette.mint)
-
-                if !viewModel.form.activeProvider.builtIn && viewModel.form.providers.count > 1 {
-                    Button("删除") { deleteActiveProvider() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.red)
-                }
-            }
-
-            Picker("", selection: Binding(
-                get: { viewModel.form.activeProviderID },
-                set: { nextID in
-                    viewModel.form.activeProviderID = nextID
-                    viewModel.apiKeyInput = ""
-                    viewModel.feedback = nil
-                    viewModel.discoveredModels = []
-                    viewModel.catalogStatus = ""
-                    state.notice = ""
-                    viewModel.keyRefreshToken += 1
-                }
-            )) {
-                ForEach(viewModel.form.providers) { preset in
-                    Text("\(preset.name) (\(preset.apiProtocol.shortTitle))").tag(preset.id)
-                }
-            }
-            .labelsHidden()
-
-            if viewModel.isAddingCustom {
-                VStack(alignment: .leading, spacing: 6) {
-                    RecessedFieldShell {
-                        TextField("名称（如 火山豆包 Pro / 百炼）", text: $viewModel.customName)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11.5))
-                    }
-                    RecessedFieldShell {
-                        TextField("Base URL（如 https://.../v1）", text: $viewModel.customURL)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11, design: .monospaced))
-                    }
-                    HStack {
-                        Button("取消") { viewModel.isAddingCustom = false }.buttonStyle(Soft())
-                        Spacer()
-                        Button("添加") { addCustomProvider() }.buttonStyle(Filled(color: CoLinkPalette.mintDeep, small: true))
-                    }
-                }
-                .padding(8)
-                .background(CoLinkPalette.innerPill.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-
-            labeledField("Base URL") {
-                TextField("https://.../v1", text: Binding(
-                    get: { viewModel.form.activeProvider.baseURL },
-                    set: {
-                        var p = viewModel.form.activeProvider
-                        p.baseURL = $0
-                        viewModel.form.activeProvider = p
-                        viewModel.feedback = nil
-                        state.notice = ""
-                        viewModel.keyRefreshToken += 1
-                    }
-                ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 11, design: .monospaced))
-            }
-
-            labeledField("API Key") {
-                HStack(spacing: 6) {
-                    SecureField(activeBrainHasKey ? "已保存主密钥 (0600)，输入可覆盖" : "粘贴主模型 API Key", text: $viewModel.apiKeyInput)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                    Text(activeBrainHasKey ? "已存" : "未存")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(activeBrainHasKey ? CoLinkPalette.mint : Color.orange)
-                }
-            }
-
-            if !viewModel.apiKeyInput.trimmed.isEmpty {
-                HStack {
-                    Spacer()
-                    Button("仅保存主密钥") { saveBrainKeyOnly() }
-                        .buttonStyle(Soft(emphasis: true))
-                }
-            }
-
-            Divider().opacity(0.45)
-
-            HStack {
-                Text("模型选择与导入")
-                    .font(.system(size: 12, weight: .bold))
-                Spacer()
-                Button(viewModel.fetchingModels ? "获取中…" : "获取模型列表") {
+                Button {
                     fetchBrainCatalog()
+                } label: {
+                    HStack(spacing: 4) {
+                        if viewModel.fetchingModels {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        Text(viewModel.fetchingModels ? "获取中…" : "获取模型")
+                    }
                 }
                 .buttonStyle(Soft(emphasis: true))
                 .disabled(viewModel.fetchingModels)
             }
 
-            labeledField("主力模型") {
-                TextField("如 qwen3.5-omni-plus / qwen4-max / doubao-seed-2.1-pro", text: Binding(
+            labeledField("主模型") {
+                TextField("如 qwen3.8-omni-flash-realtime / qwen4-35b-a3b", text: Binding(
                     get: { viewModel.form.activeProvider.model },
-                    set: {
+                    set: { nextModel in
                         var p = viewModel.form.activeProvider
-                        p.model = $0
+                        p.model = nextModel
                         viewModel.form.activeProvider = p
                     }
                 ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 11, design: .monospaced))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11.5, design: .monospaced))
             }
 
-            labeledField("精定位/兜底") {
-                TextField("WebRTC下强烈建议填高智商视觉模型", text: Binding(
-                    get: { viewModel.form.activeProvider.fallbackModel },
-                    set: {
-                        var p = viewModel.form.activeProvider
-                        p.fallbackModel = $0
-                        viewModel.form.activeProvider = p
-                    }
-                ))
-                .textFieldStyle(.plain)
-                .font(.system(size: 11, design: .monospaced))
+            if viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol {
+                labeledField("定位模型") {
+                    TextField("快速视觉模型，如 qwen4-35b-a3b", text: Binding(
+                        get: { viewModel.form.activeProvider.fallbackModel },
+                        set: { nextFallback in
+                            var p = viewModel.form.activeProvider
+                            p.fallbackModel = nextFallback
+                            viewModel.form.activeProvider = p
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+                }
             }
 
             if !viewModel.catalogStatus.isEmpty {
                 Text(viewModel.catalogStatus)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(Color.quiet)
-                    .lineLimit(2)
             }
 
             if !viewModel.discoveredModels.isEmpty {
                 HStack(spacing: 6) {
-                    RecessedFieldShell {
-                        TextField("搜索模型（如 omni / max / doubao / vl）…", text: $viewModel.modelQuery)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11))
-                    }
+                    TextField("筛选模型名称…", text: $viewModel.modelQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+
                     Picker("", selection: $viewModel.capabilityFilter) {
-                        ForEach(ModelCapabilityFilter.allCases) { f in
-                            Text(f.title).tag(f)
-                        }
+                        Text("全部").tag(ModelCapabilityFilter.all)
+                        Text("视觉").tag(ModelCapabilityFilter.vision)
+                        Text("实时").tag(ModelCapabilityFilter.realtime)
                     }
+                    .pickerStyle(.segmented)
+                    .frame(width: 128)
                     .labelsHidden()
-                    .frame(width: 78)
                 }
 
                 ScrollView {
                     LazyVStack(spacing: 5) {
-                        ForEach(filteredModels) { item in
-                            modelImportRow(item)
+                        ForEach(filteredBrainModels) { item in
+                            let isCurrent = viewModel.form.activeProvider.model == item.id
+                            let canImport = item.capability.supportsVision
+                            Button {
+                                applyDiscoveredBrainModel(item)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.id)
+                                            .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular, design: .monospaced))
+                                            .foregroundStyle(Color.ink)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text(item.importBadgeText)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(canImport ? Color.accentBlue : Color.quiet)
+                                    }
+                                    Spacer()
+                                    Text(isCurrent ? "当前使用" : (canImport ? "✓ 可导入" : "导入"))
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(isCurrent || canImport ? Color.accentBlue : Color.quiet)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background((isCurrent || canImport) ? Color.lightSea : Color.pane, in: Capsule())
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(isCurrent ? Color.lightSea.opacity(0.65) : Color.pane.opacity(0.55),
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
-                .frame(maxHeight: 138)
+                .frame(maxHeight: 145)
             }
         }
-        .padding(13)
-        .background(CoLinkPalette.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    // Channel 2: Independent Speech / Realtime Voice API Card
-    private var speechAPICard: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("独立语音通道（与主模型 URL / Key 完全隔离）")
-                .font(.system(size: 12, weight: .bold))
+    // MARK: - Independent Speech Channel Card
+
+    private var speechChannelCard: some View {
+        Card(10) {
+            HStack {
+                Label("独立语音输入通道", systemImage: "waveform.badge.mic")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if viewModel.voiceChoice == .macSystem {
+                    statusBadge(ready: true, readyText: "系统内置", missingText: "")
+                } else {
+                    statusBadge(
+                        ready: speechHasEffectiveKey,
+                        readyText: speechHasDedicatedKey ? "独立密钥已就绪" : "复用同域密钥",
+                        missingText: "需填语音密钥"
+                    )
+                }
+            }
 
             Picker("语音方案", selection: Binding(
                 get: { viewModel.voiceChoice },
-                set: { choice in
-                    viewModel.voiceChoice = choice
+                set: { next in
+                    viewModel.voiceChoice = next
                     viewModel.speechKeyInput = ""
-                    viewModel.keyRefreshToken += 1
+                    viewModel.feedback = nil
                 }
             )) {
-                ForEach(VoiceChannelChoice.allCases) { c in
-                    Text(c.title).tag(c)
+                ForEach(VoiceChannelChoice.allCases) { item in
+                    Text(item.title).tag(item)
                 }
             }
-            .labelsHidden()
             .pickerStyle(.segmented)
+            .labelsHidden()
 
-            Text(speechChoiceHint)
-                .font(.system(size: 10.5))
+            Text(viewModel.voiceChoice.guideText)
+                .font(.system(size: 11))
                 .foregroundStyle(Color.quiet)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if viewModel.voiceChoice == .webrtcRealtime || viewModel.voiceChoice == .bailianASR {
+                labeledField("语音地址") {
+                    TextField("https://dashscope.aliyuncs.com/compatible-mode/v1", text: $viewModel.form.bailianSpeechEndpoint)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                }
+            } else if viewModel.voiceChoice == .doubaoASR {
+                labeledField("服务地址") {
+                    Text(ArkSpeech.planURL)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
             if viewModel.voiceChoice != .macSystem {
-                if viewModel.voiceChoice != .doubaoASR {
-                    labeledField("语音 URL") {
-                        TextField("https://dashscope.aliyuncs.com/compatible-mode/v1", text: $viewModel.form.bailianSpeechEndpoint)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11, design: .monospaced))
-                    }
-                } else {
-                    labeledField("语音服务") {
-                        Text(ArkSpeech.planURL)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color.quiet)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-
-                labeledField("语音 Key") {
+                labeledField("语音密钥") {
                     HStack(spacing: 6) {
-                        SecureField(activeSpeechHasKey ? "独立语音密钥已保存 (0600)，输入可更新" : "粘贴语音通道专属 API Key", text: $viewModel.speechKeyInput)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11.5))
-                        Text(activeSpeechHasKey ? "已存" : "未存")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(activeSpeechHasKey ? CoLinkPalette.mint : Color.orange)
+                        SecureField(
+                            speechHasDedicatedKey
+                                ? "已存独立语音密钥，留空不修改"
+                                : (speechHasEffectiveKey ? "留空则自动复用同域名主密钥" : "粘贴独立语音 API Key"),
+                            text: $viewModel.speechKeyInput
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+
+                        if speechHasDedicatedKey {
+                            Button("清除") {
+                                Vault.clearSpeechKey(for: activeSpeechEndpoint)
+                                viewModel.speechKeyInput = ""
+                                viewModel.keyRefreshToken += 1
+                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除独立语音密钥", isPositive: true)
+                            }
+                            .buttonStyle(Soft())
+                        }
                     }
                 }
+            }
 
-                if viewModel.voiceChoice == .webrtcRealtime {
-                    HStack {
-                        Text("实时语音模型")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.quiet)
-                        Spacer()
-                        Button(viewModel.fetchingSpeechModels ? "获取中…" : "获取可用实时模型") {
-                            fetchSpeechCatalog()
-                        }
-                        .buttonStyle(Soft(emphasis: true))
-                        .disabled(viewModel.fetchingSpeechModels)
+            if viewModel.voiceChoice == .webrtcRealtime {
+                HStack {
+                    Text("语音模型")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.quiet)
+                        .frame(width: 58, alignment: .leading)
+                    TextField("qwen3.8-omni-flash-realtime", text: $viewModel.form.speechModel)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                    Button(viewModel.fetchingSpeechModels ? "…" : "获取") {
+                        fetchSpeechCatalog()
                     }
+                    .buttonStyle(Soft(emphasis: true))
+                    .disabled(viewModel.fetchingSpeechModels)
+                }
 
-                    RecessedFieldShell {
-                        TextField("如 qwen3.5-omni-plus-realtime", text: $viewModel.form.speechModel)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11, design: .monospaced))
-                    }
+                if !viewModel.speechCatalogStatus.isEmpty {
+                    Text(viewModel.speechCatalogStatus)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.quiet)
+                }
 
-                    if !viewModel.speechCatalogStatus.isEmpty {
-                        Text(viewModel.speechCatalogStatus)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Color.quiet)
-                    }
-
-                    if !speechImportCandidates.isEmpty {
-                        ScrollView {
-                            LazyVStack(spacing: 4) {
-                                ForEach(speechImportCandidates) { item in
-                                    HStack(spacing: 6) {
+                let rtcModels = viewModel.discoveredSpeechModels.filter { $0.capability == .realtime }
+                if !rtcModels.isEmpty {
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(rtcModels) { item in
+                                let selected = viewModel.form.speechModel == item.id
+                                Button {
+                                    viewModel.form.speechModel = item.id
+                                    viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入 \(item.id) 到实时语音通道", isPositive: true)
+                                } label: {
+                                    HStack {
                                         Text(item.id)
-                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .font(.system(size: 11, weight: selected ? .semibold : .regular, design: .monospaced))
                                             .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        importStatusBadge(for: item)
                                         Spacer()
-                                        Button(viewModel.form.speechModel == item.id ? "已导入" : "导入语音") {
-                                            viewModel.form.speechModel = item.id
-                                        }
-                                        .buttonStyle(.plain)
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(Color(rgb: 0x0E1517))
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2.5)
-                                        .background(CoLinkPalette.mint, in: Capsule())
+                                        Text(selected ? "当前使用" : "✓ 可导入")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(Color.accentBlue)
                                     }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4.5)
-                                    .background(CoLinkPalette.innerPill.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5.5)
+                                    .background(selected ? Color.lightSea : Color.pane.opacity(0.6),
+                                                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .frame(maxHeight: 105)
                     }
-                } else if viewModel.voiceChoice == .bailianASR {
-                    Picker("百炼语音模型", selection: $viewModel.form.recognition) {
-                        Text(SpeechSource.qwen.label).tag(SpeechSource.qwen)
-                        Text(SpeechSource.fun.label).tag(SpeechSource.fun)
+                    .frame(maxHeight: 110)
+                }
+            } else if viewModel.voiceChoice == .bailianASR {
+                labeledField("识别引擎") {
+                    Picker("", selection: $viewModel.form.recognition) {
+                        Text("千问 ASR 3.1").tag(SpeechSource.qwen)
+                        Text("Fun-ASR 实时").tag(SpeechSource.fun)
                     }
-                    .font(.system(size: 11.5))
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
             }
         }
-        .padding(13)
-        .background(CoLinkPalette.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private var speechChoiceHint: String {
-        switch viewModel.voiceChoice {
-        case .webrtcRealtime:
-            return "通过独立 WebRTC 实时流听你说话并支持边说边做（需支持 WebRTC 的 *-realtime 模型），思考点击交给「① 主模型」执行。"
-        case .bailianASR:
-            return "使用百炼流式语音转写（千问 Audio 3.1 / Fun-ASR），支持与火山豆包、OpenAI 等任意主模型自由搭配。"
-        case .doubaoASR:
-            return "使用火山方舟套餐密钥（ark-...）连接豆包流式语音识别 2.0，延迟低、中文断句准。"
-        case .macSystem:
-            return "直接使用苹果 macOS 本机语音识别，无需填写第 2 个 API Key，也不需要任何语音实时模型。"
-        }
-    }
+    // MARK: - Helpers & Actions
 
-    private func modelImportRow(_ item: DiscoveredModel) -> some View {
-        let isMain = viewModel.form.model == item.id
-        let isFallback = viewModel.form.fallbackModel == item.id
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(item.id)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                importStatusBadge(for: item)
-            }
-            HStack(spacing: 6) {
-                if item.canImportAsMainBrain {
-                    Button(isMain ? "✓ 当前主模型" : "导入为主模型") {
-                        selectPrimaryModel(item)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(isMain ? Color(rgb: 0x0E1517) : CoLinkPalette.mint)
-                    .padding(.horizontal, 7.5)
-                    .padding(.vertical, 2.5)
-                    .background(isMain ? CoLinkPalette.mint : CoLinkPalette.mint.opacity(0.16), in: Capsule())
-
-                    if item.capability == .vision || item.capability == .general {
-                        Button(isFallback ? "✓ 已设精定位" : "导入为精定位") {
-                            var p = viewModel.form.activeProvider
-                            p.fallbackModel = item.id
-                            viewModel.form.activeProvider = p
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isFallback ? CoLinkPalette.mint : Color.quiet)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(CoLinkPalette.innerPill, in: Capsule())
-                    }
-                }
-                if item.capability == .realtime {
-                    Button("导入到语音流") {
-                        viewModel.form.speechModel = item.id
-                        viewModel.voiceChoice = .webrtcRealtime
-                        viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入 \(item.id) 到实时语音通道", isPositive: true)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color.accentBlue)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.lightSea, in: Capsule())
-                }
-                Spacer()
-            }
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(CoLinkPalette.innerPill.opacity(0.62), in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-    }
-
-    private func importStatusBadge(for item: DiscoveredModel) -> some View {
-        let tint: Color = {
-            if item.capability == .realtime { return CoLinkPalette.mint }
-            if DiscoveredModel.isSpeechASR(item.id) { return Color.purple }
-            switch item.capability {
-            case .realtime: return CoLinkPalette.mint
-            case .vision: return Color.accentBlue
-            case .general: return Color.silver
-            case .textOnly: return Color.quiet.opacity(0.75)
-            }
-        }()
-        return Text(item.importBadgeText)
-            .font(.system(size: 9.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(tint.opacity(0.15), in: Capsule())
-    }
-
-    private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+    private func labeledField<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
+            Text(title)
+                .font(.system(size: 12))
                 .foregroundStyle(Color.quiet)
-                .frame(width: 62, alignment: .leading)
-            RecessedFieldShell { content() }
+                .frame(width: 58, alignment: .leading)
+            content()
         }
     }
 
-    private var activeStatusBanner: (text: String, isPositive: Bool)? {
-        if let feedback = viewModel.feedback {
-            return (feedback.text, feedback.isPositive)
-        }
-        if !state.notice.isEmpty {
-            return (state.notice, state.notice.contains("成功"))
-        }
-        if state.busy || state.listening {
-            return ("运行中请先在主面板点击「关闭」后再切换保存配置。", false)
-        }
-        return nil
+    private func statusBadge(ready: Bool, readyText: String, missingText: String) -> some View {
+        Text(ready ? readyText : missingText)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(ready ? Color.accentBlue : Color.orange)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2.5)
+            .background((ready ? Color.accentBlue : Color.orange).opacity(0.12), in: Capsule())
     }
 
-    private func selectPrimaryModel(_ item: DiscoveredModel) {
+    private func applyDiscoveredBrainModel(_ item: DiscoveredModel) {
         var p = viewModel.form.activeProvider
         p.model = item.id
         if item.capability == .realtime {
-            if !p.apiProtocol.isRealtimeProtocol { p.apiProtocol = .webrtc }
+            if !p.apiProtocol.isRealtimeProtocol {
+                p.apiProtocol = .webrtc
+            }
             p.useToolCalls = true
+            if viewModel.form.speechModel.trimmed.isEmpty {
+                viewModel.form.speechModel = item.id
+            }
         } else if p.apiProtocol.isRealtimeProtocol {
-            let lower = p.baseURL.lowercased()
-            p.apiProtocol = (lower.contains("aliyuncs.com") || lower.contains("volces.com") || lower.contains("compatible-mode")) ? .chat : .responses
-            p.useToolCalls = true
+            // Keep WebRTC active if user just wants to set the visual grounding fallback, or switch cleanly to Chat for pure non-realtime VLM
+            p.apiProtocol = .chat
         }
         viewModel.form.activeProvider = p
+        viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入模型 \(item.id)", isPositive: true)
     }
 
     private func addCustomProvider() {
         let trimmedURL = viewModel.customURL.trimmed
         let normalized = (try? Endpoint.normalize(trimmedURL)) ?? trimmedURL
         let name = viewModel.customName.trimmed.isEmpty
-            ? (URLComponents(string: normalized)?.host ?? "自定义供应商")
+            ? (URLComponents(string: normalized)?.host ?? "自定义接口")
             : viewModel.customName.trimmed
         let custom = ProviderPreset(
             id: "custom-" + UUID().uuidString.prefix(8).lowercased(),
@@ -1251,7 +1236,7 @@ struct ModelConfigView: View {
             model: "",
             fallbackModel: "",
             useToolCalls: true,
-            thinking: .providerDefault,
+            thinking: .off,
             builtIn: false
         )
         viewModel.form.providers.append(custom)
@@ -1300,7 +1285,7 @@ struct ModelConfigView: View {
             let aKey = viewModel.voiceChoice == .doubaoASR ? viewModel.speechKeyInput : ""
             try state.save(viewModel.form, key: viewModel.apiKeyInput, speechKey: sKey, arkKey: aKey)
             viewModel.syncSavedForm(from: state)
-            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已保存双通道配置", isPositive: true)
+            viewModel.feedback = ModelConfigViewModel.Feedback(text: "设置已保存", isPositive: true)
         } catch {
             viewModel.feedback = ModelConfigViewModel.Feedback(text: error.localizedDescription.redacted, isPositive: false)
         }
@@ -1310,7 +1295,7 @@ struct ModelConfigView: View {
         guard !viewModel.fetchingModels else { return }
         viewModel.fetchingModels = true
         let endpoint = viewModel.form.activeEndpoint
-        viewModel.catalogStatus = "正在拉取模型列表…"
+        viewModel.catalogStatus = "正在获取模型列表…"
         let typedKey = viewModel.apiKeyInput.trimmed
         Task {
             defer { viewModel.fetchingModels = false }
@@ -1319,7 +1304,7 @@ struct ModelConfigView: View {
                 let list = try await ModelCatalogClient.fetch(baseURL: endpoint, key: effectiveKey)
                 viewModel.discoveredModels = list
                 let importable = list.filter { $0.capability.supportsVision }.count
-                viewModel.catalogStatus = "已获取 \(list.count) 个模型（\(importable) 个带 ✓ 可导入视觉/实时标记）"
+                viewModel.catalogStatus = "共获取 \(list.count) 个模型（\(importable) 个带 ✓ 可导入标记）"
             } catch {
                 viewModel.catalogStatus = error.localizedDescription.redacted
             }
@@ -1330,7 +1315,7 @@ struct ModelConfigView: View {
         guard !viewModel.fetchingSpeechModels else { return }
         viewModel.fetchingSpeechModels = true
         let endpoint = activeSpeechEndpoint
-        viewModel.speechCatalogStatus = "正在拉取实时语音模型…"
+        viewModel.speechCatalogStatus = "正在获取实时语音模型…"
         let typedKey = viewModel.speechKeyInput.trimmed
         Task {
             defer { viewModel.fetchingSpeechModels = false }
@@ -1339,7 +1324,7 @@ struct ModelConfigView: View {
                 let list = try await ModelCatalogClient.fetch(baseURL: endpoint, key: effectiveKey)
                 viewModel.discoveredSpeechModels = list
                 let rtcCount = list.filter { $0.capability == .realtime }.count
-                viewModel.speechCatalogStatus = "已找到 \(rtcCount) 个可导入的实时音视频模型"
+                viewModel.speechCatalogStatus = "共找到 \(rtcCount) 个可导入的实时语音模型"
             } catch {
                 viewModel.speechCatalogStatus = error.localizedDescription.redacted
             }
@@ -1347,141 +1332,106 @@ struct ModelConfigView: View {
     }
 }
 
-// MARK: - Permission Guide View
+// MARK: - Classic Apple-Native Permission Guide View
 
 struct PermissionGuideView: View {
     @ObservedObject var state: Session
-    @ViewState private var accessibilityGranted = AXIsProcessTrusted()
-    @ViewState private var screenCaptureGranted = CGPreflightScreenCaptureAccess()
-    @ViewState private var microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-    @ViewState private var speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
-
-    private let refreshTimer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
-
-    private var grantedCount: Int {
-        [accessibilityGranted, screenCaptureGranted, microphoneGranted, speechGranted].filter { $0 }.count
-    }
-
-    private var allGranted: Bool { grantedCount == 4 }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("系统权限就绪度")
-                                .font(.system(size: 12.5, weight: .bold))
-                            Spacer()
-                            Text("\(grantedCount) / 4 已授权")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(CoLinkPalette.mint)
-                        }
-                        HStack(spacing: 5) {
-                            ForEach(0..<4, id: \.self) { idx in
-                                Capsule()
-                                    .fill(idx < grantedCount ? CoLinkPalette.mint : CoLinkPalette.segmentTrack)
-                                    .frame(height: 5.5)
-                            }
-                        }
-                    }
-                    .padding(13)
-                    .background(CoLinkPalette.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                    VStack(alignment: .leading, spacing: 11) {
-                        permissionRow(
-                            symbol: "cursorarrow.click.2",
-                            title: "辅助功能",
-                            detail: "优先读取 AX 无障碍树并驱动常驻指针精准点击",
-                            granted: accessibilityGranted,
-                            category: "Accessibility"
-                        )
-                        Divider().opacity(0.5)
-                        permissionRow(
-                            symbol: "rectangle.dashed.badge.record",
-                            title: "屏幕录制",
-                            detail: "全桌面画面观察（自动排除自身胶囊）",
-                            granted: screenCaptureGranted,
-                            category: "ScreenCapture"
-                        )
-                        Divider().opacity(0.5)
-                        permissionRow(
-                            symbol: "mic.fill",
-                            title: "麦克风",
-                            detail: "硬件级扬声器回声消除 + 语音指令对话",
-                            granted: microphoneGranted,
-                            category: "Microphone"
-                        )
-                        Divider().opacity(0.5)
-                        permissionRow(
-                            symbol: "waveform",
-                            title: "语音识别",
-                            detail: "macOS 本机免密钥听写通道所需",
-                            granted: speechGranted,
-                            category: "SpeechRecognition"
-                        )
-                    }
-                    .padding(13)
-                    .background(CoLinkPalette.cardFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                Card(11) {
+                    permissionRow(
+                        symbol: "hand.tap",
+                        title: "辅助功能",
+                        subtitle: "读取控件层级并执行精准点击与键盘输入。",
+                        key: "Accessibility",
+                        granted: state.access
+                    )
+                    Divider()
+                    permissionRow(
+                        symbol: "macwindow",
+                        title: "屏幕录制",
+                        subtitle: "截取桌面画面用于视觉定位，自动隐去自身浮窗。",
+                        key: "ScreenCapture",
+                        granted: state.screen
+                    )
+                    Divider()
+                    permissionRow(
+                        symbol: "mic",
+                        title: "麦克风",
+                        subtitle: "支持点按持续对话与快捷键对讲。",
+                        key: "Microphone",
+                        granted: state.mic
+                    )
+                    Divider()
+                    permissionRow(
+                        symbol: "waveform",
+                        title: "系统语音识别",
+                        subtitle: state.prefs.recognition != .system || state.prefs.usesWebRTCVoiceSession
+                            ? "当前使用云端实时语音通道，此项可选。"
+                            : "用于本机免密钥设备端中文听写。",
+                        key: "SpeechRecognition",
+                        granted: state.speech
+                    )
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-            }
 
-            Divider().opacity(0.55)
-
-            HStack {
-                Text(allGranted ? "全部权限已就绪。" : "开启权限后将自动刷新状态。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(allGranted ? CoLinkPalette.mint : Color.quiet)
-                Spacer()
-                Button("重新检测") { refreshStatuses() }
-                    .buttonStyle(Soft(emphasis: true))
+                Card(8) {
+                    HStack {
+                        Label("全局快捷键", systemImage: "keyboard")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Spacer()
+                        Button("重新检查") { state.permissions() }
+                            .buttonStyle(Soft())
+                    }
+                    shortcutRow("开始 / 结束聆听", key: state.keys.voiceLabel)
+                    shortcutRow("呼出悬浮文字指令条", key: state.keys.showLabel)
+                    shortcutRow("紧急停止当前操作", key: "Esc")
+                }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
+            .padding(.bottom, 14)
         }
-        .onAppear { refreshStatuses() }
-        .onReceive(refreshTimer) { _ in refreshStatuses() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshStatuses()
-        }
+        .onAppear { state.permissions() }
     }
 
-    private func permissionRow(symbol: String, title: String, detail: String, granted: Bool, category: String) -> some View {
+    private func permissionRow(symbol: String, title: String, subtitle: String, key: String, granted: Bool) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(granted ? CoLinkPalette.mint : Color.quiet)
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(Color.accentBlue)
                 .frame(width: 30, height: 30)
-                .background(CoLinkPalette.innerPill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Color.lightSea, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(title).font(.system(size: 12.5, weight: .semibold))
-                Text(detail).font(.system(size: 10.5)).foregroundStyle(Color.quiet).lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Spacer(minLength: 4)
+            Spacer()
 
             if granted {
-                Text("已授权")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(Color(rgb: 0x0E1517))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(CoLinkPalette.mint, in: Capsule())
+                Label("已开启", systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.accentBlue)
             } else {
-                Button("去授权") { state.request(category) }
+                Button("去授权") { state.request(key) }
                     .buttonStyle(Soft(emphasis: true))
             }
         }
     }
 
-    private func refreshStatuses() {
-        state.permissions()
-        accessibilityGranted = AXIsProcessTrusted()
-        screenCaptureGranted = CGPreflightScreenCaptureAccess()
-        microphoneGranted = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
+    private func shortcutRow(_ label: String, key: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Color.quiet)
+            Spacer()
+            KeyHint(title: key)
+        }
     }
 }

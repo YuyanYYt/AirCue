@@ -305,7 +305,7 @@ struct VoiceOrb: View {
     var body: some View {
         let outerSize: CGFloat = compact ? 72 : 86
         let innerSize: CGFloat = compact ? 54 : 66
-        let activeLevel = state.prefs.apiProtocol == .webrtc ? state.webrtcLevel : voice.level
+        let activeLevel = state.prefs.usesWebRTCVoiceSession ? state.webrtcLevel : voice.level
         Button { state.startVoice() } label: {
             ZStack {
                 Circle()

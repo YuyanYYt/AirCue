@@ -44,20 +44,19 @@ actor WebRTCReservationPool {
     }
 
     static func sessionConfig(guideMode: Bool, voiceReply: Bool, apps: [String]) -> [String: Any] {
+        // Channel 1 (LiveKitWebRTC): full-duplex Opus mic + fast server_vad + qwen3.8-omni-flash-realtime live streaming
+        // for instant mid-speech clause execution ("话没说完就开始执行"). Live callers pass voiceReply=false.
         _ = guideMode
         _ = apps
         let modalities = voiceReply ? ["text", "audio"] : ["text"]
-        let instructions = voiceReply
-            ? "你是全双工语音桌面助手。收到指令后请用自然语速简短口头回应并一边执行，不冗长展开。"
-            : "你是全双工语音指令接收通道。仅回复「好」，不展开说明。"
         return [
             "modalities": modalities,
-            "instructions": instructions,
+            "instructions": "你是全双工语音指令接收通道。仅回复「好」，不展开说明。",
             "turn_detection": [
                 "type": "server_vad",
-                "threshold": 0.68,
+                "threshold": 0.4,
                 "prefix_padding_ms": 180,
-                "silence_duration_ms": 480
+                "silence_duration_ms": 360
             ],
             "tools": []
         ]
@@ -405,22 +404,29 @@ final class SkydiveRealtimeCoordinator {
             onMetric?("webrtc.connected", connectAnchor, "WebRTC H.264 + Opus + oai-events ready")
         }
 
-        livePeer.onVideoTransmissionChanged = { [weak self] active in
-            self?.updateVideoTransmission(active)
-        }
-
-        do {
-            try Task.checkCancellation()
-            // Keep lightweight 2fps hardware H.264 stream on m=video without contending with Channel 2's window capture.
-            let excludedIDs = onOwnWindowIDs?() ?? []
-            try await livePeer.capturer.start(displayID: nil, fps: 2, maxLongEdge: 960, excludedWindowIDs: excludedIDs)
-            try Task.checkCancellation()
-        } catch {
-            livePeer.onVideoTransmissionChanged = nil
-            await livePeer.capturer.stop()
-            livePeer.close()
-            updateVideoTransmission(false)
-            throw error
+        let usesDedicatedVisualBrain = !validated.fallbackModel.trimmed.isEmpty &&
+            !DiscoveredModel.isRealtimeVision(validated.fallbackModel)
+        if usesDedicatedVisualBrain {
+            // Dual-channel mode: Channel 1 WebRTC handles full-duplex Opus voice + mid-speech streaming (warmup H.264 frame already sent),
+            // while Channel 2 captures crisp on-demand desktop frames without holding a permanent SCStream or menu-bar recording indicator.
+            livePeer.capturer.pushWarmupFrame()
+        } else {
+            livePeer.onVideoTransmissionChanged = { [weak self] active in
+                self?.updateVideoTransmission(active)
+            }
+            do {
+                try Task.checkCancellation()
+                let excludedIDs = onOwnWindowIDs?() ?? []
+                try await livePeer.capturer.start(displayID: nil, fps: 4, maxLongEdge: 1280, excludedWindowIDs: excludedIDs)
+                try Task.checkCancellation()
+            } catch {
+                livePeer.onVideoTransmissionChanged = nil
+                await livePeer.capturer.stop()
+                livePeer.close()
+                updateVideoTransmission(false)
+                throw error
+            }
+            updateVideoTransmission(true)
         }
 
         livePeer.setSpeakerEnabled(false)
@@ -428,7 +434,6 @@ final class SkydiveRealtimeCoordinator {
         self.peer = livePeer
         self.isConnected = true
         _ = self.executor(for: validated)
-        updateVideoTransmission(true)
         onPhase?(.idle)
         onTrace?("WebRTC 双通道已连接", "\(model) · Opus 全双工语音 + 实时视觉流", "antenna.radiowaves.left.and.right", connectAnchor.ms)
 
@@ -671,21 +676,18 @@ final class SkydiveRealtimeCoordinator {
             handleSpeechOrTranscriptionEvent(event, peer: peer)
 
         case "response.created":
+            // Channel 1 is strictly the low-latency duplex voice & H.264 stream; cancel server responses immediately
+            // so DashScope never blocks subsequent speech turns or mid-sentence streaming.
             serverResponseActive = true
             activeAssistantSubtitle = ""
-            if !prefs.speakWhileExecuting {
-                peer.sendCancelBestEffort()
-                serverResponseActive = false
-            }
+            peer.sendCancelBestEffort()
+            serverResponseActive = false
 
         case "response.done":
             serverResponseActive = false
 
         case "response.audio_transcript.delta", "response.text.delta", "response.output_text.delta":
-            if prefs.speakWhileExecuting, let delta = event["delta"] as? String, !delta.isEmpty {
-                activeAssistantSubtitle += delta
-                onModelSubtitle?(activeAssistantSubtitle)
-            }
+            break
 
         case "response.output_item.added", "response.output_item.done",
              "response.function_call_arguments.delta", "response.function_call_arguments.done":

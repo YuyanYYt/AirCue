@@ -1200,5 +1200,25 @@ private extension SkydiveParityTests {
         s.capsuleIntentTag = "新建文件夹"
         let activeHUDSize = HUD.preferredSize(for: s)
         try check(activeHUDSize.width <= 340 && activeHUDSize.height <= 80, "Active thinking micro-capsule stays compact without reply bubble: \(activeHUDSize)")
+
+        // 5. Greeting prefix stripping, unpunctuated mid-speech earlyClause, video-card AXLink swap & compatible label repair
+        try check(SpokenPrefix.clean("你好，帮我打开我的优酷视频") == "帮我打开我的优酷视频",
+                  "SpokenPrefix strips leading greeting before command")
+        var midCursor = TranscriptCursor()
+        _ = midCursor.update(SpeechPacket(text: "打开优酷视频播放名侦", parts: [], last: false), settled: false)
+        let early = midCursor.update(SpeechPacket(text: "打开优酷视频播放名侦探柯南", parts: [], last: false), settled: false)
+        try check(early == ["打开优酷视频"], "Unpunctuated launch+verb emits earlyClause mid-speech: \(early)")
+        var nounCursor = TranscriptCursor()
+        _ = nounCursor.update(SpeechPacket(text: "打开音乐播放器", parts: [], last: false), settled: false)
+        let nounEarly = nounCursor.update(SpeechPacket(text: "打开音乐播放器", parts: [], last: false), settled: false)
+        try check(nounEarly.isEmpty, "播放器 noun suffix must never prematurely split")
+
+        let cardLinkA = AXItem(id: 1, role: "AXLink", label: "名侦探柯南", frame: CGRect(x: 200, y: 310, width: 212, height: 170), canPress: true)
+        let cardLinkB = AXItem(id: 2, role: "AXLink", label: "", frame: CGRect(x: 210, y: 320, width: 192, height: 120), canPress: true)
+        try check(AXItem.linkAppearedOrDisappeared(cardLinkA, cardLinkB, at: CGPoint(x: 306, y: 394.5)),
+                  "AXLink->AXLink cover/title card swap permits 3-frame visual pixel fallback")
+        let repairedWithLabel = try Core.parse(#"{"kind":"click","x":249,"y":413,"label":"名侦探柯南","intent":"点击视频","thought":"定位正片卡片"}"#)
+        try check(repairedWithLabel.kind == .click && repairedWithLabel.x == 249 && repairedWithLabel.y == 413,
+                  "Core.parse repairs non-annotate click with descriptive label/intent/thought")
     }
 }

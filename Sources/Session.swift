@@ -315,7 +315,7 @@ final class Session: ObservableObject {
         }
         webrtc.onPhase = { [weak self] next in
             guard let self else { return }
-            if !self.busy || (self.task == nil && next != .idle) {
+            if self.task == nil || !self.busy {
                 self.phase = next
             }
             self.syncEscapeStop()
@@ -2035,7 +2035,6 @@ extension Session {
         var escalated=false
         var unverifiedTypedCommand=false
         var pendingStepActions=[Action]()
-        var previousStepJPEG:Data? = nil
         var stale=TargetRefreshBudget()
         var fence=StepFence()
         var rejected=0
@@ -2146,7 +2145,7 @@ extension Session {
                     provider: prov,
                     goal: planningGoal,
                     frame: planningFrame,
-                    previousImage: step > 1 ? previousStepJPEG : nil,
+                    previousImage: nil,
                     history: planHistory,
                     apps: names
                 ) { [weak self] event in
@@ -2521,7 +2520,8 @@ extension Session {
             guard local.decision != .block else {throw DiveError(local.reason)}
             let sending = a.keys?.contains("RETURN")==true || a.keys == ["CMD","SHIFT","D"] ||
                           ["发送","send","提交","发布","回复","submit","publish"].contains(where:label.lowercased().contains)
-            if sending && latestSubmission == "\(frame.pid)|\(latestInput)" {
+            let submissionScope = "\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"
+            if sending && latestSubmission == submissionScope {
                 throw DiveError("相同内容已有一次提交操作，请手动查看结果，未再次提交。")
             }
             let review = local.decision == .confirm && (strictForRun || local.effectiveRisk != .high || config.highRiskConfirm)
@@ -2548,7 +2548,6 @@ extension Session {
             }
             phase = .checking
             let plannedFrame=frame
-            previousStepJPEG = frame.picture.jpeg
             if capsuleIntentTag.isEmpty {
                 switch a.kind {
                 case .activate: capsuleIntentTag = a.app.map { "打开\($0.prefix(5))" } ?? "切换应用"
@@ -2610,7 +2609,7 @@ extension Session {
                     let mark=Timeline.Anchor()
                     var check=try await observe(pid,id:id)
                     try guardCurrent(id)
-                    let visual=a.isVisualTap && !strictForRun && !review
+                    let visual=(a.isVisualTap || (a.kind == .clickElement && (item?.role == "AXLink" || hit?.role == "AXLink"))) && !strictForRun && !review
                     if visual,frame.mismatch(check,for:a,afterReview:false) == .patch {
                         // A hover preview or transient overlay can cover the
                         // point for one frame. Only re-read, never replay input.
@@ -2737,8 +2736,10 @@ extension Session {
                 }
                 do {
                     let observed=frame,started=dispatchStart
-                    let allowVisual=a.isVisualTap && !review && !strictForRun
-                    let clickByPoint=allowVisual && (ocrPoint != nil || ordinal || episode != nil || linkArea != nil || hit?.role=="AXLink" ||
+                    let isSingleLeftTap = [.click, .clickElement].contains(a.kind) && (a.count ?? 1) == 1 && (a.button == nil || a.button?.lowercased() == "left")
+                    let allowVisual = isSingleLeftTap && !review && !strictForRun
+                    let isLinkTarget = item?.role == "AXLink" || hit?.role == "AXLink"
+                    let clickByPoint = allowVisual && (ocrPoint != nil || ordinal || episode != nil || linkArea != nil || isLinkTarget ||
                         (site != nil && !siteEntered))
                     feedback=try await executor.perform(a,frame:frame,hit:hit,preferAX:!clickByPoint,currentCursor:cursorPosition,verifyLink:{ [weak self] in
                         guard allowVisual,let self,let point,self.attempt==id,
@@ -2795,7 +2796,7 @@ extension Session {
                 unverifiedTypedCommand = false
             }
             if let text=a.text {latestInput=text}
-            if sending {latestSubmission="\(frame.pid)|\(latestInput)"}
+            if sending {latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"}
             let previous=frame
             let verifyStart=Timeline.Anchor()
             if a.effect {try await Task.sleep(for:.milliseconds(prefs.settle))}
@@ -2872,7 +2873,7 @@ extension Session {
                         pendingQuery=nil
                         if let site,!siteEntered {
                             frame=try await submitPageQuery(query,receipt:result,site:site,id:id)
-                            latestSubmission="\(frame.pid)|\(latestInput)"
+                            latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"
                             if let done=try await submittedQuery(query.query,in:frame) {return done}
                         } else {
                             history.append("你点击的单行输入框已写入本次搜索词，本机已读回并逐字核对。不要再点击输入框或重复输入。请看图确认是搜索框，若尚未搜索就用 RETURN 一次。")

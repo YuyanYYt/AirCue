@@ -490,12 +490,21 @@ struct InputExecutor {
         _ frame: Observation,
         at point: CGPoint? = nil,
         protection: AXInspector.FocusProtection? = nil,
-        allowHeld: Bool = false
+        allowHeld: Bool = false,
+        requiresTextFocus: Bool = false
     ) throws {
+        guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
         switch protection ?? inspector.focusProtection(pid: frame.pid) {
-        case .protected: throw DiveError("安全输入已开启，无法继续。")
-        case .unavailable: throw DiveError("窗口没有及时返回焦点信息，未继续输入。")
-        case .clear: break
+        case .protected:
+            throw DiveError("安全输入已开启，无法继续。")
+        case .unavailable:
+            if requiresTextFocus {
+                throw DiveError("窗口没有及时返回焦点信息，未继续输入。")
+            }
+        case .clear:
+            break
         }
         if !allowHeld {
             guard !held else { throw DiveError("按键或鼠标仍被按住，未派发操作。") }
@@ -510,12 +519,13 @@ struct InputExecutor {
         _ frame: Observation,
         at point: CGPoint?,
         protection: AXInspector.FocusProtection? = nil,
-        allowHeld: Bool = false
+        allowHeld: Bool = false,
+        requiresTextFocus: Bool = false
     ) async throws {
-        do { try ready(frame, at: point, protection: protection, allowHeld: allowHeld) }
+        do { try ready(frame, at: point, protection: protection, allowHeld: allowHeld, requiresTextFocus: requiresTextFocus) }
         catch is PointerObstruction {
             try await Task.sleep(for: .milliseconds(65))
-            try ready(frame, at: point, allowHeld: allowHeld)
+            try ready(frame, at: point, allowHeld: allowHeld, requiresTextFocus: requiresTextFocus)
         }
     }
 
@@ -661,7 +671,8 @@ struct InputExecutor {
             try await Task.sleep(for: .milliseconds(40))
         }
         try Task.checkCancellation()
-        guard AXIsProcessTrusted(), !held, !inspector.secureInput(pid: pid),
+        guard AXIsProcessTrusted(), !held, !IsSecureEventInputEnabled(),
+              inspector.focusProtection(pid: pid) != .protected,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               DesktopCapture.window(for: pid) == window else { throw DiveError("目标窗口或输入状态已经变化，未派发快捷键。") }
         try Task.checkCancellation()
@@ -837,16 +848,19 @@ struct InputExecutor {
             }
         }
         let point = try a.target(in: frame)
+        let needsTextFocus = (a.kind == .text)
         // A changing results view can exceed one AX timeout. Retry only the
         // read, before any event, and never retry protected input.
         var protection = inspector.focusProtection(pid: frame.pid)
-        for delay in [45, 90] where protection == .unavailable {
-            try await Task.sleep(for: .milliseconds(delay))
-            try DesktopCapture.ensure(frame)
-            protection = inspector.focusProtection(pid: frame.pid)
+        if needsTextFocus {
+            for delay in [45, 90] where protection == .unavailable {
+                try await Task.sleep(for: .milliseconds(delay))
+                try DesktopCapture.ensure(frame)
+                protection = inspector.focusProtection(pid: frame.pid)
+            }
         }
         try Task.checkCancellation()
-        try await preflight(frame, at: point, protection: protection, allowHeld: allowHeld)
+        try await preflight(frame, at: point, protection: protection, allowHeld: allowHeld, requiresTextFocus: needsTextFocus)
 
         switch a.kind {
         case .move:
@@ -857,8 +871,9 @@ struct InputExecutor {
 
         case .click, .clickElement:
             guard var clickPoint = point else { throw DiveError("未找到点击位置。") }
+            let canVerifyLink = (a.count ?? 1) == 1 && (a.button == nil || a.button?.lowercased() == "left")
             var fresh = try await recheck(hit, at: clickPoint, in: frame, stage: "prepress",
-                                          verifyLink: a.isVisualTap ? verifyLink : nil, report: reportRecheck)
+                                          verifyLink: canVerifyLink ? verifyLink : nil, report: reportRecheck)
             let addressed = frame.ax.items.first(where: { $0.id == a.id })
             if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
                 throw TargetMoved.hitChanged("address " + AXItem.comparison(addressed, fresh))
@@ -1099,7 +1114,7 @@ struct InputExecutor {
             let delay = desktopText.chunkDelay
             for (index, chars) in parts.enumerated() {
                 let pair = try keyPair(0, chars: chars)
-                try ready(frame)
+                try ready(frame, requiresTextFocus: true)
                 try post(pair.0, frame)
                 try post(pair.1, frame)
                 if index + 1 < parts.count, delay > .zero {
@@ -1144,7 +1159,7 @@ struct InputExecutor {
             try Task.checkCancellation()
             guard !held else { throw DiveError("按键或鼠标仍被按住，未派发操作。") }
         }
-        guard !IsSecureEventInputEnabled(), !ax.secure, !inspector.secureInput(pid: pid) else {
+        guard !IsSecureEventInputEnabled(), !ax.secure, inspector.focusProtection(pid: pid) != .protected else {
             throw DiveError("安全输入已开启，无法继续。")
         }
 

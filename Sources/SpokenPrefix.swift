@@ -11,6 +11,7 @@ enum SpokenPrefix {
     private static let courtesyPunct = Set("，,")
 
     private static let openingWords = [
+        "你好呀", "你好啊", "您好呀", "你好", "您好", "哈喽", "嗨", "喂",
         "首先的话", "首先是", "首先呢", "首先",
         "其次是", "其次呢", "其次",
         "最后一步", "最后",

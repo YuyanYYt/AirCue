@@ -199,6 +199,9 @@ struct TranscriptCursor {
                         "在","我要","我想","去","用","搜","点","播","把","给"]
         let joined=["然后打开","然后切换到","然后输入","接着打开","然后帮","然后播","然后搜","然后点","接着播","接着搜",
                     "然后我","然后去","然后在","然后用","然后把","接着我","接着去","接着在","接着点"]
+        let unpunctuatedPostLaunch=["播放","搜索","搜一下","查找","点击","点开"]
+        let unpunctuatedNounExclusions=["播放器","播放列表","搜索框","搜索引擎","搜索栏","搜索器","点击率","点击量"]
+        let explicitLaunchLeads=["打开一下","帮我打开","请打开","给我打开","替我打开","切换到","切换至","启动","打开"]
         let corrections=["不对","不是","说错","不要","不用","别","取消","算了","停","改成","换成","纠正"]
         let protected=["发送","输入","回复","提交","删除","转发","粘贴","内容","写下","写入","发给"]+corrections
         let quotePairs:[Character:Character]=["“":"”","「":"」","『":"』","《":"》","‘":"’"]
@@ -218,10 +221,20 @@ struct TranscriptCursor {
             if followsPunctuation {
                 rest=tail[tail.index(after:i)...].drop(while:\.isWhitespace)
                 if !connectors.contains(where:rest.hasPrefix) {continue}
-            } else {
-                guard ch=="然" || ch=="接",i != tail.startIndex else {continue}
+            } else if (ch=="然" || ch=="接"), i != tail.startIndex {
                 rest=tail[i...]
                 if !joined.contains(where:rest.hasPrefix) {continue}
+            } else if "播搜查点".contains(ch), i != tail.startIndex {
+                let candidateRest=tail[i...]
+                guard unpunctuatedPostLaunch.contains(where:candidateRest.hasPrefix),
+                      !unpunctuatedNounExclusions.contains(where:candidateRest.hasPrefix) else {continue}
+                let headNorm=normalized(SpokenPrefix.clean(String(tail[..<i]).trimmed))
+                guard let lead=explicitLaunchLeads.first(where:headNorm.hasPrefix),
+                      headNorm.count >= lead.count + 2,
+                      normalized(String(candidateRest)).count >= 4 else {continue}
+                rest=candidateRest
+            } else {
+                continue
             }
             let piece=String(tail[..<i]).trimmed
             guard piece.count>=3,!protected.contains(where:piece.contains) else {return nil}
@@ -502,16 +515,6 @@ final class VoiceInput:ObservableObject {
             let engine=AVAudioEngine()
             self.engine=engine
             let input=engine.inputNode
-            // Enable macOS CoreAudio hardware Acoustic Echo Cancellation (AEC) & Voice Isolation
-            // so system music / video audio playing through Mac speakers is subtracted from the mic signal
-            // without ducking media playback volume.
-            if #available(macOS 14.0, *) {
-                try? input.setVoiceProcessingEnabled(true)
-                input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                    enableAdvancedDucking: false,
-                    duckingLevel: .min
-                )
-            }
             let format=input.outputFormat(forBus:0)
             guard format.sampleRate>0,format.channelCount>0 else {throw DiveError("没有可用的麦克风。")}
             let encoder=try cloud ? PCM16Encoder(source:format) : nil

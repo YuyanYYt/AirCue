@@ -815,10 +815,17 @@ struct CompatibleCall {
     ms: Option<serde_json::Value>,
     summary: Option<String>,
     question: Option<String>,
-    #[serde(rename = "reason", alias = "explanation", alias = "description", alias = "note", alias = "thought")]
-    _reason: Option<String>,
-    #[serde(default, rename = "intent", alias = "intent_tag", alias = "target")]
-    _intent: Option<String>,
+    reason: Option<String>,
+    thought: Option<String>,
+    explanation: Option<String>,
+    description: Option<String>,
+    note: Option<String>,
+    #[serde(default)]
+    intent: Option<String>,
+    #[serde(default)]
+    intent_tag: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 fn compatible(bytes: &[u8]) -> Option<Action> {
@@ -941,26 +948,38 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             obj["button"] = json!(b)
         }
     }
-    if let Some(shape) = c.shape {
-        let s = shape.trim().to_ascii_lowercase();
-        if !s.is_empty() {
-            obj["shape"] = json!(s);
-        }
-    }
-    if let Some(label) = c.label {
-        let l = label.trim();
-        if !l.is_empty() {
-            obj["label"] = json!(l);
-        }
-    }
-    if let Some(color_val) = c.color {
-        match color_val {
-            serde_json::Value::Null => {}
-            serde_json::Value::String(s) => {
-                let norm = parse_color(&s)?;
-                obj["color"] = json!(norm);
+    let _ = (
+        &c.reason,
+        &c.thought,
+        &c.explanation,
+        &c.description,
+        &c.note,
+        &c.intent,
+        &c.intent_tag,
+        &c.target,
+    );
+    if kind == "annotate" {
+        if let Some(shape) = c.shape {
+            let s = shape.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                obj["shape"] = json!(s);
             }
-            _ => return None,
+        }
+        if let Some(label) = c.label {
+            let l = label.trim();
+            if !l.is_empty() {
+                obj["label"] = json!(l);
+            }
+        }
+        if let Some(color_val) = c.color {
+            match color_val {
+                serde_json::Value::Null => {}
+                serde_json::Value::String(s) => {
+                    let norm = parse_color(&s)?;
+                    obj["color"] = json!(norm);
+                }
+                _ => return None,
+            }
         }
     }
     for (name, value) in [
