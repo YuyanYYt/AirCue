@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>星图书库 · 站内搜索练习</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin:0; font: 16px system-ui; background: #f5f5ef; color: #222e30 }
+  header { height:84px; background:#184e48; color:white; display:flex; align-items:center; justify-content:space-between; padding:0 7vw }
+  form { display:flex; align-items:center; gap:8px }
+  input, button { font:inherit; border:none; border-radius:7px; color:#19382f; height:42px; padding:0 14px }
+  input { width:clamp(175px,34vw,440px) }
+  button { background:#dfef9c; font-weight:650 }
+  main { margin:12vh 7vw; max-width:980px }
+  h1 { font-size: 42px; letter-spacing: -1px; margin:22px 0 }
+  strong { font-size:22px }
+  #count { padding:10px 13px; background:white; border-radius:6px }
+  section { display:grid; grid-template-columns: repeat(3,1fr); gap:24px; margin:42px 0 }
+  article { background:white; border-top:4px solid #719e84; padding:22px; min-height:110px }
+</style>
+<header>
+  <strong>星图书库</strong>
+  <form role="search">
+    <input type="search" aria-label="站内搜索" placeholder="搜索书名或作者" autocomplete="off" spellcheck="false">
+    <button>搜索</button>
+  </form>
+</header>
+<main>
+  <div>离线页面 · 仅在当前标签页测试</div>
+  <h1 id="title">本周书架</h1>
+  <section><article>岛与灯塔</article><article>树的年轮</article><article>雨后漫游</article></section>
+  <span id="count" role="status">站内提交 0 次</span>
+</main>
+<script>
+  let count=0
+  const form=document.querySelector('form')
+  if(location.hash==='#empty')form.remove()
+  form.addEventListener('submit',event=>{
+    event.preventDefault()
+    const query=document.querySelector('input').value
+    document.title=query+' 搜索结果 · 星图书库'
+    document.querySelector('h1').textContent='搜索结果 · '+query
+    document.querySelectorAll('article').forEach((card,i)=>{card.textContent=query+'  /  第 '+(i+1)+' 卷'})
+    document.querySelector('#count').textContent='站内提交 '+(++count)+' 次'
+  })
+</script>
+</html>

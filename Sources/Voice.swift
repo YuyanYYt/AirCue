@@ -1,0 +1,794 @@
+import AppKit
+import AVFoundation
+import Speech
+
+/// Updates are cumulative, including changes to punctuation, timestamps and
+/// second-pass text. Only a stable, unconsumed suffix may reach the scheduler.
+struct TranscriptCursor {
+    private(set) var committed=""
+    private(set) var livePartial:String?
+    private var partialPrefix=""
+    private var consumedStopPrefix:String?
+    private var rawCommitted:String?
+    private var pendingText:String?
+    private var candidate=""
+    private var repeated=0
+    private(set) var lastTime = -1
+    private var currentSentence:Int?
+    private var timestamp=false
+    private var completedID:Int?
+    private var completedTime:(start:Int,text:String)?
+    private static let trim=CharacterSet(charactersIn:"，,。.!?！？；; \t\n")
+
+    static func normalized(_ s:String)->String {
+        String(s.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
+    }
+
+    private mutating func begin(_ event:SpeechPacket)->Bool {
+        guard let number=event.sentenceID else {return true}
+        let estimated=event.sentenceIDIsTimestamp
+        guard number>=0 else {return false}
+        if estimated {
+            if let done=completedTime,number<=done.start ||
+                (number-done.start<=250 && Self.normalized(event.text)==done.text) {return false}
+        } else if let done=completedID,number<=done {return false}
+
+        let same:Bool
+        if let current=currentSentence,timestamp==estimated {
+            // Compare with the first estimate rather than following drift
+            // forever. Stable numeric IDs never use the millisecond tolerance.
+            same=current==number || (estimated && abs(number-current)<=350)
+            if !same && number<current {return false}
+        } else {same=false}
+        if !same {
+            currentSentence=number
+            timestamp=estimated
+            consume("")
+        }
+        if event.sentenceEnded || event.last {
+            if estimated {completedTime=(number,Self.normalized(event.text))}
+            else {completedID=number}
+            currentSentence=nil
+        }
+        return true
+    }
+
+    /// A second ASR pass can insert or remove a few characters before an
+    /// already dispatched clause. Accept one unique nearby anchor, with wider
+    /// recovery on settled finals when second-pass ASR rewrites e.g. "谷歌" -> "Google".
+    private func boundary(in full:String,settled:Bool=false)->Int? {
+        let count=committed.count
+        if full.hasPrefix(committed) {return count}
+        guard !committed.hasPrefix(full),count>=2 else {return nil}
+        let upper=min(full.count,count+3)
+        for length in [3,2] where length<=count {
+            let lower=max(length,count-2)
+            guard lower<=upper else {continue}
+            let anchor=committed.suffix(length)
+            let nearby=Array(full.dropFirst(lower-length).prefix(upper-lower+length))
+            var end:Int?
+            for offset in lower...upper {
+                let start=offset-lower
+                guard nearby[start..<(start+length)].elementsEqual(anchor) else {continue}
+                guard end==nil else {return nil}
+                end=offset
+            }
+            if let end {return end}
+        }
+        guard settled else {return nil}
+        let wideUpper=min(full.count,count+10)
+        for trimTail in 0...min(2,count-2) {
+            let effectiveCount=count-trimTail
+            for length in [3,2] where length<=effectiveCount {
+                let lower=max(length,effectiveCount-6)
+                guard lower<=wideUpper else {continue}
+                let anchor=committed.dropLast(trimTail).suffix(length)
+                let nearby=Array(full.dropFirst(lower-length).prefix(wideUpper-lower+length))
+                var end:Int?
+                for offset in lower...wideUpper {
+                    let start=offset-lower
+                    guard nearby[start..<(start+length)].elementsEqual(anchor) else {continue}
+                    guard end==nil else {end = -1;break}
+                    end=offset
+                }
+                if let end,end>0 {return min(full.count,end+trimTail)}
+            }
+        }
+        return nil
+    }
+    private func settledClauseFallback(_ full:String)->String? {
+        let targetLen=committed.count
+        guard targetLen>=2 else {return nil}
+        var bestCut:String.Index?
+        var bestDist=Int.max
+        var normSoFar=0
+        let joinedConnectors=["然后","接着","接下来"]
+        for idx in full.indices {
+            let ch=full[idx]
+            if "，,。！？!?；;".contains(ch) {
+                let dist=abs(normSoFar-targetLen)
+                if normSoFar>=2 && dist<=8 && dist<bestDist {
+                    bestDist=dist
+                    bestCut=full.index(after:idx)
+                }
+            } else if (ch=="然" || ch=="接"), normSoFar>=2,
+                      joinedConnectors.contains(where:{full[idx...].hasPrefix($0)}) {
+                let dist=abs(normSoFar-targetLen)
+                if dist<=8 && dist<bestDist {
+                    bestDist=dist
+                    bestCut=idx
+                }
+            }
+            if !ch.isWhitespace && !ch.isPunctuation {
+                normSoFar+=1
+            }
+        }
+        if let bestCut {
+            let tail=String(full[bestCut...]).trimmingCharacters(in:Self.trim)
+            if !Self.normalized(tail).isEmpty {return tail}
+        }
+        return nil
+    }
+    private func suffix(_ full:String,after count:Int)->String {
+        var need=count,i=full.startIndex
+        while need>0 && i<full.endIndex {
+            if !full[i].isWhitespace && !full[i].isPunctuation {need-=1}
+            i=full.index(after:i)
+        }
+        // Advance past any closing quote that belonged to the just-consumed clause before trimming separator punctuation.
+        while i<full.endIndex && "》”」』’".contains(full[i]) {
+            i=full.index(after:i)
+        }
+        return String(full[i...]).trimmingCharacters(in:Self.trim)
+    }
+    private func uncommitted(_ full:String,settled:Bool=false)->String? {
+        guard !committed.isEmpty else {return full}
+        // A pause can occur immediately after an opening quotation mark.
+        // If the provider retained punctuation, consume it exactly once.
+        if let rawCommitted,full.hasPrefix(rawCommitted) {
+            return String(full.dropFirst(rawCommitted.count)).trimmingCharacters(in:Self.trim)
+        }
+        let normalized=Self.normalized(full)
+        // A final pass can expand "停下" to "停一下". Consume the revised
+        // phrase as a whole, leaving any subsequent request untouched.
+        if let prefix=consumedStopPrefix,normalized.hasPrefix(prefix) {
+            let phrase=suffix(full,after:prefix.count)
+            if let stop=SpeechBargeIn.splitStop(phrase) {return stop.remainder}
+            if normalized.hasPrefix(committed) {
+                let rest=suffix(full,after:committed.count)
+                if ["然后","接着","接下来"].contains(where:rest.hasPrefix) {return rest}
+                // An incomplete “停止” may become “停止播放”. Dropping the
+                // negation would incorrectly issue a command to start playback.
+                return phrase
+            }
+        }
+        if let count=boundary(in:normalized,settled:settled) {
+            return suffix(full,after:count)
+        }
+        if settled,normalized.count>committed.count,let recovered=settledClauseFallback(full) {
+            return recovered
+        }
+        return nil
+    }
+    private mutating func consume(_ prefix:String,raw:String?=nil) {
+        committed=prefix
+        rawCommitted=raw
+        consumedStopPrefix=nil
+        candidate=""
+        repeated=0
+        livePartial=nil
+    }
+    /// Invoked synchronously by the coordinator only when it used a live
+    /// control phrase. The next cumulative final cannot execute it twice.
+    mutating func commitLivePartial() {
+        guard let livePartial else {return}
+        consume(partialPrefix+Self.normalized(livePartial))
+        if SpeechBargeIn.isStop(livePartial,partial:true) {consumedStopPrefix=partialPrefix}
+    }
+    /// A terminal acknowledgement can be empty. Keep the last accepted
+    /// partial in full so an early clause (or a live stop) is never replayed.
+    mutating func finishPending()->String? {
+        guard let text=pendingText else {return nil}
+        pendingText=nil
+        guard let tail=uncommitted(text),!Self.normalized(tail).isEmpty else {return nil}
+        consume(Self.normalized(text),raw:text)
+        return tail.trimmed
+    }
+    private static func earlyClause(_ tail:String)->String? {
+        let connectors=["然后","接着","再帮我","接下来","继续","打开","切换到","请帮我","再","并","帮我",
+                        "在","我要","我想","去","用","搜","点","播","把","给"]
+        let joined=["然后打开","然后切换到","然后输入","接着打开","然后帮","然后播","然后搜","然后点","接着播","接着搜",
+                    "然后我","然后去","然后在","然后用","然后把","接着我","接着去","接着在","接着点"]
+        let corrections=["不对","不是","说错","不要","不用","别","取消","算了","停","改成","换成","纠正"]
+        let protected=["发送","输入","回复","提交","删除","转发","粘贴","内容","写下","写入","发给"]+corrections
+        let quotePairs:[Character:Character]=["“":"”","「":"」","『":"』","《":"》","‘":"’"]
+        guard tail.count<=4000 else {return nil}
+        var quoteStack=[Character]()
+        for i in tail.indices {
+            let ch=tail[i]
+            if ch=="\"" {
+                if quoteStack.last=="\"" { quoteStack.removeLast() } else { quoteStack.append("\"") }
+                continue
+            }
+            if quoteStack.last==ch { quoteStack.removeLast(); continue }
+            if let close=quotePairs[ch] { quoteStack.append(close); continue }
+            if !quoteStack.isEmpty { continue }
+            let followsPunctuation="，,。！？!?；;".contains(ch)
+            let rest:Substring
+            if followsPunctuation {
+                rest=tail[tail.index(after:i)...].drop(while:\.isWhitespace)
+                if !connectors.contains(where:rest.hasPrefix) {continue}
+            } else {
+                guard ch=="然" || ch=="接",i != tail.startIndex else {continue}
+                rest=tail[i...]
+                if !joined.contains(where:rest.hasPrefix) {continue}
+            }
+            let piece=String(tail[..<i]).trimmed
+            guard piece.count>=3,!protected.contains(where:piece.contains) else {return nil}
+            var following=normalized(String(rest))
+            for word in ["然后","接着","接下来","再"] where following.hasPrefix(word) {
+                following=String(following.dropFirst(word.count))
+                break
+            }
+            guard !following.isEmpty,!corrections.contains(where:following.hasPrefix) else {return nil}
+            let first=normalized(piece)
+            func stripPolite(_ s:String)->String {
+                var out=s
+                for p in ["麻烦你","请你","帮我","给我","替我","麻烦","请"] where out.hasPrefix(p) {
+                    out=String(out.dropFirst(p.count))
+                    break
+                }
+                return out
+            }
+            let f1=stripPolite(first), f2=stripPolite(following)
+            // A stammer or restart is not a second action.
+            if !f2.isEmpty && (f2.hasPrefix(f1) || f1.hasPrefix(f2)) {return nil}
+            return piece
+        }
+        return nil
+    }
+    mutating func update(_ event:SpeechPacket,settled:Bool=false)->[String] {
+        livePartial=nil
+        guard begin(event) else {return []}
+        pendingText=settled || event.last || event.sentenceEnded ? nil:event.text
+        var output=[String]()
+        var through=""
+        for part in event.parts where part.final && part.end>=0 {
+            through+=part.text
+            guard part.end>lastTime else {continue}
+            lastTime=part.end
+            if consumedStopPrefix != nil,Self.normalized(through)==committed {
+                // A separately finalized utterance is an explicit boundary
+                // even when the transport omits punctuation between parts.
+                consume(committed,raw:through)
+            } else if let tail=uncommitted(through),!Self.normalized(tail).isEmpty {
+                output.append(tail.trimmed)
+                consume(Self.normalized(through),raw:through)
+            }
+        }
+        let isSettled = settled || event.last || event.sentenceEnded
+        guard let tail=uncommitted(event.text,settled:isSettled),!Self.normalized(tail).isEmpty else {return output}
+        let full=Self.normalized(event.text)
+        if isSettled {
+            output.append(tail.trimmed)
+            consume(full,raw:event.text)
+            return output
+        }
+        partialPrefix=String(full.dropLast(Self.normalized(tail).count))
+        if let stop=SpeechBargeIn.splitStop(tail,partial:true) {
+            // Permit the following clause to survive a combined packet.
+            livePartial=stop.stop
+            candidate=""
+            repeated=0
+            return output
+        }
+        livePartial=tail.trimmed
+        guard let piece=Self.earlyClause(tail) else {candidate="";repeated=0;return output}
+        if candidate==piece {repeated+=1} else {candidate=piece;repeated=1}
+        if repeated>=2 {
+            consume(partialPrefix+Self.normalized(piece))
+            output.append(piece)
+        }
+        return output
+    }
+}
+
+@MainActor
+final class VoiceSpeechOutput: NSObject, AVSpeechSynthesizerDelegate, ObservableObject {
+    /// Natural conversational speech rate (1.0x default rate, never speed-first accelerated).
+    static let naturalRate: Float = AVSpeechUtteranceDefaultSpeechRate
+
+    @Published private(set) var isSpeaking = false
+    var onSpeakingChanged: ((Bool) -> Void)?
+
+    private let synthesizer = AVSpeechSynthesizer()
+    private var pendingClauseBuffer = ""
+    private static let clauseBoundaries: Set<Character> = ["。", "！", "？", "；", "\n", ".", "!", "?"]
+    fileprivate var internalSpeakingObserver: ((Bool) -> Void)?
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
+
+    func appendDelta(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        pendingClauseBuffer.append(delta)
+        drainCompletedClauses()
+    }
+
+    func flush() {
+        let remainder = pendingClauseBuffer.trimmed
+        pendingClauseBuffer = ""
+        guard !remainder.isEmpty else { return }
+        speak(remainder)
+    }
+
+    func speak(_ text: String) {
+        let clean = text.redacted.trimmed
+        guard !clean.isEmpty, clean != "［已隐藏］" else { return }
+        let utterance = AVSpeechUtterance(string: clean)
+        utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
+        utterance.rate = Self.naturalRate
+        setSpeakingState(true)
+        synthesizer.speak(utterance)
+    }
+
+    func stopSpeaking() {
+        pendingClauseBuffer = ""
+        synthesizer.stopSpeaking(at: .immediate)
+        setSpeakingState(false)
+    }
+
+    private func drainCompletedClauses() {
+        while let idx = pendingClauseBuffer.firstIndex(where: { Self.clauseBoundaries.contains($0) }) {
+            let endIdx = pendingClauseBuffer.index(after: idx)
+            let clause = String(pendingClauseBuffer[..<endIdx]).trimmed
+            pendingClauseBuffer.removeSubrange(..<endIdx)
+            if !clause.isEmpty {
+                speak(clause)
+            }
+        }
+    }
+
+    private func setSpeakingState(_ active: Bool) {
+        guard isSpeaking != active else { return }
+        isSpeaking = active
+        internalSpeakingObserver?(active)
+        onSpeakingChanged?(active)
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            self?.setSpeakingState(true)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.synthesizer.isSpeaking {
+                self.setSpeakingState(false)
+            }
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.synthesizer.isSpeaking {
+                self.setSpeakingState(false)
+            }
+        }
+    }
+}
+
+@MainActor
+final class VoiceInput:ObservableObject {
+    private final class EchoGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var speaking = false
+        private var cooldownUntilNs: UInt64 = 0
+        private static let tailCooldownNs: UInt64 = 220_000_000 // ~220ms post-TTS tail cooldown
+
+        func setSpeaking(_ active: Bool) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.withLock {
+                if active {
+                    speaking = true
+                    cooldownUntilNs = 0
+                } else {
+                    if speaking {
+                        cooldownUntilNs = now &+ Self.tailCooldownNs
+                    }
+                    speaking = false
+                }
+            }
+        }
+
+        var shouldSuppressMicInput: Bool {
+            let now = DispatchTime.now().uptimeNanoseconds
+            return lock.withLock {
+                speaking || now < cooldownUntilNs
+            }
+        }
+
+        func reset() {
+            lock.withLock {
+                speaking = false
+                cooldownUntilNs = 0
+            }
+        }
+    }
+
+    @Published private(set) var transcript=""
+    @Published private(set) var level:Double=0
+    @Published private(set) var isRecording=false
+    @Published var errorMessage:String?
+    let speechOutput = VoiceSpeechOutput()
+    private let echoGate = EchoGate()
+    var onResult:((String)->Void)?
+    var onFailure:((String)->Void)?
+    var onPartial:((String)->Void)?
+    var onUncommittedPartial:((String)->Void)?
+    var onTiming:((String,Date,String)->Void)?
+    var hasMicAccess:Bool { AVCaptureDevice.authorizationStatus(for:.audio) == .authorized }
+    var hasSpeechAccess:Bool { SFSpeechRecognizer.authorizationStatus() == .authorized }
+    private var engine:AVAudioEngine?
+    private var recognizer:SFSpeechRecognizer?
+    private var request:SFSpeechAudioBufferRecognitionRequest?
+    private var recognition:SFSpeechRecognitionTask?
+    private var socket:(any SpeechTransport)?
+    private var sending:Task<Void,Never>?
+    private var receiving:Task<Void,Never>?
+    private var settling:Task<Void,Never>?
+    private var rotate:Task<Void,Never>?
+    private var stream:AsyncStream<Data>.Continuation?
+    private var generation=UUID()
+    private var tap=false
+    private var cursor=TranscriptCursor()
+    private let speaker=AVSpeechSynthesizer()
+    private var first=Date()
+    private var lastWord=Date()
+    private var config=Preferences()
+    private var didHear=false
+    private var finishing:(started:Date,completion:()->Void)?
+    private var finishDeadline:Task<Void,Never>?
+    private var reconnectTask:Task<Void,Never>?
+    private var reconnectAttempts=0
+    var isFinishing:Bool {finishing != nil}
+    private var lastAudio=Date()
+
+    init() {
+        let gate = echoGate
+        speechOutput.internalSpeakingObserver = { speaking in
+            gate.setSpeaking(speaking)
+        }
+        speechOutput.onSpeakingChanged = { speaking in
+            gate.setSpeaking(speaking)
+        }
+    }
+
+    /// The listener can consume only the suffix presented by the active
+    /// callback. No microphone or transport state changes when it does so.
+    func commitLivePartial() {cursor.commitLivePartial()}
+
+    func requestPermissions(cloud:Bool) async {
+        if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
+            _=await AVCaptureDevice.requestAccess(for:.audio)
+        }
+        if !cloud && SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            await withCheckedContinuation { (c:CheckedContinuation<Void,Never>) in
+                SFSpeechRecognizer.requestAuthorization{_ in c.resume()}
+            }
+        }
+        errorMessage=hasMicAccess && (cloud || hasSpeechAccess) ? nil : "请在系统设置中允许语音权限。"
+    }
+    func begin(_ prefs:Preferences) {
+        begin(prefs,preserveReconnectCount:false)
+    }
+    private func begin(_ prefs:Preferences,preserveReconnectCount:Bool) {
+        guard !isRecording else {return}
+        let priorAttempts = preserveReconnectCount ? reconnectAttempts : 0
+        cancel()
+        reconnectAttempts = priorAttempts
+        config=prefs
+        let cloud=prefs.recognition != .system
+        errorMessage=nil
+        guard hasMicAccess,cloud || hasSpeechAccess else {fail("请先开启语音所需的系统权限。");return}
+        let current=generation
+        do {
+            let setup=Date()
+            let engine=AVAudioEngine()
+            self.engine=engine
+            let input=engine.inputNode
+            let format=input.outputFormat(forBus:0)
+            guard format.sampleRate>0,format.channelCount>0 else {throw DiveError("没有可用的麦克风。")}
+            let encoder=try cloud ? PCM16Encoder(source:format) : nil
+            onTiming?("asr.engine",setup,"音频输入与格式就绪")
+            let req=cloud ? nil : SFSpeechAudioBufferRecognitionRequest()
+            let feed:AsyncStream<Data>.Continuation?
+            if cloud {
+                let pair=AsyncStream.makeStream(of:Data.self,bufferingPolicy:.bufferingOldest(128))
+                feed=pair.continuation
+                stream=pair.continuation
+                guard let account=try prefs.recognition.credentials(in:prefs) else {throw DiveError("语音配置无效。")}
+                let lookup=Date()
+                let key=try Vault.key(for:account)
+                onTiming?("asr.credentials",lookup,"语音凭据读取完成")
+                let transport:any SpeechTransport
+                if prefs.recognition == .ark {transport=try ArkSpeech(key:key)}
+                else {transport=try BailianSpeech(endpoint:account,key:key,model:prefs.recognition)}
+                socket=transport
+                connect(transport,frames:pair.stream,session:current)
+            } else {
+                feed=nil
+                guard let req,let recognizer=SFSpeechRecognizer(locale:Locale(identifier:"zh-CN")),recognizer.isAvailable else {
+                    throw DiveError("中文听写暂不可用。请检查系统听写服务。")
+                }
+                self.recognizer=recognizer
+                self.request=req
+                req.requiresOnDeviceRecognition=recognizer.supportsOnDeviceRecognition
+                req.shouldReportPartialResults=true
+                req.addsPunctuation=true
+                req.contextualStrings=["浏览器","点击","发送","切换到","关闭窗口","搜索","打开","输入"]
+                recognition=recognizer.recognitionTask(with:req){[weak self] value,error in
+                    let text=value?.bestTranscription.formattedString
+                    let final=value?.isFinal ?? false
+                    let failed=error != nil
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation==current else {return}
+                        if let text,!text.isEmpty {
+                            self.consume(SpeechPacket(text:text,parts:[],last:final),session:current)
+                            if !final,self.isRecording,current==self.generation {self.appleSettle(text,session:current)}
+                        }
+                        guard current==self.generation else {return}
+                        if self.isFinishing {
+                            if final || failed {self.completeUtterance(current,reason:final ? "系统听写已结束":"系统听写提前结束")}
+                            return
+                        }
+                        if final || (failed && -self.first.timeIntervalSinceNow>8) {self.renew(current)}
+                        else if failed {self.fail("系统听写中断，请检查系统语音服务。")}
+                    }
+                }
+            }
+            let gate = self.echoGate
+            let process: @Sendable (AVAudioPCMBuffer)->Void = { [weak self] buffer in
+                if gate.shouldSuppressMicInput {
+                    return
+                }
+                if let req {req.append(buffer)}
+                if let encoder,let feed,let data=encoder.convert(buffer) {
+                    if case .dropped = feed.yield(data) {
+                        Task { @MainActor [weak self] in
+                            guard let self,self.generation==current else {return}
+                            self.fail("网络跟不上语速，已停止，避免漏听指令。")
+                        }
+                    }
+                }
+                guard let samples=buffer.floatChannelData?[0],buffer.frameLength>0 else {return}
+                let n=Int(buffer.frameLength)
+                var sum:Float=0
+                for i in stride(from:0,to:n,by:4) {sum += samples[i]*samples[i]}
+                let value=min(1,Double(sqrt(sum/Float(max(n/4,1))))*10)
+                Task { @MainActor [weak self] in
+                    guard let self,self.generation==current,self.isRecording else {return}
+                    self.level=value
+                    if value>0.055 {self.lastAudio=Date()}
+                }
+            }
+            let capture=Date()
+            #if compiler(>=6.4)
+            if #available(macOS 27,*) {
+                try input.installAudioTap(onBus:0,bufferSize:AVAudioFrameCount(format.sampleRate/10),format:format) { buffer,_ in
+                    process(AVAudioPCMBuffer(copying:buffer))
+                }
+            } else {
+                input.installTap(onBus:0,bufferSize:4096,format:format) {buf,_ in process(buf)}
+            }
+            #else
+            input.installTap(onBus:0,bufferSize:4096,format:format) {buf,_ in process(buf)}
+            #endif
+            tap=true
+            engine.prepare()
+            try engine.start()
+            first=Date()
+            lastAudio=first
+            lastWord=first
+            isRecording=true
+            didHear=false
+            onTiming?("asr.capture",capture,"麦克风采集已启动")
+            rotate=Task { [weak self] in
+                // Rotate only in silence, to bound memory consumed by cumulative
+                // transcripts. Nothing is replayed when reconnecting.
+                try? await Task.sleep(for:.seconds(prefs.recognition.isBailian ? 1200 : (cloud ? 130:47)))
+                while !Task.isCancelled,let self,current==self.generation {
+                    if -self.lastAudio.timeIntervalSinceNow>1.8 && -self.lastWord.timeIntervalSinceNow>1.4 {self.renew(current);return}
+                    try? await Task.sleep(for:.seconds(1))
+                }
+            }
+        } catch {fail(error.localizedDescription.redacted)}
+    }
+    // The socket drains PCM independently of UI redraws, AX IPC and file I/O.
+    nonisolated static func sendFrames(_ frames:AsyncStream<Data>,via transport:any SpeechTransport) async throws {
+        var data=Data()
+        for await chunk in frames {
+            try Task.checkCancellation()
+            data.append(chunk)
+            while data.count>=3200 {
+                try Task.checkCancellation()
+                let part=Data(data.prefix(3200))
+                data.removeFirst(3200)
+                try await transport.push(part,last:false)
+            }
+        }
+        // A graceful stream finish drains buffered audio before this final
+        // push. A hard stop cancels the sender first and sends no end marker.
+        try Task.checkCancellation()
+        try await transport.push(data,last:true)
+    }
+    private func connect(_ transport:any SpeechTransport,frames:AsyncStream<Data>,session:UUID) {
+        sending=Task { [weak self] in
+            do {
+                try await transport.connect()
+                guard let self,self.generation==session else {return}
+                self.onTiming?("asr.connect",self.first,"语音连接已打开")
+                self.receiving=Task { [weak self] in
+                    do {
+                        while !Task.isCancelled {
+                            let result=try await transport.receive()
+                            guard let self,self.generation==session else {return}
+                            self.consume(result,session:session)
+                            if result.last {
+                                if self.isFinishing {self.completeUtterance(session,reason:"已收到末包")}
+                                else {self.renew(session)}
+                                return
+                            }
+                        }
+                    } catch {self?.connectionEnded(error,session:session)}
+                }
+                try await Self.sendFrames(frames,via:transport)
+            } catch {self?.connectionEnded(error,session:session)}
+        }
+    }
+    private func connectionEnded(_ error:Error,session:UUID) {
+        guard generation==session else {return}
+        if isFinishing {completeUtterance(session,reason:"语音连接提前结束");return}
+        let code=socket?.status ?? 0
+        if -first.timeIntervalSinceNow > 10 { reconnectAttempts = 0 }
+        let retryable = !(error is DiveError) && !(400..<500).contains(code) && reconnectAttempts < 3
+        if retryable {
+            let attempt = reconnectAttempts + 1
+            let delays = [400, 900, 1800]
+            let delayMs = delays[min(attempt - 1, delays.count - 1)]
+            let prefs = config
+            onTiming?("asr.reconnect",Date(),"语音连接波动（\(code)），\(delayMs)ms 后第 \(attempt) 次自动重连")
+            cancel()
+            reconnectAttempts = attempt
+            let pendingGen = generation
+            reconnectTask = Task { [weak self] in
+                try? await Task.sleep(for:.milliseconds(delayMs))
+                guard !Task.isCancelled,let self,self.generation==pendingGen else {return}
+                self.begin(prefs,preserveReconnectCount:true)
+            }
+            return
+        }
+        let detail=(error as? DiveError)?.message ?? "\(config.recognition.label)中断（\(code)），请检查网络或改用系统听写。"
+        fail(detail)
+    }
+    private func renew(_ session:UUID) {
+        guard isRecording,session==generation else {return}
+        let prefs=config
+        cancel()
+        begin(prefs,preserveReconnectCount:false)
+    }
+    private func appleSettle(_ text:String,session:UUID) {
+        settling?.cancel()
+        settling=Task { [weak self] in
+            try? await Task.sleep(for:.milliseconds(900))
+            guard !Task.isCancelled,let self,session==self.generation,self.isRecording else {return}
+            self.consume(SpeechPacket(text:text,parts:[],last:false),settled:true,session:session)
+        }
+    }
+    private func consume(_ packet:SpeechPacket,settled:Bool=false,session:UUID) {
+        guard session==generation,!packet.text.isEmpty || !packet.parts.isEmpty else {return}
+        if !didHear {
+            didHear=true
+            reconnectAttempts=0
+            onTiming?("asr.partial",first,"收到首段识别")
+        }
+        lastWord=Date()
+        transcript=String(packet.text.suffix(180))
+        onPartial?(transcript)
+        guard session==generation else {return}
+        let completed=cursor.update(packet,settled:settled)
+        for line in completed where session==generation {
+            guard !line.trimmed.isEmpty else {continue}
+            onTiming?("asr.segment",lastAudio,"已稳定分句，共 \(line.count) 字")
+            onResult?(line)
+        }
+        if session==generation,let tail=cursor.livePartial {onUncommittedPartial?(tail)}
+    }
+    private func fail(_ message:String) {
+        cancel()
+        errorMessage=message
+        onFailure?(message)
+    }
+    /// Only an explicit press-and-hold release uses this path. Keep the
+    /// current session receptive to onResult until completion. A hard stop
+    /// invalidates both late ASR callbacks and the completion itself.
+    func finishUtterance(_ completion:@escaping ()->Void) {
+        guard !isFinishing else {return}
+        guard isRecording else {completion();return}
+        let session=generation
+        finishing=(Date(),completion)
+        rotate?.cancel()
+        settling?.cancel()
+        stopCapture()
+        finishDeadline=Task { [weak self] in
+            try? await Task.sleep(for:.seconds(2))
+            guard !Task.isCancelled else {return}
+            self?.completeUtterance(session,reason:"等待语音末包超时")
+        }
+    }
+    private func completeUtterance(_ session:UUID,reason:String) {
+        guard session==generation,let finishing else {return}
+        if let tail=cursor.finishPending() {
+            onTiming?("asr.tail",lastAudio,"收尾补全未提交的识别片段")
+            onResult?(tail)
+        }
+        // A delivered command can synchronously end or replace the session.
+        guard session==generation else {return}
+        onTiming?("asr.finish",finishing.started,reason)
+        cancel()
+        finishing.completion()
+    }
+    private func stopCapture() {
+        engine?.stop()
+        if tap {engine?.inputNode.removeTap(onBus:0);tap=false}
+        engine=nil
+        stream?.finish();stream=nil
+        request?.endAudio();request=nil
+        level=0
+        isRecording=false
+    }
+    func cancel() {
+        generation=UUID()
+        reconnectTask?.cancel();reconnectTask=nil
+        reconnectAttempts=0
+        finishing=nil
+        finishDeadline?.cancel();finishDeadline=nil
+        speaker.stopSpeaking(at:.immediate)
+        speechOutput.stopSpeaking()
+        echoGate.reset()
+        settling?.cancel();rotate?.cancel()
+        sending?.cancel();receiving?.cancel()
+        stopCapture()
+        socket?.close();socket=nil
+        sending=nil;receiving=nil;rotate=nil;settling=nil
+        recognition?.cancel()
+        recognition=nil;recognizer=nil
+        cursor=TranscriptCursor()
+        transcript=""
+    }
+    func speakStreamingDelta(_ delta: String) {
+        speechOutput.appendDelta(delta)
+    }
+    func flushSpeechOutput() {
+        speechOutput.flush()
+    }
+    func stopSpeaking() {
+        speaker.stopSpeaking(at: .immediate)
+        speechOutput.stopSpeaking()
+    }
+    func say(_ text:String) {
+        guard !isRecording else {return}
+        let clean = text.redacted.trimmed
+        guard !clean.isEmpty else { return }
+        let speech=AVSpeechUtterance(string:clean)
+        speech.voice=AVSpeechSynthesisVoice(language:"zh-CN")
+        speech.rate=VoiceSpeechOutput.naturalRate
+        speaker.speak(speech)
+    }
+}
+

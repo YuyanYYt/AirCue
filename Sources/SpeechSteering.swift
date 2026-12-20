@@ -1,0 +1,156 @@
+import Foundation
+
+/// Classify only the first clause from a new utterance. Later clauses from
+/// that utterance are already ordered by the speaker, never competing goals.
+enum SpeechDecision:Equatable {
+    case stop, duplicate, queue, steer(String)
+}
+
+struct SpeechSteering {
+    struct Turn {
+        let goal:String
+        let app:String
+        let delivered:[String]
+        let state:RunState
+        let ended:Date
+    }
+    private(set) var turns=[Turn]()
+    private(set) var revision=0
+    private(set) var interruptions=0
+    private(set) var delivered=[String]()
+    private static let connectors=["然后","接着","接下来","之后","完了","下一步","再打开","再切换","再搜索","再点","再输入","再关闭","再退出","并且","继续向","再帮我"]
+    private static let corrections=["不对","不是","说错了","我说错了","改成","改为","改搜","换成","纠正","不要","不用","先别","别再","改一下","重新"]
+    private static let ignored:Set<String>=["input.skipped","input.inspect","input.wait"]
+    static func continuation(_ phrase:String)->Bool {
+        var raw=phrase.trimmed
+        for prefix in connectors where raw.hasPrefix(prefix) {
+            raw=String(raw.dropFirst(prefix.count)).trimmingCharacters(in:.punctuationCharacters.union(.whitespaces))
+            return !corrections.contains(where:raw.hasPrefix)
+        }
+        return false
+    }
+    static func equivalent(_ x:String,_ y:String)->Bool {
+        // This key is used only for comparison. Never send it to the planner
+        // or an editor, and never fold punctuation inside a quotation.
+        let trim=CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"。，,；;！？!?"))
+        func key(_ value:String)->String {
+            var s=value.trimmed[...]
+            let prefixes=["然后","接着","接下来","请你","请","麻烦你","麻烦","帮我","替我","给我"]
+            while let word=prefixes.first(where:s.hasPrefix) {
+                s=s.dropFirst(word.count).drop(while:{$0.isWhitespace || "，,。；;".contains($0)})
+            }
+            // A terminal particle in a dictated message may be intentional.
+            if ["输入","听写","写下","写入","回复","发送","粘贴","发给"].contains(where:s.contains) {
+                return String(s)
+            }
+            var body=String(s).trimmingCharacters(in:trim)
+            if let verb=["搜索一下","搜一下","搜一搜","搜索","搜"].first(where:body.hasPrefix) {
+                body="搜索"+String(body.dropFirst(verb.count)).trimmed
+            }
+            if ["搜索","点击","打开","关闭","播放","选择","切换"].contains(where:body.hasPrefix) {
+                for suffix in ["吧","一下"] where body.hasSuffix(suffix) && body.count>suffix.count+2 {
+                    body=String(body.dropLast(suffix.count)).trimmed
+                }
+            }
+            return body
+        }
+        let a=key(x),b=key(y)
+        return !a.isEmpty && (a==b || (PlaybackIntent.isFirst(a) && PlaybackIntent.isFirst(b)))
+    }
+    func classify(_ phrase:String,active:String?,queued:String?,target:AppTarget?,apps:[AppTarget],
+                  now:Date=Date(),dictating:Bool=false)->SpeechDecision {
+        let current=queued ?? active
+        let last=turns.last.flatMap{now.timeIntervalSince($0.ended)<45 ? $0:nil}
+        if !dictating {
+            if SpeechBargeIn.isStop(phrase,partial:false) {return .stop}
+            if let change=SpeechRevision.parse(phrase,previous:current ?? last?.goal ?? "",target:target,apps:apps) {
+                switch change {
+                case .cancel:return .stop
+                case .replace(let goal):return .steer(goal)
+                }
+            }
+        }
+        let retry=phrase.hasPrefix("再") || phrase.hasPrefix("继续") || phrase.hasPrefix("重新")
+        if !dictating,!retry,ScrollRequest.parse(phrase)==nil,MediaIntent.parse(phrase)==nil {
+            if [active,queued].compactMap({$0}).contains(where:{Self.equivalent(phrase,$0)}) {return .duplicate}
+            if current==nil,let last,last.state == .completed,now.timeIntervalSince(last.ended)<4.5,
+               Self.equivalent(phrase,last.goal) {return .duplicate}
+        }
+        guard let current else {return .queue}
+        if Self.continuation(phrase) {return .queue}
+        let correcting=Self.corrections.contains(where:phrase.hasPrefix)
+        let launching=AppTarget.requestedStart(current,apps:apps) ?? target
+        let next=AppTarget.requestedStart(phrase,apps:apps)
+        if !correcting,let launching,launching.onlyLaunch(current),
+           next==nil || next?.id==launching.id ||
+            BrowserTask.continuation(phrase,after:current,in:launching,apps:apps)?.search != nil {return .queue}
+        if !correcting {
+            let webTarget = (target?.webCapable == true ? target : apps.first(where: { $0.defaultBrowser }))
+            if let app = target ?? webTarget {
+                let currentIsSearchOrOpen = SearchCommand.parse(current, target: app) != nil
+                    || (app.webCapable && BrowserTask.parse(current, in: app, allowImplicitOpen: true) != nil)
+                if currentIsSearchOrOpen && Self.usesResults(phrase) { return .queue }
+            }
+            if let browser = webTarget,
+               let nextTask = BrowserTask.parse(phrase, in: browser, allowImplicitOpen: true) {
+                let prevTask = BrowserTask.parse(current, in: browser, allowImplicitOpen: true)
+                let prevSite = prevTask?.destination
+                    ?? prevTask?.search?.command.query
+                    ?? SearchCommand.parse(current, target: browser)?.query
+                if let nextDest = nextTask.destination, let prevSite,
+                   prevSite.localizedCaseInsensitiveCompare(nextDest) == .orderedSame {
+                    return .queue
+                }
+                if prevTask?.open == true, prevTask?.destination != nil,
+                   nextTask.destination == nil, nextTask.search != nil {
+                    return .queue
+                }
+            }
+        }
+        return .steer(phrase)
+    }
+
+    /// A queued rank or pronoun refers to the requested results. If a search
+    /// was never confirmed, the old page is not a substitute for those results.
+    func missingResults(for phrase:String,in target:AppTarget?,queuedAt:Date,now:Date=Date())->Bool {
+        guard let target,let previous=turns.last,previous.app==target.id,
+              previous.state != .completed,now.timeIntervalSince(previous.ended)<45,
+              queuedAt<=previous.ended || Self.continuation(phrase),
+              BrowserTask.parse(previous.goal,in:target)?.search != nil ||
+                SearchSequence.parse(previous.goal,target:target) != nil else {return false}
+        return Self.usesResults(phrase)
+    }
+    static func usesResults(_ phrase:String)->Bool {
+        ClickRequest.ordinal(phrase) || PlaybackIntent.refersToResult(phrase) ||
+            PlaybackIntent.isFirst(phrase) || SearchSequence.episodeLabel(phrase) != nil
+    }
+    mutating func begin() {delivered.removeAll(keepingCapacity:true)}
+    mutating func record(stage:String,summary:String,route:String?) {
+        guard stage.hasPrefix("input."),!stage.hasSuffix(".failed"),!Self.ignored.contains(stage),
+              route != "practice",!(stage=="input.search" && route=="AX") else {return}
+        delivered.append(summary.redacted.compact)
+        if delivered.count>8 {delivered.removeFirst()}
+    }
+    mutating func remember(goal:String,app:String,state:RunState,now:Date=Date()) {
+        turns.removeAll {now.timeIntervalSince($0.ended)>=45}
+        turns.append(Turn(goal:String(goal.redacted.compact.prefix(110)),app:app,
+                          delivered:delivered,state:state,ended:now))
+        if turns.count>5 {turns.removeFirst(turns.count-5)}
+        delivered.removeAll(keepingCapacity:true)
+    }
+    mutating func interrupt() {revision+=1;interruptions+=1}
+    func hasContext(now:Date=Date())->Bool {
+        turns.last.map{now.timeIntervalSince($0.ended)<45} ?? false
+    }
+    func context(for app:String,now:Date=Date())->[String] {
+        guard !app.isEmpty else {return []}
+        let lines=turns.suffix(5).compactMap { turn -> String? in
+            guard turn.app==app,now.timeIntervalSince(turn.ended)<45 else {return nil}
+            let receipt=turn.delivered.isEmpty ? "没有已记录的派发":turn.delivered.suffix(4).joined(separator:"、")
+            return "前一指令「\(turn.goal)」· \(turn.state.label) · \(receipt)"
+        }
+        guard !lines.isEmpty else {return []}
+        return ["同一听写会话中的历史，仅供理解指代和纠正。当前目标优先。对照最新画面检查已发生的操作，勿重放旧指令或再次发送。"]+lines
+    }
+}
+

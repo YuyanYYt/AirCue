@@ -1,0 +1,529 @@
+import AppKit
+import ApplicationServices
+import ScreenCaptureKit
+import Carbon
+
+struct AppTarget: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let path: URL
+    var defaultBrowser=false
+    var defaultMail=false
+    var localNames=[String]()
+    var handlesWeb=false
+    var handlesMail=false
+    var webCapable:Bool {defaultBrowser || handlesWeb}
+    var mailCapable:Bool {defaultMail || handlesMail}
+    var aliases: [String] {
+        var names=[name,path.deletingPathExtension().lastPathComponent] + localNames
+        // Use installed metadata for names in both UI languages. Names are
+        // for resolving an app only and never select its interaction logic.
+        if webCapable {
+            let words=name.split(separator:" ")
+            if let last=words.last,words.count==2,last.count>=4 {names.append(String(last))}
+        }
+        if defaultBrowser {names+=["默认浏览器","浏览器","网页浏览器","系统浏览器","browser","default browser"]}
+        if defaultMail {
+            names+=["默认邮箱","系统邮箱","邮箱","电子邮箱","邮件客户端","mail","email"]
+        } else if handlesMail {
+            names+=["邮箱","电子邮箱","邮件客户端"]
+        }
+        if id.lowercased().hasPrefix("com.apple.") {
+            names += names.flatMap {["苹果"+$0,"Apple "+$0,"Apple"+$0,"苹果 "+$0]}
+        }
+        return names.filter { !$0.isEmpty }
+    }
+    private static func compactKey(_ raw: String) -> String {
+        String(raw.lowercased().filter { !$0.isWhitespace && !"-_.".contains($0) })
+    }
+    private static func phoneticKey(_ raw: String) -> String? {
+        let trimmed = raw.trimmed
+        guard !trimmed.isEmpty else { return nil }
+        let hasIdeograph = trimmed.unicodeScalars.contains { $0.properties.isIdeographic }
+        let latin: String
+        if hasIdeograph {
+            guard let t = trimmed.applyingTransform(.toLatin, reverse: false)?
+                    .applyingTransform(.stripCombiningMarks, reverse: false) else { return nil }
+            latin = t
+        } else {
+            latin = trimmed
+        }
+        let clean = String(latin.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        return clean.count >= 4 ? clean : nil
+    }
+    private static func aliasMatches(_ alias: String, _ query: String) -> Bool {
+        let q = query.trimmed
+        guard !q.isEmpty else { return false }
+        if alias.localizedCaseInsensitiveCompare(q) == .orderedSame { return true }
+        let ca = compactKey(alias), cq = compactKey(q)
+        if ca.count >= 2 && ca == cq { return true }
+        // Allow phonetic matching only across CJK <-> Latin scripts (e.g. "妙言"/"妙颜" <-> "MiaoYan")
+        // so distinct CJK words that happen to be homophones never cross-match each other.
+        let aliasCJK = alias.unicodeScalars.contains { $0.properties.isIdeographic }
+        let queryCJK = q.unicodeScalars.contains { $0.properties.isIdeographic }
+        if aliasCJK != queryCJK, let pa = phoneticKey(alias), let pq = phoneticKey(q), pa == pq {
+            return true
+        }
+        return false
+    }
+    func matches(_ query: String) -> Bool {
+        aliases.contains { Self.aliasMatches($0, query) }
+    }
+    func mentioned(in goal:String) -> Bool {
+        let compactGoal = Self.compactKey(goal)
+        return aliases.contains { alias in
+            guard alias.count >= 2 else { return false }
+            if goal.localizedCaseInsensitiveContains(alias) { return true }
+            let ca = Self.compactKey(alias)
+            if ca.count >= 3 && compactGoal.contains(ca) { return true }
+            return false
+        }
+    }
+    /// Unambiguous app names can be resolved before capturing a window. Avoid
+    /// uploading the previous application for a local "open app" instruction.
+    static func launchText(_ goal:String) -> (rest:String, explicit:Bool) {
+        var s=SpokenPrefix.clean(goal).trimmed.lowercased().trimmingCharacters(in:.punctuationCharacters)
+        func remove(_ prefixes:[String]) -> Bool {
+            guard let prefix=prefixes.first(where:{s.hasPrefix($0)}) else {return false}
+            s=String(s.dropFirst(prefix.count)).trimmingCharacters(in:.whitespacesAndNewlines.union(.punctuationCharacters))
+            return true
+        }
+        for _ in 0..<5 {
+            if !remove(["接下来","然后","接着","现在","再","麻烦你","麻烦","请你","请","please ",
+                        "你来","你","能不能","能否","试着","尝试一下","尝试","试试","帮我","给我","替我","让他","让它"]) {break}
+        }
+        let explicit=remove(["打开一下","切换到","切换至","启动","打开","切到","进入","open ","switch to "])
+        if explicit { _=remove(["我的","一下","一个","那个","这个"]) } else { _=remove(["去","在","使用","用","那个","这个"]) }
+        return (s,explicit)
+    }
+    func onlyLaunch(_ goal:String) -> Bool {
+        let (s,explicit)=Self.launchText(goal)
+        guard explicit else {return false}
+        let suffixes=["","吧","一下","应用","应用程序","软件","这个应用","客户端","桌面版","播放器","浏览器","视频","app"," app"]
+        for suffix in suffixes where s.hasSuffix(suffix) {
+            let candidate = String(s.dropLast(suffix.count)).trimmed
+            if !candidate.isEmpty && matches(candidate) { return true }
+        }
+        return false
+    }
+    static func requestedStart(_ goal:String, apps:[Self])->Self? {
+        let s=launchText(goal).rest
+        guard !s.isEmpty else { return nil }
+        let matches=apps.flatMap { app in app.aliases.compactMap { alias -> (Int,Self)? in
+            guard alias.count>1 else { return nil }
+            if s.hasPrefix(alias.lowercased()) {
+                return (alias.count + 100, app)
+            }
+            return nil
+        } }
+        if let best=matches.max(by:{$0.0<$1.0}),
+           !matches.contains(where:{$0.0 == best.0 && $0.1.id != best.1.id}) {
+            return best.1
+        }
+        // Space-insensitive & cross-script phonetic prefix fallback (e.g. "Local Send", "C C Switch", "妙言").
+        let head = s.split(maxSplits: 1, whereSeparator: { "，,。；;".contains($0) }).first.map(String.init) ?? s
+        var cleaned = head.trimmed
+        for connector in ["然后","接着","接下来","再"] {
+            if let r = cleaned.range(of: connector) {
+                cleaned = String(cleaned[..<r.lowerBound]).trimmed
+            }
+        }
+        for suffix in ["里面","里","中","上","吧","一下","应用","软件","app"] where cleaned.count > suffix.count && cleaned.hasSuffix(suffix) {
+            let stripped = String(cleaned.dropLast(suffix.count)).trimmed
+            let exact = apps.filter { $0.matches(stripped) }
+            if exact.count == 1 { return exact[0] }
+        }
+        let exact = apps.filter { $0.matches(cleaned) }
+        if exact.count == 1 { return exact[0] }
+        let compactRest = compactKey(cleaned)
+        let compactMatches = apps.flatMap { app in app.aliases.compactMap { alias -> (Int, Self)? in
+            let ca = compactKey(alias)
+            guard ca.count >= 3, compactRest.hasPrefix(ca) else { return nil }
+            return (ca.count, app)
+        } }
+        guard let bestCompact = compactMatches.max(by: { $0.0 < $1.0 }),
+              !compactMatches.contains(where: { $0.0 == bestCompact.0 && $0.1.id != bestCompact.1.id }) else { return nil }
+        return bestCompact.1
+    }
+    static func blocked(_ bundle:String) -> Bool {
+        let s=bundle.lowercased()
+        return s.isEmpty || s == Bundle.main.bundleIdentifier?.lowercased() || s=="com.aircue.mac" || s=="com.cptdive.mac"
+    }
+    // Some embedded processes register as regular apps with the same
+    // localized display name. Resolve them only through a real enclosing
+    // application bundle. Distinct installs and named companion apps stay visible.
+    static func enclosingID(of target:Self,in apps:[Self])->String? {
+        let child=target.path.standardizedFileURL.path
+        return apps.filter { app in
+            app.id != target.id && app.name.localizedCaseInsensitiveCompare(target.name) == .orderedSame &&
+            child.hasPrefix(app.path.standardizedFileURL.path + "/Contents/")
+        }.min(by:{$0.path.path.count<$1.path.path.count})?.id
+    }
+}
+
+@MainActor
+final class AppCatalog {
+    private(set) var all = [AppTarget]()
+    private var parents=[String:String]()
+    func primaryID(_ id:String)->String {parents[id] ?? id}
+    var names: [String] { all.map(\.name) }
+    func refresh() {
+        let workspace=NSWorkspace.shared
+        // Launch Services resolves the user's chosen browser locally. The
+        // placeholder is never opened and does not perform a network request.
+        let browser=workspace.urlForApplication(toOpen:URL(string:"https://example.invalid/")!)
+        let webPaths=Set(workspace.urlsForApplications(toOpen:URL(string:"https://example.invalid/")!).map(\.standardizedFileURL))
+        let browserID=browser.flatMap {Bundle(url:$0)?.bundleIdentifier}
+        let mailApp=workspace.urlForApplication(toOpen:URL(string:"mailto:example@example.invalid")!)
+        let mailPaths=Set(workspace.urlsForApplications(toOpen:URL(string:"mailto:example@example.invalid")!).map(\.standardizedFileURL))
+        let mailID=mailApp.flatMap {Bundle(url:$0)?.bundleIdentifier}
+        var targets=[String:AppTarget]()
+        func add(id:String?, name:String?, path:URL?) {
+            guard let id, !AppTarget.blocked(id), let name, !name.isEmpty, let path, path.isFileURL,
+                  path.pathExtension=="app", targets[id] == nil else { return }
+            let bundle=Bundle(url:path)
+            let localized=["CFBundleName","CFBundleDisplayName"].flatMap {key in
+                [bundle?.object(forInfoDictionaryKey:key) as? String,bundle?.infoDictionary?[key] as? String]
+            }.compactMap{$0}.filter{!$0.isEmpty && $0.count<=80}
+            let extras=Set(localized).subtracting([name,path.deletingPathExtension().lastPathComponent])
+            let stdPath=path.standardizedFileURL
+            targets[id]=AppTarget(id:id,name:name,path:path,defaultBrowser:id==browserID,defaultMail:id==mailID,
+                                  localNames:extras.sorted(),handlesWeb:webPaths.contains(stdPath),
+                                  handlesMail:mailPaths.contains(stdPath))
+        }
+        for app in workspace.runningApplications where app.activationPolicy == .regular {
+            add(id:app.bundleIdentifier,name:app.localizedName,path:app.bundleURL)
+        }
+        let fm=FileManager.default
+        if let browser {
+            add(id:browserID,name:fm.displayName(atPath:browser.path).replacingOccurrences(of:".app",with:""),path:browser)
+        }
+        let roots=["/Applications","/System/Applications","/Applications/Utilities","/System/Applications/Utilities",
+                   fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+        for root in roots {
+            let entries=(try? fm.contentsOfDirectory(at:URL(fileURLWithPath:root),includingPropertiesForKeys:[.localizedNameKey],options:[.skipsHiddenFiles])) ?? []
+            for url in entries where url.pathExtension=="app" {
+                guard let bundle=Bundle(url:url), let id=bundle.bundleIdentifier,
+                      !AppTarget.blocked(id), targets[id] == nil,
+                      bundle.object(forInfoDictionaryKey:"LSUIElement") as? Bool != true,
+                      bundle.object(forInfoDictionaryKey:"LSBackgroundOnly") as? Bool != true else {continue}
+                var name=fm.displayName(atPath:url.path)
+                if name.lowercased().hasSuffix(".app") { name=String(name.dropLast(4)) }
+                add(id:id,name:name,path:url)
+            }
+        }
+        let installed=Array(targets.values)
+        parents.removeAll(keepingCapacity:true)
+        for target in installed where target.path.path.contains(".app/Contents/") {
+            parents[target.id]=AppTarget.enclosingID(of:target,in:installed)
+        }
+        all=installed.filter{parents[$0.id]==nil}.sorted{$0.name.localizedStandardCompare($1.name) == .orderedAscending}
+    }
+    func resolve(_ name:String) throws -> AppTarget {
+        let found=all.filter{$0.matches(name)}
+        guard found.count==1,let target=found.first else { throw DiveError("未找到唯一匹配的应用「\(name)」。请在控制台选择。") }
+        return target
+    }
+    func activate(_ target:AppTarget) async throws -> pid_t {
+        try Task.checkCancellation()
+        guard !AppTarget.blocked(target.id), all.contains(target),
+              Bundle(url:target.path)?.bundleIdentifier==target.id else { throw DiveError("该应用不在可操作列表内。") }
+        let workspace=NSWorkspace.shared
+        if let front=workspace.frontmostApplication,front.bundleIdentifier==target.id,
+           !front.isHidden, DesktopCapture.window(for:front.processIdentifier) != nil { return front.processIdentifier }
+        // Activate an already-running regular instance directly first so single-instance
+        // frameworks (e.g. Tauri, Electron, Flutter) do not spawn a transient second PID.
+        let running=workspace.runningApplications.filter {
+            $0.bundleIdentifier==target.id && !$0.isTerminated && $0.activationPolicy == .regular
+        }
+        if running.count==1,let existing=running.first {
+            existing.unhide()
+            _=existing.activate(options:[.activateAllWindows])
+            for _ in 0..<8 {
+                try Task.checkCancellation()
+                if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
+                   DesktopCapture.window(for:existing.processIdentifier) != nil {
+                    try await Task.sleep(for:.milliseconds(120))
+                    if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
+                       DesktopCapture.window(for:existing.processIdentifier) != nil {
+                        return existing.processIdentifier
+                    }
+                }
+                try await Task.sleep(for:.milliseconds(75))
+            }
+        }
+        let configuration=NSWorkspace.OpenConfiguration()
+        configuration.activates=true
+        configuration.addsToRecentItems=false
+        let launched=try await workspace.openApplication(at:target.path,configuration:configuration)
+        guard launched.bundleIdentifier==target.id else { throw DiveError("启动的应用与所选应用不一致。") }
+        for attempt in 0..<45 {
+            try Task.checkCancellation()
+            if attempt==9,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
+               DesktopCapture.window(for:launched.processIdentifier)==nil,let blank=URL(string:"about:blank") {
+                _=try await workspace.open([blank],withApplicationAt:target.path,configuration:configuration)
+            }
+            if workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
+               DesktopCapture.window(for:launched.processIdentifier) != nil {
+                try await Task.sleep(for:.milliseconds(175))
+                guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier else { break }
+                return launched.processIdentifier
+            }
+            try await Task.sleep(for:.milliseconds(110))
+        }
+        throw DiveError("没有找到「\(target.name)」的前台窗口，请先打开一个可见窗口再继续。")
+    }
+}
+
+/// Only observation may be retried. These cases represent a momentary layout
+/// race, never a reason to re-run an input or switch back to another app.
+enum WindowTransition: LocalizedError, Equatable {
+    case missing, changing, notShared, differentFocus, focusUnavailable
+    case captureUnavailable(Int)
+    var errorDescription:String? {
+        switch self {
+        case .missing:return "当前应用还没有可用的窗口。"
+        case .changing:return "窗口正在切换，等待稳定后仍未能定位。"
+        case .notShared:return "屏幕录制还未提供这个窗口。"
+        case .differentFocus:return "无法匹配当前有焦点的窗口，请检查是否有对话框。"
+        case .focusUnavailable:return "安全输入或焦点无法确认，已暂停采集。"
+        case .captureUnavailable(let code):return "系统暂时无法截取目标窗口（\(code)），未重新执行输入。"
+        }
+    }
+}
+
+struct PointerObstruction:LocalizedError {
+    let expected:CGWindowID
+    let recipient:Int
+    var errorDescription:String? {
+        recipient>0 ? "目标被另一扇可接收点击的窗口挡住，未派发操作。" : "暂时无法确认点击会到达目标窗口，未派发操作。"
+    }
+    var diagnostic:String {"窗口 #\(expected) · 点击落点 #\(recipient)"}
+}
+
+struct DesktopCapture: Sendable {
+    let inspector=AXInspector()
+    let frameSlot=FrameSlot()
+    static func transientCaptureError(_ error:NSError)->WindowTransition? {
+        // Only temporary capture startup and service failures. In particular
+        // never retry a user decline, user stop or missing entitlement.
+        guard error.domain==SCStreamErrorDomain,
+              [-3802,-3804,-3805,-3811,-3813,-3814,-3815].contains(error.code) else {return nil}
+        return .captureUnavailable(error.code)
+    }
+    static func dimensions(_ bounds:CGRect,limit:Int)->(width:Int,height:Int) {
+        let scale=min(2,CGFloat(limit)/max(1,max(bounds.width,bounds.height)))
+        func even(_ n:CGFloat)->Int {max(2,Int((n*scale/2).rounded())*2)}
+        return (even(bounds.width),even(bounds.height))
+    }
+    struct Window: Equatable, Sendable {
+        let id: CGWindowID
+        let bounds: CGRect
+        // A legacy sharing flag alone does not establish a capture failure.
+        // Consult it only when direct capture actually fails or is blank.
+        var reportedUnshared:Bool {
+            let rows=CGWindowListCopyWindowInfo(.optionIncludingWindow,id) as? [[String:Any]]
+            return rows?.first(where:{$0[kCGWindowNumber as String] as? CGWindowID==id})?[kCGWindowSharingState as String] as? Int == 0
+        }
+    }
+    private static func windows() -> [[String:Any]] {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements], kCGNullWindowID) as? [[String:Any]] ?? []
+    }
+    private static func rect(_ info:[String:Any])->CGRect? {
+        guard let rect=info[kCGWindowBounds as String] as? [String:Any] else { return nil }
+        return CGRect(dictionaryRepresentation:rect as CFDictionary)
+    }
+    static func selectWindow(_ stack:[Window], focused:CGRect?) -> Window? {
+        guard let focused else {return stack.first}
+        if let exact=stack.first(where:{$0.bounds.close(to:focused,tolerance:1)}) {return exact}
+        return stack.first(where:{$0.bounds.close(to:focused,tolerance:8)})
+    }
+    static func window(for pid:pid_t) -> Window? {
+        var stack=[Window]()
+        for info in windows() where info[kCGWindowOwnerPID as String] as? Int32 == pid {
+            guard (info[kCGWindowLayer as String] as? Int)==0,
+                  let id=info[kCGWindowNumber as String] as? CGWindowID,
+                  let r=rect(info),r.width>=68,r.height>=38,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1)>0.05 else {continue}
+            stack.append(Window(id:id,bounds:r))
+        }
+        guard stack.count>1 else {return stack.first}
+        return selectWindow(stack,focused:AXInspector().focusedWindowBounds(pid:pid))
+    }
+    static func visible(_ id:CGWindowID,pid:pid_t) -> Bool {
+        windows().contains {info in
+            info[kCGWindowOwnerPID as String] as? pid_t == pid && info[kCGWindowNumber as String] as? CGWindowID == id
+        }
+    }
+    // CGWindowList describes drawing order, not mouse delivery. A visible
+    // overlay may pass clicks through, even when it belongs to the target.
+    static func appKitPoint(_ point:CGPoint,primaryHeight:CGFloat=CGDisplayBounds(CGMainDisplayID()).height)->CGPoint {
+        CGPoint(x:point.x,y:primaryHeight-point.y)
+    }
+    static func quartzPoint(_ appKitPoint:CGPoint,primaryHeight:CGFloat=CGDisplayBounds(CGMainDisplayID()).height)->CGPoint {
+        CGPoint(x:appKitPoint.x,y:primaryHeight-appKitPoint.y)
+    }
+    static func recipient(at point:CGPoint)->Int {
+        if !Thread.isMainThread {return DispatchQueue.main.sync {recipient(at:point)}}
+        return NSWindow.windowNumber(at:appKitPoint(point),belowWindowWithWindowNumber:0)
+    }
+    static func matchesRecipient(_ number:Int,expected:CGWindowID,pid:pid_t?=nil)->Bool {
+        if number>0 && number==Int(expected) {return true}
+        guard let pid,number>0,let wid=CGWindowID(exactly:number),
+              let rows=CGWindowListCopyWindowInfo(.optionIncludingWindow,wid) as? [[String:Any]],
+              let info=rows.first(where:{$0[kCGWindowNumber as String] as? CGWindowID==wid}) else {return false}
+        return (info[kCGWindowOwnerPID as String] as? Int32)==pid &&
+            (info[kCGWindowLayer as String] as? Int ?? 0)==0
+    }
+    static func unobstructed(point:CGPoint,frame:Observation) -> Bool {
+        if frame.isDesktop { return frame.bounds.contains(point) }
+        return frame.bounds.contains(point) && matchesRecipient(recipient(at:point),expected:frame.windowID,pid:frame.pid)
+    }
+    static func ensure(_ frame:Observation,point:CGPoint?=nil) throws {
+        try Task.checkCancellation()
+        guard AXIsProcessTrusted(),CGPreflightScreenCaptureAccess() else { throw DiveError("请在「权限」开启屏幕录制和辅助功能。") }
+        if frame.isDesktop {
+            guard !IsSecureEventInputEnabled() else { throw DiveError("安全输入已开启，无法继续。") }
+            if let point {
+                guard frame.bounds.contains(point) else { throw DiveError("目标位置已超出当前桌面范围。") }
+            }
+            return
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier==frame.pid else {
+            throw DiveError("已切到其他应用，未继续操作原窗口。")
+        }
+        guard let current=window(for:frame.pid),current.id==frame.windowID,current.bounds.close(to:frame.bounds,tolerance:0.5)
+        else { throw WindowTransition.changing }
+        if let point {
+            guard frame.bounds.contains(point) else {throw DiveError("目标位置已超出当前窗口。")}
+            let hit=recipient(at:point)
+            guard matchesRecipient(hit,expected:frame.windowID,pid:frame.pid) else {
+                throw PointerObstruction(expected:frame.windowID,recipient:hit)
+            }
+        }
+    }
+    @MainActor static func stable<T>(delays:[Int]=[65,110,190,320,420,520,700], foreground:()->Bool,
+                          onRetry:(WindowTransition,Int)->Void,
+                          capture:() async throws -> T) async throws -> T {
+        var index=0
+        while true {
+            try Task.checkCancellation()
+            guard foreground() else {throw DiveError("已切到其他应用，未采集画面。")}
+            do {return try await capture()}
+            catch let change as WindowTransition {
+                guard index<delays.count,foreground() else {throw change}
+                let delay=delays[index]
+                index+=1
+                onRetry(change,delay)
+                try await Task.sleep(for:.milliseconds(delay))
+            }
+        }
+    }
+    func markActionCompleted() {
+        frameSlot.invalidateCachedFrame()
+    }
+    func invalidateSlot() {
+        frameSlot.invalidate()
+    }
+    func setAmbientFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
+        frameSlot.setFrameObserver(handler)
+    }
+    func focusCheck(pid:pid_t) -> (role:String, frame:CGRect?, secure:Bool, title:String?, readable:Bool) {
+        inspector.focusInfo(pid:pid)
+    }
+    func observe(pid:pid_t,limit:Int,quality:Double=0.72,notBeforeNs:UInt64=0,slot:FrameSlot?=nil) async throws -> Observation {
+        _ = notBeforeNs
+        _ = slot
+        // Release any lingering single-window SCStream so macOS never shows a per-app sharing icon in the menu bar.
+        frameSlot.invalidate()
+        do {return try await captureDesktop(requestedPID:pid,limit:limit,quality:quality)}
+        catch {
+            if let transient=Self.transientCaptureError(error as NSError) {throw transient}
+            throw error
+        }
+    }
+    private func captureDesktop(requestedPID:pid_t,limit:Int,quality:Double) async throws -> Observation {
+        try Task.checkCancellation()
+        guard CGPreflightScreenCaptureAccess(),AXIsProcessTrusted() else { throw DiveError("需要屏幕录制与辅助功能权限。") }
+        guard !IsSecureEventInputEnabled() else { throw WindowTransition.focusUnavailable }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let effectivePID: pid_t
+        let bundle: String
+        let appName: String
+        if let frontApp, !AppTarget.blocked(frontApp.bundleIdentifier ?? "") {
+            effectivePID = frontApp.processIdentifier
+            bundle = frontApp.bundleIdentifier ?? ""
+            appName = frontApp.localizedName ?? (bundle.isEmpty ? "桌面" : bundle)
+        } else if requestedPID > 0,
+                  let reqApp = NSRunningApplication(processIdentifier: requestedPID),
+                  !reqApp.isTerminated,
+                  !AppTarget.blocked(reqApp.bundleIdentifier ?? "") {
+            effectivePID = requestedPID
+            bundle = reqApp.bundleIdentifier ?? ""
+            appName = reqApp.localizedName ?? (bundle.isEmpty ? "桌面" : bundle)
+        } else {
+            effectivePID = 0
+            bundle = ""
+            appName = "桌面"
+        }
+
+        if effectivePID > 0, inspector.secureInput(pid: effectivePID) {
+            throw WindowTransition.focusUnavailable
+        }
+
+        let frontWin = effectivePID > 0 ? Self.window(for: effectivePID) : nil
+        let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
+        let display = available.displays.first(where: { $0.frame.contains(refPoint) })
+            ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? available.displays.first
+        guard let display else { throw DiveError("未找到可采集的显示器。") }
+
+        let displayBounds = display.frame
+        let winBounds = frontWin?.bounds ?? displayBounds
+        let ownPID = getpid()
+        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+
+        async let context: AXContext = effectivePID > 0
+            ? snapshot(pid: effectivePID, bounds: winBounds)
+            : AXContext(windowTitle: "桌面", windowFrame: displayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
+
+        let size = Self.dimensions(displayBounds, limit: limit)
+        let (cg, route, limited) = try await WindowFrames.captureDesktop(display: display, available: available, excludedWindows: excluded, size: size) {
+            try Task.checkCancellation()
+            guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+                throw WindowTransition.changing
+            }
+        }
+        try Task.checkCancellation()
+        let ax = await context
+        guard !ax.secure, (effectivePID == 0 || !inspector.secureInput(pid: effectivePID)) else {
+            throw DiveError("检测到安全输入，已停止。")
+        }
+        let frame = Observation(
+            pid: effectivePID,
+            bundle: bundle,
+            name: appName,
+            windowID: frontWin?.id ?? 0,
+            bounds: displayBounds,
+            ax: ax,
+            picture: try Picture(cg, quality: quality),
+            captured: Date(),
+            captureRoute: route,
+            limitedSharing: limited,
+            isDesktop: true,
+            windowBounds: winBounds
+        )
+        try Self.ensure(frame)
+        return frame
+    }
+    private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }
+    func hit(_ point:CGPoint,in frame:Observation) async -> AXItem? {
+        let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+        guard targetPID > 0 else { return nil }
+        return inspector.hitTest(pid:targetPID,point:point)
+    }
+}
+
+

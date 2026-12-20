@@ -1,0 +1,742 @@
+import AppKit
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+struct DiveError: LocalizedError, Equatable {
+    var message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+struct ModelFormatError:LocalizedError {
+    let description:String
+    var errorDescription:String? {description}
+}
+enum TargetMoved:LocalizedError {
+    case beforeDispatch
+    case hitChanged(String)
+    var diagnostic:String {
+        if case .hitChanged(let details)=self {return details}
+        return "target"
+    }
+    var errorDescription:String? {"控件已改变，本次没有派发点击。"}
+}
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var redacted: String {
+        let scalars = Array(self.unicodeScalars)
+        let n = scalars.count
+        var out = ""
+        out.reserveCapacity(self.utf8.count)
+        var i = 0
+
+        func isIdentChar(_ u: UnicodeScalar) -> Bool {
+            (u.value >= 97 && u.value <= 122) || (u.value >= 65 && u.value <= 90)
+                || (u.value >= 48 && u.value <= 57) || u == "_" || u == "-"
+        }
+        func isTokenBodyChar(_ u: UnicodeScalar) -> Bool {
+            isIdentChar(u) || u == "."
+        }
+        func isSpaceOrTab(_ u: UnicodeScalar) -> Bool {
+            u == " " || u == "\t"
+        }
+        func isWordBoundaryBefore(_ idx: Int) -> Bool {
+            idx == 0 || !isIdentChar(scalars[idx - 1])
+        }
+        func matchASCIICaseInsensitive(_ idx: Int, _ target: [UnicodeScalar]) -> Bool {
+            guard idx + target.count <= n else { return false }
+            for k in 0..<target.count {
+                let a = scalars[idx + k].value
+                let b = target[k].value
+                let la = (a >= 65 && a <= 90) ? a + 32 : a
+                if la != b { return false }
+            }
+            return true
+        }
+        func matchExact(_ idx: Int, _ target: [UnicodeScalar]) -> Bool {
+            guard idx + target.count <= n else { return false }
+            for k in 0..<target.count {
+                if scalars[idx + k] != target[k] { return false }
+            }
+            return true
+        }
+
+        let skPrefix: [UnicodeScalar] = ["s", "k", "-"]
+        let arkPrefix: [UnicodeScalar] = ["a", "r", "k", "-"]
+        let bearerPrefix: [UnicodeScalar] = ["b", "e", "a", "r", "e", "r"]
+        let keyWords: [[UnicodeScalar]] = [
+            Array("api_key".unicodeScalars),
+            Array("api-key".unicodeScalars),
+            Array("api key".unicodeScalars),
+            Array("apikey".unicodeScalars),
+            Array("password".unicodeScalars),
+            Array("token".unicodeScalars),
+            Array("密码".unicodeScalars),
+            Array("验证码".unicodeScalars),
+        ]
+
+        while i < n {
+            // 1. sk-... / ark-... (>= 8 chars after prefix)
+            if isWordBoundaryBefore(i) && (matchASCIICaseInsensitive(i, skPrefix) || matchASCIICaseInsensitive(i, arkPrefix)) {
+                let prefixLen = matchASCIICaseInsensitive(i, skPrefix) ? 3 : 4
+                var j = i + prefixLen
+                while j < n && isTokenBodyChar(scalars[j]) { j += 1 }
+                if j - (i + prefixLen) >= 8 {
+                    out += "［已隐藏］"
+                    i = j
+                    continue
+                }
+            }
+
+            // 2. bearer <non-whitespace>
+            if isWordBoundaryBefore(i) && matchASCIICaseInsensitive(i, bearerPrefix) {
+                var j = i + bearerPrefix.count
+                if j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) {
+                    while j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                    let valStart = j
+                    while j < n && !CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                    if j > valStart {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 3. (api_key|password|token|密码|验证码) [:|=|：] <non-whitespace>
+            var matchedKeyLen: Int?
+            if isWordBoundaryBefore(i) {
+                for kw in keyWords {
+                    let isASCII = kw.first.map { $0.value < 128 } ?? true
+                    let ok = isASCII ? matchASCIICaseInsensitive(i, kw) : matchExact(i, kw)
+                    if ok {
+                        matchedKeyLen = kw.count
+                        break
+                    }
+                }
+            }
+            if let klen = matchedKeyLen {
+                var j = i + klen
+                while j < n && isSpaceOrTab(scalars[j]) { j += 1 }
+                if j < n && (scalars[j] == ":" || scalars[j] == "=" || scalars[j] == "：") {
+                    j += 1
+                    while j < n && isSpaceOrTab(scalars[j]) { j += 1 }
+                    let valStart = j
+                    while j < n && !CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                    if j > valStart {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            out.unicodeScalars.append(scalars[i])
+            i += 1
+        }
+        return out
+    }
+
+    var compact: String { String(split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)) }
+}
+
+struct UnitPoint: Codable, Equatable, Sendable {
+    let x: UInt16
+    let y: UInt16
+    init(_ x: UInt16, _ y: UInt16) { self.x = x; self.y = y }
+    func global(in bounds: CGRect) -> CGPoint {
+        CGPoint(x: cpt_map(x, bounds.minX, bounds.width), y: cpt_map(y, bounds.minY, bounds.height))
+    }
+    init(_ point: CGPoint, in bounds: CGRect) {
+        func unit(_ value: CGFloat) -> UInt16 { UInt16(min(1000,max(0,(1000 * value).rounded()))) }
+        x = unit((point.x - bounds.minX) / max(1, bounds.width))
+        y = unit((point.y - bounds.minY) / max(1, bounds.height))
+    }
+}
+
+enum Kind: String, Codable, Sendable, CaseIterable {
+    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, scroll, inspect, key, text, search, activate, wait, done, ask, annotate, clearAnnotations = "clear_annotations"
+}
+
+enum RiskLevel: String, Codable, Sendable {
+    case low, medium, high
+    var label: String {
+        switch self {
+        case .low: return "低风险"
+        case .medium: return "中风险"
+        case .high: return "高风险"
+        }
+    }
+}
+
+enum AnnotationShape: String, Codable, Sendable {
+    case box, circle, arrow
+}
+
+struct AnnotationItem: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let rect: CGRect
+    let shape: AnnotationShape
+    let label: String
+    let createdAt: Date
+
+    init(id: UUID = UUID(), rect: CGRect, shape: AnnotationShape = .box, label: String = "", createdAt: Date = Date()) {
+        self.id = id
+        self.rect = rect
+        self.shape = shape
+        self.label = label
+        self.createdAt = createdAt
+    }
+}
+
+enum BackgroundCommand: Equatable, Sendable {
+    case on(color: String)
+    case off
+    case move(point: UnitPoint)
+    case down
+    case up
+}
+
+enum SelectionCommand: Equatable, Sendable {
+    case copy
+    case cut
+    case paste(point: UnitPoint?)
+}
+
+enum DrawingPrimitive: Equatable, Sendable {
+    case line(from: UnitPoint, to: UnitPoint, color: String, size: Double, speed: Double?)
+    case polyline(points: [UnitPoint], color: String, size: Double, speed: Double?)
+    case rectangle(rect: CGRect, color: String, size: Double, speed: Double?)
+    case circle(center: UnitPoint, radius: Double, color: String, size: Double, speed: Double?)
+    case arc(center: UnitPoint, radius: Double, startAngle: Double, endAngle: Double, color: String, size: Double, speed: Double?)
+    case arrow(from: UnitPoint, to: UnitPoint, color: String, size: Double, speed: Double?)
+    case text1(point: UnitPoint, text: String, color: String, size: Double)
+    case background(BackgroundCommand)
+    case erase(point: UnitPoint)
+    case selection(SelectionCommand)
+    case clear
+
+    func annotationItem(in bounds: CGRect) -> AnnotationItem? {
+        guard bounds.width >= 1, bounds.height >= 1 else { return nil }
+        switch self {
+        case let .rectangle(rect, _, _, _):
+            let px = bounds.minX + bounds.width * rect.minX / 1000.0
+            let py = bounds.minY + bounds.height * rect.minY / 1000.0
+            let rw = max(18, bounds.width * rect.width / 1000.0)
+            let rh = max(18, bounds.height * rect.height / 1000.0)
+            return AnnotationItem(rect: CGRect(x: px, y: py, width: rw, height: rh), shape: .box, label: "")
+        case let .circle(center, radius, _, _, _):
+            let cx = cpt_map(center.x, bounds.minX, bounds.width)
+            let cy = cpt_map(center.y, bounds.minY, bounds.height)
+            let rPx = max(9, min(bounds.width, bounds.height) * CGFloat(radius) / 1000.0)
+            return AnnotationItem(rect: CGRect(x: cx - rPx, y: cy - rPx, width: rPx * 2, height: rPx * 2), shape: .circle, label: "")
+        case let .arrow(_, to, _, _, _):
+            let tx = cpt_map(to.x, bounds.minX, bounds.width)
+            let ty = cpt_map(to.y, bounds.minY, bounds.height)
+            return AnnotationItem(rect: CGRect(x: tx - 36, y: ty - 36, width: 72, height: 72), shape: .arrow, label: "")
+        case let .text1(point, text, _, _):
+            let px = cpt_map(point.x, bounds.minX, bounds.width)
+            let py = cpt_map(point.y, bounds.minY, bounds.height)
+            return AnnotationItem(rect: CGRect(x: px - 36, y: py - 36, width: 72, height: 72), shape: .box, label: text.redacted)
+        default:
+            return nil
+        }
+    }
+}
+
+enum DecodedCommand: Equatable, Sendable {
+    case action(Action)
+    case drawing(DrawingPrimitive)
+    case speech(String)
+}
+
+struct Action: Codable, Equatable, Sendable {
+    let kind: Kind
+    var x: UInt16?
+    var y: UInt16?
+    var w: UInt16?
+    var h: UInt16?
+    var shape: String?
+    var label: String?
+    var id: Int?
+    var count: Int?
+    var button: String?
+    var from: UnitPoint?
+    var to: UnitPoint?
+    var duration_ms: Int?
+    var dx: Int?
+    var dy: Int?
+    var keys: [String]?
+    var text: String?
+    var app: String?
+    var ms: Int?
+    var summary: String?
+    var question: String?
+    var relative: Bool?
+    var speed: Double?
+    var color: String?
+    var point: UnitPoint? {
+        if kind == .move, relative == true { return nil }
+        if let x, let y { return UnitPoint(x,y) }
+        return from
+    }
+    var isVisualTap:Bool {
+        kind == .click && id==nil && point != nil && (count ?? 1)==1 &&
+            (button==nil || button=="left")
+    }
+    var effect: Bool { ![.move, .release, .inspect, .wait, .done, .ask, .annotate, .clearAnnotations].contains(kind) }
+    var isAnnotation: Bool { kind == .annotate || kind == .clearAnnotations }
+    var desc: String {
+        switch kind {
+        case .click:
+            let btn = button == "right" ? "右键" : (button == "middle" ? "中键" : "")
+            return "\(btn)\(count == 2 ? "双击" : count == 3 ? "三击" : "点击") (\(x ?? 0), \(y ?? 0))"
+        case .clickElement: return "点击控件 #\(id ?? 0)"
+        case .move:
+            if relative == true {
+                return "相对移动 (\(dx ?? 0), \(dy ?? 0))"
+            }
+            return "移动指针 (\(x ?? 0), \(y ?? 0))"
+        case .confirm: return "按住确认 \(ms ?? 0)ms (\(x ?? 0), \(y ?? 0))"
+        case .release: return "释放按键"
+        case .mouseDown: return "按下鼠标 (\(x ?? 0), \(y ?? 0))"
+        case .mouseUp: return "松开鼠标 (\(x ?? 0), \(y ?? 0))"
+        case .drag: return "拖动到 (\(to?.x ?? 0), \(to?.y ?? 0))"
+        case .scroll: return "滚动页面 (\(dx ?? 0), \(dy ?? 0))"
+        case .inspect: return "检查位置 (\(x ?? 0), \(y ?? 0))"
+        case .key: return "按下 " + (keys ?? []).joined(separator: " + ")
+        case .text: return "输入文字 · \((text ?? "").count) 字"
+        case .search: return "应用内搜索"
+        case .activate: return "切换到 " + (app ?? "")
+        case .wait: return "等待 \(ms ?? 0) 毫秒"
+        case .done: return summary ?? "已完成"
+        case .ask: return question ?? "等待补充"
+        case .annotate: return "标注" + ((label?.isEmpty == false) ? "「\(label ?? "")」" : " (\(x ?? 0), \(y ?? 0))")
+        case .clearAnnotations: return "清除标注"
+        }
+    }
+    var symbol: String {
+        switch kind {
+        case .click, .clickElement, .confirm, .mouseDown, .mouseUp: return "cursorarrow.click"
+        case .move: return "cursorarrow.motionlines"
+        case .release: return "hand.raised"
+        case .drag: return "hand.draw"
+        case .scroll: return "scroll"
+        case .inspect: return "viewfinder"
+        case .key: return "keyboard"
+        case .text: return "text.cursor"
+        case .search: return "magnifyingglass"
+        case .activate: return "macwindow.on.rectangle"
+        case .wait: return "hourglass"
+        case .done: return "checkmark.circle"
+        case .ask: return "questionmark.bubble"
+        case .annotate: return "rectangle.dashed"
+        case .clearAnnotations: return "eraser"
+        }
+    }
+    func annotationItem(in bounds: CGRect) -> AnnotationItem? {
+        guard kind == .annotate, let x, let y, bounds.width >= 1, bounds.height >= 1 else { return nil }
+        let px = cpt_map(x, bounds.minX, bounds.width)
+        let py = cpt_map(y, bounds.minY, bounds.height)
+        guard px.isFinite, py.isFinite else { return nil }
+        let nw = w ?? 0
+        let nh = h ?? 0
+        let rect: CGRect
+        if nw > 0 || nh > 0 {
+            let rw = nw > 0 ? max(18, bounds.width * CGFloat(nw) / 1000.0) : 72
+            let rh = nh > 0 ? max(18, bounds.height * CGFloat(nh) / 1000.0) : 72
+            rect = CGRect(x: px, y: py, width: rw, height: rh)
+        } else {
+            rect = CGRect(x: px - 36, y: py - 36, width: 72, height: 72)
+        }
+        let lowerShape = (shape ?? "box").lowercased()
+        let mappedShape = lowerShape == "rectangle" ? "box" : lowerShape
+        let parsedShape = AnnotationShape(rawValue: mappedShape) ?? .box
+        return AnnotationItem(rect: rect, shape: parsedShape, label: (label ?? "").redacted)
+    }
+    func target(in frame: Observation) throws -> CGPoint? {
+        if let id {
+            guard let item = frame.ax.items.first(where: { $0.id == id }) else { throw DiveError("控件已失效，需要重新观察。") }
+            return item.frame.center
+        }
+        return point?.global(in: frame.bounds)
+    }
+    func evidence(in frame: Observation) -> String {
+        if let id, let label = frame.ax.items.first(where: { $0.id == id })?.label, !label.isEmpty {
+            return "\(desc)「\(label)」"
+        }
+        if let text { return "输入「\(String(text.redacted.prefix(240)))」" }
+        return desc
+    }
+}
+
+struct LocalReview: Encodable {
+    let action: Action
+    let bundle: String
+    let role: String
+    let label: String
+    let secure: Bool
+    let strict: Bool
+    let expected_app: Bool
+    let explicit_text: Bool
+    let unverified_terminal: Bool
+
+    init(action: Action, bundle: String, role: String, label: String, secure: Bool, strict: Bool,
+         expected_app: Bool, explicit_text: Bool, unverified_terminal: Bool = false) {
+        self.action = action
+        self.bundle = bundle
+        self.role = role
+        self.label = label
+        self.secure = secure
+        self.strict = strict
+        self.expected_app = expected_app
+        self.explicit_text = explicit_text
+        self.unverified_terminal = unverified_terminal
+    }
+}
+
+struct Review: Decodable {
+    enum Decision: String, Decodable { case allow, confirm, block }
+    let decision: Decision
+    let reason: String
+    let risk: RiskLevel?
+    var effectiveRisk: RiskLevel { risk ?? .medium }
+}
+
+enum Core {
+    private static func call<T: Decodable>(_ data: Data, _ type: T.Type, review: Bool) throws -> T {
+        try data.withUnsafeBytes { buffer in
+            let base = buffer.bindMemory(to: UInt8.self).baseAddress
+            guard let ptr = review ? cpt_review(base, buffer.count) : cpt_validate(base, buffer.count) else {
+                throw DiveError("动作长度超出限制。")
+            }
+            defer { cpt_free(ptr) }
+            return try JSONDecoder().decode(type, from: Data(bytes: ptr, count: strlen(ptr)))
+        }
+    }
+    static func parse(_ arguments: String) throws -> Action {
+        struct Result: Decodable { let action: Action?; let error: String? }
+        let result = try call(Data(arguments.utf8), Result.self, review: false)
+        guard let action = result.action else { throw ModelFormatError(description:result.error ?? "无法解析动作。") }
+        return action
+    }
+    static func review(_ context: LocalReview) throws -> Review {
+        try call(JSONEncoder().encode(context), Review.self, review: true)
+    }
+    static func change(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1 }
+        return a.withUnsafeBufferPointer { x in b.withUnsafeBufferPointer { y in
+            cpt_delta(x.baseAddress, y.baseAddress, x.count)
+        }}
+    }
+}
+
+extension CGRect {
+    var center: CGPoint { CGPoint(x:midX, y:midY) }
+    func close(to other: CGRect, tolerance: CGFloat = 2) -> Bool {
+        abs(minX - other.minX) <= tolerance && abs(minY - other.minY) <= tolerance &&
+        abs(width - other.width) <= tolerance && abs(height - other.height) <= tolerance
+    }
+}
+
+struct Picture: @unchecked Sendable {
+    let image: CGImage
+    let jpeg: Data
+    let sample: [UInt8]
+    init(_ image: CGImage, quality: Double = 0.72) throws {
+        self.image = image
+        let data = NSMutableData()
+        guard let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw DiveError("无法启动图像编码器。")
+        }
+        CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(writer) else { throw DiveError("画面编码失败。") }
+        jpeg = data as Data
+        sample = try Self.luma(image, width: 320, height: 200)
+    }
+    static func luma(_ cg: CGImage, width: Int, height: Int) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        try bytes.withUnsafeMutableBytes { p in
+            guard let c = CGContext(data: p.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+            else { throw DiveError("无法核对画面。") }
+            c.interpolationQuality = .medium
+            c.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        return bytes
+    }
+    func patch(_ point: CGPoint, in bounds: CGRect) -> [UInt8] {
+        let x=(point.x-bounds.minX) * CGFloat(image.width) / bounds.width
+        let y=(point.y-bounds.minY) * CGFloat(image.height) / bounds.height
+        let rect=CGRect(x:x-44, y:y-24, width:88, height:48).integral
+        guard let part=image.cropping(to: rect) else { return [] }
+        return (try? Self.luma(part,width:88,height:48)) ?? []
+    }
+    /// Compare local structure rather than an entire screen of changing video.
+    /// A translucent toolbar can change brightness under a stationary label.
+    static func samePatch(_ a:[UInt8],_ b:[UInt8],strict:Bool) -> Bool {
+        guard a.count==88*48,a.count==b.count else {return false}
+        let changed=Core.change(a,b)
+        if changed < (strict ? 0.035:0.10) {return true}
+        guard !strict else {return false}
+        var shift=0
+        for i in a.indices {shift+=Int(b[i])-Int(a[i])}
+        shift/=a.count
+        var absolute=0,edges=0,same=0,outliers=0
+        for y in 1..<47 {
+            for x in 1..<87 {
+                let i=y*88+x
+                let error=abs(Int(b[i])-Int(a[i])-shift)
+                absolute+=error
+                if error>32 {outliers+=1}
+                let ax=Int(a[i+1])-Int(a[i-1]), ay=Int(a[i+88])-Int(a[i-88])
+                let bx=Int(b[i+1])-Int(b[i-1]), by=Int(b[i+88])-Int(b[i-88])
+                let p=abs(ax)+abs(ay),q=abs(bx)+abs(by)
+                if max(p,q)>42 {
+                    edges+=1
+                    if min(p,q)>23 && ax*bx+ay*by>0 {same+=1}
+                }
+            }
+        }
+        if edges>=32 {return same*100 >= edges*66 && absolute<86*46*25}
+        return abs(shift)<52 && absolute<86*46*10 && outliers<86
+    }
+}
+
+struct Observation: Sendable {
+    let pid: pid_t
+    let bundle: String
+    let name: String
+    let windowID: CGWindowID
+    let bounds: CGRect
+    let ax: AXContext
+    let picture: Picture
+    let captured: Date
+    var captureRoute:String="local"
+    var limitedSharing=false
+    var isDesktop=false
+    var windowBounds:CGRect?
+    var effectiveWindowBounds:CGRect { windowBounds ?? ax.windowFrame ?? bounds }
+    var hasStructure:Bool {WindowFrames.hasContent(picture.sample)}
+    var contentControls:Int {ax.items.filter{!$0.windowControl}.count}
+    func requireVisualContent() throws {
+        guard !limitedSharing else {
+            throw DiveError("当前桌面未提供可共享的画面，只能使用本机控件和快捷键。未上传。")
+        }
+        guard hasStructure || contentControls>0 else {
+            throw DiveError("系统只返回了空白画面，没有可核实的内容。未上传画面。")
+        }
+    }
+    func withoutElementNumbers()->Self {
+        let unnumbered=AXContext(windowTitle:ax.windowTitle,windowFrame:ax.windowFrame,items:[],
+            focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame)
+        return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
+                    picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
+                    isDesktop:isDesktop,windowBounds:windowBounds)
+    }
+    func sameWindow(_ next:Self)->Bool {
+        if isDesktop && next.isDesktop {
+            return !ax.secure && !next.ax.secure &&
+                bounds.close(to:next.bounds,tolerance:1.0) &&
+                picture.image.width==next.picture.image.width && picture.image.height==next.picture.image.height
+        }
+        return !ax.secure && !next.ax.secure && pid==next.pid && bundle==next.bundle &&
+            windowID==next.windowID && bounds.close(to:next.bounds,tolerance:0.5) &&
+            picture.image.width==next.picture.image.width && picture.image.height==next.picture.image.height
+    }
+    /// A coordinate on a visible card can remain stable when the nested
+    /// web area is briefly absent from the accessibility tree.
+    func stableLinkPoint(_ point:CGPoint,comparedTo next:Self)->Bool {
+        guard !limitedSharing,!next.limitedSharing,sameWindow(next),
+              ax.windowTitle==next.ax.windowTitle,bounds.contains(point),
+              !ClickRequest.navigationArea(point,bounds:bounds) else {return false}
+        let old=picture.patch(point,in:bounds),new=next.picture.patch(point,in:next.bounds)
+        return WindowFrames.hasContent(old) && WindowFrames.hasContent(new) &&
+            Picture.samePatch(old,new,strict:true)
+    }
+    /// Resolve a snapshot-local number again after a new batch of results
+    /// has been inserted. A stale number is never dispatched by itself.
+    func rebound(_ action:Action,to next:Self,afterReview:Bool)->Action? {
+        if matches(next,for:action,afterReview:afterReview) {return action}
+        guard !afterReview,action.kind == .clickElement,let id=action.id,sameWindow(next),
+              let old=ax.items.first(where:{$0.id==id}),old.canPress,!old.label.isEmpty else {return nil}
+        let matches=next.ax.items.filter{old.label==$0.label && old.corresponds(to:$0)}
+        guard matches.count==1,let item=matches.first else {return nil}
+        var current=action
+        current.id=item.id
+        return current
+    }
+    func matches(_ next:Self,for action:Action,afterReview:Bool)->Bool {
+        mismatch(next,for:action,afterReview:afterReview)==nil
+    }
+
+    /// Keep the reason separate from the whole-frame change statistic. A
+    /// changing video outside a target must not veto an otherwise stable tap.
+    enum Mismatch:String {case window, title, focus, element, patch, destination, review}
+    func mismatch(_ next:Self,for action:Action,afterReview:Bool)->Mismatch? {
+        guard sameWindow(next),limitedSharing==next.limitedSharing else {return .window}
+        if !isDesktop {
+            guard ax.windowTitle==next.ax.windowTitle else {return .title}
+        } else if action.kind == .key || action.kind == .text || action.id != nil {
+            guard pid==next.pid else {return .window}
+        }
+        if action.kind == .key || action.kind == .text {
+            guard ax.focusedRole == next.ax.focusedRole else {return .focus}
+            switch (ax.focusedFrame,next.ax.focusedFrame) {
+            case let (a?,b?) where a.close(to:b): break
+            case (nil,nil): break
+            default:return .focus
+            }
+        }
+        if let id=action.id {
+            guard let old=ax.items.first(where:{$0.id==id}),
+                  let new=next.ax.items.first(where:{$0.id==id}),
+                  old.corresponds(to:new) else {return .element}
+        }
+        func stable(_ point:CGPoint)->Bool {
+            Picture.samePatch(picture.patch(point,in:bounds),
+                              next.picture.patch(point,in:next.bounds),strict:afterReview)
+        }
+        if let point=try? action.target(in:self) {
+            if action.id==nil && !stable(point) {return .patch}
+            if let destination=action.to,!stable(destination.global(in:bounds)) {return .destination}
+        }
+        if afterReview,Core.change(picture.sample,next.picture.sample)>=0.009 {return .review}
+        return nil
+    }
+    var modelContext: String {
+        // Keep original IDs. A window's close button is not result number one.
+        let items=ax.items.filter{!$0.windowControl}.map { item -> String in
+            let p=UnitPoint(item.frame.center, in:bounds)
+            return "#\(item.id) \(item.role) \(item.label) @\(p.x),\(p.y)"
+        }
+        let scopePrefix = isDesktop ? "全桌面画面（0..1000 对应整块显示器），当前前台应用 \(name)" : "应用 \(name)"
+        return "\(scopePrefix)，窗口 \(ax.windowTitle)，焦点 \(ax.focusedRole)\n" + items.joined(separator:"\n")
+    }
+}
+
+/// Counts consecutive stale observations before input. A successful dispatch
+/// starts a new step. Planning, waiting and inspection do not reset the count.
+struct TargetRefreshBudget {
+    private(set) var misses=0
+    mutating func retry()->Bool {
+        misses+=1
+        return misses<3
+    }
+    mutating func dispatched(_ action:Action) {
+        if action.effect {misses=0}
+    }
+}
+
+struct ProgressGuard {
+    private var previous: Action?
+    private var previousPID: pid_t?
+    private var same = 0
+    private(set) var ineffective = 0
+    private var lastPoint: CGPoint?
+    private var stagnantClick:(pid:pid_t,window:CGWindowID,point:CGPoint)?
+    func uselessRepeat(_ a:Action,in frame:Observation) -> Bool {
+        guard let old=stagnantClick,old.pid==frame.pid,old.window==frame.windowID,
+              [.click,.clickElement].contains(a.kind),let point=try? a.target(in:frame) else {return false}
+        return hypot(old.point.x-point.x,old.point.y-point.y)<15
+    }
+    mutating func before(_ action: Action, in frame: Observation) throws {
+        let p = try action.target(in: frame)
+        let near = p.flatMap { new in lastPoint.map { old in hypot(old.x-new.x,old.y-new.y) < 8 } } ?? false
+        let click = [Kind.click,.clickElement]
+        let repeatClick = near && click.contains(action.kind) && previous.map { click.contains($0.kind) } == true
+        if previousPID == frame.pid && (action == previous || repeatClick) { same += 1 } else { same = 1 }
+        if same >= 4 || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true)) {
+            throw DiveError("检测到重复操作，已停下，避免重复输入或发送。")
+        }
+        previous=action
+        lastPoint=p
+        previousPID=frame.pid
+    }
+    mutating func observed(_ old: Observation, _ next: Observation, action: Action) throws -> Bool {
+        var changed = old.pid != next.pid || old.windowID != next.windowID ||
+            old.ax.focusedRole != next.ax.focusedRole || old.ax.focusedFrame != next.ax.focusedFrame ||
+            old.ax.windowTitle != next.ax.windowTitle
+        if !changed,old.limitedSharing || next.limitedSharing {
+            changed=old.ax.items.map(\.label) != next.ax.items.map(\.label)
+        } else if !changed,let target=try? action.target(in:old), [.click,.clickElement].contains(action.kind) {
+            let p=old.picture.patch(target,in:old.bounds)
+            let n=next.picture.patch(target,in:next.bounds)
+            let total=Core.change(old.picture.sample,next.picture.sample)
+            changed = !Picture.samePatch(p,n,strict:false) || (total<0.055 && total>0.00012) ||
+                old.ax.items.map(\.label) != next.ax.items.map(\.label)
+        } else if !changed {
+            changed=Core.change(old.picture.sample,next.picture.sample)>0.00012
+        }
+        if action.effect {
+            stagnantClick=nil
+            if !changed, [.click,.clickElement].contains(action.kind),let point=try? action.target(in:old) {
+                stagnantClick=(old.pid,old.windowID,point)
+            }
+            ineffective = changed ? 0 : ineffective + 1
+            if ineffective >= 3 { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
+        } else if action.kind == .wait || action.kind == .inspect {
+            if changed {
+                same = 0
+                ineffective = 0
+            } else {
+                ineffective += 1
+                if ineffective >= 3 { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
+            }
+        }
+        return changed
+    }
+}
+
+/// Single-use per-(attempt, step, observation) authorization fence:
+/// guarantees a stale, cancelled, or replayed proposal can never dispatch input twice.
+struct StepKey: Equatable, Sendable {
+    let attempt: UUID
+    let step: Int
+    let token = UUID()
+    let observedAt: Date
+}
+
+struct StepFence: Sendable {
+    private enum Phase: Sendable { case idle, waiting, proposed, executing, completed }
+    private var active: StepKey?
+    private var authorized: Action?
+    private var phase: Phase = .idle
+
+    mutating func observe(attempt: UUID, step: Int, observedAt: Date) -> StepKey {
+        let key = StepKey(attempt: attempt, step: step, observedAt: observedAt)
+        active = key
+        authorized = nil
+        phase = .waiting
+        return key
+    }
+
+    mutating func authorize(_ action: Action, for key: StepKey) throws {
+        try Task.checkCancellation()
+        guard phase == .waiting, active == key else { throw CancellationError() }
+        authorized = action
+        phase = .proposed
+    }
+
+    mutating func consume(for key: StepKey, action: Action) throws {
+        try Task.checkCancellation()
+        guard phase == .proposed, active == key, authorized != nil else { throw CancellationError() }
+        authorized = action
+        phase = .executing
+    }
+
+    mutating func finish(for key: StepKey) {
+        guard phase == .executing, active == key else { return }
+        phase = .completed
+    }
+
+    mutating func invalidate(_ attempt: UUID) {
+        if active?.attempt == attempt {
+            self = Self()
+        }
+    }
+}
+

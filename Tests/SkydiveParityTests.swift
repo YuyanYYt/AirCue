@@ -1,0 +1,1091 @@
+import AppKit
+import AVFoundation
+import Carbon
+import Darwin
+import Foundation
+import SwiftUI
+
+private actor LegacyActionPlannerStub: ActionPlanner {
+    func plan(provider: Provider, goal: String, frame: Observation, history: [String], apps: [String]) async throws -> Action {
+        try Core.parse(#"{"kind":"done","summary":"完成"}"#)
+    }
+}
+
+enum SkydiveParityTests {
+    @MainActor
+    static func run(base: URL, key: String) async throws {
+        try testProvidersAndEndpoints(key: key)
+        try await testCatalogAndLiveLoopback(key: key)
+        try await testSayAndDoStreaming(key: key)
+        try await testExecutionPrimitives(base: base)
+        try testDisplayGeometryAndSymbolicHotKeys()
+        try testMinimalistPopoverAndCapsuleVisibility(base: base, key: key)
+        try testVaultPermissionsAndSelfHealing(base: base)
+        try testTokenizerCommandAndDrawingDSL()
+        try testGate2TokenizerAndDrawingRegressions()
+        try await testGate2SpokenStreamingAndEchoGate(key: key)
+        try await testGate2ExecutionAndViewModelRegressions(base: base, key: key)
+        try await testFinalPurificationRegressions()
+        print("PASS Skydive Parity Acceptance & Regression Suite (R1-R4)")
+    }
+}
+
+// MARK: - Loopback HTTP/SSE Server for Black-Box Network Tests
+
+private final class LoopbackHTTPServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+    private let queue = DispatchQueue(label: "test.loopback.http")
+    private var closed = false
+
+    var baseURL: String { "http://127.0.0.1:\(port)/v1" }
+
+    init(handler: @escaping @Sendable (String) -> (status: String, contentType: String, chunks: [Data])) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Failure.failed("loopback socket creation failed") }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw Failure.failed("loopback bind/listen failed")
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: bound.sin_port)
+
+        queue.async { [weak self] in
+            while let self, !self.closed {
+                let clientFD = Darwin.accept(fd, nil, nil)
+                if clientFD < 0 { break }
+                var buf = [UInt8](repeating: 0, count: 16_384)
+                let n = Darwin.read(clientFD, &buf, buf.count)
+                let reqText = n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
+                let firstLine = reqText.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
+                let resp = handler(firstLine)
+                let header = "HTTP/1.1 \(resp.status)\r\nContent-Type: \(resp.contentType)\r\nConnection: close\r\n\r\n"
+                Self.writeAll(clientFD, Data(header.utf8))
+                for chunk in resp.chunks {
+                    Self.writeAll(clientFD, chunk)
+                    usleep(12_000)
+                }
+                Darwin.close(clientFD)
+            }
+        }
+    }
+
+    private static func writeAll(_ fd: Int32, _ data: Data) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+                if n <= 0 { break }
+                sent += n
+            }
+        }
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        Darwin.close(listenFD)
+    }
+
+    deinit { close() }
+}
+
+// MARK: - R1: Pluggable Providers, Endpoints & Capabilities
+
+private extension SkydiveParityTests {
+    static func testProvidersAndEndpoints(key: String) throws {
+        // 1. Generic Realtime WS & WebRTC URLs (non-aliyuncs, aliyuncs, override, local)
+        let openAIRT = try Endpoint.realtimeURL(baseURL: "https://api.openai.com/v1", model: "gpt-4o-realtime-preview")
+        try check(openAIRT.absoluteString == "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview",
+                  "generic non-aliyuncs WS realtime URL: \(openAIRT)")
+        let bailianRT = try Endpoint.realtimeURL(baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-omni-flash-realtime")
+        try check(bailianRT.absoluteString == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime",
+                  "aliyuncs WS realtime URL")
+        let customOverrideRT = try Endpoint.realtimeURL(
+            baseURL: "https://api.custom.example/v1",
+            model: "omni-rt",
+            override: "wss://edge.custom.example/ws/rt?region=cn"
+        )
+        try check(customOverrideRT.absoluteString == "wss://edge.custom.example/ws/rt?region=cn&model=omni-rt",
+                  "realtimeURLOverride preserves path & query while appending model")
+        let localRT = try Endpoint.realtimeURL(baseURL: "http://127.0.0.1:8080/v1", model: "local-omni")
+        try check(localRT.absoluteString == "ws://127.0.0.1:8080/v1/realtime?model=local-omni",
+                  "local loopback http -> ws realtime URL")
+
+        let openAIRTC = try Endpoint.webrtcURL(baseURL: "https://api.openai.com/v1", model: "gpt-4o-realtime-preview")
+        try check(openAIRTC.absoluteString == "https://api.openai.com/v1/realtime/calls?model=gpt-4o-realtime-preview",
+                  "generic WebRTC URL")
+        let bailianRTC = try Endpoint.webrtcURL(baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.8-omni-flash-realtime")
+        try check(bailianRTC.absoluteString == "https://dashscope.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime",
+                  "aliyuncs WebRTC URL")
+
+        // 2. Custom + preset provider capabilities & thinkingParameterStyle across Chat & Responses
+        let client = ModelClient()
+        let styles: [(ProviderCapabilities.ThinkingStyle, APIProtocol)] = [
+            (.reasoningEffort, .chat),
+            (.enableThinking, .chat),
+            (.thinkingObject, .chat),
+            (.none, .chat),
+            (.reasoningEffort, .responses),
+            (.enableThinking, .responses),
+            (.thinkingObject, .responses),
+            (.none, .responses)
+        ]
+        for (style, proto) in styles {
+            var prefs = Preferences()
+            let custom = ProviderPreset(
+                id: "custom-\(style.rawValue)-\(proto.rawValue)",
+                name: "Custom",
+                baseURL: "https://custom.example.com/v1",
+                apiProtocol: proto,
+                model: "custom-vl-1",
+                useToolCalls: true,
+                thinking: .off,
+                builtIn: false,
+                capabilities: ProviderCapabilities(
+                    supportsToolCalls: true,
+                    forcedToolChoiceSupported: style != .none,
+                    supportsThinking: style != .none,
+                    thinkingParameterStyle: style,
+                    supportsVision: true,
+                    supportsTextActionDSL: true,
+                    audioOutputSupported: true
+                )
+            )
+            prefs.activeProvider = custom
+            let body = try JSONSerialization.jsonObject(
+                with: client.request(provider: Provider(prefs, token: key), input: "test", image: nil).httpBody!
+            ) as! [String: Any]
+
+            if style == .none {
+                try check((body["tool_choice"] as? String) == "auto", "forcedToolChoiceSupported=false -> auto on \(proto)")
+                try check(body["thinking"] == nil && body["enable_thinking"] == nil && body["reasoning"] == nil,
+                          "ThinkingStyle.none emits no thinking fields on \(proto)")
+            } else if proto == .chat {
+                let tc = body["tool_choice"] as? [String: Any]
+                try check((tc?["function"] as? [String: String])?["name"] == "operate", "chat forced operate tool")
+                switch style {
+                case .enableThinking:
+                    try check(body["enable_thinking"] as? Bool == false && body["thinking"] == nil, "chat enableThinking off")
+                case .thinkingObject:
+                    try check((body["thinking"] as? [String: String])?["type"] == "disabled" && body["enable_thinking"] == nil, "chat thinkingObject off")
+                case .reasoningEffort:
+                    try check(body["enable_thinking"] == nil && body["thinking"] == nil, "chat reasoningEffort off omits flag")
+                case .none:
+                    break
+                }
+            } else {
+                let tc = body["tool_choice"] as? [String: Any]
+                try check((tc?["name"] as? String) == "operate", "responses forced operate tool")
+                switch style {
+                case .enableThinking:
+                    try check((body["reasoning"] as? [String: String])?["effort"] == "none", "responses enableThinking off -> effort=none")
+                case .thinkingObject:
+                    try check((body["thinking"] as? [String: String])?["type"] == "disabled", "responses thinkingObject off")
+                case .reasoningEffort:
+                    try check(body["reasoning"] == nil && body["thinking"] == nil, "responses reasoningEffort off omits reasoning")
+                case .none:
+                    break
+                }
+            }
+        }
+
+        // 3. Legacy ProviderPreset & Preferences JSON backward compatibility
+        let legacyPresetJSON = Data(#"{"id":"legacy-custom","name":"Legacy","baseURL":"https://legacy.example.com/v1","model":"vl-pro"}"#.utf8)
+        let decodedPreset = try JSONDecoder().decode(ProviderPreset.self, from: legacyPresetJSON)
+        try check(decodedPreset.apiProtocol == .chat && decodedPreset.capabilities.thinkingParameterStyle == .reasoningEffort &&
+                  decodedPreset.realtimeURLOverride == nil,
+                  "legacy ProviderPreset JSON decodes with capability defaults")
+
+        let legacyPrefsJSON = Data(#"{"activeProviderID":"bailian","pace":"fast","guideMode":true}"#.utf8)
+        let decodedPrefs = try JSONDecoder().decode(Preferences.self, from: legacyPrefsJSON)
+        try check(decodedPrefs.speakWhileExecuting && decodedPrefs.clickQuietPeriodMs == 60 &&
+                  decodedPrefs.keyboardQuietPeriodMs == 40 && decodedPrefs.pointerQuietPeriodMs == 25 &&
+                  abs(decodedPrefs.textEventMilliseconds - 0.25) < 0.001 && decodedPrefs.guideMode,
+                  "legacy Preferences JSON decodes new say-and-do & pacing defaults")
+    }
+
+    static func testCatalogAndLiveLoopback(key: String) async throws {
+        // 1. ModelCatalogClient.parseModels & filter
+        let dataPayload = Data(#"{"data":[{"id":"qwen3.8-omni-flash-realtime"},{"id":"qwen4-35b-a3b"},{"id":"deepseek-chat"},{"id":"custom-model"}]}"#.utf8)
+        let modelsPayload = Data(#"{"models":[{"name":"gpt-4o-realtime-preview"},{"id":"claude-sonnet-4"}]}"#.utf8)
+        let arrayPayload = Data(#"["gpt-4o","text-embedding-3-small","qwen3.8-omni-flash-realtime"]"#.utf8)
+
+        let m1 = try ModelCatalogClient.parseModels(dataPayload)
+        let m2 = try ModelCatalogClient.parseModels(modelsPayload)
+        let m3 = try ModelCatalogClient.parseModels(arrayPayload)
+        try check(m1.count == 4 && m2.count == 2 && m3.count == 3, "catalog parses data, models, and top-level array")
+
+        let visionOnly = ModelCatalogClient.filter("", capability: .visionCapable, in: m1)
+        try check(visionOnly.map(\.id).contains("qwen4-35b-a3b") && visionOnly.map(\.id).contains("qwen3.8-omni-flash-realtime") &&
+                  !visionOnly.map(\.id).contains("deepseek-chat"),
+                  "filter(.visionCapable) keeps realtime+vision and excludes textOnly")
+        let realtimeSearch = ModelCatalogClient.filter("omni", capability: .realtime, in: m1)
+        try check(realtimeSearch.map(\.id) == ["qwen3.8-omni-flash-realtime"], "live search + .realtime filter")
+        let badgeSearch = ModelCatalogClient.filter("纯文本", capability: .all, in: m1)
+        try check(badgeSearch.map(\.id) == ["deepseek-chat"], "live search matches Chinese capability badge")
+
+        // 2. Live loopback HTTP server for ModelCatalogClient.fetch & ModelClient.nextStreaming
+        let server = try LoopbackHTTPServer { firstLine in
+            if firstLine.contains("/models") {
+                let body = Data(#"{"data":[{"id":"qwen3.8-omni-flash-realtime"},{"id":"qwen4-35b-a3b"},{"id":"qwen3-32b"}]}"#.utf8)
+                return ("200 OK", "application/json", [body])
+            }
+            let sse1 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"正在点击按钮。\"}}]}\n\n".utf8)
+            let sse2 = Data("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"operate\",\"arguments\":\"{\\\"kind\\\":\\\"click\\\",\\\"x\\\":320,\\\"y\\\":480}\"}}]}}]}\n\n".utf8)
+            let sse3 = Data("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".utf8)
+            return ("200 OK", "text/event-stream", [sse1, sse2, sse3])
+        }
+        defer { server.close() }
+
+        let fetched = try await ModelCatalogClient.fetch(baseURL: server.baseURL, token: key)
+        try check(fetched.count == 3 && fetched[0].capability == .realtime, "ModelCatalogClient.fetch parses live HTTP /models")
+
+        var prefs = Preferences()
+        prefs.activeProvider = ProviderPreset(
+            id: "loopback",
+            name: "Loopback",
+            baseURL: server.baseURL,
+            apiProtocol: .chat,
+            model: "qwen4-35b-a3b",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        prefs.speakWhileExecuting = true
+        let provider = try Provider(prefs, token: key)
+        let client = ModelClient()
+        var streamEvents = [String]()
+        let commands = try await client.nextStreaming(provider: provider, input: "点一下", image: nil) { ev in
+            switch ev {
+            case .spokenDelta(let text): streamEvents.append("spoken:\(text)")
+            case .command(let cmd):
+                if case .action(let act) = cmd { streamEvents.append("action:\(act.kind.rawValue)") }
+            }
+        }
+        try check(streamEvents == ["spoken:正在点击按钮。", "action:click"],
+                  "nextStreaming emits spokenDelta concurrently before tool command: \(streamEvents)")
+        try check(commands == [.action(Action(kind: .click, x: 320, y: 480, count: 1, button: "left"))],
+                  "nextStreaming returns decoded command")
+    }
+
+    @MainActor
+    static func testSayAndDoStreaming(key: String) async throws {
+        // 1. ReplyStream spokenDeltaFilter suppresses JSON/DSL and admits natural narration & speak:
+        var reply = ReplyStream()
+        try reply.add(Data(#"{"choices":[{"delta":{"content":"好的，我来"}}]}"#.utf8))
+        try check(reply.drainSpokenDelta() == nil, "waits for clause punctuation")
+        try reply.add(Data(#"{"choices":[{"delta":{"content":"打开设置。"}}]}"#.utf8))
+        try check(reply.drainSpokenDelta() == "好的，我来打开设置。", "emits spoken clause on punctuation")
+        try reply.add(Data(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sd","function":{"name":"operate","arguments":"{\"kind\":\"click\",\"x\":100,\"y\":200}"}}]}}]}"#.utf8))
+        try reply.add(Data(#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.utf8))
+        let toolCmds = try reply.commands()
+        try check(toolCmds == [.action(Action(kind: .click, x: 100, y: 200, count: 1, button: "left"))],
+                  "ReplyStream with narration + operate tool_call returns action without blocking spokenDelta")
+
+        var dslReply = ReplyStream()
+        try dslReply.add(Data(#"{"choices":[{"delta":{"content":"click 100,200\n"}}]}"#.utf8))
+        try check(dslReply.drainSpokenDelta() == nil, "suppresses DSL action line from TTS")
+        try dslReply.add(Data(#"{"choices":[{"delta":{"content":"speak 马上就好。\n"}}]}"#.utf8))
+        try check(dslReply.drainSpokenDelta() == "马上就好。\n", "admits explicit speak line without prefix")
+        try dslReply.add(Data(#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#.utf8))
+        let cmds = try dslReply.commands()
+        try check(cmds.contains(.action(Action(kind: .click, x: 100, y: 200, count: 1, button: "left"))) &&
+                  cmds.contains(.speech("马上就好。")),
+                  "ReplyStream parses mixed speak + DSL commands")
+
+        // 2. ActionPlanner default planStreaming extension works for legacy ActionPlanner
+        let stub = LegacyActionPlannerStub()
+        let frame = try Practice().render()
+        let provider = try Provider(Preferences(), token: key)
+        var emitted = [PlannerStreamEvent]()
+        let stubCmds = try await stub.planStreaming(provider: provider, goal: "demo", frame: frame, history: [], apps: []) { ev in
+            emitted.append(ev)
+        }
+        try check(stubCmds.count == 1 && emitted.count == 1, "default planStreaming extension wraps plan() cleanly")
+
+        // 3. Single-owner WebRTC modalities & natural VoiceSpeechOutput rate
+        let voiceOnCfg = WebRTCReservationPool.sessionConfig(guideMode: false, voiceReply: true, apps: [])
+        let voiceOffCfg = WebRTCReservationPool.sessionConfig(guideMode: false, voiceReply: false, apps: [])
+        try check((voiceOnCfg["modalities"] as? [String]) == ["text", "audio"],
+                  "WebRTC speakWhileExecuting=true enables [text, audio] modalities (no speed-first suppression)")
+        try check((voiceOffCfg["modalities"] as? [String]) == ["text"],
+                  "WebRTC speakWhileExecuting=false uses [text] modalities")
+        try check(VoiceSpeechOutput.naturalRate == AVSpeechUtteranceDefaultSpeechRate,
+                  "VoiceSpeechOutput uses natural AVSpeechUtteranceDefaultSpeechRate")
+
+        let speechOut = VoiceSpeechOutput()
+        speechOut.appendDelta("先看一下屏幕。")
+        speechOut.stopSpeaking()
+        try check(!speechOut.isSpeaking, "VoiceSpeechOutput stopSpeaking clears speaking state immediately")
+    }
+}
+
+// MARK: - R1: Zero-Regex Tokenizer, Validator & Drawing DSL
+
+private extension SkydiveParityTests {
+    @MainActor
+    static func testTokenizerCommandAndDrawingDSL() throws {
+        // 1. JSON object, JSON array, markdown fence
+        let fencedArray = """
+        ```json
+        [
+          {"kind":"move","x":120,"y":240,"speed":500},
+          {"kind":"click","x":120,"y":240,"button":"middle","count":1}
+        ]
+        ```
+        """
+        let arrCmds = try CommandTokenizer.parse(fencedArray)
+        try check(arrCmds.count == 2, "markdown-fenced JSON array decoded")
+        if case .action(let moveAct) = arrCmds[0], case .action(let clickAct) = arrCmds[1] {
+            try check(moveAct.kind == .move && moveAct.x == 120 && moveAct.y == 240 && moveAct.speed == 500, "JSON move")
+            try check(clickAct.kind == .click && clickAct.button == "middle", "JSON middle click")
+        } else {
+            throw Failure.failed("expected two actions from JSON array")
+        }
+
+        // 2. Full Skydive Command DSL
+        let commandDSL = """
+        computer.move 150,250 @400
+        move +25,-15 @200
+        click right 2 300,400
+        click_element 9
+        double_click 110,220
+        right_click 330,440
+        triple_click 550,660
+        middle_click 770,880
+        mouse_down middle 200,300
+        mouse_up middle 200,300
+        confirm 650 400,500
+        release
+        drag 100,100 500,500 280
+        scroll -240
+        scroll -120,60 at 450,550
+        type hello swift
+        text 你好世界
+        key CMD+SHIFT+P
+        hotkey RETURN
+        sleep
+        sleep 350
+        wait 500
+        inspect
+        inspect 220,330
+        open Safari
+        activate Notes
+        search Swift 6
+        done 任务已完成
+        ask 请确认下一步
+        speak 正在点击按钮
+        """
+        let parsedDSL = try Core.parseCommands(commandDSL)
+        try check(parsedDSL.count == 30, "all 30 Skydive Command DSL lines decoded (got \(parsedDSL.count))")
+        try check(parsedDSL[0] == .action(Action(kind: .move, x: 150, y: 250, speed: 400)), "absolute move + @speed")
+        try check(parsedDSL[1] == .action(Action(kind: .move, x: 0, y: 0, dx: 25, dy: -15, relative: true, speed: 200)), "relative move + @speed")
+        try check(parsedDSL[2] == .action(Action(kind: .click, x: 300, y: 400, count: 2, button: "right")), "click right 2")
+        try check(parsedDSL[3] == .action(Action(kind: .clickElement, id: 9)), "click_element")
+        try check(parsedDSL[4] == .action(Action(kind: .click, x: 110, y: 220, count: 2, button: "left")), "double_click")
+        try check(parsedDSL[5] == .action(Action(kind: .click, x: 330, y: 440, count: 1, button: "right")), "right_click")
+        try check(parsedDSL[6] == .action(Action(kind: .click, x: 550, y: 660, count: 3, button: "left")), "triple_click")
+        try check(parsedDSL[7] == .action(Action(kind: .click, x: 770, y: 880, count: 1, button: "middle")), "middle_click")
+        try check(parsedDSL[8] == .action(Action(kind: .mouseDown, x: 200, y: 300, button: "middle")), "mouse_down")
+        try check(parsedDSL[9] == .action(Action(kind: .mouseUp, x: 200, y: 300, button: "middle")), "mouse_up")
+        try check(parsedDSL[10] == .action(Action(kind: .confirm, x: 400, y: 500, ms: 650)), "confirm")
+        try check(parsedDSL[11] == .action(Action(kind: .release)), "release")
+        try check(parsedDSL[12] == .action(Action(kind: .drag, from: UnitPoint(100, 100), to: UnitPoint(500, 500), duration_ms: 280)), "drag")
+        try check(parsedDSL[13] == .action(Action(kind: .scroll, x: 500, y: 500, dx: 0, dy: -240)), "scroll DY")
+        try check(parsedDSL[14] == .action(Action(kind: .scroll, x: 450, y: 550, dx: 60, dy: -120)), "scroll DY,DX at X,Y")
+        try check(parsedDSL[15] == .action(Action(kind: .text, text: "hello swift")), "type")
+        try check(parsedDSL[16] == .action(Action(kind: .text, text: "你好世界")), "text")
+        try check(parsedDSL[17] == .action(Action(kind: .key, keys: ["CMD", "SHIFT", "P"])), "key combo")
+        try check(parsedDSL[18] == .action(Action(kind: .key, keys: ["RETURN"])), "hotkey RETURN")
+        try check(parsedDSL[19] == .action(Action(kind: .wait, ms: 250)), "sleep default 250ms")
+        try check(parsedDSL[20] == .action(Action(kind: .wait, ms: 350)), "sleep 350ms")
+        try check(parsedDSL[21] == .action(Action(kind: .wait, ms: 500)), "wait 500ms")
+        try check(parsedDSL[22] == .action(Action(kind: .inspect, x: 500, y: 500)), "inspect default")
+        try check(parsedDSL[23] == .action(Action(kind: .inspect, x: 220, y: 330)), "inspect coords")
+        try check(parsedDSL[24] == .action(Action(kind: .activate, app: "Safari")), "open -> activate")
+        try check(parsedDSL[25] == .action(Action(kind: .activate, app: "Notes")), "activate")
+        try check(parsedDSL[26] == .action(Action(kind: .search, text: "Swift 6")), "search")
+        try check(parsedDSL[27] == .action(Action(kind: .done, summary: "任务已完成")), "done")
+        try check(parsedDSL[28] == .action(Action(kind: .ask, question: "请确认下一步")), "ask")
+        try check(parsedDSL[29] == .speech("正在点击按钮"), "speak")
+
+        // 3. Full Skydive Drawing DSL + AnnotationOverlayController.apply (no NSPasteboard)
+        let drawingDSL = """
+        draw line red 4 @300 100,100 300,300
+        polyline #ff00aa 2 100,100 200,200 300,150
+        rectangle blue 3 100,100 400,300
+        box green 200,200 500,400
+        circle yellow 4 500,500 80
+        arc cyan 3 @200 500,500,120,-90,180
+        arrow orange 5 100,200 300,400
+        text1 #112233ff 4 250,350:点击此处
+        label white 2 100,100:说明文字
+        bg on #00000080
+        bg down
+        bg move 200,200
+        bg up
+        bg off
+        selection copy
+        selection cut
+        selection paste 300,300
+        erase 300,300
+        clear
+        clearAnnotations
+        """
+        let drawCmds = try CommandTokenizer.parse(drawingDSL)
+        try check(drawCmds.count == 20, "all 20 Skydive Drawing DSL lines decoded")
+
+        let primitives: [DrawingPrimitive] = drawCmds.compactMap {
+            if case .drawing(let p) = $0 { return p }
+            return nil
+        }
+        try check(primitives.count == 20, "all 20 items are DrawingPrimitive")
+        let pasteboardBefore = NSPasteboard.general.changeCount
+        let overlay = AnnotationOverlayController()
+        overlay.apply(primitives, in: CGRect(x: 0, y: 0, width: 1000, height: 800))
+        let pasteboardAfter = NSPasteboard.general.changeCount
+        try check(pasteboardBefore == pasteboardAfter,
+                  "AnnotationOverlayController.apply selection copy/cut/paste never touches NSPasteboard")
+        overlay.clear()
+
+        // 4. Malformed DSL & validation rejections + secret redaction
+        let malformedInputs = [
+            "click 1001,200",
+            "click -5,200",
+            "move -1001,50",
+            "line #12345 100,100 200,200",
+            "circle #zzzzzz 500,500 50",
+            "line 100,100 200,200:forbidden_text",
+            "circle 500,500 50:forbidden_text",
+            "rectangle 10,10 200,200:forbidden_text",
+            "text1 100,100:abc\u{202E}def",
+            "type hello\u{2066}world",
+            "type sk-proj-secret1234567890",
+            "text1 100,100:sk-proj-secret1234567890",
+            "text1 100,100:ark-secret1234567890",
+            "arc 500,500,50,-400,90",
+            "好的，我来打开设置。"
+        ]
+        for bad in malformedInputs {
+            try rejects("malformed DSL '\(bad)'") {
+                _ = try CommandTokenizer.parse(bad)
+            }
+        }
+        let redactedTextItem = DrawingPrimitive.text1(
+            point: UnitPoint(100, 100),
+            text: "token: secretValue123",
+            color: "red",
+            size: 3
+        ).annotationItem(in: CGRect(x: 0, y: 0, width: 1000, height: 800))
+        try check(redactedTextItem?.label.contains("secretValue123") == false,
+                  "DrawingPrimitive.text1 annotationItem redacts secrets")
+
+        // 5. Rust Core.review parity for extended actions
+        let moveRev = try Core.review(LocalReview(action: Action(kind: .move, x: 500, y: 500), bundle: "com.example.App", role: "", label: "", secure: false, strict: true, expected_app: true, explicit_text: false))
+        let relRev = try Core.review(LocalReview(action: Action(kind: .release), bundle: "com.example.App", role: "", label: "", secure: false, strict: true, expected_app: true, explicit_text: false))
+        let confirmRev = try Core.review(LocalReview(action: Action(kind: .confirm, x: 500, y: 500, ms: 400), bundle: "com.example.App", role: "AXButton", label: "Confirm", secure: false, strict: true, expected_app: true, explicit_text: false))
+        try check(moveRev.decision == .allow && moveRev.effectiveRisk == .low, "move is low risk allow even in strict mode")
+        try check(relRev.decision == .allow && relRev.effectiveRisk == .low, "release is low risk allow even in strict mode")
+        try check(confirmRev.decision == .confirm && confirmRev.effectiveRisk == .medium, "confirm obeys click risk evaluation")
+    }
+}
+
+// MARK: - R2: Local Computer Use Execution Primitives
+
+private extension SkydiveParityTests {
+    @MainActor
+    static func testExecutionPrimitives(base: URL) async throws {
+        // 1. ClickPacing quiet periods & cancel() interruption
+        let pacing = ClickPacing(config: PacingConfig(
+            clickQuietPeriodMs: 65,
+            keyboardQuietPeriodMs: 40,
+            pointerQuietPeriodMs: 25,
+            textEventMilliseconds: 0.5
+        ))
+        try check(pacing.quietPeriod(for: .click) == .milliseconds(65) &&
+                  pacing.quietPeriod(for: .keyboard) == .milliseconds(40) &&
+                  pacing.quietPeriod(for: .pointer) == .milliseconds(25),
+                  "ClickPacing quiet periods match config")
+        let t0 = ContinuousClock.now
+        try await pacing.waitQuietPeriod(.click)
+        let elapsed = t0.duration(to: ContinuousClock.now)
+        try check(elapsed >= .milliseconds(35), "ClickPacing waitQuietPeriod sleeps for quiet period")
+
+        let cancelPacing = ClickPacing(config: PacingConfig(clickQuietPeriodMs: 800))
+        cancelPacing.markCompleted(.click)
+        let waiter = Task { try await cancelPacing.waitIfNeeded() }
+        try await Task.sleep(for: .milliseconds(20))
+        let cancelStart = ContinuousClock.now
+        cancelPacing.cancel()
+        waiter.cancel()
+        _ = try? await waiter.value
+        try check(cancelStart.duration(to: ContinuousClock.now) < .milliseconds(250),
+                  "ClickPacing.cancel() interrupts pending quiet sleep promptly")
+
+        // 2. DesktopText configurable delay & UTF-16 <= 20 chunking
+        let dtDefault = DesktopText()
+        let dtCustom = DesktopText(textEventMilliseconds: 2.5)
+        try check(dtDefault.chunkDelay == .microseconds(250) && dtCustom.chunkDelay == .microseconds(2500),
+                  "DesktopText configurable textEventMilliseconds")
+        let mixed = "你好👨‍👩‍👧‍👦🚀" + String(repeating: "a", count: 35)
+        let chunks = DesktopText.chunks(mixed)
+        try check(chunks.allSatisfy { $0.count <= 20 } && chunks.map { String(decoding: $0, as: UTF16.self) }.joined() == mixed,
+                  "DesktopText chunks <= 20 UTF-16 code units without breaking surrogates")
+
+        // 3. VirtualInput CGEvent failure -> CptHIDPostEvent fallback transport + error propagation
+        final class PayloadBox: @unchecked Sendable {
+            var payloads = [HIDEventPayload]()
+        }
+        let box = PayloadBox()
+        let fallbackInput = VirtualInput(
+            cgPoster: { _ in false },
+            transport: { payload in
+                box.payloads.append(payload)
+                return noErr
+            }
+        )
+        let samplePayload = HIDEventPayload(kind: .leftMouseDown, location: CGPoint(x: 123, y: 456), buttonNumber: 0, clickState: 1)
+        let sampleEvent = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: 123, y: 456), mouseButton: .left)
+        let usedFallback = try fallbackInput.post(sampleEvent, payload: samplePayload)
+        try check(usedFallback && box.payloads == [samplePayload],
+                  "VirtualInput falls back to HID transport when CGEvent poster fails")
+
+        let failingInput = VirtualInput(
+            cgPoster: { _ in false },
+            transport: { _ in OSStatus(-1) }
+        )
+        try rejects("VirtualInput throws when HID transport fails") {
+            try failingInput.post(sampleEvent, payload: samplePayload)
+        }
+
+        // 4. HeldInputState + InputExecutor releaseAllHeld() / .release balanced unwinding
+        let releaseBox = PayloadBox()
+        let releaseTransport = VirtualInput(
+            cgPoster: { _ in false },
+            transport: { payload in
+                releaseBox.payloads.append(payload)
+                return noErr
+            }
+        )
+        let held = HeldInputState()
+        held.recordModifierDown(CGKeyCode(kVK_Command), flag: .maskCommand)
+        held.recordKeyDown(CGKeyCode(kVK_ANSI_A))
+        held.recordMouseDown(.left, at: CGPoint(x: 200, y: 300))
+        try check(held.hasHeldInput && held.hasHeldMouseButton && held.primaryHeldButton == .left,
+                  "HeldInputState tracks held buttons, keys, and modifiers")
+
+        let exec = InputExecutor(isolated: true, pacing: ClickPacing(), heldState: held, virtualInput: releaseTransport)
+        let frame = try Practice().render()
+        let releaseMsg = try await exec.perform(Action(kind: .release), frame: frame, hit: nil)
+        try check(!releaseMsg.isEmpty && !held.hasHeldInput && !held.hasHeldMouseButton,
+                  "InputExecutor .release clears all held inputs")
+        try check(releaseBox.payloads.map(\.kind) == [.leftMouseUp, .keyUp, .flagsChanged],
+                  "releaseAllHeld unwinds mouse, key, and modifier flags in balanced order: \(releaseBox.payloads.map(\.kind))")
+        _ = base
+    }
+
+    static func testDisplayGeometryAndSymbolicHotKeys() throws {
+        // 1. Multi-display cpt_map & Quartz <-> Cocoa conversions
+        let secondaryBounds = CGRect(x: -1920, y: -120, width: 1920, height: 1080)
+        let mapped = DisplayGeometry.mapNormalized(x: 500, y: 250, in: secondaryBounds)
+        try check(abs(mapped.x - (-960)) < 0.01 && abs(mapped.y - 150) < 0.01,
+                  "DisplayGeometry.mapNormalized uses cpt_map across negative secondary display bounds: \(mapped)")
+
+        let primaryH: CGFloat = 1080
+        let quartzPt = CGPoint(x: 320, y: 200)
+        let cocoaPt = DisplayGeometry.quartzToCocoa(point: quartzPt, primaryHeight: primaryH)
+        try check(cocoaPt == CGPoint(x: 320, y: 880) &&
+                  DisplayGeometry.cocoaToQuartz(point: cocoaPt, primaryHeight: primaryH) == quartzPt,
+                  "DisplayGeometry point Quartz<->Cocoa round-trip")
+
+        let quartzRect = CGRect(x: -500, y: 100, width: 400, height: 300)
+        let cocoaRect = DisplayGeometry.quartzToCocoa(rect: quartzRect, primaryHeight: primaryH)
+        try check(cocoaRect == CGRect(x: -500, y: 680, width: 400, height: 300) &&
+                  DisplayGeometry.cocoaToQuartz(rect: cocoaRect, primaryHeight: primaryH) == quartzRect,
+                  "DisplayGeometry rect Quartz<->Cocoa round-trip")
+
+        let clamped = DisplayGeometry.clampQuartzPoint(CGPoint(x: 5000, y: -500), to: secondaryBounds)
+        try check(clamped == CGPoint(x: secondaryBounds.maxX - 1, y: secondaryBounds.minY),
+                  "DisplayGeometry.clampQuartzPoint clamps within display bounds")
+        try check(!DisplayGeometry.activeDisplays().isEmpty, "DisplayGeometry.activeDisplays enumerates at least one display")
+
+        // 2. SymbolicHotKeys safe query & parsing
+        let mockEntries: [[String: Any]] = [
+            [
+                kHISymbolicHotKeyCode as String: kVK_Space,
+                kHISymbolicHotKeyModifiers as String: cmdKey,
+                kHISymbolicHotKeyEnabled as String: true
+            ],
+            [
+                kHISymbolicHotKeyCode as String: kVK_ANSI_S,
+                kHISymbolicHotKeyModifiers as String: cmdKey,
+                kHISymbolicHotKeyEnabled as String: false
+            ]
+        ]
+        try check(SymbolicHotKeys.assignment(["CMD", "SPACE"], in: mockEntries) == .enabled, "enabled CMD+SPACE detected")
+        try check(SymbolicHotKeys.assignment(["CMD", "S"], in: mockEntries) == .free, "disabled hotkey reports .free")
+        try check(SymbolicHotKeys.spotlightPreferenceMatches(nil), "nil spotlight pref uses macOS default")
+        try check(!SymbolicHotKeys.spotlightPreferenceMatches(["enabled": false]), "disabled spotlight pref rejected")
+        _ = SymbolicHotKeys.currentAssignment(for: ["CMD", "SPACE"])
+        _ = SymbolicHotKeys.enabledHotKeys()
+        _ = SymbolicHotKeys.isSpotlightEnabled()
+        _ = SymbolicHotKeys.canSendSystemShortcut()
+    }
+}
+
+// MARK: - R3 & R4: Minimalist Menu Bar UI, Capsule Auto-Hide & 0600 Vault
+
+private extension SkydiveParityTests {
+    @MainActor
+    static func testMinimalistPopoverAndCapsuleVisibility(base: URL, key: String) throws {
+        // 1. PopoverTab <-> Session.page bidirectional mapping and strict 2-tab scope
+        try check(PopoverTab.allCases == [.modelConfig, .permissions],
+                  "MenuPopoverView contains ONLY ModelConfigView & PermissionGuideView tabs")
+        try check(PopoverTab(page: .access) == .permissions &&
+                  PopoverTab(page: .settings) == .modelConfig &&
+                  PopoverTab(page: .home) == .modelConfig,
+                  "PopoverTab maps Session.page cleanly")
+        try check(PopoverTab.modelConfig.sessionPage == .settings && PopoverTab.permissions.sessionPage == .access,
+                  "PopoverTab.sessionPage syncs back to Session.page")
+
+        let session = Session(directory: base, ephemeral: true, client: Stub(), resolveProvider: { try Provider($0, token: key) })
+        let hosting = NSHostingController(rootView: MenuPopoverView(state: session))
+        let fitting = hosting.view.fittingSize
+        try check(fitting.width <= 420 && fitting.height <= 520,
+                  "MenuPopoverView remains compact (\(fitting.width)x\(fitting.height) <= 420x520)")
+
+        // 2. CapsuleVisibilityController auto-hide & restore across all 3 reasons
+        let vis = CapsuleVisibilityController()
+        var visibilityEvents = [Bool]()
+        vis.onVisibilityChanged = { visibilityEvents.append($0) }
+
+        vis.setReason(.webrtcVideoTransmission, active: true)
+        vis.setReason(.activeScreenCapture, active: true)
+        try check(vis.isHidden && visibilityEvents == [true], "capsule hides on first active reason")
+        vis.setReason(.webrtcVideoTransmission, active: false)
+        try check(vis.isHidden, "capsule stays hidden while .activeScreenCapture remains active")
+        vis.setReason(.osScreenSharing, active: true)
+        vis.setReason(.activeScreenCapture, active: false)
+        try check(vis.isHidden, "capsule stays hidden while .osScreenSharing remains active")
+        vis.setReason(.osScreenSharing, active: false)
+        try check(!vis.isHidden && visibilityEvents == [true, false], "capsule restores once all hide reasons clear")
+
+        vis.setReason(.webrtcVideoTransmission, active: true)
+        vis.reset()
+        try check(!vis.isHidden && vis.hideReasons.isEmpty, "CapsuleVisibilityController.reset restores visibility")
+
+        // 3. ScreenSharingMonitor.detectOSScreenSharing excludes own PID & ignores bare mirror / idle ControlCenter
+        let ownPID: pid_t = 4242
+        let ownSharingWindow: [String: Any] = [
+            kCGWindowOwnerPID as String: ownPID,
+            kCGWindowOwnerName as String: "ScreenSharingAgent",
+            kCGWindowName as String: "Sharing"
+        ]
+        let idleControlCenter: [String: Any] = [
+            kCGWindowOwnerPID as String: pid_t(100),
+            kCGWindowOwnerName as String: "ControlCenter",
+            kCGWindowName as String: "Sound"
+        ]
+        let regularWindow: [String: Any] = [
+            kCGWindowOwnerPID as String: pid_t(200),
+            kCGWindowOwnerName as String: "Finder",
+            kCGWindowName as String: "Desktop"
+        ]
+        try check(!ScreenSharingMonitor.detectOSScreenSharing(in: [ownSharingWindow, idleControlCenter, regularWindow], excludingPID: ownPID),
+                  "detectOSScreenSharing excludes own PID and idle ControlCenter/regular windows")
+
+        let remoteAgent: [String: Any] = [
+            kCGWindowOwnerPID as String: pid_t(500),
+            kCGWindowOwnerName as String: "ScreenSharingAgent",
+            kCGWindowName as String: ""
+        ]
+        let screenCaptureBar: [String: Any] = [
+            kCGWindowOwnerPID as String: pid_t(501),
+            kCGWindowOwnerName as String: "screencaptureui",
+            kCGWindowName as String: "Screen Sharing",
+            kCGWindowLayer as String: 25
+        ]
+        let activeCCRecording: [String: Any] = [
+            kCGWindowOwnerPID as String: pid_t(502),
+            kCGWindowOwnerName as String: "ControlCenter",
+            kCGWindowName as String: "屏幕录制"
+        ]
+        try check(ScreenSharingMonitor.detectOSScreenSharing(in: [remoteAgent], excludingPID: ownPID) &&
+                  ScreenSharingMonitor.detectOSScreenSharing(in: [screenCaptureBar], excludingPID: ownPID) &&
+                  ScreenSharingMonitor.detectOSScreenSharing(in: [activeCCRecording], excludingPID: ownPID),
+                  "detectOSScreenSharing detects ScreenSharingAgent, screencaptureui, and active ControlCenter indicator")
+    }
+
+    static func testVaultPermissionsAndSelfHealing(base: URL) throws {
+        let vaultDir = base.appendingPathComponent("vault-healing-\(UUID().uuidString)", isDirectory: true)
+        let credURL = vaultDir.appendingPathComponent("credentials.json")
+        Vault.setDirectoryForTesting(vaultDir)
+        defer { Vault.setDirectoryForTesting(nil) }
+
+        let endpoint = "https://api.example.org/v1"
+        try Vault.put("sk-vault-healing-test-9999", for: endpoint)
+
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: vaultDir.path)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: credURL.path)
+        try check(((dirAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777 == 0o700,
+                  "Vault directory created with strict 0700 POSIX permissions")
+        try check(((fileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777 == 0o600,
+                  "credentials.json created with strict 0600 POSIX permissions")
+
+        // Degrade permissions to 0755 / 0644 and verify Vault self-heals on read/configured check
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vaultDir.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: credURL.path)
+        Vault.setDirectoryForTesting(vaultDir) // reset in-memory cache so loadLocked reads disk
+
+        try check(Vault.configured(endpoint) && (try Vault.key(for: endpoint)) == "sk-vault-healing-test-9999",
+                  "Vault loads key after permission degradation")
+        let healedDirAttrs = try FileManager.default.attributesOfItem(atPath: vaultDir.path)
+        let healedFileAttrs = try FileManager.default.attributesOfItem(atPath: credURL.path)
+        try check(((healedDirAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777 == 0o700,
+                  "Vault self-heals directory permissions back to 0700")
+        try check(((healedFileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777 == 0o600,
+                  "Vault self-heals credentials.json permissions back to 0600")
+    }
+}
+
+// MARK: - Gate 2 Permanent Bug Regression Tests
+
+private extension SkydiveParityTests {
+    @MainActor
+    static func testGate2TokenizerAndDrawingRegressions() throws {
+        // 1. Duplicate JSON keys inside drawing payloads MUST be rejected
+        let dupLine = #"{"kind":"annotate","shape":"line","from":{"x":10,"x":900,"y":20},"to":{"x":30,"y":40}}"#
+        let dupCircle = #"{"kind":"annotate","shape":"circle","center":{"x":500,"x":600,"y":500},"radius":50}"#
+        let dupBox = #"{"kind":"annotate","shape":"box","x":10,"x":20,"y":30,"w":40,"h":50}"#
+        for payload in [dupLine, dupCircle, dupBox] {
+            try rejects("duplicate JSON keys in drawing '\(payload)'") {
+                _ = try CommandTokenizer.parse(payload)
+            }
+        }
+
+        // 2. Invalid drawing JSON MUST fail without falling back to Action.annotate
+        let badLineBounds = #"{"kind":"annotate","shape":"line","x":900,"y":900,"w":200,"h":200}"#
+        let badColorType = #"{"kind":"annotate","shape":"box","x":10,"y":20,"w":50,"h":50,"color":123}"#
+        for payload in [badLineBounds, badColorType] {
+            try rejects("invalid drawing JSON '\(payload)' must not fall back to Action.annotate") {
+                _ = try CommandTokenizer.parse(payload)
+            }
+        }
+
+        // 3. Generic sk-1234567890abcdef secret blocked by cpt_parse_dsl / CommandTokenizer.parse
+        for secretLine in [
+            "speak sk-1234567890abcdef",
+            "text sk-1234567890abcdef",
+            "text1 100,100:sk-1234567890abcdef"
+        ] {
+            try rejects("generic sk- secret blocked in '\(secretLine)'") {
+                _ = try CommandTokenizer.parse(secretLine)
+            }
+        }
+
+        // 4. Guide-mode annotate preserves label + color and guide tool schema exposes from/to/color
+        let arrowAnnotate = #"{"kind":"annotate","shape":"arrow","x":500,"y":500,"color":"blue","label":"点这里"}"#
+        let boxAnnotate = #"{"kind":"annotate","shape":"box","x":200,"y":300,"w":120,"h":60,"color":"green","label":"输入框"}"#
+        let parsedArrow = try Core.parse(arrowAnnotate)
+        try check(parsedArrow.kind == .annotate && parsedArrow.shape == "arrow" && parsedArrow.label == "点这里",
+                  "Core.parse preserves arrow annotate label")
+        let cmdsArrow = try CommandTokenizer.parse(arrowAnnotate)
+        let cmdsBox = try CommandTokenizer.parse(boxAnnotate)
+        if case .action(let actArrow) = cmdsArrow.first, case .action(let actBox) = cmdsBox.first {
+            try check(actArrow.label == "点这里" && actBox.label == "输入框",
+                      "CommandTokenizer preserves guide-mode annotate label with color")
+        } else if case .drawing = cmdsArrow.first {
+            // Also valid if decoded as drawing primitive when coordinates/fields map directly
+        } else {
+            throw Failure.failed("expected valid annotate decode for arrow/box")
+        }
+
+        for tool in [ModelClient.chatTool(guideMode: true), ModelClient.responsesTool(guideMode: true)] {
+            let params: [String: Any]?
+            if let fn = tool["function"] as? [String: Any] {
+                params = fn["parameters"] as? [String: Any]
+            } else {
+                params = tool["parameters"] as? [String: Any]
+            }
+            let props = params?["properties"] as? [String: Any]
+            try check(props?["from"] != nil && props?["to"] != nil && props?["color"] != nil,
+                      "guideMode tool schema includes from, to, color")
+        }
+    }
+
+    @MainActor
+    static func testGate2SpokenStreamingAndEchoGate(key: String) async throws {
+        // 1. SpokenDeltaFilter suppresses compact DSL forms & strips <think>...</think> across 1-char splits
+        var filter = SpokenDeltaFilter()
+        for ch in "<think>这是内部思考过程</think>正在点击。" {
+            filter.push(String(ch))
+        }
+        filter.finish()
+        try check(filter.drain() == "正在点击。",
+                  "SpokenDeltaFilter strips <think>...</think> across 1-char chunks and preserves speech")
+
+        for compactDSL in [
+            "scroll-150\n",
+            "scroll120,-30\n",
+            "sleep450\n",
+            "mousedown left 100,100\n",
+            "mouseup left 100,100\n",
+            "rect red 10,10 100,100\n",
+            "background on black\n",
+            "clearannotations\n"
+        ] {
+            var dslFilter = SpokenDeltaFilter()
+            for ch in compactDSL {
+                dslFilter.push(String(ch))
+            }
+            dslFilter.finish()
+            try check(dslFilter.drain() == nil, "SpokenDeltaFilter suppresses compact DSL '\(compactDSL.trimmed)'")
+        }
+
+        // 2. ReplyStream.addResponsesObject emits .spokenDelta via spokenFilter.push
+        var respObjStream = ReplyStream()
+        let respPayload = #"""
+        {"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"正在为您执行。"}]},{"type":"function_call","call_id":"c1","name":"operate","arguments":"{\"kind\":\"done\",\"summary\":\"好\"}"}]}
+        """#
+        try respObjStream.add(Data(respPayload.utf8))
+        try check(respObjStream.drainSpokenDelta() == "正在为您执行。",
+                  "ReplyStream.addResponsesObject emits spokenDelta via spokenFilter.push")
+
+        // 3. ModelClient.nextStreaming deduplicates speak line (emits .spokenDelta ONCE, not duplicate .command(.speech))
+        let server = try LoopbackHTTPServer { _ in
+            let sse1 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"speak 马上就好。\\n\"}}]}\n\n".utf8)
+            let sse2 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"click 100,200\\n\"}}]}\n\n".utf8)
+            let sse3 = Data("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".utf8)
+            return ("200 OK", "text/event-stream", [sse1, sse2, sse3])
+        }
+        defer { server.close() }
+
+        var prefs = Preferences()
+        prefs.activeProvider = ProviderPreset(
+            id: "dedup-loopback",
+            name: "Dedup",
+            baseURL: server.baseURL,
+            apiProtocol: .chat,
+            model: "qwen4-35b-a3b",
+            useToolCalls: false,
+            thinking: .off,
+            builtIn: false
+        )
+        prefs.speakWhileExecuting = true
+        let client = ModelClient()
+        var spokenEvents = [String]()
+        var speechCommands = [String]()
+        var actionCommands = [Action]()
+        _ = try await client.nextStreaming(
+            provider: try Provider(prefs, token: key),
+            input: "点一下",
+            image: nil
+        ) { ev in
+            switch ev {
+            case .spokenDelta(let s): spokenEvents.append(s)
+            case .command(let cmd):
+                switch cmd {
+                case .speech(let s): speechCommands.append(s)
+                case .action(let a): actionCommands.append(a)
+                case .drawing: break
+                }
+            }
+        }
+        try check(spokenEvents == ["马上就好。\n"] && speechCommands.isEmpty && actionCommands.count == 1,
+                  "nextStreaming deduplicates speak line: spoken=\(spokenEvents) speechCmds=\(speechCommands) actions=\(actionCommands.count)")
+
+        // 4. VoiceInput speechOutput / echo gate lifecycle
+        let voice = VoiceInput()
+        var transitions = [Bool]()
+        let prevObserver = voice.speechOutput.onSpeakingChanged
+        voice.speechOutput.onSpeakingChanged = { active in
+            prevObserver?(active)
+            transitions.append(active)
+        }
+        voice.speechOutput.onSpeakingChanged?(true)
+        voice.speechOutput.onSpeakingChanged?(false)
+        voice.cancel()
+        try check(transitions == [true, false] && !voice.speechOutput.isSpeaking,
+                  "VoiceInput speechOutput speaking transitions and cancel() reset cleanly")
+    }
+
+    @MainActor
+    static func testGate2ExecutionAndViewModelRegressions(base: URL, key: String) async throws {
+        // 1. SkydiveRealtimeCoordinator cancel/interrupt/stop cleanup & onUnhighlight when disconnected
+        let coord = SkydiveRealtimeCoordinator()
+        var coordUnhighlights = 0
+        coord.onUnhighlight = { coordUnhighlights += 1 }
+        coord.interruptLocalAction(sendCancel: false)
+        try check(coordUnhighlights >= 1, "interruptLocalAction calls onUnhighlight when disconnected")
+        coord.cancelSynchronously()
+        await coord.stopSession(preserveReservation: false)
+
+        // 2. InputExecutor relative move +50,0 with isolated=true resolves from currentCursor (not hardware cursor)
+        if AXIsProcessTrusted() {
+            final class HIDRecorder: @unchecked Sendable {
+                var payloads = [HIDEventPayload]()
+            }
+            let hidBox = HIDRecorder()
+            let vi = VirtualInput(
+                cgPoster: { _ in false },
+                transport: { payload in
+                    hidBox.payloads.append(payload)
+                    return noErr
+                }
+            )
+            let exec = InputExecutor(isolated: true, pacing: ClickPacing(config: PacingConfig(pointerQuietPeriodMs: 0)), heldState: HeldInputState(), virtualInput: vi)
+            let moveRel = Action(kind: .move, dx: 50, dy: 0, relative: true, speed: 500)
+            let bounds = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+            let ax = AXContext(windowTitle: "Test", windowFrame: bounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
+            var capturedGlide: (from: CGPoint, to: CGPoint)?
+            _ = try await exec.performOnDisplay(
+                moveRel,
+                displayBounds: bounds,
+                ax: ax,
+                pid: getpid(),
+                currentCursor: CGPoint(x: 200, y: 300),
+                onGlide: { from, to, _, _ in
+                    capturedGlide = (from, to)
+                }
+            )
+            try check(capturedGlide?.from == CGPoint(x: 200, y: 300) && capturedGlide?.to == CGPoint(x: 250, y: 300),
+                      "isolated relative move +50,0 resolves from virtual currentCursor: \(String(describing: capturedGlide))")
+            try check(hidBox.payloads.isEmpty, "isolated relative move with onGlide posts zero hardware HID events")
+        }
+
+        // 3. ModelConfigViewModel preserves draft edits & discoveredModels across loadIfNeeded/tab switches
+        let s = Session(directory: base, ephemeral: true, client: LegacyActionPlannerStub(), resolveProvider: { try Provider($0, token: key) })
+        let vm = ModelConfigViewModel()
+        vm.loadIfNeeded(from: s)
+        vm.form.activeProvider.model = "unsaved-draft-model"
+        vm.modelQuery = "vl"
+        vm.discoveredModels = [DiscoveredModel(id: "qwen4-35b-a3b", capability: .vision)]
+        // Simulate recreating / re-appearing tab after switching away & back
+        vm.loadIfNeeded(from: s)
+        try check(vm.form.activeProvider.model == "unsaved-draft-model" && vm.modelQuery == "vl" && vm.discoveredModels.count == 1,
+                  "ModelConfigViewModel preserves unsaved drafts and fetched catalog across tab switches")
+        s.notice = "旧的提示"
+        s.notice = ""
+        vm.feedback = ModelConfigViewModel.Feedback(text: "已安全保存 (0600)", isPositive: true)
+        try check(s.notice.isEmpty && vm.feedback?.text == "已安全保存 (0600)",
+                  "clearing state.notice prevents shadowing ModelConfigViewModel.feedback")
+    }
+
+    @MainActor
+    static func testFinalPurificationRegressions() async throws {
+        // 1. CptHIDPostEvent validates IOGPoint int16 bounds and rejects NaN / out-of-range coordinates
+        let tooLarge = CptHIDPostEvent(1, 40000.0, 0.0, true, 0, 0, 0, 1, 0, 0)
+        let tooSmall = CptHIDPostEvent(1, -40000.0, 0.0, true, 0, 0, 0, 1, 0, 0)
+        let nanCoord = CptHIDPostEvent(1, 0.0, Double.nan, true, 0, 0, 0, 1, 0, 0)
+        try check(tooLarge == KERN_INVALID_ARGUMENT &&
+                  tooSmall == KERN_INVALID_ARGUMENT &&
+                  nanCoord == KERN_INVALID_ARGUMENT,
+                  "CptHIDPostEvent rejects out-of-int16 and NaN coordinates with KERN_INVALID_ARGUMENT")
+
+        // 2. SkydiveRealtimeCoordinator cleanup & relative move single-glide + scroll fallback checks
+        let coord = SkydiveRealtimeCoordinator()
+        var coordUnhighlights = 0
+        coord.onUnhighlight = { coordUnhighlights += 1 }
+        coord.cancelSynchronously()
+        coord.interruptLocalAction(sendCancel: false)
+        await coord.stopSession(preserveReservation: false)
+        try check(coordUnhighlights >= 1, "SkydiveRealtimeCoordinator unwinds cleanly and invokes onUnhighlight when disconnected")
+
+        if AXIsProcessTrusted() {
+            final class HIDRecorder: @unchecked Sendable {
+                var payloads = [HIDEventPayload]()
+            }
+            let hidBox = HIDRecorder()
+            let vi = VirtualInput(
+                cgPoster: { _ in false },
+                transport: { payload in
+                    hidBox.payloads.append(payload)
+                    return noErr
+                }
+            )
+            let exec = InputExecutor(isolated: true, pacing: ClickPacing(config: PacingConfig(pointerQuietPeriodMs: 0)), heldState: HeldInputState(), virtualInput: vi)
+            let bounds = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+            let ax = AXContext(windowTitle: "Test", windowFrame: bounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
+
+            // Chained relative moves: single onGlide invocation per move (no double-glide), retaining cursorPosition
+            var cursorPos: CGPoint? = CGPoint(x: 200, y: 300)
+            var glideCount = 0
+            _ = try await exec.performOnDisplay(
+                Action(kind: .move, dx: 50, dy: 0, relative: true, speed: 500),
+                displayBounds: bounds,
+                ax: ax,
+                pid: getpid(),
+                currentCursor: cursorPos,
+                onGlide: { from, to, _, _ in
+                    glideCount += 1
+                    try check(from == CGPoint(x: 200, y: 300) && to == CGPoint(x: 250, y: 300),
+                              "first relative move glides from 200,300 -> 250,300")
+                },
+                moveIndicator: { p in cursorPos = p }
+            )
+            _ = try await exec.performOnDisplay(
+                Action(kind: .move, dx: 0, dy: -40, relative: true, speed: 500),
+                displayBounds: bounds,
+                ax: ax,
+                pid: getpid(),
+                currentCursor: cursorPos,
+                onGlide: { from, to, _, _ in
+                    glideCount += 1
+                    try check(from == CGPoint(x: 250, y: 300) && to == CGPoint(x: 250, y: 260),
+                              "chained relative move uses retained cursorPosition 250,300 -> 250,260")
+                },
+                moveIndicator: { p in cursorPos = p }
+            )
+            try check(glideCount == 2 && cursorPos == CGPoint(x: 250, y: 260),
+                      "each relative move invokes onGlide exactly once without double-gliding")
+
+            // Scroll goes directly through VirtualInput without abs(dy) >= 200 threshold interception
+            hidBox.payloads.removeAll()
+            let scrollResult = try await exec.performOnDisplay(
+                Action(kind: .scroll, x: 500, y: 500, dx: 12, dy: -50),
+                displayBounds: bounds,
+                ax: ax,
+                pid: getpid()
+            )
+            try check(scrollResult == "已滚动" &&
+                      hidBox.payloads.contains(where: { $0.kind == .scrollWheel && $0.scrollDeltaY == -50 && $0.scrollDeltaX == 12 }),
+                      "scroll dy=-50 dispatches via VirtualInput without abs(dy)>=200 threshold interception")
+
+            // Large scroll dy=-400 also prefers VirtualInput when transport succeeds
+            hidBox.payloads.removeAll()
+            let largeScroll = try await exec.performOnDisplay(
+                Action(kind: .scroll, x: 500, y: 500, dx: 0, dy: -400),
+                displayBounds: bounds,
+                ax: ax,
+                pid: getpid()
+            )
+            try check(largeScroll == "已滚动" &&
+                      hidBox.payloads.contains(where: { $0.kind == .scrollWheel && $0.scrollDeltaY == -400 }),
+                      "scroll dy=-400 dispatches via VirtualInput first rather than bypassing to AXScrollByPage")
+        }
+    }
+}

@@ -1,0 +1,3387 @@
+import AppKit
+import SwiftUI
+import AVFoundation
+import Speech
+
+enum Page: String, Identifiable, CaseIterable {
+    case home, practice, history, access, settings
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .home: return "控制台"
+        case .practice: return "练习场"
+        case .history: return "任务记录"
+        case .access: return "系统权限"
+        case .settings: return "模型与设置"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .home:return "rectangle.and.hand.point.up.left"
+        case .practice:return "cursorarrow.rays"
+        case .history:return "clock.arrow.circlepath"
+        case .access:return "lock.shield"
+        case .settings:return "slider.horizontal.3"
+        }
+    }
+}
+
+enum Phase: Equatable {
+    case idle, listening, recognizing, opening, observing, thinking, checking, confirming, executing, finished(RunState)
+    var title:String {
+        switch self {
+        case .idle:return "准备就绪"
+        case .listening:return "正在听"
+        case .recognizing:return "识别中"
+        case .opening:return "切换窗口"
+        case .observing:return "观察窗口"
+        case .thinking:return "规划下一步"
+        case .checking:return "核对目标"
+        case .confirming:return "需要确认"
+        case .executing:return "执行中"
+        case .finished(let state):return state.label
+        }
+    }
+    var active:Bool {
+        switch self {case .idle,.finished:return false;default:return true}
+    }
+}
+
+struct ReviewCard: Identifiable {
+    let id=UUID()
+    let title:String
+    let detail:String
+    let reason:String
+    let app:String
+    let action:Action
+    let point:UnitPoint?
+    let picture: CGImage?
+    let localOnly:Bool
+    let risk:RiskLevel
+
+    init(title:String, detail:String, reason:String, app:String, action:Action,
+         point:UnitPoint?, picture:CGImage?, localOnly:Bool, risk:RiskLevel = .medium) {
+        self.title=title
+        self.detail=detail
+        self.reason=reason
+        self.app=app
+        self.action=action
+        self.point=point
+        self.picture=picture
+        self.localOnly=localOnly
+        self.risk=risk
+    }
+}
+
+@MainActor
+final class Session: ObservableObject {
+    @Published var page=Page.home
+    @Published var instruction=""
+    @Published var selectedID=""
+    @Published var apps=[AppTarget]()
+    @Published var runningIDs=Set<String>()
+    @Published var prefs=Preferences()
+    @Published var configured=false
+    @Published var screen=false
+    @Published var access=false
+    @Published var mic=false
+    @Published var speech=false
+    @Published var warnings=[String]()
+    @Published var flash=""
+    @Published var phase=Phase.idle
+    @Published var currentApp=""
+    @Published var activeGoal=""
+    @Published var step=0
+    @Published var result=""
+    @Published var records=[RunRecord]()
+    @Published var trace=[Trace]()
+    @Published var pending:ReviewCard?
+    @Published var preview:CGImage?
+    @Published var practiceMode=false
+    @Published var lastLatency=0
+    @Published var notice=""
+    @Published var listening=false
+    @Published var heard=""
+    @Published private(set) var heardAt:Date = .distantPast
+    @Published private(set) var finishedAt:Date = .distantPast
+    @Published var backlog=[String]()
+    @Published var arkConfigured=false
+    @Published var bailianConfigured=false
+    @Published var testing=false
+    @Published var hudBanner=""
+    @Published var annotations=[AnnotationItem]()
+    @Published var notes=[NoteRecord]()
+    @Published var tasks=[TaskRecord]()
+    @Published var escapeInterruptions=0
+    @Published var reduceMotion=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    @Published var reduceTransparency=NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    @Published var lastEscalationModel:String?
+    @Published var webrtcLevel:Double=0
+    let timeline=Timeline()
+    private var taskStart=Timeline.Anchor()
+    private var voiceSession=UUID()
+    private var speechTimes=[Timeline.Anchor]()
+    private var steering=SpeechSteering()
+    private var currentVoice:String?
+    private var spokenSearch:(voice:String,pid:pid_t,window:CGWindowID,query:String,time:Date)?
+    private(set) var cursorPosition:CGPoint?
+    func setCursorPosition(_ point:CGPoint?) { cursorPosition = point }
+    private var nextQueued:Task<Void,Never>?
+    private var fromSpeech=false
+    @Published var newTaskText=""
+    var onMain: (()->Void)?
+    var onHideMain: (()->Void)?
+    var onHUD: (()->Void)?
+    var onCloseHUD: (()->Void)?
+    var onHighlight: ((CGPoint)->Void)?
+    var onClearTarget: ((CGPoint,CGRect?)->Void)?
+    var onPulse:(()->Void)?
+    var onUnhighlight: (()->Void)?
+    var onLauncherClose: (()->Void)?
+    var onAnnotate: (([AnnotationItem], CGRect) -> Void)?
+    var onApplyDrawing: (([DrawingPrimitive], CGRect) -> Void)?
+    var onCapsuleVisibilityHint: ((CapsuleHideReason, Bool) -> Void)?
+    var onClearAnnotations: (() -> Void)?
+    var onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)?
+    var onToggleNotes: (() -> Void)?
+    var onOwnWindowIDs: (() -> Set<CGWindowID>)?
+    var isVoiceResident: Bool { listening }
+    let voice=VoiceInput()
+    let webrtc=SkydiveRealtimeCoordinator()
+    let keys=GlobalHotkeys()
+    let client:any ActionPlanner
+    private let resolveProvider:@Sendable (Preferences)throws->Provider
+    private var speechCommands=SpeechCommands()
+    private let catalog=AppCatalog()
+    private let desktop=DesktopCapture()
+    private let clickPacing = ClickPacing()
+    private let heldInput = HeldInputState()
+    private let virtualInput = VirtualInput()
+    private var files:LocalFiles?
+    private var store:RunStore?
+    private var task:Task<Void,Never>?
+    private var webrtcConnectTask:Task<Void,Never>?
+    private var timeout:Task<Void,Never>?
+    private var bannerTask:Task<Void,Never>?
+    private var pendingSpeechFlushTask:Task<Void,Never>?
+    private var priorID=""
+    private var voiceAppID=""
+    private var recordingRun:String?
+    private var attempt=UUID()
+    private var decision:CheckedContinuation<Bool,Never>?
+    private var appObserver:NSObjectProtocol?
+    private var workspaceObservers=[NSObjectProtocol]()
+    private var distributedObservers=[NSObjectProtocol]()
+    private var permissionTimer:Timer?
+    private var practice=Practice()
+    private var selectedWhileActive=false
+    private var strictForRun=false
+    private var oneShotGuideForRun=false
+    private var currentTarget:AppTarget?
+    private var launcherOpen=false
+    private var escapeStopYielded=false
+    private var voiceDownAt:Date?
+    private var voiceStartedByKey=false
+    private var pttDraining=false
+    var busy:Bool {phase.active}
+    var ready:Bool {configured && screen && access}
+    var frontName:String { apps.first(where:{$0.id==selectedID})?.name ?? "选择应用" }
+    var voiceReady:Bool {
+        guard mic else {return false}
+        if prefs.apiProtocol == .webrtc { return configured && screen && access }
+        switch prefs.recognition {
+        case .system:return speech
+        case .ark:return arkConfigured
+        case .qwen,.fun:return bailianConfigured
+        }
+    }
+    var accessCount:Int { [access,screen,mic,speech].filter{$0}.count }
+    var target:AppTarget? { apps.first(where:{$0.id==selectedID}) }
+    var configuredHost:String {URL(string:prefs.activeEndpoint)?.host ?? "模型服务"}
+    var historyEnabled:Bool {store?.isReadOnly == false && prefs.keepHistory}
+
+    init(directory:URL?=nil, ephemeral:Bool=false, client:any ActionPlanner=ModelClient(),
+         resolveProvider:@escaping @Sendable (Preferences)throws->Provider={try Provider($0)}) {
+        self.client=client
+        self.resolveProvider=resolveProvider
+        do {
+            let dir=try LocalFiles(directory:directory)
+            files=dir
+            try timeline.setDirectory(dir.dir)
+            store=try RunStore(files:dir)
+            prefs=try dir.read()
+            records=try store?.list() ?? []
+            notes=try store?.listNotes() ?? []
+            tasks=try store?.listTasks() ?? []
+            if !ephemeral {VisualSearch.prepare();checkConnections();warmUpRealtimeIfNeeded()}
+        } catch { flash=error.localizedDescription }
+        if !ephemeral {
+            if let app=NSWorkspace.shared.frontmostApplication, let bundle=app.bundleIdentifier, !AppTarget.blocked(bundle) {
+                priorID=bundle
+            }
+            refreshApps()
+            permissions()
+        }
+        voice.onPartial={ [weak self] text in
+            guard let self else {return}
+            self.heard=text
+            if !text.trimmed.isEmpty {
+                self.heardAt=Date()
+                self.pendingSpeechFlushTask?.cancel()
+            }
+        }
+        voice.onTiming={ [weak self] stage,start,effect in
+            guard let self else {return}
+            self.timeline.record(stage,since:.init(),run:self.voiceSession.uuidString,step:0,app:"",effect:effect,mode:"voice",wallStart:start)
+        }
+        voice.onUncommittedPartial={ [weak self] text in self?.partialSpeech(text) }
+        voice.onResult={ [weak self] text in self?.receivedSpeech(text) }
+        voice.onFailure={ [weak self] msg in
+            guard let self else {return}
+            self.stop("听写已中止。",show:false)
+            self.flash=msg
+            if !self.listening && !self.busy {
+                self.onUnhighlight?()
+                self.cursorPosition = nil
+            }
+            self.onCloseHUD?()
+            self.onMain?()
+        }
+        (client as? ModelClient)?.onVideoTransmissionChanged = { [weak self] active in
+            self?.updateCapsuleVisibility(.activeScreenCapture, active: active)
+        }
+        wireWebRTC()
+    }
+    private func updateCapsuleVisibility(_ reason: CapsuleHideReason, active: Bool) {
+        CapsuleVisibilityController.shared.setReason(reason, active: active)
+        onCapsuleVisibilityHint?(reason, active)
+    }
+    private func makeExecutor() -> InputExecutor {
+        clickPacing.config = PacingConfig(
+            clickQuietPeriodMs: prefs.clickQuietPeriodMs,
+            keyboardQuietPeriodMs: prefs.keyboardQuietPeriodMs,
+            pointerQuietPeriodMs: prefs.pointerQuietPeriodMs,
+            textEventMilliseconds: prefs.textEventMilliseconds
+        )
+        return InputExecutor(
+            isolated: prefs.privatePointer,
+            pacing: clickPacing,
+            heldState: heldInput,
+            virtualInput: virtualInput
+        )
+    }
+    private func releaseAllHeldInput() {
+        clickPacing.cancel()
+        heldInput.releaseAllHeld(using: virtualInput, origin: CGEventSource(stateID: .privateState))
+    }
+    private func wireWebRTC() {
+        webrtc.onBargeIn = { [weak self] rev in
+            guard let self, self.listening else { return }
+            if self.voiceWork {
+                self.interruptSpeech(replacing: false, partial: true)
+                self.measure("webrtc.barge_in", .init(), "server_vad speech_started · rev=\(rev)")
+            }
+        }
+        webrtc.onLivePartial = { [weak self] text in
+            self?.partialSpeech(text)
+        }
+        webrtc.onUtterance = { [weak self] text, _ in
+            self?.receivedSpeech(text)
+        }
+        webrtc.onHeard = { [weak self] text in
+            guard let self else { return }
+            self.heard = text
+            if !text.trimmed.isEmpty {
+                self.heardAt = Date()
+                self.pendingSpeechFlushTask?.cancel()
+            }
+        }
+        webrtc.onModelSubtitle = { [weak self] text in
+            guard let self else { return }
+            self.result = text
+        }
+        webrtc.onMicLevel = { [weak self] level in
+            self?.webrtcLevel = level
+        }
+        webrtc.onPhase = { [weak self] next in
+            guard let self else { return }
+            if !self.busy || (self.task == nil && next != .idle) {
+                self.phase = next
+            }
+            self.syncEscapeStop()
+        }
+        webrtc.onBanner = { [weak self] msg in
+            self?.showBanner(msg)
+        }
+        webrtc.onTrace = { [weak self] text, detail, icon, ms in
+            self?.log(text, detail: detail, icon: icon, ms: ms)
+        }
+        webrtc.onMetric = { [weak self] stage, anchor, effect in
+            self?.measure(stage, anchor, effect)
+        }
+        webrtc.onApproval = { [weak self] card in
+            guard let self else { return false }
+            return await self.approval(card)
+        }
+        webrtc.onCancelApproval = { [weak self] in
+            guard let self else { return }
+            self.timeout?.cancel()
+            self.timeout = nil
+            let waiter = self.decision
+            self.decision = nil
+            self.pending = nil
+            waiter?.resume(returning: false)
+        }
+        webrtc.onYieldEscape = { [weak self] yield in
+            guard let self else { return }
+            self.escapeStopYielded = yield
+            self.syncEscapeStop()
+        }
+        webrtc.onAnnotate = { [weak self] items, bounds in
+            guard let self else { return }
+            self.annotations = items
+            self.onAnnotate?(items, bounds)
+        }
+        webrtc.onClearAnnotations = { [weak self] in
+            self?.clearAnnotations()
+        }
+        webrtc.onGlide = { [weak self] from, to, ms, stepSystem in
+            guard let self, let onGlide = self.onGlide else { return }
+            try await onGlide(from, to, ms, stepSystem)
+        }
+        webrtc.onHighlight = { [weak self] pt in self?.onHighlight?(pt) }
+        webrtc.onPulse = { [weak self] in self?.onPulse?() }
+        webrtc.onUnhighlight = { [weak self] in self?.onUnhighlight?() }
+        webrtc.onOwnWindowIDs = { [weak self] in self?.onOwnWindowIDs?() ?? [] }
+        webrtc.onVideoTransmissionChanged = { [weak self] active in
+            self?.updateCapsuleVisibility(.webrtcVideoTransmission, active: active)
+        }
+        webrtc.onDisconnected = { [weak self] errMsg in
+            guard let self else { return }
+            self.listening = false
+            self.releaseAllHeldInput()
+            if !self.busy {
+                self.phase = .idle
+            }
+            self.syncEscapeStop()
+            self.updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
+            if !self.busy && !self.isVoiceResident {
+                self.onUnhighlight?()
+                self.cursorPosition = nil
+            }
+            if let errMsg, !errMsg.isEmpty {
+                self.flash = errMsg
+                self.result = errMsg
+                self.onHUD?()
+            } else {
+                self.onCloseHUD?()
+            }
+            self.warmUpRealtimeIfNeeded()
+        }
+    }
+    private func checkConnections() {
+        configured=Vault.configured(prefs.activeEndpoint)
+        arkConfigured=Vault.configured(ArkSpeech.planURL)
+        bailianConfigured=(try? BailianSpeech.address(prefs.endpoint)) != nil && Vault.configured(prefs.endpoint)
+    }
+    private func warmUpRealtimeIfNeeded() {
+        guard configured, !busy else { return }
+        if prefs.apiProtocol == .webrtc && !listening {
+            webrtc.warmReserve(prefs: prefs, apps: catalog.names, store: store)
+        }
+        guard prefs.apiProtocol.isRealtimeProtocol else { return }
+        let snapshot = prefs
+        let resolve = resolveProvider
+        let planner = client
+        Task.detached(priority: .utility) {
+            guard let provider = try? resolve(snapshot) else { return }
+            await planner.warmUp(provider: provider)
+        }
+    }
+
+    func install() {
+        warnings=keys.install(
+            onVoiceDown:{[weak self] in self?.handleVoiceKeyDown()},
+            onVoiceUp:{[weak self] in self?.handleVoiceKeyUp()},
+            onShow:{[weak self] in self?.toggleComposer?()},
+            onEscape:{[weak self] in self?.handleEscapeStop()}
+        )
+        let wsCenter=NSWorkspace.shared.notificationCenter
+        appObserver=wsCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,
+            object:nil,queue:.main) { [weak self] event in
+                guard let app=event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let id=app.bundleIdentifier, app.activationPolicy == .regular, !AppTarget.blocked(id) else {return}
+                Task { @MainActor [weak self] in
+                    guard let self else{return}
+                    self.priorID=self.catalog.primaryID(id)
+                    if !self.busy && !self.selectedWhileActive {self.selectedID=self.priorID}
+                }
+            }
+        let sleepNames:[NSNotification.Name]=[
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        for name in sleepNames {
+            workspaceObservers.append(wsCenter.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemInterrupt(reason:"系统休眠或会话切换，已安全停止。")
+                }
+            })
+        }
+        workspaceObservers.append(wsCenter.addObserver(forName:NSWorkspace.activeSpaceDidChangeNotification,object:nil,queue:.main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else {return}
+                self.clearAnnotations()
+                self.desktop.invalidateSlot()
+            }
+        })
+        workspaceObservers.append(wsCenter.addObserver(forName:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil,queue:.main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshDisplayAccessibility()
+            }
+        })
+        let distCenter=DistributedNotificationCenter.default()
+        for name in [NSNotification.Name("com.apple.screenIsLocked"), NSNotification.Name("com.apple.screensaver.didstart")] {
+            distributedObservers.append(distCenter.addObserver(forName:name,object:nil,queue:.main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemInterrupt(reason:"屏幕已锁定，已安全停止。")
+                }
+            })
+        }
+        refreshDisplayAccessibility()
+        permissionTimer=Timer.scheduledTimer(withTimeInterval:1.8,repeats:true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self,self.page == .access,NSApp.isActive,!self.busy else {return}
+                self.permissions()
+            }
+        }
+    }
+    var toggleComposer:(()->Void)?
+    func tearDown() {
+        releaseAllHeldInput()
+        voice.stopSpeaking()
+        if busy || listening { stop() }
+        desktop.invalidateSlot()
+        updateCapsuleVisibility(.activeScreenCapture, active: false)
+        updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
+        clearAnnotations()
+        store?.flush()
+        timeline.flush()
+        keys.uninstall()
+        let wsCenter=NSWorkspace.shared.notificationCenter
+        if let observer=appObserver { wsCenter.removeObserver(observer); appObserver=nil }
+        workspaceObservers.forEach { wsCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
+        let distCenter=DistributedNotificationCenter.default()
+        distributedObservers.forEach { distCenter.removeObserver($0) }
+        distributedObservers.removeAll()
+        permissionTimer?.invalidate()
+    }
+    private func handleSystemInterrupt(reason:String) {
+        releaseAllHeldInput()
+        voice.stopSpeaking()
+        desktop.invalidateSlot()
+        updateCapsuleVisibility(.activeScreenCapture, active: false)
+        clearAnnotations()
+        if webrtc.isConnected {
+            Task { await webrtc.stopSession(preserveReservation: false) }
+        }
+        if busy || listening || pending != nil {
+            stop(reason)
+        }
+    }
+    func refreshDisplayAccessibility() {
+        reduceMotion=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        reduceTransparency=NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    }
+    private func syncEscapeStop() {
+        let shouldArm=(busy || pending != nil || webrtc.isConnected) && !practiceMode && !launcherOpen && !escapeStopYielded
+        keys.setEscapeStop(enabled:shouldArm)
+    }
+    private func handleEscapeStop() {
+        guard (busy || pending != nil || webrtc.isConnected), !practiceMode, !launcherOpen else {return}
+        escapeInterruptions += 1
+        timeline.record("escape.interrupt",since:.init(),run:recordingRun ?? attempt.uuidString,
+                        step:step,app:currentTarget?.id ?? "",effect:"Esc 紧急停止",mode:"live")
+        showBanner("已按 Esc 紧急停止")
+        stop("已按 Esc 紧急停止，控制权已交还给你。")
+    }
+    func setLauncherActive(_ open:Bool) {
+        launcherOpen=open
+        syncEscapeStop()
+    }
+    private func showBanner(_ text:String) {
+        bannerTask?.cancel()
+        hudBanner=text
+        guard !text.isEmpty else {return}
+        bannerTask=Task { [weak self] in
+            try? await Task.sleep(for:.milliseconds(1500))
+            guard !Task.isCancelled else {return}
+            self?.hudBanner=""
+        }
+    }
+    func refreshApps() {
+        catalog.refresh()
+        apps=catalog.all
+        runningIDs=Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).map{catalog.primaryID($0)})
+        priorID=catalog.primaryID(priorID)
+        selectedID=catalog.primaryID(selectedID)
+        if !apps.contains(where:{$0.id==selectedID}) {
+            selectedID=apps.first(where:{$0.id==priorID})?.id ?? ""
+        }
+    }
+    func select(_ app:AppTarget) {
+        selectedID=app.id
+        selectedWhileActive=true
+    }
+    func activeID()->String {
+        guard let b=NSWorkspace.shared.frontmostApplication?.bundleIdentifier, !AppTarget.blocked(b)
+        else {return selectedID.isEmpty ? priorID : selectedID}
+        return catalog.primaryID(b)
+    }
+    func permissions() {
+        let screenGranted=CGPreflightScreenCaptureAccess()
+        if screen != screenGranted {screen=screenGranted}
+        let trusted=AXIsProcessTrusted(),hasMic=voice.hasMicAccess,hasSpeech=voice.hasSpeechAccess
+        if access != trusted {access=trusted}
+        if mic != hasMic {mic=hasMic}
+        if speech != hasSpeech {speech=hasSpeech}
+    }
+    func request(_ category:String) {
+        // Opening the matching pane is sufficient. Do not also enqueue a
+        // modal TCC request that can outlive the user's change in Settings.
+        permissions()
+        if category=="Microphone" || category=="SpeechRecognition" {
+            Task {
+                await voice.requestPermissions(cloud:prefs.recognition != .system && category=="Microphone")
+                permissions()
+                if category=="Microphone" ? !mic : !speech { self.settingsURL(category) }
+            }
+            return
+        }
+        settingsURL(category)
+    }
+    private func settingsURL(_ category:String) {
+        if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_\(category)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    func save(_ p:Preferences,key:String,speechKey:String="",arkKey:String="") throws {
+        guard !busy, !listening, let files else {throw DiveError("当前任务未结束或配置目录不可用。")}
+        let p=try p.validated()
+        if p.recognition.isBailian {_=try BailianSpeech.address(p.endpoint)}
+        if p.apiProtocol == .realtime {
+            _ = try Endpoint.realtimeURL(baseURL: p.activeEndpoint, model: p.model, override: p.activeProvider.realtimeURLOverride)
+        }
+        if p.apiProtocol == .webrtc {
+            _ = try Endpoint.webrtcURL(baseURL: p.activeEndpoint, model: p.model, override: p.activeProvider.realtimeURLOverride)
+        }
+        if !key.trimmed.isEmpty { try Vault.put(key,for:p.activeEndpoint) }
+        if !speechKey.trimmed.isEmpty { try Vault.put(speechKey,for:p.endpoint) }
+        if !arkKey.trimmed.isEmpty { try Vault.put(arkKey,for:ArkSpeech.planURL) }
+        try files.save(p)
+        prefs=p
+        checkConnections()
+        Task { await client.resetSession() }
+        warmUpRealtimeIfNeeded()
+    }
+    func clearKey(for endpoint:String) {
+        Vault.clear(for:endpoint)
+        checkConnections()
+    }
+    func pace(_ mode:Pace) {
+        var p=prefs
+        p.pace=mode
+        do {try save(p,key:"")} catch {flash=error.localizedDescription}
+    }
+    func test(_ p:Preferences,key:String) {
+        guard !testing,!busy else {return}
+        testing=true
+        notice="正在用模拟窗口检查定位…"
+        Task {
+            defer {testing=false}
+            do {
+                let provider=try Provider(p,token:key.trimmed.isEmpty ? nil : key.trimmed)
+                let start=Date()
+                if p.apiProtocol == .webrtc {
+                    let rtc = try await WebRTCProbe.verifyLiveWebRTC(
+                        endpoint: provider.preferences.activeEndpoint,
+                        apiKey: provider.token,
+                        model: provider.preferences.model,
+                        guideMode: provider.preferences.guideMode
+                    )
+                    notice="定位成功 · WebRTC 1:1 (H.264 \(rtc.framesEncoded) 帧) · \(p.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
+                    warmUpRealtimeIfNeeded()
+                } else {
+                    let test=Practice(focused:true,draft:"明天下午三点见")
+                    let frame=try test.render(includeAX:false)
+                    let action=try await client.plan(provider:provider,goal:"请用坐标单击蓝色发送按钮，给小林发送已输入的内容。",frame:frame,history:[],apps:[])
+                    await client.resetSession()
+                    let hit=try action.target(in:frame).map{Practice.send.contains($0)} ?? false
+                    guard action.kind == .click && hit else {throw DiveError("模型已连接，但未准确定位测试按钮。可尝试其他模型。")}
+                    let modeTag = p.apiProtocol == .realtime ? "实时视频流 · " : ""
+                    notice="定位成功 · \(modeTag)\(p.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
+                    warmUpRealtimeIfNeeded()
+                }
+            } catch {
+                await client.resetSession()
+                notice=error.localizedDescription.redacted
+            }
+        }
+    }
+    func history(_ id:String)->[Trace] { (try? store?.events(id)) ?? [] }
+    func saveNote(_ note:String,id:String) {
+        do {try store?.note(note,for:id);records=try store?.list() ?? []}
+        catch {flash=error.localizedDescription}
+    }
+    func refreshNotes(taskID:String?=nil) {
+        do { notes = try store?.listNotes(taskID:taskID) ?? [] }
+        catch { flash=error.localizedDescription }
+    }
+    func addNote(_ contents:String,path:String="",taskID:String?=nil) {
+        let clean=contents.trimmed
+        guard !clean.isEmpty else {return}
+        let record=NoteRecord(taskID:taskID,path:path,contents:clean,touched:Date())
+        do {
+            try store?.upsertNote(record)
+            notes=try store?.listNotes() ?? []
+        } catch { flash=error.localizedDescription }
+    }
+    func updateNote(_ note:NoteRecord) {
+        var updated=note
+        updated.touched=Date()
+        do {
+            try store?.upsertNote(updated)
+            notes=try store?.listNotes() ?? []
+        } catch { flash=error.localizedDescription }
+    }
+    func deleteNote(id:String) {
+        do {
+            try store?.deleteNote(id:id)
+            notes=try store?.listNotes() ?? []
+        } catch { flash=error.localizedDescription }
+    }
+    func refreshTasks(limit:Int=50) {
+        do { tasks=try store?.listTasks(limit:limit) ?? [] }
+        catch { flash=error.localizedDescription }
+    }
+    func toggleGuideMode(_ enabled:Bool?=nil) {
+        let next=enabled ?? !prefs.guideMode
+        var updated=prefs
+        updated.guideMode=next
+        prefs.guideMode=next
+        if !busy && !listening {
+            try? files?.save(updated)
+            warmUpRealtimeIfNeeded()
+        } else if webrtc.isConnected {
+            webrtc.updateGuideMode(next)
+        }
+        if !next { clearAnnotations() }
+        showBanner(next ? "已开启引导模式（只标不点）" : "已关闭引导模式")
+    }
+    func clearAnnotations() {
+        annotations.removeAll()
+        webrtc.clearAnnotationsState()
+        onClearAnnotations?()
+    }
+    func handleVoiceKeyDown() {
+        if listening {
+            voiceStartedByKey=false
+            voiceDownAt=nil
+            stop("已结束持续聆听。")
+            return
+        }
+        voiceDownAt=Date()
+        startVoice(global:true)
+        voiceStartedByKey=listening
+    }
+    func handleVoiceKeyUp() {
+        guard voiceStartedByKey, let downAt=voiceDownAt else {return}
+        voiceStartedByKey=false
+        voiceDownAt=nil
+        if Date().timeIntervalSince(downAt) > 0.50 {
+            if prefs.apiProtocol == .webrtc {
+                // Allow server_vad (~800ms silence) to commit the final utterance cleanly; user can stop via shortcut or Esc.
+                return
+            }
+            pttDraining=true
+            voice.finishUtterance { [weak self] in
+                self?.endListeningAfterPTT()
+            }
+        }
+    }
+    private func endListeningAfterPTT() {
+        if !backlog.isEmpty || busy || pending != nil {
+            pttDraining=true
+            voice.cancel()
+            listening=false
+            heard=""
+            if !busy && !backlog.isEmpty {
+                advanceSpeech()
+            }
+        } else {
+            pttDraining=false
+            endListening()
+            if phase == .idle { onCloseHUD?() }
+        }
+    }
+    func steerFromLauncher(_ rawText:String) {
+        let trimmed=rawText.trimmed
+        guard !trimmed.isEmpty else {return}
+        guard trimmed.count<=4000,trimmed==trimmed.redacted else {
+            flash="请缩短指令并移除密钥、密码或验证码。"
+            onMain?()
+            return
+        }
+        let keepWebRTC = listening && prefs.apiProtocol == .webrtc && webrtc.isConnected
+        let guideCmd=handleGuideCommandIfNeeded(trimmed)
+        if guideCmd.handled { return }
+        if busy || pending != nil {
+            voice.stopSpeaking()
+            releaseAllHeldInput()
+            desktop.setAmbientFrameHandler(nil)
+            updateCapsuleVisibility(.activeScreenCapture, active: false)
+            let planner = client
+            Task { await planner.cancelActiveTurn() }
+            nextQueued?.cancel()
+            nextQueued=nil
+            backlog=[]
+            speechTimes=[]
+            steering.interrupt()
+            let interrupted=attempt
+            attempt=UUID()
+            task?.cancel()
+            finish(.stopped,"已通过指令条调整方向。",show:true,keepListening:listening,scheduleNext:false,finishedID:interrupted)
+            showBanner("已切换方向")
+            timeline.record("launcher.steer",since:.init(),run:recordingRun ?? attempt.uuidString,
+                            step:step,app:currentTarget?.id ?? "",effect:"指令条纠偏",mode:"live")
+        }
+        if listening && !keepWebRTC {
+            endListening(preserveSteering:true)
+        }
+        oneShotGuideForRun=guideCmd.oneShotGuide
+        instruction=trimmed
+        if keepWebRTC {
+            fromSpeech = true
+            start()
+            fromSpeech = false
+        } else {
+            start()
+        }
+    }
+    private func handleGuideCommandIfNeeded(_ raw:String)->(handled:Bool,oneShotGuide:Bool) {
+        let s=raw.trimmed.trimmingCharacters(in:.punctuationCharacters)
+        if ["清除标注","清空标注","取消标注","去掉标注"].contains(s) {
+            clearAnnotations()
+            showBanner("已清除标注")
+            return (true,false)
+        }
+        if ["开启引导模式","打开引导模式","进入引导模式","只标不点"].contains(s) {
+            toggleGuideMode(true)
+            return (true,false)
+        }
+        if ["关闭引导模式","退出引导模式","取消引导模式"].contains(s) {
+            toggleGuideMode(false)
+            return (true,false)
+        }
+        let oneShotPrefixes=["教我怎么","教我如何","教我","指给我看","标给我看","标注一下","标注出","标注"]
+        let isOneShot=oneShotPrefixes.contains(where:s.hasPrefix)
+        return (false,isOneShot)
+    }
+
+    func startVoice(global:Bool=false) {
+        if listening || webrtc.isConnected { stop("已结束持续聆听。");return }
+        guard !practiceMode || !busy else {return}
+        voiceAppID=global ? activeID() : selectedID
+        permissions()
+        if prefs.apiProtocol == .webrtc {
+            guard configured else {
+                page = .settings; flash = "请先保存 API 密钥与实时模型。"; onLauncherClose?(); onMain?(); return
+            }
+            guard mic, screen, access else {
+                page = .access; flash = "WebRTC 1:1 全双工模式需要麦克风、屏幕录制与辅助功能权限。"; onLauncherClose?(); onMain?(); return
+            }
+            refreshApps()
+            flash = ""
+            heard = ""
+            result = ""
+            heardAt = .distantPast
+            finishedAt = .distantPast
+            backlog = []
+            pttDraining = false
+            speechCommands = SpeechCommands()
+            speechTimes = []
+            voiceSession = UUID()
+            steering = SpeechSteering()
+            trace = []
+            listening = true
+            practiceMode = false
+            currentApp = apps.first(where: { $0.id == voiceAppID })?.name ?? ""
+            activeGoal = ""
+            phase = .opening
+            syncEscapeStop()
+            onLauncherClose?()
+            onHideMain?()
+            onHUD?()
+            showResidentPointerIfNeeded()
+            let currentPrefs = prefs
+            let runGuide = prefs.guideMode
+            // Pre-warm Channel 2 realtime vision WS concurrently with Channel 1 (LiveKitWebRTC).
+            let resolve = resolveProvider
+            let planner = client
+            Task.detached(priority: .utility) {
+                guard let provider = try? resolve(currentPrefs) else { return }
+                await planner.warmUp(provider: provider)
+            }
+            webrtcConnectTask?.cancel()
+            webrtcConnectTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.webrtc.startSession(prefs: currentPrefs, catalog: self.catalog, store: self.store, guideMode: runGuide)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    self.listening = false
+                    self.phase = .finished(.failed)
+                    self.result = error.localizedDescription.redacted
+                    self.flash = error.localizedDescription.redacted
+                    self.syncEscapeStop()
+                    if !self.listening && !self.busy {
+                        self.onUnhighlight?()
+                        self.cursorPosition = nil
+                    }
+                    self.onHUD?()
+                }
+            }
+            return
+        }
+        guard voiceReady else {
+            page = !mic || prefs.recognition == .system ? .access:.settings
+            flash = !mic ? "请允许麦克风。" : (prefs.recognition == .system ? "请允许系统语音识别。" : "请先保存语音服务连接。")
+            onLauncherClose?();onMain?();return
+        }
+        flash=""
+        heard=""
+        heardAt = .distantPast
+        finishedAt = .distantPast
+        backlog=[]
+        pttDraining=false
+        speechCommands=SpeechCommands()
+        speechTimes=[]
+        voiceSession=UUID()
+        steering=SpeechSteering()
+        listening=true
+        onLauncherClose?()
+        let opening=Timeline.Anchor()
+        voice.begin(prefs)
+        if voice.isRecording {
+            timeline.record("voice.start",since:opening,run:voiceSession.uuidString,step:0,app:"",effect:prefs.recognition.label,mode:"voice")
+            if !busy {phase = .idle;practiceMode=false;currentApp=apps.first(where:{$0.id==voiceAppID})?.name ?? "";activeGoal=""}
+            onHideMain?()
+            onHUD?()
+            showResidentPointerIfNeeded()
+        }
+    }
+    func showResidentPointerIfNeeded() {
+        guard (isVoiceResident || (busy && prefs.showIndicator)), !practiceMode else { return }
+        let pt = cursorPosition
+            ?? CGEvent(source: nil)?.location
+            ?? CGPoint(x: CGDisplayBounds(CGMainDisplayID()).midX, y: CGDisplayBounds(CGMainDisplayID()).midY)
+        cursorPosition = pt
+        onHighlight?(pt)
+    }
+    private func voiceEvent(_ stage:String,_ text:String,since anchor:Timeline.Anchor = .init()) {
+        timeline.record(stage,since:anchor,run:voiceSession.uuidString,step:step,app:currentTarget?.id ?? "",
+                        effect:text,mode:"voice")
+    }
+    private var voiceWork:Bool {busy || pending != nil || !backlog.isEmpty}
+    private func partialSpeech(_ text:String) {
+        if !text.trimmed.isEmpty {
+            pendingSpeechFlushTask?.cancel()
+        }
+        guard listening,voiceWork,!speechCommands.protectsDictation,
+              SpeechBargeIn.isStop(text,partial:true) else {return}
+        // Commit just the matched stop phrase. A command after the comma
+        // remains available when recognition completes this sentence.
+        if prefs.apiProtocol == .webrtc {
+            webrtc.commitLivePartial()
+        } else {
+            voice.commitLivePartial()
+        }
+        interruptSpeech(replacing:false,partial:true)
+    }
+    private func interruptSpeech(replacing:Bool,partial:Bool=false) {
+        let start=Timeline.Anchor()
+        pendingSpeechFlushTask?.cancel()
+        pendingSpeechFlushTask=nil
+        nextQueued?.cancel()
+        nextQueued=nil
+        backlog=[]
+        speechTimes=[]
+        if !replacing {
+            speechCommands=SpeechCommands()
+            spokenSearch=nil
+        }
+        steering.interrupt()
+        if busy || pending != nil {
+            voice.stopSpeaking()
+            releaseAllHeldInput()
+            desktop.setAmbientFrameHandler(nil)
+            updateCapsuleVisibility(.activeScreenCapture, active: false)
+            let planner = client
+            Task { await planner.cancelActiveTurn() }
+            let interrupted=attempt
+            attempt=UUID()
+            task?.cancel()
+            finish(.stopped,replacing ? "已按新指令调整。":"已停止当前操作，继续聆听。",show:true,
+                   keepListening:true,scheduleNext:false,finishedID:interrupted)
+        }
+        showResidentPointerIfNeeded()
+        showBanner(replacing ? "已切换方向" : "已语音打断")
+        voiceEvent(replacing ? "voice.steer":"voice.stop_cmd",
+                   (replacing ? "改口，取消尚未派发的动作":(partial ? "听到口头暂停":"已停止本轮操作"))+" · 第 \(steering.revision) 次调整，保持聆听",since:start)
+    }
+    private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool) {
+        for (i,phrase) in phrases.enumerated() {
+            var request=phrase
+            if i==0 {
+                let decision=steering.classify(phrase,active:busy ? activeGoal:nil,queued:backlog.last,
+                    target:currentTarget,apps:apps,dictating:literal)
+                switch decision {
+                case .stop:
+                    interruptSpeech(replacing:false)
+                    continue
+                case .duplicate:
+                    voiceEvent("voice.dedup","同一指令已经在执行或刚刚完成，已跳过")
+                    continue
+                case .steer(let updated):
+                    interruptSpeech(replacing:true)
+                    request=updated
+                case .queue:break
+                }
+            }
+            guard backlog.count<12 else {stop("待处理指令过多，已暂停。");return}
+            backlog.append(request)
+            speechTimes.append(.init())
+        }
+        advanceSpeech()
+    }
+    private func receivedSpeech(_ text:String) {
+        guard listening,!text.trimmed.isEmpty,text==text.redacted,text.count<=4000 else {return}
+        pendingSpeechFlushTask?.cancel()
+        pendingSpeechFlushTask=nil
+        var input=text
+        let literal=speechCommands.protectsDictation
+        if !literal,let stop=SpeechBargeIn.splitStop(text) {
+            if voiceWork || speechCommands.pending != nil {interruptSpeech(replacing:false)}
+            guard !stop.remainder.isEmpty else {return}
+            input=stop.remainder
+        }
+        if !literal {
+            let guideCmd=handleGuideCommandIfNeeded(input)
+            if guideCmd.handled {
+                voiceEvent("voice.guide",input)
+                return
+            }
+        }
+        let reply=phase == .finished(.question)
+        let phrases=speechCommands.accept(input,apps:apps,expectReply:reply,
+                                          hasContext:voiceWork || steering.hasContext())
+        if phrases.isEmpty {
+            let hold=speechCommands.pending != nil
+            voiceEvent(hold ? "asr.hold":"asr.ignored",hold ? "等待下一段补全指令":"未识别到操作意图")
+            if !hold && !busy && input.trimmed.count >= 2 {
+                showBanner("未识别为指令，可说「帮我…」")
+            }
+        }
+        enqueueSpeechPhrases(phrases,literal:literal)
+        if speechCommands.pending != nil && !speechCommands.protectsDictation {
+            pendingSpeechFlushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(950))
+                guard let self, !Task.isCancelled, self.listening else { return }
+                if let flushed = self.speechCommands.flushPending(apps: self.apps, hasContext: self.voiceWork || self.steering.hasContext()) {
+                    self.voiceEvent("asr.flush", "静默自动放行待处理指令")
+                    self.enqueueSpeechPhrases([flushed], literal: false)
+                }
+            }
+        }
+    }
+    private func advanceSpeech() {
+        guard listening || pttDraining else {return}
+        guard !busy else {return}
+        guard !backlog.isEmpty else {
+            if !listening && pttDraining { pttDraining=false }
+            return
+        }
+        selectedID=voiceAppID
+        while let phrase=backlog.first,let queued=speechTimes.first,
+              steering.missingResults(for:phrase,in:target,queuedAt:queued.wall) {
+            backlog.removeFirst()
+            speechTimes.removeFirst()
+            spokenSearch=nil
+            voiceEvent("voice.dependency.skipped","前一条搜索没有核实，已跳过依赖结果的操作",since:queued)
+        }
+        guard !backlog.isEmpty else {
+            if !listening && pttDraining { pttDraining=false }
+            return
+        }
+        let text=backlog.removeFirst()
+        let enqueued=speechTimes.removeFirst()
+        let guideCmd=handleGuideCommandIfNeeded(text)
+        oneShotGuideForRun=guideCmd.oneShotGuide
+        instruction=text
+        let previous=steering.turns.last
+        let routing:BrowserTask?
+        if !prefs.strict,let previous,previous.app==selectedID,previous.state == .completed,
+           Date().timeIntervalSince(previous.ended)<45 {
+            routing=BrowserTask.continuation(text,after:previous.goal,in:target,apps:apps)
+        } else {routing=nil}
+        fromSpeech=true
+        start(browserPlan:routing)
+        if busy {measure("voice.dequeue",enqueued,"指令进入执行器，待处理 \(backlog.count) 条")}
+        fromSpeech=false
+        if !busy && !flash.isEmpty {
+            if !ready || !voiceReady {
+                endListening()
+                onCloseHUD?()
+            } else {
+                showBanner(flash)
+            }
+        }
+    }
+    private func endListening(preserveSteering:Bool=false) {
+        pendingSpeechFlushTask?.cancel()
+        pendingSpeechFlushTask=nil
+        spokenSearch=nil
+        if !preserveSteering {
+            steering=SpeechSteering()
+        }
+        speechCommands=SpeechCommands()
+        if listening {
+            timeline.record("voice.stop",since:.init(),run:voiceSession.uuidString,step:0,app:"",effect:"已关闭麦克风",mode:"voice")
+        }
+        nextQueued?.cancel()
+        nextQueued=nil
+        let hadConnectTask = webrtcConnectTask != nil
+        webrtcConnectTask?.cancel()
+        webrtcConnectTask=nil
+        voice.cancel()
+        let wasWebRTC = webrtc.isConnected || hadConnectTask || (prefs.apiProtocol == .webrtc && listening)
+        webrtc.cancelSynchronously()
+        if wasWebRTC {
+            if let rid = recordingRun {
+                try? store?.finish(rid, state: .completed, result: result.isEmpty ? "WebRTC 会话已结束。" : result)
+                records = (try? store?.list()) ?? records
+                recordingRun = nil
+            }
+            Task { await webrtc.stopSession(preserveReservation: true) }
+        }
+        listening=false
+        pttDraining=false
+        backlog=[]
+        speechTimes=[]
+        updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
+        updateCapsuleVisibility(.activeScreenCapture, active: false)
+        if !busy {
+            onUnhighlight?()
+            cursorPosition=nil
+        }
+        heard=""
+    }
+    private func initialApp(_ goal:String,from current:AppTarget?)->AppTarget? {
+        BrowserTask.initialApp(goal,from:current,apps:apps)
+    }
+    func start(simulation:Bool=false,browserPlan:BrowserTask?=nil) {
+        let raw=simulation ? Practice.goal : SpokenPrefix.clean(instruction.trimmed)
+        let goal=raw
+        if !fromSpeech && listening {endListening()}
+        guard !goal.isEmpty else {return}
+        if !simulation && !fromSpeech {
+            let guideCmd=handleGuideCommandIfNeeded(goal)
+            if guideCmd.handled {return}
+            if guideCmd.oneShotGuide { oneShotGuideForRun=true }
+        }
+        if busy {stop("已改为新的指令。",show:false)}
+        flash=""
+        onLauncherClose?()
+        guard goal.count<=4000,goal==goal.redacted else {
+            flash="请缩短指令并移除密钥、密码或验证码。";onMain?();return
+        }
+        if !simulation {
+            refreshApps()
+            if browserPlan==nil,let app=AppTarget.requestedStart(goal,apps:apps),app.onlyLaunch(goal) {
+                selectedID=app.id
+                if fromSpeech { voiceAppID=app.id }
+                begin(goal:raw,target:app,simulation:false)
+                return
+            }
+        }
+        let localShortcut = (!simulation && !prefs.strict && browserPlan == nil) ? ShortcutRequest.parse(goal) : nil
+        guard configured || (!simulation && (WindowFrames.localCheck(goal) || localShortcut != nil)) else {page = .settings;flash="请先保存模型连接。";onMain?();return}
+        if simulation {
+            page = .practice
+            oneShotGuideForRun=false
+            begin(goal:goal,target:nil,simulation:true)
+            return
+        }
+        permissions()
+        guard access,screen else {
+            page = .access;flash="指令已保留。请开启辅助功能和屏幕录制，回控制台启动。";onMain?();return
+        }
+        var shortcutTarget: AppTarget?
+        if let localShortcut {
+            switch localShortcut {
+            case .spotlightOpen(let name):
+                shortcutTarget = try? catalog.resolve(name)
+            case .commandSpace, .menu, .chord:
+                shortcutTarget = target ?? apps.first(where: { $0.id == NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) ?? apps.first
+            }
+        }
+        let frontFallback = apps.first(where: { $0.id == NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
+        let chosen=browserPlan != nil ? (target ?? apps.first(where: \.defaultBrowser)) :
+            (shortcutTarget ?? ((!prefs.strict ? CloseCommand.parse(goal,apps:apps,current:target ?? frontFallback)?.target:nil) ?? initialApp(goal,from:target ?? frontFallback)))
+        if browserPlan != nil, chosen?.webCapable != true {
+            flash = "未找到可用的网页浏览器。"
+            if !fromSpeech { page = .home; onMain?() }
+            return
+        }
+        if let app = chosen {
+            selectedID = app.id
+            if fromSpeech { voiceAppID = app.id }
+        }
+        begin(goal:raw,target:chosen,simulation:false,browserPlan:browserPlan)
+    }
+    private func begin(goal:String,target:AppTarget?,simulation:Bool,browserPlan:BrowserTask?=nil) {
+        guard !busy else {return}
+        let id=UUID()
+        attempt=id
+        currentVoice=fromSpeech ? voiceSession.uuidString:nil
+        steering.begin()
+        taskStart = .init()
+        let name=simulation ? "练习会话" : (target?.name ?? "桌面")
+        currentTarget=target
+        selectedWhileActive=false
+        currentApp=name
+        activeGoal=goal
+        practiceMode=simulation
+        practice=Practice()
+        preview=nil
+        pending=nil
+        clearAnnotations()
+        trace=[]
+        step=0
+        lastLatency=0
+        lastEscalationModel=nil
+        result=""
+        strictForRun=prefs.strict
+        let runGuide = !simulation && (prefs.guideMode || oneShotGuideForRun)
+        oneShotGuideForRun=false
+        phase = .opening
+        syncEscapeStop()
+        recordingRun=nil
+        if historyEnabled {
+            do {
+                try store?.start(id.uuidString,goal:goal,model:prefs.model,app:name)
+                recordingRun=id.uuidString
+                try? store?.upsertTask(TaskRecord(id:id.uuidString,runID:id.uuidString,title:goal,state:.running,priority:0))
+                tasks=try store?.listTasks(limit:50) ?? tasks
+            } catch { flash="本次记录无法保存，任务仍可运行。" }
+        }
+        if !simulation {
+            onHideMain?()
+            onHUD?()
+            showResidentPointerIfNeeded()
+        }
+        measure("task.start",taskStart,"开始 · "+(target?.onlyLaunch(goal)==true ? "local":prefs.model))
+        if prefs.apiProtocol.isRealtimeProtocol && !simulation {
+            let planner = client
+            updateCapsuleVisibility(.activeScreenCapture, active: true)
+            desktop.setAmbientFrameHandler { image in
+                Task { await planner.pushAmbientFrame(image) }
+            }
+        } else {
+            desktop.setAmbientFrameHandler(nil)
+            updateCapsuleVisibility(.activeScreenCapture, active: false)
+        }
+        task=Task { [weak self] in
+            guard let self else {return}
+            do {
+                try await self.loop(id:id,target:target,goal:goal,browserPlan:browserPlan,guideForRun:runGuide)
+            } catch is CancellationError { if self.attempt==id {self.finish(.stopped,"任务已取消。")} }
+            catch { if self.attempt==id {self.finish(.failed,error.localizedDescription.redacted)} }
+        }
+    }
+    private func guardCurrent(_ id:UUID) throws {
+        try Task.checkCancellation()
+        guard id==attempt else {throw CancellationError()}
+    }
+    private func measure(_ stage:String,_ start:Timeline.Anchor,_ effect:String,frame:Observation?=nil,
+                         target:CGPoint?=nil,change:Double?=nil,from:CGPoint?=nil,to:CGPoint?=nil,route:String?=nil,finishedID:UUID?=nil) {
+        guard !Task.isCancelled || stage=="task.end" else {return}
+        if !practiceMode {
+            steering.record(stage:stage,summary:effect,route:route)
+        }
+        timeline.record(stage,since:start,run:recordingRun ?? (finishedID ?? attempt).uuidString,step:step,
+                        app:frame?.bundle ?? currentTarget?.id ?? "",effect:effect,target:target,frame:frame,change:change,
+                        mode:practiceMode ? "practice":"live",voiceRun:currentVoice,cursorFrom:from,cursorTo:to,route:route)
+    }
+    private func log(_ text:String,detail:String="",icon:String="circle",ms:Int=0) {
+        let row=Trace(text:text.redacted,detail:detail.redacted,symbol:icon,elapsed:ms)
+        trace.append(row)
+        if let recordingRun {
+            store?.enqueueEvent(row,run:recordingRun) { [weak self] in self?.flash="部分记录无法保存。" }
+        }
+    }
+    func stop(_ why:String="已停止，控制权已交还给你。",show:Bool=true) {
+        pttDraining=false
+        voice.stopSpeaking()
+        releaseAllHeldInput()
+        endListening()
+        desktop.setAmbientFrameHandler(nil)
+        desktop.invalidateSlot()
+        updateCapsuleVisibility(.activeScreenCapture, active: false)
+        let planner = client
+        Task { await planner.cancelActiveTurn() }
+        onLauncherClose?()
+        guard busy || pending != nil else {
+            syncEscapeStop()
+            onCloseHUD?()
+            return
+        }
+        let interrupted=attempt
+        attempt=UUID()
+        task?.cancel()
+        finish(.stopped,why,show:show,scheduleNext:false,finishedID:interrupted)
+    }
+    private func finish(_ state:RunState,_ message:String,show:Bool=true,keepListening:Bool=false,
+                        scheduleNext:Bool=true,finishedID:UUID?=nil) {
+        measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redacted.compact : ""),finishedID:finishedID)
+        releaseAllHeldInput()
+        if state == .stopped {
+            voice.stopSpeaking()
+        }
+        if state == .stopped && !keepListening {
+            pttDraining=false
+            endListening()
+        }
+        if !practiceMode {
+            steering.remember(goal:activeGoal,app:currentTarget?.id ?? voiceAppID,state:state)
+            try? store?.saveSteeringState(revision:steering.revision,lastRunID:recordingRun ?? (finishedID ?? attempt).uuidString)
+        }
+        timeout?.cancel()
+        timeout=nil
+        let waiter=decision
+        decision=nil
+        pending=nil
+        waiter?.resume(returning:false)
+        if let recordingRun {
+            do {
+                try store?.finish(recordingRun,state:state,result:message)
+                try? store?.upsertTask(TaskRecord(id:recordingRun,runID:recordingRun,title:activeGoal,state:state,priority:0))
+                records=try store?.list() ?? []
+                tasks=try store?.listTasks(limit:50) ?? tasks
+            } catch { flash="任务已结束，本机记录更新失败。" }
+        }
+        recordingRun=nil
+        task=nil
+        result=message
+        finishedAt=Date()
+        if listening { heard="" }
+        phase = .finished(state)
+        if !isVoiceResident {
+            onUnhighlight?()
+            cursorPosition=nil
+        }
+        syncEscapeStop()
+        desktop.setAmbientFrameHandler(nil)
+        updateCapsuleVisibility(.activeScreenCapture, active: false)
+        if !busy && backlog.isEmpty {
+            desktop.invalidateSlot()
+        }
+        let planner = client
+        let shouldWarmWS = prefs.apiProtocol.isRealtimeProtocol && configured
+        let warmPrefs = prefs
+        let resolve = resolveProvider
+        Task.detached(priority: .utility) {
+            await planner.resetSession()
+            if shouldWarmWS, let provider = try? resolve(warmPrefs) {
+                await planner.warmUp(provider: provider)
+            }
+        }
+        if prefs.apiProtocol == .webrtc && configured && !listening {
+            webrtc.warmReserve(prefs: prefs, apps: catalog.names, store: store)
+        }
+        if !practiceMode {
+            if show {onHUD?()} else {onCloseHUD?()}
+            if prefs.narrate && prefs.apiProtocol != .webrtc && show && !listening && !pttDraining && state == .completed {voice.say("任务已完成。")}
+            if listening || pttDraining {
+                if let currentTarget {voiceAppID=currentTarget.id}
+                if pttDraining && backlog.isEmpty {
+                    pttDraining=false
+                    endListening()
+                    return
+                }
+                guard scheduleNext else {return}
+                let session=voiceSession,revision=steering.revision
+                nextQueued?.cancel()
+                nextQueued=Task { [weak self] in
+                    await Task.yield()
+                    guard let self,!Task.isCancelled else {return}
+                    if self.listening {
+                        guard self.voiceSession==session,self.steering.revision==revision else {return}
+                        self.advanceSpeech()
+                    } else if self.pttDraining {
+                        self.advanceSpeech()
+                    }
+                }
+            }
+        }
+    }
+
+    func respond(_ approve:Bool,card id:UUID) {
+        guard pending?.id==id,let waiting=decision,phase == .confirming else {return}
+        decision=nil
+        timeout?.cancel()
+        timeout=nil
+        pending=nil
+        phase = .checking
+        syncEscapeStop()
+        if !practiceMode {
+            if !isVoiceResident { onUnhighlight?() }
+            onHUD?()
+        }
+        waiting.resume(returning:approve)
+    }
+    private func approval(_ card:ReviewCard) async -> Bool {
+        phase = .confirming
+        pending=card
+        syncEscapeStop()
+        if !practiceMode {onHUD?()}
+        timeout=Task { [weak self] in
+            try? await Task.sleep(for:.seconds(90))
+            guard !Task.isCancelled,self?.pending?.id==card.id else {return}
+            self?.stop("确认已超时，未执行该动作。")
+        }
+        return await withCheckedContinuation { decision=$0 }
+    }
+    private func observe(_ pid:pid_t,id:UUID) async throws -> Observation {
+        try guardCurrent(id)
+        let anchor=Timeline.Anchor()
+        if practiceMode {
+            let f=try practice.render()
+            preview=f.picture.image
+            measure("capture",anchor,"生成练习窗口",frame:f)
+            return f
+        }
+        do {
+            let f=try await DesktopCapture.stable(foreground:{
+                pid <= 0 || NSWorkspace.shared.frontmostApplication?.processIdentifier==pid ||
+                    AppTarget.blocked(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+            },onRetry:{ reason,delay in
+                if id==self.attempt {self.measure("capture.retry",.init(),"\(reason) · \(delay) ms 后重新读取")}
+            },capture:{
+                try self.guardCurrent(id)
+                let usesHighResGrounding = !self.prefs.strict && self.prefs.apiProtocol.isRealtimeProtocol && !self.prefs.fallbackModel.trimmed.isEmpty
+                let limit = usesHighResGrounding ? max(1280, self.prefs.pace.imageLimit) : self.prefs.pace.imageLimit
+                let quality = usesHighResGrounding ? max(0.72, self.prefs.pace.jpegQuality) : self.prefs.pace.jpegQuality
+                return try await self.desktop.observe(pid:pid,limit:limit,quality:quality)
+            })
+            try guardCurrent(id)
+            let pixels=f.limitedSharing ? "未共享画面":"\(f.picture.image.width)×\(f.picture.image.height)"
+            measure("capture",anchor,"已读取窗口 · \(f.captureRoute) · \(pixels) · \(f.contentControls) 个内容控件",frame:f)
+            return f
+        } catch {
+            if id==attempt {measure("capture.failed",anchor,error.localizedDescription.redacted.compact)}
+            throw error
+        }
+    }
+}
+
+
+extension Session {
+    private func applyDrawingPrimitives(_ primitives: [DrawingPrimitive], in bounds: CGRect) {
+        guard !primitives.isEmpty else { return }
+        var cleared = false
+        for prim in primitives {
+            switch prim {
+            case .clear:
+                annotations.removeAll()
+                cleared = true
+            case .rectangle(let rect, _, _, _):
+                let xUnit = UInt16(max(0, min(1000, Int(rect.minX.rounded()))))
+                let yUnit = UInt16(max(0, min(1000, Int(rect.minY.rounded()))))
+                let r = CGRect(
+                    x: cpt_map(xUnit, bounds.minX, bounds.width),
+                    y: cpt_map(yUnit, bounds.minY, bounds.height),
+                    width: max(18, bounds.width * rect.width / 1000.0),
+                    height: max(18, bounds.height * rect.height / 1000.0)
+                )
+                annotations.append(AnnotationItem(rect: r, shape: .box, label: ""))
+            case .circle(let center, let radius, _, _, _):
+                let cx = cpt_map(center.x, bounds.minX, bounds.width)
+                let cy = cpt_map(center.y, bounds.minY, bounds.height)
+                let rx = max(12, bounds.width * CGFloat(radius) / 1000.0)
+                let ry = max(12, bounds.height * CGFloat(radius) / 1000.0)
+                annotations.append(AnnotationItem(rect: CGRect(x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2), shape: .circle, label: ""))
+            case .arrow(_, let to, _, _, _):
+                let pt = to.global(in: bounds)
+                annotations.append(AnnotationItem(rect: CGRect(x: pt.x - 36, y: pt.y - 36, width: 72, height: 72), shape: .arrow, label: ""))
+            case .text1(let point, let text, _, _):
+                let pt = point.global(in: bounds)
+                annotations.append(AnnotationItem(rect: CGRect(x: pt.x - 36, y: pt.y - 36, width: 72, height: 72), shape: .box, label: text.redacted))
+            default:
+                break
+            }
+        }
+        if annotations.count > 8 {
+            annotations.removeFirst(annotations.count - 8)
+        }
+        if !practiceMode {
+            if cleared && annotations.isEmpty {
+                onClearAnnotations?()
+            }
+            onApplyDrawing?(primitives, bounds)
+        }
+    }
+
+    private func glide(to target:CGPoint,frame:Observation,id:UUID,executor:InputExecutor) async throws {
+        guard prefs.showIndicator || isVoiceResident || !prefs.privatePointer else {return}
+        let anchor=Timeline.Anchor()
+        let origin=(prefs.privatePointer ? cursorPosition:nil) ?? anchor.mouse ?? frame.bounds.center
+        if reduceMotion {
+            try guardCurrent(id)
+            if !prefs.privatePointer { try executor.moveSystem(target,frame:frame) }
+            if prefs.showIndicator || isVoiceResident { onHighlight?(target) }
+            cursorPosition=target
+            measure("cursor.move",anchor,"已到达目标",frame:frame,target:target,from:origin,to:target,
+                    route:prefs.privatePointer ? "overlay":"system")
+            return
+        }
+        let path=CursorRoute(start:origin,end:target)
+        let length=path.milliseconds
+        if let onGlide, length > 0 {
+            let stepSystem: (@MainActor (CGPoint) throws -> Void)?
+            if prefs.privatePointer {
+                stepSystem = nil
+            } else {
+                stepSystem = { p in
+                    try executor.moveSystem(p, frame: frame)
+                }
+            }
+            try await onGlide(origin,target,length,stepSystem)
+            try guardCurrent(id)
+            cursorPosition=target
+            measure("cursor.move",anchor,"已到达目标",frame:frame,target:target,from:origin,to:target,
+                    route:prefs.privatePointer ? "displaylink.overlay":"displaylink.system")
+            return
+        }
+        let start=DispatchTime.now().uptimeNanoseconds
+        while true {
+            try guardCurrent(id)
+            let elapsed=Double(DispatchTime.now().uptimeNanoseconds-start)/1_000_000
+            let progress=length==0 ? 1:min(1,elapsed/Double(length))
+            let point=path.point(at:progress)
+            if !prefs.privatePointer {try executor.moveSystem(point,frame:frame)}
+            if prefs.showIndicator || isVoiceResident {onHighlight?(point)}
+            cursorPosition=point
+            if progress>=1 {break}
+            try await Task.sleep(for:.milliseconds(12))
+        }
+        measure("cursor.move",anchor,"已到达目标",frame:frame,target:target,from:origin,to:target,
+                route:prefs.privatePointer ? "overlay":"system")
+    }
+
+    private func loop(id:UUID,target:AppTarget?,goal:String,browserPlan:BrowserTask?,guideForRun:Bool=false) async throws {
+        let parts=practiceMode || strictForRun || browserPlan != nil || guideForRun ? [goal] : CommandPlan.steps(goal,apps:apps)
+        guard parts.count<=prefs.maxSteps else {throw DiveError("指令段数超过单次上限。")}
+        var results=[String]()
+        for (index,goal) in parts.enumerated() {
+            try guardCurrent(id)
+            guard step<prefs.maxSteps else {throw DiveError("已到单次任务的步数上限，请检查当前结果。")}
+            let stage=Timeline.Anchor()
+            let shortcut=practiceMode || browserPlan != nil || guideForRun ? nil : ShortcutRequest.parse(goal)
+            let close=(practiceMode || strictForRun || browserPlan != nil || guideForRun || shortcut != nil) ? nil:CloseCommand.parse(goal,apps:apps,current:currentTarget ?? target)
+            var shortcutApp: AppTarget?
+            if case let .spotlightOpen(name) = shortcut {
+                shortcutApp = try catalog.resolve(name)
+            }
+            let app=practiceMode ? nil : (browserPlan != nil ? target : shortcutApp ?? close?.target ?? initialApp(goal,from:currentTarget ?? target))
+            if let app {
+                currentTarget=app
+                currentApp=app.name
+            }
+            if parts.count>1 {
+                measure("clause.start",stage,"开始第 \(index+1) 段，共 \(parts.count) 段")
+                log("第 \(index+1) 段，共 \(parts.count) 段",detail:app?.name ?? "",icon:"list.number")
+            }
+            let result:String
+            if let shortcut {
+                guard let completed=try await performShortcut(shortcut,target:app,id:id) else {return}
+                result=completed
+            } else if let close {
+                result=try await closeRequested(close,id:id)
+            } else {
+                guard let completed=try await performGoal(goal,id:id,target:app,browserPlan:browserPlan,guideForRun:guideForRun) else {return}
+                result=completed
+            }
+            try guardCurrent(id)
+            if parts.count>1 {measure("clause.end",stage,"第 \(index+1) 段已完成")}
+            results.append(result)
+        }
+        finish(.completed,results.joined(separator:"\n"))
+    }
+
+    private func performShortcut(_ request:ShortcutRequest,target:AppTarget?,id:UUID) async throws -> String? {
+        let start=Timeline.Anchor()
+        step+=1
+        switch request {
+        case .spotlightOpen(let name):
+            let resolved = try target ?? catalog.resolve(name)
+            if strictForRun {
+                let action=Action(kind:.key,keys:["CMD","SPACE"])
+                let card=ReviewCard(title:"确认聚焦搜索启动",detail:"Command + 空格 → \(resolved.name)",
+                                    reason:"将通过 macOS 聚焦搜索启动已核对的应用。",app:resolved.name,
+                                    action:action,point:nil,picture:nil,localOnly:false)
+                let ok=await approval(card)
+                try guardCurrent(id)
+                guard ok else {finish(.stopped,"已取消，未派发聚焦搜索。");return nil}
+            }
+            phase = .opening
+            let launched=try await MacSpotlight.open(resolved,catalog:catalog,isolated:prefs.privatePointer)
+            try guardCurrent(id)
+            desktop.markActionCompleted()
+            selectedID=resolved.id
+            currentTarget=resolved
+            currentApp=resolved.name
+            measure("input.spotlight",start,launched.message,route:launched.route)
+            log(launched.message,detail:resolved.name,icon:"magnifyingglass")
+            return launched.message
+
+        case .commandSpace:
+            guard SymbolicHotKeys.isSpotlightEnabled() else {
+                throw DiveError("系统未启用 Command + 空格聚焦搜索，未派发。")
+            }
+            guard SymbolicHotKeys.canSendSystemShortcut() else {
+                throw DiveError("安全输入已开启或缺少辅助功能权限，未派发快捷键。")
+            }
+            if strictForRun {
+                let action=Action(kind:.key,keys:["CMD","SPACE"])
+                let card=ReviewCard(title:"确认系统快捷键",detail:"Command + 空格",
+                                    reason:"将触发一次系统聚焦搜索快捷键。",app:currentApp,
+                                    action:action,point:nil,picture:nil,localOnly:false)
+                let ok=await approval(card)
+                try guardCurrent(id)
+                guard ok else {finish(.stopped,"已取消，未派发快捷键。");return nil}
+            }
+            phase = .executing
+            let events=try makeExecutor().shortcutEvents(["CMD","SPACE"])
+            try makeExecutor().postEvents(events)
+            desktop.markActionCompleted()
+            measure("input.key",start,"已派发一次 Command + 空格",route:"system.CMD+SPACE")
+            log("已派发 Command + 空格",detail:"聚焦搜索",icon:"command")
+            return "已派发一次 Command + 空格。"
+
+        case .menu, .chord:
+            phase = .opening
+            let pid: pid_t
+            if let target {
+                pid = try await catalog.activate(target)
+                try guardCurrent(id)
+                try await requestControls(pid,id:id)
+            } else {
+                pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            }
+            let frame=try await observe(pid,id:id)
+            try guardCurrent(id)
+            phase = .checking
+            let plan=try await request.resolveKeys(in:frame,inspector:desktop.inspector)
+            try guardCurrent(id)
+            if strictForRun {
+                let action=Action(kind:.key,keys:plan.keys)
+                let card=ReviewCard(title:"确认快捷键",detail:plan.keys.joined(separator:" + "),
+                                    reason:"向「\(frame.name)」发送「\(plan.description)」。",app:frame.name,
+                                    action:action,point:nil,picture:frame.picture.image,localOnly:false)
+                let ok=await approval(card)
+                try guardCurrent(id)
+                guard ok else {finish(.stopped,"已取消，未派发快捷键。");return nil}
+            }
+            try DesktopCapture.ensure(frame)
+            phase = .executing
+            try await makeExecutor().menuShortcut(
+                plan.keys,pid:pid,window:.init(id:frame.windowID,bounds:frame.bounds)
+            )
+            desktop.markActionCompleted()
+            try guardCurrent(id)
+            let chordLabel=plan.keys.joined(separator:"+")
+            measure("input.key",start,"已派发 \(chordLabel) · \(plan.description)",frame:frame,route:plan.route)
+            log("快捷键 \(chordLabel)",detail:"\(frame.name) · \(plan.description)",icon:"command")
+            try await Task.sleep(for:.milliseconds(180))
+            return "已向 \(frame.name) 发送 \(chordLabel)（\(plan.description)）。"
+        }
+    }
+
+    private func closeRequested(_ command:CloseCommand,id:UUID) async throws -> String {
+        let start=Timeline.Anchor()
+        let target=command.target,intent=command.intent
+        let workspace=NSWorkspace.shared
+        let matches=workspace.runningApplications.filter{$0.bundleIdentifier==target.id && !$0.isTerminated}
+        guard matches.count==1,let running=matches.first else {throw DiveError("未找到唯一运行中的目标应用。")}
+        if workspace.frontmostApplication?.processIdentifier != running.processIdentifier {
+            guard command.named || workspace.frontmostApplication?.processIdentifier==getpid() else {
+                throw DiveError("前台应用已变，未关闭其他窗口。")
+            }
+            try guardCurrent(id)
+            guard running.activate(options:[]) else {throw DiveError("无法定位要关闭的应用。")}
+            for _ in 0..<12 {
+                if workspace.frontmostApplication?.processIdentifier==running.processIdentifier {break}
+                try await Task.sleep(for:.milliseconds(45))
+            }
+        }
+        let pid=running.processIdentifier
+        guard workspace.frontmostApplication?.processIdentifier==pid,let win=DesktopCapture.window(for:pid)
+        else {throw DiveError("目标应用没有可核对的前台窗口。")}
+        phase = .executing
+        step+=1
+        let ax=desktop.inspector
+        let tabs=intent == .closeTab ? await ax.tabCount(pid,in:win.bounds):nil
+        let title=intent == .closeTab && tabs==nil ? await ax.frontTitle(pid,in:win.bounds):nil
+        let binding=await ax.menuBinding(pid:pid,for:intent)
+        try guardCurrent(id)
+        let route:String
+        switch binding {
+        case .shortcut(let keys):
+            try await makeExecutor().menuShortcut(keys,pid:pid,window:win)
+            desktop.markActionCompleted()
+            route="system."+keys.joined(separator:"+")
+        case .disabled:throw DiveError("当前菜单中的「\(intent.description)」暂不可用。")
+        case .unavailable:
+            if intent == .quit {
+                try await makeExecutor().menuShortcut(["CMD","Q"],pid:pid,window:win)
+                desktop.markActionCompleted()
+                route="system.CMD+Q"
+            } else if intent == .closeWindow {
+                try await ax.closeFrontWindow(pid:pid,expected:win)
+                desktop.markActionCompleted()
+                route="AXCloseButton"
+            } else {throw DiveError("未找到关闭标签页的快捷键，已保留窗口。")}
+        }
+        try guardCurrent(id)
+        measure("input.close",start,"已请求"+intent.description,route:route)
+        let check=Timeline.Anchor()
+        for delay in [100,180,320,480,760,960] {
+            try await Task.sleep(for:.milliseconds(delay))
+            try guardCurrent(id)
+            let ended=running.isTerminated || !workspace.runningApplications.contains{$0.processIdentifier==pid}
+            let gone=ended || !DesktopCapture.visible(win.id,pid:pid)
+            var ok=intent == .quit ? ended:gone
+            if !ok,intent == .closeTab,let tabs,let count=await ax.tabCount(pid,in:win.bounds) {ok=count<tabs}
+            if !ok,let title,DesktopCapture.window(for:pid)?.id==win.id,
+               let after=await ax.frontTitle(pid,in:win.bounds),title != after {
+                try guardCurrent(id)
+                measure("verify.close.title",check,"关闭标签快捷键已派发，当前页标题已变化",route:route)
+                return "已使用关闭标签页快捷键，页面标题已变化。"
+            }
+            try guardCurrent(id)
+            if ok {
+                measure("verify.close",check,"已核实"+intent.description,route:route)
+                log("已"+intent.description,detail:target.name,icon:"xmark.circle")
+                return "已\(intent.description)（\(target.name)）。"
+            }
+        }
+        measure("verify.close.failed",check,"未证实"+intent.description,route:route)
+        throw DiveError("已请求\(intent.description)，请查看是否有待处理的对话框。")
+    }
+
+    private func scrollOnce(_ request:ScrollRequest,frame:Observation,id:UUID) async throws -> String {
+        step+=1
+        var action=request.action(in:frame.effectiveWindowBounds)
+        if frame.isDesktop {
+            let winUnit=UnitPoint(frame.effectiveWindowBounds.center,in:frame.bounds)
+            action.x=winUnit.x
+            action.y=winUnit.y
+        }
+        guard let point=try action.target(in:frame) else {throw DiveError("无法定位当前滚动区域。")}
+        let executor=makeExecutor()
+        phase = .executing
+        onClearTarget?(point,nil)
+        try await glide(to:point,frame:frame,id:id,executor:executor)
+        try guardCurrent(id)
+        try DesktopCapture.ensure(frame)
+        let anchor=Timeline.Anchor()
+        _=try await executor.perform(action,frame:frame,hit:nil)
+        desktop.markActionCompleted()
+        measure("input.scroll",anchor,action.desc,frame:frame,target:point,route:"system.scroll")
+        let check=Timeline.Anchor()
+        try await Task.sleep(for:.milliseconds(240))
+        try guardCurrent(id)
+        let after=try await observe(frame.pid,id:id)
+        let change=Core.change(frame.picture.sample,after.picture.sample)
+        let result="已向\(request.direction.rawValue)滚动一次。"+(change>0.002 ? "画面有变化。":"未检测到明显变化。")
+        measure("verify",check,result,frame:after,target:point,change:change)
+        log(action.desc,detail:result,icon:action.symbol)
+        return result
+    }
+    private func rememberSearch(_ query:String,in frame:Observation) {
+        if let voice=currentVoice {spokenSearch=(voice,frame.pid,frame.windowID,query,Date())}
+    }
+    private func transportOnce(_ intent:MediaIntent,control:AXItem,frame:Observation,id:UUID) async throws -> String? {
+        try guardCurrent(id)
+        try DesktopCapture.ensure(frame)
+        let point=control.frame.center
+        if MediaIntent.action(control.label)==intent.opposite {
+            let status=intent == .pause ? "当前播放控件显示「播放」，无需再暂停。" : "当前播放控件显示「暂停」，已在播放。"
+            measure("input.skipped",.init(),status,frame:frame,target:point,route:"AX")
+            return status
+        }
+        let executor=makeExecutor()
+        phase = .executing
+        step+=1
+        onClearTarget?(point,control.frame)
+        try await glide(to:point,frame:frame,id:id,executor:executor)
+        try guardCurrent(id)
+        let start=Timeline.Anchor()
+        do {
+            let result=try await executor.performTransport(control,in:frame)
+            desktop.markActionCompleted()
+            try guardCurrent(id)
+            if result == .notDispatched {throw DiveError("播放控件不接受按下操作。")}
+            if prefs.showIndicator {onHighlight?(point);onPulse?()}
+            measure("input.media",start,result == .accepted ? "按下\(intent.verb)一次":"控件响应超时，仅读取播放状态",
+                    frame:frame,target:point,route:"AXPress")
+        } catch {
+            if id==attempt {measure("input.media.failed",start,error.localizedDescription,frame:frame,target:point,
+                                   route:(error as? PointerObstruction)?.diagnostic ?? "AXPress")}
+            throw error
+        }
+        phase = .observing
+        let check=Timeline.Anchor()
+        for delay in [75,160,310] {
+            try await Task.sleep(for:.milliseconds(delay))
+            try guardCurrent(id)
+            try DesktopCapture.ensure(frame)
+            let after=await desktop.inspector.transportControl(in:frame)
+            try guardCurrent(id)
+            if MediaIntent.confirmed(intent,at:control,now:after) {
+                let result="已\(intent.verb)，控件已变为「\(intent.opposite.verb)」。"
+                measure("verify.media",check,result,frame:frame,target:point,route:"AX")
+                log(result,detail:frame.name,icon:"playpause")
+                return result
+            }
+        }
+        measure("verify.media.unknown",check,"未确认控件变化，不再点击",frame:frame,target:point,route:"AX")
+        finish(.question,"已请求\(intent.verb)一次，未能核实状态。")
+        return nil
+    }
+    private func performGoal(_ goal:String,id:UUID,target:AppTarget?,linkArea:CGRect?=nil,browserPlan:BrowserTask?=nil,guideForRun:Bool=false) async throws -> String? {
+        var pid:pid_t=0
+        var frame:Observation
+        var policy=ProgressGuard()
+        var history = !practiceMode && linkArea==nil
+            ? steering.context(for:target?.id ?? ""):[]
+        var latestInput=""
+        var latestSubmission:String?
+        var attemptedSearches=Set<String>()
+        var pendingQuery:SearchCommand?
+        var lastFieldPoint:CGPoint?
+        var singleClick = !practiceMode && (linkArea != nil || ClickRequest.isSingle(goal))
+        var site:BrowserSurface?
+        var siteEntered=false
+        var scopeMisses=0
+        let guide = guideForRun || prefs.guideMode
+        let browserTask=(!practiceMode && !strictForRun && !guide && linkArea==nil) ? (browserPlan ?? target.flatMap{BrowserTask.parse(goal,in:$0)}):nil
+        var actionGoal=goal
+        var nextClick:String?
+        var simpleSearch:SearchCommand?
+        var searchSubmitted=false
+        var readOnlyChecks=0
+        var confirmBeforeFollowUp:String?
+        var episode=(!practiceMode && !strictForRun && !guide && linkArea==nil) ? SearchSequence.episodeLabel(goal):nil
+        if episode != nil {singleClick=false}
+        var playFirst = episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(goal)
+        let media=practiceMode || strictForRun || guide ? nil:MediaIntent.parse(goal)
+        var playOnce=playFirst || media != nil || (!practiceMode && !strictForRun && !guide && MediaIntent.oneResult(goal))
+        var ordinal = !practiceMode && !guide && ClickRequest.ordinal(goal)
+        var resultQuery:String?
+        var playbackIssued=false
+        func searchDidSubmit(_ query:String) {
+            if site != nil {siteEntered=true}
+            if nextClick==nil {rememberSearch(query,in:frame)}
+            simpleSearch=nil
+            if let click=nextClick {
+                nextClick=nil
+                episode=SearchSequence.episodeLabel(click)
+                singleClick=episode==nil && ClickRequest.isSingle(click)
+                playFirst=episode==nil && PlaybackIntent.isFirst(click)
+                playOnce=playFirst || MediaIntent.oneResult(click)
+                ordinal=ClickRequest.ordinal(click)
+                resultQuery=query
+                actionGoal="已搜索「\(query)」。\(click)。若结果仍在载入就先等待。"+(singleClick ? "只点击一次。":"请核对对象和当前播放状态，不要反复点击。")
+                history.append("搜索已提交。只在结果区执行下一步，避开广告、顶部分类栏及筛选器，勿重复搜索。")
+            } else {
+                searchSubmitted=true
+                history.append("搜索已经提交。只核对搜索结果，未加载就 wait。最近搜索、历史、建议、联想、输入内容均不能证明搜索完成。")
+            }
+        }
+        func submittedQuery(_ query:String,in current:Observation) async throws -> String? {
+            let confirmed:Bool
+            if let site {
+                let result=try await awaitPageResult(site,query:query,first:current,id:id,needsAction:nextClick != nil)
+                frame=result.0
+                confirmed=result.1
+            } else {
+                confirmed=nextClick==nil ? try await checkedResult(query,frame:current,id:id):false
+            }
+            try guardCurrent(id)
+            if nextClick==nil && confirmed {
+                rememberSearch(query,in:frame)
+                return "已搜索「\(query)」，已核对结果。"
+            }
+            if site != nil,nextClick != nil,!confirmed {confirmBeforeFollowUp=query}
+            searchDidSubmit(query)
+            return nil
+        }
+        if let target {
+            let opened=Timeline.Anchor()
+            pid=try await catalog.activate(target)
+            try guardCurrent(id)
+            log("已定位 \(target.name)",icon:"macwindow")
+            measure("input.activate",opened,"前台窗口已就绪")
+            if browserTask==nil,target.onlyLaunch(goal) {step+=1;return "已打开 \(target.name)。"}
+        }
+        try guardCurrent(id)
+        phase = .observing
+        if !practiceMode,pid>0 {try await requestControls(pid,id:id)}
+        frame=try await observe(pid,id:id)
+        if !practiceMode,pid==0,frame.pid>0 {pid=frame.pid}
+        if let previous=spokenSearch {
+            spokenSearch=nil
+            if !practiceMode,previous.voice==currentVoice,Date().timeIntervalSince(previous.time)<45,
+               SpeechSteering.usesResults(goal),steering.turns.last?.app==frame.bundle {
+                guard previous.pid==frame.pid,previous.window==frame.windowID else {
+                    throw DiveError("前一次搜索的窗口已切换，未点击。")
+                }
+                history.append("同一窗口刚才查找的内容为「\(previous.query)」。代词仅指与它匹配的可见结果。先看本帧核对标题和类型，不得重搜或操作无关项目，不明确就 ask。")
+            }
+        }
+        if !practiceMode,WindowFrames.localCheck(goal) {
+            let start=Timeline.Anchor()
+            let controls=frame.contentControls
+            if frame.limitedSharing {
+                var shortcut="未发现查找快捷键"
+                if case let .shortcut(keys)=await desktop.inspector.menuBinding(pid:pid,for:.find) {
+                    shortcut="查找 "+keys.joined(separator:"+")
+                }
+                try guardCurrent(id)
+                let outcome="\(frame.name) · 窗口未共享画面 · \(controls) 个内容控件 · \(shortcut) · 未上传"
+                measure("capture.probe",start,outcome,frame:frame,route:frame.captureRoute)
+                return outcome
+            }
+            let lines=frame.hasStructure ? await VisualSearch.lineCount(in:frame):0
+            try guardCurrent(id)
+            let outcome="\(frame.name) · \(frame.picture.image.width)×\(frame.picture.image.height) · \(controls) 个内容控件 · 本机识别 \(lines) 行 · \(frame.captureRoute)"
+            measure("capture.probe",start,outcome,frame:frame)
+            guard frame.hasStructure else {throw DiveError("画面对比度过低，无法证实窗口可见。"+outcome)}
+            return "已在本机检测到画面，未上传。"+outcome
+        }
+        if let media {
+            let lookup=Timeline.Anchor()
+            if let control=await desktop.inspector.transportControl(in:frame) {
+                measure("media.locate",lookup,"已定位唯一的播放控制组",frame:frame,target:control.frame.center,route:"AX")
+                return try await transportOnce(media,control:control,frame:frame,id:id)
+            }
+            history.append("只操作一次当前媒体的\(media.verb)按钮，若已处于请求的状态直接 done。不要在输入框中按空格。")
+        }
+        if !practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(goal) {
+            return try await scrollOnce(scroll,frame:frame,id:id)
+        }
+        if let browserTask,let name=browserTask.destination,let target,browserTask.open {
+            guard let opened=try await openWebsite(name,in:target,frame:frame,id:id) else {return nil}
+            frame=opened
+            if browserTask.search==nil {return "已打开「\(name)」网页。"}
+        }
+        if !practiceMode,!strictForRun,!guide,linkArea==nil,let target,
+           let sequence=browserTask?.search ?? SearchSequence.parse(goal,target:target) {
+            let search=sequence.command
+            nextClick=sequence.followUp
+            simpleSearch=search
+            attemptedSearches.insert("\(pid)/\(search.query.lowercased())")
+            if target.webCapable {
+                let begin=Timeline.Anchor()
+                var surface=await desktop.inspector.browserSurface(frame)
+                try guardCurrent(id)
+                let intent=browserTask ?? BrowserTask(scope:.automatic,search:sequence,destination:nil,open:false)
+                if intent.route(blank:surface.blank) == .page {
+                    for wait in [140,290,450] where surface.blank || surface.content.isEmpty {
+                        try await Task.sleep(for:.milliseconds(wait))
+                        frame=try await observe(pid,id:id)
+                        surface=await desktop.inspector.browserSurface(frame)
+                        try guardCurrent(id)
+                    }
+                    guard !surface.blank,!surface.content.isEmpty else {
+                        throw DiveError("暂时无法定位网页正文，未改用地址栏。")
+                    }
+                    if let name=intent.destination,!BrowserTask.matchesPage(name,title:frame.ax.windowTitle,host:surface.host) {
+                        throw DiveError("当前网页未能与指定网站匹配，未转到全网搜索。")
+                    }
+                    site=surface
+                    let y=UnitPoint(CGPoint(x:surface.content.midX,y:surface.content.minY),in:frame.bounds).y
+                    let destination=intent.destination.map{"「\($0)」"} ?? "当前网站"
+                    actionGoal="只在\(destination)的网页正文内搜索「\(search.query)」。先核对网站是否正确，不符则 ask。网页区域从 y=\(y) 开始。只单击网页里的搜索输入框或放大镜入口，禁止浏览器工具栏、地址栏、新标签页、快捷键及其他应用。不要返回 search 动作。"
+                    measure("search.scope",begin,"站内搜索 · 已排除浏览器工具栏",frame:frame,route:"page")
+                } else {
+                    measure("search.scope",begin,surface.blank ? "空白标签页 · 全网搜索":"明确指定全网搜索",frame:frame,route:"web")
+                }
+            }
+            if target.webCapable && site==nil {
+                guard BrowserSearch.plainQuery(search.query) else {throw DiveError("请用普通搜索词在地址栏搜索。")}
+                guard let browser=try await searchBrowser(search,first:frame,id:id,continueAfter:nextClick != nil) else {return nil}
+                frame=browser.frame
+                if browser.submitted && nextClick==nil {
+                    rememberSearch(search.query,in:frame)
+                    return "已搜索「\(search.query)」，已核对页面标题。"
+                }
+                if browser.submitted {searchDidSubmit(search.query)}
+                else {history.append("默认浏览器已打开空白标签并请求定位地址栏。地址栏未输入，请看图确认后用 text 输入「\(search.query)」，核实后单按 RETURN。不要再开标签、用 search 或 CMD+F。")}
+            } else {
+                step+=1
+                let result=try await runSearch(search,first:frame,id:id,page:site)
+                try guardCurrent(id)
+                frame=result.frame
+                history.append(contentsOf:result.notes)
+                if result.typed {latestInput=search.query}
+                if result.submitted {
+                    if let done=try await submittedQuery(search.query,in:frame) {return done}
+                } else if !result.typed {pendingQuery=search}
+            }
+        }
+        var config=prefs
+        var escalationModelName=config.fallbackModel.trimmed
+        if !practiceMode && config.apiProtocol.isRealtimeProtocol && !escalationModelName.isEmpty &&
+            !DiscoveredModel.isRealtimeVision(escalationModelName) {
+            // Keep WebRTC 1:1 active for live duplex audio/video & mid-speech streaming,
+            // while delegating window-scoped visual coordinate grounding to the configured fallback VLM.
+            let primaryVision=escalationModelName
+            config=config.withModelOverride(primaryVision,thinking:.off)
+            escalationModelName=""
+        }
+        if guideForRun && !config.guideMode { config.guideMode=true }
+        let resolve=resolveProvider
+        var activeProvider:Provider?
+        var baseProvider:Provider?
+        var escalated=false
+        var unverifiedTypedCommand=false
+        var pendingStepActions=[Action]()
+        var stale=TargetRefreshBudget()
+        var fence=StepFence()
+        var rejected=0
+        var ordinalHint=false
+        while step<config.maxSteps {
+            try guardCurrent(id)
+            let playRow = !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
+                ? PlaybackIntent.first(in:frame.ax.items,query:resultQuery):nil
+            let allowDirectNamed = !guide && confirmBeforeFollowUp==nil && singleClick && !ordinal && !strictForRun && !practiceMode
+            let named = allowDirectNamed ? ClickRequest.namedButton(goal,in:frame.ax.items,bounds:frame.bounds):nil
+            var ocrPoint:CGPoint?
+            if allowDirectNamed,named==nil,let targetDesc=ClickRequest.namedTarget(goal) {
+                ocrPoint=await VisualSearch.locateTarget(name:targetDesc.name,region:targetDesc.region,in:frame)
+                try guardCurrent(id)
+            }
+            let row=playRow ?? named
+            let hasLocalTarget = row != nil || ocrPoint != nil
+            if !hasLocalTarget {
+                try frame.requireVisualContent()
+                if activeProvider==nil {
+                    let loadStart=Timeline.Anchor()
+                    activeProvider=try await Task.detached(priority:.userInitiated) {try resolve(config)}.value
+                    baseProvider=activeProvider
+                    try guardCurrent(id)
+                    measure("model.prepare",loadStart,"已取得当前服务配置 · "+config.model)
+                    if !practiceMode {
+                        // The system's credential sheet may still be resigning
+                        // key status when the read completes. Wait passively
+                        // for the same recipient, never activate it over a user.
+                        if DispatchTime.now().uptimeNanoseconds-loadStart.ticks>500_000_000 {
+                            let ready=Timeline.Anchor()
+                            for delay in [50,90,160,240,360] {
+                                if NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+                                   DesktopCapture.window(for:pid)?.id==frame.windowID {break}
+                                try await Task.sleep(for:.milliseconds(delay))
+                                try guardCurrent(id)
+                            }
+                            try DesktopCapture.ensure(frame)
+                            let next=try await observe(pid,id:id)
+                            guard frame.sameWindow(next) else {throw DiveError("原窗口已改变，未输入。")}
+                            if let site,!siteEntered {try await verifySite(site,after:next,id:id,beforeInput:true)}
+                            measure("target.resume",ready,"已重新核实原窗口",frame:next,route:"foreground")
+                            frame=next
+                            continue
+                        }
+                        try DesktopCapture.ensure(frame)
+                    }
+                }
+            }
+            step+=1
+            let stepKey=fence.observe(attempt:id,step:step,observedAt:frame.captured)
+            phase = .thinking
+            let modelStart=Timeline.Anchor()
+            let start=Date()
+            if !hasLocalTarget, let currentProv=activeProvider, config.autoEscalate {
+                let fallbackName=escalationModelName
+                if !fallbackName.isEmpty && fallbackName != config.model {
+                    if !escalated && policy.ineffective >= 2 {
+                        let l2Prefs=currentProv.preferences.withModelOverride(fallbackName,thinking:.off)
+                        if let l2=try? Provider(l2Prefs,token:currentProv.token) {
+                            activeProvider=l2
+                            escalated=true
+                            lastEscalationModel=fallbackName
+                            measure("model.escalate",modelStart,"连续未见变化，升级至 \(fallbackName)",frame:frame,route:fallbackName)
+                            log("自动升级模型",detail:fallbackName,icon:"arrow.up.circle")
+                        }
+                    } else if escalated && policy.ineffective == 0, let base=baseProvider {
+                        activeProvider=base
+                        escalated=false
+                        measure("model.fallback",modelStart,"已恢复主模型 \(config.model)",frame:frame,route:config.model)
+                    }
+                }
+            }
+            let names=practiceMode ? ["练习会话"] : apps.filter{$0.id == frame.bundle || $0.mentioned(in:goal)}.map(\.name)
+            if ordinal && !ordinalHint {
+                ordinalHint=true
+                history.append("这里的第几项指画面中内容区按视觉顺序排列的结果。控件编号不是排序。排除窗口按钮、导航、工具栏、分类和广告。请在结果卡片的标题或图片内部用 click 给出坐标。不能确定请 ask。")
+            }
+            let visualOnly = ordinal || episode != nil || linkArea != nil || (site != nil && !siteEntered)
+            let planningFrame = visualOnly ? frame.withoutElementNumbers() : frame
+            let basePlanningGoal=confirmBeforeFollowUp.map {
+                "只读核实当前画面是否已显示「\($0)」的实际搜索结果列表。有明确结果条目时只返回 done，摘要必须含原搜索词和‘搜索结果’。只有历史、搜索框、联想、无结果、加载中或不确定则 ask。不可操作。"
+            } ?? (episode.map { number in
+                actionGoal+"。精确选择第"+number+"集（或第"+number+"话）。先在结果中核对作品名和类型，点正片标题或封面；若已经进入播放页，在选集区选包含目标的编号区间，再找标有该数字的单集。只操作当前作品，不点推荐、预告或广告。总集数、更新至、集数范围都不是在播集号。不要把集号当第几个结果，也不要在播放画面中盲点。若已明确在播目标集，done 摘要写明作品和集号。若被会员或登录限制，返回 ask。"
+            } ?? actionGoal)
+            let planningGoal = (visualOnly && confirmBeforeFollowUp == nil)
+                ? basePlanningGoal + "（当前未提供控件 id，禁止调用 click_element，必须用 click 给出 0..1000 的 x、y 坐标）"
+                : basePlanningGoal
+            var a:Action
+            var streamingDrawings=[DrawingPrimitive]()
+            let speakStream = config.speakWhileExecuting && config.apiProtocol != .webrtc && !practiceMode
+            @MainActor final class StreamedSpeechTracker {
+                var didStream = false
+            }
+            func runPlan(_ prov: Provider, planHistory: [String]) async throws -> Action? {
+                let speechTracker = StreamedSpeechTracker()
+                let cmds = try await client.planStreaming(
+                    provider: prov,
+                    goal: planningGoal,
+                    frame: planningFrame,
+                    history: planHistory,
+                    apps: names
+                ) { [weak self] event in
+                    guard let self, self.attempt == id else { return }
+                    switch event {
+                    case .spokenDelta(let delta):
+                        if !delta.isEmpty {
+                            speechTracker.didStream = true
+                            if speakStream { self.voice.speakStreamingDelta(delta) }
+                        }
+                    case .command(let cmd):
+                        if case .speech(let spoken) = cmd, speakStream, !speechTracker.didStream {
+                            self.voice.speakStreamingDelta(spoken + "。")
+                        }
+                    }
+                }
+                if speakStream { self.voice.flushSpeechOutput() }
+                var actions = [Action]()
+                for cmd in cmds {
+                    switch cmd {
+                    case .action(let act):
+                        actions.append(act)
+                    case .drawing(let prim):
+                        streamingDrawings.append(prim)
+                    case .speech:
+                        break
+                    }
+                }
+                if !streamingDrawings.isEmpty {
+                    applyDrawingPrimitives(streamingDrawings, in: frame.bounds)
+                }
+                if actions.isEmpty {
+                    return nil
+                }
+                if actions.count > 1 {
+                    pendingStepActions = Array(actions.dropFirst())
+                }
+                return actions[0]
+            }
+            do {
+                if !pendingStepActions.isEmpty {
+                    a = pendingStepActions.removeFirst()
+                } else if let row {
+                    if playRow != nil,PlaybackIntent.isPause(row.label) {return "第一项已显示暂停按钮，保持播放。"}
+                    a=Action(kind:.clickElement,id:row.id)
+                } else if let ocrPoint {
+                    let u=UnitPoint(ocrPoint,in:frame.bounds)
+                    a=Action(kind:.click,x:u.x,y:u.y,count:1,button:"left")
+                } else {
+                    guard let provider=activeProvider else {throw DiveError("未读取到模型配置。")}
+                    if let planned = try await runPlan(provider, planHistory: history) {
+                        a = planned
+                    } else {
+                        measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
+                        history.append("已在画面绘制标注。若已完成演示请返回 done。")
+                        continue
+                    }
+                }
+            } catch is ModelFormatError {
+                pendingStepActions.removeAll()
+                try guardCurrent(id)
+                guard let provider=activeProvider else {throw DiveError("未读取到模型配置。")}
+                if !practiceMode {try DesktopCapture.ensure(frame)}
+                let isRealtime = provider.preferences.apiProtocol.isRealtimeProtocol
+                measure("model.retry",modelStart,isRealtime ? "实时流首个动作格式有误，重置会话重试。" : "首个动作格式有误，未执行。改用另一种输出格式。",frame:frame)
+                var retry=provider.preferences
+                if !isRealtime {
+                    retry.activeProvider.useToolCalls.toggle()
+                } else {
+                    await client.resetSession()
+                }
+                let fallback=try Provider(retry,token:provider.token)
+                let reminder="上次返回格式不正确，尚未执行。必须调用 operate 一次，只传该动作所需字段，坐标和控件编号不要混用。"
+                do {
+                    streamingDrawings.removeAll()
+                    if let planned = try await runPlan(fallback, planHistory: history+[reminder]) {
+                        a = planned
+                    } else {
+                        measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
+                        history.append("已在画面绘制标注。若已完成演示请返回 done。")
+                        continue
+                    }
+                    // No input has been dispatched for this step. Keep the
+                    // working format for this goal only, leaving settings alone.
+                    if !isRealtime {
+                        activeProvider=fallback
+                        if !escalated {
+                            baseProvider=fallback
+                        } else if let base=baseProvider {
+                            var updatedBasePrefs=base.preferences
+                            updatedBasePrefs.activeProvider.useToolCalls=fallback.preferences.activeProvider.useToolCalls
+                            if let updatedBase=try? Provider(updatedBasePrefs,token:base.token) {
+                                baseProvider=updatedBase
+                            }
+                        }
+                    }
+                } catch {
+                    if id==attempt {measure("model.failed",modelStart,error.localizedDescription.redacted.compact,frame:frame)}
+                    throw error
+                }
+            } catch {
+                pendingStepActions.removeAll()
+                if id==attempt {measure("model.failed",modelStart,error.localizedDescription.redacted.compact,frame:frame)}
+                throw error
+            }
+            try guardCurrent(id)
+            try fence.authorize(a,for:stepKey)
+            let elapsed=Int(-start.timeIntervalSinceNow*1000)
+            if !hasLocalTarget {lastLatency=elapsed}
+            let locateStage = !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
+            let locateRoute = !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : (ocrPoint != nil ? "VisionOCR" : "AX")
+            measure(locateStage,modelStart,a.kind.rawValue,frame:frame,target:try? a.target(in:frame),route:locateRoute)
+            if let query=confirmBeforeFollowUp {
+                guard a.kind == .done,SearchEvidence.explicitResult(a.desc,query:query),
+                      !SearchEvidence.noMatches(a.desc) else {
+                    finish(.question,"搜索结果尚未核实，未点击。");return nil
+                }
+                confirmBeforeFollowUp=nil
+                measure("verify.result",modelStart,"已从画面核实目标搜索结果",frame:frame,route:"page.visual")
+                frame=try await observe(pid,id:id)
+                continue
+            }
+            if let episode,a.kind == .done,
+               !a.desc.contains("第"+episode+"集") && !a.desc.contains("第"+episode+"话") {
+                finish(.question,"尚未核实第"+episode+"集是否播放。")
+                return nil
+            }
+            if a.kind == .done {
+                if (simpleSearch != nil && (latestInput != simpleSearch?.query || nextClick != nil)) ||
+                    ((simpleSearch != nil || searchSubmitted) && !SearchEvidence.isResultReport(a.desc)) {
+                    if readOnlyChecks==0 {
+                        readOnlyChecks+=1
+                        try await Task.sleep(for:.milliseconds(450))
+                        frame=try await observe(pid,id:id)
+                        history.append("上一步没有证实搜索结果。仅当画面显示实际结果或明确无匹配时才可 done。只填了词、仍显示最近搜索、建议或历史时请继续定位，已经提交过则返回 ask。")
+                        continue
+                    }
+                    finish(.question,searchSubmitted ? "已提交一次搜索，尚未看到结果页。":"尚未核实搜索结果。")
+                    return nil
+                }
+                if singleClick {finish(.question,"还没有定位到可点击的目标，未点击。");return nil}
+                if practiceMode && (practice.sent != "明天下午三点见" || practice.count != 1) {
+                    throw DiveError("模型提前结束了练习，消息未正确送达。")
+                }
+                if !practiceMode {try DesktopCapture.ensure(frame)}
+                log("模型核对结果",detail:a.desc,icon:a.symbol,ms:elapsed)
+                return practiceMode ? "练习完成，已模拟发送一次。没有联系任何人。" : a.desc
+            }
+            if a.kind == .ask {
+                log("等待补充",detail:a.desc,icon:a.symbol,ms:elapsed)
+                finish(.question,a.desc);return nil
+            }
+            if a.kind == .annotate {
+                if !guide {
+                    rejected+=1
+                    guard rejected<=2 else {throw DiveError("当前未开启引导模式，模型未返回可执行操作。")}
+                    measure("input.skipped",modelStart,"非引导模式忽略 annotate",frame:frame)
+                    history.append("当前未开启引导模式，不要使用 annotate。请直接执行 click、click_element、search、text 或 key 完成任务。")
+                    continue
+                }
+                if let item=a.annotationItem(in:frame.bounds) {
+                    let duplicate=annotations.contains { existing in
+                        existing.shape == item.shape &&
+                        existing.label.trimmed == item.label.trimmed &&
+                        hypot(existing.rect.midX - item.rect.midX, existing.rect.midY - item.rect.midY) < 28
+                    }
+                    if duplicate {
+                        let summaryLabel=item.label.trimmed.isEmpty ? a.desc : item.label.trimmed
+                        measure("input.annotate.done",modelStart,"已完成屏幕标注引导：\(summaryLabel)",frame:frame,target:try? a.target(in:frame),route:"overlay")
+                        log("已完成屏幕标注引导",detail:summaryLabel,icon:"checkmark.circle",ms:elapsed)
+                        return "已完成屏幕标注引导，共标注 \(annotations.count) 处位置。"
+                    }
+                    annotations.append(item)
+                    if annotations.count > 8 { annotations.removeFirst(annotations.count - 8) }
+                    if !practiceMode { onAnnotate?(annotations,frame.bounds) }
+                }
+                measure("input.annotate",modelStart,a.desc,frame:frame,target:try? a.target(in:frame),route:"overlay")
+                log(a.desc,detail:frame.name,icon:a.symbol,ms:elapsed)
+                history.append("已在画面标注「\((a.label ?? "").redacted)」(\(a.x ?? 0), \(a.y ?? 0))。引导模式只标不点，若演示已完成请直接 done 总结，或继续标注下一步。")
+                continue
+            }
+            if a.kind == .clearAnnotations {
+                clearAnnotations()
+                measure("input.clear_annotations",modelStart,"已清除标注",frame:frame,route:"overlay")
+                log(a.desc,detail:frame.name,icon:a.symbol,ms:elapsed)
+                history.append("已清除当前画面标注。")
+                continue
+            }
+            if config.guideMode && a.effect {
+                rejected+=1
+                guard rejected<=2 else {throw DiveError("当前处于引导模式（只标不点），未执行实际操作。")}
+                measure("input.skipped",modelStart,"引导模式禁止实际操作",frame:frame)
+                history.append("当前处于引导模式（只标不点），不允许执行 \(a.kind.rawValue)。请改用 annotate 在画面标注目标位置，或用 done / ask 回复用户。")
+                continue
+            }
+            if playbackIssued {
+                measure("input.skipped",.init(),"已派发播放，跳过重复操作",frame:frame)
+                finish(.question,"已操作一次，未能核实播放状态。")
+                return nil
+            }
+            if playOnce,a.effect {
+                let editable=["AXTextField","AXSearchField","AXTextArea","AXComboBox"].contains(frame.ax.focusedRole)
+                let allowedKey=a.kind == .key && !editable && (a.keys==["SPACE"] || (media==nil && a.keys==["RETURN"]))
+                if !allowedKey && (![.click,.clickElement].contains(a.kind) || a.button=="right") {
+                    guard rejected<2 else {throw DiveError("尚未定位播放控件，未派发按键。")}
+                    rejected+=1
+                    measure("input.skipped",.init(),"请求控制播放，跳过不适用的按键或动作",frame:frame)
+                    history.append("本轮没有派发任何操作。请直接定位画面中的播放或暂停控件，用单击完成。勿按键，无法确定就 ask。")
+                    frame=try await observe(pid,id:id)
+                    continue
+                }
+                if (a.count ?? 1)>1 {a.count=1}
+            }
+            if searchSubmitted {
+                // A search-only command ends at its results. Wait for a slow
+                // response without ever retyping, resubmitting or opening it.
+                readOnlyChecks+=1
+                if readOnlyChecks>1 {
+                    finish(.question,"已提交一次搜索，暂时无法核对结果。")
+                    return nil
+                }
+                measure("verify.wait",.init(),"已提交搜索，等待结果，跳过新的操作",frame:frame)
+                try await Task.sleep(for:.milliseconds(480))
+                frame=try await observe(pid,id:id)
+                history.append("搜索已提交，当前仅核对结果，即使没有匹配项也不要再点。请只给 done 或 ask，切勿派发新动作。")
+                continue
+            }
+            if let search=simpleSearch,!latestInput.isEmpty,latestInput==search.query,
+               a.kind == .text || a.kind == .search {
+                guard readOnlyChecks<1 else {throw DiveError("搜索词已输入，未重复写入。")}
+                readOnlyChecks+=1
+                history.append("已经输入目标词。只核实是否已实时筛选，仍须提交时仅向搜索框按一次 RETURN，勿重复输入。")
+                frame=try await observe(pid,id:id)
+                continue
+            }
+            if singleClick,a.effect && (![.click,.clickElement,.activate].contains(a.kind) || (a.count ?? 1)>1) {
+                throw DiveError("本次仅要求单击，已跳过额外操作。")
+            }
+            if !practiceMode {
+                do {try DesktopCapture.ensure(frame)}
+                catch {
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+                          stale.retry() else {throw error}
+                    try guardCurrent(id)
+                    measure("target.refresh",modelStart,"窗口发生变化，重新定位",frame:frame)
+                    frame=try await observe(pid,id:id)
+                    history.append("上一个窗口的位置或大小发生变化，动作未派发。请重新定位。")
+                    continue
+                }
+            }
+            if let number=a.id,(visualOnly && row==nil) || !frame.ax.items.contains(where:{$0.id==number}) {
+                guard stale.retry() else {throw DiveError("当前控件编号已失效，请检查目标窗口。")}
+                measure("target.refresh",.init(),"控件编号不在当前窗口，未点击",frame:frame)
+                history.append("本轮未提供控件编号，刚才的 click_element 未执行。必须改用 click 并给出当前图上的 x、y 坐标。")
+                frame=try await observe(pid,id:id)
+                continue
+            }
+            let point=try a.target(in:frame)
+            if let linkArea,let point,!linkArea.contains(point) {throw DiveError("链接落点不在网页正文内，未点击。")}
+            if let site,!siteEntered,let search=simpleSearch {
+                var focused=false
+                let entered=latestInput==search.query
+                if let anchor=lastFieldPoint,site.includes(anchor),a.kind == .text || a.kind == .key {
+                    let state=await desktop.inspector.fieldState(frame,at:anchor,query:search.query,webPage:true)
+                    if state == .missing {
+                        let focusedEditable=["AXTextField","AXSearchField","AXComboBox","AXTextArea"].contains(frame.ax.focusedRole) &&
+                            (frame.ax.focusedFrame == nil || site.content.contains(frame.ax.focusedFrame!.center))
+                        if focusedEditable {
+                            focused = !entered || a.keys == ["RETURN"]
+                        }
+                    } else {
+                        focused=entered ? state == .correct:state == .empty
+                    }
+                }
+                if !site.allows(a,point:point,query:search.query,entered:entered,verifiedFocus:focused) {
+                    scopeMisses+=1
+                    measure("search.scope.skipped",.init(),"落点或输入焦点不符合站内搜索，未操作",frame:frame,target:point,route:"page")
+                    guard scopeMisses<=2 else {throw DiveError("未核实网页内搜索框，未切到地址栏。")}
+                    history.append("上个动作未执行。只允许点击网页正文内的搜索输入框或放大镜图标，请给出 click 坐标。若没有可用的站内搜索请 ask。")
+                    frame=try await observe(pid,id:id)
+                    continue
+                }
+                try await verifySite(site,after:frame,id:id,beforeInput:true,verifiedField:entered && focused)
+            }
+            if !practiceMode,let point {
+                onClearTarget?(point,frame.ax.items.first(where:{$0.id==a.id})?.frame)
+            }
+            if !practiceMode,!strictForRun,!guide,let query=pendingQuery,simpleSearch==query,latestInput.isEmpty,
+               let point,[.click,.clickElement].contains(a.kind),a.button != "right",
+               let editor=await desktop.inspector.visualEditor(at:point,frame:frame,webPage:site != nil) {
+                let bind=Timeline.Anchor()
+                let fresh=try await observe(pid,id:id)
+                guard frame.sameWindow(fresh),
+                      let live=await desktop.inspector.visualEditor(at:point,frame:fresh,webPage:site != nil),
+                      editor.sameEditor(live) else {throw DiveError("目标输入框已离开原位置，未写入。")}
+                try guardCurrent(id)
+                measure("search.bind",bind,"已核对同一窗口中的单行编辑框",frame:fresh,target:live.frame.center,route:"vision+AX")
+                let outcome=try await runSearch(query,first:fresh,id:id,visual:live,page:site)
+                frame=outcome.frame
+                history.append(contentsOf:outcome.notes)
+                if outcome.typed || outcome.submitted {stale.dispatched(a);rejected=0}
+                if outcome.typed {latestInput=query.query;pendingQuery=nil}
+                if outcome.submitted {
+                    if let done=try await submittedQuery(query.query,in:frame) {return done}
+                } else if !outcome.typed {pendingQuery=nil}
+                continue
+            }
+            if policy.uselessRepeat(a,in:frame) {
+                measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
+                rejected+=1
+                guard rejected<=2 else {throw DiveError("未找到有效控件，已跳过重复点击。")}
+                history.append("同一位置没有生效，已跳过。不要再点此处。请改用有效的 AX 控件或快捷键，例如搜索用 CMD+F。")
+                frame=try await observe(pid,id:id)
+                continue
+            }
+            var hit:AXItem?
+            if let point {
+                if practiceMode {hit=practice.hit(point,in:frame)}
+                else {hit=await desktop.hit(point,in:frame)}
+            }
+            try guardCurrent(id)
+            let item = frame.ax.items.first(where:{$0.id==a.id}) ?? hit
+            if !practiceMode,let point,let item {onClearTarget?(point,item.frame)}
+            if let point,[.click,.clickElement].contains(a.kind),
+               ClickRequest.invalidTarget(goal:actionGoal,ordinal:ordinal,point:point,bounds:frame.bounds,
+                    isWindowButton:item?.windowControl==true || hit?.windowControl==true) {
+                measure("input.skipped",.init(),"请求的是内容条目，已排除窗口按钮与顶栏",frame:frame,target:point)
+                guard rejected<2 else {throw DiveError("未定位到内容区里的指定条目。")}
+                rejected+=1
+                history.append("该位置是窗口按钮或顶栏，不是结果，未点击。请从内容区重新定位。")
+                frame=try await observe(pid,id:id)
+                continue
+            }
+            var destination:AppTarget?
+            if a.kind == .activate {
+                guard !practiceMode,let name=a.app else {throw DiveError("演练时不能打开真实应用。")}
+                destination=try catalog.resolve(name)
+                if destination?.id==frame.bundle {
+                    guard rejected<2 else {throw DiveError("已经在当前应用中，请指定要操作的内容。")}
+                    rejected+=1
+                    measure("input.skipped",.init(),"目标已经在前台，不重复激活",frame:frame)
+                    history.append("应用已经在前台，不要再激活它。请根据窗口完成后续操作，若只是要求打开请直接 done。")
+                    frame=try await observe(pid,id:id)
+                    continue
+                }
+            }
+            let label=item?.label ?? ""
+            let role=point == nil ? frame.ax.focusedRole : (item?.role ?? "")
+            let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && unverifiedTypedCommand
+            let context=LocalReview(action:a,bundle:frame.bundle,role:role,label:label,secure:frame.ax.secure,
+                        strict:strictForRun,expected_app:destination?.mentioned(in:goal) ?? false,
+                        explicit_text:a.text.map{goal.contains($0)} ?? false,
+                        unverified_terminal:unverifiedTerm)
+            let policyStart=Timeline.Anchor()
+            measure("safety.started",policyStart,"本机安全审查",frame:frame,target:point)
+            let local=try Core.review(context)
+            measure("safety.finished",policyStart,local.decision.rawValue+" · "+local.effectiveRisk.rawValue+" · "+local.reason,frame:frame,target:point)
+            measure("review",policyStart,local.decision.rawValue+" · "+local.reason,frame:frame,target:point)
+            guard local.decision != .block else {throw DiveError(local.reason)}
+            let sending = a.keys?.contains("RETURN")==true || a.keys == ["CMD","SHIFT","D"] ||
+                          ["发送","send","提交","发布","回复","submit","publish"].contains(where:label.lowercased().contains)
+            if sending && latestSubmission == "\(frame.pid)|\(latestInput)" {
+                throw DiveError("相同内容已有一次提交操作，请手动查看结果，未再次提交。")
+            }
+            let review = local.decision == .confirm && (strictForRun || local.effectiveRisk != .high || config.highRiskConfirm)
+            let description=a.evidence(in:frame)
+            if review {
+                if let point,!practiceMode {onHighlight?(point)}
+                var detail=description
+                if let text=a.text {detail="输入「\(text)」"}
+                if !label.isEmpty && a.id == nil {detail += " · \(label)"}
+                if (sending || a.kind == .click || a.kind == .clickElement) && !latestInput.isEmpty {
+                    detail += "\n上次输入「\(latestInput)」"
+                }
+                if a.kind == .activate {detail += "\n将把该应用的前台窗口交给当前模型。"}
+                let card=ReviewCard(title:sending ? (practiceMode ? "确认模拟发送" : "确认提交操作") : "确认下一步",
+                            detail:detail,reason:local.reason,app:frame.name+"  "+frame.ax.windowTitle,action:a,
+                            point:point.map{UnitPoint($0,in:frame.bounds)},picture:frame.picture.image,
+                            localOnly:practiceMode,risk:local.effectiveRisk)
+                let asked=Timeline.Anchor()
+                let ok=await approval(card)
+                try guardCurrent(id)
+                measure("confirm",asked,ok ? "用户允许":"取消",frame:frame,target:point)
+                guard ok else {finish(.stopped,"已取消，未执行待确认的动作。");return nil}
+                log("已确认本次操作",icon:"checkmark.shield")
+            }
+            phase = .checking
+            let plannedFrame=frame
+            if a.effect && !practiceMode {
+                var lightVerified=false
+                if !review && !strictForRun {
+                    let preMark=Timeline.Anchor()
+                    if (try? DesktopCapture.ensure(frame,point:point)) != nil {
+                        let focus=desktop.focusCheck(pid:pid)
+                        let focusOK = focus.readable && !focus.secure && (focus.title == nil || focus.title == frame.ax.windowTitle)
+                        let textFocusOK:Bool
+                        if a.kind == .key || a.kind == .text {
+                            let sameRole = focus.role == frame.ax.focusedRole
+                            let sameFocusFrame:Bool
+                            switch (frame.ax.focusedFrame, focus.frame) {
+                            case let (f1?, f2?): sameFocusFrame = f1.close(to:f2)
+                            case (nil, nil): sameFocusFrame = true
+                            default: sameFocusFrame = false
+                            }
+                            textFocusOK = sameRole && sameFocusFrame
+                        } else {
+                            textFocusOK = true
+                        }
+                        if focusOK && textFocusOK {
+                            if let point {
+                                let newHit=await desktop.hit(point,in:frame)
+                                try guardCurrent(id)
+                                if AXItem.sameHit(hit,newHit),
+                                   (a.id == nil || frame.ax.items.contains(where:{$0.id == a.id})) {
+                                    if hit != nil {
+                                        lightVerified=true
+                                    } else if let slotFrame=try? await observe(pid,id:id),
+                                              frame.sameWindow(slotFrame),
+                                              Core.change(frame.picture.sample,slotFrame.picture.sample) < 0.20 {
+                                        frame=slotFrame
+                                        lightVerified=true
+                                    }
+                                }
+                            } else if a.id == nil || frame.ax.items.contains(where:{$0.id == a.id}) {
+                                lightVerified=true
+                            }
+                        }
+                    }
+                    if lightVerified {
+                        measure("target.preflight",preMark,"轻量预检通过，跳过全量重采",frame:frame,target:point,route:"preflight.light")
+                    }
+                }
+                if !lightVerified {
+                    if review {try await Task.sleep(for:.milliseconds(145))}
+                    let mark=Timeline.Anchor()
+                    var check=try await observe(pid,id:id)
+                    try guardCurrent(id)
+                    let visual=a.isVisualTap && !strictForRun && !review
+                    if visual,frame.mismatch(check,for:a,afterReview:false) == .patch {
+                        // A hover preview or transient overlay can cover the
+                        // point for one frame. Only re-read, never replay input.
+                        try await Task.sleep(for:.milliseconds(95))
+                        check=try await observe(pid,id:id)
+                        try guardCurrent(id)
+                        if frame.matches(check,for:a,afterReview:false) {
+                            measure("target.recheck",mark,"落点已恢复，重新核实",frame:check,target:point,route:"patch")
+                        }
+                    }
+                    guard let rebound=frame.rebound(a,to:check,afterReview:review) else {
+                        let ratio=Core.change(frame.picture.sample,check.picture.sample)
+                        let cause=frame.mismatch(check,for:a,afterReview:review)?.rawValue ?? "target"
+                        measure("target.refresh",mark,"目标变化，本次未输入",frame:check,target:point,change:ratio,route:cause)
+                        if review {throw DiveError("等待确认时目标画面发生变化，确认已失效。")}
+                        guard stale.retry() else {throw DiveError("连续三次未能核实目标位置，未操作。")}
+                        frame=check
+                        history.append("执行前目标变化，本次未执行。按新画面重新定位，优先选稳定的文字或控件，避开动态预览。")
+                        log("画面已变化，重新观察",icon:"arrow.clockwise",ms:elapsed)
+                        continue
+                    }
+                    a=rebound
+                    if let point {
+                        let newHit=await desktop.hit(point,in:check)
+                        try guardCurrent(id)
+                        if !AXItem.sameHit(hit,newHit) {
+                            let cause="rebind "+AXItem.comparison(hit,newHit)
+                            var proven=false
+                            if visual,AXItem.linkAppearedOrDisappeared(hit,newHit,at:point),
+                               frame.stableLinkPoint(point,comparedTo:check) {
+                                let third=try await observe(pid,id:id)
+                                let finalHit=await desktop.hit(point,in:third)
+                                try guardCurrent(id)
+                                if frame.stableLinkPoint(point,comparedTo:third),
+                                   check.stableLinkPoint(point,comparedTo:third),
+                                   AXItem.sameHit(newHit,finalHit) || AXItem.sameHit(hit,finalHit) {
+                                    // Keep the known link for the last preflight.
+                                    // A different link at that point is never accepted.
+                                    hit=hit ?? newHit
+                                    check=third
+                                    proven=true
+                                    measure("target.recheck",mark,"三帧落点一致，按可见位置操作",frame:check,target:point,route:"pixel "+cause)
+                                }
+                            }
+                            if !proven {
+                                measure("target.refresh",mark,"目标控件变动，重新观察，尚未点击",frame:check,target:point,route:cause)
+                                guard !review,stale.retry() else {throw TargetMoved.beforeDispatch}
+                                frame=check
+                                history.append("控件变化，动作未派发。请按新画面重新定位。")
+                                continue
+                            }
+                        }
+                    }
+                    frame=check
+                }
+            }
+            try guardCurrent(id)
+            try fence.consume(for:stepKey,action:a)
+            phase = .executing
+            let previousPolicy=policy
+            try policy.before(a,in:frame)
+            if a.kind == .search,!practiceMode,let query=a.text {
+                let key="\(pid)/\(query.trimmed.lowercased())"
+                if !attemptedSearches.insert(key).inserted {
+                    history.append("该查询已经尝试过，不要重复搜索。请重新检查当前画面或改用实际可见的控件。")
+                    measure("search.skipped",.init(),"已尝试相同搜索，不再提交",frame:frame)
+                    frame=try await observe(pid,id:id)
+                    continue
+                }
+                let search=try await runSearch(SearchCommand(query:query.trimmed),first:frame,id:id)
+                try guardCurrent(id)
+                frame=search.frame
+                history.append(contentsOf:search.notes)
+                if search.typed || search.submitted {stale.dispatched(a);rejected=0}
+                if search.typed {latestInput=query.trimmed}
+                pendingQuery=search.submitted || search.typed || strictForRun || guide ? nil : SearchCommand(query:query.trimmed)
+                if search.submitted,simpleSearch?.query==query.trimmed {searchDidSubmit(query.trimmed)}
+                if search.submitted {log("已经提交搜索",detail:frame.name,icon:a.symbol,ms:elapsed)}
+                continue
+            }
+            var dispatchStart=Timeline.Anchor()
+            var feedback=""
+            if a.kind == .wait {
+                try await Task.sleep(for:.milliseconds(max(80,a.ms ?? 300)))
+                feedback="已等待"
+            } else if a.kind == .inspect {
+                feedback=hit.map{"\($0.role) \($0.label)"} ?? "未找到可访问控件"
+            } else if practiceMode {
+                try practice.perform(a,in:frame)
+                feedback="仅在模拟窗口中执行"
+            } else if let destination {
+                pendingQuery=nil
+                lastFieldPoint=nil
+                try DesktopCapture.ensure(frame)
+                phase = .opening
+                pid=try await catalog.activate(destination)
+                try guardCurrent(id)
+                currentTarget=destination
+                currentApp=destination.name
+                try await requestControls(pid,id:id)
+                feedback="已切换到 \(destination.name)"
+                if singleClick {
+                    fence.finish(for:stepKey)
+                    measure("input.activate",dispatchStart,feedback,frame:frame,route:"NSWorkspace")
+                    log(a.desc,detail:destination.name,icon:a.symbol,ms:elapsed)
+                    return "已切换到 \(destination.name)。"
+                }
+            } else {
+                let executor=makeExecutor()
+                if let point, a.kind != .move {try await glide(to:point,frame:frame,id:id,executor:executor)}
+                try guardCurrent(id)
+                dispatchStart = .init()
+                let yieldsEscape = a.kind == .key && (a.keys?.contains("ESC") == true)
+                var escRestored = false
+                if yieldsEscape {
+                    escapeStopYielded = true
+                    syncEscapeStop()
+                }
+                defer {
+                    if yieldsEscape && !escRestored {
+                        escapeStopYielded = false
+                        syncEscapeStop()
+                    }
+                }
+                do {
+                    let observed=frame,started=dispatchStart
+                    let allowVisual=a.isVisualTap && !review && !strictForRun
+                    let clickByPoint=allowVisual && (ocrPoint != nil || ordinal || episode != nil || linkArea != nil || hit?.role=="AXLink" ||
+                        (site != nil && !siteEntered))
+                    feedback=try await executor.perform(a,frame:frame,hit:hit,preferAX:!clickByPoint,currentCursor:cursorPosition,verifyLink:{ [weak self] in
+                        guard allowVisual,let self,let point,self.attempt==id,
+                              plannedFrame.stableLinkPoint(point,comparedTo:observed) else {return false}
+                        let now=try await self.observe(observed.pid,id:id)
+                        try self.guardCurrent(id)
+                        return observed.stableLinkPoint(point,comparedTo:now) &&
+                            plannedFrame.stableLinkPoint(point,comparedTo:now)
+                    },reportRecheck:{ [weak self] detail in
+                        guard let self,self.attempt==id else {return}
+                        let result=detail.hasPrefix("pixel ") ? "链接层变化，三帧局部画面一致，使用可见坐标":"已重新核对同一位置，尚未点击"
+                        self.measure("target.recheck",started,result,frame:observed,target:point,route:detail)
+                    },onGlide:onGlide) { [weak self] p in
+                        guard let self,self.attempt==id else {return}
+                        self.cursorPosition=p
+                        if self.prefs.showIndicator || self.isVoiceResident {self.onHighlight?(p)}
+                    }
+                    if a.effect { desktop.markActionCompleted() }
+                    if yieldsEscape {
+                        try? await Task.sleep(for:.milliseconds(45))
+                        escapeStopYielded = false
+                        escRestored = true
+                        syncEscapeStop()
+                    }
+                } catch let moved as TargetMoved {
+                    // This error is thrown only before the first event is posted.
+                    try guardCurrent(id)
+                    measure("target.refresh",dispatchStart,"控件重新布局，尚未点击",frame:frame,target:point,route:moved.diagnostic)
+                    guard !review,stale.retry() else {throw moved}
+                    policy=previousPolicy
+                    frame=try await observe(pid,id:id)
+                    history.append("控件重新布局，刚才并未点击。请重新定位。")
+                    continue
+                } catch {
+                    if id==attempt {
+                        let route=(error as? PointerObstruction)?.diagnostic ?? ""
+                        measure("input."+a.kind.rawValue+".failed",dispatchStart,error.localizedDescription.redacted.compact,frame:frame,target:point,route:route)
+                    }
+                    throw error
+                }
+                try guardCurrent(id)
+                if let point,(prefs.showIndicator || isVoiceResident) {onHighlight?(point);onPulse?()}
+            }
+            try guardCurrent(id)
+            fence.finish(for:stepKey)
+            measure("input."+a.kind.rawValue,dispatchStart,a.kind == .inspect ? "只读检查":feedback,frame:frame,target:point,
+                    from:point,to:a.to?.global(in:frame.bounds) ?? point,route:practiceMode ? "practice" :
+                        (feedback.hasPrefix("已调用控件") ? "AXPress":feedback.hasPrefix("已定位输入框") ? "AXFocus":(prefs.privatePointer && point != nil ? "system.restore":"system")))
+            stale.dispatched(a)
+            if a.effect {rejected=0}
+            if a.kind == .text {
+                unverifiedTypedCommand = !(a.text.map { goal.contains($0) } ?? false)
+            } else if a.kind == .key && (a.keys?.contains("RETURN") == true) {
+                unverifiedTypedCommand = false
+            }
+            if let text=a.text {latestInput=text}
+            if sending {latestSubmission="\(frame.pid)|\(latestInput)"}
+            let previous=frame
+            let verifyStart=Timeline.Anchor()
+            if a.effect {try await Task.sleep(for:.milliseconds(prefs.settle))}
+            try guardCurrent(id)
+            phase = .observing
+            frame=try await observe(pid,id:id)
+            if !practiceMode, frame.pid > 0, frame.pid != pid {
+                pid = frame.pid
+                if let matched = apps.first(where: { $0.id == frame.bundle }) {
+                    currentTarget = matched
+                }
+                currentApp = frame.name
+            }
+            let changed:Bool
+            do {changed=try policy.observed(previous,frame,action:a)}
+            catch {
+                measure("verify.failed",verifyStart,error.localizedDescription.redacted.compact,frame:frame,target:point,
+                        change:Core.change(previous.picture.sample,frame.picture.sample))
+                throw error
+            }
+            let outcome=changed ? "窗口或焦点有变化" : "暂未检测到变化"
+            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:Core.change(previous.picture.sample,frame.picture.sample))
+            history.append("\(previous.name) / \(description) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
+            if a.kind == .wait && !changed {
+                history.append("已等待过且画面已加载静止，禁止再次返回 wait；请直接在当前画面点击可见目标，若画面确实无匹配项或被拦截请立即返回 ask。")
+            }
+            log(a.desc,detail:"\(previous.name) · \(a.kind == .inspect ? feedback : outcome)",icon:a.symbol,ms:elapsed)
+            if playOnce,a.effect {
+                playbackIssued=true
+                for delay in [0,260,480] {
+                    if delay>0 {
+                        try await Task.sleep(for:.milliseconds(delay))
+                        try guardCurrent(id)
+                        frame=try await observe(pid,id:id)
+                    }
+                    if media == .pause,let point,
+                       previous.ax.items.contains(where:{MediaIntent.action($0.label) == .pause && $0.frame.contains(point)}),
+                       frame.ax.items.contains(where:{MediaIntent.action($0.label) == .resume && $0.frame.contains(point)}) {
+                        measure("verify.pause",verifyStart,"暂停控件已切换为播放",frame:frame,target:point,route:"AX")
+                        return "已暂停，控件已变为播放。"
+                    }
+                    if media != .pause,PlaybackIntent.confirmed(from:previous.ax.items,to:frame.ax.items,at:point) {
+                        measure("verify.play",verifyStart,"播放控件已切换为暂停",frame:frame,target:point,route:"AX")
+                        return "已执行一次，播放控件已变为暂停。"
+                    }
+                }
+                history.append(media == .pause ? "已请求一次暂停。只核对播放按钮、暂停状态。确认才 done，否则 ask，不可再操作。":"已派发一次播放。只核对暂停按钮、正在播放文字或进度变化，确认成功才 done，否则 ask，勿再触发任何操作。")
+                continue
+            }
+            if singleClick && [.click,.clickElement].contains(a.kind) {
+                if linkArea != nil {return "已点击一次，等待核对网页。"}
+                if changed {return "已点击一次，检测到界面或焦点变化。"}
+                finish(.question,"已点击一次，未检测到明显变化。")
+                return nil
+            }
+            if let search=simpleSearch,sending && latestInput==search.query {
+                if let done=try await submittedQuery(search.query,in:frame) {return done}
+                if searchSubmitted {history.append("用户只要求搜索。已提交一次，现在只核对结果。请返回 done、wait 或 ask。")}
+            }
+            if !practiceMode,!strictForRun,!guide,let query=pendingQuery,
+               previous.pid==frame.pid,previous.windowID==frame.windowID {
+                if [.click,.clickElement].contains(a.kind),let point {
+                    lastFieldPoint=point
+                }
+                if sending {pendingQuery=nil;lastFieldPoint=nil}
+                else if let position=lastFieldPoint,
+                   [.click,.clickElement,.text].contains(a.kind),
+                   a.kind != .text || a.text?.trimmed==query.query {
+                    let result=try await fillVisibleQuery(query,at:position,frame:frame,id:id,
+                                                          beforeClick:a.kind == .text ? nil:previous,page:site)
+                    if let result {
+                        frame=result.frame
+                        latestInput=query.query
+                        pendingQuery=nil
+                        if let site,!siteEntered {
+                            frame=try await submitPageQuery(query,receipt:result,site:site,id:id)
+                            latestSubmission="\(frame.pid)|\(latestInput)"
+                            if let done=try await submittedQuery(query.query,in:frame) {return done}
+                        } else {
+                            history.append("你点击的单行输入框已写入本次搜索词，本机已读回并逐字核对。不要再点击输入框或重复输入。请看图确认是搜索框，若尚未搜索就用 RETURN 一次。")
+                        }
+                    } else if a.kind != .text {
+                        history.append("刚才已经点击过搜索区域，不要反复点击。请核对图中输入焦点，若搜索框已聚焦，下一步只用 text 输入目标词，不要在消息框输入。")
+                    }
+                }
+            }
+        }
+        throw DiveError("已到单次任务的步数上限，请检查当前结果。")
+    }
+}
+
+extension Session {
+    /// Return can open a new tab which temporarily exposes no AXURL, even
+    /// though the input was accepted. Poll with fresh frames, never repost.
+    private func awaitPageResult(_ site:BrowserSurface,query:String,first:Observation,id:UUID,
+                                 needsAction:Bool) async throws -> (Observation,Bool) {
+        let mark=Timeline.Anchor()
+        var frame=first
+        var readyCount=0
+        for delay in [0,125,225,360,540,725,950,1200,1500] {
+            if delay>0 {
+                try await Task.sleep(for:.milliseconds(delay))
+                frame=try await observe(first.pid,id:id)
+            }
+            try guardCurrent(id)
+            let surface=await desktop.inspector.browserSurface(frame)
+            try guardCurrent(id)
+            try DesktopCapture.ensure(frame)
+            let status=site.check(surface,beforeInput:false)
+            if status == .differentSite {
+                measure("verify.result.changed",mark,"已离开原站点，未继续操作",frame:frame,route:"site")
+                throw DiveError("搜索已提交，结果页不在原网站。")
+            }
+            let hostTemporarilyMissing = !surface.blank && !surface.content.isEmpty && status == .incomplete && surface.host == nil
+            guard (status == .ready || hostTemporarilyMissing),!surface.content.isEmpty else {readyCount=0;continue}
+            readyCount+=1
+            let changed=surface.document != site.document || (surface.title != nil && surface.title != site.title)
+            let title=changed ? await desktop.inspector.windowTitleMatches(frame,query:query):false
+            let explicit=title ? false:await desktop.inspector.explicitResult(frame,query:query)
+            try guardCurrent(id)
+            if title || explicit {
+                try DesktopCapture.ensure(frame)
+                measure("verify.result",mark,"已核实原网站和结果页搜索词",frame:frame,route:title ? "page.title":"page.AX")
+                if needsAction || !backlog.isEmpty {
+                    for settleDelay in [320, 420, 480] {
+                        let prevSample = frame.picture.sample
+                        try await Task.sleep(for: .milliseconds(settleDelay))
+                        let nextFrame = try await observe(first.pid, id: id)
+                        let diff = Core.change(prevSample, nextFrame.picture.sample)
+                        frame = nextFrame
+                        if diff < 0.025 { break }
+                    }
+                }
+                return (frame,true)
+            }
+            // A single-page search may never change its document. In this
+            // case a visual read-only check is still required before a click.
+            if readyCount>=4 && !needsAction {break}
+        }
+        guard readyCount>0 else {
+            measure("verify.result.missing",mark,"结果页仍未就绪，没有重复提交",frame:frame,route:"page")
+            throw DiveError("已提交一次，暂时无法核实结果页。")
+        }
+        measure("verify.result",mark,"同一站点，改由画面核实搜索结果",frame:frame,route:"page.visual")
+        return (frame,false)
+    }
+
+    private func verifySite(_ site:BrowserSurface,after frame:Observation,id:UUID,
+                            beforeInput:Bool=false,verifiedField:Bool=false) async throws {
+        let mark=Timeline.Anchor()
+        var status=BrowserSurface.Status.incomplete
+        for delay in [0,80,160] {
+            if delay>0 {try await Task.sleep(for:.milliseconds(delay))}
+            try guardCurrent(id)
+            let now=await desktop.inspector.browserSurface(frame)
+            try guardCurrent(id)
+            try DesktopCapture.ensure(frame)
+            status=site.check(now,beforeInput:beforeInput,verifiedField:verifiedField)
+            if status == .ready {
+                if delay>0 {measure("search.scope.recheck",mark,"重新读到原网页",frame:frame,route:"page")}
+                return
+            }
+            if status == .differentSite || status == .differentPage {break}
+        }
+        measure("search.scope.changed",mark,"无法确认原网页，未继续输入",frame:frame,route:status.rawValue)
+        if status == .differentSite {throw DiveError("当前网站已变化，站内搜索未核实。")}
+        if status == .incomplete {throw DiveError("暂时无法读到原网页，未继续输入。")}
+        throw DiveError("网页或搜索位置已经变化，未继续输入。")
+    }
+    private func openWebsite(_ name:String,in target:AppTarget,frame:Observation,id:UUID) async throws -> Observation? {
+        let anchor=Timeline.Anchor()
+        let before=await desktop.inspector.browserSurface(frame)
+        try guardCurrent(id)
+        if BrowserTask.matchesPage(name,title:frame.ax.windowTitle,host:before.host),!before.blank {
+            measure("verify.website",anchor,"当前网页已与目标一致",frame:frame,route:"page")
+            return frame
+        }
+        let alreadySearchedOnTab = !before.blank &&
+            ((spokenSearch?.window == frame.windowID && spokenSearch?.query.localizedCaseInsensitiveCompare(name) == .orderedSame) ||
+             frame.ax.windowTitle.localizedCaseInsensitiveContains(name))
+        let web:(frame:Observation,submitted:Bool)
+        if alreadySearchedOnTab {
+            try await requestControls(frame.pid,id:id)
+            var settled=frame
+            for delay in [160,260] {
+                let surface=await desktop.inspector.browserSurface(settled)
+                try guardCurrent(id)
+                if !surface.blank,!surface.content.isEmpty,settled.ax.focusedRole == "AXWebArea" {break}
+                try await Task.sleep(for:.milliseconds(delay))
+                settled=try await observe(frame.pid,id:id)
+            }
+            web=(settled,true)
+        } else {
+            guard let searched=try await searchBrowser(SearchCommand(query:name),first:frame,id:id,continueAfter:true) else {return nil}
+            guard searched.submitted else {throw DiveError("未核实网站搜索结果，未打开网页。")}
+            web=searched
+        }
+        let results=await desktop.inspector.browserSurface(web.frame)
+        try guardCurrent(id)
+        guard !results.content.isEmpty else {throw DiveError("未识别搜索结果正文，未点击。")}
+        let goal="只单击一次网页搜索结果中的「\(name)」官方网站主链接，不点广告、下载、扩展或相似名称。无法确认就 ask。"
+        guard try await performGoal(goal,id:id,target:target,linkArea:results.content) != nil else {return nil}
+        let verify=Timeline.Anchor()
+        for delay in [120,250,420,670,910,1200] {
+            try await Task.sleep(for:.milliseconds(delay))
+            let after=try await observe(frame.pid,id:id)
+            let now=await desktop.inspector.browserSurface(after)
+            try guardCurrent(id)
+            guard !now.blank,!now.content.isEmpty,web.frame.ax.windowTitle != after.ax.windowTitle,
+                  results.host==nil || (now.host != nil && !BrowserSurface.sameSite(results.host,now.host)),
+                  BrowserTask.matchesPage(name,title:after.ax.windowTitle,host:now.host) else {continue}
+            measure("verify.website",verify,"已离开搜索结果并核对目标网页",frame:after,route:"page")
+            return after
+        }
+        throw DiveError("未核实目标网站已打开，未在其他页面搜索。")
+    }
+    private func checkedResult(_ query:String,frame:Observation,id:UUID) async throws -> Bool {
+        let check=Timeline.Anchor()
+        let native=await desktop.inspector.explicitResult(frame,query:query)
+        try guardCurrent(id)
+        try DesktopCapture.ensure(frame)
+        measure("verify.result",check,native ? "已核对结果说明及搜索词":"未见明确的结果说明，转交画面核对",frame:frame,
+                route:"AX")
+        return native
+    }
+    private func requestControls(_ pid:pid_t,id:UUID) async throws {
+        let start=Timeline.Anchor()
+        if await desktop.inspector.requestControlTree(pid:pid) {
+            try guardCurrent(id)
+            measure("ax.request",start,"已请求目标进程提供网页控件",route:"AXManualAccessibility")
+            try await Task.sleep(for:.milliseconds(85))
+        }
+        try guardCurrent(id)
+    }
+    /// The local path never transmits existing tabs to a provider. A fallback
+    /// observation is returned only for a verified blank tab, before typing.
+    private func searchBrowser(_ command:SearchCommand,first:Observation,id:UUID,continueAfter:Bool) async throws -> (frame:Observation,submitted:Bool)? {
+        let query=command.query
+        var frame=first
+        let ax=desktop.inspector
+        let executor=makeExecutor()
+        step+=1
+        phase = .executing
+        func shortcut(_ key:String,_ label:String) async throws {
+            try guardCurrent(id)
+            let anchor=Timeline.Anchor()
+            let keys=key=="RETURN" ? [key]:["CMD",key]
+            do {
+                _=try await executor.perform(Action(kind:.key,keys:keys),frame:frame,hit:nil)
+                desktop.markActionCompleted()
+            } catch {
+                if attempt==id {measure("input.key.failed",anchor,label+"失败 · "+error.localizedDescription.redacted,frame:frame,route:"system")}
+                throw error
+            }
+            try guardCurrent(id)
+            measure(key=="RETURN" ? "input.search.submit":"input.key",anchor,label,frame:frame,route:"system."+keys.joined(separator:"+"))
+        }
+        let locate=Timeline.Anchor()
+        var afterShortcut=false
+        var location=await ax.locationState(frame,query:query,afterShortcut:false)
+        if !BrowserSearch.blankTitle(frame.ax.windowTitle) || location?.1 != .empty {
+            try await shortcut("T","已请求新标签页")
+            try await Task.sleep(for:.milliseconds(235))
+            frame=try await observe(first.pid,id:id)
+            location=await ax.locationState(frame,query:query,afterShortcut:false)
+            if location?.1 != .empty {
+                try await shortcut("L","已请求定位地址栏")
+                afterShortcut=true
+                try await Task.sleep(for:.milliseconds(110))
+                frame=try await observe(first.pid,id:id)
+                location=await ax.locationState(frame,query:query,afterShortcut:true)
+            }
+        }
+        try guardCurrent(id)
+        guard let (control,state)=location,state == .empty else {
+            measure("search.locate",locate,"未读到空白地址栏",frame:frame,route:"AX")
+            guard BrowserSearch.blankTitle(frame.ax.windowTitle),location==nil else {
+                throw DiveError("无法核实空白地址栏，已保留原内容。")
+            }
+            return (frame,false)
+        }
+        let point=control.frame.center
+        measure("search.locate",locate,"已定位空白地址栏",frame:frame,target:point,route:"AX")
+        onClearTarget?(point,control.frame)
+        try await glide(to:point,frame:frame,id:id,executor:executor)
+        try guardCurrent(id)
+        let writing=Timeline.Anchor()
+        guard await ax.locationState(frame,query:query,afterShortcut:afterShortcut,matching:control)?.1 == .empty else {
+            throw DiveError("地址栏焦点或文字已改变，未输入搜索词。")
+        }
+        try guardCurrent(id)
+        _=try await executor.perform(Action(kind:.text,text:query),frame:frame,hit:nil)
+        desktop.markActionCompleted()
+        try guardCurrent(id)
+        measure("input.search",writing,"向地址栏输入 \(query.count) 字",frame:frame,target:point,route:"system.text")
+        let checking=Timeline.Anchor()
+        let editingWindow=frame.windowID
+        var stateAfterTyping=AXInspector.FieldState.missing
+        for delay in [45,85,150,200] {
+            try await Task.sleep(for:.milliseconds(delay))
+            try guardCurrent(id)
+            if delay==150 {
+                try DesktopCapture.ensure(frame)
+                frame=try await observe(first.pid,id:id)
+                guard frame.windowID==editingWindow else {throw WindowTransition.changing}
+            }
+            stateAfterTyping=await ax.readBack(control,frame:frame,query:query)
+            if stateAfterTyping == .missing,
+               let located=await ax.locationState(frame,query:query,afterShortcut:afterShortcut,matching:control) {
+                stateAfterTyping=located.1
+            }
+            if stateAfterTyping == .correct {break}
+        }
+        var evidence="AX"
+        if stateAfterTyping == .missing,["AXTextField","AXComboBox","AXSearchField"].contains(frame.ax.focusedRole),
+           let field=frame.ax.focusedFrame,control.overlapsEditor(.init(frame:field,tag:0)),
+           await VisualSearch.contains(query,near:CGPoint(x:field.minX+30,y:field.midY),in:frame) {
+            let fresh=try await observe(first.pid,id:id)
+            let left=CGPoint(x:field.minX+30,y:field.midY)
+            guard frame.matches(fresh,for:Action(kind:.key,keys:["RETURN"]),afterReview:false),
+                  Picture.samePatch(frame.picture.patch(left,in:frame.bounds),fresh.picture.patch(left,in:fresh.bounds),strict:false)
+            else {throw WindowTransition.changing}
+            frame=fresh
+            stateAfterTyping = .correct
+            evidence="AXFocus+Vision"
+        }
+        guard stateAfterTyping == .correct else {
+            measure("verify.search.failed",checking,"地址栏未核实 · \(stateAfterTyping)",frame:frame,target:point,route:"AX")
+            throw DiveError("地址栏中的文字未能核实，未提交。")
+        }
+        measure("verify.search",checking,"地址栏焦点与搜索词均一致",frame:frame,target:point,route:evidence)
+        try await shortcut("RETURN","向浏览器提交一次搜索")
+        log("已提交搜索",detail:frame.name,icon:"magnifyingglass")
+        phase = .observing
+        let result=Timeline.Anchor()
+        for delay in [260,350,585,900,1300] {
+            try await Task.sleep(for:.milliseconds(delay))
+            frame=try await observe(first.pid,id:id)
+            let knownTitle=BrowserSearch.resultTitle(frame.ax.windowTitle,contains:query)
+            let titleMatched=knownTitle ? true:await ax.windowTitleMatches(frame,query:query)
+            if titleMatched {
+                measure("verify.result",result,"新页面标题包含完整搜索词",frame:frame,route:"AXTitle")
+                log("已核对结果页标题",detail:frame.name,icon:"checkmark")
+                if continueAfter {
+                    try await Task.sleep(for:.milliseconds(310))
+                    return (try await observe(first.pid,id:id),true)
+                }
+                return (frame,true)
+            }
+        }
+        measure("verify.result",result,"已提交，未能核实结果页标题",frame:frame,route:"AXTitle")
+        finish(.question,"已提交一次搜索，暂未核实结果页，请查看浏览器。")
+        return nil
+    }
+    private struct SearchReadback {
+        let frame:Observation
+        let point:CGPoint
+        let visual:Bool
+    }
+    /// A page without a focused AX child can still draw a real insertion
+    /// caret. Use only successive frames after an explicit in-page click.
+    private func pageCaret(_ frame:Observation,at point:CGPoint,site:BrowserSurface,id:UUID) async throws -> CGPoint? {
+        guard PageCaret.eligible(frame,at:point,page:site) else {return nil}
+        let start=Timeline.Anchor()
+        var baseline=frame
+        for delay in [65,150,155,175] {
+            try await Task.sleep(for:.milliseconds(delay))
+            let next=try await observe(frame.pid,id:id)
+            try guardCurrent(id)
+            guard frame.matches(next,for:Action(kind:.text),afterReview:false) else {break}
+            // Suggestion popovers may still be animating in the first
+            // post-click image. Also compare successive settled samples.
+            if let caret=PageCaret.locate(in:baseline,and:next,near:point,page:site) ??
+                         PageCaret.locate(in:frame,and:next,near:point,page:site) {
+                measure("search.focus",start,"检测到正文内闪动的插入光标",frame:next,target:caret,route:"vision.caret")
+                return caret
+            }
+            baseline=next
+        }
+        measure("search.focus.missing",start,"未检测到网页输入焦点",frame:frame,target:point,route:"vision.caret")
+        return nil
+    }
+
+    private func submitPageQuery(_ command:SearchCommand,receipt:SearchReadback,site:BrowserSurface,id:UUID) async throws -> Observation {
+        let mark=Timeline.Anchor(),point=receipt.point
+        let live=try await observe(receipt.frame.pid,id:id)
+        guard site.includes(point),receipt.frame.sameWindow(live),
+              receipt.frame.ax.focusedRole==live.ax.focusedRole else {throw DiveError("搜索焦点已变，未提交。")}
+        try await verifySite(site,after:live,id:id,beforeInput:true,verifiedField:true)
+        let state=await desktop.inspector.fieldState(live,at:point,query:command.query,webPage:true)
+        try guardCurrent(id)
+        if state != .correct {
+            guard state == .missing,receipt.visual,PageCaret.eligible(live,at:point,page:site),
+                  receipt.frame.matches(live,for:Action(kind:.key,keys:["RETURN"]),afterReview:false),
+                  await VisualSearch.contains(command.query,near:point,in:live,inside:site.content)
+            else {throw DiveError("原搜索框的文字或焦点已变，未提交。")}
+        }
+        try guardCurrent(id)
+        let executor=makeExecutor()
+        _=try await executor.perform(Action(kind:.key,keys:["RETURN"]),frame:live,hit:nil)
+        desktop.markActionCompleted()
+        try guardCurrent(id)
+        measure("input.search.submit",mark,"已在原网页提交一次搜索",frame:live,target:point,
+                route:state == .correct ? "AX+system.RETURN":"vision+system.RETURN")
+        try await Task.sleep(for:.milliseconds(365))
+        return try await observe(live.pid,id:id)
+    }
+
+    /// A visual click can reveal a previously inaccessible web text field.
+    /// Never replace an existing draft or submit an unlabelled field blindly.
+    private func fillVisibleQuery(_ command:SearchCommand,at point:CGPoint,frame:Observation,id:UUID,
+                                  beforeClick:Observation?=nil,menuFocus:Bool=false,
+                                  page:BrowserSurface?=nil) async throws -> SearchReadback? {
+        let ax=desktop.inspector
+        let query=command.query
+        let inWeb=page != nil
+        let stage=Timeline.Anchor()
+        let state=await ax.fieldState(frame,at:point,query:query,webPage:inWeb)
+        try guardCurrent(id)
+        if let page {
+            guard page.includes(point) else {return nil}
+            try await verifySite(page,after:frame,id:id,beforeInput:true,verifiedField:state == .correct)
+            measure("search.field",stage,"网页搜索框焦点检查",frame:frame,target:point,route:"AX."+String(describing:state))
+        }
+        if state == .missing,let previous=beforeClick {
+            var focus=await VisualSearch.activatedPrompt(before:previous,after:frame,at:menuFocus ? nil:point)
+            let prompt=focus != nil
+            if focus==nil,let page,previous.sameWindow(frame),BrowserSearch.plainQuery(query) {
+                focus=try await pageCaret(frame,at:point,site:page,id:id)
+            }
+            guard let center=focus,page?.includes(center) != false else {return nil}
+            try guardCurrent(id)
+            let executor=makeExecutor()
+            let check=try await observe(frame.pid,id:id)
+            guard frame.matches(check,for:Action(kind:.text,text:query),afterReview:false),
+                  Picture.samePatch(frame.picture.patch(center,in:frame.bounds),
+                                    check.picture.patch(center,in:check.bounds),strict:false)
+            else {return nil}
+            if let page {
+                try await verifySite(page,after:check,id:id,beforeInput:true)
+                guard PageCaret.eligible(check,at:center,page:page) else {return nil}
+                let liveState=await ax.fieldState(check,at:center,query:query,webPage:true)
+                guard liveState == .empty || liveState == .missing else {return nil}
+            }
+            try guardCurrent(id)
+            _=try await executor.perform(Action(kind:.text,text:query),frame:check,hit:nil)
+            desktop.markActionCompleted()
+            try guardCurrent(id)
+            measure("input.search",stage,"已向可见输入位置写入 \(query.count) 字",frame:check,target:center,route:prompt ? "prompt+system.text":"caret+system.text")
+            try await Task.sleep(for:.milliseconds(175))
+            let newFrame=try await observe(frame.pid,id:id)
+            let verify=Timeline.Anchor()
+            guard check.sameWindow(newFrame),await VisualSearch.contains(query,near:center,in:newFrame,inside:page?.content) else {
+                measure("verify.search.failed",verify,"未能在原位置读回搜索词，不重复输入",frame:newFrame,target:center,route:"Vision")
+                throw DiveError("已尝试输入，未核实搜索框内容。")
+            }
+            try guardCurrent(id)
+            measure("verify.search",verify,"已从输入位置读回目标词",frame:newFrame,target:center,route:"Vision")
+            return SearchReadback(frame:newFrame,point:center,visual:true)
+        }
+        guard state == .empty || state == .correct else {return nil}
+        if state == .empty {
+            guard beforeClick != nil else {return nil}
+            let executor=makeExecutor()
+            guard await ax.fieldState(frame,at:point,query:query,webPage:inWeb) == .empty else {return nil}
+            _=try await executor.perform(Action(kind:.text,text:query),frame:frame,hit:nil)
+            desktop.markActionCompleted()
+            try guardCurrent(id)
+            measure("input.search",stage,"写入已聚焦的空白单行框，共 \(query.count) 字",frame:frame,target:point,route:"system.text")
+        }
+        let verify=Timeline.Anchor()
+        for delay in [45,95,165] {
+            try await Task.sleep(for:.milliseconds(delay))
+            try guardCurrent(id)
+            if await ax.fieldState(frame,at:point,query:query,webPage:inWeb) == .correct {
+                try guardCurrent(id)
+                try DesktopCapture.ensure(frame)
+                measure("verify.search",verify,"已读回文字，等待画面核对搜索框",frame:frame,target:point,route:"AXValue")
+                log("已核对输入内容",detail:frame.name,icon:"magnifyingglass")
+                return SearchReadback(frame:try await observe(frame.pid,id:id),point:point,visual:false)
+            }
+        }
+        measure("verify.search.failed",verify,"未证实输入结果，重新观察",frame:frame,target:point)
+        if state == .empty {throw DiveError("搜索词未能核实，不重复输入。")}
+        return nil
+    }
+    /// Search fields expose their identity even if a toolbar or a pass-through
+    /// window covers the click point. Validate the focused app, window and
+    /// control again before every change. No global mouse or clipboard fallback.
+    private func runSearch(_ command:SearchCommand,first:Observation,id:UUID,visual:AddressedControl?=nil,page:BrowserSurface?=nil) async throws -> (frame:Observation,notes:[String],submitted:Bool,typed:Bool) {
+        let ax=desktop.inspector
+        var frame=first
+        let pid=frame.pid
+        let executor=makeExecutor()
+        var notes=[String]()
+        var changedField=false
+        var stage="search.locate"
+        var mark=Timeline.Anchor()
+        var point:CGPoint?
+        func begin(_ name:String) {
+            stage=name
+            mark = .init()
+        }
+        func record(_ text:String,_ route:String="AX") {
+            measure(stage,mark,text,frame:frame,target:point,route:route)
+        }
+        func fresh(_ ms:Int) async throws -> Observation {
+            try await Task.sleep(for:.milliseconds(ms))
+            try guardCurrent(id)
+            phase = .observing
+            return try await observe(pid,id:id)
+        }
+        do {
+            if step==0 {step=1}
+            phase = .checking
+            var address=visual
+            if address==nil {address=await ax.locateSearch(frame,inside:page?.content)}
+            if let page {
+                if let field=address,!page.includes(field.frame.center) {address=nil}
+                address?.pageBounds=page.content
+            }
+            try guardCurrent(id)
+            if page==nil,address==nil,let entry=await ax.searchEntry(frame) {
+                try guardCurrent(id)
+                point=entry.frame.center
+                record("搜索入口折叠在导航栏中")
+                phase = .executing
+                try await glide(to:entry.frame.center,frame:frame,id:id,executor:executor)
+                begin("input.search.open")
+                if let route=try await ax.revealSearch(entry,frame:frame) {
+                    desktop.markActionCompleted()
+                    try guardCurrent(id)
+                    if prefs.showIndicator {onPulse?()}
+                    record("已请求展开搜索入口",route)
+                    begin("search.locate")
+                    for delay in [120,210,365] {
+                        frame=try await fresh(delay)
+                        address=await ax.locateSearch(frame)
+                        if address != nil {break}
+                    }
+                    try guardCurrent(id)
+                    if address==nil {notes.append("已选择搜索入口，请检查当前输入框，不要重复点击侧栏。")}
+                } else {
+                    record("入口不支持选择，转交视觉定位")
+                    begin("search.locate")
+                }
+                point=nil
+            }
+            if page==nil,address==nil,notes.isEmpty,!frame.ax.items.contains(where:{["AXTextField","AXSearchField","AXComboBox"].contains($0.role)}),
+               case let .shortcut(keys)=await ax.menuBinding(pid:pid,for:.find) {
+                let before=frame
+                try guardCurrent(id)
+                try DesktopCapture.ensure(frame)
+                begin("input.search.open")
+                try await executor.menuShortcut(keys,pid:pid,window:.init(id:frame.windowID,bounds:frame.bounds))
+                desktop.markActionCompleted()
+                record("已用当前应用的查找快捷键定位","system."+keys.joined(separator:"+"))
+                notes.append("已经调用应用查找快捷键。请核实当前搜索框，勿重复该快捷键。")
+                begin("search.locate")
+                for delay in [100,185] {
+                    frame=try await fresh(delay)
+                    address=await ax.locateSearch(frame)
+                    if address != nil {break}
+                }
+                if address==nil,!strictForRun,frame.pid==before.pid,frame.windowID==before.windowID {
+                    let newEditor=["AXTextField","AXSearchField","AXComboBox"].contains(frame.ax.focusedRole) &&
+                        (before.ax.focusedFrame != frame.ax.focusedFrame || before.ax.focusedRole != frame.ax.focusedRole)
+                    let anchor=newEditor ? frame.ax.focusedFrame?.center:nil
+                    begin("search.menu.verify")
+                    if let filled=try await fillVisibleQuery(command,at:anchor ?? CGPoint(x:frame.bounds.minX-10,y:frame.bounds.minY-10),
+                                            frame:frame,id:id,beforeClick:before,menuFocus:true) {
+                        notes.append("通过当前应用的查找命令定位，搜索词已输入并读回。若已实时筛选完成请核对结果，只有明确需要提交时才在搜索框按一次 RETURN。")
+                        return (filled.frame,notes,false,true)
+                    }
+                }
+            }
+            guard let field=address else {
+                record("未找到唯一的可编辑搜索框，转交视觉定位")
+                notes.append("未定位到原生搜索框。不要重复用 search。请按图点击搜索框内部空白处。下一步读画面，若已填好就按 RETURN，否则用 text 和 RETURN。")
+                return (frame,notes,false,false)
+            }
+            point=field.frame.center
+            record("定位到本机搜索框",field.visuallySelected ? "vision+AX":"AX")
+            phase = .executing
+            onClearTarget?(field.frame.center,field.frame)
+            try await glide(to:field.frame.center,frame:frame,id:id,executor:executor)
+            try guardCurrent(id)
+            begin("input.focus")
+            if let page {try await verifySite(page,after:frame,id:id,beforeInput:true)}
+            try await ax.focusSearch(field,frame:frame)
+            try guardCurrent(id)
+            record("已请求搜索焦点")
+            try await Task.sleep(for:.milliseconds(85))
+            try guardCurrent(id)
+            if !(await ax.searchFocused(field,frame:frame)) {
+                // A web view can acknowledge AXFocused without activating
+                // the HTML editor. Allow one verified native click at most.
+                begin("input.focus.click")
+                let center=try await ax.editorPoint(field,frame:frame)
+                let p=UnitPoint(center,in:frame.bounds)
+                let click=Action(kind:.click,x:p.x,y:p.y)
+                let hit=await desktop.hit(p.global(in:frame.bounds),in:frame)
+                try guardCurrent(id)
+                if let hit,!["AXTextField","AXSearchField","AXComboBox","AXTextArea"].contains(hit.role) {
+                    throw DiveError("搜索框被其他控件遮挡，未点击。")
+                }
+                _=try await executor.perform(click,frame:frame,hit:hit,preferAX:false)
+                desktop.markActionCompleted()
+                record("已向核实的编辑框点击一次","system.click")
+                try await Task.sleep(for:.milliseconds(110))
+                try guardCurrent(id)
+            }
+            if prefs.showIndicator {onHighlight?(field.frame.center);onPulse?()}
+            let query=command.query
+            let initial=await ax.readBack(field,frame:frame,query:query)
+            guard await ax.searchFocused(field,frame:frame) else {throw DiveError("没有定位到可编辑的搜索框。")}
+            if let page {
+                try await verifySite(page,after:frame,id:id,beforeInput:true)
+                guard await ax.searchFocused(field,frame:frame) else {throw DiveError("网页输入焦点已变。")}
+            }
+            if initial != .empty && initial != .correct {
+                begin("input.search.select")
+                _=try await executor.perform(Action(kind:.key,keys:["CMD","A"]),frame:frame,hit:nil)
+                desktop.markActionCompleted()
+                record("已在当前搜索框内全选","system.CMD+A")
+                try await Task.sleep(for:.milliseconds(40))
+                try guardCurrent(id)
+                guard await ax.searchFocused(field,frame:frame) else {throw DiveError("搜索焦点已变，未输入。")}
+            }
+            begin("input.search")
+            if initial != .correct {
+                changedField=true
+                _=try await executor.perform(Action(kind:.text,text:query),frame:frame,hit:nil)
+                desktop.markActionCompleted()
+            }
+            try guardCurrent(id)
+            record(initial == .correct ? "当前搜索词已经一致":"已输入搜索词，共 \(query.count) 字",initial == .correct ? "AX":"system.text")
+            begin("verify.search")
+            var matches=false
+            var lastRead=AXInspector.FieldState.missing
+            for delay in [35,95,180,270,340] {
+                try await Task.sleep(for:.milliseconds(delay))
+                try guardCurrent(id)
+                lastRead=await ax.readBack(field,frame:frame,query:query)
+                if lastRead == .correct {matches=true;break}
+                if lastRead == .missing,await ax.searchMatches(field,frame:frame,query:query,needFocus:true) {matches=true;break}
+            }
+            if !matches,initial == .empty,await ax.readBack(field,frame:frame,query:query) == .empty {
+                try await ax.fillSearch(field,frame:frame,query:query)
+                record("键入后搜索框仍为空，已尝试控件写入","AXValue")
+                try await Task.sleep(for:.milliseconds(80))
+                matches=await ax.searchMatches(field,frame:frame,query:query,needFocus:true)
+            }
+            try guardCurrent(id)
+            guard matches else {
+                let reason=lastRead == .missing ? "无法读回原搜索框":lastRead == .empty ? "搜索框仍为空":"读回的搜索词不一致"
+                throw DiveError(reason+"，未提交。")
+            }
+            record("焦点、搜索词与目标窗口均一致")
+            log("已填写搜索框",detail:frame.name,icon:"magnifyingglass")
+            begin("input.search.submit")
+            if let page {try await verifySite(page,after:frame,id:id,beforeInput:true,verifiedField:matches)}
+            try await ax.validateSearch(field,frame:frame,query:query)
+            try guardCurrent(id)
+            _=try await executor.perform(Action(kind:.key,keys:["RETURN"]),frame:frame,hit:nil)
+            desktop.markActionCompleted()
+            try guardCurrent(id)
+            record("已按回车提交一次搜索","system.RETURN")
+            let check=Timeline.Anchor()
+            frame=try await fresh(365)
+            if !SearchEvidence.isResultReport(frame.ax.windowTitle) || frame.ax.windowTitle.contains("正在加载") {
+                frame=try await fresh(400)
+            }
+            let elapsed=Core.change(first.picture.sample,frame.picture.sample)
+            measure("verify",check,"搜索后已读取新窗口",frame:frame,target:point,change:elapsed)
+            notes.append("已经写入并提交过一次搜索。不要重新输入，不要再提交搜索。若只要求搜索，请仅核对结果并给出 done、wait 或 ask。")
+            return (frame,notes,true,true)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try guardCurrent(id)
+            measure(stage+".failed",mark,error.localizedDescription.redacted.compact,frame:frame,target:point)
+            if stage=="input.search.submit" || stage=="search.menu.verify" || changedField {throw error}
+            try DesktopCapture.ensure(frame)
+            frame=try await fresh(100)
+            notes.append(page != nil ? "只在网页内部重新定位搜索框，不能用浏览器查找、地址栏或快捷键。":"原生搜索框暂不可用，优先使用对应的搜索快捷键或 AX 控件，避开空白工具栏。")
+            return (frame,notes,false,false)
+        }
+    }
+}

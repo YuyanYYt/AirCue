@@ -1,0 +1,1111 @@
+import ApplicationServices
+import Carbon
+import Foundation
+
+/// Rectangles use the global Quartz coordinate system, in points. IDs only
+/// identify elements in this observation, never an object in a later AX tree.
+struct AXItem: Identifiable, Equatable, Sendable {
+    let id: Int
+    let role: String
+    let label: String
+    let frame: CGRect
+    let canPress: Bool
+    fileprivate(set) var windowControl=false
+    // No live AX references cross a suspension point or survive the snapshot.
+    fileprivate var identity: Int?
+
+    init(id: Int, role: String, label: String, frame: CGRect, canPress: Bool) {
+        self.id = id
+        self.role = role
+        self.label = label
+        self.frame = frame
+        self.canPress = canPress
+    }
+    /// Web containers often rebuild the backing AX element on focus/hover.
+    /// Never reuse that stale reference. This comparison is only for a fresh
+    /// hit at the same location and in an already validated foreground window.
+    func corresponds(to other:AXItem) -> Bool {
+        guard role==other.role,frame.close(to:other.frame,tolerance:1),canPress==other.canPress,
+              windowControl==other.windowControl else {return false}
+        if self==other || (identity != nil && identity==other.identity && label==other.label) {return true}
+        if ["AXTextField","AXSearchField","AXComboBox"].contains(role) {
+            return label==other.label || label.isEmpty || other.label.isEmpty
+        }
+        return !label.isEmpty && label==other.label
+    }
+    /// True when `other` is an inner label/cell inside an AppKit table/outline row (`AXRow`/`AXCell`),
+    /// such as sidebar mailbox/folder items in Mail, Finder, Notes, or Music.
+    func containsChildHit(_ other: AXItem) -> Bool {
+        guard !windowControl, !other.windowControl,
+              ["AXRow","AXCell","AXButton","AXTab","AXRadioButton","AXLink"].contains(role),
+              ["AXTextField","AXStaticText","AXCell","AXImage","AXGroup"].contains(other.role),
+              frame.insetBy(dx: -3, dy: -3).contains(other.frame) else { return false }
+        return true
+    }
+    static func sameHit(_ a:AXItem?,_ b:AXItem?)->Bool {
+        if let a,let b {return a.corresponds(to:b) || a.containsChildHit(b) || b.containsChildHit(a)}
+        return a==nil && b==nil
+    }
+    static func linkAppearedOrDisappeared(_ old:AXItem?,_ new:AXItem?,at point:CGPoint)->Bool {
+        guard (old == nil) != (new == nil),let link=old ?? new else {return false}
+        return link.role=="AXLink" && !link.windowControl && link.frame.contains(point)
+    }
+    /// Log which constraint failed without storing any control text or URL.
+    static func comparison(_ a:AXItem?,_ b:AXItem?)->String {
+        guard let a,let b else {return (a?.role ?? "none")+"→"+(b?.role ?? "none")}
+        var changes=[String]()
+        if !a.frame.close(to:b.frame,tolerance:1) {changes.append("rect")}
+        if a.label != b.label {changes.append("label")}
+        if a.canPress != b.canPress {changes.append("press")}
+        if a.windowControl != b.windowControl {changes.append("window")}
+        if a.identity != b.identity {changes.append("id")}
+        return a.role+"→"+b.role+" "+changes.joined(separator:",")
+    }
+}
+
+struct AXContext: Sendable {
+    let windowTitle: String
+    let windowFrame: CGRect?
+    let items: [AXItem]
+    let focusedRole: String
+    let secure: Bool
+    let focusedFrame: CGRect?
+}
+
+/// AX reads are synchronous IPC. Run these methods off the main thread.
+final class AXInspector: Sendable {
+    // A system-wide element sets the timeout for this process. Set it once,
+    // since child references don't inherit per-application timeouts.
+    private static let timeout = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.055)
+    private static let controls: Set<String> = [
+        "AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton",
+        "AXLink", "AXMenuItem", "AXMenuBarItem", "AXDisclosureTriangle", "AXSwitch",
+        "AXTab", "AXSlider", "AXRow", "AXCell", "AXTextField", "AXTextArea",
+        "AXComboBox", "AXDateField", "AXTimeField", "AXSearchField"
+    ]
+    private static let inputRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"
+    ]
+
+    private struct Node {
+        let role: String
+        let subrole: String
+        let frame: CGRect?
+        let label: String
+        let secure: Bool
+        let hidden: Bool
+        let enabled: Bool
+        let identifier: String
+    }
+
+    private static func empty(secure: Bool = false) -> AXContext {
+        AXContext(windowTitle: "", windowFrame: nil, items: [],
+                  focusedRole: secure ? "AXSecureTextField" : "", secure: secure, focusedFrame: nil)
+    }
+
+    func snapshot(pid: pid_t, bounds: CGRect) -> AXContext {
+        if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
+        guard canRead(pid), Self.valid(bounds) else { return Self.empty() }
+        let deadline = DispatchTime.now() + .milliseconds(160)
+        let app = AXUIElementCreateApplication(pid)
+        guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute,
+                                           kAXFocusedUIElementAttribute]),
+              state[0] as? Bool == true else { return Self.empty() }
+        let focus = element(state[2], pid: pid).flatMap(readNode)
+        if focus?.secure == true { return Self.empty(secure: true) }
+        guard let window = element(state[1], pid: pid), let root = readNode(window),
+              !root.hidden, !root.secure, let windowFrame = root.frame,
+              windowFrame.intersects(bounds) else { return Self.empty() }
+        let visible = windowFrame.intersection(bounds)
+        var result = [AXItem]()
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var next = 0
+        var visited = Set<AXUIElement>()
+        while next < queue.count, next < 200, result.count < 48,
+              DispatchTime.now() < deadline, !Task.isCancelled {
+            let (current, depth) = queue[next]
+            next += 1
+            guard visited.insert(current).inserted,
+                  let node = depth == 0 ? root : readNode(current), !node.secure, !node.hidden else { continue }
+            if let frame = node.frame, !visible.intersects(frame) { continue }
+            if node.enabled, Self.controls.contains(node.role), let frame = node.frame,
+               visible.contains(frame), DispatchTime.now() < deadline,
+               let hit = topmost(at: Self.center(frame), pid: pid),
+               isTarget(current, hit: hit, pid: pid, until: deadline) {
+                let item = makeItem(id: result.count + 1, node: node, frame: frame,
+                                    element: current, window: window)
+                if !item.label.isEmpty || item.canPress || Self.inputRoles.contains(item.role) {
+                    result.append(item)
+                }
+            }
+            guard depth < 14, queue.count < 320, DispatchTime.now() < deadline,
+                  !Self.inputRoles.contains(node.role) else { continue }
+            let limit = min(32, 320 - queue.count)
+            let descendants = children(current, pid: pid, limit: limit, until: deadline)
+            if node.role=="AXToolbar" {queue.insert(contentsOf:descendants.map{($0,depth+1)},at:next)}
+            else {queue.append(contentsOf: descendants.map { ($0, depth + 1) })}
+        }
+        if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
+        guard !Task.isCancelled, let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {
+            return Self.empty()
+        }
+        let focusFrame = focus?.frame.flatMap { visible.contains($0) ? $0 : nil }
+        return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
+                         focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame)
+    }
+
+    func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {
+        guard canRead(pid), !IsSecureEventInputEnabled(),
+              let window = focusedWindow(pid: pid),
+              let target = control(at: point, pid: pid, window: window) else { return nil }
+        return target.item
+    }
+
+    func focusInfo(pid: pid_t) -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
+        if IsSecureEventInputEnabled() { return ("AXSecureTextField", nil, true, nil, true) }
+        guard canRead(pid) else { return ("", nil, false, nil, false) }
+        let app = AXUIElementCreateApplication(pid)
+        guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute]),
+              state[0] as? Bool == true else { return ("", nil, false, nil, false) }
+        let focus = element(state[2], pid: pid).flatMap(readNode)
+        let window = element(state[1], pid: pid).flatMap(readNode)
+        let secure = (focus?.secure == true) || (window?.secure == true) || IsSecureEventInputEnabled()
+        return (focus?.role ?? "", focus?.frame, secure, window?.label, window != nil)
+    }
+
+    enum FocusProtection {case clear, protected, unavailable}
+    func secureInput(pid: pid_t) -> Bool {focusProtection(pid:pid) != .clear}
+    private func systemWideFocusProtection(allowNoValue: Bool) -> FocusProtection {
+        if IsSecureEventInputEnabled() { return .protected }
+        guard AXIsProcessTrusted() else { return .unavailable }
+        let sys = AXUIElementCreateSystemWide()
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &value)
+        if allowNoValue && (status == .noValue || status == .attributeUnsupported || status == .notImplemented) {
+            return IsSecureEventInputEnabled() ? .protected : .clear
+        }
+        if status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            let elem = value as! AXUIElement
+            if let node = readNode(elem) {
+                return (node.secure || IsSecureEventInputEnabled()) ? .protected : .clear
+            }
+            return IsSecureEventInputEnabled() ? .protected : .clear
+        }
+        return .unavailable
+    }
+    func focusProtection(pid:pid_t) -> FocusProtection {
+        if IsSecureEventInputEnabled() {return .protected}
+        if pid == 0 { return systemWideFocusProtection(allowNoValue: true) }
+        guard canRead(pid) else {return .unavailable}
+        let app = AXUIElementCreateApplication(pid)
+        var value: CFTypeRef?
+        var status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+        if status == .cannotComplete {
+            // Busy Electron / WebKit renderers (e.g. video players) may exceed the 55ms global timeout.
+            AXUIElementSetMessagingTimeout(app, 0.16)
+            status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+            AXUIElementSetMessagingTimeout(app, 0)
+        }
+        if status == .noValue || status == .attributeUnsupported || status == .notImplemented {
+            return systemWideFocusProtection(allowNoValue: true) == .protected ? .protected : .clear
+        }
+        // When Spotlight or a system overlay holds keyboard focus over `pid`, verify system-wide focus protection.
+        guard status == .success, let value else {
+            return systemWideFocusProtection(allowNoValue: false)
+        }
+        if let focus = element(value, pid: pid), let node = readNode(focus) {
+            return node.secure || IsSecureEventInputEnabled() ? .protected:.clear
+        }
+        // Embedded Electron/WebKit child helper processes may own the focused node;
+        // still inspect its role/subrole directly so password fields are always blocked.
+        if CFGetTypeID(value) == AXUIElementGetTypeID() {
+            let childFocus = value as! AXUIElement
+            if let node = readNode(childFocus) {
+                return node.secure || IsSecureEventInputEnabled() ? .protected:.clear
+            }
+        }
+        return .unavailable
+    }
+
+    /// After an attempted AXPress, re-observe before retrying. The app can be
+    /// processing a modal action even if AX returns cannotComplete.
+    enum PressResult { case accepted, notDispatched, uncertain }
+    func press(pid: pid_t, item: AXItem, at point:CGPoint?=nil) -> PressResult {
+        // An image link can span a clip boundary or contain other controls.
+        // Resolve the exact point that the user/model selected, not a new one.
+        let location=point ?? Self.center(item.frame)
+        guard item.canPress, let identity = item.identity, canRead(pid),
+              !secureInput(pid: pid), let window = focusedWindow(pid: pid),
+              item.frame.contains(location),let target = control(at: location, pid: pid, window: window),
+              target.item.canPress, target.item.identity == identity,
+              item.role == target.item.role, item.label == target.item.label,
+              item.frame.equalTo(target.item.frame), !Task.isCancelled,
+              let latest = focusedWindow(pid: pid), CFEqual(window, latest),
+              !secureInput(pid: pid), !Task.isCancelled else { return .notDispatched }
+        switch AXUIElementPerformAction(target.element, kAXPressAction as CFString) {
+        case .success:return .accepted
+        case .actionUnsupported,.notImplemented:return .notDispatched
+        default:return .uncertain
+        }
+    }
+
+    func scrollPage(pid: pid_t, at point: CGPoint, dx: Int = 0, dy: Int = 0) -> Bool {
+        var desired = [String]()
+        if dy < 0 {
+            desired.append("AXScrollDownByPage")
+        } else if dy > 0 {
+            desired.append("AXScrollUpByPage")
+        }
+        if dx < 0 {
+            desired.append("AXScrollRightByPage")
+        } else if dx > 0 {
+            desired.append("AXScrollLeftByPage")
+        }
+        guard !desired.isEmpty, canRead(pid), !secureInput(pid: pid), let window = focusedWindow(pid: pid),
+              var current = topmost(at: point, pid: pid) else { return false }
+        let deadline = DispatchTime.now() + .milliseconds(80)
+        for _ in 0..<8 {
+            guard DispatchTime.now() < deadline, !Task.isCancelled, !CFEqual(current, window),
+                  let node = readNode(current), !node.hidden, !node.secure else { return false }
+            var namesRef: CFArray?
+            if AXUIElementCopyActionNames(current, &namesRef) == .success,
+               let available = namesRef as? [String] {
+                let matching = desired.filter { available.contains($0) }
+                if !matching.isEmpty {
+                    var anySucceeded = false
+                    for action in matching {
+                        if AXUIElementPerformAction(current, action as CFString) == .success {
+                            anySucceeded = true
+                        }
+                    }
+                    if anySucceeded { return true }
+                }
+            }
+            guard let up = parent(of: current, pid: pid) else { break }
+            current = up
+        }
+        return false
+    }
+
+    private func canRead(_ pid: pid_t) -> Bool {
+        pid > 0 && AXIsProcessTrusted() && Self.timeout == .success && !Task.isCancelled
+    }
+
+    private func focusedWindow(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute]),
+              state[0] as? Bool == true else { return nil }
+        return element(state[1], pid: pid)
+    }
+
+    /// Read only geometry. Same-process hover panels often appear before the
+    /// actual key window in the compositing order.
+    func focusedWindowBounds(pid:pid_t) -> CGRect? {
+        guard canRead(pid),let window=focusedWindow(pid:pid),
+              let pair=attributes(window,[kAXPositionAttribute,kAXSizeAttribute]) else {return nil}
+        return Self.frame(pair[0],pair[1])
+    }
+
+    /// Some web runtimes initially publish just the frame and traffic lights.
+    /// Request the live accessibility tree from this foreground process only.
+    /// Unsupported attributes are ignored by the receiving application.
+    func requestControlTree(pid:pid_t) async -> Bool {
+        guard canRead(pid),!IsSecureEventInputEnabled(),focusedWindow(pid:pid) != nil else {return false}
+        let app=AXUIElementCreateApplication(pid)
+        var changed=false
+        for name in ["AXManualAccessibility","AXEnhancedUserInterface"] {
+            let attr=name as CFString
+            var enabled:CFTypeRef?
+            if AXUIElementCopyAttributeValue(app,attr,&enabled) == .success,enabled as? Bool == true {continue}
+            guard !Task.isCancelled else {return changed}
+            if AXUIElementSetAttributeValue(app,attr,kCFBooleanTrue) == .success {changed=true}
+        }
+        return changed
+    }
+
+    /// Request a normal close of a specific front window. Never terminate
+    /// the app or answer a confirmation/save dialog on its behalf.
+    func closeFrontWindow(pid:pid_t,expected:DesktopCapture.Window) async throws {
+        try Task.checkCancellation()
+        guard canRead(pid),!secureInput(pid:pid),let window=focusedWindow(pid:pid),
+              let root=readNode(window),root.role=="AXWindow",root.subrole=="AXStandardWindow",
+              let rect=root.frame,rect.close(to:expected.bounds,tolerance:8),
+              let raw=attributes(window,[kAXCloseButtonAttribute])?.first,
+              let button=element(raw,pid:pid),let node=readNode(button),node.enabled,!node.hidden,
+              let current=focusedWindow(pid:pid),CFEqual(current,window),
+              DesktopCapture.window(for:pid)==expected else {throw DiveError("未找到当前窗口的关闭按钮。")}
+        try Task.checkCancellation()
+        let status=AXUIElementPerformAction(button,kAXPressAction as CFString)
+        if status != .success && status != .cannotComplete {throw DiveError("当前应用没有接受关闭窗口请求。")}
+    }
+
+    private func attributes(_ element: AXUIElement, _ names: [String]) -> [AnyObject]? {
+        var out: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &out) == .success,
+              let values = out as? [AnyObject], values.count == names.count else { return nil }
+        return values
+    }
+
+    private func element(_ raw: AnyObject, pid: pid_t) -> AXUIElement? {
+        guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        let element = raw as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { return nil }
+        return element
+    }
+
+    private func children(_ parent: AXUIElement, pid: pid_t, limit: Int,
+                          until deadline: DispatchTime) -> [AXUIElement] {
+        for key in [kAXVisibleChildrenAttribute, kAXChildrenAttribute] {
+            guard DispatchTime.now() < deadline else { return [] }
+            var raw: CFArray?
+            let status = AXUIElementCopyAttributeValues(parent, key as CFString, 0, limit, &raw)
+            if status == .success, let values = raw as? [AnyObject] {
+                let found=values.prefix(limit).compactMap { element($0, pid: pid) }
+                if !found.isEmpty {return found}
+            }
+            if status == .cannotComplete { break }
+        }
+        return []
+    }
+
+    private func parent(of child: AXUIElement, pid: pid_t) -> AXUIElement? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(child, kAXParentAttribute as CFString, &raw) == .success,
+              let raw else { return nil }
+        return element(raw, pid: pid)
+    }
+
+    /// Query the live menu tree. Read title/key metadata only, do not open
+    /// menus, expand document lists, or execute menu-provided commands.
+    func menuBinding(pid:pid_t,for intent:MenuIntent) async -> MenuBinding {
+        guard canRead(pid),!secureInput(pid:pid),let window=focusedWindow(pid:pid),
+              let bar=attributes(AXUIElementCreateApplication(pid),[kAXMenuBarAttribute])?.first,
+              let root=element(bar,pid:pid) else {return .unavailable}
+        let deadline=DispatchTime.now() + .milliseconds(240)
+        func entries(_ obj:AXUIElement,limit:Int)->[AXUIElement] {
+            guard !Task.isCancelled, DispatchTime.now()<deadline else {return []}
+            var items:CFArray?
+            guard AXUIElementCopyAttributeValues(obj,kAXChildrenAttribute as CFString,0,limit,&items) == .success,
+                  let array=items as? [AnyObject] else {return []}
+            return array.compactMap{element($0,pid:pid)}
+        }
+        var disabled=false
+        var edits=EditingMenuScan(intent:intent)
+        var candidates=entries(root,limit:18).flatMap{entries($0,limit:1)}
+        var index=0
+        while index<candidates.count,index<30,DispatchTime.now()<deadline,!Task.isCancelled {
+            let menu=candidates[index]
+            index+=1
+            for item in entries(menu,limit:60) {
+                guard !Task.isCancelled,DispatchTime.now()<deadline else {return .unavailable}
+                guard let a=attributes(item,[kAXTitleAttribute,kAXEnabledAttribute,kAXMenuItemCmdCharAttribute,
+                                                  kAXMenuItemCmdModifiersAttribute,kAXMenuItemCmdVirtualKeyAttribute]) else {
+                    continue
+                }
+                if intent.editing {
+                    if intent.findSubmenu(title:a[0] as? String,key:a[2] as? String,virtual:a[4] as? Int) {
+                        if a[1] as? Bool == true {candidates += entries(item,limit:1)}
+                        continue
+                    }
+                    edits.observe(title:a[0] as? String,enabled:a[1] as? Bool,key:a[2] as? String,
+                                  modifiers:a[3] as? Int,virtual:a[4] as? Int)
+                    continue
+                }
+                guard let name=a[0] as? String,intent.matches(title:name) else {continue}
+                if a[1] as? Bool == false {disabled=true;continue}
+                let virtual=SymbolicHotKeys.virtualKeys[a[4] as? Int ?? -1]
+                var key=a[2] as? String ?? ""
+                if key.isEmpty {key=virtual ?? ""}
+                let mods=a[3] as? Int ?? 0
+                if let keys=intent.binding(title:name,key:key,modifiers:mods),
+                   let front=focusedWindow(pid:pid),CFEqual(front,window) {return .shortcut(keys)}
+                if intent == .find && key.isEmpty {candidates += entries(item,limit:1)}
+            }
+        }
+        if intent.editing {
+            guard !Task.isCancelled,let front=focusedWindow(pid:pid),CFEqual(front,window),!secureInput(pid:pid) else {
+                return .unavailable
+            }
+            return edits.binding
+        }
+        return disabled ? .disabled:.unavailable
+    }
+
+    func tabCount(_ pid:pid_t,in bounds:CGRect) async -> Int? {
+        var count:Int?
+        walk(pid,bounds:bounds,budget:120) { object,node,_ in
+            guard node.role=="AXTabGroup" else {return false}
+            var n=0
+            if AXUIElementGetAttributeValueCount(object,kAXTabsAttribute as CFString,&n) == .success,n>0 {
+                count=n
+                return true
+            }
+            return false
+        }
+        return count
+    }
+    func frontTitle(_ pid:pid_t,in bounds:CGRect) async -> String? {
+        guard canRead(pid),!secureInput(pid:pid),let window=focusedWindow(pid:pid),
+              let node=readNode(window),let rect=node.frame,rect.close(to:bounds,tolerance:8),
+              !node.label.isEmpty else {return nil}
+        return node.label
+    }
+
+    private func topmost(at point: CGPoint, pid: pid_t) -> AXUIElement? {
+        // A global hit can resolve to our own floating SwiftUI panel when the
+        // target is maximized. AppKit then synchronously consults window
+        // geometry on the caller's thread, before the pid check runs.
+        if !Thread.isMainThread {
+            return DispatchQueue.main.sync {self.topmost(at:point,pid:pid)}
+        }
+        var hit: AXUIElement?
+        let x = Float(point.x), y = Float(point.y)
+        guard x.isFinite, y.isFinite,
+              AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
+              let hit else { return nil }
+        if let owned=element(hit,pid:pid) {return owned}
+        // Our nonactivating HUD or click-through pointer may cover an AX hit.
+        // Never look through a different application.
+        var owner:pid_t=0
+        guard AXUIElementGetPid(hit,&owner) == .success,owner==getpid() else {return nil}
+        var local:AXUIElement?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid),x,y,&local) == .success,
+              let local else {return nil}
+        return element(local,pid:pid)
+    }
+
+    private func isTarget(_ element: AXUIElement, hit: AXUIElement, pid: pid_t,
+                          until deadline: DispatchTime) -> Bool {
+        var current = hit
+        for _ in 0..<5 {
+            if CFEqual(element, current) { return true }
+            guard DispatchTime.now() < deadline, let ancestor = parent(of: current, pid: pid) else { break }
+            current = ancestor
+        }
+        return false
+    }
+
+    private func control(at point: CGPoint, pid: pid_t, window: AXUIElement)
+        -> (item: AXItem, element: AXUIElement)? {
+        let deadline = DispatchTime.now() + .milliseconds(140)
+        guard var current = topmost(at: point, pid: pid) else { return nil }
+        for _ in 0..<5 {
+            guard DispatchTime.now() < deadline, !Task.isCancelled,
+                  !CFEqual(current, window), let node = readNode(current),
+                  !node.hidden, !node.secure, node.enabled else { return nil }
+            if Self.controls.contains(node.role), let frame = node.frame, frame.contains(point) {
+                var owner: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &owner) == .success,
+                      let owner, CFEqual(owner, window) else { return nil }
+                return (makeItem(id: 0, node: node, frame: frame, element: current, window: window), current)
+            }
+            guard let ancestor = parent(of: current, pid: pid) else { break }
+            current = ancestor
+        }
+        return nil
+    }
+
+    private func makeItem(id: Int, node: Node, frame: CGRect, element: AXUIElement,
+                          window: AXUIElement) -> AXItem {
+        var actions: CFArray?
+        let canPress = AXUIElementCopyActionNames(element, &actions) == .success &&
+            (actions as? [String])?.contains(kAXPressAction) == true
+        var item = AXItem(id: id, role: node.role, label: node.label, frame: frame, canPress: canPress)
+        item.windowControl=["AXCloseButton","AXMinimizeButton","AXZoomButton","AXFullScreenButton"].contains(node.subrole)
+        var hash = Hasher()
+        hash.combine(CFHash(window))
+        hash.combine(CFHash(element))
+        hash.combine(node.subrole)
+        hash.combine(node.identifier)
+        item.identity = hash.finalize()
+        return item
+    }
+
+    private func readNode(_ element: AXUIElement) -> Node? {
+        // Deliberately omit AXValue, selected text, document content and URLs.
+        guard let v = attributes(element, [
+            kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute,
+            kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute,
+            kAXEnabledAttribute, kAXHiddenAttribute, "AXProtectedContent", kAXIdentifierAttribute
+        ]), let role = v[0] as? String, role.count < 64 else { return nil }
+        let subrole = v[1] as? String ?? ""
+        let texts = [v[4], v[5], v[6]].compactMap { $0 as? String }.filter { !$0.isEmpty }
+        let protected = role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
+            v[9] as? Bool == true || (Self.inputRoles.contains(role) && texts.contains(where: Self.sensitive))
+        let label = protected ? "" : (subrole=="AXSearchField" ? "搜索 "+Self.clean(texts.first ?? "") : Self.clean(texts.first ?? ""))
+        return Node(role: role, subrole: subrole, frame: Self.frame(v[2], v[3]),
+                    label: label, secure: protected, hidden: v[8] as? Bool == true,
+                    enabled: v[7] as? Bool != false, identifier: v[10] as? String ?? "")
+    }
+
+    private static func frame(_ pos: AnyObject, _ size: AnyObject) -> CGRect? {
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        guard CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
+              AXValueGetValue(pos as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return nil }
+        let frame = CGRect(origin: origin, size: dimensions)
+        return valid(frame) ? frame : nil
+    }
+
+    private static func valid(_ frame: CGRect) -> Bool {
+        frame.size.width > 0 && frame.size.height > 0 && frame.minX.isFinite &&
+            frame.minY.isFinite && frame.maxX.isFinite && frame.maxY.isFinite
+    }
+
+    private static func center(_ frame: CGRect) -> CGPoint { CGPoint(x: frame.midX, y: frame.midY) }
+
+    private static func sensitive(_ text: String) -> Bool {
+        let head = text.prefix(160).lowercased()
+        return ["密码", "口令", "密钥", "验证码", "password", "passcode", "passphrase", "one-time",
+                "api key", "access token", "secret key"].contains(where: { head.contains($0) })
+    }
+
+    private static func containsFilteredPattern(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains("sk-") { return true }
+        var tokenRun = 0
+        var digitRun = 0
+        var i = lower.startIndex
+        while i < lower.endIndex {
+            if lower[i...].hasPrefix("bearer") {
+                let after = lower.index(i, offsetBy: 6)
+                if after < lower.endIndex && lower[after].isWhitespace {
+                    return true
+                }
+            }
+            let ch = lower[i]
+            let isTokenChar = (ch.isASCII && (ch.isLetter || ch.isNumber)) || "_./+-".contains(ch)
+            tokenRun = isTokenChar ? (tokenRun + 1) : 0
+            if tokenRun >= 24 { return true }
+            let isDigit = ch.unicodeScalars.allSatisfy { CharacterSet.decimalDigits.contains($0) }
+            digitRun = isDigit ? (digitRun + 1) : 0
+            if digitRun >= 10 { return true }
+            i = lower.index(after: i)
+        }
+        return false
+    }
+
+    private static func clean(_ text: String) -> String {
+        let head = String(text.prefix(160))
+        guard !head.isEmpty, !sensitive(head),
+              !Self.containsFilteredPattern(head) else { return "" }
+        return String(head.components(separatedBy: .controlCharacters.union(.whitespacesAndNewlines))
+            .filter { !$0.isEmpty }.joined(separator: " ").prefix(52))
+    }
+}
+
+// Address semantic controls through the application's own focused window.
+// No other window's content, input values or network data are used to find them.
+extension AXInspector {
+    private struct Matched {
+        let object:AXUIElement
+        let window:AXUIElement
+        let address:AddressedControl
+    }
+
+    private func walk(_ pid:pid_t, bounds:CGRect, budget:Int, stopWhen:(AXUIElement,Node,AXUIElement)->Bool) {
+        guard canRead(pid),!IsSecureEventInputEnabled(),let window=focusedWindow(pid:pid) else {return}
+        let deadline=DispatchTime.now() + .milliseconds(budget)
+        var seen=Set<AXUIElement>()
+        var queue=[(window,0)]
+        var i=0
+        while i<queue.count, i<380, DispatchTime.now()<deadline,!Task.isCancelled {
+            let (e,depth)=queue[i]
+            i+=1
+            guard seen.insert(e).inserted,let n=readNode(e),!n.hidden,!n.secure else {continue}
+            if stopWhen(e,n,window) {return}
+            if depth>14 || Self.inputRoles.contains(n.role) || queue.count>=520 {continue}
+            let more=children(e,pid:pid,limit:min(46,520-queue.count),until:deadline)
+            if n.role=="AXToolbar" {queue.insert(contentsOf:more.map{($0,depth+1)},at:i)}
+            else {queue.append(contentsOf:more.map{($0,depth+1)})}
+        }
+    }
+    // Resolve within the focused window only. Hover effects sometimes
+    // expose the container, not its accessible control, at the center.
+    private func transport(in frame:Observation)->(AXItem,AXUIElement,AXUIElement)? {
+        var controls=[(AXItem,AXUIElement,AXUIElement)]()
+        walk(frame.pid,bounds:frame.bounds,budget:235){e,n,w in
+            guard ["AXButton","AXMenuButton"].contains(n.role),
+                  let r=n.frame,frame.bounds.contains(r),r.width<=164,r.height<=92,
+                  MediaIntent.neighbor(n.label) != 0 || (n.enabled && MediaIntent.action(n.label) != nil) else {return false}
+            controls.append((makeItem(id:controls.count+1,node:n,frame:r,element:e,window:w),e,w))
+            return false
+        }
+        guard let item=MediaIntent.control(in:controls.map{$0.0}),
+              let result=controls.first(where:{$0.0.id==item.id}),
+              let current=focusedWindow(pid:frame.pid),CFEqual(current,result.2) else {return nil}
+        return result
+    }
+    func transportControl(in frame:Observation) async -> AXItem? {transport(in:frame)?.0}
+    func pressTransport(_ expected:AXItem,in frame:Observation) throws -> PressResult {
+        guard let (item,e,w)=transport(in:frame),item.corresponds(to:expected),
+              let node=readNode(e),node.enabled,!node.hidden,!node.secure,node.label==expected.label,
+              let rect=node.frame,expected.frame.close(to:rect,tolerance:1),
+              let current=focusedWindow(pid:frame.pid),CFEqual(current,w),
+              !secureInput(pid:frame.pid) else {throw TargetMoved.beforeDispatch}
+        try DesktopCapture.ensure(frame,point:rect.center)
+        switch AXUIElementPerformAction(e,kAXPressAction as CFString) {
+        case .success:return .accepted
+        case .actionUnsupported,.notImplemented:return .notDispatched
+        default:return .uncertain
+        }
+    }
+    private func address(_ element:AXUIElement,node:Node,window:AXUIElement,visuallySelected:Bool=false)->Matched? {
+        guard let frame=node.frame, node.enabled else {return nil}
+        var identity=Hasher()
+        identity.combine(CFHash(window))
+        identity.combine(node.role)
+        identity.combine(node.subrole)
+        identity.combine(node.identifier)
+        return Matched(object:element,window:window,
+                       address:AddressedControl(frame:frame,tag:identity.finalize(),visuallySelected:visuallySelected))
+    }
+    // The rendered search hint may rotate while a video plays underneath.
+    // Resolve a model's point to a unique live editor in this window. Do not
+    // infer editability from the image or include its text in the identity.
+    private func editor(_ frame:Observation,at point:CGPoint,webPage:Bool=false) -> Matched? {
+        guard !frame.ax.secure,frame.bounds.contains(point) else {return nil}
+        // A direct hit can expose an editor nested far below the traversal
+        // budget. Require it to belong to the active window at this point.
+        if let window=focusedWindow(pid:frame.pid),
+           let direct=control(at:point,pid:frame.pid,window:window),
+           let node=readNode(direct.element),let rect=node.frame,frame.bounds.contains(rect.center),
+           !node.secure,!node.hidden,node.enabled,SearchEvidence.editorContains(point,rect:rect),
+           SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:webPage),
+           let matched=address(direct.element,node:node,window:window,visuallySelected:true),
+           let active=focusedWindow(pid:frame.pid),CFEqual(active,window) {return matched}
+        var candidates=[Matched]()
+        walk(frame.pid,bounds:frame.bounds,budget:180) { e,node,window in
+            guard let rect=node.frame,frame.bounds.contains(rect.center),node.enabled,
+                  SearchEvidence.editorContains(point,rect:rect),
+                  SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:webPage),
+                  let match=address(e,node:node,window:window,visuallySelected:true) else {return false}
+            candidates.append(match)
+            return candidates.count>1
+        }
+        guard candidates.count==1,let candidate=candidates.first,
+              let current=focusedWindow(pid:frame.pid),CFEqual(candidate.window,current) else {return nil}
+        if let hit=control(at:point,pid:frame.pid,window:current),
+           !CFEqual(hit.element,candidate.object),!Self.inputRoles.contains(hit.item.role) {return nil}
+        return candidate
+    }
+    func visualEditor(at point:CGPoint,frame:Observation,webPage:Bool=false) async -> AddressedControl? {
+        editor(frame,at:point,webPage:webPage)?.address
+    }
+    /// Only retain an in-memory document fingerprint and host. The title or
+    /// URL of the address bar must never be treated as a page search field.
+    func browserSurface(_ frame:Observation) async -> BrowserSurface {
+        let bounds=frame.effectiveWindowBounds
+        var area:CGRect?
+        var toolbarBottom:CGFloat?
+        var addressBottom:CGFloat?
+        var pageURL:URL?
+        func localURL(_ element:AXUIElement,_ name:String)->URL? {
+            guard let raw=attributes(element,[name])?.first else {return nil}
+            if let url=raw as? URL {return url}
+            if let value=raw as? String {return URL(string:value)}
+            return nil
+        }
+        let active=focusedWindow(pid:frame.pid)
+        if let active {pageURL=localURL(active,kAXDocumentAttribute)}
+        walk(frame.pid,bounds:bounds,budget:150) { element,node,_ in
+            guard let r=node.frame, r.intersects(bounds) else {return false}
+            if node.role=="AXWebArea",r.width>=bounds.width*0.4,r.height>=bounds.height*0.35 {
+                area=r.intersection(bounds)
+                pageURL=localURL(element,kAXURLAttribute) ?? pageURL
+                return true
+            }
+            if node.role=="AXToolbar",r.width>bounds.width*0.4,r.maxY<=bounds.minY+bounds.height*0.32 {
+                toolbarBottom=max(r.maxY,toolbarBottom ?? r.maxY)
+            }
+            if Self.inputRoles.contains(node.role),BrowserSearch.addressShape(label:node.label,identifier:node.identifier,
+                    rect:r,in:bounds,toolbar:false,afterShortcut:false) {
+                addressBottom=max(r.maxY,addressBottom ?? r.maxY)
+            }
+            return false
+        }
+        // A deep document can sit below hundreds of tabs / toolbar elements.
+        // Walk upward from a visible content hit if the breadth-first pass
+        // ran out of time. Never read another window or an embedded frame URL.
+        if (area==nil || pageURL==nil),let active,
+           let leaf=topmost(at:bounds.center,pid:frame.pid) {
+            var parent=leaf
+            var outer:(CGRect,URL?)?
+            let until=DispatchTime.now() + .milliseconds(110)
+            for _ in 0..<42 {
+                guard !Task.isCancelled,DispatchTime.now()<until else {break}
+                if CFEqual(parent,active) {
+                    if let outer {area=outer.0;pageURL=outer.1 ?? pageURL}
+                    break
+                }
+                if let node=readNode(parent),node.role=="AXWebArea",!node.hidden,!node.secure,
+                   let rect=node.frame,rect.width>=bounds.width*0.4,rect.height>=bounds.height*0.35 {
+                    outer=(rect.intersection(bounds),localURL(parent,kAXURLAttribute))
+                }
+                guard let up=self.parent(of:parent,pid:frame.pid) else {break}
+                parent=up
+            }
+        }
+        if addressBottom==nil {
+            addressBottom=frame.ax.items.filter {Self.inputRoles.contains($0.role) &&
+                BrowserSearch.addressShape(label:$0.label,identifier:"",rect:$0.frame,in:bounds,toolbar:false,afterShortcut:false)
+            }.map{$0.frame.maxY}.max()
+        }
+        let top=max(area?.minY ?? toolbarBottom ?? addressBottom ?? bounds.maxY,addressBottom ?? bounds.minY)
+        let content=(area ?? bounds).intersection(CGRect(x:bounds.minX,y:top,width:bounds.width,height:max(0,bounds.maxY-top)))
+        let scheme=pageURL?.scheme?.lowercased()
+        let isSite=scheme=="http" || scheme=="https" || scheme=="file"
+        let blank=(!isSite && BrowserSearch.blankTitle(frame.ax.windowTitle)) || pageURL?.absoluteString=="about:blank"
+        let title=active.flatMap {readNode($0)?.label}
+        return BrowserSurface(content:content,host:isSite ? pageURL?.host:nil,
+                document:isSite ? pageURL?.absoluteString.hashValue:nil,blank:blank,window:frame.windowID,
+                resource:isSite ? BrowserSurface.resourceKey(pageURL):nil,
+                title:title.flatMap{$0.isEmpty ? nil:$0.hashValue})
+    }
+    private func searchBox(_ pid:pid_t,bounds:CGRect,inside page:CGRect?=nil) -> Matched? {
+        var strong=[Matched]()
+        var alternatives=[Matched]()
+        var editors=[Matched]()
+        var buttons=[CGRect]()
+        walk(pid,bounds:bounds,budget:270) { e,node,window in
+            guard let rect=node.frame,bounds.contains(rect.center),node.enabled else {return false}
+            if let page {
+                guard page.contains(rect.center),!BrowserSearch.addressShape(label:node.label,identifier:node.identifier,
+                      rect:rect,in:bounds,toolbar:false,afterShortcut:false) else {return false}
+                if Self.inputRoles.contains(node.role),!SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:true) {return false}
+            }
+            if node.role=="AXButton",SearchEvidence.matchesPrompt(node.label) {
+                buttons.append(rect)
+                return false
+            }
+            let allowedRoles = page != nil
+                ? ["AXTextField","AXComboBox","AXSearchField","AXTextArea"]
+                : ["AXTextField","AXComboBox","AXSearchField"]
+            guard allowedRoles.contains(node.role),
+                  (node.role != "AXTextArea" || rect.height <= 120),
+                  !node.identifier.lowercased().contains("filter") else {return false}
+            let field=address(e,node:node,window:window)
+            let ident=node.identifier.lowercased()
+            let dom=attributes(e,["AXDOMIdentifier","AXDOMClassList"]) ?? []
+            let hints=dom.flatMap { value -> [String] in
+                if let words=value as? [String] {return words}
+                return (value as? String).map{[$0]} ?? []
+            }
+            if node.subrole=="AXSearchField" || node.role=="AXSearchField" ||
+                SearchEvidence.searchIdentifier(ident) || ident.contains("searchfield") ||
+                hints.contains(where:SearchEvidence.searchIdentifier) {
+                if let field {strong.append(field)}
+                return false
+            }
+            let excludedHints = page != nil
+                ? ["地址栏","address","password","密码","url"]
+                : ["message","chat","地址","消息","发送","address","password","url"]
+            if let field,["搜索","查找","search","find","搜尋","尋找"].contains(where:node.label.lowercased().hasPrefix) {
+                alternatives.append(field)
+            } else if let field,!excludedHints.contains(where:(node.label.lowercased()+" "+ident).contains) {
+                editors.append(field)
+            }
+            return false
+        }
+        var matches=strong.isEmpty ? alternatives:strong
+        if matches.isEmpty && buttons.count==1 {
+            matches=editors.filter{SearchEvidence.adjacent($0.address.frame,button:buttons[0])}
+        }
+        if matches.count==1 {return matches[0]}
+        return matches.first{isFocused($0.object,pid:pid)}
+    }
+
+    /// Require a visible result description outside editable controls. Never
+    /// return the text itself, even for a local-only search.
+    func explicitResult(_ frame:Observation,query:String) async -> Bool {
+        if SearchEvidence.explicitResult(frame.ax.windowTitle,query:query) {return true}
+        if SearchEvidence.isResultReport(frame.ax.windowTitle),
+           SearchEvidence.confirmedRows(frame.ax.items,query:query) {return true}
+        var found=false
+        walk(frame.pid,bounds:frame.bounds,budget:130) { e,node,_ in
+            guard ["AXHeading","AXStaticText","AXGroup"].contains(node.role),
+                  let rect=node.frame,frame.bounds.contains(rect.center) else {return false}
+            if SearchEvidence.explicitResult(node.label,query:query) {found=true;return true}
+            guard node.role=="AXStaticText",rect.height<=125,
+                  let text=attributes(e,[kAXValueAttribute])?.first as? String,text.count<=180 else {return false}
+            found=SearchEvidence.explicitResult(text,query:query)
+            return found
+        }
+        return found
+    }
+
+    // On a start page "Search" can be a navigation row, not a text field.
+    // Read only exact navigation labels. Never collect row contents as input.
+    private func namesSearch(_ e:AXUIElement,node:Node,pid:pid_t)->Bool {
+        func isName(_ text:String)->Bool {
+            ["搜索","查找","搜尋","search","find"].contains(text.trimmed.lowercased())
+        }
+        if isName(node.label) {return true}
+        guard node.role=="AXRow" || node.role=="AXCell" else {return false}
+        let deadline=DispatchTime.now() + .milliseconds(22)
+        func check(_ object:AXUIElement,_ depth:Int)->Bool {
+            guard depth<=3,DispatchTime.now()<deadline,let n=readNode(object),!n.secure,!n.hidden,
+                  ["AXRow","AXCell","AXStaticText","AXGroup","AXImage","AXButton"].contains(n.role) else {return false}
+            if isName(n.label) {return true}
+            if ["AXStaticText","AXCell","AXRow"].contains(n.role),
+               let value=attributes(object,[kAXValueAttribute])?.first as? String,isName(value) {return true}
+            if depth==3 || n.role=="AXStaticText" || n.role=="AXImage" {return false}
+            return children(object,pid:pid,limit:5,until:deadline).contains{check($0,depth+1)}
+        }
+        return check(e,0)
+    }
+    private func navigation(_ frame:Observation)->Matched? {
+        var entry:Matched?
+        walk(frame.pid,bounds:frame.bounds,budget:245) { e,n,window in
+            guard ["AXRow","AXTab","AXRadioButton","AXButton"].contains(n.role),n.enabled,
+                  let rect=n.frame,frame.bounds.contains(rect.center),rect.height<=90,
+                  let owner=parent(of:e,pid:frame.pid),let p=readNode(owner) else {return false}
+            let navRow=n.role=="AXRow" && ["AXOutline","AXList","AXTable"].contains(p.role)
+            let navButton=["AXTab","AXRadioButton"].contains(n.role) || (n.role=="AXButton" && p.role=="AXToolbar")
+            guard navRow || navButton,namesSearch(e,node:n,pid:frame.pid) else {return false}
+            if let selected=attributes(e,[kAXSelectedAttribute])?.first as? Bool,selected {return false}
+            entry=address(e,node:n,window:window)
+            return entry != nil
+        }
+        return entry
+    }
+    func searchEntry(_ frame:Observation) async -> AddressedControl? {
+        navigation(frame)?.address
+    }
+    func revealSearch(_ entry:AddressedControl,frame:Observation) async throws -> String? {
+        try Task.checkCancellation()
+        guard let match=navigation(frame),match.address==entry,!secureInput(pid:frame.pid),
+              let window=focusedWindow(pid:frame.pid),CFEqual(window,match.window),
+              let node=readNode(match.object) else {return nil}
+        try DesktopCapture.ensure(frame)
+        if node.role=="AXRow" {
+            var settable:DarwinBoolean=false
+            if AXUIElementIsAttributeSettable(match.object,kAXSelectedAttribute as CFString,&settable) == .success,settable.boolValue {
+                let status=AXUIElementSetAttributeValue(match.object,kAXSelectedAttribute as CFString,kCFBooleanTrue)
+                if status == .success || status == .cannotComplete {return "AXSelected"}
+            }
+            if let list=parent(of:match.object,pid:frame.pid),
+               AXUIElementIsAttributeSettable(list,kAXSelectedRowsAttribute as CFString,&settable) == .success,settable.boolValue {
+                try DesktopCapture.ensure(frame)
+                let status=AXUIElementSetAttributeValue(list,kAXSelectedRowsAttribute as CFString,[match.object] as CFArray)
+                if status == .success || status == .cannotComplete {return "AXSelectedRows"}
+            }
+        }
+        try DesktopCapture.ensure(frame)
+        let status=AXUIElementPerformAction(match.object,kAXPressAction as CFString)
+        return status == .success || status == .cannotComplete ? "AXPress":nil
+    }
+
+    func locateSearch(_ frame:Observation,inside page:CGRect?=nil) async -> AddressedControl? {
+        var selected=searchBox(frame.pid,bounds:frame.effectiveWindowBounds,inside:page)?.address
+        selected?.pageBounds=page
+        return selected
+    }
+    private func focus(_ element:AXUIElement,pid:pid_t,window:AXUIElement) -> Bool {
+        guard !Task.isCancelled,let front=focusedWindow(pid:pid),CFEqual(front,window),
+              !secureInput(pid:pid) else {return false}
+        if isFocused(element,pid:pid) {return true}
+        return AXUIElementSetAttributeValue(element,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
+    }
+    private func isFocused(_ field:AXUIElement,pid:pid_t) -> Bool {
+        var value:CFTypeRef?
+        let app=AXUIElementCreateApplication(pid)
+        let status=AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&value)
+        if status == .success,let value {return CFEqual(field,value)}
+        // Some web bridges omit the application-level focused child, but
+        // still expose AXFocused on the actual field. Do not override a
+        // conflicting focused child or an IPC error.
+        guard status == .noValue || status == .attributeUnsupported || status == .notImplemented else {return false}
+        return attributes(field,[kAXFocusedAttribute])?.first as? Bool == true
+    }
+    private func sameSearch(_ address:AddressedControl,frame:Observation) throws -> Matched {
+        try Task.checkCancellation()
+        try DesktopCapture.ensure(frame)
+        if let field=boundEditor(address,frame:frame) {return field}
+        let inWeb = address.pageBounds != nil
+        let winBounds = frame.effectiveWindowBounds
+        let resolved=address.visuallySelected ? editor(frame,at:address.frame.center,webPage:inWeb):searchBox(frame.pid,bounds:winBounds,inside:address.pageBounds)
+        guard let target=resolved,address.pageBounds?.contains(target.address.frame.center) != false,
+              address.sameEditor(target.address) || (address.overlapsEditor(target.address) && isFocused(target.object,pid:frame.pid)),
+              !secureInput(pid:frame.pid),!Task.isCancelled else {throw DiveError("搜索框已变化，未修改内容。")}
+        return target
+    }
+    func focusSearch(_ address:AddressedControl,frame:Observation) async throws {
+        let match=try sameSearch(address,frame:frame)
+        _=focus(match.object,pid:frame.pid,window:match.window)
+    }
+    func editorPoint(_ address:AddressedControl,frame:Observation) async throws -> CGPoint {
+        let match=try sameSearch(address,frame:frame)
+        let point=match.address.frame.center
+        if let hit=control(at:point,pid:frame.pid,window:match.window) {
+            guard Self.inputRoles.contains(hit.item.role),
+                  match.address.overlapsEditor(.init(frame:hit.item.frame,tag:0)) else {throw TargetMoved.beforeDispatch}
+        }
+        try DesktopCapture.ensure(frame,point:point)
+        return point
+    }
+    /// Compare the one requested query locally. Never return the previous input
+    /// to the model, the history database or the diagnostic log.
+    private func fieldValue(_ field:AXUIElement) -> String? {
+        var value:CFTypeRef?
+        if AXUIElementCopyAttributeValue(field,kAXValueAttribute as CFString,&value) == .success {
+            if let string=value as? String {return string}
+            if let rich=value as? NSAttributedString {return rich.string}
+        }
+        return attributes(field,[kAXValueAttribute])?.first as? String
+    }
+    private func hasQuery(_ field:AXUIElement,_ query:String) -> Bool {
+        guard let value=fieldValue(field) else {return false}
+        return SearchEvidence.queryMatches(value,query)
+    }
+    func fillSearch(_ address:AddressedControl,frame:Observation,query:String) async throws {
+        let match=try sameSearch(address,frame:frame)
+        guard isFocused(match.object,pid:frame.pid) else {throw DiveError("没有定位到可编辑的搜索框。")}
+        if hasQuery(match.object,query) {return}
+        try DesktopCapture.ensure(frame)
+        guard AXUIElementSetAttributeValue(match.object,kAXValueAttribute as CFString,query as CFString) == .success
+        else {throw DiveError("目标应用不接受直接写入搜索词。")}
+    }
+    func searchMatches(_ address:AddressedControl,frame:Observation,query:String,needFocus:Bool) async -> Bool {
+        guard let match=try? sameSearch(address,frame:frame) else {return false}
+        return (!needFocus || isFocused(match.object,pid:frame.pid)) && hasQuery(match.object,query)
+    }
+    func searchFocused(_ address:AddressedControl,frame:Observation) async -> Bool {
+        guard let match=try? sameSearch(address,frame:frame) else {return false}
+        return isFocused(match.object,pid:frame.pid)
+    }
+    /// Read back the focused field locally. Its identifier and width may
+    /// change on every keystroke, so bind by window and overlapping position.
+    private func boundEditor(_ original:AddressedControl,frame:Observation) -> Matched? {
+        let allowCompactTextArea = original.pageBounds != nil || original.visuallySelected
+        let expectedWinBounds = frame.effectiveWindowBounds
+        guard canRead(frame.pid),!secureInput(pid:frame.pid),let window=focusedWindow(pid:frame.pid),
+              let winBounds=focusedWindowBounds(pid:frame.pid),winBounds.close(to:expectedWinBounds,tolerance:8),
+              let raw=attributes(AXUIElementCreateApplication(frame.pid),[kAXFocusedUIElementAttribute])?.first,
+              let field=element(raw,pid:frame.pid),let node=readNode(field),!node.secure,!node.hidden,node.enabled,
+              let rect=node.frame,frame.bounds.contains(rect.center),
+              (["AXTextField","AXSearchField","AXComboBox"].contains(node.role) || (allowCompactTextArea && node.role=="AXTextArea" && rect.height<=120)),
+              let current=address(field,node:node,window:window,visuallySelected:original.visuallySelected),
+              original.overlapsEditor(current.address) || original.sameRowAfterFocus(current.address) else {return nil}
+        if let page=original.pageBounds {
+            guard page.contains(rect.center),!BrowserSearch.addressShape(label:node.label,identifier:node.identifier,
+                      rect:rect,in:expectedWinBounds,toolbar:false,afterShortcut:false) else {return nil}
+        }
+        if let rawWindow=attributes(field,[kAXWindowAttribute])?.first,let owner=element(rawWindow,pid:frame.pid) {
+            guard CFEqual(owner,window) else {return nil}
+        }
+        guard isFocused(field,pid:frame.pid),let active=focusedWindow(pid:frame.pid),CFEqual(window,active) else {return nil}
+        return current
+    }
+    func readBack(_ address:AddressedControl,frame:Observation,query:String) async -> FieldState {
+        guard let field=boundEditor(address,frame:frame),let value=fieldValue(field.object) else {return .missing}
+        if SearchEvidence.queryMatches(value,query) {return .correct}
+        return value.isEmpty ? .empty:.other
+    }
+    func validateSearch(_ address:AddressedControl,frame:Observation,query:String) async throws {
+        let match=try sameSearch(address,frame:frame)
+        guard isFocused(match.object,pid:frame.pid),hasQuery(match.object,query) else {
+            throw DiveError("搜索词或当前焦点已变，未提交。")
+        }
+        try DesktopCapture.ensure(frame)
+    }
+
+    private func isReadOnlyTableLabel(_ element: AXUIElement, pid: pid_t) -> Bool {
+        var writable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &writable) == .success,
+           writable.boolValue {
+            return false
+        }
+        var current = element
+        for _ in 0..<5 {
+            guard let ancestor = parent(of: current, pid: pid) else { break }
+            if let role = attributes(ancestor, [kAXRoleAttribute])?.first as? String,
+               ["AXRow", "AXCell", "AXOutline"].contains(role) {
+                return true
+            }
+            current = ancestor
+        }
+        return false
+    }
+
+    func focusInput(_ item:AXItem,at point:CGPoint,pid:pid_t) -> Bool {
+        guard Self.inputRoles.contains(item.role),let window=focusedWindow(pid:pid),
+              let hit=control(at:point,pid:pid,window:window),item.identity==hit.item.identity,
+              item.frame==hit.item.frame,
+              !isReadOnlyTableLabel(hit.element,pid:pid) else {return false}
+        return focus(hit.element,pid:pid,window:window)
+    }
+
+    /// Only used after the planner chose an actual single-line text field for
+    /// an explicit search. Values are compared in process, never logged.
+    private func focusedInput(in frame:Observation,at point:CGPoint,webPage:Bool=false) -> Matched? {
+        guard !Task.isCancelled,!secureInput(pid:frame.pid),
+              let window=focusedWindow(pid:frame.pid) else {return nil}
+        let app=AXUIElementCreateApplication(frame.pid)
+        var raw:CFTypeRef?
+        let status=AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&raw)
+        let field:AXUIElement
+        if status == .success,let raw,let current=element(raw,pid:frame.pid) {
+            field=current
+        } else if (status == .noValue || status == .attributeUnsupported || status == .notImplemented),
+                  let target=control(at:point,pid:frame.pid,window:window) {
+            field=target.element
+        } else {return nil}
+        guard let node=readNode(field),!node.secure,!node.hidden,node.enabled,
+              let r=node.frame,r.insetBy(dx:-3,dy:-3).contains(point),frame.bounds.contains(r.center),
+              SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:r,webPage:webPage),
+              isFocused(field,pid:frame.pid),let active=focusedWindow(pid:frame.pid),CFEqual(window,active) else {return nil}
+        return address(field,node:node,window:window)
+    }
+    enum FieldState {case missing, empty, other, correct}
+    /// Only for an explicit browser search in the OS-selected browser. A page
+    /// field may look like an address bar. Never treat its content as browser UI.
+    private func locationField(_ frame:Observation,afterShortcut:Bool) -> Matched? {
+        guard canRead(frame.pid),!secureInput(pid:frame.pid),let window=focusedWindow(pid:frame.pid) else {return nil}
+        let app=AXUIElementCreateApplication(frame.pid)
+        var raw:CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&raw) == .success,
+              let raw,let field=element(raw,pid:frame.pid),let n=readNode(field),
+              !n.hidden,!n.secure,n.enabled,let rect=n.frame,frame.bounds.contains(rect.center),
+              ["AXTextField","AXSearchField","AXComboBox"].contains(n.role) else {return nil}
+        var current=field
+        var toolbar=false
+        var belongs=false
+        for _ in 0..<15 {
+            guard let ancestor=parent(of:current,pid:frame.pid) else {break}
+            if CFEqual(ancestor,window) {belongs=true;break}
+            guard let role=attributes(ancestor,[kAXRoleAttribute])?.first as? String,
+                  role != "AXWebArea",role != "AXSheet",role != "AXDialog" else {return nil}
+            if role=="AXToolbar" {toolbar=true}
+            current=ancestor
+        }
+        guard belongs,BrowserSearch.addressShape(label:n.label,identifier:n.identifier,rect:rect,in:frame.effectiveWindowBounds,
+                        toolbar:toolbar,afterShortcut:afterShortcut),isFocused(field,pid:frame.pid) else {return nil}
+        return address(field,node:n,window:window)
+    }
+    func locationState(_ frame:Observation,query:String,afterShortcut:Bool,
+                       matching prior:AddressedControl?=nil) async -> (AddressedControl,FieldState)? {
+        guard let field=locationField(frame,afterShortcut:afterShortcut) else {return nil}
+        if let prior,!prior.overlapsEditor(field.address) {return nil}
+        var raw:CFTypeRef?
+        guard AXUIElementCopyAttributeValue(field.object,kAXValueAttribute as CFString,&raw) == .success,
+              let value=raw as? String else {return nil}
+        return (field.address,value==query ? .correct : (value.isEmpty ? .empty:.other))
+    }
+    // The public snapshot omits long titles and redacts identifiers. Compare
+    // in process when that title was truncated, without exporting its value.
+    func windowTitleMatches(_ frame:Observation,query:String) async -> Bool {
+        guard canRead(frame.pid),let window=focusedWindow(pid:frame.pid),
+              let bounds=focusedWindowBounds(pid:frame.pid),frame.effectiveWindowBounds.close(to:bounds,tolerance:8),
+              let title=attributes(window,[kAXTitleAttribute])?.first as? String,
+              let current=focusedWindow(pid:frame.pid),CFEqual(window,current) else {return false}
+        return BrowserSearch.resultTitle(title,contains:query)
+    }
+    func fieldState(_ frame:Observation,at point:CGPoint,query:String,webPage:Bool=false) async -> FieldState {
+        guard let field=focusedInput(in:frame,at:point,webPage:webPage) else {return .missing}
+        guard let text=fieldValue(field.object) else {return .missing}
+        return SearchEvidence.queryMatches(text,query) ? .correct : (text.isEmpty ? .empty:.other)
+    }
+}

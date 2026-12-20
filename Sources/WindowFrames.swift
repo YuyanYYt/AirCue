@@ -1,0 +1,593 @@
+import AppKit
+import CoreMedia
+import CoreGraphics
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+
+struct DisplayScreenInfo: Equatable, Sendable {
+    let displayID: CGDirectDisplayID
+    let quartzBounds: CGRect
+    let cocoaFrame: CGRect
+    let visibleCocoaFrame: CGRect
+    let scaleFactor: CGFloat
+    let isMain: Bool
+}
+
+enum DisplayGeometry {
+    static var primaryDisplayHeight: CGFloat {
+        CGDisplayBounds(CGMainDisplayID()).height
+    }
+
+    static func activeDisplays() -> [DisplayScreenInfo] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            let mainID = CGMainDisplayID()
+            let bounds = CGDisplayBounds(mainID)
+            let cocoa = NSScreen.main?.frame ?? bounds
+            let visible = NSScreen.main?.visibleFrame ?? cocoa
+            let scale = NSScreen.main?.backingScaleFactor ?? 1.0
+            return [DisplayScreenInfo(displayID: mainID, quartzBounds: bounds, cocoaFrame: cocoa, visibleCocoaFrame: visible, scaleFactor: scale, isMain: true)]
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        var actual: UInt32 = 0
+        guard CGGetActiveDisplayList(count, &ids, &actual) == .success else { return [] }
+        let mainID = CGMainDisplayID()
+        let screens = Thread.isMainThread ? NSScreen.screens : DispatchQueue.main.sync { NSScreen.screens }
+        var screenByID = [CGDirectDisplayID: NSScreen]()
+        for screen in screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                screenByID[CGDirectDisplayID(num.uint32Value)] = screen
+            }
+        }
+        return ids.prefix(Int(actual)).map { id in
+            let quartz = CGDisplayBounds(id)
+            let screen = screenByID[id]
+            let cocoa = screen?.frame ?? quartzToCocoa(rect: quartz)
+            let visible = screen?.visibleFrame ?? cocoa
+            let scale = screen?.backingScaleFactor ?? 1.0
+            return DisplayScreenInfo(
+                displayID: id,
+                quartzBounds: quartz,
+                cocoaFrame: cocoa,
+                visibleCocoaFrame: visible,
+                scaleFactor: scale,
+                isMain: id == mainID
+            )
+        }
+    }
+
+    static func quartzToCocoa(point: CGPoint, primaryHeight: CGFloat = primaryDisplayHeight) -> CGPoint {
+        CGPoint(x: point.x, y: primaryHeight - point.y)
+    }
+
+    static func cocoaToQuartz(point: CGPoint, primaryHeight: CGFloat = primaryDisplayHeight) -> CGPoint {
+        CGPoint(x: point.x, y: primaryHeight - point.y)
+    }
+
+    static func quartzToCocoa(rect: CGRect, primaryHeight: CGFloat = primaryDisplayHeight) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    static func cocoaToQuartz(rect: CGRect, primaryHeight: CGFloat = primaryDisplayHeight) -> CGRect {
+        CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+    }
+
+    static func mapNormalized(x: UInt16, y: UInt16, in bounds: CGRect) -> CGPoint {
+        CGPoint(x: cpt_map(x, bounds.minX, bounds.width), y: cpt_map(y, bounds.minY, bounds.height))
+    }
+
+    static func display(containingQuartzPoint point: CGPoint) -> DisplayScreenInfo? {
+        let displays = activeDisplays()
+        if let hit = displays.first(where: { $0.quartzBounds.contains(point) }) {
+            return hit
+        }
+        return displays.first(where: { $0.isMain }) ?? displays.first
+    }
+
+    static func clampQuartzPoint(_ point: CGPoint, to bounds: CGRect) -> CGPoint {
+        guard bounds.width > 0, bounds.height > 0 else { return point }
+        return CGPoint(
+            x: min(max(point.x, bounds.minX), bounds.maxX - 1),
+            y: min(max(point.y, bounds.minY), bounds.maxY - 1)
+        )
+    }
+}
+
+/// Capture a single complete video frame when the screenshot service
+/// cannot create a still. The filter never contains another application.
+/// No microphone, sound output, recording file or long-lived stream.
+private final class SingleFrameOutput:NSObject,SCStreamDelegate,SCStreamOutput,@unchecked Sendable {
+    let frames:AsyncThrowingStream<CGImage,Error>
+    private let continuation:AsyncThrowingStream<CGImage,Error>.Continuation
+    override init() {
+        let pipe=AsyncThrowingStream<CGImage,Error>.makeStream(bufferingPolicy:.bufferingOldest(1))
+        frames=pipe.stream
+        continuation=pipe.continuation
+        super.init()
+    }
+    func abort(_ error:Error) {continuation.finish(throwing:error)}
+    func stream(_ stream:SCStream,didStopWithError error:Error) {abort(error)}
+    func stream(_ stream:SCStream,didOutputSampleBuffer buffer:CMSampleBuffer,of type:SCStreamOutputType) {
+        guard type == .screen,buffer.isValid,
+              let info=CMSampleBufferGetSampleAttachmentsArray(buffer,createIfNecessary:false) as? [[SCStreamFrameInfo:Any]],
+              let status=info.first?[.status] as? Int,status==SCFrameStatus.complete.rawValue,
+              let pixels=buffer.imageBuffer else {return}
+        var frame:CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(pixels,options:nil,imageOut:&frame)==noErr,let frame else {return}
+        continuation.yield(frame)
+        continuation.finish()
+    }
+    private func start(_ stream:SCStream) {
+        stream.startCapture { [weak self] error in
+            if let error {self?.abort(error)}
+        }
+    }
+    static func capture(_ filter:SCContentFilter,configuration:SCStreamConfiguration) async throws -> CGImage {
+        try Task.checkCancellation()
+        let output=SingleFrameOutput()
+        configuration.pixelFormat=kCVPixelFormatType_32BGRA
+        configuration.queueDepth=3
+        configuration.minimumFrameInterval=CMTime(value:1,timescale:15)
+        let stream=SCStream(filter:filter,configuration:configuration,delegate:output)
+        try stream.addStreamOutput(output,type:.screen,sampleHandlerQueue:DispatchQueue(label:"com.aircue.mac.window-frame"))
+        let timeout=Task {
+            do {try await Task.sleep(for:.milliseconds(1100))}
+            catch {return}
+            output.abort(DiveError("目标窗口没有及时返回完整画面。"))
+        }
+        output.start(stream)
+        defer {
+            timeout.cancel()
+            try? stream.removeStreamOutput(output,type:.screen)
+            stream.stopCapture(completionHandler:nil)
+        }
+        for try await image in output.frames {
+            try Task.checkCancellation()
+            return image
+        }
+        try Task.checkCancellation()
+        throw DiveError("系统未返回完整窗口画面。")
+    }
+}
+
+enum WindowFrames {
+    static func hasContent(_ sample:[UInt8])->Bool {
+        guard sample.count>20,let low=sample.min(),let high=sample.max(),Int(high)-Int(low)>22 else {return false}
+        // Count both dark and light content so one black border around a
+        // white sheet can't be mistaken for a rendered application.
+        var dark=0,light=0
+        let required=max(2,sample.count/350)
+        for pixel in sample {
+            if Int(pixel)-Int(low)>12 {light+=1}
+            if Int(high)-Int(pixel)>12 {dark+=1}
+            if dark>=required && light>=required {return true}
+        }
+        return false
+    }
+    fileprivate static func usable(_ image:CGImage)->Bool {
+        guard let sample=try? Picture.luma(image,width:192,height:120) else {return false}
+        return hasContent(sample)
+    }
+    static func localCheck(_ request:String)->Bool {
+        ["检测桌面采集","检查桌面采集","检测窗口采集","检查窗口采集","检测当前窗口","检查当前窗口采集"].contains(request.trimmed.trimmingCharacters(in:.punctuationCharacters))
+    }
+    static func ownApplications(in content:SCShareableContent) async -> [SCRunningApplication] {
+        let ownPID=ProcessInfo.processInfo.processIdentifier
+        let ownBundles=Set(["com.aircue.mac",Bundle.main.bundleIdentifier?.lowercased()].compactMap{$0}.filter{!$0.isEmpty})
+        var candidates=content.applications+content.windows.compactMap(\.owningApplication)
+        if !candidates.contains(where:{$0.processID==ownPID}), #available(macOS 14.4,*) {
+            if let own=try? await SCShareableContent.currentProcess {
+                candidates+=(own.applications+own.windows.compactMap(\.owningApplication)).filter{$0.processID==ownPID}
+            }
+        }
+        var seen=Set<pid_t>()
+        return candidates.filter { app in
+            guard app.processID>0 else {return false}
+            let match=app.processID==ownPID || ownBundles.contains(app.bundleIdentifier.lowercased())
+            return match && seen.insert(app.processID).inserted
+        }
+    }
+    static func captureDesktop(display:SCDisplay,available:SCShareableContent,excludedWindows:[SCWindow],size:(width:Int,height:Int),
+                               validate:() throws -> Void) async throws -> (CGImage,String,Bool) {
+        func configuration()->SCStreamConfiguration {
+            let config=SCStreamConfiguration()
+            config.width=size.width
+            config.height=size.height
+            config.capturesAudio=false
+            config.showsCursor=false
+            config.shouldBeOpaque=true
+            config.scalesToFit=true
+            config.preservesAspectRatio=true
+            config.colorSpaceName=CGColorSpace.sRGB
+            return config
+        }
+        let ownApps=await ownApplications(in:available)
+        let filter:SCContentFilter = !ownApps.isEmpty
+            ? SCContentFilter(display:display,excludingApplications:ownApps,exceptingWindows:[])
+            : SCContentFilter(display:display,excludingWindows:excludedWindows)
+        do {
+            let shot=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:configuration())
+            if usable(shot) {return (shot,"SC.desktop",false)}
+        } catch {
+            guard DesktopCapture.transientCaptureError(error as NSError) != nil else {throw error}
+        }
+        try validate()
+        let image=try await SingleFrameOutput.capture(filter,configuration:configuration())
+        return (image,"SC.desktop.stream",false)
+    }
+    static func displayCrop(window:CGRect,display:CGRect) -> CGRect? {
+        guard display.contains(window),!window.isEmpty else {return nil}
+        return window.offsetBy(dx:-display.minX,dy:-display.minY)
+    }
+    static func capture(window:SCWindow,available:SCShareableContent,size:(width:Int,height:Int),
+                        validate:() throws -> Void) async throws -> (CGImage,String,Bool) {
+        func configuration()->SCStreamConfiguration {
+            let config=SCStreamConfiguration()
+            config.width=size.width
+            config.height=size.height
+            config.capturesAudio=false
+            if #available(macOS 14.2,*) {config.includeChildWindows=true}
+            config.showsCursor=false
+            config.ignoreShadowsSingleWindow=true
+            config.shouldBeOpaque=true
+            config.scalesToFit=true
+            config.preservesAspectRatio=true
+            config.colorSpaceName=CGColorSpace.sRGB
+            return config
+        }
+        let filter=SCContentFilter(desktopIndependentWindow:window)
+        let original:Int
+        do {
+            let shot=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:configuration())
+            if usable(shot) {return (shot,"SC.window",false)}
+            original=0
+        } catch {
+            guard DesktopCapture.transientCaptureError(error as NSError) != nil else {throw error}
+            original=(error as NSError).code
+        }
+        try validate()
+        if DesktopCapture.Window(id:window.windowID,bounds:window.frame).reportedUnshared {
+            // Keep only native control geometry in this path. A constant empty
+            // local image cannot be used for planning, OCR or uploaded.
+            guard let context=CGContext(data:nil,width:2,height:2,bitsPerComponent:8,bytesPerRow:0,
+                                        space:CGColorSpaceCreateDeviceGray(),bitmapInfo:0),
+                  let empty=context.makeImage() else {throw DiveError("此窗口没有提供可用画面。")}
+            return (empty,"AX.only[\(original)]",true)
+        }
+        // A cropped display is used only with an explicit one-window include
+        // list. Never fall through to an unfiltered desktop screenshot.
+        if let display=available.displays.first(where:{$0.frame.contains(window.frame)}),
+           let crop=displayCrop(window:window.frame,display:display.frame) {
+            let isolated=SCContentFilter(display:display,including:[window])
+            let config=configuration()
+            config.sourceRect=crop
+            config.ignoreShadowsDisplay=true
+            do {
+                let image=try await SCScreenshotManager.captureImage(contentFilter:isolated,configuration:config)
+                if usable(image) {return (image,"SC.filtered[\(original)]",false)}
+            } catch {
+                guard DesktopCapture.transientCaptureError(error as NSError) != nil else {throw error}
+            }
+        }
+        try validate()
+        let image=try await SingleFrameOutput.capture(filter,configuration:configuration())
+        let peers=available.windows.filter{$0.owningApplication?.processID==window.owningApplication?.processID &&
+            $0.frame.intersects(window.frame) && $0.isOnScreen}.count
+        return (image,"SC.stream[\(original)] layers=\(peers)",false)
+    }
+}
+
+/// Task-scoped reusable single-window SCStream slot with latest-frame-wins
+/// semantics, post-action freshness enforcement, and graceful fallback.
+final class FrameSlot: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
+    private struct CachedFrame {
+        let windowID: CGWindowID
+        let width: Int
+        let height: Int
+        let image: CGImage
+        let capturedNs: UInt64
+    }
+    private struct Waiter {
+        let id: UUID
+        let windowID: CGWindowID
+        let width: Int
+        let height: Int
+        let thresholdNs: UInt64
+        let continuation: CheckedContinuation<CGImage?, Never>
+    }
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.aircue.mac.window-frame", qos: .userInitiated)
+    private var stream: SCStream?
+    private var activeWindowID: CGWindowID?
+    private var activeWidth = 0
+    private var activeHeight = 0
+    private var cached: CachedFrame?
+    private var minTimestampNs: UInt64 = 0
+    private var streamGeneration: UInt64 = 0
+    private var failed = false
+    private var waiters = [Waiter]()
+    private var onFrameCallback: (@Sendable (CGImage) -> Void)?
+
+    func setFrameObserver(_ callback: (@Sendable (CGImage) -> Void)?) {
+        lock.withLock { onFrameCallback = callback }
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    private static func hostNowNs() -> UInt64 {
+        let scaled = CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 1_000_000_000, method: .default)
+        return UInt64(max(0, scaled.value))
+    }
+
+    func invalidateCachedFrame() {
+        markNotBefore(ns: Self.hostNowNs())
+    }
+
+    func markNotBefore(ns: UInt64 = hostNowNs()) {
+        lock.withLock {
+            minTimestampNs = max(minTimestampNs, ns)
+            if let c = cached, c.capturedNs < minTimestampNs {
+                cached = nil
+            }
+        }
+    }
+
+    func invalidate() {
+        let (oldStream, pending) = lock.withLock { () -> (SCStream?, [Waiter]) in
+            streamGeneration &+= 1
+            let s = stream
+            stream = nil
+            activeWindowID = nil
+            activeWidth = 0
+            activeHeight = 0
+            cached = nil
+            failed = false
+            let w = waiters
+            waiters.removeAll()
+            return (s, w)
+        }
+
+        for waiter in pending {
+            waiter.continuation.resume(returning: nil)
+        }
+        if let oldStream {
+            try? oldStream.removeStreamOutput(self, type: .screen)
+            oldStream.stopCapture(completionHandler: nil)
+        }
+    }
+
+    private func resolveWaiter(id: UUID, image: CGImage?) {
+        lock.lock()
+        let index = waiters.firstIndex { $0.id == id }
+        let waiter = index.map { waiters.remove(at: $0) }
+        lock.unlock()
+        waiter?.continuation.resume(returning: image)
+    }
+
+    private func failStream(_ target: SCStream) {
+        lock.lock()
+        guard stream === target else {
+            lock.unlock()
+            return
+        }
+        stream = nil
+        failed = true
+        cached = nil
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+
+        for waiter in pending {
+            waiter.continuation.resume(returning: nil)
+        }
+        try? target.removeStreamOutput(self, type: .screen)
+        target.stopCapture(completionHandler: nil)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        failStream(stream)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, buffer.isValid,
+              let info = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let status = info.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let pixels = buffer.imageBuffer else { return }
+        var cg: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &cg) == noErr, let frame = cg else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        let frameNs: UInt64
+        if pts.isNumeric {
+            let scaled = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default)
+            frameNs = scaled.value > 0 ? UInt64(scaled.value) : Self.hostNowNs()
+        } else {
+            frameNs = Self.hostNowNs()
+        }
+
+        let (ready, observer) = lock.withLock { () -> ([Waiter], (@Sendable (CGImage) -> Void)?) in
+            guard self.stream === stream, let winID = activeWindowID else { return ([], nil) }
+            guard frameNs >= minTimestampNs else { return ([], nil) }
+            let width = activeWidth
+            let height = activeHeight
+            cached = CachedFrame(windowID: winID, width: width, height: height, image: frame, capturedNs: frameNs)
+            var matched = [Waiter]()
+            var remaining = [Waiter]()
+            for waiter in waiters {
+                if waiter.windowID == winID && waiter.width == width && waiter.height == height && frameNs >= waiter.thresholdNs {
+                    matched.append(waiter)
+                } else {
+                    remaining.append(waiter)
+                }
+            }
+            waiters = remaining
+            return (matched, onFrameCallback)
+        }
+
+        for waiter in ready {
+            waiter.continuation.resume(returning: frame)
+        }
+        observer?(frame)
+    }
+
+    private func ensureStream(for window: SCWindow, size: (width: Int, height: Int)) async throws {
+        enum ActionState {
+            case reuse
+            case create(SCStream?, [Waiter], UInt64)
+        }
+        let state = lock.withLock { () -> ActionState in
+            if stream != nil, !failed, activeWindowID == window.windowID,
+               activeWidth == size.width, activeHeight == size.height {
+                return .reuse
+            }
+            streamGeneration &+= 1
+            let gen = streamGeneration
+            let oldStream = stream
+            let oldWaiters = waiters
+            stream = nil
+            waiters.removeAll()
+            cached = nil
+            failed = false
+            activeWindowID = window.windowID
+            activeWidth = size.width
+            activeHeight = size.height
+            return .create(oldStream, oldWaiters, gen)
+        }
+        guard case .create(let oldStream, let oldWaiters, let gen) = state else { return }
+
+        for waiter in oldWaiters {
+            waiter.continuation.resume(returning: nil)
+        }
+        if let oldStream {
+            try? oldStream.removeStreamOutput(self, type: .screen)
+            try? await oldStream.stopCapture()
+        }
+
+        let config = SCStreamConfiguration()
+        config.width = size.width
+        config.height = size.height
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.queueDepth = 3
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        config.capturesAudio = false
+        if #available(macOS 14.2, *) { config.includeChildWindows = true }
+        config.showsCursor = false
+        config.ignoreShadowsSingleWindow = true
+        config.shouldBeOpaque = true
+        config.scalesToFit = true
+        config.preservesAspectRatio = true
+        config.colorSpaceName = CGColorSpace.sRGB
+
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+
+        let installed = lock.withLock { () -> Bool in
+            guard streamGeneration == gen, activeWindowID == window.windowID,
+                  activeWidth == size.width, activeHeight == size.height else {
+                return false
+            }
+            stream = newStream
+            return true
+        }
+        guard installed else {
+            try? newStream.removeStreamOutput(self, type: .screen)
+            return
+        }
+
+        do {
+            try await newStream.startCapture()
+        } catch {
+            failStream(newStream)
+            throw error
+        }
+
+        let stillValid = lock.withLock {
+            self.stream === newStream && self.streamGeneration == gen
+        }
+        if !stillValid {
+            try? newStream.removeStreamOutput(self, type: .screen)
+            try? await newStream.stopCapture()
+        }
+    }
+
+    func latestFrame(for window: SCWindow, available: SCShareableContent, size: (width: Int, height: Int),
+                     maxAgeMs: Int = 260, notBeforeNs: UInt64 = 0,
+                     validate: () throws -> Void) async throws -> (CGImage, String, Bool) {
+        try Task.checkCancellation()
+        try validate()
+
+        let nowNs = Self.hostNowNs()
+        let hit = lock.withLock { () -> CGImage? in
+            let thresholdNs = max(minTimestampNs, notBeforeNs)
+            return cached.flatMap { c -> CGImage? in
+                guard c.windowID == window.windowID, c.width == size.width, c.height == size.height,
+                      c.capturedNs >= thresholdNs else { return nil }
+                let ageNs = nowNs >= c.capturedNs ? (nowNs - c.capturedNs) : 0
+                guard ageNs < UInt64(maxAgeMs) * 1_000_000 else { return nil }
+                return c.image
+            }
+        }
+
+        if let hit, WindowFrames.usable(hit) {
+            return (hit, "SC.slot", false)
+        }
+
+        if DesktopCapture.Window(id: window.windowID, bounds: window.frame).reportedUnshared {
+            invalidate()
+            return try await WindowFrames.capture(window: window, available: available, size: size, validate: validate)
+        }
+
+        do {
+            try await ensureStream(for: window, size: size)
+        } catch {
+            invalidate()
+            return try await WindowFrames.capture(window: window, available: available, size: size, validate: validate)
+        }
+
+        let waiterID = UUID()
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            self?.resolveWaiter(id: waiterID, image: nil)
+        }
+        let received: CGImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                enum WaitState {
+                    case immediate(CGImage?)
+                    case waiting
+                }
+                let state = lock.withLock { () -> WaitState in
+                    if failed || stream == nil || activeWindowID != window.windowID ||
+                        activeWidth != size.width || activeHeight != size.height {
+                        return .immediate(nil)
+                    }
+                    let thresholdNs = max(minTimestampNs, notBeforeNs)
+                    if let c = cached, c.windowID == window.windowID, c.width == size.width, c.height == size.height,
+                       c.capturedNs >= thresholdNs {
+                        return .immediate(c.image)
+                    }
+                    waiters.append(Waiter(id: waiterID, windowID: window.windowID, width: size.width,
+                                          height: size.height, thresholdNs: thresholdNs, continuation: cont))
+                    return .waiting
+                }
+                if case .immediate(let img) = state {
+                    cont.resume(returning: img)
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.resolveWaiter(id: waiterID, image: nil)
+        }
+        timeoutTask.cancel()
+
+        try Task.checkCancellation()
+        try validate()
+        if let received, WindowFrames.usable(received) {
+            return (received, "SC.slot", false)
+        }
+        invalidate()
+        return try await WindowFrames.capture(window: window, available: available, size: size, validate: validate)
+    }
+}

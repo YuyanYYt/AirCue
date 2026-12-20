@@ -1,0 +1,1336 @@
+import AppKit
+import ApplicationServices
+import Carbon
+
+struct CursorRoute {
+    let start: CGPoint
+    let end: CGPoint
+    var length: Double { hypot(end.x - start.x, end.y - start.y) }
+    var milliseconds: Int { length < 2 ? 0 : min(280, 90 + Int(sqrt(length) * 4.6)) }
+    func point(at fraction: Double) -> CGPoint {
+        let t = max(0, min(fraction, 1))
+        let u = t * t * (3 - 2 * t)
+        return CGPoint(x: start.x + (end.x - start.x) * u, y: start.y + (end.y - start.y) * u)
+    }
+}
+
+struct PacingConfig: Equatable, Sendable {
+    var clickQuietPeriodMs: Int
+    var keyboardQuietPeriodMs: Int
+    var pointerQuietPeriodMs: Int
+    var textEventMilliseconds: Double
+
+    init(
+        clickQuietPeriodMs: Int = 60,
+        keyboardQuietPeriodMs: Int = 40,
+        pointerQuietPeriodMs: Int = 25,
+        textEventMilliseconds: Double = 0.25
+    ) {
+        self.clickQuietPeriodMs = max(0, min(clickQuietPeriodMs, 2000))
+        self.keyboardQuietPeriodMs = max(0, min(keyboardQuietPeriodMs, 2000))
+        self.pointerQuietPeriodMs = max(0, min(pointerQuietPeriodMs, 2000))
+        self.textEventMilliseconds = max(0.0, min(textEventMilliseconds, 50.0))
+    }
+}
+
+/// Replicates Skydive `ClickPacing` (`FUN_100a32228`): configurable quiet periods
+/// with cancellable `ContinuousClock` sleep so steering or abort interrupts cleanly.
+final class ClickPacing: @unchecked Sendable {
+    enum Category: Sendable { case click, keyboard, pointer }
+
+    private let lock = NSLock()
+    private var _config: PacingConfig
+    private var nextAllowed: ContinuousClock.Instant?
+    private var sleepTask: Task<Void, Never>?
+
+    var config: PacingConfig {
+        get { lock.withLock { _config } }
+        set { lock.withLock { _config = newValue } }
+    }
+
+    init(config: PacingConfig = PacingConfig()) {
+        self._config = config
+    }
+
+    func quietPeriod(for category: Category) -> Duration {
+        let cfg = config
+        switch category {
+        case .click: return .milliseconds(cfg.clickQuietPeriodMs)
+        case .keyboard: return .milliseconds(cfg.keyboardQuietPeriodMs)
+        case .pointer: return .milliseconds(cfg.pointerQuietPeriodMs)
+        }
+    }
+
+    func waitIfNeeded() async throws {
+        try Task.checkCancellation()
+        let deadline = lock.withLock { () -> ContinuousClock.Instant? in
+            guard let d = nextAllowed else { return nil }
+            if ContinuousClock.now >= d {
+                nextAllowed = nil
+                return nil
+            }
+            return d
+        }
+        guard let deadline else { return }
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        let waiter = Task<Void, Never> {
+            _ = try? await Task.sleep(for: remaining)
+        }
+        lock.withLock {
+            sleepTask?.cancel()
+            sleepTask = waiter
+        }
+        defer {
+            lock.withLock {
+                if sleepTask == waiter { sleepTask = nil }
+            }
+            waiter.cancel()
+        }
+        await withTaskCancellationHandler {
+            await waiter.value
+        } onCancel: {
+            waiter.cancel()
+        }
+        try Task.checkCancellation()
+        lock.withLock {
+            if let d = nextAllowed, ContinuousClock.now >= d {
+                nextAllowed = nil
+            }
+        }
+    }
+
+    func markCompleted(_ category: Category) {
+        let dur = quietPeriod(for: category)
+        guard dur > .zero else { return }
+        let candidate = ContinuousClock.now + dur
+        lock.withLock {
+            if let existing = nextAllowed {
+                nextAllowed = max(existing, candidate)
+            } else {
+                nextAllowed = candidate
+            }
+        }
+    }
+
+    func waitQuietPeriod(_ category: Category) async throws {
+        markCompleted(category)
+        try await waitIfNeeded()
+    }
+
+    func cancel() {
+        let pending = lock.withLock { () -> Task<Void, Never>? in
+            nextAllowed = nil
+            let t = sleepTask
+            sleepTask = nil
+            return t
+        }
+        pending?.cancel()
+    }
+}
+
+/// Replicates Skydive `DesktopText` (`textEventMilliseconds` configurable delay + `<= 20` UTF-16 chunking).
+struct DesktopText: Sendable {
+    let textEventMilliseconds: Double
+
+    init(textEventMilliseconds: Double = 0.25) {
+        self.textEventMilliseconds = max(0.0, min(textEventMilliseconds, 50.0))
+    }
+
+    var chunkDelay: Duration {
+        let us = Int64((textEventMilliseconds * 1000.0).rounded())
+        return us > 0 ? .microseconds(us) : .zero
+    }
+
+    static func chunks(_ text: String) -> [[UInt16]] {
+        // Keep grapheme clusters intact when possible. Quartz accepts at most
+        // 20 UTF-16 code units per event. Never cut a UTF-16 surrogate pair.
+        var result = [[UInt16]]()
+        var part = [UInt16]()
+        for ch in text {
+            if part.count + ch.utf16.count > 20, !part.isEmpty {
+                result.append(part)
+                part = []
+            }
+            if ch.utf16.count > 20 {
+                for scalar in ch.unicodeScalars {
+                    if part.count + scalar.utf16.count > 20, !part.isEmpty {
+                        result.append(part)
+                        part = []
+                    }
+                    part += scalar.utf16
+                }
+            } else {
+                part += ch.utf16
+            }
+        }
+        if !part.isEmpty { result.append(part) }
+        return result
+    }
+
+    func segments(for text: String) -> [[UInt16]] {
+        text.count <= 160 ? text.flatMap { Self.chunks(String($0)) } : Self.chunks(text)
+    }
+}
+
+struct HIDEventPayload: Equatable, Sendable {
+    enum Kind: UInt32, Sendable {
+        case leftMouseDown = 1
+        case leftMouseUp = 2
+        case rightMouseDown = 3
+        case rightMouseUp = 4
+        case mouseMoved = 5
+        case leftMouseDragged = 6
+        case rightMouseDragged = 7
+        case keyDown = 10
+        case keyUp = 11
+        case flagsChanged = 12
+        case scrollWheel = 22
+        case otherMouseDown = 25
+        case otherMouseUp = 26
+        case otherMouseDragged = 27
+    }
+
+    let kind: Kind
+    var location: CGPoint?
+    var flags: UInt32 = 0
+    var keyCode: UInt16 = 0
+    var buttonNumber: UInt8 = 0
+    var clickState: Int32 = 1
+    var scrollDeltaY: Int32 = 0
+    var scrollDeltaX: Int32 = 0
+    var unicodeUnits: [UInt16] = []
+
+    static func from(event: CGEvent) -> HIDEventPayload? {
+        let kind: Kind
+        switch event.type {
+        case .leftMouseDown: kind = .leftMouseDown
+        case .leftMouseUp: kind = .leftMouseUp
+        case .rightMouseDown: kind = .rightMouseDown
+        case .rightMouseUp: kind = .rightMouseUp
+        case .mouseMoved: kind = .mouseMoved
+        case .leftMouseDragged: kind = .leftMouseDragged
+        case .rightMouseDragged: kind = .rightMouseDragged
+        case .keyDown: kind = .keyDown
+        case .keyUp: kind = .keyUp
+        case .flagsChanged: kind = .flagsChanged
+        case .scrollWheel: kind = .scrollWheel
+        case .otherMouseDown: kind = .otherMouseDown
+        case .otherMouseUp: kind = .otherMouseUp
+        case .otherMouseDragged: kind = .otherMouseDragged
+        default: return nil
+        }
+        let isMouse: Bool = {
+            switch kind {
+            case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                 .mouseMoved, .leftMouseDragged, .rightMouseDragged,
+                 .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel:
+                return true
+            case .keyDown, .keyUp, .flagsChanged:
+                return false
+            }
+        }()
+        return HIDEventPayload(
+            kind: kind,
+            location: isMouse ? event.location : nil,
+            flags: UInt32(truncatingIfNeeded: event.flags.rawValue),
+            keyCode: UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode)),
+            buttonNumber: UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber)),
+            clickState: Int32(clamping: event.getIntegerValueField(.mouseEventClickState)),
+            scrollDeltaY: Int32(clamping: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)),
+            scrollDeltaX: Int32(clamping: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
+        )
+    }
+}
+
+/// Primary `CGEvent` poster with `IOHIDPostEvent` (`CptHIDPostEvent`) fallback
+/// and an injectable `transport` closure for unit testing without hardware HID injection.
+final class VirtualInput: @unchecked Sendable {
+    typealias Transport = @Sendable (HIDEventPayload) -> OSStatus
+    typealias CGPoster = @Sendable (CGEvent) -> Bool
+
+    private let cgPoster: CGPoster
+    private let transport: Transport
+
+    init(
+        cgPoster: CGPoster? = nil,
+        transport: Transport? = nil
+    ) {
+        self.cgPoster = cgPoster ?? { event in
+            event.post(tap: .cghidEventTap)
+            return true
+        }
+        self.transport = transport ?? { payload in
+            let pt = payload.location ?? .zero
+            return OSStatus(CptHIDPostEvent(
+                payload.kind.rawValue,
+                Double(pt.x),
+                Double(pt.y),
+                payload.location != nil,
+                payload.flags,
+                payload.keyCode,
+                payload.buttonNumber,
+                payload.clickState,
+                payload.scrollDeltaY,
+                payload.scrollDeltaX
+            ))
+        }
+    }
+
+    static var hasAccess: Bool {
+        CptHIDHasAccess()
+    }
+
+    @discardableResult
+    func post(_ event: CGEvent?, payload: HIDEventPayload) throws -> Bool {
+        if let event {
+            event.setIntegerValueField(.eventSourceUserData, value: Int64(0x4350544400000000) | Int64(getpid()))
+            if cgPoster(event) {
+                return false
+            }
+        }
+        let status = transport(payload)
+        guard status == noErr else {
+            throw DiveError("虚拟输入派发失败（HID \(status)）。")
+        }
+        return true
+    }
+}
+
+/// Tracks held mouse buttons, regular keys, and modifier flags so `release` or
+/// task abort/cancellation always restores balanced up events.
+final class HeldInputState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var heldKeys = [CGKeyCode]()
+    private var heldModifiers = [(code: CGKeyCode, flag: CGEventFlags)]()
+    private var heldButtons = [(button: CGMouseButton, location: CGPoint)]()
+
+    var hasHeldMouseButton: Bool {
+        lock.withLock { !heldButtons.isEmpty }
+    }
+
+    var primaryHeldButton: CGMouseButton? {
+        lock.withLock { heldButtons.last?.button }
+    }
+
+    var hasHeldInput: Bool {
+        lock.withLock { !heldKeys.isEmpty || !heldModifiers.isEmpty || !heldButtons.isEmpty }
+    }
+
+    func recordMouseDown(_ button: CGMouseButton, at location: CGPoint) {
+        lock.withLock {
+            heldButtons.removeAll { $0.button == button }
+            heldButtons.append((button, location))
+        }
+    }
+
+    func updateMouseLocation(_ location: CGPoint) {
+        lock.withLock {
+            for i in heldButtons.indices {
+                heldButtons[i].location = location
+            }
+        }
+    }
+
+    func recordMouseUp(_ button: CGMouseButton) {
+        lock.withLock {
+            heldButtons.removeAll { $0.button == button }
+        }
+    }
+
+    func recordKeyDown(_ code: CGKeyCode) {
+        lock.withLock {
+            if !heldKeys.contains(code) { heldKeys.append(code) }
+        }
+    }
+
+    func recordKeyUp(_ code: CGKeyCode) {
+        lock.withLock {
+            heldKeys.removeAll { $0 == code }
+        }
+    }
+
+    func recordModifierDown(_ code: CGKeyCode, flag: CGEventFlags) {
+        lock.withLock {
+            heldModifiers.removeAll { $0.code == code }
+            heldModifiers.append((code, flag))
+        }
+    }
+
+    func recordModifierUp(_ code: CGKeyCode) {
+        lock.withLock {
+            heldModifiers.removeAll { $0.code == code }
+        }
+    }
+
+    func snapshotAndClear() -> (
+        buttons: [(button: CGMouseButton, location: CGPoint)],
+        keys: [CGKeyCode],
+        modifiers: [(code: CGKeyCode, flag: CGEventFlags)]
+    ) {
+        lock.withLock {
+            let b = heldButtons
+            let k = heldKeys
+            let m = heldModifiers
+            heldButtons.removeAll()
+            heldKeys.removeAll()
+            heldModifiers.removeAll()
+            return (b, k, m)
+        }
+    }
+
+    func releaseAllHeld(using virtualInput: VirtualInput, origin: CGEventSource?) {
+        let state = snapshotAndClear()
+        for entry in state.buttons.reversed() {
+            let (upType, payloadKind, btnNum): (CGEventType, HIDEventPayload.Kind, UInt8) = {
+                switch entry.button {
+                case .right: return (.rightMouseUp, .rightMouseUp, 1)
+                case .center: return (.otherMouseUp, .otherMouseUp, 2)
+                default: return (.leftMouseUp, .leftMouseUp, 0)
+                }
+            }()
+            let ev = CGEvent(mouseEventSource: origin, mouseType: upType, mouseCursorPosition: entry.location, mouseButton: entry.button)
+            ev?.flags = []
+            _ = try? virtualInput.post(
+                ev,
+                payload: HIDEventPayload(kind: payloadKind, location: entry.location, buttonNumber: btnNum, clickState: 1)
+            )
+        }
+        for code in state.keys.reversed() {
+            let ev = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: false)
+            ev?.flags = []
+            _ = try? virtualInput.post(ev, payload: HIDEventPayload(kind: .keyUp, keyCode: code))
+        }
+        var remainingFlags = CGEventFlags()
+        for m in state.modifiers { remainingFlags.insert(m.flag) }
+        for m in state.modifiers.reversed() {
+            remainingFlags.remove(m.flag)
+            let ev = CGEvent(keyboardEventSource: origin, virtualKey: m.code, keyDown: false)
+            ev?.type = .flagsChanged
+            ev?.flags = remainingFlags
+            _ = try? virtualInput.post(
+                ev,
+                payload: HIDEventPayload(kind: .flagsChanged, flags: UInt32(truncatingIfNeeded: remainingFlags.rawValue), keyCode: m.code)
+            )
+        }
+    }
+}
+
+/// The only module allowed to emit events. Approval is handled by the
+/// coordinator before entry. No clipboard, shell commands or pasteboard access.
+struct InputExecutor {
+    private let inspector = AXInspector()
+    private let isolated: Bool
+    let pacing: ClickPacing
+    let heldState: HeldInputState
+    let virtualInput: VirtualInput
+
+    init(isolated: Bool) {
+        self.isolated = isolated
+        self.pacing = ClickPacing()
+        self.heldState = HeldInputState()
+        self.virtualInput = VirtualInput()
+    }
+
+    init(
+        isolated: Bool,
+        pacing: ClickPacing = ClickPacing(),
+        heldState: HeldInputState = HeldInputState(),
+        virtualInput: VirtualInput = VirtualInput()
+    ) {
+        self.isolated = isolated
+        self.pacing = pacing
+        self.heldState = heldState
+        self.virtualInput = virtualInput
+    }
+
+    private let origin = CGEventSource(stateID: .privateState)
+    private let codes: [String: CGKeyCode] = [
+        "A": 0, "S": 1, "D": 2, "F": 3, "H": 4, "G": 5, "Z": 6, "X": 7, "C": 8, "V": 9, "B": 11, "Q": 12, "W": 13, "E": 14, "R": 15, "Y": 16, "T": 17,
+        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "O": 31, "U": 32,
+        "[": 33, "I": 34, "P": 35, "RETURN": 36, "ENTER": 36, "L": 37, "J": 38, "'": 39, "K": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "N": 45, "M": 46, ".": 47, "TAB": 48,
+        "SPACE": 49, "`": 50, "BACKSPACE": 51, "DELETE": 51, "ESC": 53, "ESCAPE": 53,
+        "F5": 96, "F6": 97, "F7": 98, "F3": 99, "F8": 100, "F9": 101, "F11": 103, "F10": 109, "F12": 111,
+        "HOME": 115, "PAGEUP": 116, "FORWARD_DELETE": 117, "F4": 118, "END": 119, "F2": 120, "PAGEDOWN": 121, "F1": 122,
+        "LEFT": 123, "RIGHT": 124, "DOWN": 125, "UP": 126
+    ]
+
+    private func post(_ event: CGEvent, _ frame: Observation? = nil) throws {
+        _ = frame
+        if let payload = HIDEventPayload.from(event: event) {
+            try virtualInput.post(event, payload: payload)
+        } else {
+            event.setIntegerValueField(.eventSourceUserData, value: Int64(0x4350544400000000) | Int64(getpid()))
+            event.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func post(_ event: CGEvent?, payload: HIDEventPayload) throws {
+        try virtualInput.post(event, payload: payload)
+    }
+
+    func postEvents(_ events: [CGEvent]) throws {
+        for event in events {
+            try post(event)
+        }
+    }
+
+    func releaseAllHeld() {
+        heldState.releaseAllHeld(using: virtualInput, origin: origin)
+    }
+
+    private func restore(_ original: CGPoint?, after target: CGPoint) {
+        guard isolated, !heldState.hasHeldMouseButton, let original, let current = CGEvent(source: nil)?.location,
+              hypot(current.x - target.x, current.y - target.y) <= 3.5,
+              !CGEventSource.buttonState(.hidSystemState, button: .left),
+              !CGEventSource.buttonState(.hidSystemState, button: .right) else { return }
+        _ = CGWarpMouseCursorPosition(original)
+    }
+
+    private func ready(
+        _ frame: Observation,
+        at point: CGPoint? = nil,
+        protection: AXInspector.FocusProtection? = nil,
+        allowHeld: Bool = false
+    ) throws {
+        switch protection ?? inspector.focusProtection(pid: frame.pid) {
+        case .protected: throw DiveError("安全输入已开启，无法继续。")
+        case .unavailable: throw DiveError("窗口没有及时返回焦点信息，未继续输入。")
+        case .clear: break
+        }
+        if !allowHeld {
+            guard !held else { throw DiveError("按键或鼠标仍被按住，未派发操作。") }
+        }
+        try DesktopCapture.ensure(frame, point: point)
+        try Task.checkCancellation()
+    }
+
+    // Only repeat the preflight. Never repeat a posted click, and always
+    // revalidate the process, window, focus and held keys on the second read.
+    private func preflight(
+        _ frame: Observation,
+        at point: CGPoint?,
+        protection: AXInspector.FocusProtection? = nil,
+        allowHeld: Bool = false
+    ) async throws {
+        do { try ready(frame, at: point, protection: protection, allowHeld: allowHeld) }
+        catch is PointerObstruction {
+            try await Task.sleep(for: .milliseconds(65))
+            try ready(frame, at: point, allowHeld: allowHeld)
+        }
+    }
+
+    // A posted key can leave its aggregate flags visible until the next event.
+    // Test both switches of each modifier rather than the last event's flags.
+    static func heldModifier(_ isDown: (CGKeyCode) -> Bool) -> Bool {
+        [kVK_Command, kVK_RightCommand, kVK_Shift, kVK_RightShift, kVK_Option, kVK_RightOption,
+         kVK_Control, kVK_RightControl].contains { isDown(CGKeyCode($0)) }
+    }
+
+    private var held: Bool {
+        Self.heldModifier { CGEventSource.keyState(.hidSystemState, key: $0) } ||
+        CGEventSource.buttonState(.hidSystemState, button: .left) ||
+        CGEventSource.buttonState(.hidSystemState, button: .right)
+    }
+
+    private static func mouseTypes(for buttonName: String?) -> (
+        down: CGEventType, up: CGEventType, drag: CGEventType,
+        hidDown: HIDEventPayload.Kind, hidUp: HIDEventPayload.Kind, hidDrag: HIDEventPayload.Kind,
+        button: CGMouseButton, number: UInt8
+    ) {
+        switch buttonName?.lowercased() {
+        case "right":
+            return (.rightMouseDown, .rightMouseUp, .rightMouseDragged,
+                    .rightMouseDown, .rightMouseUp, .rightMouseDragged, .right, 1)
+        case "middle":
+            return (.otherMouseDown, .otherMouseUp, .otherMouseDragged,
+                    .otherMouseDown, .otherMouseUp, .otherMouseDragged, .center, 2)
+        default:
+            return (.leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                    .leftMouseDown, .leftMouseUp, .leftMouseDragged, .left, 0)
+        }
+    }
+
+    private static func hidKind(for cgType: CGEventType) -> HIDEventPayload.Kind {
+        switch cgType {
+        case .leftMouseDown: return .leftMouseDown
+        case .leftMouseUp: return .leftMouseUp
+        case .rightMouseDown: return .rightMouseDown
+        case .rightMouseUp: return .rightMouseUp
+        case .otherMouseDown: return .otherMouseDown
+        case .otherMouseUp: return .otherMouseUp
+        case .leftMouseDragged: return .leftMouseDragged
+        case .rightMouseDragged: return .rightMouseDragged
+        case .otherMouseDragged: return .otherMouseDragged
+        default: return .mouseMoved
+        }
+    }
+
+    private func mouseEvent(
+        _ kind: CGEventType,
+        _ p: CGPoint,
+        button: CGMouseButton = .left,
+        buttonNumber: UInt8 = 0,
+        count: Int = 1
+    ) -> (CGEvent?, HIDEventPayload) {
+        let ev = CGEvent(mouseEventSource: origin, mouseType: kind, mouseCursorPosition: p, mouseButton: button)
+        ev?.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+        ev?.setIntegerValueField(.mouseEventButtonNumber, value: Int64(buttonNumber))
+        ev?.flags = []
+        let payload = HIDEventPayload(
+            kind: Self.hidKind(for: kind),
+            location: p,
+            flags: 0,
+            keyCode: 0,
+            buttonNumber: buttonNumber,
+            clickState: Int32(count)
+        )
+        return (ev, payload)
+    }
+
+    private func mouse(_ kind: CGEventType, _ p: CGPoint, button: CGMouseButton = .left, count: Int = 1) throws -> CGEvent {
+        guard let event = CGEvent(mouseEventSource: origin, mouseType: kind, mouseCursorPosition: p, mouseButton: button) else {
+            throw DiveError("系统拒绝创建鼠标事件。")
+        }
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+        event.flags = []
+        return event
+    }
+
+    private func keyPair(_ code: CGKeyCode, flags: CGEventFlags = [], chars: [UInt16] = []) throws -> (CGEvent, CGEvent) {
+        guard let down = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: false) else {
+            throw DiveError("无法创建键盘事件。")
+        }
+        down.flags = flags
+        up.flags = flags
+        if !chars.isEmpty {
+            chars.withUnsafeBufferPointer { buf in
+                down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+            }
+        }
+        return (down, up)
+    }
+
+    /// Build the entire chord before posting anything. A construction error
+    /// or cancellation must never leave a modifier pressed in another app.
+    func shortcutEvents(_ keys: [String]) throws -> [CGEvent] {
+        guard let rawLast = keys.last?.uppercased(), let code = codes[rawLast] else {
+            throw DiveError("不支持这个组合键。")
+        }
+        var modifiers = [(CGKeyCode, CGEventFlags)]()
+        var flags = CGEventFlags()
+        var sequence = [CGEvent]()
+        func change(_ code: CGKeyCode, down: Bool) throws {
+            guard let event = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: down)
+            else { throw DiveError("无法创建修饰键事件。") }
+            event.type = .flagsChanged
+            event.flags = flags
+            sequence.append(event)
+        }
+        for rawName in keys.dropLast() {
+            let name = rawName.uppercased()
+            let vk: Int, mask: CGEventFlags
+            switch name {
+            case "CMD", "COMMAND": (vk, mask) = (kVK_Command, .maskCommand)
+            case "SHIFT": (vk, mask) = (kVK_Shift, .maskShift)
+            case "CTRL", "CONTROL": (vk, mask) = (kVK_Control, .maskControl)
+            case "ALT", "OPT", "OPTION": (vk, mask) = (kVK_Option, .maskAlternate)
+            default: throw DiveError("不支持的修饰键。")
+            }
+            guard !flags.contains(mask) else { throw DiveError("组合键包含重复的修饰键。") }
+            modifiers.append((CGKeyCode(vk), mask))
+            flags.insert(mask)
+            try change(CGKeyCode(vk), down: true)
+        }
+        let pair = try keyPair(code, flags: flags)
+        sequence += [pair.0, pair.1]
+        for (modifier, mask) in modifiers.reversed() {
+            flags.remove(mask)
+            try change(modifier, down: false)
+        }
+        return sequence
+    }
+
+    /// Only invoked for a local, user-addressed menu operation. The general
+    /// model action schema cannot emit application quit or close shortcuts.
+    func menuShortcut(_ keys: [String], pid: pid_t, window: DesktopCapture.Window) async throws {
+        let events = try shortcutEvents(keys)
+        for _ in 0..<15 {
+            if !held { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try Task.checkCancellation()
+        guard AXIsProcessTrusted(), !held, !inspector.secureInput(pid: pid),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              DesktopCapture.window(for: pid) == window else { throw DiveError("目标窗口或输入状态已经变化，未派发快捷键。") }
+        try Task.checkCancellation()
+        for event in events { try post(event) }
+    }
+
+    static func chunks(_ text: String) -> [[UInt16]] {
+        DesktopText.chunks(text)
+    }
+
+    func moveSystem(_ p: CGPoint, frame: Observation) throws {
+        guard !isolated else { return }
+        try DesktopCapture.ensure(frame)
+        let (ev, payload) = mouseEvent(.mouseMoved, p)
+        try post(ev, payload: payload)
+    }
+
+    func moveSystemDisplay(_ p: CGPoint) throws {
+        guard !isolated else { return }
+        let (ev, payload) = mouseEvent(.mouseMoved, p)
+        try post(ev, payload: payload)
+    }
+
+    func performTransport(_ item: AXItem, in frame: Observation) async throws -> AXInspector.PressResult {
+        try await preflight(frame, at: item.frame.center)
+        return try inspector.pressTransport(item, in: frame)
+    }
+
+    private func resolveMoveTarget(_ a: Action, in bounds: CGRect, currentCursor: CGPoint?) throws -> CGPoint {
+        if a.relative == true {
+            let base = currentCursor ?? CGEvent(source: nil)?.location ?? bounds.center
+            let dxPx = CGFloat(a.dx ?? 0) / 1000.0 * bounds.width
+            let dyPx = CGFloat(a.dy ?? 0) / 1000.0 * bounds.height
+            return DisplayGeometry.clampQuartzPoint(CGPoint(x: base.x + dxPx, y: base.y + dyPx), to: bounds)
+        }
+        guard let pt = a.point?.global(in: bounds) else {
+            throw DiveError("未找到移动目标坐标。")
+        }
+        return DisplayGeometry.clampQuartzPoint(pt, to: bounds)
+    }
+
+    private func performMove(
+        from currentCursor: CGPoint? = nil,
+        to target: CGPoint,
+        speed: Double?,
+        bounds: CGRect,
+        frame: Observation?,
+        moveIndicator: (@MainActor @Sendable (CGPoint) -> Void)?,
+        onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)? = nil
+    ) async throws {
+        let start = currentCursor ?? CGEvent(source: nil)?.location ?? bounds.center
+        let normDist = hypot(
+            (target.x - start.x) / max(1, bounds.width),
+            (target.y - start.y) / max(1, bounds.height)
+        ) * 1000.0
+        let durationMs: Int
+        if let speed, speed > 0, normDist >= 1 {
+            durationMs = min(1500, max(16, Int((normDist / speed * 1000.0).rounded())))
+        } else {
+            durationMs = CursorRoute(start: start, end: target).milliseconds
+        }
+
+        let activeButton = heldState.primaryHeldButton
+        let moveType: CGEventType
+        let moveBtn: CGMouseButton
+        let moveBtnNum: UInt8
+        switch activeButton {
+        case .left: (moveType, moveBtn, moveBtnNum) = (.leftMouseDragged, .left, 0)
+        case .right: (moveType, moveBtn, moveBtnNum) = (.rightMouseDragged, .right, 1)
+        case .center: (moveType, moveBtn, moveBtnNum) = (.otherMouseDragged, .center, 2)
+        default: (moveType, moveBtn, moveBtnNum) = (.mouseMoved, .left, 0)
+        }
+
+        if durationMs > 0 {
+            if let onGlide {
+                try await onGlide(start, target, durationMs) { p in
+                    if let frame { try DesktopCapture.ensure(frame, point: p) }
+                    if !isolated || activeButton != nil {
+                        let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
+                        try post(ev, payload: payload)
+                    }
+                    if activeButton != nil { heldState.updateMouseLocation(p) }
+                    moveIndicator?(p)
+                }
+                if activeButton != nil { heldState.updateMouseLocation(target) }
+                if let moveIndicator { await moveIndicator(target) }
+            } else {
+                let steps = max(2, min(60, durationMs / 16))
+                let route = CursorRoute(start: start, end: target)
+                for i in 1...steps {
+                    try Task.checkCancellation()
+                    let p = route.point(at: Double(i) / Double(steps))
+                    if let frame { try DesktopCapture.ensure(frame, point: p) }
+                    if !isolated || activeButton != nil {
+                        let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
+                        try post(ev, payload: payload)
+                    }
+                    if activeButton != nil { heldState.updateMouseLocation(p) }
+                    if let moveIndicator { await moveIndicator(p) }
+                    if i < steps { try await Task.sleep(for: .milliseconds(max(1, durationMs / steps))) }
+                }
+            }
+        } else {
+            if let frame { try DesktopCapture.ensure(frame, point: target) }
+            if !isolated || activeButton != nil {
+                let (ev, payload) = mouseEvent(moveType, target, button: moveBtn, buttonNumber: moveBtnNum)
+                try post(ev, payload: payload)
+            }
+            if activeButton != nil { heldState.updateMouseLocation(target) }
+            if let moveIndicator { await moveIndicator(target) }
+        }
+        try await pacing.waitQuietPeriod(.pointer)
+    }
+
+    /// A click-through indicator has just been ordered out. WindowServer and
+    /// the target's AX bridge can disagree for a frame. Re-read only, before
+    /// any AX action or mouse event, with the same recipient and target.
+    private func recheck(
+        _ expected: AXItem?,
+        at point: CGPoint,
+        in frame: Observation,
+        stage: String,
+        verifyLink: (@MainActor @Sendable () async throws -> Bool)? = nil,
+        report: (@MainActor @Sendable (String) -> Void)?
+    ) async throws -> AXItem? {
+        let first = inspector.hitTest(pid: frame.pid, point: point)
+        if AXItem.sameHit(expected, first) { return first }
+        let cause = stage + " " + AXItem.comparison(expected, first)
+        try await Task.sleep(for: .milliseconds(35))
+        try ready(frame, at: point)
+        let second = inspector.hitTest(pid: frame.pid, point: point)
+        if AXItem.sameHit(expected, second) {
+            await report?(cause)
+            return second
+        }
+        let mismatch = TargetMoved.hitChanged(cause + " / " + AXItem.comparison(expected, second))
+        guard let verifyLink, AXItem.sameHit(first, second),
+              AXItem.linkAppearedOrDisappeared(expected, second, at: point),
+              try await verifyLink() else { throw mismatch }
+        try ready(frame, at: point)
+        let last = inspector.hitTest(pid: frame.pid, point: point)
+        guard AXItem.sameHit(last, second) || AXItem.sameHit(last, expected) else { throw mismatch }
+        await report?("pixel " + cause)
+        // The visible point and receiving window were verified, not the
+        // hidden AX layer. Never AXPress a newly exposed link.
+        return nil
+    }
+
+    func perform(
+        _ a: Action,
+        frame: Observation,
+        hit: AXItem?,
+        preferAX: Bool = true,
+        currentCursor: CGPoint? = nil,
+        verifyLink: (@MainActor @Sendable () async throws -> Bool)? = nil,
+        reportRecheck: (@MainActor @Sendable (String) -> Void)? = nil,
+        onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)? = nil,
+        moveIndicator: (@MainActor @Sendable (CGPoint) -> Void)? = nil
+    ) async throws -> String {
+        try Task.checkCancellation()
+        try await pacing.waitIfNeeded()
+
+        if a.kind == .release {
+            releaseAllHeld()
+            return "已释放所有按住的按键与鼠标"
+        }
+
+        let allowHeld = a.kind == .mouseUp || (a.kind == .move && heldState.hasHeldMouseButton)
+        if !allowHeld {
+            for _ in 0..<15 {
+                if !held { break }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        let point = try a.target(in: frame)
+        // A changing results view can exceed one AX timeout. Retry only the
+        // read, before any event, and never retry protected input.
+        var protection = inspector.focusProtection(pid: frame.pid)
+        for delay in [45, 90] where protection == .unavailable {
+            try await Task.sleep(for: .milliseconds(delay))
+            try DesktopCapture.ensure(frame)
+            protection = inspector.focusProtection(pid: frame.pid)
+        }
+        try Task.checkCancellation()
+        try await preflight(frame, at: point, protection: protection, allowHeld: allowHeld)
+
+        switch a.kind {
+        case .move:
+            let origin = currentCursor ?? CGEvent(source: nil)?.location
+            let target = try resolveMoveTarget(a, in: frame.bounds, currentCursor: origin)
+            try await performMove(from: origin, to: target, speed: a.speed, bounds: frame.bounds, frame: frame, moveIndicator: moveIndicator, onGlide: onGlide)
+            return "已移动指针到 (\(Int(target.x)), \(Int(target.y)))"
+
+        case .click, .clickElement:
+            guard let point else { throw DiveError("未找到点击位置。") }
+            let fresh = try await recheck(hit, at: point, in: frame, stage: "prepress",
+                                          verifyLink: a.isVisualTap ? verifyLink : nil, report: reportRecheck)
+            let addressed = frame.ax.items.first(where: { $0.id == a.id })
+            if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
+                throw TargetMoved.hitChanged("address " + AXItem.comparison(addressed, fresh))
+            }
+            let buttonName = a.button?.lowercased() ?? "left"
+            if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed {
+                let isRowContainer = addressed.map { ["AXRow", "AXCell"].contains($0.role) } == true
+                let editable = !isRowContainer && ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item.role)
+                if editable, isolated, frame.ax.focusedFrame?.close(to: item.frame) != true,
+                   inspector.focusInput(item, at: point, pid: frame.pid) {
+                    try await pacing.waitQuietPeriod(.click)
+                    return "已定位输入框，等待核对"
+                }
+                if !editable, item.canPress, (a.kind == .clickElement || (isolated && ["AXButton", "AXLink", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch"].contains(item.role))) {
+                    try DesktopCapture.ensure(frame, point: point)
+                    switch inspector.press(pid: frame.pid, item: item, at: point) {
+                    case .accepted:
+                        try await pacing.waitQuietPeriod(.click)
+                        return "已调用控件，等待核对"
+                    case .uncertain:
+                        try await pacing.waitQuietPeriod(.click)
+                        return "已调用控件，系统响应超时。先核对新画面，不要重复点击"
+                    case .notDispatched:
+                        if let expectedHit = fresh ?? hit {
+                            _ = try await recheck(expectedHit, at: point, in: frame, stage: "fallback", report: reportRecheck)
+                        }
+                    }
+                }
+            }
+            guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
+            let spec = Self.mouseTypes(for: buttonName)
+            try await preflight(frame, at: point)
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: point) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(24))
+            let clicks = max(1, min(a.count ?? 1, 3))
+            for n in 1...clicks {
+                try Task.checkCancellation()
+                if n == 1 { try await preflight(frame, at: point) }
+                else { try ready(frame, at: point) }
+                let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: n)
+                let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: n)
+                try post(downEv, payload: downPayload)
+                heldState.recordMouseDown(spec.button, at: point)
+                var released = false
+                defer {
+                    if !released {
+                        _ = try? post(upEv, payload: upPayload)
+                        heldState.recordMouseUp(spec.button)
+                    }
+                }
+                // Always balance down/up, including a cancelled task.
+                try? await Task.sleep(for: .milliseconds(28))
+                try post(upEv, payload: upPayload)
+                heldState.recordMouseUp(spec.button)
+                released = true
+                // Allow out-of-process WebKit/Tauri/Electron/Flutter views to finish mouseup->click synthesis before cursor warp.
+                try? await Task.sleep(for: .milliseconds(42))
+                try Task.checkCancellation()
+                if n < clicks { try await Task.sleep(for: .milliseconds(65)) }
+            }
+            try await pacing.waitQuietPeriod(.click)
+            return isolated ? "系统点击并尝试还原指针，等待核对" : "系统点击，等待核对"
+
+        case .mouseDown:
+            guard let point else { throw DiveError("未找到按下坐标。") }
+            guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发鼠标按下。") }
+            let spec = Self.mouseTypes(for: a.button)
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(16))
+            try ready(frame, at: point)
+            let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(downEv, payload: downPayload)
+            heldState.recordMouseDown(spec.button, at: point)
+            try await pacing.waitQuietPeriod(.pointer)
+            return "已按下鼠标（\(a.button ?? "left")）"
+
+        case .mouseUp:
+            let target = point ?? CGEvent(source: nil)?.location ?? frame.bounds.center
+            let spec = Self.mouseTypes(for: a.button)
+            let (upEv, upPayload) = mouseEvent(spec.up, target, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(upEv, payload: upPayload)
+            heldState.recordMouseUp(spec.button)
+            try await pacing.waitQuietPeriod(.click)
+            return "已松开鼠标（\(a.button ?? "left")）"
+
+        case .confirm:
+            guard let point else { throw DiveError("未找到长按确认坐标。") }
+            guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发长按。") }
+            let holdMs = max(1, min(10_000, a.ms ?? 400))
+            let spec = Self.mouseTypes(for: a.button)
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: point) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(20))
+            try ready(frame, at: point)
+            let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(downEv, payload: downPayload)
+            heldState.recordMouseDown(spec.button, at: point)
+            var released = false
+            defer {
+                if !released {
+                    _ = try? post(upEv, payload: upPayload)
+                    heldState.recordMouseUp(spec.button)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(holdMs))
+            try post(upEv, payload: upPayload)
+            heldState.recordMouseUp(spec.button)
+            released = true
+            try await pacing.waitQuietPeriod(.click)
+            return "已按住并确认 \(holdMs) 毫秒"
+
+        case .scroll:
+            let target = point ?? CGEvent(source: nil)?.location ?? frame.bounds.center
+            let dx = max(-100_000, min(100_000, a.dx ?? 0))
+            let dy = max(-100_000, min(100_000, a.dy ?? 0))
+            let scroll = CGEvent(
+                scrollWheelEvent2Source: origin,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: Int32(dy),
+                wheel2: Int32(dx),
+                wheel3: 0
+            )
+            scroll?.location = target
+            let scrollPayload = HIDEventPayload(
+                kind: .scrollWheel,
+                location: target,
+                scrollDeltaY: Int32(dy),
+                scrollDeltaX: Int32(dx)
+            )
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: target) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(18))
+            try await preflight(frame, at: target)
+            do {
+                try post(scroll, payload: scrollPayload)
+            } catch {
+                if inspector.scrollPage(pid: frame.pid, at: target, dx: dx, dy: dy) {
+                    try await pacing.waitQuietPeriod(.pointer)
+                    return "已按页滚动"
+                }
+                throw error
+            }
+            try await pacing.waitQuietPeriod(.pointer)
+            return "已滚动"
+
+        case .drag:
+            guard let from = point, let to = a.to?.global(in: frame.bounds),
+                  DesktopCapture.unobstructed(point: to, frame: frame) else {
+                throw DiveError("拖动终点不可用。")
+            }
+            let ms = max(60, a.duration_ms ?? 300)
+            let n = max(3, ms / 14)
+            var last = from
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: last) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, from)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(18))
+            try ready(frame, at: from)
+            let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
+            try post(downEv, payload: downPayload)
+            heldState.recordMouseDown(.left, at: from)
+            defer {
+                let (upEv, upPayload) = mouseEvent(.leftMouseUp, last)
+                _ = try? post(upEv, payload: upPayload)
+                heldState.recordMouseUp(.left)
+            }
+            for i in 1...n {
+                try await Task.sleep(for: .milliseconds(ms / n))
+                let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
+                let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
+                try DesktopCapture.ensure(frame, point: p)
+                let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
+                try post(dragEv, payload: dragPayload)
+                heldState.updateMouseLocation(p)
+                if let moveIndicator { await moveIndicator(p) }
+                last = p
+            }
+            try await pacing.waitQuietPeriod(.click)
+            return "已拖动"
+
+        case .key:
+            let events = try shortcutEvents(a.keys ?? [])
+            try ready(frame)
+            // Deliberately synchronous. Once started we always release the
+            // primary key and unwind every modifier in reverse order.
+            for event in events { try post(event) }
+            try await pacing.waitQuietPeriod(.keyboard)
+            return "已派发按键，等待核对"
+
+        case .text:
+            guard let text = a.text else { throw DiveError("没有要输入的文字。") }
+            guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
+            let parts = desktopText.segments(for: text)
+            let delay = desktopText.chunkDelay
+            for (index, chars) in parts.enumerated() {
+                let pair = try keyPair(0, chars: chars)
+                try ready(frame)
+                try post(pair.0, frame)
+                try post(pair.1, frame)
+                if index + 1 < parts.count, delay > .zero {
+                    try await Task.sleep(for: delay)
+                }
+            }
+            try await pacing.waitQuietPeriod(.keyboard)
+            return "已输入 \(text.count) 个字符，等待核对"
+
+        default:
+            throw DiveError("该动作不允许直接派发。")
+        }
+    }
+
+    /// Full-display 1:1 Skydive execution path for WebRTC H.264 sessions.
+    /// Coordinates `[0..1000]` map directly onto the captured `displayBounds` (Quartz top-left origin)
+    /// while preserving Secure Input blocking, held-key protection, AXPress-first, and balanced events.
+    func performOnDisplay(
+        _ a: Action,
+        displayBounds: CGRect,
+        ax: AXContext,
+        pid: pid_t,
+        currentCursor: CGPoint? = nil,
+        onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)? = nil,
+        moveIndicator: (@MainActor @Sendable (CGPoint) -> Void)? = nil
+    ) async throws -> String {
+        try Task.checkCancellation()
+        try await pacing.waitIfNeeded()
+        guard AXIsProcessTrusted() else { throw DiveError("需要辅助功能权限才能执行桌面操作。") }
+
+        if a.kind == .release {
+            releaseAllHeld()
+            return "已释放所有按住的按键与鼠标"
+        }
+
+        let allowHeld = a.kind == .mouseUp || (a.kind == .move && heldState.hasHeldMouseButton)
+        if !allowHeld {
+            for _ in 0..<15 {
+                if !held { break }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            try Task.checkCancellation()
+            guard !held else { throw DiveError("按键或鼠标仍被按住，未派发操作。") }
+        }
+        guard !IsSecureEventInputEnabled(), !ax.secure, !inspector.secureInput(pid: pid) else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+
+        func resolvePoint() throws -> CGPoint? {
+            if let id = a.id {
+                guard let item = ax.items.first(where: { $0.id == id }) else {
+                    throw DiveError("控件 #\(id) 已失效，请根据最新视频画面重新定位。")
+                }
+                return item.frame.center
+            }
+            return a.point?.global(in: displayBounds)
+        }
+
+        let point = try resolvePoint()
+        switch a.kind {
+        case .move:
+            let origin = currentCursor ?? CGEvent(source: nil)?.location
+            let target = try resolveMoveTarget(a, in: displayBounds, currentCursor: origin)
+            try await performMove(from: origin, to: target, speed: a.speed, bounds: displayBounds, frame: nil, moveIndicator: moveIndicator, onGlide: onGlide)
+            return "已移动指针到 (\(Int(target.x)), \(Int(target.y)))"
+
+        case .click, .clickElement:
+            guard let point else { throw DiveError("未找到点击坐标。") }
+            let buttonName = a.button?.lowercased() ?? "left"
+            if (a.count ?? 1) == 1, buttonName == "left",
+               let item = (a.id.flatMap { id in ax.items.first(where: { $0.id == id }) }) ?? inspector.hitTest(pid: pid, point: point),
+               item.canPress,
+               ["AXButton", "AXLink", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuItem"].contains(item.role) {
+                switch inspector.press(pid: pid, item: item, at: point) {
+                case .accepted:
+                    try await pacing.waitQuietPeriod(.click)
+                    return "已通过 AX 调用控件"
+                case .uncertain:
+                    try await pacing.waitQuietPeriod(.click)
+                    return "已调用控件，等待画面确认"
+                case .notDispatched: break
+                }
+            }
+            let spec = Self.mouseTypes(for: buttonName)
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: point) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(20))
+            let clicks = max(1, min(a.count ?? 1, 3))
+            for n in 1...clicks {
+                try Task.checkCancellation()
+                let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: n)
+                let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: n)
+                try post(downEv, payload: downPayload)
+                heldState.recordMouseDown(spec.button, at: point)
+                var released = false
+                defer {
+                    if !released {
+                        _ = try? post(upEv, payload: upPayload)
+                        heldState.recordMouseUp(spec.button)
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(22))
+                try post(upEv, payload: upPayload)
+                heldState.recordMouseUp(spec.button)
+                released = true
+                try? await Task.sleep(for: .milliseconds(18))
+                if n < clicks { try await Task.sleep(for: .milliseconds(60)) }
+            }
+            try await pacing.waitQuietPeriod(.click)
+            return "已完成点击 (\(Int(point.x)), \(Int(point.y)))"
+
+        case .mouseDown:
+            guard let point else { throw DiveError("未找到按下坐标。") }
+            let spec = Self.mouseTypes(for: a.button)
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(16))
+            let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(downEv, payload: downPayload)
+            heldState.recordMouseDown(spec.button, at: point)
+            try await pacing.waitQuietPeriod(.pointer)
+            return "已按下鼠标（\(a.button ?? "left")）"
+
+        case .mouseUp:
+            let target = point ?? CGEvent(source: nil)?.location ?? displayBounds.center
+            let spec = Self.mouseTypes(for: a.button)
+            let (upEv, upPayload) = mouseEvent(spec.up, target, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(upEv, payload: upPayload)
+            heldState.recordMouseUp(spec.button)
+            try await pacing.waitQuietPeriod(.click)
+            return "已松开鼠标（\(a.button ?? "left")）"
+
+        case .confirm:
+            guard let point else { throw DiveError("未找到长按确认坐标。") }
+            let holdMs = max(1, min(10_000, a.ms ?? 400))
+            let spec = Self.mouseTypes(for: a.button)
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: point) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(16))
+            let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(downEv, payload: downPayload)
+            heldState.recordMouseDown(spec.button, at: point)
+            var released = false
+            defer {
+                if !released {
+                    _ = try? post(upEv, payload: upPayload)
+                    heldState.recordMouseUp(spec.button)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(holdMs))
+            try post(upEv, payload: upPayload)
+            heldState.recordMouseUp(spec.button)
+            released = true
+            try await pacing.waitQuietPeriod(.click)
+            return "已按住并确认 \(holdMs) 毫秒"
+
+        case .scroll:
+            let target = point ?? CGEvent(source: nil)?.location ?? displayBounds.center
+            let dx = max(-100_000, min(100_000, a.dx ?? 0))
+            let dy = max(-100_000, min(100_000, a.dy ?? 0))
+            let scroll = CGEvent(
+                scrollWheelEvent2Source: origin,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: Int32(dy),
+                wheel2: Int32(dx),
+                wheel3: 0
+            )
+            scroll?.location = target
+            let scrollPayload = HIDEventPayload(
+                kind: .scrollWheel,
+                location: target,
+                scrollDeltaY: Int32(dy),
+                scrollDeltaX: Int32(dx)
+            )
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: target) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(16))
+            do {
+                try post(scroll, payload: scrollPayload)
+            } catch {
+                if inspector.scrollPage(pid: pid, at: target, dx: dx, dy: dy) {
+                    try await pacing.waitQuietPeriod(.pointer)
+                    return "已按页滚动"
+                }
+                throw error
+            }
+            try await pacing.waitQuietPeriod(.pointer)
+            return "已滚动"
+
+        case .drag:
+            guard let from = point, let to = a.to?.global(in: displayBounds) else {
+                throw DiveError("拖动起止坐标无效。")
+            }
+            let ms = max(60, a.duration_ms ?? 300)
+            let n = max(3, ms / 14)
+            var last = from
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: last) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, from)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(16))
+            let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
+            try post(downEv, payload: downPayload)
+            heldState.recordMouseDown(.left, at: from)
+            defer {
+                let (upEv, upPayload) = mouseEvent(.leftMouseUp, last)
+                _ = try? post(upEv, payload: upPayload)
+                heldState.recordMouseUp(.left)
+            }
+            for i in 1...n {
+                try await Task.sleep(for: .milliseconds(ms / n))
+                try Task.checkCancellation()
+                let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
+                let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
+                let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
+                try post(dragEv, payload: dragPayload)
+                heldState.updateMouseLocation(p)
+                if let moveIndicator { await moveIndicator(p) }
+                last = p
+            }
+            try await pacing.waitQuietPeriod(.click)
+            return "已完成拖动"
+
+        case .key:
+            let events = try shortcutEvents(a.keys ?? [])
+            for event in events { try post(event) }
+            try await pacing.waitQuietPeriod(.keyboard)
+            return "已派发快捷键"
+
+        case .text, .search:
+            guard let text = a.text, !text.isEmpty else { throw DiveError("没有要输入的文字。") }
+            let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
+            let parts = desktopText.segments(for: text)
+            let delay = desktopText.chunkDelay
+            for (index, chars) in parts.enumerated() {
+                try Task.checkCancellation()
+                guard !IsSecureEventInputEnabled(), !ax.secure else { throw DiveError("检测到安全输入，已中止键入。") }
+                let pair = try keyPair(0, chars: chars)
+                try post(pair.0)
+                try post(pair.1)
+                if index + 1 < parts.count, delay > .zero {
+                    try await Task.sleep(for: delay)
+                }
+            }
+            if a.kind == .search {
+                let enter = try shortcutEvents(["RETURN"])
+                for event in enter { try post(event) }
+            }
+            try await pacing.waitQuietPeriod(.keyboard)
+            return "已输入 \(text.count) 个字符"
+
+        default:
+            throw DiveError("不支持在全屏 WebRTC 模式下直接执行 \(a.kind.rawValue)。")
+        }
+    }
+}
