@@ -102,6 +102,8 @@ final class Session: ObservableObject {
     @Published var notice=""
     @Published var listening=false
     @Published var heard=""
+    @Published var lastUserUtterance=""
+    @Published var bubbleReply=""
     @Published private(set) var heardAt:Date = .distantPast
     @Published private(set) var finishedAt:Date = .distantPast
     @Published var backlog=[String]()
@@ -299,6 +301,7 @@ final class Session: ObservableObject {
         webrtc.onModelSubtitle = { [weak self] text in
             guard let self else { return }
             self.result = text
+            self.bubbleReply = text
         }
         webrtc.onMicLevel = { [weak self] level in
             self?.webrtcLevel = level
@@ -805,6 +808,8 @@ final class Session: ObservableObject {
             refreshApps()
             flash = ""
             heard = ""
+            lastUserUtterance = ""
+            bubbleReply = ""
             result = ""
             heardAt = .distantPast
             finishedAt = .distantPast
@@ -990,10 +995,20 @@ final class Session: ObservableObject {
                                           hasContext:voiceWork || steering.hasContext())
         if phrases.isEmpty {
             let hold=speechCommands.pending != nil
+            if !hold, SpeechCommands.isConversationalSpeech(input) {
+                let chatText = SpokenPrefix.clean(input.trimmed)
+                let effective = chatText.isEmpty ? input.trimmed : chatText
+                lastUserUtterance = effective
+                voiceEvent("voice.chat", effective)
+                enqueueSpeechPhrases([effective], literal: false)
+                return
+            }
             voiceEvent(hold ? "asr.hold":"asr.ignored",hold ? "等待下一段补全指令":"未识别到操作意图")
             if !hold && !busy && input.trimmed.count >= 2 {
-                showBanner("未识别为指令，可说「帮我…」")
+                showBanner("未识别为指令，可继续直接对话")
             }
+        } else if let latest = phrases.last {
+            lastUserUtterance = latest
         }
         enqueueSpeechPhrases(phrases,literal:literal)
         if speechCommands.pending != nil && !speechCommands.protectsDictation {
@@ -1164,6 +1179,10 @@ final class Session: ObservableObject {
         selectedWhileActive=false
         currentApp=name
         activeGoal=goal
+        if !simulation {
+            lastUserUtterance=goal
+            bubbleReply=""
+        }
         practiceMode=simulation
         practice=Practice()
         preview=nil
@@ -1229,6 +1248,12 @@ final class Session: ObservableObject {
     private func log(_ text:String,detail:String="",icon:String="circle",ms:Int=0) {
         let row=Trace(text:text.redacted,detail:detail.redacted,symbol:icon,elapsed:ms)
         trace.append(row)
+        if busy && !practiceMode {
+            let summaryText = detail.trimmed.isEmpty ? text.redacted : "\(text.redacted) · \(detail.redacted)"
+            if bubbleReply.trimmed.isEmpty || icon == "cursorarrow.click" || icon == "keyboard" || icon == "macwindow.on.rectangle" || icon == "magnifyingglass" {
+                bubbleReply = summaryText
+            }
+        }
         if let recordingRun {
             store?.enqueueEvent(row,run:recordingRun) { [weak self] in self?.flash="部分记录无法保存。" }
         }
@@ -1286,6 +1311,9 @@ final class Session: ObservableObject {
         recordingRun=nil
         task=nil
         result=message
+        if !message.trimmed.isEmpty {
+            bubbleReply=message
+        }
         finishedAt=Date()
         if listening { heard="" }
         phase = .finished(state)
@@ -1314,7 +1342,7 @@ final class Session: ObservableObject {
         }
         if !practiceMode {
             if show {onHUD?()} else {onCloseHUD?()}
-            if prefs.narrate && prefs.apiProtocol != .webrtc && show && !listening && !pttDraining && state == .completed {voice.say("任务已完成。")}
+            // Never trigger robotic AVSpeechSynthesizer voice.say — feedback is displayed in the top conversation capsule!
             if listening || pttDraining {
                 if let currentTarget {voiceAppID=currentTarget.id}
                 if pttDraining && backlog.isEmpty {
@@ -1376,8 +1404,7 @@ final class Session: ObservableObject {
         }
         do {
             let f=try await DesktopCapture.stable(foreground:{
-                pid <= 0 || NSWorkspace.shared.frontmostApplication?.processIdentifier==pid ||
-                    AppTarget.blocked(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+                true
             },onRetry:{ reason,delay in
                 if id==self.attempt {self.measure("capture.retry",.init(),"\(reason) · \(delay) ms 后重新读取")}
             },capture:{
@@ -2050,7 +2077,7 @@ extension Session {
                 ordinalHint=true
                 history.append("这里的第几项指画面中内容区按视觉顺序排列的结果。控件编号不是排序。排除窗口按钮、导航、工具栏、分类和广告。请在结果卡片的标题或图片内部用 click 给出坐标。不能确定请 ask。")
             }
-            let visualOnly = ordinal || episode != nil || linkArea != nil || (site != nil && !siteEntered)
+            let visualOnly = (!practiceMode && frame.isDesktop) || ordinal || episode != nil || linkArea != nil || (site != nil && !siteEntered)
             let planningFrame = visualOnly ? frame.withoutElementNumbers() : frame
             let basePlanningGoal=confirmBeforeFollowUp.map {
                 "只读核实当前画面是否已显示「\($0)」的实际搜索结果列表。有明确结果条目时只返回 done，摘要必须含原搜索词和‘搜索结果’。只有历史、搜索框、联想、无结果、加载中或不确定则 ask。不可操作。"
@@ -2079,16 +2106,19 @@ extension Session {
                     switch event {
                     case .spokenDelta(let delta):
                         if !delta.isEmpty {
+                            if !speechTracker.didStream {
+                                self.bubbleReply = ""
+                            }
                             speechTracker.didStream = true
-                            if speakStream { self.voice.speakStreamingDelta(delta) }
+                            self.bubbleReply += delta
                         }
                     case .command(let cmd):
-                        if case .speech(let spoken) = cmd, speakStream, !speechTracker.didStream {
-                            self.voice.speakStreamingDelta(spoken + "。")
+                        if case .speech(let spoken) = cmd, !speechTracker.didStream {
+                            self.bubbleReply = spoken
                         }
                     }
                 }
-                if speakStream { self.voice.flushSpeechOutput() }
+                _ = speakStream
                 var actions = [Action]()
                 for cmd in cmds {
                     switch cmd {

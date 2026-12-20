@@ -136,105 +136,376 @@ struct HUD: View {
     @ObservedObject var state: Session
     @ObservedObject var voice: VoiceInput
 
+    static let capsuleWidth: CGFloat = 416
+
+    static func preferredSize(for state: Session) -> NSSize {
+        var height: CGFloat = 48 // Top capsule bar (46pt) + shadow breathing room
+        if !state.hudBanner.isEmpty {
+            height += 30
+        }
+        let userText = activeUserText(for: state)
+        if !userText.isEmpty {
+            let lines = estimatedLines(for: userText, charsPerLine: 22, maxLines: 2)
+            height += 6 + 20 + CGFloat(lines) * 17
+        }
+        let replyText = activeReplyText(for: state)
+        if !replyText.isEmpty {
+            let lines = estimatedLines(for: replyText, charsPerLine: 23, maxLines: 5)
+            height += 6 + 34 + CGFloat(lines) * 18
+        }
+        return NSSize(width: capsuleWidth, height: ceil(height + 6))
+    }
+
+    private static func estimatedLines(for text: String, charsPerLine: Int, maxLines: Int) -> Int {
+        let compact = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !compact.isEmpty else { return 0 }
+        var units = 0
+        for scalar in compact.unicodeScalars {
+            units += scalar.value > 0x2E7F ? 2 : 1
+        }
+        let perLineUnits = max(12, charsPerLine * 2)
+        let lines = max(1, Int(ceil(Double(units) / Double(perLineUnits))))
+        return min(maxLines, lines)
+    }
+
+    private static func activeUserText(for state: Session) -> String {
+        let live = state.heard.trimmed
+        if !live.isEmpty && (state.listening || state.heardAt >= state.finishedAt) {
+            return live
+        }
+        return state.lastUserUtterance.trimmed
+    }
+
+    private static func activeReplyText(for state: Session) -> String {
+        let bubble = state.bubbleReply.trimmed
+        if !bubble.isEmpty { return bubble }
+        if state.busy {
+            return state.currentApp.isEmpty ? state.phase.title : "\(state.phase.title) · \(state.currentApp)"
+        }
+        let res = state.result.trimmed
+        if !res.isEmpty, res != "已停止" {
+            return res
+        }
+        return ""
+    }
+
+    private var liveLevel: CGFloat {
+        state.prefs.apiProtocol == .webrtc ? state.webrtcLevel : voice.level
+    }
+
+    private var isActivelySpeaking: Bool {
+        state.listening && (!state.heard.trimmed.isEmpty && state.heardAt > state.finishedAt || liveLevel > 0.08)
+    }
+
+    private var userBubbleText: String {
+        Self.activeUserText(for: state)
+    }
+
+    private var replyBubbleText: String {
+        Self.activeReplyText(for: state)
+    }
+
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 6) {
             if !state.hudBanner.isEmpty {
-                HStack(spacing: 5) {
-                    Circle().fill(Color.accentBlue).frame(width: 5.5, height: 5.5)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.cyan)
+                        .frame(width: 6, height: 6)
                     Text(state.hudBanner)
                         .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 3.5)
-                .background(Color.obsidian.opacity(0.92), in: Capsule())
-                .overlay(Capsule().stroke(Color.accentBlue.opacity(0.55), lineWidth: 0.8))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4.5)
+                .background(Color(rgb: 0x0F1117).opacity(0.94), in: Capsule())
+                .overlay(Capsule().stroke(Color.cyan.opacity(0.45), lineWidth: 0.85))
             }
 
+            // 1. Top Dynamic-Island Conversational Capsule Bar
             HStack(spacing: 9) {
                 Button { state.startVoice(global: true) } label: {
-                    let hudLevel = state.prefs.apiProtocol == .webrtc ? state.webrtcLevel : voice.level
-                    if state.listening {
-                        HStack(spacing: 2.2) {
-                            ForEach(0..<4, id: \.self) { i in
-                                let ratio = [0.46, 0.82, 1.0, 0.65][i]
-                                Capsule()
-                                    .fill(Color.accentBlue)
-                                    .frame(width: 2.4, height: 4 + (5 + 12 * hudLevel) * ratio)
+                    ZStack {
+                        Circle()
+                            .fill(
+                                state.listening
+                                ? LinearGradient(
+                                    colors: [Color(rgb: 0x38BDF8), Color.accentBlue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                                : LinearGradient(
+                                    colors: [Color.white.opacity(0.14), Color.white.opacity(0.06)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 30, height: 30)
+                            .overlay(
+                                Circle().stroke(Color.white.opacity(state.listening ? 0.36 : 0.14), lineWidth: 0.75)
+                            )
+
+                        if state.listening {
+                            HStack(spacing: 2) {
+                                ForEach(0..<5, id: \.self) { i in
+                                    let ratio = [0.42, 0.80, 1.0, 0.76, 0.46][i]
+                                    Capsule()
+                                        .fill(Color.white)
+                                        .frame(width: 2.1, height: 4.5 + (4.5 + 11 * liveLevel) * ratio)
+                                }
                             }
+                            .animation(state.reduceMotion ? nil : .linear(duration: 0.08), value: liveLevel)
+                        } else {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
                         }
-                        .animation(state.reduceMotion ? nil : .linear(duration: 0.09), value: hudLevel)
-                        .frame(width: 23, height: 25)
-                    } else {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .frame(width: 23, height: 25)
                     }
                 }
                 .buttonStyle(.plain)
-                .help(state.listening ? "结束聆听" : "开始聆听")
+                .help(state.listening ? "点击暂停语音聆听" : "点击开启对话胶囊聆听")
 
                 Button {
-                    if state.busy { state.onMain?() } else { state.toggleComposer?() }
+                    state.toggleComposer?()
                 } label: {
-                    Text(message)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(state.busy ? .tail : .head)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        Text(capsuleBadgeTitle)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(capsuleBadgeTint)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(capsuleBadgeTint.opacity(0.16), in: Capsule())
+
+                        Text(primaryCapsuleText)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.95))
+                            .lineLimit(1)
+                            .truncationMode(isShowingLiveTranscript ? .head : .tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(state.busy ? "打开 AirCue" : "输入文字指令")
+                .help("点击输入文字与 AirCue 交流或下达指令 (⌥Space)")
 
                 if !state.backlog.isEmpty {
                     Text("+\(state.backlog.count)")
-                        .foregroundStyle(Color.white.opacity(0.66))
-                        .font(.caption2)
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color(rgb: 0x7DD3FC))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentBlue.opacity(0.22), in: Capsule())
                 }
+
+                Button {
+                    state.toggleComposer?()
+                } label: {
+                    Image(systemName: "character.bubble.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.09), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("打字交流 / 纠偏")
 
                 if state.busy || state.listening {
                     Button { state.stop() } label: {
                         Image(systemName: "stop.fill")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(Color.obsidian)
-                            .frame(width: 23, height: 23)
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(Color(rgb: 0x0F1117))
+                            .frame(width: 25, height: 25)
                             .background(Color.white, in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("结束")
+                    .help("停止语音与当前操作")
                 } else {
                     Button { state.onCloseHUD?() } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 23, height: 23)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.75))
+                            .frame(width: 25, height: 25)
+                            .background(Color.white.opacity(0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
-                    .help("关闭")
+                    .help("收起对话胶囊")
                 }
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 8)
-            .frame(height: 40)
+            .padding(.leading, 8)
+            .padding(.trailing, 9)
+            .frame(height: 46)
             .frame(maxWidth: .infinity)
-            .background(Color.obsidian.opacity(state.reduceTransparency ? 1.0 : 0.90), in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
+            .background {
+                ZStack {
+                    Color(rgb: 0x0E1016).opacity(state.reduceTransparency ? 1.0 : 0.91)
+                    LinearGradient(
+                        colors: [
+                            isActivelySpeaking ? Color(rgb: 0x38BDF8).opacity(0.16) : Color.accentBlue.opacity(state.listening ? 0.10 : 0.03),
+                            Color.clear
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                }
+                .clipShape(Capsule())
+            }
+            .overlay(
+                Capsule().stroke(
+                    LinearGradient(
+                        colors: capsuleRimColors,
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: isActivelySpeaking || state.busy ? 1.15 : 0.85
+                )
+            )
             .foregroundStyle(Color.white)
+
+            // 2. Floating User Utterance Bubble (Right-aligned sapphire pill)
+            if !userBubbleText.isEmpty {
+                HStack {
+                    Spacer(minLength: 36)
+                    HStack(spacing: 6) {
+                        Image(systemName: state.heard.trimmed.isEmpty ? "waveform" : "mic.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color(rgb: 0x7DD3FC))
+                        Text(userBubbleText)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7.5)
+                    .background {
+                        ZStack {
+                            Color(rgb: 0x101522).opacity(state.reduceTransparency ? 1.0 : 0.92)
+                            LinearGradient(
+                                colors: [Color.accentBlue.opacity(0.32), Color(rgb: 0x0284C7).opacity(0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color(rgb: 0x38BDF8).opacity(0.42), lineWidth: 0.85)
+                    )
+                }
+                .padding(.horizontal, 4)
+            }
+
+            // 3. Skydive-Style Real-Time Conversational Feedback Bubble
+            if !replyBubbleText.isEmpty {
+                HStack(alignment: .top, spacing: 9) {
+                    AirCueMark(size: 20)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(state.busy ? "AirCue · 实时执行" : "AirCue · 对话反馈")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color(rgb: 0x93C5FD))
+                            if state.busy {
+                                Circle()
+                                    .fill(Color(rgb: 0x38BDF8))
+                                    .frame(width: 5, height: 5)
+                            }
+                            Spacer()
+                            if !state.busy {
+                                Button {
+                                    state.bubbleReply = ""
+                                    state.lastUserUtterance = ""
+                                    state.result = ""
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(Color.white.opacity(0.48))
+                                        .frame(width: 16, height: 16)
+                                }
+                                .buttonStyle(.plain)
+                                .help("清空对话气泡")
+                            }
+                        }
+
+                        Text(replyBubbleText)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.96))
+                            .lineSpacing(2.5)
+                            .lineLimit(5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Color(rgb: 0x0E1015).opacity(state.reduceTransparency ? 1.0 : 0.94),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.85
+                        )
+                )
+                .padding(.horizontal, 2)
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private var message: String {
-        if state.busy { return state.currentApp.isEmpty ? state.phase.title : state.phase.title + " · " + state.currentApp }
-        if state.listening && !state.heard.isEmpty && state.heardAt > state.finishedAt {
-            return state.heard
+    private var isShowingLiveTranscript: Bool {
+        state.listening && !state.heard.trimmed.isEmpty && state.heardAt >= state.finishedAt
+    }
+
+    private var capsuleBadgeTitle: String {
+        if isShowingLiveTranscript || isActivelySpeaking { return "正在说" }
+        if state.busy { return "执行中" }
+        if state.listening { return "聆听中" }
+        return "待机"
+    }
+
+    private var capsuleBadgeTint: Color {
+        if isShowingLiveTranscript || isActivelySpeaking { return Color(rgb: 0x38BDF8) }
+        if state.busy { return Color(rgb: 0x60A5FA) }
+        if state.listening { return Color(rgb: 0x34D399) }
+        return Color.white.opacity(0.70)
+    }
+
+    private var capsuleRimColors: [Color] {
+        if isActivelySpeaking {
+            return [Color(rgb: 0x38BDF8).opacity(0.85), Color.accentBlue.opacity(0.55)]
         }
-        if case .finished(let status) = state.phase, !state.result.isEmpty,
-           !state.listening || status == .failed || status == .question {
-            return state.result
+        if state.busy {
+            return [Color.accentBlue.opacity(0.78), Color(rgb: 0x818CF8).opacity(0.45)]
         }
-        if state.listening { return state.heard.isEmpty ? "说话或输入指令" : state.heard }
-        return state.result.isEmpty ? "说话或输入指令" : state.result
+        if state.listening {
+            return [Color.white.opacity(0.28), Color.accentBlue.opacity(0.32)]
+        }
+        return [Color.white.opacity(0.20), Color.white.opacity(0.08)]
+    }
+
+    private var primaryCapsuleText: String {
+        if isShowingLiveTranscript {
+            return state.heard.trimmed
+        }
+        if state.busy {
+            return state.currentApp.isEmpty ? state.phase.title : "\(state.phase.title) · \(state.currentApp)"
+        }
+        if state.listening {
+            return "直接开口对话，或下达桌面操作指令"
+        }
+        return state.result.isEmpty ? "点击麦克风说话，或点此打字交流" : state.result
     }
 }
 
@@ -281,9 +552,9 @@ struct Launcher: View {
             .buttonStyle(.plain)
             .help("持续聆听")
 
-            TextField(state.busy || state.pending != nil ? "输入新方向纠偏，回车切换" : "输入指令", text: $state.newTaskText)
+            TextField(state.busy || state.pending != nil ? "输入补充说明或纠偏方向，回车发送…" : "与 AirCue 对话交流，或输入桌面操作指令…", text: $state.newTaskText)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5))
+                .font(.system(size: 13.5, weight: .medium))
                 .focused($focused)
                 .onSubmit { submit() }
                 .onExitCommand { cancel() }

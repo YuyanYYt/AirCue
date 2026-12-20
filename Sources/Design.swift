@@ -146,12 +146,29 @@ struct Filled: ButtonStyle {
         configuration.label
             .font(.system(size: small ? 12 : 13.5, weight: .semibold))
             .foregroundStyle(.white)
-            .padding(.horizontal, small ? 12 : 16)
+            .padding(.horizontal, small ? 13 : 16)
             .frame(height: small ? 30 : 38)
-            .background(color, in: RoundedRectangle(cornerRadius: small ? 8.5 : 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: small ? 8.5 : 11, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.6))
-            .opacity(configuration.isPressed ? 0.72 : 1)
+            .background(
+                LinearGradient(
+                    colors: [color.opacity(0.92), color],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                in: RoundedRectangle(cornerRadius: small ? 9 : 11, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: small ? 9 : 11, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.white.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+            )
+            .shadow(color: color.opacity(configuration.isPressed ? 0.10 : 0.22), radius: 6, y: 2)
+            .opacity(configuration.isPressed ? 0.78 : 1)
     }
 }
 
@@ -159,14 +176,16 @@ struct Soft: ButtonStyle {
     var emphasis = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 12.5, weight: .medium))
+            .font(.system(size: 12, weight: .medium))
             .foregroundStyle(emphasis ? Color.accentBlue : Color.ink)
-            .padding(.horizontal, 12)
-            .frame(height: 30)
+            .padding(.horizontal, 11)
+            .frame(height: 29)
             .background(emphasis ? Color.lightSea : Color.tile, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                .stroke(emphasis ? Color.accentBlue.opacity(0.28) : Color.rule, lineWidth: 0.75))
-            .opacity(configuration.isPressed ? 0.65 : 1)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .stroke(emphasis ? Color.accentBlue.opacity(0.30) : Color.rule, lineWidth: 0.8)
+            )
+            .opacity(configuration.isPressed ? 0.68 : 1)
     }
 }
 
@@ -174,7 +193,7 @@ struct Card<Content: View>: View {
     let spacing: CGFloat
     let padding: CGFloat
     let content: Content
-    init(_ spacing: CGFloat = 14, padding: CGFloat = 16, @ViewBuilder content: () -> Content) {
+    init(_ spacing: CGFloat = 12, padding: CGFloat = 13, @ViewBuilder content: () -> Content) {
         self.spacing = spacing
         self.padding = padding
         self.content = content()
@@ -183,8 +202,55 @@ struct Card<Content: View>: View {
         VStack(alignment: .leading, spacing: spacing) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(padding)
-            .background(Color.tile, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.rule, lineWidth: 0.8))
+            .background(Color.tile, in: RoundedRectangle(cornerRadius: 13.5, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13.5, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.20), Color.rule],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.85
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.05), radius: 5, y: 2)
+    }
+}
+
+struct SectionTitleBadge: View {
+    let icon: String
+    let title: String
+    var tint: Color = .accentBlue
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Color.ink)
+        }
+    }
+}
+
+struct RecessedFieldShell<Content: View>: View {
+    let content: Content
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+    var body: some View {
+        content
+            .padding(.horizontal, 9)
+            .frame(minHeight: 28)
+            .background(Color.pane.opacity(0.68), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.rule, lineWidth: 0.75)
+            )
     }
 }
 

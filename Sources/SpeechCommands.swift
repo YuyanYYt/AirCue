@@ -76,6 +76,19 @@ struct SpeechCommands {
         return openQuote(held) || Self.dictationLeads.contains(where:held.hasSuffix)
     }
     private static let ambientMarkers = ["大家","各位","观众","小伙伴","看过了","欢迎来到","本期视频","点赞关注","一键三连","我跟你说","跟你讲"]
+    /// Recognizes free-form user conversation, questions, math queries, or remarks spoken to the capsule
+    /// while filtering ambient video narration and single-syllable noise.
+    static func isConversationalSpeech(_ raw: String) -> Bool {
+        let trimmed = raw.trimmed
+        guard !trimmed.isEmpty, trimmed.count <= 400, trimmed == trimmed.redacted else { return false }
+        guard !ambientMarkers.contains(where: trimmed.contains) else { return false }
+        let norm = TranscriptCursor.normalized(trimmed)
+        guard norm.count >= 2, !fillers.contains(norm) else { return false }
+        if ["？","?","吗","呢","多少","什么","怎么","为什么","你好","在吗","你是","能看","看到","屏幕","计算","算一","乘以","除以","加上","减去","等于","不对","还没","聊聊","说说","告诉我","解释","总结","翻译"].contains(where: trimmed.contains) {
+            return true
+        }
+        return norm.count >= 4
+    }
     /// A nearby turn is required to give a fragment a referent. Preserve the
     /// exact correction for the model rather than guessing homophones.
     static func isClarification(_ s:String)->Bool {

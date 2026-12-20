@@ -232,10 +232,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var workspaceSessionObservers: [NSObjectProtocol] = []
     private var distributedLockObserver: NSObjectProtocol?
     private var bannerCancellable: AnyCancellable?
+    private var dialogueCancellable: AnyCancellable?
     private var pendingCancellable: AnyCancellable?
     private var residentCancellable: AnyCancellable?
     private var phaseCancellable: AnyCancellable?
     private var clampedPointerQuartz: CGPoint?
+
+    /// Keep the top conversational capsule visible on the user's physical display during
+    /// WebRTC streaming and screen capture (`panel.sharingType = .none` + `SCContentFilter`
+    /// already exclude it from captured frames); only hide locally during OS-wide screen sharing.
+    private var shouldHideCapsuleLocally: Bool {
+        capsuleVisibility.hideReasons.contains(.osScreenSharing)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         state = Session()
@@ -244,7 +252,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
-        popover.contentSize = NSSize(width: 380, height: 470)
+        popover.contentSize = NSSize(width: 408, height: 512)
         let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state))
         popoverHost.sizingOptions = []
         popover.contentViewController = popoverHost
@@ -274,8 +282,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         launcher.delegate = self
         launcher.onCancel = { [weak self] in self?.cancelLauncher() }
 
-        capsuleVisibility.onVisibilityChanged = { [weak self] hidden in
-            self?.applyCapsuleVisibility(hidden: hidden)
+        capsuleVisibility.onVisibilityChanged = { [weak self] _ in
+            guard let self else { return }
+            self.applyCapsuleVisibility(hidden: self.shouldHideCapsuleLocally)
         }
         screenSharingMonitor = ScreenSharingMonitor(visibility: capsuleVisibility)
         screenSharingMonitor?.start()
@@ -439,6 +448,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 }
             }
 
+        dialogueCancellable = Publishers.Merge5(
+            state.$heard.map { _ in () },
+            state.$lastUserUtterance.map { _ in () },
+            state.$bubbleReply.map { _ in () },
+            state.$result.map { _ in () },
+            state.$listening.map { _ in () }
+        )
+        .dropFirst()
+        .receive(on: RunLoop.main)
+        .sink { [weak self] _ in
+            guard let self else { return }
+            if self.hud.isVisible || self.state.listening || self.state.busy {
+                self.displayStatus()
+            }
+        }
+
         pendingCancellable = state.$pending
             .dropFirst()
             .receive(on: RunLoop.main)
@@ -535,7 +560,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         syncReviewPanel()
         guard let button = status?.button else { return }
         state.permissions()
-        popover.contentSize = NSSize(width: 380, height: 470)
+        popover.contentSize = NSSize(width: 408, height: 512)
         NSApp.activate(ignoringOtherApps: true)
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -578,7 +603,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             cancelLauncher()
             return
         }
-        guard !capsuleVisibility.isHidden else { return }
+        guard !shouldHideCapsuleLocally else { return }
         popover.performClose(nil)
         let front = NSWorkspace.shared.frontmostApplication
         if front?.bundleIdentifier != Bundle.main.bundleIdentifier {
@@ -673,7 +698,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         dismiss?.cancel()
         syncReviewPanel()
 
-        if capsuleVisibility.isHidden {
+        if shouldHideCapsuleLocally {
             deferredHUDVisible = true
             hud.alphaValue = 0
             hud.orderOut(nil)
@@ -684,15 +709,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         hud.alphaValue = 1
         if !hud.isVisible { reserved = nil }
         let r = (hud.isVisible ? hud.screen?.visibleFrame : nil) ?? visible
-        let bannerExtra: CGFloat = !state.hudBanner.isEmpty ? 26 : 0
-        let size = NSSize(width: 288, height: 40 + bannerExtra)
+        let size = HUD.preferredSize(for: state)
         let occupied = [reserved, pointer.isVisible ? pointer.frame : nil].compactMap { $0 }
         let position = OverlayPlacement.frame(visible: r, size: size, current: hud.isVisible ? hud.frame : nil, avoiding: occupied)
-        hud.setFrame(position, display: true)
+        if !hud.isVisible || hud.frame != position {
+            hud.setFrame(position, display: true)
+        }
         hud.orderFrontRegardless()
         if !state.busy && !state.listening && state.hudBanner.isEmpty {
             dismiss = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(8))
                 guard !Task.isCancelled else { return }
                 self?.hud.orderOut(nil)
             }
@@ -812,6 +838,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
     func applicationWillTerminate(_ notification: Notification) {
         bannerCancellable?.cancel()
+        dialogueCancellable?.cancel()
         pendingCancellable?.cancel()
         residentCancellable?.cancel()
         phaseCancellable?.cancel()
@@ -917,10 +944,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
 
         do {
-            // 1. Menu-bar .accessory & Compact MenuPopoverView (380x470) & Quick Menu
+            // 1. Menu-bar .accessory & Compact MenuPopoverView (408x512) & Quick Menu
             try checkTest(NSApp.activationPolicy() == .accessory, "Expected .accessory activation policy")
             try checkTest(status?.button?.image?.isTemplate == true, "Expected template status bar image")
-            try checkTest(popover.contentSize == NSSize(width: 380, height: 470), "Expected compact 380x470 popover")
+            try checkTest(popover.contentSize == NSSize(width: 408, height: 512), "Expected compact 408x512 popover")
             state.permissions()
 
             let quickMenuTitles = buildQuickMenu().items.map(\.title).filter { !$0.isEmpty }
@@ -948,18 +975,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             cancelLauncher()
             try? await Task.sleep(for: .milliseconds(120))
             try checkTest(!launcher.isVisible, "Launcher did not close")
-            logTest("[1/4] Minimalist MenuPopoverView (380x470) & QuickMenu OK")
+            logTest("[1/4] Crafted MenuPopoverView (408x512) & QuickMenu OK")
 
-            // 2. CapsuleVisibilityController Auto-Hide & ReviewPanel Isolation
+            // 2. CapsuleVisibilityController Local Screen-Sharing Auto-Hide & WebRTC User-Visible Capsule
             screenSharingMonitor?.stop()
             capsuleVisibility.reset()
             displayStatus()
             try? await Task.sleep(for: .milliseconds(100))
             try checkTest(hud.isVisible, "HUD did not open before hide test")
 
+            // During WebRTC video transmission, capsule remains visible on user's monitor (excluded from capture via sharingType = .none)
             capsuleVisibility.setReason(.webrtcVideoTransmission, active: true)
+            try? await Task.sleep(for: .milliseconds(60))
+            try checkTest(hud.isVisible && hud.sharingType == .none, "HUD should stay visible locally during WebRTC while sharingType == .none")
+            capsuleVisibility.setReason(.webrtcVideoTransmission, active: false)
+
+            capsuleVisibility.setReason(.osScreenSharing, active: true)
             try? await Task.sleep(for: .milliseconds(80))
-            try checkTest(!hud.isVisible && hud.alphaValue == 0, "HUD stayed visible during webrtcVideoTransmission")
+            try checkTest(!hud.isVisible && hud.alphaValue == 0, "HUD stayed visible during osScreenSharing")
             toggle()
             try checkTest(!launcher.isVisible, "Launcher opened while capsule hidden")
 
@@ -981,7 +1014,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             try? await Task.sleep(for: .milliseconds(80))
             try checkTest(!reviewPanel.isVisible, "ReviewPanel did not close when pending cleared")
 
-            capsuleVisibility.setReason(.webrtcVideoTransmission, active: false)
+            capsuleVisibility.setReason(.osScreenSharing, active: false)
             try? await Task.sleep(for: .milliseconds(100))
             try checkTest(hud.isVisible && hud.alphaValue == 1, "HUD did not restore after hide reason cleared")
             state.onCloseHUD?()

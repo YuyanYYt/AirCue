@@ -223,6 +223,11 @@ enum ClickRequest {
         return false
     }
     private static func isExplicitWindowButtonCommand(_ text:String)->Bool {
+        let lower=text.lowercased()
+        if ["关闭","关掉","关了","关上","还没关","没关","退出","最小化","最大化","缩放窗口","进入全屏","退出全屏","全屏",
+            "close","minimise","minimize","maximise","maximize","full screen","quit"].contains(where:lower.contains) {
+            return true
+        }
         var r=text[...]
         if let verb=["点一下","点击","单击","按下","点"].first(where:r.hasPrefix) {
             r=r.dropFirst(verb.count).drop(while:\.isWhitespace)

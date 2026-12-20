@@ -866,21 +866,74 @@ enum WebRTCProbe {
             log("[Probe 1] session.created=\(created) id=\(peer.sessionID)")
 
             try await peer.updateSessionAndAwaitAck([
-                "modalities": ["text", "audio"],
+                "modalities": ["text"],
                 "instructions": WebRTCReservationPool.systemDirective(guideMode: false, apps: []),
+                "turn_detection": NSNull(),
                 "tools": [ModelClient.webrtcTool(guideMode: false)]
             ], timeoutMs: 6000)
-            log("[Probe 1] session.updated ACK OK (modalities=[text,audio], webrtcTool registered)")
+            log("[Probe 1] session.updated ACK OK (modalities=[text], webrtcTool registered)")
 
-            let f2 = try Practice(focused: true, draft: "明天下午三点见").render(includeAX: false)
+            var sim = Practice()
+            var frame = try sim.render(includeAX: false)
             for _ in 0..<8 {
-                peer.capturer.pushCGImage(f2.picture.image)
-                try await Task.sleep(for: .milliseconds(120))
+                peer.capturer.pushCGImage(frame.picture.image)
+                try await Task.sleep(for: .milliseconds(90))
             }
             let stats = await peer.pollStats()
             log("[Probe 2] H.264 RTP stats: framesEncoded=\(stats.videoFramesEncoded) keyFrames=\(stats.keyFramesEncoded) videoBytes=\(stats.videoBytesSent) audioBytes=\(stats.audioBytesSent)")
             guard stats.videoFramesEncoded >= 3 && stats.videoBytesSent > 0 else {
                 throw DiveError("H.264 RTP did not transmit frames")
+            }
+
+            // [Probe 3] Live multi-step Practice computer-use loop over WebRTC H.264 + DataChannel
+            var history = [String]()
+            let tLoop = Date()
+            for step in 1...6 {
+                for _ in 0..<4 {
+                    peer.capturer.pushCGImage(frame.picture.image)
+                    try await Task.sleep(for: .milliseconds(55))
+                }
+                let tStep = Date()
+                let prompt = """
+                目标：\(Practice.goal)
+                最近动作：\(history.suffix(6).joined(separator: "；"))
+                请对照最新 H.264 画面立即调用一次 operate 工具执行下一步。
+                """
+                try peer.sendEvent([
+                    "type": "conversation.item.create",
+                    "item": [
+                        "type": "message",
+                        "role": "user",
+                        "content": [["type": "input_text", "text": prompt]]
+                    ]
+                ])
+                try peer.sendEvent(["type": "response.create"])
+
+                var acc = RealtimeEventAccumulator()
+                for await ev in peer.events {
+                    try acc.ingest(ev)
+                    if acc.ended { break }
+                }
+                let (action, callID) = try acc.finish()
+                let stepMs = Int(Date().timeIntervalSince(tStep) * 1000)
+                log("  [WebRTC step \(step)] \(stepMs)ms action=\(action.kind.rawValue) desc=\(action.desc)")
+                if let callID {
+                    try peer.sendEvent([
+                        "type": "conversation.item.create",
+                        "item": [
+                            "type": "function_call_output",
+                            "call_id": callID,
+                            "output": #"{"ok":true}"#
+                        ]
+                    ])
+                }
+                if action.kind == .done {
+                    log("[Probe 3] WebRTC Multi-Step Loop DONE: total=\(Int(Date().timeIntervalSince(tLoop) * 1000))ms sent='\(sim.sent)' count=\(sim.count)")
+                    break
+                }
+                try sim.perform(action, in: frame)
+                history.append("已执行 \(action.desc)")
+                frame = try sim.render(includeAX: false)
             }
             log("WEBRTC PROBE PASS")
         } catch {

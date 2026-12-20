@@ -374,7 +374,7 @@ actor RealtimeVideoPlanner {
     }
 
     static func instructions(guideMode: Bool, speakWhileExecuting: Bool = false) -> String {
-        ModelClient.directive(withElements: true, speakWhileExecuting: speakWhileExecuting)
+        ModelClient.directive(withElements: false, speakWhileExecuting: speakWhileExecuting)
             + (guideMode ? "\n" + ModelClient.guideDirective : "")
             + (speakWhileExecuting
                ? "\n当前处于实时视频流模式：屏幕最新画面帧会持续传入。每一步在调用 operate 工具前可先用一句简短自然中文播报动作，禁止只回复聊天文字。"
@@ -412,7 +412,7 @@ actor RealtimeVideoPlanner {
                 "instructions": instructions(guideMode: guideMode, speakWhileExecuting: speakWhileExecuting),
                 "input_audio_format": "pcm16",
                 "turn_detection": NSNull(),
-                "tools": [ModelClient.chatTool(guideMode: guideMode)]
+                "tools": [ModelClient.chatTool(guideMode: guideMode, withElements: false)]
             ]
             try await socket.sendJSON([
                 "type": "session.update",

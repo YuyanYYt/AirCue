@@ -245,7 +245,7 @@ struct CloseCommand: Equatable {
             clean.removeLast()
             clean = clean.trimmed
         }
-        let verbs = ["关闭","关掉","关上","退出"]
+        let verbs = ["关闭","关掉","关了","关上","关一下","退出一下","退出"]
         var name: String
         if let verb = verbs.first(where: clean.hasPrefix) {
             name = String(clean.dropFirst(verb.count)).trimmed

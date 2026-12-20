@@ -37,8 +37,8 @@ actor WebRTCReservationPool {
         执行规则：
         - 凡是要操控电脑（点击、输入、滚动、拖动、快捷键、切换应用、标注），必须调用 operate 工具，每步只调用一次。
         - 每次收到 function_call_output 后，对照最新 H.264 视频画面验证上一步是否生效，再决定下一步；不要重复已经生效的动作。
-        - 任务完成时调用 operate(kind="done", summary="...")；需要用户补充或确认时调用 operate(kind="ask", question="...")。
-        - 如果用户只是闲聊或提问且不需要操控电脑，可直接语音/文字简短回复，不调用 operate。
+        - 任务完成时必须调用 operate(kind="done", summary="...")；需要用户补充或确认时调用 operate(kind="ask", question="...")。
+        - 如果用户只是闲聊、提问或画面问答且不需要点击操控电脑，立即调用 operate(kind="done", summary="直接自然友好的中文回答")。
         - 可以使用的按键：RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、CMD+A/C/F/L/N/T/S、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。向下滚动 dy 为负。
         """ + appList + (guideMode ? "\n" + ModelClient.guideDirective : "")
     }
@@ -249,7 +249,8 @@ final class SkydiveRealtimeCoordinator {
         guard !model.trimmed.isEmpty, let key = try? Vault.key(for: endpoint) else { return }
         let overrideURL = prefs.activeProvider.realtimeURLOverride
         let guide = prefs.guideMode
-        let voiceReply = prefs.speakWhileExecuting
+        // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
+        let voiceReply = false
         let pool = reservations
         Task.detached(priority: .utility) {
             await pool.reserve(endpoint: endpoint, apiKey: key, model: model, realtimeURLOverride: overrideURL,
@@ -369,7 +370,8 @@ final class SkydiveRealtimeCoordinator {
         guard !model.trimmed.isEmpty else { throw DiveError("请先在设置中填写实时多模态模型（如 qwen3.8-omni-flash-realtime）。") }
         let apiKey = try Vault.key(for: endpoint)
         let appNames = catalog.names
-        let voiceReply = validated.speakWhileExecuting
+        // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
+        let voiceReply = false
         currentGuideMode = guideMode
         currentVoiceReply = voiceReply
         cachedApps = appNames
@@ -421,7 +423,7 @@ final class SkydiveRealtimeCoordinator {
             throw error
         }
 
-        livePeer.setSpeakerEnabled(voiceReply)
+        livePeer.setSpeakerEnabled(false)
         livePeer.setMicEnabled(true)
         self.peer = livePeer
         self.isConnected = true

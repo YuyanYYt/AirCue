@@ -7,6 +7,15 @@ enum OverlayPlacement {
         let top=outer.maxY-size.height
         var choices=[CGRect]()
         if let current,current.size==size,visible.contains(current) {choices.append(current)}
+        if let current,current.size != size {
+            let anchored = CGRect(
+                x: (current.midX - size.width / 2).rounded(),
+                y: (current.maxY - size.height).rounded(),
+                width: size.width,
+                height: size.height
+            )
+            if visible.contains(anchored) { choices.append(anchored) }
+        }
         for y in [top,outer.minY] {
             for x in [outer.midX-size.width/2,outer.maxX-size.width,outer.minX] {
                 choices.append(CGRect(x:x.rounded(),y:y.rounded(),width:size.width,height:size.height))
