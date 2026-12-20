@@ -432,6 +432,14 @@ private struct ClassicConsoleView: View {
         return "支持边说边执行、多步桌面操作与实时对话"
     }
 
+    private var footerModelLabel: String {
+        if state.prefs.apiProtocol.isRealtimeProtocol && !state.prefs.fallbackModel.trimmed.isEmpty &&
+            !DiscoveredModel.isRealtimeVision(state.prefs.fallbackModel) {
+            return state.prefs.fallbackModel
+        }
+        return state.prefs.model.isEmpty ? "未选择模型" : state.prefs.model
+    }
+
     private var voiceSummary: String {
         if state.prefs.usesWebRTCVoiceSession { return "WebRTC 实时语音" }
         switch state.prefs.recognition {
@@ -599,7 +607,7 @@ private struct ClassicConsoleView: View {
                         Circle()
                             .fill(state.configured ? Color.accentBlue : Color.orange)
                             .frame(width: 6, height: 6)
-                        Text(state.prefs.model.isEmpty ? "未选择模型" : state.prefs.model)
+                        Text(footerModelLabel)
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)

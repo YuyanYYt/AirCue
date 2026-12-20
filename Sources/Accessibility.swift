@@ -59,6 +59,22 @@ struct AXItem: Identifiable, Equatable, Sendable {
         }
         return false
     }
+    /// Universal tolerance for lazily hydrated DOM / Electron / WebKit / Catalyst AX nodes
+    /// (e.g. `none -> AXTextField` or `AXGroup -> AXButton` when hovering or focusing a web/app control)
+    /// once visual pixel-patch stability at `point` has been verified across frames.
+    static func controlHydrated(_ old:AXItem?,_ new:AXItem?,at point:CGPoint)->Bool {
+        if linkAppearedOrDisappeared(old, new, at: point) { return true }
+        if (old == nil) != (new == nil), let item = old ?? new {
+            return !item.windowControl && item.frame.insetBy(dx: -6, dy: -6).contains(point)
+        }
+        if let old, let new, !old.windowControl, !new.windowControl,
+           old.frame.insetBy(dx: -6, dy: -6).contains(point),
+           new.frame.insetBy(dx: -6, dy: -6).contains(point),
+           (old.label.isEmpty || new.label.isEmpty || old.label == new.label) {
+            return true
+        }
+        return false
+    }
     /// Log which constraint failed without storing any control text or URL.
     static func comparison(_ a:AXItem?,_ b:AXItem?)->String {
         guard let a,let b else {return (a?.role ?? "none")+"→"+(b?.role ?? "none")}
@@ -461,31 +477,49 @@ final class AXInspector: Sendable {
         return node.label
     }
 
+    private static func thirdPartyOccludes(point: CGPoint, expectedPID: pid_t) -> Bool {
+        let selfPID = getpid()
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for info in list {
+            guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner != selfPID else { continue }
+            let layer = info[kCGWindowLayer as String] as? Int ?? 0
+            guard layer == 0,
+                  (info[kCGWindowAlpha as String] as? Double ?? 1.0) > 0.05,
+                  let dict = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                  rect.width >= 48, rect.height >= 28,
+                  rect.contains(point) else { continue }
+            return owner != expectedPID
+        }
+        return false
+    }
+
     private func topmost(at point: CGPoint, pid: pid_t) -> AXUIElement? {
-        // A global hit can resolve to our own floating SwiftUI panel when the
-        // target is maximized. AppKit then synchronously consults window
-        // geometry on the caller's thread, before the pid check runs.
         if !Thread.isMainThread {
             return DispatchQueue.main.sync {self.topmost(at:point,pid:pid)}
         }
-        var hit: AXUIElement?
         let x = Float(point.x), y = Float(point.y)
-        guard x.isFinite, y.isFinite,
-              AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
-              let hit else { return nil }
-        // Verify z-order first: never look through a third-party application,
-        // only accept `pid` itself or our own click-through overlay (`getpid()`).
-        var owner: pid_t = 0
-        guard AXUIElementGetPid(hit, &owner) == .success,
-              owner == pid || owner == getpid() else { return nil }
-        // Always resolve via `AXUIElementCreateApplication(pid)` first so the returned
-        // Chromium/Electron AX node is 100% invariant before and after our pointer glides onto `point`.
+        guard x.isFinite, y.isFinite else { return nil }
+        // Check third-party window occlusion directly via CGWindowList, completely ignoring our own
+        // floating HUD capsule / pointer / overlay panels (`getpid()`) so `Panel.accessibilityHitTest -> nil`
+        // can never return `kAXErrorNoValue` and flip `none -> AXTextField` when `hud` moves aside.
+        guard !Self.thirdPartyOccludes(point: point, expectedPID: pid) else { return nil }
         var local: AXUIElement?
         if AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local) == .success,
            let local, let resolved = element(local, pid: pid) {
             return resolved
         }
-        return owner == pid ? element(hit, pid: pid) : nil
+        var hit: AXUIElement?
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
+           let hit {
+            var owner: pid_t = 0
+            if AXUIElementGetPid(hit, &owner) == .success, owner == pid {
+                return element(hit, pid: pid)
+            }
+        }
+        return nil
     }
 
     private func isTarget(_ element: AXUIElement, hit: AXUIElement, pid: pid_t,
@@ -509,8 +543,10 @@ final class AXInspector: Sendable {
                   !node.hidden, !node.secure, node.enabled else { return nil }
             if Self.controls.contains(node.role), let frame = node.frame, frame.contains(point) {
                 var owner: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &owner) == .success,
-                      let owner, CFEqual(owner, window) else { return nil }
+                if AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &owner) == .success,
+                   let owner, !CFEqual(owner, window) {
+                    return nil
+                }
                 return (makeItem(id: 0, node: node, frame: frame, element: current, window: window), current)
             }
             guard let ancestor = parent(of: current, pid: pid) else { break }
@@ -922,11 +958,36 @@ extension AXInspector {
         if isFocused(element,pid:pid) {return true}
         return AXUIElementSetAttributeValue(element,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
     }
+    /// Chromium and Electron often report `AXWebArea` for the application-level
+    /// `kAXFocusedUIElementAttribute` while the actual focused `<input>` lives
+    /// on `AXWebArea`'s own `kAXFocusedUIElementAttribute` or carries `AXFocused == true`.
+    private func resolveFocusedChild(from rootFocus: AXUIElement, pid: pid_t) -> AXUIElement {
+        if let role = attributes(rootFocus, [kAXRoleAttribute])?.first as? String,
+           ["AXWebArea", "AXGroup", "AXScrollArea"].contains(role) {
+            var inner: CFTypeRef?
+            if AXUIElementCopyAttributeValue(rootFocus, kAXFocusedUIElementAttribute as CFString, &inner) == .success,
+               let inner, let child = element(inner, pid: pid) {
+                return child
+            }
+        }
+        return rootFocus
+    }
+
     private func isFocused(_ field:AXUIElement,pid:pid_t) -> Bool {
         var value:CFTypeRef?
         let app=AXUIElementCreateApplication(pid)
         let status=AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&value)
-        if status == .success,let value {return CFEqual(field,value)}
+        if status == .success,let value,let appFocus=element(value,pid:pid) {
+            if CFEqual(field,appFocus) {return true}
+            let leaf=resolveFocusedChild(from:appFocus,pid:pid)
+            if CFEqual(field,leaf) {return true}
+            if let role=attributes(appFocus,[kAXRoleAttribute])?.first as? String,
+               ["AXWebArea","AXGroup","AXScrollArea"].contains(role),
+               attributes(field,[kAXFocusedAttribute])?.first as? Bool == true {
+                return true
+            }
+            return false
+        }
         // Some web bridges omit the application-level focused child, but
         // still expose AXFocused on the actual field. Do not override a
         // conflicting focused child or an IPC error.
@@ -997,7 +1058,9 @@ extension AXInspector {
         guard canRead(frame.pid),!secureInput(pid:frame.pid),let window=focusedWindow(pid:frame.pid),
               let winBounds=focusedWindowBounds(pid:frame.pid),winBounds.close(to:expectedWinBounds,tolerance:8),
               let raw=attributes(AXUIElementCreateApplication(frame.pid),[kAXFocusedUIElementAttribute])?.first,
-              let field=element(raw,pid:frame.pid),let node=readNode(field),!node.secure,!node.hidden,node.enabled,
+              let rootFocus=element(raw,pid:frame.pid) else {return nil}
+        let field=resolveFocusedChild(from:rootFocus,pid:frame.pid)
+        guard let node=readNode(field),!node.secure,!node.hidden,node.enabled,
               let rect=node.frame,frame.bounds.contains(rect.center),
               (["AXTextField","AXSearchField","AXComboBox"].contains(node.role) || (allowCompactTextArea && node.role=="AXTextArea" && rect.height<=120)),
               let current=address(field,node:node,window:window,visuallySelected:original.visuallySelected),
@@ -1059,15 +1122,30 @@ extension AXInspector {
         let app=AXUIElementCreateApplication(frame.pid)
         var raw:CFTypeRef?
         let status=AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&raw)
-        let field:AXUIElement
+        var candidateField:AXUIElement?
         if status == .success,let raw,let current=element(raw,pid:frame.pid) {
-            field=current
+            let resolved=resolveFocusedChild(from:current,pid:frame.pid)
+            if let n=readNode(resolved),Self.inputRoles.contains(n.role) {
+                candidateField=resolved
+            } else if let target=control(at:point,pid:frame.pid,window:window) {
+                candidateField=target.element
+            }
         } else if (status == .noValue || status == .attributeUnsupported || status == .notImplemented),
                   let target=control(at:point,pid:frame.pid,window:window) {
-            field=target.element
-        } else {return nil}
-        guard let node=readNode(field),!node.secure,!node.hidden,node.enabled,
-              let r=node.frame,r.insetBy(dx:-3,dy:-3).contains(point),frame.bounds.contains(r.center),
+            candidateField=target.element
+        }
+        if candidateField == nil {
+            walk(frame.pid, bounds: frame.effectiveWindowBounds, budget: 140) { el, node, _ in
+                guard Self.inputRoles.contains(node.role), !node.secure, !node.hidden, node.enabled,
+                      let r = node.frame, r.insetBy(dx: -36, dy: -16).contains(point),
+                      isFocused(el, pid: frame.pid) else { return false }
+                candidateField = el
+                return true
+            }
+        }
+        guard let field=candidateField,
+              let node=readNode(field),!node.secure,!node.hidden,node.enabled,
+              let r=node.frame,r.insetBy(dx:-36,dy:-16).contains(point),frame.bounds.contains(r.center),
               SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:r,webPage:webPage),
               isFocused(field,pid:frame.pid),let active=focusedWindow(pid:frame.pid),CFEqual(window,active) else {return nil}
         return address(field,node:node,window:window)

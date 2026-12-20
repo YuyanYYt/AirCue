@@ -28,8 +28,17 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         } else if handlesMail {
             names+=["邮箱","电子邮箱","邮件客户端"]
         }
-        if id.lowercased().hasPrefix("com.apple.") {
+        let bid = id.lowercased()
+        if bid.hasPrefix("com.apple.") {
             names += names.flatMap {["苹果"+$0,"Apple "+$0,"Apple"+$0,"苹果 "+$0]}
+        } else if bid.hasPrefix("com.google.chrome") {
+            names += ["谷歌浏览器", "Google浏览器"]
+        } else if bid.hasPrefix("com.microsoft.edgemac") {
+            names += ["微软浏览器", "Edge浏览器"]
+        } else if bid.hasPrefix("org.mozilla.firefox") {
+            names += ["火狐浏览器", "火狐"]
+        } else if bid.hasPrefix("company.thebrowser.browser") {
+            names += ["Arc浏览器"]
         }
         return names.filter { !$0.isEmpty }
     }

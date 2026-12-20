@@ -318,26 +318,35 @@ final class SkydiveRealtimeCoordinator {
         return fresh
     }
 
-    /// Feed incremental `stash` updates and final completion at realistic speaking cadence (for CLI E2E mid-speech verification).
+    /// Feed incremental `stash` updates via raw `.delta` events and final completion at realistic speaking cadence (for CLI E2E mid-speech verification).
     func injectTestTranscript(deltas: [String], final: String, chunkDelayMs: Int = 240) async {
         peer?.setMicEnabled(false)
-        let nowAnchor = Timeline.Anchor()
-        speechStartAnchor = nowAnchor
         utteranceSeq += 1
-        let key = "test_\(utteranceSeq)"
-        currentTurnKey = key
-        let turn = slot(for: key, anchor: nowAnchor)
+        let itemID = "test_item_\(utteranceSeq)"
+        handleSpeechOrTranscriptionEvent([
+            "type": "input_audio_buffer.speech_started",
+            "item_id": itemID
+        ], peer: nil)
+        var cumulative = ""
         for chunk in deltas {
-            turn.partial += chunk
-            liveUserTranscript = turn.partial
-            processStreamingPartial(turn)
+            cumulative += chunk
+            handleSpeechOrTranscriptionEvent([
+                "type": "conversation.item.input_audio_transcription.delta",
+                "item_id": itemID,
+                "text": "",
+                "stash": cumulative
+            ], peer: nil)
             try? await Task.sleep(for: .milliseconds(chunkDelayMs))
         }
-        let clean = final.trimmed
-        turn.partial = ""
-        liveUserTranscript = ""
-        currentTurnKey = nil
-        finalizeTurn(turn, text: clean)
+        handleSpeechOrTranscriptionEvent([
+            "type": "input_audio_buffer.speech_stopped",
+            "item_id": itemID
+        ], peer: nil)
+        handleSpeechOrTranscriptionEvent([
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": itemID,
+            "transcript": final.trimmed
+        ], peer: nil)
     }
 
     /// Deterministic unit-test entry point for raw `"oai-events"` speech/transcription events without requiring a live peer.
@@ -641,6 +650,19 @@ final class SkydiveRealtimeCoordinator {
                 liveUserTranscript = turn.partial
                 processStreamingPartial(turn)
                 scheduleTurnWatchdog(turn, ms: 2200)
+            } else {
+                let fixed = (event["text"] as? String) ?? ""
+                let stash = (event["stash"] as? String) ?? ""
+                let combined = (fixed + stash).trimmed
+                if !combined.isEmpty {
+                    let key = resolveTurnKey(from: event, allowCompleted: false)
+                    currentTurnKey = key
+                    let turn = slot(for: key)
+                    turn.partial = combined
+                    liveUserTranscript = combined
+                    processStreamingPartial(turn)
+                    scheduleTurnWatchdog(turn, ms: 2200)
+                }
             }
 
         case "conversation.item.input_audio_transcription.completed":

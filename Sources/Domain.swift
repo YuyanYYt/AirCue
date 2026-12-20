@@ -557,6 +557,17 @@ struct Observation: Sendable {
         return WindowFrames.hasContent(old) && WindowFrames.hasContent(new) &&
             Picture.samePatch(old,new,strict:true)
     }
+    /// Universal pixel-patch stability check for any visible control or input field
+    /// (including top-of-page search bars and app header toolbars) when its AX node
+    /// lazily hydrates or refines on hover.
+    func stableControlPoint(_ point:CGPoint,comparedTo next:Self)->Bool {
+        guard !limitedSharing,!next.limitedSharing,sameWindow(next),
+              (isDesktop ? pid==next.pid : ax.windowTitle==next.ax.windowTitle),
+              bounds.contains(point) else {return false}
+        let old=picture.patch(point,in:bounds),new=next.picture.patch(point,in:next.bounds)
+        return WindowFrames.hasContent(old) && WindowFrames.hasContent(new) &&
+            Picture.samePatch(old,new,strict:true)
+    }
     /// Resolve a snapshot-local number again after a new batch of results
     /// has been inserted. A stale number is never dispatched by itself.
     func rebound(_ action:Action,to next:Self,afterReview:Bool)->Action? {

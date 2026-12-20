@@ -914,8 +914,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         monitor.cancel()
         _ = await waitUntil(timeoutSec: 5) { self.state.busy || !self.state.trace.isEmpty }
         var idleStable = 0
-        let deadline = Date().addingTimeInterval(60)
+        var lastGoalPrinted = ""
+        let deadline = Date().addingTimeInterval(95)
         while Date() < deadline {
+            if !state.activeGoal.isEmpty && state.activeGoal != lastGoalPrinted {
+                lastGoalPrinted = state.activeGoal
+                logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] STAGE GOAL: \(lastGoalPrinted)")
+            }
             if !state.busy && state.backlog.isEmpty && state.pending == nil {
                 idleStable += 1
                 if idleStable >= 8 { break }

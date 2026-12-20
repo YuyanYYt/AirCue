@@ -1083,7 +1083,16 @@ final class Session: ObservableObject {
         let routing:BrowserTask?
         if !prefs.strict,let previous,previous.app==selectedID,previous.state == .completed,
            Date().timeIntervalSince(previous.ended)<45 {
-            routing=BrowserTask.continuation(text,after:previous.goal,in:target,apps:apps)
+            var resolvedRouting=BrowserTask.continuation(text,after:previous.goal,in:target,apps:apps)
+            if resolvedRouting == nil,
+               let browser = target, browser.webCapable,
+               browser.onlyLaunch(previous.goal),
+               Date().timeIntervalSince(previous.ended) < 25,
+               let combined = BrowserTask.parse(previous.goal + "，" + text, in: browser),
+               combined.scope == .web {
+                resolvedRouting = combined
+            }
+            routing = resolvedRouting
         } else {routing=nil}
         fromSpeech=true
         start(browserPlan:routing)
@@ -2023,10 +2032,16 @@ extension Session {
         if !practiceMode && config.apiProtocol.isRealtimeProtocol && !escalationModelName.isEmpty &&
             !DiscoveredModel.isRealtimeVision(escalationModelName) {
             // Keep WebRTC 1:1 active for live duplex audio/video & mid-speech streaming,
-            // while delegating window-scoped visual coordinate grounding to the configured fallback VLM.
+            // while delegating visual coordinate grounding & reasoning to the configured multimodal brain (e.g. qwen3.5-omni-plus),
+            // with qwen4-max as automatic L2 flagship escalation if consecutive steps stall on Bailian.
             let primaryVision=escalationModelName
             config=config.withModelOverride(primaryVision,thinking:.off)
-            escalationModelName=""
+            if config.activeEndpoint.lowercased().contains("aliyuncs.com"),
+               primaryVision.lowercased() != "qwen4-max" {
+                escalationModelName="qwen4-max"
+            } else {
+                escalationModelName=""
+            }
         }
         if guideForRun && !config.guideMode { config.guideMode=true }
         let resolve=resolveProvider
@@ -2428,6 +2443,9 @@ extension Session {
                             (frame.ax.focusedFrame == nil || site.content.contains(frame.ax.focusedFrame!.center))
                         if focusedEditable {
                             focused = !entered || a.keys == ["RETURN"]
+                        } else if frame.ax.focusedRole == "AXWebArea",
+                                  await desktop.inspector.locationState(frame, query: search.query, afterShortcut: false) == nil {
+                            focused = !entered ? (a.kind == .text && a.text == search.query) : (a.keys == ["RETURN"])
                         }
                     } else {
                         focused=entered ? state == .correct:state == .empty
@@ -2476,6 +2494,9 @@ extension Session {
             }
             var hit:AXItem?
             if let point {
+                if !practiceMode {
+                    onClearTarget?(point, CGRect(x: point.x - 42, y: point.y - 26, width: 84, height: 52))
+                }
                 if practiceMode {hit=practice.hit(point,in:frame)}
                 else {hit=await desktop.hit(point,in:frame)}
             }
@@ -2609,7 +2630,7 @@ extension Session {
                     let mark=Timeline.Anchor()
                     var check=try await observe(pid,id:id)
                     try guardCurrent(id)
-                    let visual=(a.isVisualTap || (a.kind == .clickElement && (item?.role == "AXLink" || hit?.role == "AXLink"))) && !strictForRun && !review
+                    let visual=(a.isVisualTap || a.kind == .clickElement) && !strictForRun && !review
                     if visual,frame.mismatch(check,for:a,afterReview:false) == .patch {
                         // A hover preview or transient overlay can cover the
                         // point for one frame. Only re-read, never replay input.
@@ -2638,17 +2659,18 @@ extension Session {
                         if !AXItem.sameHit(hit,newHit) {
                             let cause="rebind "+AXItem.comparison(hit,newHit)
                             var proven=false
-                            if visual,AXItem.linkAppearedOrDisappeared(hit,newHit,at:point),
-                               frame.stableLinkPoint(point,comparedTo:check) {
+                            let checkPoint: (Observation, Observation) -> Bool = { lhs, rhs in
+                                ordinal ? lhs.stableLinkPoint(point, comparedTo: rhs) : lhs.stableControlPoint(point, comparedTo: rhs)
+                            }
+                            if visual,AXItem.controlHydrated(hit,newHit,at:point),
+                               checkPoint(frame,check) {
                                 let third=try await observe(pid,id:id)
                                 let finalHit=await desktop.hit(point,in:third)
                                 try guardCurrent(id)
-                                if frame.stableLinkPoint(point,comparedTo:third),
-                                   check.stableLinkPoint(point,comparedTo:third),
+                                if checkPoint(frame,third),
+                                   checkPoint(check,third),
                                    AXItem.sameHit(newHit,finalHit) || AXItem.sameHit(hit,finalHit) {
-                                    // Keep the known link for the last preflight.
-                                    // A different link at that point is never accepted.
-                                    hit=hit ?? newHit
+                                    hit=finalHit ?? newHit ?? hit
                                     check=third
                                     proven=true
                                     measure("target.recheck",mark,"三帧落点一致，按可见位置操作",frame:check,target:point,route:"pixel "+cause)
@@ -2738,16 +2760,20 @@ extension Session {
                     let observed=frame,started=dispatchStart
                     let isSingleLeftTap = [.click, .clickElement].contains(a.kind) && (a.count ?? 1) == 1 && (a.button == nil || a.button?.lowercased() == "left")
                     let allowVisual = isSingleLeftTap && !review && !strictForRun
-                    let isLinkTarget = item?.role == "AXLink" || hit?.role == "AXLink"
-                    let clickByPoint = allowVisual && (ocrPoint != nil || ordinal || episode != nil || linkArea != nil || isLinkTarget ||
+                    let isLinkOrInputTarget = ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item?.role ?? "") ||
+                        ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit?.role ?? "")
+                    let clickByPoint = allowVisual && (ocrPoint != nil || ordinal || episode != nil || linkArea != nil || isLinkOrInputTarget ||
                         (site != nil && !siteEntered))
+                    let verifyStable: (Observation, Observation, CGPoint) -> Bool = { lhs, rhs, pt in
+                        ordinal ? lhs.stableLinkPoint(pt, comparedTo: rhs) : lhs.stableControlPoint(pt, comparedTo: rhs)
+                    }
                     feedback=try await executor.perform(a,frame:frame,hit:hit,preferAX:!clickByPoint,currentCursor:cursorPosition,verifyLink:{ [weak self] in
                         guard allowVisual,let self,let point,self.attempt==id,
-                              plannedFrame.stableLinkPoint(point,comparedTo:observed) else {return false}
+                              verifyStable(plannedFrame,observed,point) else {return false}
                         let now=try await self.observe(observed.pid,id:id)
                         try self.guardCurrent(id)
-                        return observed.stableLinkPoint(point,comparedTo:now) &&
-                            plannedFrame.stableLinkPoint(point,comparedTo:now)
+                        return verifyStable(observed,now,point) &&
+                            verifyStable(plannedFrame,now,point)
                     },reportRecheck:{ [weak self] detail in
                         guard let self,self.attempt==id else {return}
                         let result=detail.hasPrefix("pixel ") ? "链接层变化，三帧局部画面一致，使用可见坐标":"已重新核对同一位置，尚未点击"
@@ -2896,7 +2922,7 @@ extension Session {
         let mark=Timeline.Anchor()
         var frame=first
         var readyCount=0
-        for delay in [0,125,225,360,540,725,950,1200,1500] {
+        for delay in [0,125,225,360,540,725,950,1200,1500,1800] {
             if delay>0 {
                 try await Task.sleep(for:.milliseconds(delay))
                 frame=try await observe(first.pid,id:id)
@@ -2910,8 +2936,12 @@ extension Session {
                 measure("verify.result.changed",mark,"已离开原站点，未继续操作",frame:frame,route:"site")
                 throw DiveError("搜索已提交，结果页不在原网站。")
             }
-            let hostTemporarilyMissing = !surface.blank && !surface.content.isEmpty && status == .incomplete && surface.host == nil
-            guard (status == .ready || hostTemporarilyMissing),!surface.content.isEmpty else {readyCount=0;continue}
+            // Wait through transient `target="_blank"` `about:blank` / missing-host navigation
+            // before declaring the page ready for title or visual result verification.
+            guard status == .ready, !surface.blank, !surface.content.isEmpty, frame.hasStructure else {
+                readyCount=0
+                continue
+            }
             readyCount+=1
             let changed=surface.document != site.document || (surface.title != nil && surface.title != site.title)
             let title=changed ? await desktop.inspector.windowTitleMatches(frame,query:query):false
@@ -2934,7 +2964,7 @@ extension Session {
             }
             // A single-page search may never change its document. In this
             // case a visual read-only check is still required before a click.
-            if readyCount>=4 && !needsAction {break}
+            if readyCount>=4 && !needsAction && backlog.isEmpty {break}
         }
         guard readyCount>0 else {
             measure("verify.result.missing",mark,"结果页仍未就绪，没有重复提交",frame:frame,route:"page")
@@ -2948,7 +2978,7 @@ extension Session {
                             beforeInput:Bool=false,verifiedField:Bool=false) async throws {
         let mark=Timeline.Anchor()
         var status=BrowserSurface.Status.incomplete
-        for delay in [0,80,160] {
+        for delay in [0,90,180,320] {
             if delay>0 {try await Task.sleep(for:.milliseconds(delay))}
             try guardCurrent(id)
             let now=await desktop.inspector.browserSurface(frame)
@@ -3008,8 +3038,18 @@ extension Session {
             guard !now.blank,!now.content.isEmpty,web.frame.ax.windowTitle != after.ax.windowTitle,
                   results.host==nil || (now.host != nil && !BrowserSurface.sameSite(results.host,now.host)),
                   BrowserTask.matchesPage(name,title:after.ax.windowTitle,host:now.host) else {continue}
-            measure("verify.website",verify,"已离开搜索结果并核对目标网页",frame:after,route:"page")
-            return after
+            try await requestControls(frame.pid,id:id)
+            var settledPage=after
+            for settleDelay in [260, 340] {
+                let prevSample = settledPage.picture.sample
+                try await Task.sleep(for: .milliseconds(settleDelay))
+                let nextPage = try await observe(frame.pid, id: id)
+                let diff = Core.change(prevSample, nextPage.picture.sample)
+                settledPage = nextPage
+                if diff < 0.025 && settledPage.hasStructure { break }
+            }
+            measure("verify.website",verify,"已离开搜索结果并核对目标网页",frame:settledPage,route:"page")
+            return settledPage
         }
         throw DiveError("未核实目标网站已打开，未在其他页面搜索。")
     }
@@ -3218,7 +3258,9 @@ extension Session {
         try guardCurrent(id)
         if let page {
             guard page.includes(point) else {return nil}
-            try await verifySite(page,after:frame,id:id,beforeInput:true,verifiedField:state == .correct)
+            if state != .missing {
+                try await verifySite(page,after:frame,id:id,beforeInput:true,verifiedField:state == .correct)
+            }
             measure("search.field",stage,"网页搜索框焦点检查",frame:frame,target:point,route:"AX."+String(describing:state))
         }
         if state == .missing,let previous=beforeClick {

@@ -810,14 +810,14 @@ struct InputExecutor {
         }
         let mismatch = TargetMoved.hitChanged(cause + " / " + AXItem.comparison(expected, second))
         guard let verifyLink, AXItem.sameHit(first, second),
-              AXItem.linkAppearedOrDisappeared(expected, second, at: point),
+              AXItem.controlHydrated(expected, second, at: point),
               try await verifyLink() else { throw mismatch }
         try ready(frame, at: point)
         let last = inspector.hitTest(pid: frame.pid, point: point)
         guard AXItem.sameHit(last, second) || AXItem.sameHit(last, expected) else { throw mismatch }
         await report?("pixel " + cause)
         // The visible point and receiving window were verified, not the
-        // hidden AX layer. Never AXPress a newly exposed link.
+        // lazily hydrated AX wrapper. Deliver real pixel click at `point`.
         return nil
     }
 
@@ -905,12 +905,18 @@ struct InputExecutor {
             if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed ?? snappedSmallControl {
                 let isRowContainer = addressed.map { ["AXRow", "AXCell"].contains($0.role) } == true
                 let editable = !isRowContainer && ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item.role)
-                if editable, isolated, frame.ax.focusedFrame?.close(to: item.frame) != true,
+                // Only short-circuit with AXFocus / AXPress when screen pixels are unavailable (`frame.limitedSharing`)
+                // or when the model explicitly issued a semantic `clickElement` on a non-editable, non-link native control.
+                // Coordinate clicks (`a.kind == .click`) and all editable inputs MUST receive real hardware-synced
+                // `mouseMoved` + `leftMouseDown` + `leftMouseUp` events so Web DOM, Electron, React/Vue, Catalyst,
+                // and native controls all activate reliably.
+                if editable, frame.limitedSharing, frame.ax.focusedFrame?.close(to: item.frame) != true,
                    inspector.focusInput(item, at: clickPoint, pid: frame.pid) {
                     try await pacing.waitQuietPeriod(.click)
                     return "已定位输入框，等待核对"
                 }
-                if !editable, item.canPress, (a.kind == .clickElement || snappedSmallControl != nil || (isolated && ["AXButton", "AXLink", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuButton", "AXPopUpButton"].contains(item.role))) {
+                if !editable, item.canPress, item.role != "AXLink",
+                   (a.kind == .clickElement || frame.limitedSharing) {
                     try DesktopCapture.ensure(frame, point: clickPoint)
                     switch inspector.press(pid: frame.pid, item: item, at: clickPoint) {
                     case .accepted:
@@ -1184,10 +1190,10 @@ struct InputExecutor {
         case .click, .clickElement:
             guard let point else { throw DiveError("未找到点击坐标。") }
             let buttonName = a.button?.lowercased() ?? "left"
-            if (a.count ?? 1) == 1, buttonName == "left",
+            if a.kind == .clickElement, (a.count ?? 1) == 1, buttonName == "left",
                let item = (a.id.flatMap { id in ax.items.first(where: { $0.id == id }) }) ?? inspector.hitTest(pid: pid, point: point),
-               item.canPress,
-               ["AXButton", "AXLink", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuItem"].contains(item.role) {
+               item.canPress, item.role != "AXLink",
+               ["AXButton", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuItem"].contains(item.role) {
                 switch inspector.press(pid: pid, item: item, at: point) {
                 case .accepted:
                     try await pacing.waitQuietPeriod(.click)
@@ -1200,10 +1206,14 @@ struct InputExecutor {
             }
             let spec = Self.mouseTypes(for: buttonName)
             let saved = CGEvent(source: nil)?.location
+            if AXIsProcessTrusted() {
+                _ = CGWarpMouseCursorPosition(point)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+            }
             defer { restore(saved, after: point) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(24))
             let clicks = max(1, min(a.count ?? 1, 3))
             for n in 1...clicks {
                 try Task.checkCancellation()
@@ -1218,11 +1228,11 @@ struct InputExecutor {
                         heldState.recordMouseUp(spec.button)
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(22))
+                try? await Task.sleep(for: .milliseconds(28))
                 try post(upEv, payload: upPayload)
                 heldState.recordMouseUp(spec.button)
                 released = true
-                try? await Task.sleep(for: .milliseconds(18))
+                try? await Task.sleep(for: .milliseconds(46))
                 if n < clicks { try await Task.sleep(for: .milliseconds(60)) }
             }
             try await pacing.waitQuietPeriod(.click)

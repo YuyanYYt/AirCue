@@ -196,7 +196,7 @@ struct TranscriptCursor {
     }
     private static func earlyClause(_ tail:String)->String? {
         let connectors=["然后","接着","再帮我","接下来","继续","打开","切换到","请帮我","再","并","帮我",
-                        "在","我要","我想","去","用","搜","点","播","把","给"]
+                        "在","我要","我想","去","用","搜","点","播","把","给","进入","进","选","看","找","切","关","退","新","按","滚","往","输"]
         let joined=["然后打开","然后切换到","然后输入","接着打开","然后帮","然后播","然后搜","然后点","接着播","接着搜",
                     "然后我","然后去","然后在","然后用","然后把","接着我","接着去","接着在","接着点"]
         let unpunctuatedPostLaunch=["播放","搜索","搜一下","查找","点击","点开"]
@@ -237,19 +237,22 @@ struct TranscriptCursor {
                 continue
             }
             let piece=String(tail[..<i]).trimmed
-            guard piece.count>=3,!protected.contains(where:piece.contains) else {return nil}
+            if protected.contains(where:piece.contains) {return nil}
+            // Do not abort at a leading greeting comma (e.g. "你好，帮我打开谷歌浏览器，搜索...");
+            // keep scanning forward to the first real actionable clause boundary!
+            let effectivePiece=normalized(SpokenPrefix.clean(piece))
+            guard piece.count>=3, effectivePiece.count>=3 else {continue}
             var following=normalized(String(rest))
             for word in ["然后","接着","接下来","再"] where following.hasPrefix(word) {
                 following=String(following.dropFirst(word.count))
                 break
             }
-            guard !following.isEmpty,!corrections.contains(where:following.hasPrefix) else {return nil}
+            guard !following.isEmpty,!corrections.contains(where:following.hasPrefix) else {continue}
             let first=normalized(piece)
             func stripPolite(_ s:String)->String {
                 var out=s
-                for p in ["麻烦你","请你","帮我","给我","替我","麻烦","请"] where out.hasPrefix(p) {
-                    out=String(out.dropFirst(p.count))
-                    break
+                for p in ["你好呀","你好啊","您好","你好","嗨","喂","麻烦你","请你","帮我","给我","替我","麻烦","请"] {
+                    while out.hasPrefix(p) { out=String(out.dropFirst(p.count)) }
                 }
                 return out
             }

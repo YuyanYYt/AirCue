@@ -96,8 +96,17 @@ enum SpokenPrefix {
     }
 
     private static func stripCourtesy(_ slice: Substring) -> Substring? {
-        guard let word = courtesyWords.first(where: slice.hasPrefix) else { return nil }
-        return slice.dropFirst(word.count).drop(while: { $0.isWhitespace || courtesyPunct.contains($0) })
+        if let word = courtesyWords.first(where: slice.hasPrefix) {
+            return slice.dropFirst(word.count).drop(while: { $0.isWhitespace || courtesyPunct.contains($0) })
+        }
+        // Recover when server VAD clips the leading "然" of "然后点击..." -> "后点击..."
+        if slice.hasPrefix("后"), !slice.hasPrefix("后退"), !slice.hasPrefix("后台") {
+            let after = slice.dropFirst().drop(while: { $0.isWhitespace || courtesyPunct.contains($0) })
+            if actionWords.contains(where: after.hasPrefix) {
+                return after
+            }
+        }
+        return nil
     }
 
     private static func startsWithAction(_ slice: Substring) -> Bool {
@@ -127,6 +136,13 @@ enum SpokenPrefix {
 
     static func clean(_ text: String) -> String {
         var suffix = text[...]
+        let trimmedHead = skipSpaces(suffix)
+        if trimmedHead.hasPrefix("后"), !trimmedHead.hasPrefix("后退"), !trimmedHead.hasPrefix("后台") {
+            let afterClipped = trimmedHead.dropFirst().drop(while: { $0.isWhitespace || courtesyPunct.contains($0) })
+            if actionWords.contains(where: afterClipped.hasPrefix) {
+                return String(afterClipped)
+            }
+        }
         var introduction = false
         var numbered = false
         for _ in 0..<8 {

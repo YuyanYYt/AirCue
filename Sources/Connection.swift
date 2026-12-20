@@ -179,11 +179,11 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
         [
             ProviderPreset(id: "bailian-webrtc", name: "阿里云百炼 · WebRTC",
                            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                           apiProtocol: .webrtc, model: "qwen3.8-omni-flash-realtime", fallbackModel: "qwen4-35b-a3b",
+                           apiProtocol: .webrtc, model: "qwen3.8-omni-flash-realtime", fallbackModel: "qwen3.5-omni-plus",
                            useToolCalls: true, thinking: .off, builtIn: true),
             ProviderPreset(id: "bailian-realtime", name: "阿里云百炼 · WS 实时流",
                            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                           apiProtocol: .realtime, model: "qwen3.8-omni-flash-realtime", fallbackModel: "qwen4-35b-a3b",
+                           apiProtocol: .realtime, model: "qwen3.8-omni-flash-realtime", fallbackModel: "qwen3.5-omni-plus",
                            useToolCalls: true, thinking: .off, builtIn: true),
             ProviderPreset(id: "bailian", name: "阿里云百炼",
                            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -1430,6 +1430,251 @@ struct ReplyStream {
         ended = true
     }
 
+    private static func hasDuplicateTopLevelKeys(_ jsonText: String) -> Bool {
+        let bytes = Array(jsonText.utf8)
+        var i = 0
+        func skipWS() {
+            while i < bytes.count && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) { i += 1 }
+        }
+        func readString() -> String? {
+            guard i < bytes.count, bytes[i] == 0x22 else { return nil }
+            i += 1
+            let start = i
+            var out = [UInt8]()
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 0x22 {
+                    i += 1
+                    return String(bytes: out.isEmpty ? Array(bytes[start..<(i - 1)]) : out, encoding: .utf8)
+                }
+                if b == 0x5C {
+                    if out.isEmpty { out.append(contentsOf: bytes[start..<i]) }
+                    i += 1
+                    guard i < bytes.count else { return nil }
+                    out.append(bytes[i])
+                    i += 1
+                    continue
+                }
+                if !out.isEmpty { out.append(b) }
+                i += 1
+            }
+            return nil
+        }
+        func skipValue() -> Bool {
+            skipWS()
+            guard i < bytes.count else { return false }
+            let b = bytes[i]
+            if b == 0x22 { return readString() != nil }
+            if b == 0x7B || b == 0x5B {
+                let close: UInt8 = (b == 0x7B) ? 0x7D : 0x5D
+                i += 1
+                var depth = 1
+                while i < bytes.count && depth > 0 {
+                    if bytes[i] == 0x22 {
+                        guard readString() != nil else { return false }
+                        continue
+                    }
+                    if bytes[i] == b { depth += 1 }
+                    else if bytes[i] == close { depth -= 1 }
+                    i += 1
+                }
+                return depth == 0
+            }
+            let start = i
+            while i < bytes.count && ![0x2C, 0x7D, 0x5D, 0x20, 0x09, 0x0A, 0x0D].contains(bytes[i]) { i += 1 }
+            return i > start
+        }
+        skipWS()
+        guard i < bytes.count, bytes[i] == 0x7B else { return false }
+        i += 1
+        var seen = Set<String>()
+        skipWS()
+        if i < bytes.count, bytes[i] == 0x7D { return false }
+        while i < bytes.count {
+            skipWS()
+            guard let key = readString() else { return false }
+            if !seen.insert(key).inserted { return true }
+            skipWS()
+            guard i < bytes.count, bytes[i] == 0x3A else { return false }
+            i += 1
+            guard skipValue() else { return false }
+            skipWS()
+            guard i < bytes.count else { return false }
+            if bytes[i] == 0x2C { i += 1; continue }
+            if bytes[i] == 0x7D { return false }
+            return false
+        }
+        return false
+    }
+
+    /// Repair benign extra schema fields emitted by OpenAI-compatible VLMs on `operate` tool calls
+    /// (e.g., filling both `id` and `x,y` from `#id Role @x,y`, or `click_element` with `x,y` and no `id`,
+    /// or `app` / empty `keys` on a click) without weakening strict `Core.parse` validation or duplicate-key checks.
+    static func sanitizeOperateArguments(_ raw: String) -> String {
+        let trimmed = raw.trimmed
+        guard trimmed.first == "{", trimmed.last == "}",
+              !hasDuplicateTopLevelKeys(trimmed),
+              let data = trimmed.data(using: .utf8),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let rawKind = ((obj["kind"] as? String) ?? (obj["action"] as? String) ?? (obj["type"] as? String))?.trimmed.lowercased()
+        else { return raw }
+
+        func numDouble(_ v: Any?) -> Double? {
+            if let n = v as? NSNumber {
+                let d = n.doubleValue
+                return d.isFinite ? d : nil
+            }
+            if let s = (v as? String)?.trimmed, let d = Double(s), d.isFinite {
+                return d
+            }
+            return nil
+        }
+        func numArray(_ v: Any?) -> [Double]? {
+            guard let arr = v as? [Any], !arr.isEmpty else { return nil }
+            let nums = arr.compactMap(numDouble)
+            return nums.count == arr.count ? nums : nil
+        }
+        func clampedCoord(_ d: Double) -> Int? {
+            let r = Int(d.rounded())
+            return (0...1000).contains(r) ? r : nil
+        }
+
+        // Normalize Qwen-VL / Qwen-Omni `[px, py]` or `[x1, y1, x2, y2]` array coordinates
+        // (e.g. `"x": [195, 377], "y": [377, 377]` or `"coordinate": [195, 377]`) into integer `x, y`.
+        if let xArr = numArray(obj["x"]) {
+            if xArr.count == 1, let cx = clampedCoord(xArr[0]) {
+                obj["x"] = cx
+            } else if xArr.count == 2 {
+                let a = xArr[0], b = xArr[1]
+                if let yArr = numArray(obj["y"]) {
+                    if (yArr.count == 1 && abs(yArr[0] - b) < 1.0) ||
+                       (yArr.count == 2 && abs(yArr[0] - b) < 1.0 && abs(yArr[1] - b) < 1.0) {
+                        if let cx = clampedCoord(a), let cy = clampedCoord(b) {
+                            obj["x"] = cx
+                            obj["y"] = cy
+                        }
+                    } else if yArr.count == 2,
+                              let cx = clampedCoord((a + b) * 0.5),
+                              let cy = clampedCoord((yArr[0] + yArr[1]) * 0.5) {
+                        obj["x"] = cx
+                        obj["y"] = cy
+                    }
+                } else if let yNum = numDouble(obj["y"]), abs(yNum - b) < 1.0,
+                          let cx = clampedCoord(a), let cy = clampedCoord(b) {
+                    obj["x"] = cx
+                    obj["y"] = cy
+                } else if obj["y"] == nil, let cx = clampedCoord(a), let cy = clampedCoord(b) {
+                    obj["x"] = cx
+                    obj["y"] = cy
+                }
+            } else if xArr.count == 4,
+                      let cx = clampedCoord((xArr[0] + xArr[2]) * 0.5),
+                      let cy = clampedCoord((xArr[1] + xArr[3]) * 0.5) {
+                obj["x"] = cx
+                obj["y"] = cy
+            }
+        }
+        if let yArr = numArray(obj["y"]), yArr.count == 1, let cy = clampedCoord(yArr[0]) {
+            obj["y"] = cy
+        }
+        for aliasKey in ["coordinate", "coordinates", "point", "bbox"] {
+            if obj["x"] == nil || obj["y"] == nil, let arr = numArray(obj[aliasKey]) {
+                if arr.count == 2, let cx = clampedCoord(arr[0]), let cy = clampedCoord(arr[1]) {
+                    obj["x"] = cx
+                    obj["y"] = cy
+                } else if arr.count == 4,
+                          let cx = clampedCoord((arr[0] + arr[2]) * 0.5),
+                          let cy = clampedCoord((arr[1] + arr[3]) * 0.5) {
+                    obj["x"] = cx
+                    obj["y"] = cy
+                }
+            }
+            obj.removeValue(forKey: aliasKey)
+        }
+        if let xd = numDouble(obj["x"]), xd.rounded() != xd, let cx = clampedCoord(xd) { obj["x"] = cx }
+        if let yd = numDouble(obj["y"]), yd.rounded() != yd, let cy = clampedCoord(yd) { obj["y"] = cy }
+
+        func coordInt(_ v: Any?) -> Int? {
+            if let n = v as? NSNumber {
+                let d = n.doubleValue
+                guard d.isFinite, d.rounded() == d, d >= 0, d <= 1000 else { return nil }
+                return Int(d)
+            }
+            if let s = (v as? String)?.trimmed, let d = Double(s), d.isFinite, d.rounded() == d, d >= 0, d <= 1000 {
+                return Int(d)
+            }
+            return nil
+        }
+        let hasValidXY = coordInt(obj["x"]) != nil && coordInt(obj["y"]) != nil
+        let idValue: Int? = {
+            let v = obj["id"] ?? obj["element_id"]
+            if let n = v as? NSNumber { return n.intValue }
+            if let s = (v as? String)?.trimmed, let idx = Int(s) { return idx }
+            return nil
+        }()
+
+        if ["click", "click_point", "tap", "left_click", "double_click", "triple_click", "right_click", "middle_click"].contains(rawKind) {
+            if hasValidXY {
+                obj.removeValue(forKey: "id")
+                obj.removeValue(forKey: "element_id")
+            } else if let idValue, idValue <= 0 {
+                obj.removeValue(forKey: "id")
+                obj.removeValue(forKey: "element_id")
+            }
+        } else if rawKind == "click_element" {
+            if let idValue, idValue >= 1 {
+                obj.removeValue(forKey: "x")
+                obj.removeValue(forKey: "y")
+            } else if hasValidXY {
+                obj["kind"] = "click"
+                obj.removeValue(forKey: "id")
+                obj.removeValue(forKey: "element_id")
+            }
+        } else {
+            obj.removeValue(forKey: "id")
+            obj.removeValue(forKey: "element_id")
+        }
+
+        if !["activate", "activate_app", "open_app", "switch_app", "open"].contains(rawKind) {
+            obj.removeValue(forKey: "app")
+        }
+        if !["annotate", "draw", "highlight"].contains(rawKind) {
+            obj.removeValue(forKey: "w")
+            obj.removeValue(forKey: "h")
+        }
+        if !["move", "mouse_move", "move_mouse"].contains(rawKind) {
+            obj.removeValue(forKey: "relative")
+            obj.removeValue(forKey: "speed")
+        }
+        if !["key", "press", "press_key", "hotkey"].contains(rawKind),
+           let arr = obj["keys"] as? [Any], arr.isEmpty {
+            obj.removeValue(forKey: "keys")
+        }
+        if !["text", "type_text", "input_text", "type", "search", "ask", "done", "finish", "complete"].contains(rawKind),
+           let t = (obj["text"] as? String)?.trimmed, t.isEmpty {
+            obj.removeValue(forKey: "text")
+        }
+        for proseKey in ["summary", "question"] {
+            if let s = obj[proseKey] as? String, s.contains(where: \.isNewline) {
+                obj[proseKey] = s.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }.joined(separator: " ")
+            }
+        }
+        let allowedKeys: Set<String> = [
+            "kind", "action", "type", "x", "y", "w", "h", "shape", "label", "color",
+            "id", "element_id", "count", "button", "from", "to", "duration_ms",
+            "dx", "dy", "relative", "speed", "keys", "key", "text", "app", "ms",
+            "summary", "question", "reason", "thought", "explanation", "description",
+            "note", "intent", "intent_tag", "target"
+        ]
+        for k in Array(obj.keys) where !allowedKeys.contains(k) {
+            obj.removeValue(forKey: k)
+        }
+
+        guard let out = try? JSONSerialization.data(withJSONObject: obj),
+              let str = String(data: out, encoding: .utf8) else { return raw }
+        return str
+    }
+
     func action() throws -> Action {
         guard ended else { throw DiveError("连接中断，未执行未完成的动作。") }
         if !name.isEmpty || !arguments.isEmpty || callID != nil || itemID != nil {
@@ -1437,7 +1682,8 @@ struct ReplyStream {
                 throw ModelFormatError(description: name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
             }
             guard !arguments.trimmed.isEmpty else { throw ModelFormatError(description: "模型未提供动作参数。") }
-            return try Core.parse(arguments)
+            if let parsed = try? Core.parse(arguments) { return parsed }
+            return try Core.parse(Self.sanitizeOperateArguments(arguments))
         }
         let cleaned = Self.stripCodeFence(text.trimmed)
         return try Core.parse(cleaned)
@@ -1450,7 +1696,8 @@ struct ReplyStream {
                 throw ModelFormatError(description: name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
             }
             guard !arguments.trimmed.isEmpty else { throw ModelFormatError(description: "模型未提供动作参数。") }
-            return try CommandTokenizer.parse(arguments)
+            if let parsed = try? CommandTokenizer.parse(arguments) { return parsed }
+            return try CommandTokenizer.parse(Self.sanitizeOperateArguments(arguments))
         }
         let cleaned = Self.stripCodeFence(text.trimmed)
         return try CommandTokenizer.parse(cleaned)

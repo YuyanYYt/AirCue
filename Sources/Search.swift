@@ -567,7 +567,7 @@ enum BrowserSearch {
     }
     static func blankTitle(_ title:String)->Bool {
         let t=title.lowercased().trimmed
-        return ["新标签页","新建标签页","新建标签","起始页","空白页","new tab","start page","about:blank","blank page"]
+        return ["新标签页","新建标签页","新建标签","起始页","空白页","无标题","new tab","start page","about:blank","blank page","untitled"]
             .contains {t==$0 || t.hasPrefix($0+" - ") || t.hasPrefix($0+" — ")}
     }
     private static func hasURIPrefix(_ query: String) -> Bool {

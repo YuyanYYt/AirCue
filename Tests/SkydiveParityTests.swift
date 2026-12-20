@@ -1220,5 +1220,74 @@ private extension SkydiveParityTests {
         let repairedWithLabel = try Core.parse(#"{"kind":"click","x":249,"y":413,"label":"名侦探柯南","intent":"点击视频","thought":"定位正片卡片"}"#)
         try check(repairedWithLabel.kind == .click && repairedWithLabel.x == 249 && repairedWithLabel.y == 413,
                   "Core.parse repairs non-annotate click with descriptive label/intent/thought")
+
+        // 6. Universal lazy-hydrated in-page control tolerance, DashScope `.delta` `stash` 4-clause progressive split,
+        //    VAD-clipped "后点击..." recovery, bundle-ID browser aliases, and operate tool argument disambiguation
+        let inPageSearchField = AXItem(id: 5, role: "AXTextField", label: "搜索", frame: CGRect(x: 620, y: 136, width: 340, height: 36), canPress: false)
+        let searchPt = CGPoint(x: 792.33, y: 152.96)
+        try check(AXItem.controlHydrated(nil, inPageSearchField, at: searchPt) &&
+                  AXItem.controlHydrated(inPageSearchField, nil, at: searchPt) &&
+                  !AXItem.controlHydrated(nil, inPageSearchField, at: CGPoint(x: 50, y: 50)),
+                  "controlHydrated admits lazy DOM AXTextField hydration at verified target point only")
+
+        let chromeTarget = AppTarget(id: "com.google.Chrome", name: "Google Chrome", path: URL(fileURLWithPath: "/Applications/Google Chrome.app"), handlesWeb: true)
+        try check(chromeTarget.matches("谷歌浏览器") && chromeTarget.onlyLaunch("打开谷歌浏览器"),
+                  "com.google.Chrome bundle resolves localized '谷歌浏览器' in 0ms")
+        try check(SpokenPrefix.clean("后点击第二行第四个视频") == "点击第二行第四个视频" &&
+                  SpokenPrefix.clean("后退") == "后退",
+                  "SpokenPrefix recovers VAD-clipped '后点击...' without stripping '后退'")
+
+        let rtcCoord = SkydiveRealtimeCoordinator()
+        var progressiveUtterances = [String]()
+        var speechCmds = SpeechCommands()
+        rtcCoord.onUtterance = { clause, _ in
+            let accepted = speechCmds.accept(clause, apps: [chromeTarget], hasContext: !progressiveUtterances.isEmpty)
+            progressiveUtterances.append(contentsOf: accepted)
+        }
+        rtcCoord.ingestSpeechEventForTest(["type": "input_audio_buffer.speech_started", "item_id": "item_long_4"])
+        for stash in [
+            "你好，帮我打开谷歌浏览器，搜索",
+            "你好，帮我打开谷歌浏览器，搜索哔哩",
+            "你好，帮我打开谷歌浏览器，搜索哔哩哔哩，在哔",
+            "你好，帮我打开谷歌浏览器，搜索哔哩哔哩，在哔哩",
+            "你好，帮我打开谷歌浏览器，搜索哔哩哔哩，在哔哩哔哩里面搜索名侦探柯南，然后点",
+            "你好，帮我打开谷歌浏览器，搜索哔哩哔哩，在哔哩哔哩里面搜索名侦探柯南，然后点击"
+        ] {
+            rtcCoord.ingestSpeechEventForTest([
+                "type": "conversation.item.input_audio_transcription.delta",
+                "item_id": "item_long_4",
+                "text": "",
+                "stash": stash
+            ])
+        }
+        try check(progressiveUtterances.count == 3 &&
+                  progressiveUtterances[0].contains("打开谷歌浏览器") &&
+                  progressiveUtterances[1] == "搜索哔哩哔哩" &&
+                  progressiveUtterances[2] == "在哔哩哔哩里面搜索名侦探柯南",
+                  "First 3 clauses dispatch progressively mid-speech via .delta stash even after leading '你好，': \(progressiveUtterances)")
+        rtcCoord.ingestSpeechEventForTest([
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_long_4",
+            "transcript": "你好，帮我打开谷歌浏览器，搜索哔哩哔哩，在哔哩哔哩里面搜索名侦探柯南，然后点击第二行第四个视频。"
+        ])
+        try check(progressiveUtterances.count == 4 &&
+                  progressiveUtterances[3] == "然后点击第二行第四个视频",
+                  "Final tail clause dispatches once without replaying early clauses: \(progressiveUtterances)")
+
+        let sanitizedMixed = ReplyStream.sanitizeOperateArguments(#"{"kind":"click","x":539,"y":160,"id":5,"app":"Google Chrome","keys":[]}"#)
+        let parsedMixed = try Core.parse(sanitizedMixed)
+        try check(parsedMixed.kind == .click && parsedMixed.x == 539 && parsedMixed.y == 160 && parsedMixed.id == nil,
+                  "sanitizeOperateArguments resolves mixed click(x,y,id,app,keys) on attempt 1")
+        let sanitizedElemXY = ReplyStream.sanitizeOperateArguments(#"{"kind":"click_element","x":539,"y":160,"intent":"点击搜索框"}"#)
+        let parsedElemXY = try Core.parse(sanitizedElemXY)
+        try check(parsedElemXY.kind == .click && parsedElemXY.x == 539 && parsedElemXY.y == 160,
+                  "sanitizeOperateArguments promotes click_element(x,y) without id to click(x,y)")
+        let sanitizedOmniPair = ReplyStream.sanitizeOperateArguments(#"{"kind":"click","x":[195,377],"y":[377,377],"intent":"点击链接"}"#)
+        let parsedOmniPair = try Core.parse(sanitizedOmniPair)
+        try check(parsedOmniPair.kind == .click && parsedOmniPair.x == 195 && parsedOmniPair.y == 377,
+                  "sanitizeOperateArguments unpacks Qwen-Omni [px,py] coordinate arrays")
+        let dupUntouched = ReplyStream.sanitizeOperateArguments(#"{"kind":"click","x":10,"x":90,"y":50}"#)
+        try check((try? Core.parse(dupUntouched)) == nil,
+                  "sanitizeOperateArguments preserves strict duplicate-key rejection")
     }
 }
