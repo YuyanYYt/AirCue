@@ -2315,13 +2315,17 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let normalKinds = Kind.allCases.filter {
             $0 != .annotate && $0 != .clearAnnotations && (withElements || $0 != .clickElement)
         }
+        let xCoord: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000, "description": "点击/移动/滚动目标顶层横坐标 (0..1000)"]
+        let yCoord: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000, "description": "点击/移动/滚动目标顶层纵坐标 (0..1000)"]
+        let dragFrom: [String: Any] = ["type": "object", "description": "仅 drag 拖拽起点（click 禁用）", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
+        let dragTo: [String: Any] = ["type": "object", "description": "仅 drag 拖拽终点（click 禁用，请用顶层 x,y）", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
         var properties: [String: Any] = [
             "kind": ["type": "string", "enum": normalKinds.map(\.rawValue)],
-            "x": integer, "y": integer,
+            "x": xCoord, "y": yCoord,
             "button": ["type": "string", "enum": ["left", "right", "middle"]],
             "count": ["type": "integer", "minimum": 1, "maximum": 3], "text": ["type": "string"],
             "app": ["type": "string"], "keys": ["type": "array", "items": ["type": "string"]],
-            "dx": ["type": "integer"], "dy": ["type": "integer"], "from": point, "to": point,
+            "dx": ["type": "integer"], "dy": ["type": "integer"], "from": dragFrom, "to": dragTo,
             "duration_ms": ["type": "integer"], "ms": ["type": "integer"],
             "speed": ["type": "number"], "relative": ["type": "boolean"],
             "summary": ["type": "string"], "question": ["type": "string"],
@@ -2341,7 +2345,6 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     /// Full-display WebRTC tool schema: uses pure 0..1000 visual coordinates (omits window-scoped `click_element` id and local `search` shortcut).
     static func webrtcTool(guideMode: Bool = false) -> [String: Any] {
         let integer: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
-        let point: [String: Any] = ["type": "object", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
         let params: [String: Any]
         if guideMode {
             params = actionParameters(guideMode: true)
@@ -2349,16 +2352,19 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             let kinds = Kind.allCases.filter {
                 $0 != .annotate && $0 != .clearAnnotations && $0 != .clickElement && $0 != .search
             }
+            let dragFrom: [String: Any] = ["type": "object", "description": "仅 drag 拖拽起点（click 禁用）", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
+            let dragTo: [String: Any] = ["type": "object", "description": "仅 drag 拖拽终点（click 禁用，请用顶层 x,y）", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
             let properties: [String: Any] = [
                 "kind": ["type": "string", "enum": kinds.map(\.rawValue)],
-                "x": integer, "y": integer,
+                "x": ["type": "integer", "minimum": 0, "maximum": 1000, "description": "目标顶层横坐标 (0..1000)"],
+                "y": ["type": "integer", "minimum": 0, "maximum": 1000, "description": "目标顶层纵坐标 (0..1000)"],
                 "button": ["type": "string", "enum": ["left", "right", "middle"]],
                 "count": ["type": "integer", "minimum": 1, "maximum": 3],
                 "text": ["type": "string"],
                 "app": ["type": "string"],
                 "keys": ["type": "array", "items": ["type": "string"]],
                 "dx": ["type": "integer"], "dy": ["type": "integer"],
-                "from": point, "to": point,
+                "from": dragFrom, "to": dragTo,
                 "duration_ms": ["type": "integer"], "ms": ["type": "integer"],
                 "speed": ["type": "number"], "relative": ["type": "boolean"],
                 "summary": ["type": "string"], "question": ["type": "string"],

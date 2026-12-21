@@ -144,7 +144,9 @@ struct RealtimeEventAccumulator: Sendable {
     private(set) var itemID: String?
     private(set) var callID: String?
     private(set) var name = ""
-    private(set) var arguments = ""
+    private var deltaArguments = ""
+    private var doneArguments = ""
+    var arguments: String { doneArguments.isEmpty ? deltaArguments : doneArguments }
     private(set) var text = ""
     private(set) var ended = false
     private var bytes = 0
@@ -159,7 +161,7 @@ struct RealtimeEventAccumulator: Sendable {
     }
 
     private mutating func recordCall(itemID: String? = nil, callID: String? = nil,
-                                     fnName: String?, args: String?, appendArgs: Bool) throws {
+                                     fnName: String?, args: String?, appendArgs: Bool, authoritativeDone: Bool = false) throws {
         if let itemID, !itemID.isEmpty {
             if let old = self.itemID, old != itemID { throw DiveError("实时流检测到第二个动作，已停止。") }
             self.itemID = itemID
@@ -172,11 +174,17 @@ struct RealtimeEventAccumulator: Sendable {
             if !name.isEmpty && name != fnName { throw DiveError("实时流检测到第二个动作，已停止。") }
             name = fnName
         }
-        if let args {
+        if let args, !args.isEmpty {
             bytes += args.utf8.count
             guard bytes < 384_000 else { throw DiveError("实时流返回数据过长。") }
-            if appendArgs { arguments += args }
-            else if arguments.isEmpty { arguments = args }
+            if appendArgs {
+                deltaArguments += args
+            } else if authoritativeDone {
+                doneArguments = args
+            } else if deltaArguments.isEmpty && doneArguments.isEmpty {
+                // Only keep initial output_item.added arguments as fallback if no delta/done ever arrives.
+                doneArguments = args
+            }
         }
     }
 
@@ -208,10 +216,17 @@ struct RealtimeEventAccumulator: Sendable {
                 spokenFilter.push(full)
             }
 
-        case "response.output_item.added", "response.output_item.done":
+        case "response.output_item.added":
             if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
                 try recordCall(itemID: item["id"] as? String, callID: item["call_id"] as? String,
-                               fnName: item["name"] as? String, args: item["arguments"] as? String, appendArgs: false)
+                               fnName: item["name"] as? String, args: nil, appendArgs: false)
+            }
+
+        case "response.output_item.done":
+            if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
+                try recordCall(itemID: item["id"] as? String, callID: item["call_id"] as? String,
+                               fnName: item["name"] as? String, args: item["arguments"] as? String,
+                               appendArgs: false, authoritativeDone: true)
             }
 
         case "response.function_call_arguments.delta":
@@ -220,7 +235,8 @@ struct RealtimeEventAccumulator: Sendable {
 
         case "response.function_call_arguments.done":
             try recordCall(itemID: event["item_id"] as? String, callID: event["call_id"] as? String,
-                           fnName: event["name"] as? String, args: event["arguments"] as? String, appendArgs: false)
+                           fnName: event["name"] as? String, args: event["arguments"] as? String,
+                           appendArgs: false, authoritativeDone: true)
 
         case "response.done":
             if let resp = event["response"] as? [String: Any] {
@@ -243,7 +259,8 @@ struct RealtimeEventAccumulator: Sendable {
                             callCount += 1
                             guard callCount == 1 else { throw DiveError("实时流试图在同一轮执行多个动作，已拒绝。") }
                             try recordCall(itemID: item["id"] as? String, callID: item["call_id"] as? String,
-                                           fnName: item["name"] as? String, args: item["arguments"] as? String, appendArgs: false)
+                                           fnName: item["name"] as? String, args: item["arguments"] as? String,
+                                           appendArgs: false, authoritativeDone: true)
                         } else if item["type"] as? String == "message",
                                   let content = item["content"] as? [[String: Any]] {
                             for part in content where part["type"] as? String == "text" || part["type"] as? String == "output_text" {
@@ -376,6 +393,7 @@ actor RealtimeVideoPlanner {
     static func instructions(guideMode: Bool, speakWhileExecuting: Bool = false) -> String {
         ModelClient.directive(withElements: false, speakWhileExecuting: speakWhileExecuting)
             + (guideMode ? "\n" + ModelClient.guideDirective : "")
+            + "\n调用 operate 执行 click / move / scroll 时，必须直接传顶层整数 x 和 y（0..1000），严禁把点击坐标放进 to 或 from（from/to 仅用于 drag 拖拽），且确保 JSON 无多余逗号。"
             + (speakWhileExecuting
                ? "\n当前处于实时视频流模式：屏幕最新画面帧会持续传入。每一步在调用 operate 工具前可先用一句简短自然中文播报动作，禁止只回复聊天文字。"
                : "\n当前处于实时视频流模式：屏幕最新画面帧会持续传入。每一步必须且仅调用一次 operate 工具，禁止只回复聊天文字。")

@@ -801,8 +801,16 @@ struct CompatibleCall {
     id: Option<serde_json::Value>,
     count: Option<serde_json::Value>,
     button: Option<String>,
-    from: Option<Point>,
-    to: Option<Point>,
+    from: Option<serde_json::Value>,
+    to: Option<serde_json::Value>,
+    #[serde(
+        default,
+        alias = "coordinate",
+        alias = "coordinates",
+        alias = "position",
+        alias = "location"
+    )]
+    point: Option<serde_json::Value>,
     duration_ms: Option<serde_json::Value>,
     dx: Option<serde_json::Value>,
     dy: Option<serde_json::Value>,
@@ -826,6 +834,91 @@ struct CompatibleCall {
     intent_tag: Option<String>,
     #[serde(default)]
     target: Option<String>,
+}
+
+fn parse_compatible_int(value: &serde_json::Value) -> Option<i32> {
+    match value {
+        serde_json::Value::String(n) => n.trim().parse::<i32>().ok(),
+        serde_json::Value::Number(n) => {
+            let f = n.as_f64()?;
+            if f.fract() != 0.0 || f.abs() > i32::MAX as f64 {
+                return None;
+            }
+            Some(f as i32)
+        }
+        _ => None,
+    }
+}
+
+fn parse_compatible_point(value: &serde_json::Value) -> Option<Point> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.len() != 2 {
+                return None;
+            }
+            let x = u16::try_from(parse_compatible_int(map.get("x")?)?).ok()?;
+            let y = u16::try_from(parse_compatible_int(map.get("y")?)?).ok()?;
+            Some(Point { x, y })
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.len() != 2 {
+                return None;
+            }
+            let x = u16::try_from(parse_compatible_int(&arr[0])?).ok()?;
+            let y = u16::try_from(parse_compatible_int(&arr[1])?).ok()?;
+            Some(Point { x, y })
+        }
+        _ => None,
+    }
+}
+
+/// String-aware JSON punctuation repair for Realtime streaming tool-call decoders
+/// (e.g. `qwen3.5-omni-plus-realtime` emitting `{"kind": "click", "x": 623,, "y": 498}`
+/// or trailing `,}`). Never alters characters inside JSON string literals and preserves
+/// duplicate-key detection on the resulting payload.
+pub(crate) fn sanitize_json_commas(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last_sig: Option<u8> = None;
+    let mut changed = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                last_sig = Some(b'"');
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            continue;
+        }
+        if b == b',' {
+            let after_open_or_comma = matches!(last_sig, Some(b'{') | Some(b'[') | Some(b','));
+            let mut j = idx + 1;
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            let before_close = matches!(bytes.get(j), Some(&b'}') | Some(&b']'));
+            if after_open_or_comma || before_close {
+                changed = true;
+                continue;
+            }
+        }
+        out.push(b);
+        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            last_sig = Some(b);
+        }
+    }
+    if changed { Some(out) } else { None }
 }
 
 fn compatible(bytes: &[u8]) -> Option<Action> {
@@ -936,15 +1029,50 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             keys
         };
     }
-    if let Some(p) = c.from {
-        obj["from"] = json!(p)
-    }
-    if let Some(p) = c.to {
-        obj["to"] = json!(p)
+    if matches!(kind.as_str(), "drag" | "annotate") {
+        if c.point.is_some() {
+            return None;
+        }
+        if let Some(fv) = &c.from {
+            obj["from"] = json!(parse_compatible_point(fv)?);
+        }
+        if let Some(tv) = &c.to {
+            obj["to"] = json!(parse_compatible_point(tv)?);
+        }
+    } else if matches!(
+        kind.as_str(),
+        "click" | "move" | "mouse_down" | "mouse_up" | "confirm" | "inspect" | "scroll"
+    ) {
+        let provided: Vec<&serde_json::Value> = [c.from.as_ref(), c.to.as_ref(), c.point.as_ref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if provided.len() > 1 {
+            return None;
+        }
+        if let Some(pt_val) = provided.first() {
+            let p = parse_compatible_point(pt_val)?;
+            let conflict_x = obj
+                .get("x")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|x| x != p.x as i64);
+            let conflict_y = obj
+                .get("y")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|y| y != p.y as i64);
+            if conflict_x || conflict_y {
+                return None;
+            }
+            obj["x"] = json!(p.x);
+            obj["y"] = json!(p.y);
+        }
+    } else if c.from.is_some() || c.to.is_some() || c.point.is_some() {
+        return None;
     }
     if let Some(button) = c.button {
         let b = button.trim().to_ascii_lowercase();
-        if !(b.is_empty() || kind == "click_element" && b == "left") {
+        let takes_button = matches!(kind.as_str(), "click" | "mouse_down" | "mouse_up" | "confirm");
+        if !(b.is_empty() || (!takes_button && b == "left")) {
             obj["button"] = json!(b)
         }
     }
@@ -992,6 +1120,9 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             if name == "summary" && kind != "done" {
                 continue;
             }
+            if name == "question" && kind != "ask" {
+                continue;
+            }
             let key = match (kind.as_str(), name) {
                 ("ask", "text") => "question",
                 ("done", "text") => "summary",
@@ -1007,9 +1138,12 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
 }
 
 pub(crate) fn validated(bytes: &[u8]) -> serde_json::Value {
-    let (mut a, repaired) = match serde_json::from_slice::<Action>(bytes) {
-        Ok(a) => (a, false),
-        Err(_) => match compatible(bytes) {
+    let cleaned = sanitize_json_commas(bytes);
+    let effective = cleaned.as_deref().unwrap_or(bytes);
+    let comma_repaired = cleaned.is_some();
+    let (mut a, repaired) = match serde_json::from_slice::<Action>(effective) {
+        Ok(a) => (a, comma_repaired),
+        Err(_) => match compatible(effective) {
             Some(a) => (a, true),
             None => return json!({"error":"动作格式不明确，需要重新定位。","invalid":true}),
         },
@@ -1172,6 +1306,10 @@ mod tests {
             r#"{"action":"highlight","x":"120","y":240.0,"w":"80","h":40,"shape":"CIRCLE","label":"发送按钮"}"#,
             r#"{"kind":"clear_annotate","reason":"done"}"#,
             r#"{"kind":"wait","count":1,"ms":1000}"#,
+            r#"{"kind":"click","x":623,,"y":498}"#,
+            r#"{"kind":"click","x":623,"y":498,}"#,
+            r#"{"kind":"click","to":{"x":809,"y":257}}"#,
+            r#"{"kind":"click","point":[693,249]}"#,
         ] {
             assert!(valid(s), "{s}");
             assert_eq!(validated(s.as_bytes())["repaired"], true);

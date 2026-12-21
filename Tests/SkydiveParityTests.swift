@@ -1628,5 +1628,31 @@ private extension SkydiveParityTests {
                   ShortcutRequest.parse("返回上个页面") == .menu(.back, exact: nil) &&
                   ShortcutRequest.parse("返回上一页") == .menu(.back, exact: nil),
                   "Spoken back phrases route to idempotent .back / closeTab fallback")
+
+        // 6. Realtime qwen3.5-omni-plus-realtime malformed JSON comma & nested `to`/`point` coordinate repair
+        let doubleCommaClick = try Core.parse(#"{"kind": "click", "x": 623,, "y": 498}"#)
+        let nestedToClick = try Core.parse(#"{"kind": "click", "to": {"x": 809, "y": 257}}"#)
+        let pointArrayClick = try Core.parse(#"{"kind": "click", "point": [693, 249]}"#)
+        try check(doubleCommaClick == Action(kind: .click, x: 623, y: 498, count: 1, button: "left") &&
+                  nestedToClick == Action(kind: .click, x: 809, y: 257, count: 1, button: "left") &&
+                  pointArrayClick == Action(kind: .click, x: 693, y: 249, count: 1, button: "left"),
+                  "Core.parse repairs Realtime double-comma JSON and nested `to`/`point` click coordinates")
+
+        let tokDoubleComma = try CommandTokenizer.parse(#"{"kind": "click", "x": 623,, "y": 498,}"#)
+        let tokProseAndNested = try CommandTokenizer.parse("我将点击第三个视频。\n{\"kind\": \"click\", \"to\": {\"x\": 809, \"y\": 257}}")
+        try check(tokDoubleComma == [.action(Action(kind: .click, x: 623, y: 498, count: 1, button: "left"))] &&
+                  tokProseAndNested == [
+                      .speech("我将点击第三个视频。"),
+                      .action(Action(kind: .click, x: 809, y: 257, count: 1, button: "left"))
+                  ],
+                  "CommandTokenizer repairs redundant commas, trailing commas, and prose + JSON action payloads")
+
+        var rtAcc = RealtimeEventAccumulator()
+        try rtAcc.ingest(["type": "response.output_item.added", "item": ["type": "function_call", "id": "fc_rt", "call_id": "call_rt", "name": "operate", "arguments": "{"]])
+        try rtAcc.ingest(["type": "response.function_call_arguments.delta", "item_id": "fc_rt", "delta": "{\"kind\": \"click\", \"x\": 623,, \"y\": 498}"])
+        try rtAcc.ingest(["type": "response.done", "response": ["status": "completed"]])
+        let rtCmds = try rtAcc.finishCommands()
+        try check(rtCmds.commands == [.action(Action(kind: .click, x: 623, y: 498, count: 1, button: "left"))],
+                  "RealtimeEventAccumulator ignores partial output_item.added arguments and repairs double-comma delta")
     }
 }

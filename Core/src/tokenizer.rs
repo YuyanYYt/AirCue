@@ -23,7 +23,13 @@ pub fn parse_dsl(bytes: &[u8]) -> Value {
         return parse_json_array(trimmed);
     }
 
-    parse_line_dsl(trimmed)
+    let line_res = parse_line_dsl(trimmed);
+    if line_res.get("error").is_some() {
+        if let Some(recovered) = try_extract_prose_plus_json_object(trimmed) {
+            return recovered;
+        }
+    }
+    line_res
 }
 
 fn err_json(msg: &str) -> Value {
@@ -49,24 +55,62 @@ fn strip_markdown_fence(s: &str) -> &str {
 }
 
 fn parse_json_object(bytes: &[u8]) -> Value {
-    if !validate_no_duplicate_json_keys(bytes) {
+    let cleaned = crate::sanitize_json_commas(bytes);
+    let effective = cleaned.as_deref().unwrap_or(bytes);
+    let comma_repaired = cleaned.is_some();
+    if !validate_no_duplicate_json_keys(effective) {
         return err_json("JSON 存在重复键或格式无效。");
     }
-    if let Some(drawing_res) = try_parse_drawing_json(bytes) {
+    if let Some(drawing_res) = try_parse_drawing_json(effective) {
         return match drawing_res {
-            Ok(drawing) => json!({ "commands": [drawing], "repaired": false }),
+            Ok(drawing) => json!({ "commands": [drawing], "repaired": comma_repaired }),
             Err(msg) => err_json(&msg),
         };
     }
-    let val = validated(bytes);
+    let val = validated(effective);
     if let Some(action) = val.get("action") {
-        let repaired = val.get("repaired").and_then(|v| v.as_bool()).unwrap_or(false);
+        let repaired = comma_repaired || val.get("repaired").and_then(|v| v.as_bool()).unwrap_or(false);
         return json!({
             "commands": [{ "type": "action", "action": action }],
             "repaired": repaired
         });
     }
     val
+}
+
+fn try_extract_prose_plus_json_object(s: &str) -> Option<Value> {
+    let (narration, json_candidate) = if let Some(fence_idx) = s.find("```") {
+        let prefix = s[..fence_idx].trim();
+        let fenced = strip_markdown_fence(s[fence_idx..].trim());
+        (prefix, fenced)
+    } else if let Some(brace_idx) = s.find('{') {
+        let prefix = s[..brace_idx].trim();
+        let body = s[brace_idx..].trim();
+        (prefix, body)
+    } else {
+        return None;
+    };
+    if !json_candidate.starts_with('{') || !json_candidate.ends_with('}') {
+        return None;
+    }
+    if narration.contains('{') || narration.contains('}') || narration.contains('[') || narration.contains(']') {
+        return None;
+    }
+    let parsed = parse_json_object(json_candidate.as_bytes());
+    if parsed.get("error").is_some() {
+        return None;
+    }
+    let cmds = parsed.get("commands")?.as_array()?;
+    let mut combined = Vec::with_capacity(cmds.len() + 1);
+    if !narration.is_empty() {
+        let collapsed = narration.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() || !clean(&collapsed, 240) || secret(&collapsed) {
+            return None;
+        }
+        combined.push(json!({ "type": "speech", "text": collapsed }));
+    }
+    combined.extend(cmds.iter().cloned());
+    Some(json!({ "commands": combined, "repaired": true }))
 }
 
 fn validate_no_duplicate_json_keys(bytes: &[u8]) -> bool {

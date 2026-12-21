@@ -2165,6 +2165,13 @@ extension Session {
             } else {
                 escalationModelName=""
             }
+        } else if !practiceMode && config.apiProtocol.isRealtimeProtocol {
+            let crossFallback = config.activeGroundingProvider?.fallbackModel.trimmed ?? ""
+            if !crossFallback.isEmpty && !DiscoveredModel.isRealtimeVision(crossFallback) {
+                escalationModelName = crossFallback
+            } else if DiscoveredModel.isRealtimeVision(escalationModelName) {
+                escalationModelName = ""
+            }
         }
         if guideForRun && !config.guideMode { config.guideMode=true }
         let resolve=resolveProvider
@@ -2424,6 +2431,26 @@ extension Session {
                                 baseProvider=updatedBase
                             }
                         }
+                    }
+                } catch is ModelFormatError {
+                    if isRealtime,
+                       !practiceMode,
+                       !escalationModelName.isEmpty,
+                       !DiscoveredModel.isRealtimeVision(escalationModelName),
+                       let rescueProvider = try? resolve(provider.preferences.groundingPreferences(overrideModel: escalationModelName, thinking: .off)) {
+                        measure("model.escalate", modelStart, "实时流格式连续异常，自动交由高阶视觉模型 \(escalationModelName) 兜底定位", frame: frame, route: escalationModelName)
+                        streamingDrawings.removeAll()
+                        if let rescued = try await runPlan(rescueProvider, planHistory: history + [reminder]) {
+                            a = rescued
+                        } else {
+                            measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
+                            history.append("已在画面绘制标注。若已完成演示请返回 done。")
+                            continue
+                        }
+                    } else {
+                        let fmtErr = ModelFormatError(description: "动作格式不明确，需要重新定位。")
+                        if id==attempt {measure("model.failed",modelStart,fmtErr.localizedDescription.redacted.compact,frame:frame)}
+                        throw fmtErr
                     }
                 } catch {
                     if id==attempt {measure("model.failed",modelStart,error.localizedDescription.redacted.compact,frame:frame)}
