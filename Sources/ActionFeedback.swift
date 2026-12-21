@@ -19,14 +19,14 @@ extension Observation {
 /// Isolates target/editor/viewport changes from unrelated background video playback.
 struct ActionFeedback: Sendable {
     enum Evidence: String, Sendable {
-        case window, title, focus, controls
+        case window, title, focus, focusReady, controls
         case target, editor, viewport, content, screen
         case loading, background, unchanged
 
         func canAdvanceImmediately(after kind: Kind) -> Bool {
             switch self {
             case .window, .title: return true
-            case .focus, .controls: return kind != .scroll
+            case .focus, .focusReady, .controls: return kind != .scroll
             default: return false
             }
         }
@@ -45,6 +45,7 @@ struct ActionFeedback: Sendable {
         case .window: return "前台应用或窗口已变化"
         case .title: return "窗口标题已变化"
         case .focus: return "输入焦点已变化"
+        case .focusReady: return "输入框已处于聚焦可输入状态"
         case .controls: return "可见控件有变化"
         case .target: return "操作位置的画面有变化"
         case .editor: return "输入区域有变化"
@@ -58,11 +59,14 @@ struct ActionFeedback: Sendable {
     }
 
     var plannerHint: String? {
+        if evidence == .focusReady {
+            return "当前输入框已确认持有键盘光标焦点（现代对话框在键入首个字前仍保留灰色占位提示词且无明显像素变化，属正常现象）！下一步请立即调用 {\"kind\":\"text\",\"text\":\"...\"} 输入文字，严禁再次点击该输入框。"
+        }
         guard !changed else { return nil }
         if evidence == .loading { return "画面仍在切换，等内容显示后再定位。" }
         switch kind {
         case .scroll: return "滚动位置附近未见变化，请核对可滚动区域、列表边界或展开入口。"
-        case .click, .clickElement: return "点击位置未见局部展开反馈（若目标是「更多」或下拉菜单，可能是悬停触发菜单被点击关闭了：请改用 {\"kind\":\"move\",\"x\":...,\"y\":...} 仅悬停指针不点击来展开菜单，或对标签栏使用横向 scroll）。"
+        case .click, .clickElement: return "点击位置未见局部画面变化：1) 若你刚才点击的是对话框/聊天输入框（许多应用聚焦后在输入首个字符前占位提示词不会消失），光标焦点其实已激活，请下一步直接调用 {\"kind\":\"text\",\"text\":\"...\"} 输入文字，切勿重复点击同一输入框；2) 若目标是「更多」或下拉菜单未展开，才改用 {\"kind\":\"move\",\"x\":...,\"y\":...} 悬停或横向 scroll。"
         case .text: return "输入已派发，请核对编辑区中的文字和焦点。"
         case .wait: return "等待后画面未变，请根据当前可见内容选择下一步。"
         default: return nil
@@ -104,13 +108,13 @@ struct ActionFeedback: Sendable {
             let frame = try await observe()
             try Task.checkCancellation()
             samples += 1
-            let result = compare(before: before, after: frame, kind: action.kind, region: region, samples: samples)
+            let result = compare(before: before, after: frame, kind: action.kind, region: region, samples: samples, practice: practice)
             if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
                 return result
             }
 
             if result.changed, let prior, prior.evidence == result.evidence {
-                let movement = compare(before: prior.frame, after: frame, kind: action.kind, region: region, samples: 1)
+                let movement = compare(before: prior.frame, after: frame, kind: action.kind, region: region, samples: 1, practice: practice)
                 if !movement.changed { return result }
             }
 
@@ -127,11 +131,11 @@ struct ActionFeedback: Sendable {
         }
     }
 
-    static func compare(before: Observation, after: Observation, action: Action) -> Self {
-        compare(before: before, after: after, kind: action.kind, region: Region(action, in: before), samples: 1)
+    static func compare(before: Observation, after: Observation, action: Action, practice: Bool = false) -> Self {
+        compare(before: before, after: after, kind: action.kind, region: Region(action, in: before), samples: 1, practice: practice)
     }
 
-    private static func compare(before: Observation, after: Observation, kind: Kind, region: Region, samples: Int) -> Self {
+    private static func compare(before: Observation, after: Observation, kind: Kind, region: Region, samples: Int, practice: Bool = false) -> Self {
         let total = Core.change(before.picture.sample, after.picture.sample)
         func result(_ evidence: Evidence) -> Self {
             Self(frame: after, evidence: evidence, samples: samples, change: total, kind: kind)
@@ -155,6 +159,12 @@ struct ActionFeedback: Sendable {
             return result(.unchanged)
         }
         if region.differs(before, after, total: total) { return result(region.evidence) }
+        if !practice,
+           [.click, .clickElement].contains(kind),
+           ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(after.ax.focusedRole),
+           region.matchesFocusedEditor(in: after) {
+            return result(.focusReady)
+        }
         return result(total > 0.00012 ? .background : .unchanged)
     }
 
@@ -202,6 +212,21 @@ struct ActionFeedback: Sendable {
             case .point: return .target
             case .area(_, let type): return type
             case .screen: return .screen
+            }
+        }
+
+        func matchesFocusedEditor(in frame: Observation) -> Bool {
+            guard let focusRect = frame.ax.focusedFrame, !focusRect.isNull, !focusRect.isEmpty else {
+                return true
+            }
+            let expanded = focusRect.insetBy(dx: -40, dy: -40)
+            switch self {
+            case .point(let pt):
+                return expanded.contains(pt)
+            case .area(let rect, _):
+                return expanded.intersects(rect)
+            case .screen:
+                return true
             }
         }
 

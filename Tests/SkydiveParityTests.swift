@@ -1654,5 +1654,128 @@ private extension SkydiveParityTests {
         let rtCmds = try rtAcc.finishCommands()
         try check(rtCmds.commands == [.action(Action(kind: .click, x: 623, y: 498, count: 1, button: "left"))],
                   "RealtimeEventAccumulator ignores partial output_item.added arguments and repairs double-comma delta")
+
+        // 7. Accio Work / Multi-line Dialog Box Focus-Ready Feedback & Multi-Breath Dialog Lead-In Merging
+        let focusedTextAreaFrame = Observation(
+            pid: 42, bundle: "com.accio.work", name: "Accio", windowID: 77, bounds: bounds,
+            ax: AXContext(
+                windowTitle: "电商管家",
+                windowFrame: bounds,
+                items: [AXItem(id: 1, role: "AXTextArea", label: "输入任务或问题…", frame: CGRect(x: 420, y: 340, width: 380, height: 110), canPress: false)],
+                focusedRole: "AXTextArea",
+                secure: false,
+                focusedFrame: CGRect(x: 420, y: 340, width: 380, height: 110)
+            ),
+            picture: practiceSnap.picture,
+            captured: Date()
+        )
+        let dialogClick = Action(kind: .click, x: 586, y: 480) // (586, 384) inside focused AXTextArea
+        let dialogFeedback = ActionFeedback.compare(before: focusedTextAreaFrame, after: focusedTextAreaFrame, action: dialogClick)
+        try check(dialogFeedback.changed &&
+                  dialogFeedback.evidence == .focusReady &&
+                  dialogFeedback.plannerHint?.contains("\"kind\":\"text\"") == true &&
+                  focusedTextAreaFrame.modelContext.contains("直接调用 text"),
+                  "Clicking an already-focused AXTextArea with zero pixel change reports .focusReady instead of .unchanged: \(dialogFeedback.route)")
+
+        try check(SpeechSteering.incompleteDialogInputLeadIn("然后在对话框里面说。") &&
+                  SpeechSteering.incompleteDialogInputLeadIn("在输入框里输入") &&
+                  !SpeechSteering.incompleteDialogInputLeadIn("在对话框里输入你好世界") &&
+                  SpeechSteering.mergeDialogInput(leadIn: "然后在对话框里面说。", content: "帮我查询今天的成绩。") == "在当前对话框中输入并提交：帮我查询今天的成绩",
+                  "Incomplete dialog-input lead-in clauses merge seamlessly with the following spoken prompt")
+
+        // 8. Universal System 2 (Director Brain) + System 1 (Fast Operator) Router, JSON Extractor & Epoch Blackboard
+        try check(!DualBrainRouter.requiresDirectorPlan("打开优酷") &&
+                  !DualBrainRouter.requiresDirectorPlan("点击第三个视频") &&
+                  !DualBrainRouter.requiresDirectorPlan("在当前对话框中输入并提交：帮我按蒙太奇风格写一段脚本") &&
+                  DualBrainRouter.requiresDirectorPlan("帮我按照交叉蒙太奇的节奏把这三段素材剪成一段高潮视频") &&
+                  DualBrainRouter.requiresDirectorPlan("先在浏览器查询今日热搜榜单，然后打开备忘录整理成表格，最后保存归档"),
+                  "DualBrainRouter fast-paths atomic/dictation commands and routes complex multi-stage/editorial workflows to Director Brain")
+
+        let rawDirectorReply = """
+        <think>先观察当前界面，将复杂任务拆分为两个清晰的可验证阶段，优先采用原生快捷键。</think>
+        ```json
+        {
+          "strategy": "分阶段筛选信息并汇总归档",
+          "subgoals": [
+            {
+              "title": "提取要点",
+              "instruction": "在当前页面定位核心数据列表并复制关键项",
+              "verification": "目标数据已处于可见选中或已复制状态",
+              "preferShortcuts": true,
+              "needsReview": false
+            },
+            {
+              "title": "写入总结",
+              "instruction": "切换到目标记录窗口并输入整理后的要点",
+              "verification": "编辑区内已完整显示汇总内容",
+              "preferShortcuts": true,
+              "needsReview": true
+            }
+          ]
+        }
+        ```
+        """
+        let extractedPlan = DirectorJSONExtractor.parsePlan(rawDirectorReply)
+        try check(extractedPlan?.subgoals.count == 2 &&
+                  extractedPlan?.subgoals[0].preferShortcuts == true &&
+                  extractedPlan?.subgoals[1].needsReview == true,
+                  "DirectorJSONExtractor strips <think> + fences and parses structured subgoals cleanly")
+
+        let board = DualBrainBlackboard()
+        let ep0 = board.currentEpoch
+        let ep1 = board.bumpEpoch()
+        try check(ep1 > ep0 && !board.installPlan(extractedPlan!, runID: "run-stale", epoch: ep0, store: nil),
+                  "DualBrainBlackboard rejects stale Director plan from old epoch after voice interruption")
+        try check(board.installPlan(extractedPlan!, runID: "run-fresh", epoch: ep1, store: nil) &&
+                  board.subgoals.count == 2,
+                  "DualBrainBlackboard installs fresh Director plan on matching epoch")
+
+        var dualPrefs = Preferences()
+        let rtcFast = ProviderPreset(
+            id: "fast-rtc",
+            name: "Fast Realtime",
+            baseURL: "https://api.example.com/v1",
+            apiProtocol: .webrtc,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "vision-director-pro",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        dualPrefs.providers = [rtcFast]
+        dualPrefs.activeProviderID = "fast-rtc"
+        dualPrefs.dualBrainEnabled = true
+        dualPrefs.directorThinking = .high
+        let resolvedDir = dualPrefs.directorPreferences()
+        try check(resolvedDir?.model == "vision-director-pro" &&
+                  resolvedDir?.apiProtocol == .responses &&
+                  resolvedDir?.effectiveThinking == .high,
+                  "Preferences.directorPreferences resolves non-Realtime high-thinking Director Brain from fallback/director config")
+
+        // 9. Single-Session Persistent Working Memory (Cross-App Retention, 3-Tier Pyramid Compression & Zero Cross-Session Leakage)
+        let mem = ConversationWorkingMemory()
+        let sid1 = UUID()
+        mem.startNewSession(id: sid1)
+        mem.recordTurn(goal: "帮我在浏览器查一下《名侦探柯南》剧场版名单，不要剧透", appName: "Google Chrome", appBundle: "com.google.Chrome", delivered: ["搜索 名侦探柯南剧场版"], state: .completed, outcome: "已查到 27 部剧场版标题")
+        for idx in 1...7 {
+            mem.recordTurn(goal: "第 \(idx) 步查看详情并记录年份", appName: idx % 2 == 0 ? "Google Chrome" : "Accio", appBundle: idx % 2 == 0 ? "com.google.Chrome" : "com.accio.work", delivered: ["点击条目 \(idx)"], state: .completed, outcome: "已核对第 \(idx) 条")
+        }
+        let memLines = mem.contextLines(currentGoal: "把刚才查到的名单发到对话框里")
+        let joinedMem = memLines.joined(separator: "\n")
+        try check(mem.macroObjective.contains("名侦探柯南") &&
+                  mem.constraints.contains(where: { $0.contains("不要剧透") }) &&
+                  mem.keyEntities.contains("Google Chrome") &&
+                  mem.keyEntities.contains("Accio") &&
+                  !mem.compressedSynopsis.isEmpty &&
+                  mem.compressedSynopsis.count <= ConversationWorkingMemory.maxSynopsisChars &&
+                  mem.recentTurns.count == ConversationWorkingMemory.recentWindowLimit &&
+                  joinedMem.contains("【本轮对话记忆锚点】") &&
+                  joinedMem.contains("【本轮前情压缩摘要】") &&
+                  joinedMem.count <= 1100,
+                  "ConversationWorkingMemory retains cross-app pinned anchors + compressed synopsis + 4-turn window within strict char budget: len=\(joinedMem.count)")
+
+        mem.clearSession()
+        try check(!mem.isSessionActive && !mem.hasMemory && mem.contextLines().isEmpty,
+                  "clearSession() wipes single-conversation memory 100% clean with zero long-term cross-session persistence")
     }
 }

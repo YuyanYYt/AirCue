@@ -921,6 +921,7 @@ struct ModelConfigView: View {
                         brainProviderCard
                         brainModelCard
                         outputAndThinkingCard
+                        dualBrainCard
                     } else {
                         speechChannelCard
                     }
@@ -1390,6 +1391,79 @@ struct ModelConfigView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(Color.quiet)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - 4. Universal System 2 + System 1 Dual-Brain Card
+
+    private var dualBrainCard: some View {
+        let resolvedDirector = viewModel.form.directorPreferences()
+        return Card(9, padding: 11.5) {
+            HStack {
+                Label("快慢双脑分工（通用决策大脑）", systemImage: "brain.head.profile")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Toggle("", isOn: $viewModel.form.dualBrainEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+
+            Text("简单指令走实时快脑零延迟直通；遇到跨步决策、创作编排与复杂归纳任务时，自动唤醒高思考「决策大脑」拆解阶段剧本并审片验收，由全双工快脑看实时画面高频执行。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.quiet)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if viewModel.form.dualBrainEnabled {
+                Divider().padding(.vertical, 1)
+
+                labeledField("大脑来源") {
+                    Picker("大脑来源", selection: Binding(
+                        get: { viewModel.form.directorProviderID ?? "" },
+                        set: { nextID in
+                            viewModel.form.directorProviderID = nextID.isEmpty ? nil : nextID
+                            viewModel.feedback = nil
+                        }
+                    )) {
+                        Text("自动复用高阶定位/兜底接口").tag("")
+                        ForEach(viewModel.form.providers) { preset in
+                            Text(preset.name).tag(preset.id)
+                        }
+                    }
+                    .labelsHidden()
+                }
+
+                labeledField("决策模型") {
+                    TextField(
+                        resolvedDirector.map { "留空自动复用：\($0.model)" } ?? "填写高智力非实时推理模型 ID",
+                        text: $viewModel.form.directorModel
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                }
+
+                labeledField("决策思考") {
+                    Picker("决策思考", selection: $viewModel.form.directorThinking) {
+                        ForEach(ThinkingMode.standardChoices) { level in
+                            Text(level.shortTitle).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                HStack {
+                    Text("当前生效大脑")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color.quiet)
+                    Spacer()
+                    statusBadge(
+                        ready: resolvedDirector != nil,
+                        readyText: resolvedDirector.map { "\($0.model) · \($0.effectiveThinking.shortTitle)思考" } ?? "已就绪",
+                        missingText: "需配置非实时视觉/推理模型"
+                    )
+                }
+            }
         }
     }
 

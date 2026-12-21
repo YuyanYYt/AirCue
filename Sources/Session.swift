@@ -125,6 +125,9 @@ final class Session: ObservableObject {
     @Published var lastEscalationModel:String?
     @Published var webrtcLevel:Double=0
     let timeline=Timeline()
+    let blackboard = DualBrainBlackboard()
+    let workingMemory = ConversationWorkingMemory()
+    private var dialogLeadHoldTask: Task<Void, Never>?
     private var taskStart=Timeline.Anchor()
     private var voiceSession=UUID()
     private var speechTimes=[Timeline.Anchor]()
@@ -869,6 +872,7 @@ final class Session: ObservableObject {
             speechTimes = []
             voiceSession = UUID()
             steering = SpeechSteering()
+            workingMemory.startNewSession(id: voiceSession)
             trace = []
             listening = true
             practiceMode = false
@@ -926,6 +930,7 @@ final class Session: ObservableObject {
         speechTimes=[]
         voiceSession=UUID()
         steering=SpeechSteering()
+        workingMemory.startNewSession(id: voiceSession)
         listening=true
         onLauncherClose?()
         let opening=Timeline.Anchor()
@@ -970,8 +975,11 @@ final class Session: ObservableObject {
         let start=Timeline.Anchor()
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
+        dialogLeadHoldTask?.cancel()
+        dialogLeadHoldTask=nil
         nextQueued?.cancel()
         nextQueued=nil
+        blackboard.bumpEpoch()
         backlog=[]
         speechTimes=[]
         if !replacing {
@@ -1050,6 +1058,32 @@ final class Session: ObservableObject {
                     speechTimes.append(.init())
                     lastUserUtterance = revisedPrev
                     continue
+                }
+            }
+            if reconsider && !literal, !SpeechBargeIn.isStop(phrase, partial: false) {
+                if let lastQueued = backlog.last, SpeechSteering.incompleteDialogInputLeadIn(lastQueued) {
+                    let merged = SpeechSteering.mergeDialogInput(leadIn: lastQueued, content: phrase)
+                    backlog[backlog.count - 1] = merged
+                    lastUserUtterance = merged
+                    dialogLeadHoldTask?.cancel()
+                    dialogLeadHoldTask = nil
+                    voiceEvent("voice.dialog.merge", "已合并对话框输入引导与正文 → \(merged)")
+                    continue
+                }
+                if busy, backlog.isEmpty, SpeechSteering.incompleteDialogInputLeadIn(activeGoal) {
+                    let merged = SpeechSteering.mergeDialogInput(leadIn: activeGoal, content: phrase)
+                    interruptSpeech(replacing: true)
+                    backlog.append(merged)
+                    speechTimes.append(.init())
+                    lastUserUtterance = merged
+                    voiceEvent("voice.dialog.merge", "已将运行中的输入框引导补全为 → \(merged)")
+                    continue
+                }
+                if !busy, backlog.isEmpty, let lastTurn = steering.turns.last,
+                   Date().timeIntervalSince(lastTurn.ended) < 12,
+                   SpeechSteering.incompleteDialogInputLeadIn(lastTurn.goal) {
+                    request = SpeechSteering.mergeDialogInput(leadIn: lastTurn.goal, content: phrase)
+                    lastUserUtterance = request
                 }
             }
             if reconsider {
@@ -1144,6 +1178,22 @@ final class Session: ObservableObject {
             if !listening && pttDraining { pttDraining=false }
             return
         }
+        // Hold an incomplete dialog-input lead-in (e.g. "然后在对话框里面说。") briefly while listening
+        // so the user's dictated prompt clause merges cleanly instead of firing an empty input task.
+        if listening, backlog.count == 1,
+           let lead = backlog.first, let leadTime = speechTimes.first,
+           SpeechSteering.incompleteDialogInputLeadIn(lead),
+           Date().timeIntervalSince(leadTime.wall) < 2.2 {
+            dialogLeadHoldTask?.cancel()
+            dialogLeadHoldTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(2250))
+                guard let self, !Task.isCancelled else { return }
+                self.advanceSpeech()
+            }
+            return
+        }
+        dialogLeadHoldTask?.cancel()
+        dialogLeadHoldTask = nil
         let text=backlog.removeFirst()
         let enqueued=speechTimes.removeFirst()
         let guideCmd=handleGuideCommandIfNeeded(text)
@@ -1370,6 +1420,10 @@ final class Session: ObservableObject {
     }
     func stop(_ why:String="已停止，控制权已交还给你。",show:Bool=true) {
         pttDraining=false
+        dialogLeadHoldTask?.cancel()
+        dialogLeadHoldTask=nil
+        blackboard.bumpEpoch()
+        workingMemory.clearSession()
         voice.stopSpeaking()
         releaseAllHeldInput()
         endListening()
@@ -1401,7 +1455,24 @@ final class Session: ObservableObject {
             endListening()
         }
         if !practiceMode {
-            steering.remember(goal:activeGoal,app:currentTarget?.id ?? voiceAppID,state:state)
+            let deliveredSnapshot = steering.delivered
+            let targetAppName = currentTarget?.name ?? currentApp
+            let targetBundle = currentTarget?.id ?? voiceAppID
+            steering.remember(goal:activeGoal,app:targetBundle,state:state)
+            workingMemory.recordTurn(
+                goal: activeGoal,
+                appName: targetAppName,
+                appBundle: targetBundle,
+                delivered: deliveredSnapshot,
+                state: state,
+                outcome: message
+            )
+            if workingMemory.needsSemanticRefinement,
+               let httpPrefs = prefs.directorPreferences() ?? (!prefs.apiProtocol.isRealtimeProtocol ? prefs : nil),
+               let httpProv = try? resolveProvider(httpPrefs),
+               let httpClient = client as? ModelClient {
+                workingMemory.scheduleSemanticRefinement(client: httpClient, provider: httpProv)
+            }
             try? store?.saveSteeringState(revision:steering.revision,lastRunID:recordingRun ?? (finishedID ?? attempt).uuidString)
         }
         timeout?.cancel()
@@ -1635,6 +1706,20 @@ extension Session {
     }
 
     private func loop(id:UUID,target:AppTarget?,goal:String,browserPlan:BrowserTask?,guideForRun:Bool=false) async throws {
+        if !practiceMode && !strictForRun && !guideForRun && browserPlan == nil,
+           DualBrainRouter.requiresDirectorPlan(goal, apps: apps),
+           let directorPrefs = prefs.directorPreferences(),
+           let directorProvider = try? resolveProvider(directorPrefs) {
+            if let dualSummary = try await performDualBrainLoop(
+                id: id,
+                target: target,
+                goal: goal,
+                directorProvider: directorProvider
+            ) {
+                finish(.completed, dualSummary)
+                return
+            }
+        }
         let parts=practiceMode || strictForRun || browserPlan != nil || guideForRun ? [goal] : CommandPlan.steps(goal,apps:apps)
         let loopMaxSteps = (!practiceMode && (SearchSequence.episodeLabel(goal) != nil || parts.contains(where: { SearchSequence.episodeLabel($0) != nil })))
             ? max(prefs.maxSteps, 24)
@@ -1943,12 +2028,181 @@ extension Session {
         finish(.question,"已请求\(intent.verb)一次，未能核实状态。")
         return nil
     }
-    private func performGoal(_ goal:String,id:UUID,target:AppTarget?,linkArea:CGRect?=nil,browserPlan:BrowserTask?=nil,guideForRun:Bool=false) async throws -> String? {
+    /// Universal System 2 (Director Brain) + System 1 (Fast Full-Duplex Operator) execution loop.
+    /// Returns `nil` only if initial planning fails before any input is dispatched, allowing seamless fallback.
+    private func performDualBrainLoop(
+        id: UUID,
+        target: AppTarget?,
+        goal: String,
+        directorProvider: Provider
+    ) async throws -> String? {
+        let myEpoch = blackboard.currentEpoch
+        let planAnchor = Timeline.Anchor()
+        var activeApp = target ?? initialApp(goal, from: currentTarget)
+        if let activeApp {
+            currentTarget = activeApp
+            currentApp = activeApp.name
+        }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? getpid()
+        let initialFrame: Observation
+        do {
+            initialFrame = try await observe(frontPID, id: id)
+        } catch {
+            return nil
+        }
+        try guardCurrent(id)
+        guard blackboard.currentEpoch == myEpoch else { throw CancellationError() }
+
+        capsuleIntentTag = "决策规划"
+        phase = .thinking
+        let plan: DirectorPlan
+        do {
+            let httpClient = (client as? ModelClient) ?? ModelClient()
+            plan = try await DirectorBrainClient.plan(
+                client: httpClient,
+                provider: directorProvider,
+                goal: goal,
+                frame: initialFrame,
+                apps: catalog.names,
+                sessionMemory: workingMemory.contextLines(currentGoal: goal)
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            measure("dualbrain.fallback", planAnchor, "决策大脑规划未就绪，回退直通执行：\(error.localizedDescription.redacted.compact)")
+            return nil
+        }
+        try guardCurrent(id)
+        guard blackboard.installPlan(plan, runID: id.uuidString, epoch: myEpoch, store: store) else {
+            throw CancellationError()
+        }
+        tasks = (try? store?.listTasks(limit: 50)) ?? tasks
+        notes = (try? store?.listNotes()) ?? notes
+        lastThought = plan.strategy
+        measure("dualbrain.plan", planAnchor, "决策大脑已拆解 \(blackboard.subgoals.count) 个阶段 · \(plan.strategy)",
+                frame: initialFrame, route: directorProvider.preferences.model)
+        log("双脑规划 · \(blackboard.subgoals.count) 步", detail: plan.strategy, icon: "brain.head.profile")
+
+        var stageSummaries = [String]()
+        var idx = 0
+        let totalStepCeiling = max(prefs.maxSteps * 2, 28)
+
+        while idx < blackboard.subgoals.count {
+            try guardCurrent(id)
+            guard blackboard.currentEpoch == myEpoch else { throw CancellationError() }
+            guard step < totalStepCeiling else {
+                throw DiveError("双脑协同任务已达总步数上限，请检查当前结果。")
+            }
+            let subgoal = blackboard.subgoals[idx]
+            let totalStages = blackboard.subgoals.count
+            blackboard.updateSubgoalState(at: idx, state: .running, store: store)
+            tasks = (try? store?.listTasks(limit: 50)) ?? tasks
+            capsuleIntentTag = subgoal.title
+
+            let subShortcut = ShortcutRequest.parse(subgoal.instruction)
+            let subClose = subShortcut == nil ? CloseCommand.parse(subgoal.instruction, apps: apps, current: currentTarget ?? activeApp) : nil
+            var shortcutApp: AppTarget?
+            if case let .spotlightOpen(name) = subShortcut {
+                shortcutApp = try? catalog.resolve(name)
+            }
+            let resolvedApp = shortcutApp ?? subClose?.target ?? initialApp(subgoal.instruction, from: currentTarget ?? activeApp)
+            if let resolvedApp {
+                activeApp = resolvedApp
+                currentTarget = resolvedApp
+                currentApp = resolvedApp.name
+            }
+
+            log("阶段 \(idx + 1)/\(totalStages)：\(subgoal.title)", detail: subgoal.instruction, icon: "list.bullet.indent")
+            let subResult: String
+            if let subShortcut {
+                guard let done = try await performShortcut(subShortcut, target: resolvedApp, id: id) else { return nil }
+                subResult = done
+            } else if let subClose {
+                subResult = try await closeRequested(subClose, id: id)
+            } else {
+                let prompt = subgoal.executionPrompt(index: idx, total: totalStages, overallGoal: goal, strategy: blackboard.strategy)
+                let perStageCap = min(totalStepCeiling, step + max(8, prefs.maxSteps))
+                guard let done = try await performGoal(
+                    prompt,
+                    id: id,
+                    target: resolvedApp,
+                    preferFastOperator: true,
+                    directorEscalationModel: directorProvider.preferences.model,
+                    stepLimitOverride: perStageCap
+                ) else {
+                    return nil
+                }
+                subResult = done
+            }
+            try guardCurrent(id)
+            guard blackboard.currentEpoch == myEpoch else { throw CancellationError() }
+            blackboard.updateSubgoalState(at: idx, state: .completed, store: store)
+            tasks = (try? store?.listTasks(limit: 50)) ?? tasks
+            stageSummaries.append("[\(subgoal.title)] \(subResult)")
+
+            let isLastStage = (idx == blackboard.subgoals.count - 1)
+            let shouldReview = subgoal.needsReview || (isLastStage && blackboard.subgoals.count >= 2)
+            if shouldReview {
+                let reviewPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? frontPID
+                if let reviewFrame = try? await observe(reviewPID, id: id) {
+                    try guardCurrent(id)
+                    guard blackboard.currentEpoch == myEpoch else { throw CancellationError() }
+                    let remaining = Array(blackboard.subgoals.dropFirst(idx + 1))
+                    let httpClient = (client as? ModelClient) ?? ModelClient()
+                    let reviewAnchor = Timeline.Anchor()
+                    if let verdict = try? await DirectorBrainClient.review(
+                        client: httpClient,
+                        provider: directorProvider,
+                        overallGoal: goal,
+                        completedSubgoal: subgoal,
+                        remainingSubgoals: remaining,
+                        operatorSummary: subResult,
+                        frame: reviewFrame,
+                        sessionMemory: workingMemory.contextLines(currentGoal: goal)
+                    ) {
+                        try guardCurrent(id)
+                        guard blackboard.currentEpoch == myEpoch else { throw CancellationError() }
+                        switch verdict {
+                        case .complete(let summary):
+                            measure("dualbrain.review", reviewAnchor, "决策大脑审片通过：总目标已完成", frame: reviewFrame, route: directorProvider.preferences.model)
+                            log("决策大脑审片完成", detail: summary, icon: "checkmark.seal")
+                            return summary
+                        case .replan(let reason, let replacement):
+                            if blackboard.applyReplan(from: idx + 1, reason: reason, replacement: replacement, epoch: myEpoch, store: store) {
+                                tasks = (try? store?.listTasks(limit: 50)) ?? tasks
+                                lastThought = reason
+                                measure("dualbrain.replan", reviewAnchor, "决策大脑动态重排后续阶段：\(reason)", frame: reviewFrame, route: directorProvider.preferences.model)
+                                log("决策大脑动态纠偏", detail: reason, icon: "arrow.triangle.branch")
+                            }
+                        case .advance(let note):
+                            if !note.isEmpty {
+                                measure("dualbrain.review", reviewAnchor, "阶段审片放行：\(note)", frame: reviewFrame, route: directorProvider.preferences.model)
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1
+        }
+        return stageSummaries.joined(separator: "\n")
+    }
+
+    private func performGoal(
+        _ goal:String,
+        id:UUID,
+        target:AppTarget?,
+        linkArea:CGRect?=nil,
+        browserPlan:BrowserTask?=nil,
+        guideForRun:Bool=false,
+        preferFastOperator:Bool=false,
+        directorEscalationModel:String?=nil,
+        stepLimitOverride:Int?=nil
+    ) async throws -> String? {
         var pid:pid_t=0
         var frame:Observation
         var policy=ProgressGuard()
         var history = !practiceMode && linkArea==nil
-            ? steering.context(for:target?.id ?? ""):[]
+            ? workingMemory.mergedHistory(with: steering.context(for:target?.id ?? ""), currentGoal: goal):[]
         var latestInput=""
         var latestSubmission:String?
         var attemptedSearches=Set<String>()
@@ -2135,8 +2389,8 @@ extension Session {
             }
         }
         var config=prefs
-        var escalationModelName=config.effectiveGroundingModel
-        if !practiceMode && config.apiProtocol.isRealtimeProtocol && !escalationModelName.isEmpty &&
+        var escalationModelName=directorEscalationModel ?? config.effectiveGroundingModel
+        if !practiceMode && !preferFastOperator && config.apiProtocol.isRealtimeProtocol && !escalationModelName.isEmpty &&
             !DiscoveredModel.isRealtimeVision(escalationModelName) {
             // Keep WebRTC 1:1 active for live duplex audio/video & mid-speech streaming,
             // while delegating visual coordinate grounding & reasoning to the configured multimodal brain
@@ -2186,7 +2440,7 @@ extension Session {
         var fence=StepFence()
         var rejected=0
         var ordinalHint=false
-        let stepBudget = (!practiceMode && episode != nil) ? max(config.maxSteps, 24) : config.maxSteps
+        let stepBudget = stepLimitOverride ?? ((!practiceMode && episode != nil) ? max(config.maxSteps, 24) : config.maxSteps)
         while step<stepBudget {
             try guardCurrent(id)
             let playRow = !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
@@ -2248,8 +2502,12 @@ extension Session {
                     // (preserving >= 2 threshold in practice/unit-test mode for deterministic test expectations).
                     let escalateThreshold = practiceMode ? 2 : 1
                     if !escalated && (policy.ineffective >= escalateThreshold || (!practiceMode && rejected >= 1)) {
+                        let crossResolved: Provider? = practiceMode ? nil : (
+                            prefs.directorPreferences().flatMap { $0.model == fallbackName ? (try? resolve($0)) : nil }
+                            ?? (try? resolve(currentProv.preferences.groundingPreferences(overrideModel: fallbackName, thinking: nil)))
+                        )
                         let l2Prefs=currentProv.preferences.withModelOverride(fallbackName,thinking:practiceMode ? .off : nil)
-                        if let l2=try? Provider(l2Prefs,token:currentProv.token) {
+                        if let l2 = crossResolved ?? (try? Provider(l2Prefs,token:currentProv.token)) {
                             activeProvider=l2
                             escalated=true
                             policy.resetForModelEscalation()
@@ -2754,7 +3012,7 @@ extension Session {
                 measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
                 rejected+=1
                 guard rejected<=2 else {throw DiveError("未找到有效控件，已跳过重复点击。")}
-                history.append("同一坐标刚才点击未展开，严禁再次 click 同一位置！若目标是「更多」、下拉箭头或浮层菜单，它可能是悬停菜单（Hover Menu）：请立即改用 {\"kind\":\"move\",\"x\":\(a.x ?? 500),\"y\":\(a.y ?? 500)} 仅将指针移上去悬停展开（不要 click），或对区间标签栏做横向 scroll，或微调到相邻其他可见按钮。")
+                history.append("同一坐标刚才已点击过，严禁再次 click 同一位置！1) 若该位置是对话框/聊天输入框（现代输入框聚焦后在输入第一个字前仍保留灰色占位提示词，属正常现象），光标焦点其实已激活，请立即改用 {\"kind\":\"text\",\"text\":\"...\"} 直接输入文字！2) 若目标是「更多」、下拉箭头或浮层菜单，才改用 {\"kind\":\"move\",\"x\":\(a.x ?? 500),\"y\":\(a.y ?? 500)} 仅悬停展开或对标签栏做横向 scroll。")
                 frame=try await observe(pid,id:id)
                 continue
             }

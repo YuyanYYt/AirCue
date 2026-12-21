@@ -444,6 +444,11 @@ struct Preferences: Codable, Equatable, Sendable {
     var customSpeechEndpoint: String = ""
     var customSpeechModel: String = ""
     var customSpeechRealtimeURL: String = ""
+    /// Universal System 2 (Director Slow Brain) + System 1 (Full-Duplex Fast Operator) task coordination.
+    var dualBrainEnabled: Bool = true
+    var directorProviderID: String? = nil
+    var directorModel: String = ""
+    var directorThinking: ThinkingMode = .high
 
     var effectiveCustomSpeechEndpoint: String {
         let trimmed = customSpeechEndpoint.trimmed
@@ -593,6 +598,68 @@ struct Preferences: Codable, Equatable, Sendable {
         return copy
     }
 
+    /// Resolves a high-IQ HTTP reasoning model configuration for the System 2 Director Brain,
+    /// or returns `nil` when dual-brain mode is disabled or only a Realtime streaming model is configured.
+    func directorPreferences() -> Preferences? {
+        guard dualBrainEnabled else { return nil }
+        let explicitModel = directorModel.trimmed
+
+        if let dirID = directorProviderID?.trimmed, !dirID.isEmpty,
+           let target = providers.first(where: { $0.id == dirID }),
+           !target.baseURL.trimmed.isEmpty {
+            let chosenModel = !explicitModel.isEmpty
+                ? explicitModel
+                : (!target.model.trimmed.isEmpty && !DiscoveredModel.isRealtimeVision(target.model)
+                    ? target.model.trimmed
+                    : target.fallbackModel.trimmed)
+            guard !chosenModel.isEmpty, !DiscoveredModel.isRealtimeVision(chosenModel) else { return nil }
+            var copy = self
+            var preset = target
+            preset.model = chosenModel
+            if preset.apiProtocol.isRealtimeProtocol {
+                let lowerURL = preset.baseURL.lowercased()
+                let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
+                    lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
+                preset.apiProtocol = prefersChat ? .chat : .responses
+            }
+            preset.thinking = directorThinking
+            preset.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
+                baseURL: preset.baseURL, model: chosenModel, id: preset.id
+            )
+            copy.activeProvider = preset
+            return copy
+        }
+
+        // Auto-resolve from explicit directorModel, effectiveGroundingModel, grounding fallback, or primary HTTP model
+        let candidates: [(ProviderPreset, String)] = [
+            (activeGroundingProvider ?? activeProvider, explicitModel),
+            (activeGroundingProvider ?? activeProvider, effectiveGroundingModel),
+            (activeGroundingProvider ?? activeProvider, activeGroundingProvider?.fallbackModel.trimmed ?? ""),
+            (activeProvider, activeProvider.fallbackModel.trimmed),
+            (activeProvider, activeProvider.model.trimmed)
+        ]
+        for (basePreset, candidateModel) in candidates {
+            let m = candidateModel.trimmed
+            guard !m.isEmpty, !basePreset.baseURL.trimmed.isEmpty, !DiscoveredModel.isRealtimeVision(m) else { continue }
+            var copy = self
+            var preset = basePreset
+            preset.model = m
+            if preset.apiProtocol.isRealtimeProtocol {
+                let lowerURL = preset.baseURL.lowercased()
+                let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
+                    lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
+                preset.apiProtocol = prefersChat ? .chat : .responses
+            }
+            preset.thinking = directorThinking
+            preset.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
+                baseURL: preset.baseURL, model: m, id: preset.id
+            )
+            copy.activeProvider = preset
+            return copy
+        }
+        return nil
+    }
+
     func validated() throws -> Self {
         var p = self
         if p.providers.isEmpty { p.providers = ProviderPreset.defaults }
@@ -651,6 +718,13 @@ struct Preferences: Codable, Equatable, Sendable {
         if !p.customSpeechRealtimeURL.isEmpty {
             p.customSpeechRealtimeURL = try Endpoint.validateRealtimeOverride(p.customSpeechRealtimeURL)
         }
+        p.directorModel = p.directorModel.trimmed
+        guard p.directorModel.count <= 180, p.directorModel == p.directorModel.redacted else {
+            throw DiveError("请检查决策大脑模型名称格式，避免填入密钥。")
+        }
+        if let dirID = p.directorProviderID?.trimmed {
+            p.directorProviderID = (dirID.isEmpty || !validIDs.contains(dirID)) ? nil : dirID
+        }
         guard (3...40).contains(p.maxSteps), (100...1200).contains(p.settle) else {
             throw DiveError("请检查最大步数（3–40）和动作间隔（100–1200ms）。")
         }
@@ -696,6 +770,10 @@ extension Preferences {
         customSpeechEndpoint = try c.decodeIfPresent(String.self, forKey: .customSpeechEndpoint) ?? defaults.customSpeechEndpoint
         customSpeechModel = try c.decodeIfPresent(String.self, forKey: .customSpeechModel) ?? defaults.customSpeechModel
         customSpeechRealtimeURL = try c.decodeIfPresent(String.self, forKey: .customSpeechRealtimeURL) ?? defaults.customSpeechRealtimeURL
+        dualBrainEnabled = try c.decodeIfPresent(Bool.self, forKey: .dualBrainEnabled) ?? defaults.dualBrainEnabled
+        directorProviderID = try c.decodeIfPresent(String.self, forKey: .directorProviderID) ?? defaults.directorProviderID
+        directorModel = try c.decodeIfPresent(String.self, forKey: .directorModel) ?? defaults.directorModel
+        directorThinking = try c.decodeIfPresent(ThinkingMode.self, forKey: .directorThinking) ?? defaults.directorThinking
     }
 }
 
@@ -1513,7 +1591,7 @@ struct SpokenDeltaFilter: Sendable {
 struct ReplyStream {
     private var name = ""
     private var arguments = ""
-    private var text = ""
+    private(set) var text = ""
     private var callID: String?
     private var itemID: String?
     private(set) var ended = false
@@ -2277,7 +2355,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     1) 当同时提供【上一帧画面】与【当前最新画面】时，你必须先停下来观察对比两帧变化：核对上一步点击/输入/滚动是否真正触发了预期界面变化（如侧边栏是否切换、弹窗/抽屉是否展开、输入框是否获得光标、播放集号是否改变）。若上一步未生效或点偏，立即在 thought 中分析原因并自主修正（例如微调视觉中心坐标、先点展开按钮、先点击激活焦点或改用原生快捷键），严禁机械重复无效坐标；若误开了错误菜单/弹窗，立即按 ESC 关闭后再点正确位置。
     2) 在浏览器中要求「新建窗口」时优先按 ["CMD","N"]，要求「新建标签页/新建页面」时优先按 ["CMD","T"]，聚焦地址栏优先按 ["CMD","L"]，输入网址或搜索词后按 ["RETURN"]，避免盲点顶栏极小的加号坐标（除非明确提供了该按钮的 AX 控件 id）。当需要从当前网页「返回 / 回退」到原页面（或点错新开标签页需幂等回归原列表）时：先尝试 ["CMD","["]；若该页为新打开标签页无后退历史导致 ["CMD","["] 未生效，可点击当前标签页上的关闭小叉「×」或按 ["CTRL","SHIFT","TAB"] 切回原标签页以幂等回归。
     3) 注意切换型控件（播放/暂停、静音、开关）：当用户要求「播放」而画面按钮已显示为暂停图标（⏸ 或文字「暂停/Pause」），说明已经在播放中，必须立即返回 done，严禁再次点击导致切回暂停！
-    4) 调用 operate 工具时，可附带 intent（2 到 6 个字描述当前子目标，如「新建文件夹」「关闭误触弹窗」「输入网址」「右键菜单」，用于顶部迷你胶囊显示）与 thought（一句简短的视觉核对与纠错思考）。
+    4) 对话框/AI 助手/聊天输入框准则（核心）：当用户在应用对话框中要求输入提示词、发消息或提问（如「在当前对话框中输入并提交：...」或当前窗口明显是 AI 助手/聊天输入框）时，必须在目标应用的对话框里输入并发送，严禁由你自己口头回答来代替输入！若上下文已标明焦点在 AXTextArea / AXTextField（注意：现代对话框聚焦后在键入首个字前仍会保留灰色占位提示词，属正常现象，绝不是未聚焦！），请直接调用 {"kind":"text","text":"..."} 输入文字，严禁反复点击同一输入框；看到文字已出现在对话框后，按 ["RETURN"] 或点击旁边的发送按钮完成提交。
+    5) 调用 operate 工具时，可附带 intent（2 到 6 个字描述当前子目标，如「新建文件夹」「关闭误触弹窗」「输入网址」「右键菜单」，用于顶部迷你胶囊显示）与 thought（一句简短的视觉核对与纠错思考）。
     用户明确要求全网搜索或浏览器是空白新标签页，才使用地址栏。用户要求在某个页面里搜索，或者刚进入网站后继续说搜索时，必须在该网站正文内找搜索框，不能切到浏览器地址栏、新建标签页或用页面查找快捷键。先看到所需网站的结果区，再按顺序点选条目。输入框已经显示目标文字时，不重复输入也不点击清除按钮；需要提交搜索请直接按 RETURN。已提交搜索后，若结果还未加载请等待，不要再次按回车或重复点搜索。搜索框里的文字、最近搜索、历史记录、热搜和联想下拉不能证明搜索成功。看到实际结果区、明确的无匹配提示或实时筛选列表才可报告完成，在 summary 简述看到的结果。用户只要求搜索时，不要打开某个条目。若用户在和你对话、提问（如数学计算、询问当前屏幕内容、闲聊或确认状态）且不需要点击或键入，请直接一步返回 {"kind":"done","summary":"直接自然友好的中文回答"}（若需反问用户则用 ask），不要点击任何屏幕位置。
     可以使用的 macOS 原生按键包括 RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[、CMD+]、CMD+=、CMD+-、CMD+0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。组合键要拆成数组。向下滚动 dy 为负。
     """
@@ -2538,6 +2617,84 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     func next(provider: Provider, input: String, image: Data?, withElements: Bool = true) async throws -> Action {
         let reply = try await streamReply(provider: provider, input: input, image: image, withElements: withElements) { _ in }
         return try reply.action()
+    }
+
+    /// Tool-free structured JSON completion for the System 2 Director Brain (supports Chat & Responses SSE + Thinking).
+    func completeStructuredText(
+        provider: Provider,
+        systemPrompt: String,
+        userPrompt: String,
+        image: Data?
+    ) async throws -> String {
+        let preset = provider.preferences.activeProvider
+        let apiBase = (try? Endpoint.httpAPIBase(preset.baseURL)) ?? preset.baseURL
+        let proto: APIProtocol = preset.apiProtocol.isRealtimeProtocol ? .chat : preset.apiProtocol
+        let endpoint = apiBase + proto.pathSuffix
+        guard let url = URL(string: endpoint) else { throw DiveError("决策大脑服务地址无法解析。") }
+        var body: [String: Any]
+        switch proto {
+        case .chat, .realtime, .webrtc:
+            var items: [[String: Any]] = [["type": "text", "text": userPrompt]]
+            if let image {
+                items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
+            }
+            body = [
+                "model": preset.model,
+                "messages": [["role": "system", "content": systemPrompt], ["role": "user", "content": items]],
+                "stream": true,
+                "temperature": 0.1,
+                "max_tokens": preset.thinking == .off ? 1200 : 2800
+            ]
+            attachChatThinking(preset, to: &body)
+        case .responses:
+            var content: [[String: Any]] = [["type": "input_text", "text": userPrompt]]
+            if let image {
+                content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()])
+            }
+            body = [
+                "model": preset.model,
+                "instructions": systemPrompt,
+                "input": [["role": "user", "content": content]],
+                "stream": true,
+                "temperature": 0.1,
+                "max_output_tokens": preset.thinking == .off ? 1200 : 2800
+            ]
+            attachResponsesThinking(preset, to: &body)
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 35
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !provider.token.isEmpty {
+            request.setValue("Bearer \(provider.token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        try Task.checkCancellation()
+        let (stream, response) = try await session.bytes(for: request)
+        defer { stream.task.cancel() }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw DiveError("决策大脑请求未通过（HTTP \(code)）。")
+        }
+        var reply = ReplyStream()
+        if http.mimeType == "application/json" {
+            var data = Data()
+            for try await byte in stream {
+                guard data.count < 384_000 else { break }
+                data.append(byte)
+            }
+            try reply.add(data)
+        } else {
+            for try await line in stream.lines {
+                try Task.checkCancellation()
+                guard line.hasPrefix("data:") else { continue }
+                let item = String(line.dropFirst(5)).trimmed
+                if item == "[DONE]" { break }
+                try reply.add(Data(item.utf8))
+                if reply.ended { break }
+            }
+        }
+        return reply.text
     }
 
     func nextStreaming(

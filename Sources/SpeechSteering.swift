@@ -21,6 +21,44 @@ struct SpeechSteering {
     private static let connectors=["然后","接着","接下来","之后","完了","下一步","再打开","再切换","再搜索","再点","再输入","再关闭","再退出","并且","继续向","再帮我"]
     private static let corrections=["不对","不是","说错了","我说错了","改成","改为","改搜","换成","纠正","不要","不用","先别","别再","改一下","重新"]
     private static let ignored:Set<String>=["input.skipped","input.inspect","input.wait"]
+    private static let dialogInputLeadIns: Set<String> = [
+        "在对话框里面说", "在对话框里说", "在对话框中说", "在对话框说",
+        "在对话框里面输入", "在对话框里输入", "在对话框中输入", "在对话框输入",
+        "在对话框里面写", "在对话框里写", "在对话框中写",
+        "在输入框里面说", "在输入框里说", "在输入框里面输入", "在输入框里输入", "在输入框中输入", "在输入框输入", "在输入框里写",
+        "在聊天框里面说", "在聊天框里说", "在聊天框里输入", "在消息框里输入", "在编辑框里输入",
+        "在里面说", "在里面输入", "在里面写", "往里面输入", "往对话框里输入", "往输入框里输入",
+        "输入提示词", "写一段提示词", "输入内容", "输入文字",
+        "跟他说", "跟它说", "对他说", "对它说", "向它提问", "问一下它", "问它"
+    ]
+
+    /// True when an utterance is an incomplete dialog/input lead-in (e.g. "然后在对话框里面说。")
+    /// whose actual dictated payload will arrive in the immediately following utterance.
+    static func incompleteDialogInputLeadIn(_ phrase: String) -> Bool {
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。，,；;：:！？!?…"))
+        var s = SpokenPrefix.clean(phrase).trimmingCharacters(in: trimSet)
+        let leadPrefixes = ["然后", "接着", "接下来", "之后", "再", "请你", "请", "麻烦你", "麻烦", "帮我", "替我", "给我"]
+        while let matched = leadPrefixes.first(where: { s.hasPrefix($0) }) {
+            s = String(s.dropFirst(matched.count)).trimmingCharacters(in: trimSet)
+        }
+        return dialogInputLeadIns.contains(s)
+    }
+
+    static func isDialogInputInstruction(_ phrase: String) -> Bool {
+        let s = SpokenPrefix.clean(phrase).trimmed
+        return s.hasPrefix("在当前对话框中输入并提交：") ||
+            s.hasPrefix("在对话框里面输入") || s.hasPrefix("在对话框里输入") ||
+            s.hasPrefix("在对话框里面说") || s.hasPrefix("在对话框里说") ||
+            s.hasPrefix("在输入框里输入") || s.hasPrefix("原样输入：")
+    }
+
+    static func mergeDialogInput(leadIn: String, content: String) -> String {
+        _ = leadIn
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。，,；;"))
+        let cleanedContent = content.trimmingCharacters(in: trimSet)
+        return "在当前对话框中输入并提交：\(cleanedContent)"
+    }
+
     static func continuation(_ phrase:String)->Bool {
         var raw=phrase.trimmed
         for prefix in connectors where raw.hasPrefix(prefix) {
@@ -77,6 +115,7 @@ struct SpeechSteering {
                Self.equivalent(phrase,last.goal) {return .duplicate}
         }
         guard let current else {return .queue}
+        if Self.incompleteDialogInputLeadIn(phrase) {return .queue}
         if Self.continuation(phrase) {return .queue}
         let correcting=Self.corrections.contains(where:phrase.hasPrefix)
         let launching=AppTarget.requestedStart(current,apps:apps) ?? target

@@ -625,7 +625,10 @@ struct Observation: Sendable {
             return "#\(item.id) \(item.role) \(item.label) @\(p.x),\(p.y)"
         }
         let scopePrefix = isDesktop ? "全桌面画面（0..1000 对应整块显示器），当前前台应用 \(name)" : "应用 \(name)"
-        return "\(scopePrefix)，窗口 \(ax.windowTitle)，焦点 \(ax.focusedRole)\n" + items.joined(separator:"\n")
+        let focusDescription = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(ax.focusedRole)
+            ? "\(ax.focusedRole)（当前输入框已聚焦就绪，需要输入时请直接调用 text，无需再次点击输入框）"
+            : ax.focusedRole
+        return "\(scopePrefix)，窗口 \(ax.windowTitle)，焦点 \(focusDescription)\n" + items.joined(separator:"\n")
     }
 }
 
