@@ -453,7 +453,13 @@ final class Session: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else{return}
                     self.priorID=self.catalog.primaryID(id)
-                    if !self.busy && !self.selectedWhileActive {self.selectedID=self.priorID}
+                    if !self.busy && !self.selectedWhileActive {
+                        self.selectedID=self.priorID
+                        self.voiceAppID=self.priorID
+                        if self.listening {
+                            self.currentApp=self.apps.first(where:{$0.id==self.priorID})?.name ?? (app.localizedName ?? self.currentApp)
+                        }
+                    }
                 }
             }
         let sleepNames:[NSNotification.Name]=[
@@ -845,7 +851,11 @@ final class Session: ObservableObject {
     func startVoice(global:Bool=false) {
         if listening || webrtc.isConnected { stop("已结束持续聆听。");return }
         guard !practiceMode || !busy else {return}
-        voiceAppID=global ? activeID() : selectedID
+        if global || !selectedWhileActive {
+            let liveFront=activeID()
+            if !liveFront.isEmpty {selectedID=liveFront}
+        }
+        voiceAppID=selectedID
         permissions()
         if prefs.usesWebRTCVoiceSession {
             let rtcEp = prefs.effectiveWebRTCEndpoint
@@ -1165,6 +1175,12 @@ final class Session: ObservableObject {
         guard !backlog.isEmpty else {
             if !listening && pttDraining { pttDraining=false }
             return
+        }
+        if !selectedWhileActive, Date().timeIntervalSince(finishedAt) >= 1.2 {
+            let liveFront=activeID()
+            if !liveFront.isEmpty, apps.contains(where:{$0.id==liveFront}) {
+                voiceAppID=liveFront
+            }
         }
         selectedID=voiceAppID
         while let phrase=backlog.first,let queued=speechTimes.first,

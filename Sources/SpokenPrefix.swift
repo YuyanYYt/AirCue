@@ -25,7 +25,7 @@ enum SpokenPrefix {
     ]
     private static let actionWords = [
         "点一下", "按回车", "打开", "切换", "切到", "切回", "启动", "进入",
-        "关闭", "关掉", "关上", "退出", "搜索", "搜", "检索", "查找",
+        "关闭", "关掉", "关上", "退出", "搜索", "搜", "检索", "查找", "找",
         "选择", "选中", "点击", "点开", "双击", "右键", "播放", "暂停",
         "继续", "返回", "前进", "刷新", "滚动", "滑动", "拖动", "放大",
         "缩小", "输入", "写入", "写下", "填写", "发送", "发给", "回复",
@@ -33,7 +33,10 @@ enum SpokenPrefix {
         "下载", "上传", "截图", "按下", "按住"
     ]
     private static let prepositionalVerbs = [
-        "检索", "查找", "打开", "点击", "选中", "播放", "输入", "写入", "发送", "新建", "创建", "搜"
+        "检索", "查找", "找", "打开", "点击", "选中", "播放", "输入", "写入", "发送", "新建", "创建", "搜"
+    ]
+    private static let uiLocationContainers = [
+        "浏览器", "网页", "网站", "页面", "搜索框", "搜索栏", "输入框", "对话框", "地址栏", "网址栏", "标签页", "窗口"
     ]
     private static let prepositionalStops = Set("，,。；;“「『”」』不别")
     private static let englishActions = ["open", "search", "switch", "click", "type", "press", "send", "close"]
@@ -122,6 +125,10 @@ enum SpokenPrefix {
                 consumed += 1
                 let tail = rest[cursor...]
                 if prepositionalVerbs.contains(where: tail.hasPrefix) { return true }
+            }
+            let locationSpan = rest[..<cursor]
+            if !locationSpan.isEmpty, uiLocationContainers.contains(where: locationSpan.contains) {
+                return true
             }
         }
         let lower = slice.prefix(10).lowercased()

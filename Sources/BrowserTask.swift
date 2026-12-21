@@ -39,7 +39,8 @@ struct BrowserTask:Equatable {
         if let owner {text=owner}
         guard !text.contains(where:quotes.contains),
               !["输入","发给","写下","回复","发送","播放","搜索","点击","关闭","打开","粘贴","不要","别"].contains(where:text.contains) else {return false}
-        return owner != nil || pageNames.contains(text) || suffixes.contains(where:text.hasSuffix)
+        let browserContainers=["浏览器","默认浏览器","这个浏览器","当前浏览器","我的浏览器"]
+        return owner != nil || pageNames.contains(text) || browserContainers.contains(text) || suffixes.contains(where:text.hasSuffix)
     }
     private static func location(_ source:String)->String {
         let text=clean(source)
@@ -55,7 +56,7 @@ struct BrowserTask:Equatable {
     private static func browserRemainder(_ source:String,in browser:AppTarget)->String? {
         var text=clean(source)
         guard drop(&text,enter+["启动","切换到","切换至","切到","使用","通过","用","在"]) else {return nil}
-        _=drop(&text,["我的"])
+        _=drop(&text,["我的","这个","当前的","当前","该"])
         let names=(browser.aliases+["浏览器","默认浏览器"]).sorted{$0.count>$1.count}
         guard drop(&text,names) else {return nil}
         _=drop(&text,["浏览器"])

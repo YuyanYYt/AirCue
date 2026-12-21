@@ -1777,5 +1777,24 @@ private extension SkydiveParityTests {
         mem.clearSession()
         try check(!mem.isSessionActive && !mem.hasMemory && mem.contextLines().isEmpty,
                   "clearSession() wipes single-conversation memory 100% clean with zero long-term cross-session persistence")
+
+        // 10. Greeting + Incomplete Browser Location Prefix ("你好，帮我在这个浏览器里面。" -> "找一个画板") & Browser Determiner Routing
+        try check(SpokenPrefix.clean("你好，帮我在这个浏览器里面。") == "帮我在这个浏览器里面。" &&
+                  SpokenPrefix.clean("你好，帮我找一个画板") == "帮我找一个画板",
+                  "SpokenPrefix strips greeting before '找...' and before unfinished UI container location clauses")
+        try check(BrowserTask.pendingLocation("你好，帮我在这个浏览器里面。") &&
+                  BrowserTask.pendingLocation("在这个浏览器"),
+                  "BrowserTask.pendingLocation holds incomplete browser container clauses even with leading greeting")
+        let antiApp = AppTarget(id: "com.google.antigravity", name: "Antigravity", path: URL(fileURLWithPath: "/Applications/Antigravity.app"))
+        let chromeBrowser = AppTarget(id: "com.google.Chrome", name: "Google Chrome", path: URL(fileURLWithPath: "/Applications/Google Chrome.app"), defaultBrowser: true, handlesWeb: true)
+        var browserSpeech = SpeechCommands()
+        let firstClause = browserSpeech.accept("你好，帮我在这个浏览器里面。", apps: [antiApp, chromeBrowser])
+        try check(firstClause.isEmpty && browserSpeech.pending != nil && browserSpeech.holdsIncompleteVerbStub,
+                  "SpeechCommands holds '你好，帮我在这个浏览器里面。' instead of misfiring as standalone conversational chat")
+        let mergedClause = browserSpeech.accept("找一个画板", apps: [antiApp, chromeBrowser])
+        try check(mergedClause == ["帮我在这个浏览器里面找一个画板"],
+                  "Subsequent clause merges cleanly with held browser location prefix: got \(mergedClause)")
+        try check(BrowserTask.initialApp("帮我在这个浏览器里面找一个画板", from: antiApp, apps: [antiApp, chromeBrowser])?.id == "com.google.Chrome",
+                  "BrowserTask.initialApp resolves '在这个浏览器里面...' to browser instead of keeping previous non-browser app")
     }
 }
