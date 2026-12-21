@@ -248,6 +248,7 @@ final class VirtualInput: @unchecked Sendable {
     typealias Transport = @Sendable (HIDEventPayload) -> OSStatus
     typealias CGPoster = @Sendable (CGEvent) -> Bool
 
+    let isLiveHardware: Bool
     private let cgPoster: CGPoster
     private let transport: Transport
 
@@ -255,6 +256,7 @@ final class VirtualInput: @unchecked Sendable {
         cgPoster: CGPoster? = nil,
         transport: Transport? = nil
     ) {
+        self.isLiveHardware = (cgPoster == nil && transport == nil)
         self.cgPoster = cgPoster ?? { event in
             event.post(tap: .cghidEventTap)
             return true
@@ -478,12 +480,18 @@ struct InputExecutor {
         heldState.releaseAllHeld(using: virtualInput, origin: origin)
     }
 
+    private var shouldSyncHardwareCursor: Bool {
+        virtualInput.isLiveHardware && AXIsProcessTrusted()
+    }
+
     private func restore(_ original: CGPoint?, after target: CGPoint) {
-        guard isolated, !heldState.hasHeldMouseButton, let original, let current = CGEvent(source: nil)?.location,
+        guard shouldSyncHardwareCursor, isolated, !heldState.hasHeldMouseButton,
+              let original, let current = CGEvent(source: nil)?.location,
               hypot(current.x - target.x, current.y - target.y) <= 3.5,
               !CGEventSource.buttonState(.hidSystemState, button: .left),
               !CGEventSource.buttonState(.hidSystemState, button: .right) else { return }
         _ = CGWarpMouseCursorPosition(original)
+        _ = CGAssociateMouseAndMouseCursorPosition(1)
     }
 
     private func ready(
@@ -874,14 +882,18 @@ struct InputExecutor {
             let origin = currentCursor ?? CGEvent(source: nil)?.location
             let target = try resolveMoveTarget(a, in: frame.bounds, currentCursor: origin)
             try await performMove(from: origin, to: target, speed: a.speed, bounds: frame.bounds, frame: frame, moveIndicator: moveIndicator, onGlide: onGlide)
-            if !frame.limitedSharing, a.relative != true, AXIsProcessTrusted() {
-                _ = CGWarpMouseCursorPosition(target)
-                _ = CGAssociateMouseAndMouseCursorPosition(1)
-                if let hoverEv = CGEvent(mouseEventSource: self.origin, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
-                    hoverEv.flags = []
-                    hoverEv.post(tap: .cghidEventTap)
+            if !frame.limitedSharing, a.relative != true {
+                let saved = CGEvent(source: nil)?.location
+                if shouldSyncHardwareCursor {
+                    _ = CGWarpMouseCursorPosition(target)
+                    _ = CGAssociateMouseAndMouseCursorPosition(1)
                 }
-                try? await Task.sleep(for: .milliseconds(180))
+                defer { restore(saved, after: target) }
+                let (hoverEv, hoverPayload) = mouseEvent(.mouseMoved, target)
+                try post(hoverEv, payload: hoverPayload)
+                if virtualInput.isLiveHardware {
+                    try? await Task.sleep(for: .milliseconds(180))
+                }
             }
             return "已悬停指针到 (\(Int(target.x)), \(Int(target.y)))"
 
@@ -953,13 +965,15 @@ struct InputExecutor {
             guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
             let spec = Self.mouseTypes(for: buttonName)
             try await preflight(frame, at: clickPoint)
-            // Sync WindowServer hardware cursor to clickPoint and keep it resting on target after mouseUp
-            // (warping back to an old position 46ms later fires `mouseleave` and snaps hover/popover menus shut!).
-            let shouldSyncHardwareCursor = AXIsProcessTrusted()
+            let saved = CGEvent(source: nil)?.location
+            // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
+            // (which updates hardware cursor sprite WITHOUT posting `.mouseMoved`/`mouseleave`, preserving open popovers
+            // while never hijacking the user's system mouse under `privatePointer`).
             if shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
+            defer { restore(saved, after: clickPoint) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(48))
@@ -990,7 +1004,7 @@ struct InputExecutor {
                 if n < clicks { try await Task.sleep(for: .milliseconds(75)) }
             }
             try await pacing.waitQuietPeriod(.click)
-            return "系统点击，等待核对"
+            return isolated ? "系统点击并尝试还原指针，等待核对" : "系统点击，等待核对"
 
         case .mouseDown:
             guard let point else { throw DiveError("未找到按下坐标。") }
@@ -1063,10 +1077,12 @@ struct InputExecutor {
                 scrollDeltaY: Int32(dy),
                 scrollDeltaX: Int32(dx)
             )
-            if AXIsProcessTrusted() {
+            let saved = CGEvent(source: nil)?.location
+            if shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(target)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
+            defer { restore(saved, after: target) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(22))
@@ -1224,10 +1240,12 @@ struct InputExecutor {
                 }
             }
             let spec = Self.mouseTypes(for: buttonName)
-            if AXIsProcessTrusted() {
+            let saved = CGEvent(source: nil)?.location
+            if shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(point)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
+            defer { restore(saved, after: point) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(48))
@@ -1323,7 +1341,7 @@ struct InputExecutor {
                 scrollDeltaX: Int32(dx)
             )
             let saved = CGEvent(source: nil)?.location
-            if !isolated && AXIsProcessTrusted() {
+            if !isolated && shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(target)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
