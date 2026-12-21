@@ -25,7 +25,7 @@ enum SearchEvidence {
     }
     static func matchesPrompt(_ value:String) -> Bool {
         let label=value.lowercased().trimmingCharacters(in:.whitespacesAndNewlines.union(.punctuationCharacters))
-        return ["搜索","查找","搜一搜","检索","搜尋","尋找","搜索内容","搜索关键词","输入关键词","请输入关键词",
+        return ["搜索","查找","搜全网","搜一搜","搜一下","检索","搜尋","尋找","搜索内容","搜索关键词","输入关键词","请输入关键词",
                 "输入搜索词","输入关键字","请输入关键字","search","find","search here","enter keywords"].contains(label)
     }
     static func adjacent(_ input:CGRect,button:CGRect) -> Bool {

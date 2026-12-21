@@ -2672,20 +2672,28 @@ extension Session {
                let editor=await desktop.inspector.visualEditor(at:point,frame:frame,webPage:site != nil) {
                 let bind=Timeline.Anchor()
                 let fresh=try await observe(pid,id:id)
-                guard frame.sameWindow(fresh),
-                      let live=await desktop.inspector.visualEditor(at:point,frame:fresh,webPage:site != nil),
-                      editor.sameEditor(live) else {throw DiveError("目标输入框已离开原位置，未写入。")}
-                try guardCurrent(id)
-                measure("search.bind",bind,"已核对同一窗口中的单行编辑框",frame:fresh,target:live.frame.center,route:"vision+AX")
-                let outcome=try await runSearch(query,first:fresh,id:id,visual:live,page:site)
-                frame=outcome.frame
-                history.append(contentsOf:outcome.notes)
-                if outcome.typed || outcome.submitted {stale.dispatched(a);rejected=0}
-                if outcome.typed {latestInput=query.query;pendingQuery=nil}
-                if outcome.submitted {
-                    if let done=try await submittedQuery(query.query,in:frame) {return done}
-                } else if !outcome.typed {pendingQuery=nil}
-                continue
+                if frame.sameWindow(fresh),
+                   let live=await desktop.inspector.visualEditor(at:point,frame:fresh,webPage:site != nil),
+                   (editor.sameEditor(live) || editor.overlapsEditor(live)) {
+                    try guardCurrent(id)
+                    measure("search.bind",bind,"已核对同一窗口中的单行编辑框",frame:fresh,target:live.frame.center,route:"vision+AX")
+                    let outcome=try await runSearch(query,first:fresh,id:id,visual:live,page:site)
+                    frame=outcome.frame
+                    if outcome.typed || outcome.submitted {
+                        history.append(contentsOf:outcome.notes)
+                        stale.dispatched(a)
+                        rejected=0
+                        if outcome.typed {latestInput=query.query;pendingQuery=nil}
+                        if outcome.submitted {
+                            if let done=try await submittedQuery(query.query,in:frame) {return done}
+                        }
+                        continue
+                    }
+                    // If AX-driven runSearch could not focus/readBack the custom desktop/Electron search input
+                    // (e.g. rotating hot-search placeholder or custom input wrapper), do NOT swallow the model's
+                    // visual click at `point` — fall straight through to deliver the real click!
+                    pendingQuery=nil
+                }
             }
             let hasFocusedInputRole = ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(frame.ax.focusedRole)
             if hasFocusedInputRole { editorActivatedInRun = true }
@@ -2925,14 +2933,17 @@ extension Session {
                             let checkPoint: (Observation, Observation) -> Bool = { lhs, rhs in
                                 ordinal ? lhs.stableLinkPoint(point, comparedTo: rhs) : lhs.stableControlPoint(point, comparedTo: rhs)
                             }
-                            let hydratedEditable = (newHit?.isEditableInput == true) && frame.sameWindow(check)
+                            let hydratedEditable = (newHit?.isEditableInput == true || hit?.isEditableInput == true) && frame.sameWindow(check)
                             if visual,AXItem.controlHydrated(hit,newHit,at:point),
                                (hydratedEditable || checkPoint(frame,check)) {
                                 let third=try await observe(pid,id:id)
                                 let finalHit=await desktop.hit(point,in:third)
                                 try guardCurrent(id)
-                                if (hydratedEditable || (checkPoint(frame,third) && checkPoint(check,third))),
-                                   AXItem.sameHit(newHit,finalHit) || AXItem.sameHit(hit,finalHit) {
+                                let editableStable = hydratedEditable &&
+                                    ((finalHit?.isEditableInput == true && (newHit == nil || finalHit!.frame.close(to: newHit!.frame, tolerance: 6))) ||
+                                     AXItem.controlHydrated(newHit, finalHit, at: point))
+                                if (editableStable || (checkPoint(frame,third) && checkPoint(check,third))),
+                                   (editableStable || AXItem.sameHit(newHit,finalHit) || AXItem.sameHit(hit,finalHit)) {
                                     hit=finalHit ?? newHit ?? hit
                                     check=third
                                     proven=true
@@ -3855,7 +3866,9 @@ extension Session {
             if stage=="input.search.submit" || stage=="search.menu.verify" || changedField {throw error}
             try DesktopCapture.ensure(frame)
             frame=try await fresh(100)
-            notes.append(page != nil ? "只在网页内部重新定位搜索框，不能用浏览器查找、地址栏或快捷键。":"原生搜索框暂不可用，优先使用对应的搜索快捷键或 AX 控件，避开空白工具栏。")
+            notes.append(page != nil
+                ? "只在网页内部重新定位搜索框，不能用浏览器查找、地址栏或快捷键。"
+                : "未直接通过原生控件写入搜索框。请直接看画面用 click 点击应用内的搜索输入框内部或放大镜搜索入口获取焦点，再用 text 输入搜索词并按 RETURN。")
             return (frame,notes,false,false)
         }
     }

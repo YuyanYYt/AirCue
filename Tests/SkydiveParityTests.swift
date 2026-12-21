@@ -1616,8 +1616,14 @@ private extension SkydiveParityTests {
                   "WS Realtime fetched catalog preserves .realtime and sets both Main + Fallback independently")
 
         let searchBox = AXItem(id: 99, role: "AXTextField", label: "大家都在搜：奔跑吧", frame: CGRect(x: 500, y: 50, width: 280, height: 34), canPress: false)
-        try check(searchBox.isEditableInput && AXItem.controlHydrated(nil, searchBox, at: CGPoint(x: 512, y: 68)),
-                  "Lazy-hydrated AXTextField search box is recognized as editable hydrated control")
+        let rotatedSearchBox = AXItem(id: 99, role: "AXTextField", label: "破茧2", frame: CGRect(x: 500, y: 50, width: 280, height: 34), canPress: false)
+        let innerPlaceholder = AXItem(id: 100, role: "AXStaticText", label: "八仙", frame: CGRect(x: 508, y: 55, width: 120, height: 22), canPress: false)
+        try check(searchBox.isEditableInput &&
+                  AXItem.controlHydrated(nil, searchBox, at: CGPoint(x: 512, y: 68)) &&
+                  AXItem.controlHydrated(searchBox, rotatedSearchBox, at: CGPoint(x: 512, y: 68)) &&
+                  AXItem.controlHydrated(searchBox, innerPlaceholder, at: CGPoint(x: 512, y: 68)) &&
+                  SearchEvidence.matchesPrompt("搜全网"),
+                  "Desktop/Electron search box tolerates lazy hydration, rotating hot-search placeholders, and inner AXStaticText children")
         try check(ShortcutRequest.parse("退回去") == .menu(.back, exact: nil) &&
                   ShortcutRequest.parse("返回上个页面") == .menu(.back, exact: nil) &&
                   ShortcutRequest.parse("返回上一页") == .menu(.back, exact: nil),

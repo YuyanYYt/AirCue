@@ -817,12 +817,27 @@ struct InputExecutor {
             return second
         }
         let mismatch = TargetMoved.hitChanged(cause + " / " + AXItem.comparison(expected, second))
-        if AXItem.sameHit(first, second),
-           AXItem.controlHydrated(expected, second, at: point),
-           let second, second.isEditableInput {
+        let sameEditableRect: Bool = {
+            if AXItem.sameHit(first, second) { return true }
+            if let f = first, let s = second, f.isEditableInput, s.isEditableInput, f.frame.close(to: s.frame, tolerance: 6) {
+                return true
+            }
+            return false
+        }()
+        if let second, second.isEditableInput,
+           AXItem.controlHydrated(expected, second, at: point) {
+            if sameEditableRect {
+                try ready(frame, at: point)
+                await report?("hydrated.input " + cause)
+                return expected == nil ? nil : second
+            }
+            try await Task.sleep(for: .milliseconds(25))
             try ready(frame, at: point)
-            await report?("hydrated.input " + cause)
-            return second
+            let third = inspector.hitTest(pid: frame.pid, point: point)
+            if let third, third.isEditableInput, second.frame.close(to: third.frame, tolerance: 6) {
+                await report?("hydrated.input " + cause)
+                return expected == nil ? nil : third
+            }
         }
         guard let verifyLink, AXItem.sameHit(first, second),
               AXItem.controlHydrated(expected, second, at: point),

@@ -77,7 +77,12 @@ struct AXItem: Identifiable, Equatable, Sendable {
         if let old, let new, !old.windowControl, !new.windowControl,
            old.frame.insetBy(dx: -6, dy: -6).contains(point),
            new.frame.insetBy(dx: -6, dy: -6).contains(point) {
-            let compatible = old.label.isEmpty || new.label.isEmpty || old.label == new.label ||
+            let rotatingInputPlaceholder = old.isEditableInput && new.isEditableInput &&
+                old.frame.close(to: new.frame, tolerance: 6)
+            let innerInputChild = (old.isEditableInput && ["AXStaticText", "AXGroup", "AXImage"].contains(new.role) && old.frame.insetBy(dx: -4, dy: -4).contains(new.frame)) ||
+                (new.isEditableInput && ["AXStaticText", "AXGroup", "AXImage"].contains(old.role) && new.frame.insetBy(dx: -4, dy: -4).contains(old.frame))
+            let compatible = rotatingInputPlaceholder || innerInputChild ||
+                old.label.isEmpty || new.label.isEmpty || old.label == new.label ||
                 old.label.localizedCaseInsensitiveContains(new.label) || new.label.localizedCaseInsensitiveContains(old.label) ||
                 !old.frame.close(to: new.frame, tolerance: 6)
             if compatible { return true }
@@ -734,20 +739,29 @@ extension AXInspector {
     // infer editability from the image or include its text in the identity.
     private func editor(_ frame:Observation,at point:CGPoint,webPage:Bool=false) -> Matched? {
         guard !frame.ax.secure,frame.bounds.contains(point) else {return nil}
+        let allowWebRoles = webPage || frame.ax.focusedRole == "AXWebArea"
         // A direct hit can expose an editor nested far below the traversal
-        // budget. Require it to belong to the active window at this point.
+        // budget, or hit an inner placeholder AXStaticText / AXGroup inside the input box.
         if let window=focusedWindow(pid:frame.pid),
-           let direct=control(at:point,pid:frame.pid,window:window),
-           let node=readNode(direct.element),let rect=node.frame,frame.bounds.contains(rect.center),
-           !node.secure,!node.hidden,node.enabled,SearchEvidence.editorContains(point,rect:rect),
-           SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:webPage),
-           let matched=address(direct.element,node:node,window:window,visuallySelected:true),
-           let active=focusedWindow(pid:frame.pid),CFEqual(active,window) {return matched}
+           let direct=control(at:point,pid:frame.pid,window:window) {
+            var current: AXUIElement? = direct.element
+            for _ in 0..<4 {
+                guard let elem = current else { break }
+                if let node=readNode(elem),let rect=node.frame,frame.bounds.contains(rect.center),
+                   !node.secure,!node.hidden,node.enabled,SearchEvidence.editorContains(point,rect:rect),
+                   SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:allowWebRoles),
+                   let matched=address(elem,node:node,window:window,visuallySelected:true),
+                   let active=focusedWindow(pid:frame.pid),CFEqual(active,window) {
+                    return matched
+                }
+                current = parent(of: elem, pid: frame.pid)
+            }
+        }
         var candidates=[Matched]()
-        walk(frame.pid,bounds:frame.bounds,budget:180) { e,node,window in
+        walk(frame.pid,bounds:frame.bounds,budget:360) { e,node,window in
             guard let rect=node.frame,frame.bounds.contains(rect.center),node.enabled,
                   SearchEvidence.editorContains(point,rect:rect),
-                  SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:webPage),
+                  SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:allowWebRoles),
                   let match=address(e,node:node,window:window,visuallySelected:true) else {return false}
             candidates.append(match)
             return candidates.count>1
@@ -755,7 +769,13 @@ extension AXInspector {
         guard candidates.count==1,let candidate=candidates.first,
               let current=focusedWindow(pid:frame.pid),CFEqual(candidate.window,current) else {return nil}
         if let hit=control(at:point,pid:frame.pid,window:current),
-           !CFEqual(hit.element,candidate.object),!Self.inputRoles.contains(hit.item.role) {return nil}
+           !CFEqual(hit.element,candidate.object),!Self.inputRoles.contains(hit.item.role) {
+            let isInnerPlaceholderOrIcon = ["AXStaticText","AXGroup","AXImage"].contains(hit.item.role) &&
+                candidate.address.frame.insetBy(dx: -4, dy: -4).contains(hit.item.frame)
+            if !isInnerPlaceholderOrIcon && hit.item.role != "AXWebArea" {
+                return nil
+            }
+        }
         return candidate
     }
     func visualEditor(at point:CGPoint,frame:Observation,webPage:Bool=false) async -> AddressedControl? {
