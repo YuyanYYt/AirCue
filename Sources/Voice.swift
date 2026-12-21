@@ -543,12 +543,23 @@ final class VoiceInput:ObservableObject {
                 case .ark:
                     transport = try ArkSpeech(key: key)
                 case .custom:
+                    let customModel = prefs.effectiveCustomSpeechModel
                     switch prefs.customSpeechProtocol {
                     case .openaiAudio:
-                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: prefs.effectiveCustomSpeechModel)
+                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: customModel)
                     case .realtimeWS:
-                        let override = prefs.customSpeechRealtimeURL.trimmed.isEmpty ? nil : prefs.customSpeechRealtimeURL.trimmed
-                        transport = try CustomRealtimeWSSpeech(baseURL: account, key: key, model: prefs.effectiveCustomSpeechModel, overrideURL: override)
+                        let lowerURL = account.lowercased()
+                        let lowerModel = customModel.lowercased()
+                        if lowerURL.contains("volces.com") && lowerURL.contains("/plan/") {
+                            transport = try ArkSpeech(key: key)
+                        } else if lowerModel == SpeechSource.qwen.rawValue {
+                            transport = try BailianSpeech(endpoint: account, key: key, model: .qwen)
+                        } else if lowerModel == SpeechSource.fun.rawValue {
+                            transport = try BailianSpeech(endpoint: account, key: key, model: .fun)
+                        } else {
+                            let override = prefs.customSpeechRealtimeURL.trimmed.isEmpty ? nil : prefs.customSpeechRealtimeURL.trimmed
+                            transport = try CustomRealtimeWSSpeech(baseURL: account, key: key, model: customModel, overrideURL: override)
+                        }
                     case .webrtcRealtime:
                         throw DiveError("自定义 WebRTC 实时语音由 WebRTC 协调器直接接管。")
                     }

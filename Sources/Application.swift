@@ -1135,41 +1135,53 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         try? await Task.sleep(for: .milliseconds(80))
         snapshot(MenuPopoverView(state: state), size: NSSize(width: 400, height: 504), name: "01_console.png")
 
-        let vmBrain = ModelConfigViewModel()
-        vmBrain.loadIfNeeded(from: state)
-        vmBrain.channelTab = .brain
-        // Ensure a Chat/Responses preset is shown for full Tool/JSON + Thinking inspection
-        if vmBrain.form.activeProvider.apiProtocol.isRealtimeProtocol {
-            if let bailian = vmBrain.form.providers.first(where: { !$0.apiProtocol.isRealtimeProtocol }) {
-                vmBrain.form.activeProviderID = bailian.id
-            }
-        }
-        vmBrain.form.activeProvider.model = "qwen4-max"
-        vmBrain.form.activeProvider.useToolCalls = true
-        vmBrain.form.activeProvider.thinking = .high
+        let vmOutOfBox = ModelConfigViewModel()
+        vmOutOfBox.form = Preferences()
+        vmOutOfBox.channelTab = .brain
         snapshot(
             ZStack {
                 FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
-                ModelConfigView(state: state, viewModel: vmBrain)
-            }.frame(width: 400, height: 760),
-            size: NSSize(width: 400, height: 760),
-            name: "02_brain_full.png"
+                ModelConfigView(state: state, viewModel: vmOutOfBox)
+            }.frame(width: 400, height: 640),
+            size: NSSize(width: 400, height: 640),
+            name: "02_brain_out_of_box.png"
+        )
+
+        let vmDualRTC = ModelConfigViewModel()
+        vmDualRTC.form = Preferences()
+        vmDualRTC.channelTab = .brain
+        vmDualRTC.form.activeProvider.baseURL = "https://api.example.com/v1"
+        vmDualRTC.form.activeProvider.apiProtocol = .webrtc
+        vmDualRTC.discoveredModels = [
+            DiscoveredModel(id: "omni-realtime-main", capability: .realtime),
+            DiscoveredModel(id: "vision-pro-grounding", capability: .vision),
+            DiscoveredModel(id: "vision-fast-lite", capability: .vision)
+        ]
+        vmDualRTC.catalogStatus = "共获取 3 个模型（3 个多模态视觉模型）"
+        vmDualRTC.setDiscoveredAsMainModel(vmDualRTC.discoveredModels[0])
+        vmDualRTC.setDiscoveredAsFallbackModel(vmDualRTC.discoveredModels[1])
+        vmDualRTC.form.activeProvider.thinking = .high
+        snapshot(
+            ZStack {
+                FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
+                ModelConfigView(state: state, viewModel: vmDualRTC)
+            }.frame(width: 400, height: 860),
+            size: NSSize(width: 400, height: 860),
+            name: "03_webrtc_dual_catalog.png"
         )
 
         let vmCustomSpeech = ModelConfigViewModel()
-        vmCustomSpeech.loadIfNeeded(from: state)
+        vmCustomSpeech.form = Preferences()
         vmCustomSpeech.channelTab = .speech
         vmCustomSpeech.voiceChoice = .customSpeech
         vmCustomSpeech.form.customSpeechProtocol = .openaiAudio
-        vmCustomSpeech.form.customSpeechEndpoint = "https://api.openai.com/v1"
-        vmCustomSpeech.form.customSpeechModel = "gpt-4o-mini-transcribe"
         snapshot(
             ZStack {
                 FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
                 ModelConfigView(state: state, viewModel: vmCustomSpeech)
-            }.frame(width: 400, height: 504),
-            size: NSSize(width: 400, height: 504),
-            name: "03_custom_speech.png"
+            }.frame(width: 400, height: 520),
+            size: NSSize(width: 400, height: 520),
+            name: "04_custom_speech.png"
         )
 
         logTest("UI-PREVIEWS SAVED: \(dir.path)")

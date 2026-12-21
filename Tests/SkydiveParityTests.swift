@@ -324,7 +324,10 @@ private extension SkydiveParityTests {
         // 2. ActionPlanner default planStreaming extension works for legacy ActionPlanner
         let stub = LegacyActionPlannerStub()
         let frame = try Practice().render()
-        let provider = try Provider(Preferences(), token: key)
+        var stubPrefs = Preferences()
+        stubPrefs.activeProvider.baseURL = "https://api.example.com/v1"
+        stubPrefs.activeProvider.model = "vision-model"
+        let provider = try Provider(stubPrefs, token: key)
         var emitted = [PlannerStreamEvent]()
         let stubCmds = try await stub.planStreaming(provider: provider, goal: "demo", frame: frame, history: [], apps: []) { ev in
             emitted.append(ev)
@@ -1182,6 +1185,8 @@ private extension SkydiveParityTests {
         // 4. Multi-frame visual self-correction request payload & Skydive mini-capsule compact sizing
         let client = ModelClient()
         var multiPrefs = Preferences()
+        multiPrefs.activeProvider.baseURL = "https://api.example.com/v1"
+        multiPrefs.activeProvider.model = "vision-model"
         multiPrefs.activeProvider.useToolCalls = true
         let req = try client.request(
             provider: Provider(multiPrefs, token: key),
@@ -1479,10 +1484,17 @@ private extension SkydiveParityTests {
 
         // 2. Explicit Output Mode (Tool Call vs JSON Mode) & Thinking Level / Capability Detection
         var chatPrefs = Preferences()
-        chatPrefs.activeProviderID = "bailian"
-        chatPrefs.activeProvider.apiProtocol = .chat
-        chatPrefs.activeProvider.model = "qwen4-max"
-        chatPrefs.activeProvider.useToolCalls = false
+        chatPrefs.activeProvider = ProviderPreset(
+            id: "custom-chat",
+            name: "Custom Chat",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .chat,
+            model: "qwen4-max",
+            useToolCalls: false,
+            thinking: .off,
+            builtIn: false,
+            capabilities: ProviderCapabilities(thinkingParameterStyle: .enableThinking)
+        )
         try check(chatPrefs.effectiveOutputMode == .jsonObject, "useToolCalls=false reports .jsonObject output mode")
         let jsonReq = try ModelClient().request(provider: Provider(chatPrefs, token: key), input: "测试", image: nil)
         let jsonBody = try JSONSerialization.jsonObject(with: jsonReq.httpBody!) as? [String: Any]
@@ -1494,8 +1506,8 @@ private extension SkydiveParityTests {
         chatPrefs.activeProvider.capabilities.thinkingParameterStyle = .enableThinking
         try check(chatPrefs.effectiveOutputMode == .toolCall, "useToolCalls=true reports .toolCall output mode")
         let thinkSupport = DiscoveredModel.thinkingSupport(for: chatPrefs.activeProvider)
-        try check(thinkSupport.supported && thinkSupport.parameterBadge.contains("百炼"),
-                  "Bailian qwen4-max reports thinking supported with Bailian parameter badge: \(thinkSupport)")
+        try check(thinkSupport.supported && thinkSupport.parameterBadge.contains("enable_thinking"),
+                  "enableThinking style reports thinking supported with vendor-neutral parameter badge: \(thinkSupport)")
         let toolThinkReq = try ModelClient().request(provider: Provider(chatPrefs, token: key), input: "测试", image: nil)
         let toolThinkBody = try JSONSerialization.jsonObject(with: toolThinkReq.httpBody!) as? [String: Any]
         try check(toolThinkBody?["tools"] != nil &&
@@ -1504,8 +1516,17 @@ private extension SkydiveParityTests {
                   "High thinking level attaches enable_thinking=true and reasoning_effort=high")
 
         var pureRTCPrefs = Preferences()
-        pureRTCPrefs.activeProviderID = "bailian-webrtc"
-        pureRTCPrefs.activeProvider.fallbackModel = ""
+        pureRTCPrefs.activeProvider = ProviderPreset(
+            id: "custom-pure-rtc",
+            name: "Custom Pure RTC",
+            baseURL: "https://api.example.com/v1",
+            apiProtocol: .webrtc,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
         let pureRTCThink = DiscoveredModel.thinkingSupport(for: pureRTCPrefs.activeProvider)
         try check(!pureRTCThink.supported, "Pure Realtime without HTTP grounding model accurately reports thinking unsupported")
 
@@ -1558,5 +1579,48 @@ private extension SkydiveParityTests {
         )
         try check(fb.changed && fb.evidence == .title && fb.samples == 1 && sleptTotal == 165,
                   "ActionFeedback exits early at 165ms on title change after click settle instead of full 260+260ms: \(fb.route), slept=\(sleptTotal)")
+
+        // 5. Pure Commercial/Open-Source Zero-Preset Defaults, Dual WebRTC/WS Catalog Slot Selection, Lazy Search Input Hydration & Idempotent Back Routing
+        let fresh = Preferences()
+        try check(fresh.providers.count == 1 &&
+                  !fresh.providers[0].builtIn &&
+                  fresh.activeEndpoint.isEmpty &&
+                  fresh.model.isEmpty &&
+                  fresh.fallbackModel.isEmpty &&
+                  fresh.recognition == .system &&
+                  fresh.bailianSpeechEndpoint.isEmpty &&
+                  fresh.speechModel.isEmpty &&
+                  fresh.customSpeechEndpoint.isEmpty &&
+                  fresh.customSpeechModel.isEmpty &&
+                  VoiceChannelChoice.allCases == [.macSystem, .customSpeech],
+                  "Out-of-the-box Preferences and VoiceChannelChoice contain zero vendor presets")
+
+        let dualVM = ModelConfigViewModel()
+        dualVM.form = Preferences()
+        dualVM.form.activeProvider.baseURL = "https://api.example.com/v1"
+        dualVM.form.activeProvider.apiProtocol = .webrtc
+        dualVM.setDiscoveredAsMainModel(DiscoveredModel(id: "omni-realtime-main", capability: .realtime))
+        dualVM.setDiscoveredAsFallbackModel(DiscoveredModel(id: "vision-pro-grounding", capability: .vision))
+        try check(dualVM.form.activeProvider.apiProtocol == .webrtc &&
+                  dualVM.form.activeProvider.model == "omni-realtime-main" &&
+                  dualVM.form.activeProvider.fallbackModel == "vision-pro-grounding" &&
+                  dualVM.form.effectiveGroundingModel == "vision-pro-grounding",
+                  "WebRTC fetched catalog supports independent simultaneous Main + Grounding selection")
+
+        dualVM.form.activeProvider.apiProtocol = .realtime
+        dualVM.setDiscoveredAsMainModel(DiscoveredModel(id: "ws-realtime-main", capability: .realtime))
+        dualVM.setDiscoveredAsFallbackModel(DiscoveredModel(id: "ws-vision-fallback", capability: .vision))
+        try check(dualVM.form.activeProvider.apiProtocol == .realtime &&
+                  dualVM.form.activeProvider.model == "ws-realtime-main" &&
+                  dualVM.form.activeProvider.fallbackModel == "ws-vision-fallback",
+                  "WS Realtime fetched catalog preserves .realtime and sets both Main + Fallback independently")
+
+        let searchBox = AXItem(id: 99, role: "AXTextField", label: "大家都在搜：奔跑吧", frame: CGRect(x: 500, y: 50, width: 280, height: 34), canPress: false)
+        try check(searchBox.isEditableInput && AXItem.controlHydrated(nil, searchBox, at: CGPoint(x: 512, y: 68)),
+                  "Lazy-hydrated AXTextField search box is recognized as editable hydrated control")
+        try check(ShortcutRequest.parse("退回去") == .menu(.back, exact: nil) &&
+                  ShortcutRequest.parse("返回上个页面") == .menu(.back, exact: nil) &&
+                  ShortcutRequest.parse("返回上一页") == .menu(.back, exact: nil),
+                  "Spoken back phrases route to idempotent .back / closeTab fallback")
     }
 }

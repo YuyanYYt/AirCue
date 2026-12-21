@@ -9,8 +9,8 @@ enum CustomSpeechProtocol: String, Codable, CaseIterable, Identifiable, Sendable
 
     var title: String {
         switch self {
-        case .openaiAudio: return "OpenAI 转写"
-        case .webrtcRealtime: return "WebRTC 实时"
+        case .openaiAudio: return "HTTP 语音转写"
+        case .webrtcRealtime: return "WebRTC 实时流"
         case .realtimeWS: return "WS 实时流"
         }
     }
@@ -18,20 +18,16 @@ enum CustomSpeechProtocol: String, Codable, CaseIterable, Identifiable, Sendable
     var detailGuide: String {
         switch self {
         case .openaiAudio:
-            return "兼容任意 OpenAI /v1/audio/transcriptions 接口（Whisper、gpt-4o-mini-transcribe、Groq、SiliconFlow、本地 vLLM 等），内置智能断句边说边执行。"
+            return "兼容标准 /v1/audio/transcriptions 语音转写接口（云端或本地开源服务均可），内置智能静音断句边说边执行。"
         case .webrtcRealtime:
-            return "连接自定义 WebRTC Realtime 服务（支持 OpenAI /realtime/calls 与百炼 /api/v1/webrtc/realtime 或自定义信令地址）。"
+            return "标准 WebRTC Realtime 全双工音频信令协议（可自定义信令直连地址）。"
         case .realtimeWS:
-            return "连接自定义 WebSocket Realtime 语音流（兼容 OpenAI 与百炼 /realtime 事件协议，支持流式增量分句）。"
+            return "标准 WebSocket 实时流式语音协议，支持增量分句与实时打断。"
         }
     }
 
     var defaultModelPlaceholder: String {
-        switch self {
-        case .openaiAudio: return "gpt-4o-mini-transcribe / whisper-1"
-        case .webrtcRealtime: return "gpt-4o-realtime-preview / qwen3.8-omni-flash-realtime"
-        case .realtimeWS: return "gpt-4o-mini-realtime-preview / qwen3.8-omni-flash-realtime"
-        }
+        "手动输入模型 ID 或点击右侧「获取」导入"
     }
 }
 
@@ -74,9 +70,9 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
     }
 
     init(baseURL: String, key: String, model: String) throws {
-        let cleanModel = model.trimmed.isEmpty ? "whisper-1" : model.trimmed
-        guard cleanModel.count <= 180, cleanModel == cleanModel.redacted else {
-            throw DiveError("自定义语音模型名称无效。")
+        let cleanModel = model.trimmed
+        guard !cleanModel.isEmpty, cleanModel.count <= 180, cleanModel == cleanModel.redacted else {
+            throw DiveError("请先在语音通道中手动填写或导入语音模型名称。")
         }
         let cleanKey = key.trimmed
         if !Endpoint.isLocal(baseURL) && cleanKey.isEmpty {
@@ -363,7 +359,10 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
     var status: Int { (socket.response as? HTTPURLResponse)?.statusCode ?? 0 }
 
     init(baseURL: String, key: String, model: String, overrideURL: String? = nil) throws {
-        let cleanModel = model.trimmed.isEmpty ? "qwen3.8-omni-flash-realtime" : model.trimmed
+        let cleanModel = model.trimmed
+        guard !cleanModel.isEmpty else {
+            throw DiveError("请先在语音通道中手动填写或导入实时语音模型名称。")
+        }
         let url = try Endpoint.realtimeURL(baseURL: baseURL, model: cleanModel, override: overrideURL)
         let cleanKey = key.trimmed
         if !Endpoint.isLocal(baseURL) && cleanKey.isEmpty {

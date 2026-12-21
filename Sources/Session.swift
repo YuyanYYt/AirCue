@@ -1740,6 +1740,21 @@ extension Session {
             let frame=try await observe(pid,id:id)
             try guardCurrent(id)
             phase = .checking
+            let isBackRequest: Bool = {
+                if case .menu(let intent, _) = request { return intent == .back }
+                return false
+            }()
+            let browserApp = target ?? apps.first(where: { $0.id == frame.bundle })
+            // Idempotent Browser Back: if the current page opened in a new tab with no Back history
+            // (so Back menu item is disabled), closing the newly spawned tab (when >=2 tabs exist) returns cleanly to the previous page!
+            if isBackRequest, let browserApp, browserApp.webCapable, !strictForRun {
+                let backBinding = await desktop.inspector.menuBinding(pid: pid, for: .back)
+                let openTabs = await desktop.inspector.tabCount(pid, in: frame.effectiveWindowBounds) ?? 0
+                if backBinding == .disabled, openTabs >= 2 {
+                    measure("nav.back.closetab", start, "当前新标签页无后退历史，自动关闭新开标签页幂等回归原页面", frame: frame, route: "idempotent.closeTab")
+                    return try await closeRequested(CloseCommand(intent: .closeTab, target: browserApp, named: false), id: id)
+                }
+            }
             let plan=try await request.resolveKeys(in:frame,inspector:desktop.inspector)
             try guardCurrent(id)
             if strictForRun {
@@ -1761,7 +1776,17 @@ extension Session {
             let chordLabel=plan.keys.joined(separator:"+")
             measure("input.key",start,"已派发 \(chordLabel) · \(plan.description)",frame:frame,route:plan.route)
             log("快捷键 \(chordLabel)",detail:"\(frame.name) · \(plan.description)",icon:"command")
-            try await Task.sleep(for:.milliseconds(180))
+            try await Task.sleep(for:.milliseconds(220))
+            if isBackRequest, let browserApp, browserApp.webCapable, !strictForRun {
+                let afterBack = try await observe(pid, id: id)
+                let noNavigation = afterBack.ax.windowTitle == frame.ax.windowTitle &&
+                    Core.change(frame.picture.sample, afterBack.picture.sample) < 0.004
+                let openTabs = await desktop.inspector.tabCount(pid, in: afterBack.effectiveWindowBounds) ?? 0
+                if noNavigation && openTabs >= 2 {
+                    measure("nav.back.closetab", start, "后退未发生跳转（新开标签页），自动关闭当前标签页幂等回到原页", frame: afterBack, route: "idempotent.closeTab")
+                    return try await closeRequested(CloseCommand(intent: .closeTab, target: browserApp, named: false), id: id)
+                }
+            }
             return "已向 \(frame.name) 发送 \(chordLabel)（\(plan.description)）。"
         }
     }
@@ -2147,6 +2172,7 @@ extension Session {
         var baseProvider:Provider?
         var escalated=false
         var unverifiedTypedCommand=false
+        var editorActivatedInRun=false
         var pendingStepActions=[Action]()
         var previousStepJPEG:Data?=nil
         var stale=TargetRefreshBudget()
@@ -2661,6 +2687,34 @@ extension Session {
                 } else if !outcome.typed {pendingQuery=nil}
                 continue
             }
+            let hasFocusedInputRole = ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(frame.ax.focusedRole)
+            if hasFocusedInputRole { editorActivatedInRun = true }
+            if a.kind == .text, !practiceMode, !strictForRun, !editorActivatedInRun, !hasFocusedInputRole {
+                let candidateInputs = frame.ax.items.filter { item in
+                    !item.windowControl && item.isEditableInput &&
+                    SearchEvidence.eligibleEditor(role: item.role, label: item.label, identifier: "", rect: item.frame, webPage: true)
+                }
+                if candidateInputs.count == 1, let soleInput = candidateInputs.first {
+                    let focusPt = soleInput.frame.center
+                    let focusExec = makeExecutor()
+                    let focusAct = Action(kind: .click, x: UnitPoint(focusPt, in: frame.bounds).x, y: UnitPoint(focusPt, in: frame.bounds).y, count: 1, button: "left")
+                    if (try? await focusExec.perform(focusAct, frame: frame, hit: soleInput, preferAX: false, currentCursor: cursorPosition)) != nil {
+                        editorActivatedInRun = true
+                        measure("input.autofocus", .init(), "输入前自动点击唯一搜索框获取焦点", frame: frame, target: focusPt, route: "autofocus.single")
+                        try? await Task.sleep(for: .milliseconds(95))
+                        frame = try await observe(pid, id: id)
+                    }
+                }
+                if !editorActivatedInRun && !["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(frame.ax.focusedRole) {
+                    rejected += 1
+                    guard rejected <= 2 else { throw DiveError("未聚焦任何输入框，未执行盲输。") }
+                    measure("input.skipped", .init(), "当前未聚焦输入框，拦截无焦点输入", frame: frame)
+                    if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
+                    history.append("当前没有聚焦任何输入框（焦点仍在 \(frame.ax.focusedRole.isEmpty ? "窗口背景" : frame.ax.focusedRole)，刚才的文字未输入）！必须先用 click 准确点击搜索框或输入框内部获取光标焦点，下一轮再发送 text。")
+                    frame = try await observe(pid, id: id)
+                    continue
+                }
+            }
             if policy.uselessRepeat(a,in:frame) {
                 measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
                 rejected+=1
@@ -2856,7 +2910,8 @@ extension Session {
                         if review {throw DiveError("等待确认时目标画面发生变化，确认已失效。")}
                         guard stale.retry() else {throw DiveError("连续三次未能核实目标位置，未操作。")}
                         frame=check
-                        history.append("执行前目标变化，本次未执行。按新画面重新定位，优先选稳定的文字或控件，避开动态预览。")
+                        if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
+                        history.append("执行前目标变化，刚才的动作未执行（尚未点击输入框或按钮）。请按新画面重新定位并先完成点击。")
                         log("画面已变化，重新观察",icon:"arrow.clockwise",ms:elapsed)
                         continue
                     }
@@ -2870,25 +2925,26 @@ extension Session {
                             let checkPoint: (Observation, Observation) -> Bool = { lhs, rhs in
                                 ordinal ? lhs.stableLinkPoint(point, comparedTo: rhs) : lhs.stableControlPoint(point, comparedTo: rhs)
                             }
+                            let hydratedEditable = (newHit?.isEditableInput == true) && frame.sameWindow(check)
                             if visual,AXItem.controlHydrated(hit,newHit,at:point),
-                               checkPoint(frame,check) {
+                               (hydratedEditable || checkPoint(frame,check)) {
                                 let third=try await observe(pid,id:id)
                                 let finalHit=await desktop.hit(point,in:third)
                                 try guardCurrent(id)
-                                if checkPoint(frame,third),
-                                   checkPoint(check,third),
+                                if (hydratedEditable || (checkPoint(frame,third) && checkPoint(check,third))),
                                    AXItem.sameHit(newHit,finalHit) || AXItem.sameHit(hit,finalHit) {
                                     hit=finalHit ?? newHit ?? hit
                                     check=third
                                     proven=true
-                                    measure("target.recheck",mark,"三帧落点一致，按可见位置操作",frame:check,target:point,route:"pixel "+cause)
+                                    measure("target.recheck",mark,hydratedEditable ? "输入框已懒加载就绪，直接点击聚焦" : "三帧落点一致，按可见位置操作",frame:check,target:point,route:(hydratedEditable ? "hydrated.input " : "pixel ")+cause)
                                 }
                             }
                             if !proven {
                                 measure("target.refresh",mark,"目标控件变动，重新观察，尚未点击",frame:check,target:point,route:cause)
                                 guard !review,stale.retry() else {throw TargetMoved.beforeDispatch}
                                 frame=check
-                                history.append("控件变化，动作未派发。请按新画面重新定位。")
+                                if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
+                                history.append("控件变化，刚才的点击尚未派发。请按新画面重新点击目标控件。")
                                 continue
                             }
                         }
@@ -3005,7 +3061,8 @@ extension Session {
                     guard !review,stale.retry() else {throw moved}
                     policy=previousPolicy
                     frame=try await observe(pid,id:id)
-                    history.append("控件重新布局，刚才并未点击。请重新定位。")
+                    if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
+                    history.append("控件重新布局，刚才并未点击（输入框尚未获得焦点）。请重新用 click 点击目标位置。")
                     continue
                 } catch {
                     if id==attempt {
@@ -3023,6 +3080,10 @@ extension Session {
                     from:point,to:a.to?.global(in:frame.bounds) ?? point,route:practiceMode ? "practice" :
                         (feedback.hasPrefix("已调用控件") ? "AXPress":feedback.hasPrefix("已定位输入框") ? "AXFocus":(prefs.privatePointer && point != nil ? "system.restore":"system")))
             stale.dispatched(a)
+            if [.click, .clickElement, .search].contains(a.kind) ||
+               (a.kind == .key && a.keys?.contains(where: { ["L", "F", "K", "P", "SPACE", "TAB"].contains($0) }) == true) {
+                editorActivatedInRun = true
+            }
             if a.effect {rejected=0}
             if a.kind == .text {
                 unverifiedTypedCommand = !(a.text.map { goal.contains($0) } ?? false)
@@ -3074,6 +3135,21 @@ extension Session {
             }
             if !changed {
                 pendingStepActions.removeAll()
+            }
+            if !changed, !practiceMode, !strictForRun,
+               a.kind == .key, a.keys == ["CMD", "["],
+               (currentTarget?.webCapable == true || apps.first(where: { $0.id == frame.bundle })?.webCapable == true) {
+                let openTabs = await desktop.inspector.tabCount(pid, in: frame.effectiveWindowBounds) ?? 0
+                if openTabs >= 2,
+                   case .shortcut(let closeKeys) = await desktop.inspector.menuBinding(pid: pid, for: .closeTab),
+                   let win = DesktopCapture.window(for: pid) {
+                    try? await makeExecutor().menuShortcut(closeKeys, pid: pid, window: win)
+                    desktop.markActionCompleted()
+                    try? await Task.sleep(for: .milliseconds(220))
+                    frame = try await observe(pid, id: id)
+                    history.append("检测到当前页面为新打开标签页（无后退历史），已自动关闭该新标签页并幂等回归原标签页。")
+                    measure("nav.back.closetab", verifyStart, "新标签页无法后退，已自动关闭该标签回归原页面", frame: frame, route: "idempotent.closeTab")
+                }
             }
             if a.kind == .wait && !changed {
                 history.append("已等待过且画面已加载静止，禁止再次返回 wait；请直接在当前画面点击可见目标，若画面确实无匹配项或被拦截请立即返回 ask。")

@@ -21,6 +21,9 @@ struct AXItem: Identifiable, Equatable, Sendable {
         self.frame = frame
         self.canPress = canPress
     }
+    var isEditableInput: Bool {
+        ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(role)
+    }
     /// Web containers often rebuild the backing AX element on focus/hover.
     /// Never reuse that stale reference. This comparison is only for a fresh
     /// hit at the same location and in an already validated foreground window.

@@ -97,9 +97,9 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
         var id: String { rawValue }
         var shortLabel: String {
             switch self {
-            case .reasoningEffort: return "OpenAI Effort"
-            case .enableThinking: return "百炼 Thinking"
-            case .thinkingObject: return "火山 Thinking"
+            case .reasoningEffort: return "reasoning_effort"
+            case .enableThinking: return "enable_thinking"
+            case .thinkingObject: return "thinking.type"
             case .none: return "不传思考字段"
             }
         }
@@ -223,38 +223,17 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
 
     static var defaults: [ProviderPreset] {
         [
-            ProviderPreset(id: "bailian-webrtc", name: "阿里云百炼 · WebRTC",
-                           baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                           apiProtocol: .webrtc, model: "qwen3.8-omni-flash-realtime", fallbackModel: "qwen3.5-omni-plus",
-                           useToolCalls: true, thinking: .off, builtIn: true),
-            ProviderPreset(id: "bailian-realtime", name: "阿里云百炼 · WS 实时流",
-                           baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                           apiProtocol: .realtime, model: "qwen3.8-omni-flash-realtime", fallbackModel: "qwen3.5-omni-plus",
-                           useToolCalls: true, thinking: .off, builtIn: true),
-            ProviderPreset(id: "bailian", name: "阿里云百炼",
-                           baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                           apiProtocol: .chat, model: "qwen4-35b-a3b", fallbackModel: "qwen4-max",
-                           useToolCalls: false, thinking: .off, builtIn: true),
-            ProviderPreset(id: "volc-ark", name: "火山方舟",
-                           baseURL: "https://ark.cn-beijing.volces.com/api/v3",
-                           apiProtocol: .responses, model: "", fallbackModel: "",
-                           useToolCalls: false, thinking: .off, builtIn: true),
-            ProviderPreset(id: "volc-plan", name: "火山 Agent Plan",
-                           baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
-                           apiProtocol: .chat, model: "doubao-seed-2.1-lite", fallbackModel: "",
-                           useToolCalls: true, thinking: .off, builtIn: true),
-            ProviderPreset(id: "openai", name: "OpenAI",
-                           baseURL: "https://api.openai.com/v1",
-                           apiProtocol: .responses, model: "", fallbackModel: "",
-                           useToolCalls: true, thinking: .providerDefault, builtIn: true),
-            ProviderPreset(id: "openrouter", name: "OpenRouter",
-                           baseURL: "https://openrouter.ai/api/v1",
-                           apiProtocol: .chat, model: "", fallbackModel: "",
-                           useToolCalls: false, thinking: .providerDefault, builtIn: true),
-            ProviderPreset(id: "local-ollama", name: "本地模型 (Ollama / vLLM)",
-                           baseURL: "http://127.0.0.1:11434/v1",
-                           apiProtocol: .chat, model: "", fallbackModel: "",
-                           useToolCalls: false, thinking: .providerDefault, builtIn: true),
+            ProviderPreset(
+                id: "manual-default",
+                name: "自定义模型接口",
+                baseURL: "",
+                apiProtocol: .chat,
+                model: "",
+                fallbackModel: "",
+                useToolCalls: true,
+                thinking: .off,
+                builtIn: false
+            )
         ]
     }
 }
@@ -437,11 +416,11 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
 
 struct Preferences: Codable, Equatable, Sendable {
     var providers: [ProviderPreset] = ProviderPreset.defaults
-    var activeProviderID: String = "bailian"
+    var activeProviderID: String = "manual-default"
     var pace: Pace = .balanced
     var recognition: SpeechSource = .system
-    /// Dedicated speech workspace endpoint for Bailian ASR (defaults to Bailian provider endpoint if blank).
-    var bailianSpeechEndpoint: String = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    /// Optional legacy/imported speech endpoint (empty out of the box; zero vendor defaults).
+    var bailianSpeechEndpoint: String = ""
     var privatePointer: Bool = true
     var showIndicator: Bool = true
     var strict: Bool = false
@@ -459,11 +438,11 @@ struct Preferences: Codable, Equatable, Sendable {
     var textEventMilliseconds: Double = 0.25
     /// Optional dedicated WebRTC realtime voice+video channel running independently of the primary thinking/vision brain.
     var useWebRTCSpeechChannel: Bool = false
-    var speechModel: String = "qwen3.8-omni-flash-realtime"
-    /// User-configurable custom speech channel (OpenAI `/audio/transcriptions`, custom WebRTC, or custom Realtime WS).
+    var speechModel: String = ""
+    /// User-imported custom speech channel (empty out of the box; zero pre-filled vendor endpoints or models).
     var customSpeechProtocol: CustomSpeechProtocol = .openaiAudio
-    var customSpeechEndpoint: String = "https://api.openai.com/v1"
-    var customSpeechModel: String = "gpt-4o-mini-transcribe"
+    var customSpeechEndpoint: String = ""
+    var customSpeechModel: String = ""
     var customSpeechRealtimeURL: String = ""
 
     var effectiveCustomSpeechEndpoint: String {
@@ -472,9 +451,7 @@ struct Preferences: Codable, Equatable, Sendable {
     }
 
     var effectiveCustomSpeechModel: String {
-        let trimmed = customSpeechModel.trimmed
-        if !trimmed.isEmpty { return trimmed }
-        return customSpeechProtocol.defaultModelPlaceholder.components(separatedBy: "/").first?.trimmed ?? "whisper-1"
+        customSpeechModel.trimmed
     }
 
     var usesCustomWebRTCSpeech: Bool {
@@ -497,8 +474,7 @@ struct Preferences: Codable, Equatable, Sendable {
 
     var effectiveWebRTCModel: String {
         if usesCustomWebRTCSpeech {
-            let m = customSpeechModel.trimmed
-            return m.isEmpty ? "qwen3.8-omni-flash-realtime" : m
+            return customSpeechModel.trimmed
         }
         if useWebRTCSpeechChannel && !speechModel.trimmed.isEmpty {
             return speechModel.trimmed
@@ -506,7 +482,7 @@ struct Preferences: Codable, Equatable, Sendable {
         if DiscoveredModel.isRealtimeVision(model) {
             return model
         }
-        return speechModel.trimmed.isEmpty ? "qwen3.8-omni-flash-realtime" : speechModel.trimmed
+        return speechModel.trimmed
     }
 
     var effectiveWebRTCOverride: String? {
@@ -622,8 +598,13 @@ struct Preferences: Codable, Equatable, Sendable {
         if p.providers.isEmpty { p.providers = ProviderPreset.defaults }
         for i in p.providers.indices {
             p.providers[i].name = p.providers[i].name.trimmed
-            if p.providers[i].name.isEmpty { p.providers[i].name = "自定义供应商" }
-            p.providers[i].baseURL = try Endpoint.normalize(p.providers[i].baseURL)
+            if p.providers[i].name.isEmpty { p.providers[i].name = "自定义模型接口" }
+            let rawBase = p.providers[i].baseURL.trimmed
+            if rawBase.isEmpty {
+                p.providers[i].baseURL = ""
+            } else {
+                p.providers[i].baseURL = try Endpoint.normalize(rawBase)
+            }
             p.providers[i].model = p.providers[i].model.trimmed
             p.providers[i].fallbackModel = p.providers[i].fallbackModel.trimmed
             if let rawOverride = p.providers[i].realtimeURLOverride?.trimmed {
@@ -1016,8 +997,10 @@ enum Vault {
     }
 
     static func configured(_ endpoint: String) -> Bool {
-        if Endpoint.isLocal(endpoint) { return true }
-        guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
+        let clean = endpoint.trimmed
+        guard !clean.isEmpty else { return false }
+        if Endpoint.isLocal(clean) { return true }
+        guard let normalized = try? Endpoint.normalize(clean) else { return false }
         let candidates = candidateKeys(for: normalized)
         return lock.withLock {
             let map = loadLocked()
@@ -2292,7 +2275,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     需要在当前应用中找具体对象且看见搜索框时，优先用 search 一次完成定位、替换与搜索，不要猜测工具栏坐标。搜索词只含用于定位的实体名，多个实体之间用空格。画面已清晰可见目标时直接通过视觉识别用 click 给出目标像素中心坐标（或对标签完全吻合的原生控件用 click_element），不要反复调用 inspect 或多余的 wait。
     视觉核验与点击后自我思考修正闭环（核心准则）：
     1) 当同时提供【上一帧画面】与【当前最新画面】时，你必须先停下来观察对比两帧变化：核对上一步点击/输入/滚动是否真正触发了预期界面变化（如侧边栏是否切换、弹窗/抽屉是否展开、输入框是否获得光标、播放集号是否改变）。若上一步未生效或点偏，立即在 thought 中分析原因并自主修正（例如微调视觉中心坐标、先点展开按钮、先点击激活焦点或改用原生快捷键），严禁机械重复无效坐标；若误开了错误菜单/弹窗，立即按 ESC 关闭后再点正确位置。
-    2) 在浏览器中要求「新建窗口」时优先按 ["CMD","N"]，要求「新建标签页/新建页面」时优先按 ["CMD","T"]，聚焦地址栏优先按 ["CMD","L"]，输入网址或搜索词后按 ["RETURN"]，避免盲点顶栏极小的加号坐标（除非明确提供了该按钮的 AX 控件 id）。
+    2) 在浏览器中要求「新建窗口」时优先按 ["CMD","N"]，要求「新建标签页/新建页面」时优先按 ["CMD","T"]，聚焦地址栏优先按 ["CMD","L"]，输入网址或搜索词后按 ["RETURN"]，避免盲点顶栏极小的加号坐标（除非明确提供了该按钮的 AX 控件 id）。当需要从当前网页「返回 / 回退」到原页面（或点错新开标签页需幂等回归原列表）时：先尝试 ["CMD","["]；若该页为新打开标签页无后退历史导致 ["CMD","["] 未生效，可点击当前标签页上的关闭小叉「×」或按 ["CTRL","SHIFT","TAB"] 切回原标签页以幂等回归。
     3) 注意切换型控件（播放/暂停、静音、开关）：当用户要求「播放」而画面按钮已显示为暂停图标（⏸ 或文字「暂停/Pause」），说明已经在播放中，必须立即返回 done，严禁再次点击导致切回暂停！
     4) 调用 operate 工具时，可附带 intent（2 到 6 个字描述当前子目标，如「新建文件夹」「关闭误触弹窗」「输入网址」「右键菜单」，用于顶部迷你胶囊显示）与 thought（一句简短的视觉核对与纠错思考）。
     用户明确要求全网搜索或浏览器是空白新标签页，才使用地址栏。用户要求在某个页面里搜索，或者刚进入网站后继续说搜索时，必须在该网站正文内找搜索框，不能切到浏览器地址栏、新建标签页或用页面查找快捷键。先看到所需网站的结果区，再按顺序点选条目。输入框已经显示目标文字时，不重复输入也不点击清除按钮；需要提交搜索请直接按 RETURN。已提交搜索后，若结果还未加载请等待，不要再次按回车或重复点搜索。搜索框里的文字、最近搜索、历史记录、热搜和联想下拉不能证明搜索成功。看到实际结果区、明确的无匹配提示或实时筛选列表才可报告完成，在 summary 简述看到的结果。用户只要求搜索时，不要打开某个条目。若用户在和你对话、提问（如数学计算、询问当前屏幕内容、闲聊或确认状态）且不需要点击或键入，请直接一步返回 {"kind":"done","summary":"直接自然友好的中文回答"}（若需反问用户则用 ask），不要点击任何屏幕位置。

@@ -30,46 +30,24 @@ enum PopoverTab: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum VoiceChannelChoice: String, CaseIterable, Identifiable {
-    case webrtcRealtime
-    case bailianASR
-    case doubaoASR
-    case customSpeech
     case macSystem
+    case customSpeech
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .webrtcRealtime: return "WebRTC"
-        case .bailianASR: return "百炼流式"
-        case .doubaoASR: return "豆包 2.0"
-        case .customSpeech: return "自定义语音"
-        case .macSystem: return "本机听写"
-        }
-    }
-
-    var fullTitle: String {
-        switch self {
-        case .webrtcRealtime: return "WebRTC 实时"
-        case .bailianASR: return "百炼流式 WS"
-        case .doubaoASR: return "豆包流式 2.0"
-        case .customSpeech: return "自定义语音"
-        case .macSystem: return "本机听写"
+        case .macSystem: return "本机原生听写（开盒即用）"
+        case .customSpeech: return "自定义语音接口（手动导入）"
         }
     }
 
     var guideText: String {
         switch self {
-        case .webrtcRealtime:
-            return "全双工边说边做（需支持 WebRTC Realtime 的接口与模型，可配置独立密钥）。"
-        case .bailianASR:
-            return "阿里云百炼流式语音识别（无需主模型支持 Realtime，可配高智力普通视觉主模型）。"
-        case .doubaoASR:
-            return "火山引擎豆包流式语音识别 2.0（填入火山 Ark API Key 即可低延迟边说边做）。"
-        case .customSpeech:
-            return "自由接入任意 OpenAI /v1/audio/transcriptions (Whisper / GPT-4o-transcribe / Groq / 本地 vLLM) 或自定义 WebRTC / WS 语音服务。"
         case .macSystem:
-            return "macOS 原生设备端中文听写，免密钥开箱即用。"
+            return "使用 macOS 设备端原生语音识别，免配置、免 API Key，开盒即用。"
+        case .customSpeech:
+            return "无任何预设厂商或模型；自行填入接口地址与密钥，支持 HTTP 语音转写、WebRTC 实时流与 WebSocket 实时流。"
         }
     }
 }
@@ -81,8 +59,8 @@ enum ConfigChannelTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .brain: return "主视觉大脑 · 模式与思考"
-        case .speech: return "语音通道 · 自定义语音"
+        case .brain: return "主视觉模型 · 模式与思考"
+        case .speech: return "语音通道 · 手动导入"
         }
     }
 }
@@ -103,10 +81,10 @@ final class ModelConfigViewModel: ObservableObject {
     @Published var keyRefreshToken = 0
     @Published var isAddingCustom = false
     @Published var customName = ""
-    @Published var customURL = "https://api.openai.com/v1"
+    @Published var customURL = ""
     @Published var isAddingGroundingCustom = false
     @Published var groundingCustomName = ""
-    @Published var groundingCustomURL = "https://api.openai.com/v1"
+    @Published var groundingCustomURL = ""
     @Published var fetchingModels = false
     @Published var catalogStatus = ""
     @Published var discoveredModels: [DiscoveredModel] = []
@@ -120,15 +98,51 @@ final class ModelConfigViewModel: ObservableObject {
     @Published var speechCatalogStatus = ""
     @Published var discoveredSpeechModels: [DiscoveredModel] = []
 
+    private static func migrateLegacySpeechToManualIfNeeded(_ prefs: Preferences) -> Preferences {
+        var p = prefs
+        // Migrate any legacy non-system recognition into vendor-neutral `.custom` speech fields
+        if p.useWebRTCSpeechChannel {
+            p.recognition = .custom
+            p.customSpeechProtocol = .webrtcRealtime
+            if p.customSpeechEndpoint.trimmed.isEmpty {
+                p.customSpeechEndpoint = p.bailianSpeechEndpoint.trimmed.isEmpty ? p.activeEndpoint : p.bailianSpeechEndpoint.trimmed
+            }
+            if p.customSpeechModel.trimmed.isEmpty {
+                p.customSpeechModel = p.speechModel.trimmed
+            }
+            p.useWebRTCSpeechChannel = false
+        } else if p.recognition == .qwen || p.recognition == .fun {
+            let legacyModel = p.recognition.rawValue
+            p.recognition = .custom
+            p.customSpeechProtocol = .realtimeWS
+            if p.customSpeechEndpoint.trimmed.isEmpty {
+                p.customSpeechEndpoint = p.bailianSpeechEndpoint.trimmed.isEmpty ? p.activeEndpoint : p.bailianSpeechEndpoint.trimmed
+            }
+            if p.customSpeechModel.trimmed.isEmpty {
+                p.customSpeechModel = legacyModel
+            }
+        } else if p.recognition == .ark {
+            p.recognition = .custom
+            p.customSpeechProtocol = .realtimeWS
+            if p.customSpeechEndpoint.trimmed.isEmpty {
+                p.customSpeechEndpoint = ArkSpeech.planURL
+            }
+            if p.customSpeechModel.trimmed.isEmpty {
+                p.customSpeechModel = "sauc-bigmodel"
+            }
+        }
+        return p
+    }
+
     func loadIfNeeded(from state: Session) {
         guard !hasLoadedFromSession else { return }
-        form = state.prefs
+        form = Self.migrateLegacySpeechToManualIfNeeded(state.prefs)
         hasLoadedFromSession = true
         keyRefreshToken += 1
     }
 
     func syncSavedForm(from state: Session) {
-        form = state.prefs
+        form = Self.migrateLegacySpeechToManualIfNeeded(state.prefs)
         hasLoadedFromSession = true
         apiKeyInput = ""
         groundingKeyInput = ""
@@ -138,63 +152,13 @@ final class ModelConfigViewModel: ObservableObject {
 
     var voiceChoice: VoiceChannelChoice {
         get {
-            if form.recognition == .custom {
-                return .customSpeech
+            if form.recognition == .system && !form.useWebRTCSpeechChannel && form.apiProtocol != .webrtc {
+                return .macSystem
             }
-            if form.apiProtocol == .webrtc || form.useWebRTCSpeechChannel {
-                return .webrtcRealtime
-            }
-            switch form.recognition {
-            case .qwen, .fun: return .bailianASR
-            case .ark: return .doubaoASR
-            case .custom: return .customSpeech
-            case .system: return .macSystem
-            }
+            return .customSpeech
         }
         set {
             switch newValue {
-            case .webrtcRealtime:
-                if form.recognition == .custom { form.recognition = .qwen }
-                form.useWebRTCSpeechChannel = (form.apiProtocol != .webrtc)
-                if form.bailianSpeechEndpoint.trimmed.isEmpty {
-                    form.bailianSpeechEndpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-                }
-                if form.speechModel.trimmed.isEmpty {
-                    form.speechModel = "qwen3.8-omni-flash-realtime"
-                }
-            case .bailianASR:
-                form.useWebRTCSpeechChannel = false
-                if form.apiProtocol == .webrtc {
-                    var p = form.activeProvider
-                    p.apiProtocol = .chat
-                    form.activeProvider = p
-                }
-                form.recognition = .qwen
-                if form.bailianSpeechEndpoint.trimmed.isEmpty {
-                    form.bailianSpeechEndpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-                }
-            case .doubaoASR:
-                form.useWebRTCSpeechChannel = false
-                if form.apiProtocol == .webrtc {
-                    var p = form.activeProvider
-                    p.apiProtocol = .chat
-                    form.activeProvider = p
-                }
-                form.recognition = .ark
-            case .customSpeech:
-                form.useWebRTCSpeechChannel = false
-                if form.apiProtocol == .webrtc && form.customSpeechProtocol != .webrtcRealtime {
-                    var p = form.activeProvider
-                    p.apiProtocol = .chat
-                    form.activeProvider = p
-                }
-                form.recognition = .custom
-                if form.customSpeechEndpoint.trimmed.isEmpty {
-                    form.customSpeechEndpoint = "https://api.openai.com/v1"
-                }
-                if form.customSpeechModel.trimmed.isEmpty {
-                    form.customSpeechModel = "gpt-4o-mini-transcribe"
-                }
             case .macSystem:
                 form.useWebRTCSpeechChannel = false
                 if form.apiProtocol == .webrtc {
@@ -203,8 +167,36 @@ final class ModelConfigViewModel: ObservableObject {
                     form.activeProvider = p
                 }
                 form.recognition = .system
+            case .customSpeech:
+                form.useWebRTCSpeechChannel = false
+                form.recognition = .custom
             }
         }
+    }
+
+    func setDiscoveredAsMainModel(_ item: DiscoveredModel) {
+        var p = form.activeProvider
+        p.model = item.id
+        if item.capability == .realtime && !p.apiProtocol.isRealtimeProtocol {
+            p.apiProtocol = .webrtc
+            p.useToolCalls = true
+        }
+        p.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
+            baseURL: p.baseURL, model: item.id, id: p.id
+        )
+        form.activeProvider = p
+        feedback = Feedback(text: "已设为主模型：\(item.id)", isPositive: true)
+    }
+
+    func setDiscoveredAsFallbackModel(_ item: DiscoveredModel) {
+        var p = form.activeProvider
+        p.fallbackModel = item.id
+        if p.apiProtocol.isRealtimeProtocol {
+            p.groundingProviderID = nil
+        }
+        form.activeProvider = p
+        let roleTitle = p.apiProtocol.isRealtimeProtocol ? "定位模型" : "兜底纠偏模型"
+        feedback = Feedback(text: "已设为\(roleTitle)：\(item.id)", isPositive: true)
     }
 }
 
@@ -285,7 +277,7 @@ struct MenuPopoverView: View {
             )
 
             VStack(spacing: 0) {
-                // Compact Commercial Menu-Bar Header (Superwhisper / Raycast AI style)
+                // Clean Commercial Menu-Bar Header
                 HStack(spacing: 8) {
                     Button {
                         selectSection(.home)
@@ -303,7 +295,7 @@ struct MenuPopoverView: View {
                         Circle()
                             .fill((state.listening || state.busy) ? Color.accentBlue : (state.ready && state.voiceReady ? Color.green.opacity(0.85) : Color.orange))
                             .frame(width: 5.5, height: 5.5)
-                        Text(state.busy ? "执行中" : (state.listening ? "聆听中" : (state.ready && state.voiceReady ? "就绪" : "待配置")))
+                        Text(state.busy ? "执行中" : (state.listening ? "聆听中" : (state.ready && state.voiceReady ? "就绪" : "待导入")))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle((state.listening || state.busy) ? Color.accentBlue : Color.quiet)
                     }
@@ -351,7 +343,7 @@ struct MenuPopoverView: View {
                 .padding(.top, 11)
                 .padding(.bottom, 8)
 
-                // Restrained 3-Segment Frosted Navigation Bar
+                // 3-Segment Frosted Navigation Bar
                 HStack(spacing: 4) {
                     ForEach(WorkbenchSection.allCases) { item in
                         let selected = activeSection == item
@@ -450,7 +442,7 @@ struct MenuPopoverView: View {
     }
 }
 
-// MARK: - Commercial Compact Console View (Superwhisper / Spokenly / Raycast AI Style)
+// MARK: - Vendor-Neutral Commercial Compact Console View
 
 private struct ClassicConsoleView: View {
     @ObservedObject var state: Session
@@ -482,7 +474,7 @@ private struct ClassicConsoleView: View {
         if !state.result.trimmed.isEmpty {
             return state.result.trimmed
         }
-        return "全桌面视觉定位 · 实时语音流式打断与自我纠偏"
+        return "全桌面视觉定位 · 流式语音打断与自主纠偏"
     }
 
     private var activeBrainSummary: String {
@@ -493,7 +485,7 @@ private struct ClassicConsoleView: View {
             }
         }
         let m = state.prefs.model.trimmed
-        return m.isEmpty ? "未选择模型" : m
+        return m.isEmpty ? "点击导入主模型" : m
     }
 
     private var outputModeBadgeText: String {
@@ -519,20 +511,18 @@ private struct ClassicConsoleView: View {
     }
 
     private var voiceSummary: String {
-        if state.prefs.recognition == .custom {
-            let mod = state.prefs.effectiveCustomSpeechModel
-            return "自定义 · \(mod)"
+        if state.prefs.recognition == .system && !state.prefs.usesWebRTCVoiceSession {
+            return "本机原生听写"
         }
         if state.prefs.usesWebRTCVoiceSession {
-            return "WebRTC · \(state.prefs.effectiveWebRTCModel)"
+            let mod = state.prefs.effectiveWebRTCModel
+            return mod.isEmpty ? "WebRTC · 待填模型" : "WebRTC · \(mod)"
         }
-        switch state.prefs.recognition {
-        case .qwen: return "百炼流式 · 千问 3.1"
-        case .fun: return "百炼流式 · Fun-ASR"
-        case .ark: return "豆包流式 2.0"
-        case .custom: return "自定义语音"
-        case .system: return "本机中文听写"
+        if state.prefs.recognition == .custom {
+            let mod = state.prefs.effectiveCustomSpeechModel
+            return mod.isEmpty ? "\(state.prefs.customSpeechProtocol.title) · 待导入" : mod
         }
+        return state.prefs.recognition.rawValue
     }
 
     var body: some View {
@@ -600,14 +590,14 @@ private struct ClassicConsoleView: View {
             .padding(.horizontal, 15)
             .padding(.top, 8)
 
-            // At-a-Glance Commercial Control Matrix (Model / Tool vs JSON / Thinking Level / Voice Channel)
+            // 2x2 At-a-Glance Capability Matrix
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
                     consoleSpecCell(
                         icon: "cpu",
                         caption: "主模型 · \(state.prefs.apiProtocol.shortTitle)",
                         value: activeBrainSummary,
-                        highlighted: state.configured,
+                        highlighted: state.configured && !state.prefs.model.trimmed.isEmpty,
                         action: onOpenBrainConfig
                     )
                     consoleSpecCell(
@@ -639,7 +629,7 @@ private struct ClassicConsoleView: View {
             .padding(.horizontal, 15)
             .padding(.top, 9)
 
-            // Quick Action Bar: Guide Mode + Clear Annotations + Voice Hotkey
+            // Quick Action Bar
             HStack(spacing: 7) {
                 Button {
                     state.toggleGuideMode()
@@ -696,9 +686,9 @@ private struct ClassicConsoleView: View {
 
             // Compact Footer Bar
             HStack(spacing: 6) {
-                if !state.configured || !state.ready || !state.voiceReady {
+                if !state.configured || state.prefs.model.trimmed.isEmpty || !state.ready || !state.voiceReady {
                     Button {
-                        if !state.configured {
+                        if !state.configured || state.prefs.model.trimmed.isEmpty {
                             onOpenBrainConfig()
                         } else if !state.ready {
                             onOpenPermissions()
@@ -707,9 +697,9 @@ private struct ClassicConsoleView: View {
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: !state.configured ? "key.fill" : "exclamationmark.shield.fill")
+                            Image(systemName: (!state.configured || state.prefs.model.trimmed.isEmpty) ? "key.fill" : "exclamationmark.shield.fill")
                                 .font(.system(size: 10.5))
-                            Text(!state.configured ? "配置主模型密钥" : (!state.ready ? "开启屏幕与辅助权限" : "配置语音通道密钥"))
+                            Text((!state.configured || state.prefs.model.trimmed.isEmpty) ? "点击手动导入模型接口与密钥" : (!state.ready ? "开启屏幕与辅助权限" : "配置语音通道"))
                                 .font(.system(size: 11, weight: .medium))
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 9, weight: .semibold))
@@ -722,7 +712,7 @@ private struct ClassicConsoleView: View {
                         Circle()
                             .fill(Color.accentBlue)
                             .frame(width: 5.5, height: 5.5)
-                        Text("点击上方状态卡片可快速切换模式与自定义语音")
+                        Text("点击上方卡片可切换输出模式、思考等级与语音接口")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Color.quiet)
                             .lineLimit(1)
@@ -799,32 +789,34 @@ private struct ClassicConsoleView: View {
     }
 }
 
-// MARK: - Commercial Model, Output Mode, Thinking Level & Custom Speech Configuration View
+// MARK: - Vendor-Neutral Manual-Import Model & Speech Configuration View
 
 struct ModelConfigView: View {
     @ObservedObject var state: Session
     @ObservedObject var viewModel: ModelConfigViewModel
 
+    private var activeEndpointTrimmed: String {
+        viewModel.form.activeEndpoint.trimmed
+    }
+
     private var activeHasKey: Bool {
         _ = viewModel.keyRefreshToken
-        return Endpoint.isLocal(viewModel.form.activeEndpoint) || Vault.configured(viewModel.form.activeEndpoint)
+        guard !activeEndpointTrimmed.isEmpty else { return false }
+        return Endpoint.isLocal(activeEndpointTrimmed) || Vault.configured(activeEndpointTrimmed)
     }
 
     private var groundingHasKey: Bool {
         _ = viewModel.keyRefreshToken
         guard let gp = viewModel.form.activeGroundingProvider else { return activeHasKey }
-        return Endpoint.isLocal(gp.baseURL) || Vault.configured(gp.baseURL)
+        let url = gp.baseURL.trimmed
+        guard !url.isEmpty else { return false }
+        return Endpoint.isLocal(url) || Vault.configured(url)
     }
 
     private var activeSpeechEndpoint: String {
         switch viewModel.voiceChoice {
-        case .doubaoASR:
-            return ArkSpeech.planURL
-        case .webrtcRealtime, .bailianASR:
-            let ep = viewModel.form.bailianSpeechEndpoint.trimmed
-            return ep.isEmpty ? viewModel.form.activeEndpoint : ep
         case .customSpeech:
-            return viewModel.form.effectiveCustomSpeechEndpoint
+            return viewModel.form.effectiveCustomSpeechEndpoint.trimmed
         case .macSystem:
             return ""
         }
@@ -845,7 +837,7 @@ struct ModelConfigView: View {
     private var speechHasEffectiveKey: Bool {
         _ = viewModel.keyRefreshToken
         let ep = activeSpeechEndpoint
-        guard !ep.isEmpty else { return true }
+        guard !ep.isEmpty else { return false }
         return Endpoint.isLocal(ep) || Vault.speechConfigured(ep)
     }
 
@@ -869,13 +861,13 @@ struct ModelConfigView: View {
     private var protocolGuideText: String {
         switch viewModel.form.activeProvider.apiProtocol {
         case .webrtc:
-            return "WebRTC 实时主模型需为 *-realtime；下方「定位模型」可选同供应商或跨供应商高智力视觉模型（如 GPT-6 Luna / qwen4-max）。"
+            return "WebRTC 实时主模型需支持实时音视频信令；下方「定位模型」可接入任意同源或跨接口高智力视觉模型。"
         case .realtime:
-            return "WS 实时主模型需为 *-realtime；下方「定位模型」可选跨供应商高智力视觉模型。"
+            return "WebSocket 实时流主模型；下方「定位模型」可接入任意跨接口高智力视觉模型。"
         case .chat:
-            return "通用 Chat 图文多模态接口（无需 Realtime 模型），支持自选「工具模式 / JSON 模式」与「思考等级」。"
+            return "标准 /chat/completions 多模态接口，支持自选「工具模式 / JSON 模式」与「思考等级」。"
         case .responses:
-            return "OpenAI Responses 多模态接口，支持自选「工具模式 / JSON 模式」与「思考等级」。"
+            return "标准 /responses 多模态接口，支持自选「工具模式 / JSON 模式」与「思考等级」。"
         }
     }
 
@@ -887,8 +879,6 @@ struct ModelConfigView: View {
         )
     }
 
-    /// Resolves which preset's `useToolCalls` and `thinking` controls are edited in the Reasoning card
-    /// (edits the active HTTP brain directly, or edits the cross-provider HTTP grounding brain when in WebRTC hybrid mode).
     private var reasoningTargetProvider: ProviderPreset {
         if viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol,
            let gp = viewModel.form.activeGroundingProvider,
@@ -915,7 +905,6 @@ struct ModelConfigView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Sub-channel switcher: Brain+Reasoning vs Speech+Custom Voice
             Picker("", selection: $viewModel.channelTab) {
                 ForEach(ConfigChannelTab.allCases) { item in
                     Text(item.title).tag(item)
@@ -991,23 +980,23 @@ struct ModelConfigView: View {
         }
     }
 
-    // MARK: - 1. Brain Provider Card
+    // MARK: - 1. Brain Provider Card (Zero Built-In Vendor Presets)
 
     private var brainProviderCard: some View {
         Card(9, padding: 11.5) {
             HStack {
-                Label("主模型供应商与连接", systemImage: "cpu")
+                Label("模型服务接口（手动导入）", systemImage: "cpu")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 statusBadge(
                     ready: activeHasKey,
-                    readyText: Endpoint.isLocal(viewModel.form.activeEndpoint) ? "本地免密钥" : "密钥已就绪",
-                    missingText: "未保存密钥"
+                    readyText: (!activeEndpointTrimmed.isEmpty && Endpoint.isLocal(activeEndpointTrimmed)) ? "本地免密钥" : "密钥已就绪",
+                    missingText: activeEndpointTrimmed.isEmpty ? "待填地址" : "未保存密钥"
                 )
             }
 
             HStack(spacing: 6) {
-                Picker("预设", selection: Binding(
+                Picker("接口列表", selection: Binding(
                     get: { viewModel.form.activeProviderID },
                     set: { nextID in
                         viewModel.form.activeProviderID = nextID
@@ -1031,9 +1020,9 @@ struct ModelConfigView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                 }
                 .buttonStyle(Soft())
-                .help("新增自定义模型供应商")
+                .help("新增模型服务配置")
 
-                if !viewModel.form.activeProvider.builtIn && viewModel.form.providers.count > 1 {
+                if viewModel.form.providers.count > 1 {
                     Button {
                         deleteActiveProvider()
                     } label: {
@@ -1041,17 +1030,17 @@ struct ModelConfigView: View {
                             .font(.system(size: 10.5))
                     }
                     .buttonStyle(Soft())
-                    .help("删除当前自定义预设")
+                    .help("删除当前接口配置")
                 }
             }
 
             if viewModel.isAddingCustom {
                 VStack(spacing: 6) {
-                    TextField("自定义名称（如：百炼 / OpenAI 中转）", text: $viewModel.customName)
+                    TextField("自定义备注名称", text: $viewModel.customName)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5))
                     HStack(spacing: 6) {
-                        TextField("https://api.example.com/v1", text: $viewModel.customURL)
+                        TextField("https://your-api.example.com/v1", text: $viewModel.customURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11, design: .monospaced))
                         Button("添加") { addCustomProvider() }
@@ -1062,8 +1051,21 @@ struct ModelConfigView: View {
                 .background(Color.pane, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
             }
 
+            labeledField("备注名称") {
+                TextField("自定义接口名称", text: Binding(
+                    get: { viewModel.form.activeProvider.name },
+                    set: { nextName in
+                        var p = viewModel.form.activeProvider
+                        p.name = nextName
+                        viewModel.form.activeProvider = p
+                    }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 11))
+            }
+
             labeledField("接口地址") {
-                TextField("https://.../v1", text: Binding(
+                TextField("https://your-api.example.com/v1", text: Binding(
                     get: { viewModel.form.activeProvider.baseURL },
                     set: { nextURL in
                         var p = viewModel.form.activeProvider
@@ -1082,7 +1084,9 @@ struct ModelConfigView: View {
             labeledField("API 密钥") {
                 HStack(spacing: 6) {
                     SecureField(
-                        Vault.configured(viewModel.form.activeEndpoint) ? "已保存在本机，留空不修改" : "粘贴主模型 API Key",
+                        (!activeEndpointTrimmed.isEmpty && Vault.configured(activeEndpointTrimmed))
+                            ? "已保存在本机，留空不修改"
+                            : "粘贴模型服务 API Key",
                         text: $viewModel.apiKeyInput
                     )
                     .textFieldStyle(.roundedBorder)
@@ -1091,12 +1095,12 @@ struct ModelConfigView: View {
                     if !viewModel.apiKeyInput.trimmed.isEmpty {
                         Button("暂存") { saveBrainKeyOnly() }
                             .buttonStyle(Soft(emphasis: true))
-                    } else if Vault.configured(viewModel.form.activeEndpoint) {
+                    } else if !activeEndpointTrimmed.isEmpty && Vault.configured(activeEndpointTrimmed) && !Endpoint.isLocal(activeEndpointTrimmed) {
                         Button("清除") {
-                            state.clearKey(for: viewModel.form.activeEndpoint)
+                            state.clearKey(for: activeEndpointTrimmed)
                             viewModel.apiKeyInput = ""
                             viewModel.keyRefreshToken += 1
-                            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除主模型密钥", isPositive: true)
+                            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除当前接口密钥", isPositive: true)
                         }
                         .buttonStyle(Soft())
                     }
@@ -1133,7 +1137,7 @@ struct ModelConfigView: View {
     private var brainModelCard: some View {
         Card(9, padding: 11.5) {
             HStack {
-                Label("模型选择与在线拉取", systemImage: "sparkles.rectangle.stack")
+                Label("模型手动导入与拉取", systemImage: "sparkles.rectangle.stack")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Button {
@@ -1155,9 +1159,7 @@ struct ModelConfigView: View {
 
             labeledField(viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol ? "实时主模型" : "主模型") {
                 TextField(
-                    viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol
-                        ? "需 *-realtime，如 qwen3.8-omni-flash-realtime"
-                        : "如 qwen4-max / gpt-6-luna / doubao-seed-2.1-pro",
+                    "手动输入模型 ID 或点击上方「获取模型」导入",
                     text: Binding(
                         get: { viewModel.form.activeProvider.model },
                         set: { nextModel in
@@ -1178,7 +1180,7 @@ struct ModelConfigView: View {
                 crossProviderGroundingSection
             } else {
                 labeledField("纠偏模型") {
-                    TextField("可选旗舰备选（如 qwen4-max），遇阻自动升级", text: Binding(
+                    TextField("选填：备选高阶视觉模型 ID（遇阻自动升级）", text: Binding(
                         get: { viewModel.form.activeProvider.fallbackModel },
                         set: { nextFallback in
                             var p = viewModel.form.activeProvider
@@ -1216,40 +1218,63 @@ struct ModelConfigView: View {
                 ScrollView {
                     LazyVStack(spacing: 4) {
                         ForEach(filteredBrainModels) { item in
-                            let isCurrent = viewModel.form.activeProvider.model == item.id
+                            let isRealtimeProto = viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol
+                            let isCurrentMain = viewModel.form.activeProvider.model == item.id
+                            let isCurrentFallback = !viewModel.form.activeProvider.fallbackModel.trimmed.isEmpty &&
+                                viewModel.form.activeProvider.fallbackModel == item.id &&
+                                (!isRealtimeProto || viewModel.form.activeProvider.groundingProviderID == nil)
                             let canImport = item.capability.supportsVision
-                            Button {
-                                applyDiscoveredBrainModel(item)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    VStack(alignment: .leading, spacing: 1.5) {
-                                        Text(item.id)
-                                            .font(.system(size: 11, weight: isCurrent ? .semibold : .regular, design: .monospaced))
-                                            .foregroundStyle(Color.ink)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        Text(item.importBadgeText)
-                                            .font(.system(size: 9.5))
-                                            .foregroundStyle(canImport ? Color.accentBlue : Color.quiet)
-                                    }
-                                    Spacer()
-                                    Text(isCurrent ? "当前使用" : (canImport ? "✓ 可导入" : "导入"))
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(isCurrent || canImport ? Color.accentBlue : Color.quiet)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background((isCurrent || canImport) ? Color.lightSea : Color.pane, in: Capsule())
+                            let fallbackLabel = isRealtimeProto ? "设为定位" : "设为兜底"
+                            let fallbackActiveLabel = isRealtimeProto ? "定位 ✓" : "兜底 ✓"
+
+                            HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(item.id)
+                                        .font(.system(size: 11, weight: (isCurrentMain || isCurrentFallback) ? .semibold : .regular, design: .monospaced))
+                                        .foregroundStyle(Color.ink)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text(item.importBadgeText)
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(canImport ? Color.accentBlue : Color.quiet)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(isCurrent ? Color.lightSea.opacity(0.65) : Color.pane.opacity(0.55),
-                                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    viewModel.setDiscoveredAsMainModel(item)
+                                } label: {
+                                    Text(isCurrentMain ? "主模型 ✓" : "设为主模")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(isCurrentMain ? .white : (canImport ? Color.accentBlue : Color.ink))
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 3)
+                                        .background(isCurrentMain ? Color.accentBlue : (canImport ? Color.lightSea : Color.pane), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("将 \(item.id) 设为主模型")
+
+                                Button {
+                                    viewModel.setDiscoveredAsFallbackModel(item)
+                                } label: {
+                                    Text(isCurrentFallback ? fallbackActiveLabel : fallbackLabel)
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(isCurrentFallback ? .white : Color.ink)
+                                        .padding(.horizontal, 6.5)
+                                        .padding(.vertical, 3)
+                                        .background(isCurrentFallback ? Color.accentBlue.opacity(0.85) : Color.tile, in: Capsule())
+                                        .overlay(Capsule().stroke(Color.rule, lineWidth: 0.7))
+                                }
+                                .buttonStyle(.plain)
+                                .help("将 \(item.id) \(fallbackLabel)模型")
                             }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background((isCurrentMain || isCurrentFallback) ? Color.lightSea.opacity(0.55) : Color.pane.opacity(0.55),
+                                        in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
                         }
                     }
                 }
-                .frame(maxHeight: 132)
+                .frame(maxHeight: 142)
             }
         }
     }
@@ -1278,7 +1303,6 @@ struct ModelConfigView: View {
                     .background(Color.lightSea, in: Capsule())
             }
 
-            // Explicit Tool Call vs JSON Mode Selector
             labeledField("输出格式") {
                 Picker("输出格式", selection: Binding(
                     get: { currentOutputMode },
@@ -1301,10 +1325,10 @@ struct ModelConfigView: View {
 
             Text(
                 isPureRealtime
-                    ? "实时流协议固定通过内置 operate 工具输出动作；切换至 Chat / Responses 或配置非实时定位模型后可自由切换 JSON 模式。"
+                    ? "实时流协议固定通过内置 operate 工具输出动作；切换至 Chat / Responses 或配置非实时定位模型后可自选 JSON 模式。"
                     : (currentOutputMode == .toolCall
-                        ? "工具模式：通过结构化 Function Calling (operate) 输出动作，支持边说边输出气泡短句，定位更稳（推荐）。"
-                        : "JSON 模式：通过 response_format: json_object 直接返回纯 JSON 动作对象，兼容不支持 Tool 的中转站或开源模型。")
+                        ? "工具模式：通过结构化 Function Calling (operate) 输出动作，支持对话气泡短句，定位更稳（推荐）。"
+                        : "JSON 模式：通过 response_format: json_object 直接输出纯 JSON 动作对象，兼容不支持 Tool 的接口。")
             )
             .font(.system(size: 10.5))
             .foregroundStyle(Color.quiet)
@@ -1312,7 +1336,6 @@ struct ModelConfigView: View {
 
             Divider().padding(.vertical, 1)
 
-            // Explicit Thinking Capability Indicator & Thinking Level Selector
             HStack {
                 Text("思考等级")
                     .font(.system(size: 11.5, weight: .medium))
@@ -1345,8 +1368,8 @@ struct ModelConfigView: View {
             .disabled(!think.supported)
 
             if !isPureRealtime {
-                labeledField("参数风格") {
-                    Picker("参数风格", selection: Binding(
+                labeledField("参数字段") {
+                    Picker("参数字段", selection: Binding(
                         get: { targetPreset.capabilities.thinkingParameterStyle },
                         set: { nextStyle in
                             mutateReasoningTarget { preset in
@@ -1370,7 +1393,7 @@ struct ModelConfigView: View {
         }
     }
 
-    // MARK: - Cross-Provider Grounding Section (For WebRTC / WS Realtime)
+    // MARK: - Cross-Provider Grounding Section (Vendor-Neutral)
 
     @ViewBuilder
     private var crossProviderGroundingSection: some View {
@@ -1379,13 +1402,14 @@ struct ModelConfigView: View {
             Divider().padding(.vertical, 2)
 
             HStack {
-                Label("视觉定位模型（支持跨供应商）", systemImage: "viewfinder")
+                Label("视觉定位模型（支持跨接口）", systemImage: "viewfinder")
                     .font(.system(size: 11.5, weight: .semibold))
                 Spacer()
                 if let gp = viewModel.form.activeGroundingProvider {
+                    let gpURL = gp.baseURL.trimmed
                     statusBadge(
                         ready: groundingHasKey,
-                        readyText: Endpoint.isLocal(gp.baseURL) ? "本地免密钥" : "定位密钥就绪",
+                        readyText: (!gpURL.isEmpty && Endpoint.isLocal(gpURL)) ? "本地免密钥" : "定位密钥就绪",
                         missingText: "需定位密钥"
                     )
                 }
@@ -1411,7 +1435,7 @@ struct ModelConfigView: View {
                             viewModel.feedback = nil
                         }
                     )) {
-                        Text("同主模型供应商（共用密钥）").tag("")
+                        Text("复用当前主接口（共用密钥）").tag("")
                         ForEach(otherProviders) { preset in
                             Text(preset.name).tag(preset.id)
                         }
@@ -1425,17 +1449,17 @@ struct ModelConfigView: View {
                             .font(.system(size: 10.5, weight: .semibold))
                     }
                     .buttonStyle(Soft())
-                    .help("新增独立定位供应商（如 OpenAI / GPT-6 Luna）")
+                    .help("新增独立定位接口")
                 }
             }
 
             if viewModel.isAddingGroundingCustom {
                 VStack(spacing: 6) {
-                    TextField("定位供应商名称（如：OpenAI GPT-6）", text: $viewModel.groundingCustomName)
+                    TextField("定位接口备注名", text: $viewModel.groundingCustomName)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11))
                     HStack(spacing: 6) {
-                        TextField("https://api.openai.com/v1", text: $viewModel.groundingCustomURL)
+                        TextField("https://your-vision-api.example.com/v1", text: $viewModel.groundingCustomURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 10.5, design: .monospaced))
                         Button("添加") { addGroundingCustomProvider() }
@@ -1448,7 +1472,7 @@ struct ModelConfigView: View {
 
             if let gp = viewModel.form.activeGroundingProvider {
                 labeledField("定位地址") {
-                    TextField("https://.../v1", text: Binding(
+                    TextField("https://your-vision-api.example.com/v1", text: Binding(
                         get: { gp.baseURL },
                         set: { nextURL in
                             updateGroundingProvider(id: gp.id) {
@@ -1482,7 +1506,7 @@ struct ModelConfigView: View {
                 labeledField("定位密钥") {
                     HStack(spacing: 6) {
                         SecureField(
-                            Vault.configured(gp.baseURL) ? "已保存独立密钥，留空不修改" : "粘贴该定位供应商 API Key",
+                            (!gp.baseURL.trimmed.isEmpty && Vault.configured(gp.baseURL)) ? "已保存独立密钥，留空不修改" : "粘贴该定位接口 API Key",
                             text: $viewModel.groundingKeyInput
                         )
                         .textFieldStyle(.roundedBorder)
@@ -1491,12 +1515,12 @@ struct ModelConfigView: View {
                         if !viewModel.groundingKeyInput.trimmed.isEmpty {
                             Button("暂存") { saveGroundingKeyOnly(for: gp.baseURL) }
                                 .buttonStyle(Soft(emphasis: true))
-                        } else if Vault.configured(gp.baseURL) {
+                        } else if !gp.baseURL.trimmed.isEmpty && Vault.configured(gp.baseURL) && !Endpoint.isLocal(gp.baseURL) {
                             Button("清除") {
                                 state.clearKey(for: gp.baseURL)
                                 viewModel.groundingKeyInput = ""
                                 viewModel.keyRefreshToken += 1
-                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除定位供应商密钥", isPositive: true)
+                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除定位接口密钥", isPositive: true)
                             }
                             .buttonStyle(Soft())
                         }
@@ -1506,7 +1530,7 @@ struct ModelConfigView: View {
 
             labeledField("定位模型") {
                 HStack(spacing: 6) {
-                    TextField("如 gpt-6-luna / qwen4-max（留空单跑实时模型）", text: Binding(
+                    TextField("手动输入定位模型 ID（留空则单跑实时模型）", text: Binding(
                         get: { viewModel.form.activeProvider.fallbackModel },
                         set: { nextFallback in
                             var p = viewModel.form.activeProvider
@@ -1556,7 +1580,7 @@ struct ModelConfigView: View {
                                 if let gid = p.groundingProviderID {
                                     updateGroundingProvider(id: gid) { $0.model = item.id }
                                 }
-                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已选择定位模型 \(item.id)", isPositive: true)
+                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入定位模型 \(item.id)", isPositive: true)
                             } label: {
                                 HStack(spacing: 6) {
                                     Text(item.id)
@@ -1564,7 +1588,7 @@ struct ModelConfigView: View {
                                         .foregroundStyle(Color.ink)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text(isSelected ? "定位使用中" : (canImport ? "✓ 设为定位" : "选择"))
+                                    Text(isSelected ? "定位使用中" : (canImport ? "✓ 设为定位" : "导入"))
                                         .font(.system(size: 9.5, weight: .semibold))
                                         .foregroundStyle(isSelected || canImport ? Color.accentBlue : Color.quiet)
                                 }
@@ -1582,56 +1606,45 @@ struct ModelConfigView: View {
         }
     }
 
-    // MARK: - 4. Independent & Custom Speech Channel Card
+    // MARK: - 4. Vendor-Neutral Speech Channel Card (Native Out-of-the-Box + Manual Import ONLY)
 
     private var speechChannelCard: some View {
         VStack(spacing: 10) {
             Card(9, padding: 11.5) {
                 HStack {
-                    Label("语音输入与自定义语音服务", systemImage: "waveform.badge.mic")
+                    Label("语音输入通道", systemImage: "waveform.badge.mic")
                         .font(.system(size: 12.5, weight: .semibold))
                     Spacer()
                     if viewModel.voiceChoice == .macSystem {
-                        statusBadge(ready: true, readyText: "系统免密钥", missingText: "")
+                        statusBadge(ready: true, readyText: "免密钥开盒即用", missingText: "")
                     } else if speechIsLocalEndpoint {
                         statusBadge(ready: true, readyText: "本地免密钥", missingText: "")
                     } else {
                         statusBadge(
-                            ready: speechHasEffectiveKey,
+                            ready: speechHasEffectiveKey && !viewModel.form.customSpeechModel.trimmed.isEmpty,
                             readyText: speechHasDedicatedKey ? "独立密钥就绪" : "复用同域密钥",
-                            missingText: "需填语音密钥"
+                            missingText: activeSpeechEndpoint.isEmpty ? "待填语音接口" : (speechHasEffectiveKey ? "待填语音模型" : "需填语音密钥")
                         )
                     }
                 }
 
-                // 5-Way Crisp Channel Pill Strip (Zero Truncation)
-                HStack(spacing: 4) {
+                // Pure 2-Way Commercial/Open-Source Switcher: Native Dictation vs Manual Import
+                Picker("语音来源", selection: Binding(
+                    get: { viewModel.voiceChoice },
+                    set: { next in
+                        viewModel.voiceChoice = next
+                        viewModel.speechKeyInput = ""
+                        viewModel.discoveredSpeechModels = []
+                        viewModel.speechCatalogStatus = ""
+                        viewModel.feedback = nil
+                    }
+                )) {
                     ForEach(VoiceChannelChoice.allCases) { choice in
-                        let selected = viewModel.voiceChoice == choice
-                        Button {
-                            viewModel.voiceChoice = choice
-                            viewModel.speechKeyInput = ""
-                            viewModel.discoveredSpeechModels = []
-                            viewModel.speechCatalogStatus = ""
-                            viewModel.feedback = nil
-                        } label: {
-                            Text(choice.title)
-                                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                                .foregroundStyle(selected ? Color.accentBlue : Color.quiet)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 25)
-                                .background(selected ? Color.tile : Color.clear, in: RoundedRectangle(cornerRadius: 6.5, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                        .stroke(selected ? Color.accentBlue.opacity(0.35) : Color.clear, lineWidth: 0.75)
-                                )
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        Text(choice.title).tag(choice)
                     }
                 }
-                .padding(3)
-                .background(Color.pane, in: RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+                .pickerStyle(.segmented)
+                .labelsHidden()
 
                 Text(viewModel.voiceChoice.guideText)
                     .font(.system(size: 10.5))
@@ -1640,12 +1653,9 @@ struct ModelConfigView: View {
 
                 if viewModel.voiceChoice == .customSpeech {
                     customSpeechFieldsSection
-                } else {
-                    presetSpeechFieldsSection
                 }
             }
 
-            // Dialogue Bubble Feedback Preference Card
             Card(7, padding: 11) {
                 Toggle(isOn: $viewModel.form.speakWhileExecuting) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -1666,27 +1676,22 @@ struct ModelConfigView: View {
     private var customSpeechFieldsSection: some View {
         Divider().padding(.vertical, 1)
 
-            labeledField("语音协议") {
-                Picker("语音协议", selection: Binding(
-                    get: { viewModel.form.customSpeechProtocol },
-                    set: { nextProto in
-                        viewModel.form.customSpeechProtocol = nextProto
-                        if nextProto == .openaiAudio && DiscoveredModel.isRealtimeVision(viewModel.form.customSpeechModel) {
-                            viewModel.form.customSpeechModel = "gpt-4o-mini-transcribe"
-                        } else if nextProto != .openaiAudio && DiscoveredModel.isSpeechASR(viewModel.form.customSpeechModel) && !viewModel.form.customSpeechModel.contains("realtime") {
-                            viewModel.form.customSpeechModel = "qwen3.8-omni-flash-realtime"
-                        }
-                        viewModel.feedback = nil
-                    }
-                )) {
-                    ForEach(CustomSpeechProtocol.allCases) { proto in
-                        Text(proto.title).tag(proto)
-                    }
+        labeledField("语音协议") {
+            Picker("语音协议", selection: Binding(
+                get: { viewModel.form.customSpeechProtocol },
+                set: { nextProto in
+                    viewModel.form.customSpeechProtocol = nextProto
+                    viewModel.feedback = nil
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .labelsHidden()
+            )) {
+                ForEach(CustomSpeechProtocol.allCases) { proto in
+                    Text(proto.title).tag(proto)
+                }
             }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .labelsHidden()
+        }
 
         Text(viewModel.form.customSpeechProtocol.detailGuide)
             .font(.system(size: 10))
@@ -1694,7 +1699,7 @@ struct ModelConfigView: View {
             .fixedSize(horizontal: false, vertical: true)
 
         labeledField("接口地址") {
-            TextField("https://api.openai.com/v1 或 http://127.0.0.1:8000/v1", text: $viewModel.form.customSpeechEndpoint)
+            TextField("https://your-speech-api.example.com/v1", text: $viewModel.form.customSpeechEndpoint)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11, design: .monospaced))
         }
@@ -1718,7 +1723,7 @@ struct ModelConfigView: View {
                     fetchSpeechCatalog()
                 }
                 .buttonStyle(Soft(emphasis: true))
-                .disabled(viewModel.fetchingSpeechModels)
+                .disabled(viewModel.fetchingSpeechModels || activeSpeechEndpoint.isEmpty)
             }
         }
 
@@ -1733,7 +1738,7 @@ struct ModelConfigView: View {
             let matched = viewModel.discoveredSpeechModels.filter { item in
                 preferRealtime ? (item.capability == .realtime || item.isSpeechModel) : item.isSpeechModel
             }
-            return matched.isEmpty ? Array(viewModel.discoveredSpeechModels.prefix(25)) : matched
+            return matched.isEmpty ? Array(viewModel.discoveredSpeechModels.prefix(30)) : matched
         }()
 
         if !candidates.isEmpty {
@@ -1744,14 +1749,14 @@ struct ModelConfigView: View {
                         let recommended = item.isSpeechModel
                         Button {
                             viewModel.form.customSpeechModel = item.id
-                            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已选择自定义语音模型 \(item.id)", isPositive: true)
+                            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入语音模型 \(item.id)", isPositive: true)
                         } label: {
                             HStack {
                                 Text(item.id)
                                     .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: .monospaced))
                                     .lineLimit(1)
                                 Spacer()
-                                Text(selected ? "当前使用" : (recommended ? "✓ 语音模型" : "导入"))
+                                Text(selected ? "当前使用" : (recommended ? "✓ 导入语音模型" : "导入"))
                                     .font(.system(size: 9.5, weight: .semibold))
                                     .foregroundStyle((selected || recommended) ? Color.accentBlue : Color.quiet)
                             }
@@ -1768,97 +1773,13 @@ struct ModelConfigView: View {
         }
     }
 
-    @ViewBuilder
-    private var presetSpeechFieldsSection: some View {
-        if viewModel.voiceChoice == .webrtcRealtime || viewModel.voiceChoice == .bailianASR {
-            labeledField("语音地址") {
-                TextField("https://dashscope.aliyuncs.com/compatible-mode/v1", text: $viewModel.form.bailianSpeechEndpoint)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-            }
-        } else if viewModel.voiceChoice == .doubaoASR {
-            labeledField("服务地址") {
-                Text(ArkSpeech.planURL)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(Color.quiet)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-        }
-
-        if viewModel.voiceChoice != .macSystem {
-            speechKeyRow
-        }
-
-        if viewModel.voiceChoice == .webrtcRealtime {
-            labeledField("语音模型") {
-                HStack(spacing: 6) {
-                    TextField("qwen3.8-omni-flash-realtime", text: $viewModel.form.speechModel)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11, design: .monospaced))
-                    Button(viewModel.fetchingSpeechModels ? "…" : "获取") {
-                        fetchSpeechCatalog()
-                    }
-                    .buttonStyle(Soft(emphasis: true))
-                    .disabled(viewModel.fetchingSpeechModels)
-                }
-            }
-
-            if !viewModel.speechCatalogStatus.isEmpty {
-                Text(viewModel.speechCatalogStatus)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Color.quiet)
-            }
-
-            let rtcModels = viewModel.discoveredSpeechModels.filter { $0.capability == .realtime }
-            if !rtcModels.isEmpty {
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(rtcModels) { item in
-                            let selected = viewModel.form.speechModel == item.id
-                            Button {
-                                viewModel.form.speechModel = item.id
-                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入 \(item.id) 到实时语音通道", isPositive: true)
-                            } label: {
-                                HStack {
-                                    Text(item.id)
-                                        .font(.system(size: 10.5, weight: selected ? .semibold : .regular, design: .monospaced))
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Text(selected ? "当前使用" : "✓ 可导入")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(Color.accentBlue)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4.5)
-                                .background(selected ? Color.lightSea : Color.pane.opacity(0.6),
-                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .frame(maxHeight: 108)
-            }
-        } else if viewModel.voiceChoice == .bailianASR {
-            labeledField("识别引擎") {
-                Picker("", selection: $viewModel.form.recognition) {
-                    Text("千问 ASR 3.1").tag(SpeechSource.qwen)
-                    Text("Fun-ASR 实时").tag(SpeechSource.fun)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-        }
-    }
-
     private var speechKeyRow: some View {
         labeledField("语音密钥") {
             HStack(spacing: 6) {
                 SecureField(
                     speechHasDedicatedKey
                         ? "已存独立语音密钥，留空不修改"
-                        : (speechIsLocalEndpoint ? "本地服务可免填密钥" : (speechHasEffectiveKey ? "留空则自动复用同域名主密钥" : "粘贴独立语音 API Key")),
+                        : (speechIsLocalEndpoint ? "本地服务免填密钥" : (speechHasEffectiveKey ? "留空则复用同域名主密钥" : "粘贴语音服务 API Key")),
                     text: $viewModel.speechKeyInput
                 )
                 .textFieldStyle(.roundedBorder)
@@ -1901,36 +1822,6 @@ struct ModelConfigView: View {
             .background((ready ? Color.accentBlue : Color.orange).opacity(0.12), in: Capsule())
     }
 
-    private func applyDiscoveredBrainModel(_ item: DiscoveredModel) {
-        var p = viewModel.form.activeProvider
-        if item.capability == .realtime {
-            p.model = item.id
-            if !p.apiProtocol.isRealtimeProtocol {
-                p.apiProtocol = .webrtc
-            }
-            p.useToolCalls = true
-            if viewModel.form.speechModel.trimmed.isEmpty {
-                viewModel.form.speechModel = item.id
-            }
-            viewModel.form.activeProvider = p
-            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入实时主模型 \(item.id)", isPositive: true)
-        } else if p.apiProtocol.isRealtimeProtocol {
-            p.fallbackModel = item.id
-            if let gid = p.groundingProviderID {
-                updateGroundingProvider(id: gid) { $0.model = item.id }
-            }
-            viewModel.form.activeProvider = p
-            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已设为 WebRTC 定位模型 \(item.id)", isPositive: true)
-        } else {
-            p.model = item.id
-            p.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
-                baseURL: p.baseURL, model: item.id, id: p.id
-            )
-            viewModel.form.activeProvider = p
-            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入模型 \(item.id)", isPositive: true)
-        }
-    }
-
     private func updateGroundingProvider(id: String, mutate: (inout ProviderPreset) -> Void) {
         guard let idx = viewModel.form.providers.firstIndex(where: { $0.id == id }) else { return }
         mutate(&viewModel.form.providers[idx])
@@ -1939,7 +1830,7 @@ struct ModelConfigView: View {
 
     private func addGroundingCustomProvider() {
         let trimmedURL = viewModel.groundingCustomURL.trimmed
-        let normalized = (try? Endpoint.normalize(trimmedURL)) ?? trimmedURL
+        let normalized = trimmedURL.isEmpty ? "" : ((try? Endpoint.normalize(trimmedURL)) ?? trimmedURL)
         let name = viewModel.groundingCustomName.trimmed.isEmpty
             ? (URLComponents(string: normalized)?.host ?? "自定义定位接口")
             : viewModel.groundingCustomName.trimmed
@@ -1959,6 +1850,8 @@ struct ModelConfigView: View {
         active.groundingProviderID = custom.id
         viewModel.form.activeProvider = active
         viewModel.groundingKeyInput = ""
+        viewModel.groundingCustomName = ""
+        viewModel.groundingCustomURL = ""
         viewModel.discoveredGroundingModels = []
         viewModel.groundingCatalogStatus = ""
         viewModel.isAddingGroundingCustom = false
@@ -1999,7 +1892,7 @@ struct ModelConfigView: View {
         guard !viewModel.fetchingGroundingModels, let gp = viewModel.form.activeGroundingProvider else { return }
         viewModel.fetchingGroundingModels = true
         let endpoint = gp.baseURL
-        viewModel.groundingCatalogStatus = "正在获取定位供应商模型列表…"
+        viewModel.groundingCatalogStatus = "正在获取定位接口模型列表…"
         let typedKey = viewModel.groundingKeyInput.trimmed
         Task {
             defer { viewModel.fetchingGroundingModels = false }
@@ -2017,9 +1910,9 @@ struct ModelConfigView: View {
 
     private func addCustomProvider() {
         let trimmedURL = viewModel.customURL.trimmed
-        let normalized = (try? Endpoint.normalize(trimmedURL)) ?? trimmedURL
+        let normalized = trimmedURL.isEmpty ? "" : ((try? Endpoint.normalize(trimmedURL)) ?? trimmedURL)
         let name = viewModel.customName.trimmed.isEmpty
-            ? (URLComponents(string: normalized)?.host ?? "自定义接口")
+            ? (URLComponents(string: normalized)?.host ?? "自定义模型接口")
             : viewModel.customName.trimmed
         let custom = ProviderPreset(
             id: "custom-" + UUID().uuidString.prefix(8).lowercased(),
@@ -2034,6 +1927,8 @@ struct ModelConfigView: View {
         )
         viewModel.form.providers.append(custom)
         viewModel.form.activeProviderID = custom.id
+        viewModel.customName = ""
+        viewModel.customURL = ""
         viewModel.apiKeyInput = ""
         viewModel.feedback = nil
         state.notice = ""
@@ -2045,7 +1940,7 @@ struct ModelConfigView: View {
 
     private func deleteActiveProvider() {
         let currentID = viewModel.form.activeProviderID
-        guard !viewModel.form.activeProvider.builtIn, viewModel.form.providers.count > 1 else { return }
+        guard viewModel.form.providers.count > 1 else { return }
         viewModel.form.providers.removeAll { $0.id == currentID }
         viewModel.form.activeProviderID = viewModel.form.providers[0].id
         viewModel.apiKeyInput = ""
@@ -2074,13 +1969,11 @@ struct ModelConfigView: View {
     private func saveAllConfiguration() {
         state.notice = ""
         do {
-            let sKey = viewModel.voiceChoice == .doubaoASR ? "" : viewModel.speechKeyInput
-            let aKey = viewModel.voiceChoice == .doubaoASR ? viewModel.speechKeyInput : ""
             try state.save(
                 viewModel.form,
                 key: viewModel.apiKeyInput,
-                speechKey: sKey,
-                arkKey: aKey,
+                speechKey: viewModel.speechKeyInput,
+                arkKey: "",
                 groundingKey: viewModel.groundingKeyInput
             )
             viewModel.syncSavedForm(from: state)
@@ -2092,8 +1985,12 @@ struct ModelConfigView: View {
 
     private func fetchBrainCatalog() {
         guard !viewModel.fetchingModels else { return }
+        let endpoint = viewModel.form.activeEndpoint.trimmed
+        guard !endpoint.isEmpty else {
+            viewModel.catalogStatus = "请先填写接口地址后再点击获取模型。"
+            return
+        }
         viewModel.fetchingModels = true
-        let endpoint = viewModel.form.activeEndpoint
         viewModel.catalogStatus = "正在获取模型列表…"
         let typedKey = viewModel.apiKeyInput.trimmed
         Task {
@@ -2103,7 +2000,7 @@ struct ModelConfigView: View {
                 let list = try await ModelCatalogClient.fetch(baseURL: endpoint, key: effectiveKey)
                 viewModel.discoveredModels = list
                 let importable = list.filter { $0.capability.supportsVision }.count
-                viewModel.catalogStatus = "共获取 \(list.count) 个模型（\(importable) 个带 ✓ 可导入标记）"
+                viewModel.catalogStatus = "共获取 \(list.count) 个模型（\(importable) 个多模态视觉模型）"
             } catch {
                 viewModel.catalogStatus = error.localizedDescription.redacted
             }
@@ -2112,8 +2009,12 @@ struct ModelConfigView: View {
 
     private func fetchSpeechCatalog() {
         guard !viewModel.fetchingSpeechModels else { return }
-        viewModel.fetchingSpeechModels = true
         let endpoint = activeSpeechEndpoint
+        guard !endpoint.isEmpty else {
+            viewModel.speechCatalogStatus = "请先填写语音接口地址后再点击获取。"
+            return
+        }
+        viewModel.fetchingSpeechModels = true
         viewModel.speechCatalogStatus = "正在从语音接口获取可用模型…"
         let typedKey = viewModel.speechKeyInput.trimmed
         Task {
@@ -2122,13 +2023,8 @@ struct ModelConfigView: View {
                 let effectiveKey = typedKey.isEmpty ? ((try? Vault.speechKey(for: endpoint)) ?? "") : typedKey
                 let list = try await ModelCatalogClient.fetch(baseURL: endpoint, key: effectiveKey)
                 viewModel.discoveredSpeechModels = list
-                if viewModel.voiceChoice == .customSpeech {
-                    let speechCount = list.filter(\.isSpeechModel).count
-                    viewModel.speechCatalogStatus = "共获取 \(list.count) 个模型（其中 \(speechCount) 个语音/实时模型）"
-                } else {
-                    let rtcCount = list.filter { $0.capability == .realtime }.count
-                    viewModel.speechCatalogStatus = "共找到 \(rtcCount) 个可导入的实时语音模型"
-                }
+                let speechCount = list.filter(\.isSpeechModel).count
+                viewModel.speechCatalogStatus = "共获取 \(list.count) 个模型（其中 \(speechCount) 个语音/实时模型）"
             } catch {
                 viewModel.speechCatalogStatus = error.localizedDescription.redacted
             }
@@ -2177,8 +2073,8 @@ struct PermissionGuideView: View {
                         symbol: "waveform",
                         title: "系统语音识别",
                         subtitle: requiresSystemSpeechPermission
-                            ? "用于本机免密钥设备端中文听写。"
-                            : "当前已启用云端 / 自定义语音通道，此项可选。",
+                            ? "用于本机免密钥设备端原生听写（开盒即用）。"
+                            : "当前使用手动导入的语音接口，此项可选。",
                         key: "SpeechRecognition",
                         granted: state.speech,
                         optionalWhenDisabled: !requiresSystemSpeechPermission

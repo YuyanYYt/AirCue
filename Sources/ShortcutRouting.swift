@@ -408,7 +408,7 @@ enum ShortcutRequest: Equatable, Sendable {
             return .menu(.minimize, exact: nil)
         case "隐藏当前应用","隐藏窗口","隐藏当前窗口":
             return .menu(.hide, exact: nil)
-        case "返回上一页","网页后退","后退一页":
+        case "返回上一页","返回上个页面","网页后退","后退一页","后退","返回去","退回去","回到上一页","回上一页":
             return .menu(.back, exact: nil)
         case "前进下一页","网页前进","前进一页":
             return .menu(.forward, exact: nil)

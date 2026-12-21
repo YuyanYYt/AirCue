@@ -40,10 +40,23 @@ actor Stub:ActionPlanner {
         defer { try? FileManager.default.removeItem(at: base) }
         let dir=try LocalFiles(directory:base)
         var p=Preferences()
+        try check(p.activeEndpoint.isEmpty && p.model.isEmpty && p.fallbackModel.isEmpty && p.recognition == .system && p.providers.count == 1 && !p.providers[0].builtIn, "zero-preset out-of-the-box defaults")
+        p.activeProvider = ProviderPreset(
+            id: "test-chat",
+            name: "Test Chat",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .chat,
+            model: "qwen4-35b-a3b",
+            fallbackModel: "qwen4-max",
+            useToolCalls: false,
+            thinking: .off,
+            builtIn: false,
+            capabilities: ProviderCapabilities(thinkingParameterStyle: .enableThinking)
+        )
         p.settle=120
         try dir.save(p)
         try check(try dir.read()==p,"preferences")
-        try check(p.model=="qwen4-35b-a3b","default model")
+        try check(p.model=="qwen4-35b-a3b","configured model")
         try check(try Endpoint.normalize("https://EXAMPLE.com/v1/")=="https://example.com/v1","normalize")
         try rejects("insecure remote"){_=try Endpoint.normalize("http://example.com/v1")}
         try rejects("embedded auth"){_=try Endpoint.normalize("https://me@host/v1")}
@@ -66,7 +79,17 @@ actor Stub:ActionPlanner {
         try check(legacy.pace.imageLimit==1568 && legacy.pace.jpegQuality==0.80,"precise pace metrics")
         legacy.pace = .fast
         try check(legacy.pace.imageLimit==1024 && legacy.pace.jpegQuality==0.64,"fast pace metrics")
-        legacy.activeProviderID="volc-plan"
+        legacy.activeProvider = ProviderPreset(
+            id: "volc-plan",
+            name: "Volc Plan",
+            baseURL: ArkSpeech.planURL,
+            apiProtocol: .chat,
+            model: "doubao-seed-2.1-lite",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false,
+            capabilities: ProviderCapabilities(thinkingParameterStyle: .thinkingObject)
+        )
         legacy.pace = .balanced
         try check(legacy.effectiveToolCalls && legacy.model=="doubao-seed-2.1-lite","Volces Agent Plan isolated")
         for mode in [ThinkingMode.off,.providerDefault,.on,.low,.medium,.high] {
@@ -78,7 +101,7 @@ actor Stub:ActionPlanner {
             let expectedEffort:String? = [.low,.medium,.high].contains(mode) ? mode.rawValue : nil
             try check((o["reasoning_effort"] as? String)==expectedEffort,"effort \(mode)")
         }
-        p.activeProviderID="volc-plan"
+        p.activeProvider = legacy.activeProvider
         p=p.withModelOverride("doubao-seed-2.0-mini",thinking:.off)
         let req=try client.request(provider:Provider(p,token:key),input:"demo",image:nil)
         let body=try JSONSerialization.jsonObject(with:req.httpBody!) as! [String:Any]
@@ -560,6 +583,7 @@ private extension CoreTests {
         // 1. Chat mode: tool_calls + guideMode + capability-driven tool_choice (no hardcoded model-name branch)
         var chatPrefs = Preferences()
         chatPrefs.guideMode = true
+        chatPrefs.activeProvider.baseURL = "https://api.example.com/v1"
         chatPrefs.activeProvider.useToolCalls = true
         chatPrefs.activeProvider.thinking = .off
         chatPrefs.activeProvider.model = "qwen3.8-flash"
@@ -580,10 +604,17 @@ private extension CoreTests {
 
         // 2. Responses API mode: /responses, instructions, input_text/input_image, reasoning, json_object & tools
         var respPrefs = Preferences()
-        respPrefs.activeProviderID = "openai"
-        respPrefs.activeProvider.model = "gpt-4o"
-        respPrefs.activeProvider.useToolCalls = false
-        respPrefs.activeProvider.thinking = .medium
+        respPrefs.activeProvider = ProviderPreset(
+            id: "openai",
+            name: "OpenAI",
+            baseURL: "https://api.openai.com/v1",
+            apiProtocol: .responses,
+            model: "gpt-4o",
+            useToolCalls: false,
+            thinking: .medium,
+            builtIn: false,
+            capabilities: ProviderCapabilities(thinkingParameterStyle: .reasoningEffort)
+        )
         let respJsonReq = try client.request(provider: Provider(respPrefs, token: key), input: "hello", image: Data([1, 2]))
         let respJsonBody = try JSONSerialization.jsonObject(with: respJsonReq.httpBody!) as! [String: Any]
         try check(respJsonReq.url?.absoluteString == "https://api.openai.com/v1/responses", "responses endpoint")
@@ -613,16 +644,32 @@ private extension CoreTests {
         try check(guideEnum.contains("annotate") && guideEnum.contains("clear_annotations") && !guideEnum.contains("click"), "guide mode tool schema exposes only read-only actions")
 
         var qwenResp = Preferences()
-        qwenResp.activeProviderID = "bailian"
-        qwenResp.activeProvider.apiProtocol = .responses
-        qwenResp.activeProvider.thinking = .off
+        qwenResp.activeProvider = ProviderPreset(
+            id: "bailian",
+            name: "Bailian",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .responses,
+            model: "qwen3.5-plus",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false,
+            capabilities: ProviderCapabilities(thinkingParameterStyle: .enableThinking)
+        )
         let qwenRespBody = try JSONSerialization.jsonObject(with: client.request(provider: Provider(qwenResp, token: key), input: "x", image: nil).httpBody!) as! [String: Any]
         try check((qwenRespBody["reasoning"] as? [String: String])?["effort"] == "none", "qwen responses thinking off uses reasoning.effort=none")
 
         var arkResp = Preferences()
-        arkResp.activeProviderID = "volc-ark"
-        arkResp.activeProvider.model = "doubao-seed-2.0-pro"
-        arkResp.activeProvider.thinking = .on
+        arkResp.activeProvider = ProviderPreset(
+            id: "volc-ark",
+            name: "Volc Ark",
+            baseURL: "https://ark.cn-beijing.volces.com/api/v3",
+            apiProtocol: .responses,
+            model: "doubao-seed-2.0-pro",
+            useToolCalls: false,
+            thinking: .on,
+            builtIn: false,
+            capabilities: ProviderCapabilities(thinkingParameterStyle: .thinkingObject)
+        )
         let arkBody = try JSONSerialization.jsonObject(with: client.request(provider: Provider(arkResp, token: key), input: "x", image: nil).httpBody!) as! [String: Any]
         try check((arkBody["thinking"] as? [String: String])?["type"] == "enabled", "volces responses thinking enabled")
 
@@ -1189,18 +1236,38 @@ private extension CoreTests {
 
         // 3. L1 webrtc/realtime -> L2 HTTP Responses escalation protocol switching
         var rtcPrefs = Preferences()
-        rtcPrefs.activeProviderID = "bailian-webrtc"
-        try check(rtcPrefs.apiProtocol == .webrtc && rtcPrefs.model == "qwen3.8-omni-flash-realtime", "built-in bailian-webrtc preset")
+        rtcPrefs.activeProvider = ProviderPreset(
+            id: "custom-webrtc",
+            name: "Custom WebRTC",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .webrtc,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "qwen3.5-omni-plus",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        try check(rtcPrefs.apiProtocol == .webrtc && rtcPrefs.model == "qwen3.8-omni-flash-realtime", "manual webrtc preset")
         let l2FromRTC = rtcPrefs.withModelOverride("qwen4-max")
-        try check(l2FromRTC.apiProtocol == .chat && l2FromRTC.model == "qwen4-max", "L2 override switches Bailian webrtc -> chat")
+        try check(l2FromRTC.apiProtocol == .chat && l2FromRTC.model == "qwen4-max", "L2 override switches webrtc -> chat")
         let backToRTC = l2FromRTC.withModelOverride("qwen3.8-omni-flash-realtime")
         try check(backToRTC.apiProtocol == .webrtc && backToRTC.effectiveToolCalls, "realtime model override restores .webrtc + toolCalls")
 
         var rtPrefs = Preferences()
-        rtPrefs.activeProviderID = "bailian-realtime"
-        try check(rtPrefs.apiProtocol == .realtime && rtPrefs.model == "qwen3.8-omni-flash-realtime", "built-in bailian-realtime preset")
+        rtPrefs.activeProvider = ProviderPreset(
+            id: "custom-realtime",
+            name: "Custom Realtime",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .realtime,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "qwen3.5-omni-plus",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        try check(rtPrefs.apiProtocol == .realtime && rtPrefs.model == "qwen3.8-omni-flash-realtime", "manual realtime preset")
         let l2 = rtPrefs.withModelOverride("qwen4-max")
-        try check(l2.apiProtocol == .chat && l2.model == "qwen4-max", "L2 override switches Bailian realtime -> chat")
+        try check(l2.apiProtocol == .chat && l2.model == "qwen4-max", "L2 override switches realtime -> chat")
 
         // 4. RealtimeEventAccumulator streaming function_call, single-action guard, cancel & redaction
         var acc = RealtimeEventAccumulator()
@@ -1387,7 +1454,16 @@ private extension CoreTests {
                   "Rust Core.parse normalizes and accepts full macOS native shortcut chords")
 
         var rtcGroundingPrefs = Preferences()
-        rtcGroundingPrefs.activeProviderID = "bailian-webrtc"
+        rtcGroundingPrefs.activeProvider = ProviderPreset(
+            id: "custom-webrtc-grounding",
+            name: "Custom WebRTC",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .webrtc,
+            model: "qwen3.8-omni-flash-realtime",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
         let groundingPrefs = rtcGroundingPrefs.withModelOverride("qwen4-35b-a3b", thinking: .off)
         try check(groundingPrefs.apiProtocol == .chat && groundingPrefs.model == "qwen4-35b-a3b" && groundingPrefs.effectiveToolCalls,
                   "withModelOverride switches Bailian WebRTC to .chat for qwen4-35b-a3b visual grounding")

@@ -809,6 +809,13 @@ struct InputExecutor {
             return second
         }
         let mismatch = TargetMoved.hitChanged(cause + " / " + AXItem.comparison(expected, second))
+        if AXItem.sameHit(first, second),
+           AXItem.controlHydrated(expected, second, at: point),
+           let second, second.isEditableInput {
+            try ready(frame, at: point)
+            await report?("hydrated.input " + cause)
+            return second
+        }
         guard let verifyLink, AXItem.sameHit(first, second),
               AXItem.controlHydrated(expected, second, at: point),
               try await verifyLink() else { throw mismatch }
