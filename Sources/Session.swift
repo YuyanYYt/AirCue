@@ -1581,7 +1581,7 @@ extension Session {
     private func loop(id:UUID,target:AppTarget?,goal:String,browserPlan:BrowserTask?,guideForRun:Bool=false) async throws {
         let parts=practiceMode || strictForRun || browserPlan != nil || guideForRun ? [goal] : CommandPlan.steps(goal,apps:apps)
         let loopMaxSteps = (!practiceMode && (SearchSequence.episodeLabel(goal) != nil || parts.contains(where: { SearchSequence.episodeLabel($0) != nil })))
-            ? max(prefs.maxSteps, 20)
+            ? max(prefs.maxSteps, 24)
             : prefs.maxSteps
         guard parts.count<=loopMaxSteps else {throw DiveError("指令段数超过单次上限。")}
         var results=[String]()
@@ -2061,11 +2061,25 @@ extension Session {
             // while delegating visual coordinate grounding & reasoning to the configured multimodal brain
             // (same-provider e.g. qwen3.5-omni-plus or cross-provider e.g. gpt-6-luna / gpt-6.2-sol / doubao-seed-2.1-pro).
             let crossFallback=config.activeGroundingProvider?.fallbackModel.trimmed ?? ""
-            let primaryVision=escalationModelName
+            let primaryVision: String
+            // Result-first routing: for deeply nested episode-selection tasks on Bailian,
+            // route visual planning directly to flagship qwen4-max while keeping WebRTC active for live duplex voice;
+            // for all other tasks, start fast on primaryVision (e.g. qwen3.5-omni-plus) and escalate to qwen4-max on first friction.
+            if episode != nil,
+               config.activeGroundingProvider == nil,
+               config.activeEndpoint.lowercased().contains("aliyuncs.com") {
+                primaryVision = "qwen4-max"
+            } else {
+                primaryVision = escalationModelName
+            }
             config=config.groundingPreferences(overrideModel:primaryVision,thinking:.off)
-            if !crossFallback.isEmpty,
-               crossFallback.lowercased() != primaryVision.lowercased(),
-               !DiscoveredModel.isRealtimeVision(crossFallback) {
+            if config.activeEndpoint.lowercased().contains("aliyuncs.com"),
+               primaryVision.lowercased() != "qwen4-max" {
+                escalationModelName="qwen4-max"
+            } else if primaryVision.lowercased() != "qwen4-max",
+                      !crossFallback.isEmpty,
+                      crossFallback.lowercased() != primaryVision.lowercased(),
+                      !DiscoveredModel.isRealtimeVision(crossFallback) {
                 escalationModelName=crossFallback
             } else {
                 escalationModelName=""
@@ -2083,7 +2097,7 @@ extension Session {
         var fence=StepFence()
         var rejected=0
         var ordinalHint=false
-        let stepBudget = (!practiceMode && episode != nil) ? max(config.maxSteps, 20) : config.maxSteps
+        let stepBudget = (!practiceMode && episode != nil) ? max(config.maxSteps, 24) : config.maxSteps
         while step<stepBudget {
             try guardCurrent(id)
             let playRow = !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
@@ -2137,17 +2151,20 @@ extension Session {
             if !hasLocalTarget, let currentProv=activeProvider, config.autoEscalate {
                 let fallbackName=escalationModelName
                 if !fallbackName.isEmpty && fallbackName != config.model {
-                    if !escalated && policy.ineffective >= 2 {
+                    // Result-first escalation: escalate on the very first ineffective/rejected step in live mode
+                    // (preserving >= 2 threshold in practice/unit-test mode for deterministic test expectations).
+                    let escalateThreshold = practiceMode ? 2 : 1
+                    if !escalated && (policy.ineffective >= escalateThreshold || (!practiceMode && rejected >= 1)) {
                         let l2Prefs=currentProv.preferences.withModelOverride(fallbackName,thinking:.off)
                         if let l2=try? Provider(l2Prefs,token:currentProv.token) {
                             activeProvider=l2
                             escalated=true
                             policy.resetForModelEscalation()
                             lastEscalationModel=fallbackName
-                            measure("model.escalate",modelStart,"连续未见变化，升级至 \(fallbackName)",frame:frame,route:fallbackName)
+                            measure("model.escalate",modelStart,"遇阻自动升级至旗舰模型 \(fallbackName) 深度思考纠偏",frame:frame,route:fallbackName)
                             log("自动升级模型",detail:fallbackName,icon:"arrow.up.circle")
                         }
-                    } else if escalated && policy.ineffective == 0, let base=baseProvider {
+                    } else if practiceMode && escalated && policy.ineffective == 0, let base=baseProvider {
                         activeProvider=base
                         escalated=false
                         measure("model.fallback",modelStart,"已恢复主模型 \(config.model)",frame:frame,route:config.model)
@@ -2206,7 +2223,7 @@ extension Session {
                     provider: prov,
                     goal: planningGoal,
                     frame: planningFrame,
-                    previousImage: needsSelfCorrection ? previousStepJPEG : nil,
+                    previousImage: practiceMode ? nil : previousStepJPEG,
                     history: reflectionHistory,
                     apps: names
                 ) { [weak self] event in
