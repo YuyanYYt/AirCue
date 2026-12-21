@@ -28,6 +28,7 @@ enum SkydiveParityTests {
         try await testFinalPurificationRegressions()
         try await testUserLiveScenarioRegressions(base: base, key: key)
         try testCrossProviderGroundingAndEpisodeContinuationRegressions(base: base, key: key)
+        try await testCustomSpeechThinkingOutputModeAndFeedbackRegressions(base: base, key: key)
         print("PASS Skydive Parity Acceptance & Regression Suite (R1-R4)")
     }
 }
@@ -1431,5 +1432,131 @@ private extension SkydiveParityTests {
         try check(parsedDone.count == 1,
                   "sanitizeOperateArguments repairs concatenated JSON objects and unescaped newlines in summary")
         _ = key
+    }
+
+    @MainActor
+    static func testCustomSpeechThinkingOutputModeAndFeedbackRegressions(base: URL, key: String) async throws {
+        // 1. Custom Speech channel: endpointURL bare-origin /v1 auto-append, WAV RIFF framing, JSON parse, Preferences round-trip
+        let sttURL = try OpenAITranscriptionSpeech.endpointURL(baseURL: "https://openapi.junliai.org")
+        try check(sttURL.absoluteString == "https://openapi.junliai.org/v1/audio/transcriptions",
+                  "Custom STT appends /v1/audio/transcriptions on bare host: \(sttURL)")
+        let localSTTURL = try OpenAITranscriptionSpeech.endpointURL(baseURL: "http://127.0.0.1:8000/v1")
+        try check(localSTTURL.absoluteString == "http://127.0.0.1:8000/v1/audio/transcriptions",
+                  "Custom STT preserves local HTTP /v1 endpoint: \(localSTTURL)")
+
+        let pcmSample = Data([0x00, 0x10, 0xFF, 0x0F, 0x20, 0x08, 0xE0, 0xF7])
+        let wav = OpenAITranscriptionSpeech.makeWAV(pcm16Mono16k: pcmSample)
+        try check(wav.count == 44 + pcmSample.count &&
+                  String(data: wav.prefix(4), encoding: .ascii) == "RIFF" &&
+                  String(data: wav[8..<12], encoding: .ascii) == "WAVE",
+                  "OpenAITranscriptionSpeech builds valid 44-byte RIFF/WAVE header")
+        try check(OpenAITranscriptionSpeech.extractTranscribedText(from: Data(#"{"text":"帮我打开优酷视频"}"#.utf8)) == "帮我打开优酷视频",
+                  "OpenAITranscriptionSpeech extracts transcribed text from OpenAI JSON")
+
+        var customPrefs = Preferences()
+        customPrefs.recognition = .custom
+        customPrefs.customSpeechProtocol = .openaiAudio
+        customPrefs.customSpeechEndpoint = "https://openapi.junliai.org"
+        customPrefs.customSpeechModel = "gpt-4o-mini-transcribe"
+        let validatedCustom = try customPrefs.validated()
+        let encodedPrefs = try JSONEncoder().encode(validatedCustom)
+        let decodedPrefs = try JSONDecoder().decode(Preferences.self, from: encodedPrefs)
+        try check(decodedPrefs.recognition == .custom &&
+                  decodedPrefs.customSpeechProtocol == .openaiAudio &&
+                  decodedPrefs.customSpeechEndpoint == "https://openapi.junliai.org" &&
+                  decodedPrefs.customSpeechModel == "gpt-4o-mini-transcribe",
+                  "Custom speech Preferences serialize & round-trip cleanly")
+
+        let vm = ModelConfigViewModel()
+        vm.form = decodedPrefs
+        try check(vm.voiceChoice == .customSpeech, "ModelConfigViewModel maps .custom recognition to .customSpeech")
+        vm.form.customSpeechProtocol = .webrtcRealtime
+        vm.form.customSpeechModel = "gpt-4o-realtime-preview"
+        try check(vm.form.usesCustomWebRTCSpeech &&
+                  vm.form.usesWebRTCVoiceSession &&
+                  vm.form.effectiveWebRTCModel == "gpt-4o-realtime-preview",
+                  "Custom WebRTC speech routes through usesWebRTCVoiceSession cleanly")
+
+        // 2. Explicit Output Mode (Tool Call vs JSON Mode) & Thinking Level / Capability Detection
+        var chatPrefs = Preferences()
+        chatPrefs.activeProviderID = "bailian"
+        chatPrefs.activeProvider.apiProtocol = .chat
+        chatPrefs.activeProvider.model = "qwen4-max"
+        chatPrefs.activeProvider.useToolCalls = false
+        try check(chatPrefs.effectiveOutputMode == .jsonObject, "useToolCalls=false reports .jsonObject output mode")
+        let jsonReq = try ModelClient().request(provider: Provider(chatPrefs, token: key), input: "测试", image: nil)
+        let jsonBody = try JSONSerialization.jsonObject(with: jsonReq.httpBody!) as? [String: Any]
+        try check(jsonBody?["tools"] == nil && (jsonBody?["response_format"] as? [String: String])?["type"] == "json_object",
+                  "JSON Mode omits tools and attaches response_format: json_object")
+
+        chatPrefs.activeProvider.useToolCalls = true
+        chatPrefs.activeProvider.thinking = .high
+        chatPrefs.activeProvider.capabilities.thinkingParameterStyle = .enableThinking
+        try check(chatPrefs.effectiveOutputMode == .toolCall, "useToolCalls=true reports .toolCall output mode")
+        let thinkSupport = DiscoveredModel.thinkingSupport(for: chatPrefs.activeProvider)
+        try check(thinkSupport.supported && thinkSupport.parameterBadge.contains("百炼"),
+                  "Bailian qwen4-max reports thinking supported with Bailian parameter badge: \(thinkSupport)")
+        let toolThinkReq = try ModelClient().request(provider: Provider(chatPrefs, token: key), input: "测试", image: nil)
+        let toolThinkBody = try JSONSerialization.jsonObject(with: toolThinkReq.httpBody!) as? [String: Any]
+        try check(toolThinkBody?["tools"] != nil &&
+                  (toolThinkBody?["enable_thinking"] as? Bool) == true &&
+                  (toolThinkBody?["reasoning_effort"] as? String) == "high",
+                  "High thinking level attaches enable_thinking=true and reasoning_effort=high")
+
+        var pureRTCPrefs = Preferences()
+        pureRTCPrefs.activeProviderID = "bailian-webrtc"
+        pureRTCPrefs.activeProvider.fallbackModel = ""
+        let pureRTCThink = DiscoveredModel.thinkingSupport(for: pureRTCPrefs.activeProvider)
+        try check(!pureRTCThink.supported, "Pure Realtime without HTTP grounding model accurately reports thinking unsupported")
+
+        // 3. SpokenEdit queue slot hot-editing & LocalActionPlanner badge-tolerant named control fast-path
+        let chrome = AppTarget(id: "com.google.Chrome", name: "Google Chrome", path: URL(fileURLWithPath: "/Applications/Google Chrome.app"), handlesWeb: true)
+        let inlineResolved = SpokenEdit.resolvingInline("在哔哩哔哩搜索火影忍者，不对，改搜名侦探柯南", target: chrome, apps: [chrome])
+        try check(inlineResolved == "在哔哩哔哩搜索名侦探柯南", "SpokenEdit resolves inline search correction: \(inlineResolved)")
+        let rankEdit = SpokenEdit.parse("不对，点第四个")
+        try check(rankEdit?.applying(to: "点击第三个视频", target: chrome, apps: [chrome]) == "点击第四个视频",
+                  "SpokenEdit hot-edits queued rank slot without cancelling running search")
+        let epEdit = SpokenEdit.parse("不对，看第111集")
+        try check(epEdit?.applying(to: "我要看第631集", target: chrome, apps: [chrome]) == "我要看第111集",
+                  "SpokenEdit hot-edits queued episode number")
+
+        let bounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let badgeButton = AXItem(id: 7, role: "AXButton", label: "收件箱 (182)", frame: CGRect(x: 40, y: 160, width: 140, height: 28), canPress: true)
+        let ellipsisMenu = AXItem(id: 8, role: "AXMenuItem", label: "设置…", frame: CGRect(x: 40, y: 210, width: 140, height: 28), canPress: true)
+        let practiceSnap = try Practice(focused: true, draft: "").render(includeAX: false)
+        let customFrame = Observation(
+            pid: 1, bundle: "com.apple.mail", name: "邮件", windowID: 10, bounds: bounds,
+            ax: AXContext(windowTitle: "收件箱", windowFrame: bounds, items: [badgeButton, ellipsisMenu],
+                          focusedRole: "AXTextField", secure: false, focusedFrame: CGRect(x: 300, y: 100, width: 240, height: 32)),
+            picture: practiceSnap.picture, captured: Date()
+        )
+        try check(LocalActionPlanner.namedControl("点击收件箱", in: customFrame)?.id == 7 &&
+                  LocalActionPlanner.namedControl("点击设置", in: customFrame)?.id == 8,
+                  "LocalActionPlanner matches numeric badge '收件箱 (182)' and trailing ellipsis '设置…'")
+        try check(LocalActionPlanner.namedControl("点击第二行第四个视频", in: customFrame) == nil &&
+                  LocalActionPlanner.namedControl("点击谷歌下面的重要", in: customFrame) == nil,
+                  "LocalActionPlanner never intercepts visual grid ordinals or section-qualified targets")
+        try check(LocalActionPlanner.dictation("原样输入：Hello, AirCue!", in: customFrame) == Action(kind: .text, text: "Hello, AirCue!"),
+                  "LocalActionPlanner resolves literal dictation when an editor is focused")
+
+        // 4. ActionFeedback early-exit on window/title/focus change
+        let afterTitleChange = Observation(
+            pid: 1, bundle: "com.apple.mail", name: "邮件", windowID: 10, bounds: bounds,
+            ax: AXContext(windowTitle: "有旗标", windowFrame: bounds, items: [badgeButton],
+                          focusedRole: "AXTextField", secure: false, focusedFrame: CGRect(x: 300, y: 100, width: 240, height: 32)),
+            picture: practiceSnap.picture, captured: Date()
+        )
+        var sleptTotal = 0
+        let fb = try await ActionFeedback.collect(
+            before: customFrame,
+            action: Action(kind: .clickElement, id: 7),
+            settleMS: 260,
+            practice: false,
+            nowMS: { sleptTotal },
+            sleep: { ms in sleptTotal += ms },
+            observe: { afterTitleChange }
+        )
+        try check(fb.changed && fb.evidence == .title && fb.samples == 1 && sleptTotal == 165,
+                  "ActionFeedback exits early at 165ms on title change after click settle instead of full 260+260ms: \(fb.route), slept=\(sleptTotal)")
     }
 }

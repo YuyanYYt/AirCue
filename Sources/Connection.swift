@@ -47,6 +47,24 @@ enum APIProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum ActionOutputMode: String, CaseIterable, Identifiable, Sendable {
+    case toolCall = "tool"
+    case jsonObject = "json"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .toolCall: return "工具模式 (Tool)"
+        case .jsonObject: return "JSON 模式"
+        }
+    }
+    var shortBadge: String {
+        switch self {
+        case .toolCall: return "工具模式"
+        case .jsonObject: return "JSON模式"
+        }
+    }
+}
+
 enum ThinkingMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case off, providerDefault, on, low, medium, high
     var id: String { rawValue }
@@ -60,12 +78,31 @@ enum ThinkingMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .high: return "高"
         }
     }
+    var shortTitle: String {
+        switch self {
+        case .off: return "关闭"
+        case .providerDefault: return "默认"
+        case .on: return "开启"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
     static var standardChoices: [Self] { [.off, .providerDefault, .low, .medium, .high] }
 }
 
 struct ProviderCapabilities: Codable, Equatable, Sendable {
-    enum ThinkingStyle: String, Codable, Sendable {
+    enum ThinkingStyle: String, Codable, CaseIterable, Identifiable, Sendable {
         case reasoningEffort, enableThinking, thinkingObject, none
+        var id: String { rawValue }
+        var shortLabel: String {
+            switch self {
+            case .reasoningEffort: return "OpenAI Effort"
+            case .enableThinking: return "百炼 Thinking"
+            case .thinkingObject: return "火山 Thinking"
+            case .none: return "不传思考字段"
+            }
+        }
     }
     var supportsToolCalls: Bool = true
     var forcedToolChoiceSupported: Bool = true
@@ -105,17 +142,22 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
         audioOutputSupported = try c.decodeIfPresent(Bool.self, forKey: .audioOutputSupported) ?? d.audioOutputSupported
     }
 
-    static func defaults(for proto: APIProtocol, id: String = "") -> ProviderCapabilities {
-        _ = proto
-        let lower = id.lowercased()
-        let style: ThinkingStyle
-        if lower.hasPrefix("bailian") {
-            style = .enableThinking
-        } else if lower.hasPrefix("volc") {
-            style = .thinkingObject
-        } else {
-            style = .reasoningEffort
+    static func inferredThinkingStyle(baseURL: String, model: String = "", id: String = "") -> ThinkingStyle {
+        let lowerID = id.lowercased()
+        let lowerURL = baseURL.lowercased()
+        let lowerModel = model.lowercased()
+        if lowerID.hasPrefix("bailian") || lowerURL.contains("aliyuncs.com") || lowerModel.hasPrefix("qwen") || lowerModel.hasPrefix("qvq") {
+            return .enableThinking
         }
+        if lowerID.hasPrefix("volc") || lowerURL.contains("volces.com") || lowerModel.contains("doubao") {
+            return .thinkingObject
+        }
+        return .reasoningEffort
+    }
+
+    static func defaults(for proto: APIProtocol, id: String = "", baseURL: String = "", model: String = "") -> ProviderCapabilities {
+        _ = proto
+        let style = inferredThinkingStyle(baseURL: baseURL, model: model, id: id)
         return ProviderCapabilities(
             supportsToolCalls: true,
             forcedToolChoiceSupported: true,
@@ -159,7 +201,7 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
         self.builtIn = builtIn
         self.realtimeURLOverride = realtimeURLOverride
         self.groundingProviderID = groundingProviderID
-        self.capabilities = capabilities ?? .defaults(for: apiProtocol, id: id)
+        self.capabilities = capabilities ?? .defaults(for: apiProtocol, id: id, baseURL: baseURL, model: model)
     }
 
     init(from decoder: Decoder) throws {
@@ -176,7 +218,7 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
         realtimeURLOverride = try c.decodeIfPresent(String.self, forKey: .realtimeURLOverride)
         groundingProviderID = try c.decodeIfPresent(String.self, forKey: .groundingProviderID)
         capabilities = try c.decodeIfPresent(ProviderCapabilities.self, forKey: .capabilities)
-            ?? .defaults(for: apiProtocol, id: id)
+            ?? .defaults(for: apiProtocol, id: id, baseURL: baseURL, model: model)
     }
 
     static var defaults: [ProviderPreset] {
@@ -259,7 +301,62 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
 
     static func isSpeechASR(_ rawID: String) -> Bool {
         let m = rawID.trimmed.lowercased()
-        return m.contains("asr") || m.contains("whisper") || m.contains("paraformer") || m.contains("qwen-audio") || m.contains("sauc")
+        return m.contains("asr") || m.contains("whisper") || m.contains("transcribe") ||
+            m.contains("sensevoice") || m.contains("paraformer") || m.contains("qwen-audio") || m.contains("sauc")
+    }
+
+    struct ThinkingSupportInfo: Equatable, Sendable {
+        let supported: Bool
+        let parameterBadge: String
+        let guidance: String
+    }
+
+    static func thinkingSupport(for preset: ProviderPreset, groundingPreset: ProviderPreset? = nil, groundingModel: String = "") -> ThinkingSupportInfo {
+        if preset.apiProtocol.isRealtimeProtocol {
+            let cleanGrounding = groundingModel.trimmed
+            if !cleanGrounding.isEmpty && !isRealtimeVision(cleanGrounding) {
+                let targetPreset = groundingPreset ?? preset
+                let style = ProviderCapabilities.inferredThinkingStyle(baseURL: targetPreset.baseURL, model: cleanGrounding, id: targetPreset.id)
+                return ThinkingSupportInfo(
+                    supported: targetPreset.capabilities.supportsThinking && targetPreset.capabilities.thinkingParameterStyle != .none,
+                    parameterBadge: "定位模型支持思考 · \(style.shortLabel)",
+                    guidance: "实时主模型负责零延迟听音，思考等级将作用于定位模型（\(cleanGrounding)）。"
+                )
+            }
+            return ThinkingSupportInfo(
+                supported: false,
+                parameterBadge: "实时流直出 · 无独立思考开关",
+                guidance: "纯实时音视频模型为低延迟直出，不支持推理思考等级；如需深度思考可填写非实时「定位模型」或切换 Chat/Responses。"
+            )
+        }
+        let m = preset.model.trimmed.lowercased()
+        if isSpeechASR(m) || m.hasPrefix("gpt-3.5") || m.contains("embedding") {
+            return ThinkingSupportInfo(
+                supported: false,
+                parameterBadge: "该模型不支持思考等级",
+                guidance: "当前填写的模型不支持深度思考参数。"
+            )
+        }
+        guard preset.capabilities.supportsThinking, preset.capabilities.thinkingParameterStyle != .none else {
+            return ThinkingSupportInfo(
+                supported: false,
+                parameterBadge: "思考参数已禁用",
+                guidance: "当前接口已设为不附带思考字段，兼容不支持思考参数的第三方中转。"
+            )
+        }
+        let style = preset.capabilities.thinkingParameterStyle
+        let fieldDesc: String
+        switch style {
+        case .enableThinking: fieldDesc = "enable_thinking + reasoning_effort"
+        case .thinkingObject: fieldDesc = "thinking.type"
+        case .reasoningEffort: fieldDesc = "reasoning_effort / reasoning.effort"
+        case .none: fieldDesc = "无"
+        }
+        return ThinkingSupportInfo(
+            supported: true,
+            parameterBadge: "可设置思考等级 · \(style.shortLabel)",
+            guidance: "请求将自动携带 \(fieldDesc) 参数（调高有助于深层选集与视觉自我纠偏，关闭则响应最快）。"
+        )
     }
 
     var isSpeechModel: Bool {
@@ -363,12 +460,35 @@ struct Preferences: Codable, Equatable, Sendable {
     /// Optional dedicated WebRTC realtime voice+video channel running independently of the primary thinking/vision brain.
     var useWebRTCSpeechChannel: Bool = false
     var speechModel: String = "qwen3.8-omni-flash-realtime"
+    /// User-configurable custom speech channel (OpenAI `/audio/transcriptions`, custom WebRTC, or custom Realtime WS).
+    var customSpeechProtocol: CustomSpeechProtocol = .openaiAudio
+    var customSpeechEndpoint: String = "https://api.openai.com/v1"
+    var customSpeechModel: String = "gpt-4o-mini-transcribe"
+    var customSpeechRealtimeURL: String = ""
+
+    var effectiveCustomSpeechEndpoint: String {
+        let trimmed = customSpeechEndpoint.trimmed
+        return trimmed.isEmpty ? activeEndpoint : trimmed
+    }
+
+    var effectiveCustomSpeechModel: String {
+        let trimmed = customSpeechModel.trimmed
+        if !trimmed.isEmpty { return trimmed }
+        return customSpeechProtocol.defaultModelPlaceholder.components(separatedBy: "/").first?.trimmed ?? "whisper-1"
+    }
+
+    var usesCustomWebRTCSpeech: Bool {
+        recognition == .custom && customSpeechProtocol == .webrtcRealtime
+    }
 
     var usesWebRTCVoiceSession: Bool {
-        apiProtocol == .webrtc || useWebRTCSpeechChannel
+        apiProtocol == .webrtc || useWebRTCSpeechChannel || usesCustomWebRTCSpeech
     }
 
     var effectiveWebRTCEndpoint: String {
+        if usesCustomWebRTCSpeech {
+            return effectiveCustomSpeechEndpoint
+        }
         if useWebRTCSpeechChannel && !bailianSpeechEndpoint.trimmed.isEmpty {
             return bailianSpeechEndpoint
         }
@@ -376,6 +496,10 @@ struct Preferences: Codable, Equatable, Sendable {
     }
 
     var effectiveWebRTCModel: String {
+        if usesCustomWebRTCSpeech {
+            let m = customSpeechModel.trimmed
+            return m.isEmpty ? "qwen3.8-omni-flash-realtime" : m
+        }
         if useWebRTCSpeechChannel && !speechModel.trimmed.isEmpty {
             return speechModel.trimmed
         }
@@ -383,6 +507,26 @@ struct Preferences: Codable, Equatable, Sendable {
             return model
         }
         return speechModel.trimmed.isEmpty ? "qwen3.8-omni-flash-realtime" : speechModel.trimmed
+    }
+
+    var effectiveWebRTCOverride: String? {
+        if usesCustomWebRTCSpeech {
+            let o = customSpeechRealtimeURL.trimmed
+            return o.isEmpty ? nil : o
+        }
+        return activeProvider.realtimeURLOverride
+    }
+
+    var effectiveOutputMode: ActionOutputMode {
+        if apiProtocol.isRealtimeProtocol {
+            if let gp = activeGroundingProvider,
+               !effectiveGroundingModel.isEmpty,
+               !DiscoveredModel.isRealtimeVision(effectiveGroundingModel) {
+                return (gp.useToolCalls && gp.capabilities.supportsToolCalls) ? .toolCall : .jsonObject
+            }
+            return .toolCall
+        }
+        return (activeProvider.useToolCalls && activeProvider.capabilities.supportsToolCalls) ? .toolCall : .jsonObject
     }
 
     var activeProvider: ProviderPreset {
@@ -445,7 +589,7 @@ struct Preferences: Codable, Equatable, Sendable {
                 preset.apiProtocol = prefersChat ? .chat : .responses
                 preset.useToolCalls = true
             } else {
-                preset.useToolCalls = true
+                // Respect user's explicit Tool vs JSON choice on the grounding provider!
             }
             if let thinking { preset.thinking = thinking }
             copy.activeProvider = preset
@@ -515,6 +659,17 @@ struct Preferences: Codable, Equatable, Sendable {
         guard p.speechModel.count <= 180, p.speechModel == p.speechModel.redacted else {
             throw DiveError("请检查语音模型名称格式，避免填入密钥。")
         }
+        if !p.customSpeechEndpoint.trimmed.isEmpty {
+            p.customSpeechEndpoint = try Endpoint.normalize(p.customSpeechEndpoint)
+        }
+        p.customSpeechModel = p.customSpeechModel.trimmed
+        guard p.customSpeechModel.count <= 180, p.customSpeechModel == p.customSpeechModel.redacted else {
+            throw DiveError("请检查自定义语音模型名称格式，避免填入密钥。")
+        }
+        p.customSpeechRealtimeURL = p.customSpeechRealtimeURL.trimmed
+        if !p.customSpeechRealtimeURL.isEmpty {
+            p.customSpeechRealtimeURL = try Endpoint.validateRealtimeOverride(p.customSpeechRealtimeURL)
+        }
         guard (3...40).contains(p.maxSteps), (100...1200).contains(p.settle) else {
             throw DiveError("请检查最大步数（3–40）和动作间隔（100–1200ms）。")
         }
@@ -556,6 +711,10 @@ extension Preferences {
         textEventMilliseconds = try c.decodeIfPresent(Double.self, forKey: .textEventMilliseconds) ?? defaults.textEventMilliseconds
         useWebRTCSpeechChannel = try c.decodeIfPresent(Bool.self, forKey: .useWebRTCSpeechChannel) ?? defaults.useWebRTCSpeechChannel
         speechModel = try c.decodeIfPresent(String.self, forKey: .speechModel) ?? defaults.speechModel
+        customSpeechProtocol = try c.decodeIfPresent(CustomSpeechProtocol.self, forKey: .customSpeechProtocol) ?? defaults.customSpeechProtocol
+        customSpeechEndpoint = try c.decodeIfPresent(String.self, forKey: .customSpeechEndpoint) ?? defaults.customSpeechEndpoint
+        customSpeechModel = try c.decodeIfPresent(String.self, forKey: .customSpeechModel) ?? defaults.customSpeechModel
+        customSpeechRealtimeURL = try c.decodeIfPresent(String.self, forKey: .customSpeechRealtimeURL) ?? defaults.customSpeechRealtimeURL
     }
 }
 
@@ -586,7 +745,7 @@ enum Endpoint {
         c.scheme = scheme
         var path = c.path
         while path.hasSuffix("/") { path.removeLast() }
-        for suffix in ["/chat/completions", "/responses", "/models"] {
+        for suffix in ["/chat/completions", "/responses", "/models", "/audio/transcriptions"] {
             if path.lowercased().hasSuffix(suffix) {
                 path = String(path.dropLast(suffix.count))
                 while path.hasSuffix("/") { path.removeLast() }

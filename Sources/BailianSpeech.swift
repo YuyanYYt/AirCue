@@ -4,6 +4,7 @@ enum SpeechSource: String, Codable, CaseIterable, Identifiable, Sendable {
     case qwen = "qwen-audio-3.1-asr-flash-streaming"
     case fun = "fun-asr-realtime"
     case system, ark
+    case custom = "custom-speech"
     var id:String {rawValue}
     var isBailian:Bool {self == .qwen || self == .fun}
     var label:String {
@@ -12,6 +13,7 @@ enum SpeechSource: String, Codable, CaseIterable, Identifiable, Sendable {
         case .fun:return "百炼 · Fun-ASR 实时识别"
         case .system:return "系统中文听写"
         case .ark:return "豆包流式语音识别 2.0"
+        case .custom:return "自定义语音服务"
         }
     }
     func credentials(in prefs:Preferences) throws -> String? {
@@ -21,6 +23,9 @@ enum SpeechSource: String, Codable, CaseIterable, Identifiable, Sendable {
         case .qwen,.fun:
             _=try BailianSpeech.address(prefs.endpoint)
             return prefs.endpoint
+        case .custom:
+            let ep = try Endpoint.normalize(prefs.effectiveCustomSpeechEndpoint)
+            return ep
         }
     }
 }

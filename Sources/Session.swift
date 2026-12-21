@@ -196,12 +196,17 @@ final class Session: ObservableObject {
     var voiceReady:Bool {
         guard mic else {return false}
         if prefs.usesWebRTCVoiceSession {
-            return Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) && configured && screen && access
+            let rtcEp = prefs.effectiveWebRTCEndpoint
+            let rtcKeyOK = Endpoint.isLocal(rtcEp) || Vault.speechConfigured(rtcEp)
+            return rtcKeyOK && configured && screen && access
         }
         switch prefs.recognition {
         case .system:return speech
         case .ark:return arkConfigured
         case .qwen,.fun:return bailianConfigured
+        case .custom:
+            let customEp = prefs.effectiveCustomSpeechEndpoint
+            return (try? Endpoint.normalize(customEp)) != nil && (Endpoint.isLocal(customEp) || Vault.speechConfigured(customEp))
         }
     }
     var accessCount:Int { [access,screen,mic,speech].filter{$0}.count }
@@ -613,7 +618,14 @@ final class Session: ObservableObject {
             try Vault.put(groundingKey, for: gp.baseURL)
         }
         if !speechKey.trimmed.isEmpty {
-            let speechTarget = p.usesWebRTCVoiceSession ? p.effectiveWebRTCEndpoint : p.endpoint
+            let speechTarget: String
+            if p.usesWebRTCVoiceSession {
+                speechTarget = p.effectiveWebRTCEndpoint
+            } else if p.recognition == .custom {
+                speechTarget = p.effectiveCustomSpeechEndpoint
+            } else {
+                speechTarget = p.endpoint
+            }
             try Vault.putSpeechKey(speechKey, for: speechTarget)
         }
         if !arkKey.trimmed.isEmpty { try Vault.putSpeechKey(arkKey, for: ArkSpeech.planURL) }
@@ -833,7 +845,9 @@ final class Session: ObservableObject {
         voiceAppID=global ? activeID() : selectedID
         permissions()
         if prefs.usesWebRTCVoiceSession {
-            guard configured && Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) else {
+            let rtcEp = prefs.effectiveWebRTCEndpoint
+            let rtcKeyOK = Endpoint.isLocal(rtcEp) || Vault.speechConfigured(rtcEp)
+            guard configured && rtcKeyOK else {
                 page = .settings; flash = "请先保存主模型与实时语音通道的 API 密钥。"; onLauncherClose?(); onMain?(); return
             }
             guard mic, screen, access else {
@@ -984,7 +998,8 @@ final class Session: ObservableObject {
                    (replacing ? "改口，取消尚未派发的动作":(partial ? "听到口头暂停":"已停止本轮操作"))+" · 第 \(steering.revision) 次调整，保持聆听",since:start)
     }
     private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool) {
-        for (i,phrase) in phrases.enumerated() {
+        for (i,rawPhrase) in phrases.enumerated() {
+            let phrase = literal ? rawPhrase : SpokenEdit.resolvingInline(rawPhrase, target: currentTarget, apps: apps)
             var request=phrase
             // Guard against speaker audio reverb / background song echo re-triggering the exact same media toggle within 5.5s.
             if !literal, let toggle = MediaIntent.parse(phrase),
@@ -996,7 +1011,48 @@ final class Session: ObservableObject {
             if !literal, let toggle = MediaIntent.parse(phrase) {
                 lastMediaToggle = (toggle, Date())
             }
-            if i==0 {
+            let reconsider = (i == 0) || (!literal && SpokenEdit.begins(phrase))
+            if reconsider && !literal, let edit = SpokenEdit.parse(phrase) {
+                var updatedQueued = false
+                var sameTask = true
+                for idx in backlog.indices.reversed() {
+                    let queuedGoal = backlog[idx]
+                    if let revised = edit.applying(to: queuedGoal, target: currentTarget, apps: apps) {
+                        backlog[idx] = revised
+                        lastUserUtterance = revised
+                        showBanner("已热改待执行指令")
+                        voiceEvent("voice.edit.queued", "就地更新队列槽位 → \(revised)")
+                        updatedQueued = true
+                        break
+                    }
+                    if AppTarget.requestedStart(queuedGoal, apps: apps) != nil {
+                        sameTask = false
+                        break
+                    }
+                }
+                if updatedQueued { continue }
+                if sameTask, busy, !activeGoal.isEmpty,
+                   let revisedActive = edit.applying(to: activeGoal, target: currentTarget, apps: apps) {
+                    let preservedTail = backlog
+                    let preservedTimes = speechTimes
+                    interruptSpeech(replacing: true)
+                    backlog = [revisedActive] + preservedTail
+                    speechTimes = [.init()] + preservedTimes
+                    lastUserUtterance = revisedActive
+                    advanceSpeech()
+                    continue
+                }
+                if !busy, backlog.isEmpty, let previous = steering.turns.last,
+                   Date().timeIntervalSince(previous.ended) < 45,
+                   previous.app == currentTarget?.id,
+                   let revisedPrev = edit.applying(to: previous.goal, target: currentTarget, apps: apps) {
+                    backlog.append(revisedPrev)
+                    speechTimes.append(.init())
+                    lastUserUtterance = revisedPrev
+                    continue
+                }
+            }
+            if reconsider {
                 let decision=steering.classify(phrase,active:busy ? activeGoal:nil,queued:backlog.last,
                     target:currentTarget,apps:apps,dictating:literal)
                 switch decision {
@@ -2102,15 +2158,19 @@ extension Session {
             try guardCurrent(id)
             let playRow = !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
                 ? PlaybackIntent.first(in:frame.ax.items,query:resultQuery):nil
-            let allowDirectNamed = !guide && confirmBeforeFollowUp==nil && singleClick && !ordinal && !strictForRun && !practiceMode
-            let named = allowDirectNamed ? ClickRequest.namedButton(goal,in:frame.ax.items,bounds:frame.bounds):nil
+            let localDictation = (!guide && confirmBeforeFollowUp==nil && step==0 && !strictForRun && !practiceMode)
+                ? LocalActionPlanner.dictation(goal, in: frame) : nil
+            let allowDirectNamed = !guide && confirmBeforeFollowUp==nil && singleClick && !ordinal && !strictForRun && !practiceMode && localDictation == nil
+            let named = allowDirectNamed
+                ? (ClickRequest.namedButton(goal,in:frame.ax.items,bounds:frame.bounds) ?? LocalActionPlanner.namedControl(goal, in: frame))
+                : nil
             var ocrPoint:CGPoint?
             if allowDirectNamed,named==nil,let targetDesc=ClickRequest.namedTarget(goal) {
                 ocrPoint=await VisualSearch.locateTarget(name:targetDesc.name,region:targetDesc.region,in:frame)
                 try guardCurrent(id)
             }
             let row=playRow ?? named
-            let hasLocalTarget = row != nil || ocrPoint != nil
+            let hasLocalTarget = localDictation != nil || row != nil || ocrPoint != nil
             if !hasLocalTarget {
                 try frame.requireVisualContent()
                 if activeProvider==nil {
@@ -2155,7 +2215,7 @@ extension Session {
                     // (preserving >= 2 threshold in practice/unit-test mode for deterministic test expectations).
                     let escalateThreshold = practiceMode ? 2 : 1
                     if !escalated && (policy.ineffective >= escalateThreshold || (!practiceMode && rejected >= 1)) {
-                        let l2Prefs=currentProv.preferences.withModelOverride(fallbackName,thinking:.off)
+                        let l2Prefs=currentProv.preferences.withModelOverride(fallbackName,thinking:practiceMode ? .off : nil)
                         if let l2=try? Provider(l2Prefs,token:currentProv.token) {
                             activeProvider=l2
                             escalated=true
@@ -2188,7 +2248,7 @@ extension Session {
                 [
                     "\(actionGoal)。目标：精确进入该作品并播放第\(number)集（或第\(number)话）。请严格按三步通用选集法则执行：",
                     "① 若当前仍在搜索结果页：绝不可在搜索结果页反复向下滚动找单集，也严禁在搜索结果页直接返回 done；若正片卡片旁已直接展开选集区间与「\(number)」集按钮可直接点，否则先点击匹配该作品的正片海报、主标题或「立即播放」进入作品播放详情页。",
-                    "② 进入播放页后定位「选集」区：若选集仅显示单行少量预览集数（未见完整网格或数字区间标签），先点击选集标题行的「选集」「全部」「展开」或右侧「>」箭头展开完整选集抽屉；在完整选集面板中，若当前可见集号不含 \(number)，先点击包含 \(number) 的数字区间标签（如 1-50、201-250、601-650 等）；若需滚动选集网格，将 scroll 的 x,y 放在选集列表内（向下滚找更大集号用负 dy 如 -360，向上滚找更小集号用正 dy 如 360，向左滚用正 dx，向右滚用负 dx），露出后精确 click 标有「\(number)」的单集按钮。",
+                    "② 进入播放页后定位「选集」区：若选集仅显示单行少量预览集数（未见完整网格或数字区间标签），直接点击「选集」标题行最右侧的向右「>」箭头或「查看全部 / 全部 / 展开」（注意避开「TV版 / 国语版」等版本切换的向下小箭头 v）；在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
                     "③ 完成核验：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。只有点击「\(number)」集并确认播放器标题或选集高亮已处于第 \(number) 集时才可返回 done（摘要写明作品与第 \(number) 集）；若遇 VIP/付费/登录拦截无法播放则返回 ask。"
                 ].joined()
             } ?? actionGoal)
@@ -2279,6 +2339,8 @@ extension Session {
             do {
                 if !pendingStepActions.isEmpty {
                     a = pendingStepActions.removeFirst()
+                } else if let localDictation {
+                    a = localDictation
                 } else if let row {
                     if playRow != nil,PlaybackIntent.isPause(row.label) {return "第一项已显示暂停按钮，保持播放。"}
                     a=Action(kind:.clickElement,id:row.id)
@@ -2603,7 +2665,7 @@ extension Session {
                 measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
                 rejected+=1
                 guard rejected<=2 else {throw DiveError("未找到有效控件，已跳过重复点击。")}
-                history.append("同一位置没有生效，已跳过。不要再点此处。请改用有效的 AX 控件或快捷键，例如搜索用 CMD+F。")
+                history.append("同一坐标刚才点击未展开，严禁再次 click 同一位置！若目标是「更多」、下拉箭头或浮层菜单，它可能是悬停菜单（Hover Menu）：请立即改用 {\"kind\":\"move\",\"x\":\(a.x ?? 500),\"y\":\(a.y ?? 500)} 仅将指针移上去悬停展开（不要 click），或对区间标签栏做横向 scroll，或微调到相邻其他可见按钮。")
                 frame=try await observe(pid,id:id)
                 continue
             }
@@ -2746,9 +2808,11 @@ extension Session {
                     var check=try await observe(pid,id:id)
                     try guardCurrent(id)
                     let visual=(a.isVisualTap || a.kind == .clickElement) && !strictForRun && !review
+                    var firstPatchRecheck: Observation? = nil
                     if visual,frame.mismatch(check,for:a,afterReview:false) == .patch {
                         // A hover preview or transient overlay can cover the
                         // point for one frame. Only re-read, never replay input.
+                        firstPatchRecheck = check
                         try await Task.sleep(for:.milliseconds(95))
                         check=try await observe(pid,id:id)
                         try guardCurrent(id)
@@ -2771,9 +2835,18 @@ extension Session {
                             return AXItem.sameHit(h1, h2)
                         }()
                         let stationaryHeaderBar = !ordinal && relY >= 26 && relY <= 96 && relX >= 110 && winRect.contains(point)
-                        if sameConcreteControl || stationaryHeaderBar {
+                        let settledBesideDynamicVideo: Bool = {
+                            guard let firstPatchRecheck,
+                                  firstPatchRecheck.ax.windowTitle == check.ax.windowTitle,
+                                  Core.change(firstPatchRecheck.picture.sample, check.picture.sample) < 0.14 else { return false }
+                            return ordinal
+                                ? firstPatchRecheck.stableLinkPoint(point, comparedTo: check)
+                                : firstPatchRecheck.stableControlPoint(point, comparedTo: check)
+                        }()
+                        if sameConcreteControl || stationaryHeaderBar || settledBesideDynamicVideo {
                             resolvedRebound = a
-                            measure("target.recheck", mark, "动态背景或轮播占位词变化，顶栏/控件位置稳定", frame: check, target: point, route: sameConcreteControl ? "control.stable" : "header.stable")
+                            let route = sameConcreteControl ? "control.stable" : (stationaryHeaderBar ? "header.stable" : "local.settled")
+                            measure("target.recheck", mark, "动态视频背景或微弱辉光变化，当前点击落点局部静止稳定", frame: check, target: point, route: route)
                         }
                     }
                     guard let rebound = resolvedRebound else {
@@ -2963,10 +3036,18 @@ extension Session {
                 previousStepJPEG = previous.picture.jpeg
             }
             let verifyStart=Timeline.Anchor()
-            if a.effect {try await Task.sleep(for:.milliseconds(prefs.settle))}
-            try guardCurrent(id)
             phase = .observing
-            frame=try await observe(pid,id:id)
+            let postFeedback = try await ActionFeedback.collect(
+                before: previous,
+                action: a,
+                settleMS: prefs.settle,
+                practice: practiceMode
+            ) { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.observe(pid, id: id)
+            }
+            try guardCurrent(id)
+            frame = postFeedback.frame
             if !practiceMode, frame.pid > 0, frame.pid != pid {
                 pid = frame.pid
                 if let matched = apps.first(where: { $0.id == frame.bundle }) {
@@ -2975,15 +3056,22 @@ extension Session {
                 currentApp = frame.name
             }
             let changed:Bool
-            do {changed=try policy.observed(previous,frame,action:a)}
+            do {changed=try policy.accept(postFeedback, before: previous, action: a)}
             catch {
                 measure("verify.failed",verifyStart,error.localizedDescription.redacted.compact,frame:frame,target:point,
-                        change:Core.change(previous.picture.sample,frame.picture.sample))
+                        change:postFeedback.change,route:postFeedback.route)
                 throw error
             }
-            let outcome=changed ? "窗口或焦点有变化" : "暂未检测到变化"
-            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:Core.change(previous.picture.sample,frame.picture.sample))
+            let outcome = postFeedback.summary
+            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:postFeedback.change,route:postFeedback.route)
             history.append("\(previous.name) / \(description) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
+            if let hint = postFeedback.plannerHint {
+                history.append(hint)
+            }
+            if localDictation != nil, changed {
+                log(a.desc, detail: "\(previous.name) · 已写入焦点编辑框", icon: a.symbol, ms: elapsed)
+                return "已向当前输入框写入指定内容。"
+            }
             if !changed {
                 pendingStepActions.removeAll()
             }

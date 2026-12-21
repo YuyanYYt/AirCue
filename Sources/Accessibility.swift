@@ -101,6 +101,7 @@ struct AXContext: Sendable {
     let focusedRole: String
     let secure: Bool
     let focusedFrame: CGRect?
+    var scrollAreas: [CGRect] = []
 }
 
 /// AX reads are synchronous IPC. Run these methods off the main thread.
@@ -149,6 +150,7 @@ final class AXInspector: Sendable {
               windowFrame.intersects(bounds) else { return Self.empty() }
         let visible = windowFrame.intersection(bounds)
         var result = [AXItem]()
+        var scrollAreas = [CGRect]()
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var next = 0
         var visited = Set<AXUIElement>()
@@ -159,6 +161,12 @@ final class AXInspector: Sendable {
             guard visited.insert(current).inserted,
                   let node = depth == 0 ? root : readNode(current), !node.secure, !node.hidden else { continue }
             if let frame = node.frame, !visible.intersects(frame) { continue }
+            if ["AXScrollArea", "AXWebArea"].contains(node.role), let frame = node.frame {
+                let clipped = frame.intersection(visible)
+                if clipped.width >= 80 && clipped.height >= 80 {
+                    scrollAreas.append(clipped)
+                }
+            }
             if node.enabled, Self.controls.contains(node.role), let frame = node.frame,
                visible.contains(frame), DispatchTime.now() < deadline,
                let hit = topmost(at: Self.center(frame), pid: pid),
@@ -182,7 +190,8 @@ final class AXInspector: Sendable {
         }
         let focusFrame = focus?.frame.flatMap { visible.contains($0) ? $0 : nil }
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
-                         focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame)
+                         focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
+                         scrollAreas: scrollAreas)
     }
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {

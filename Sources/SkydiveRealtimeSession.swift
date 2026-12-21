@@ -243,11 +243,13 @@ final class SkydiveRealtimeCoordinator {
 
     /// Pre-warm a reserved WebRTC PeerConnection in the background (Skydive `rtc_reservation`).
     func warmReserve(prefs: Preferences, apps: [String], store: RunStore?) {
-        guard prefs.apiProtocol == .webrtc, Vault.configured(prefs.activeEndpoint) else { return }
-        let endpoint = prefs.activeEndpoint
-        let model = prefs.model
-        guard !model.trimmed.isEmpty, let key = try? Vault.key(for: endpoint) else { return }
-        let overrideURL = prefs.activeProvider.realtimeURLOverride
+        guard prefs.usesWebRTCVoiceSession else { return }
+        let endpoint = prefs.effectiveWebRTCEndpoint
+        let model = prefs.effectiveWebRTCModel
+        let keyOK = Endpoint.isLocal(endpoint) || Vault.speechConfigured(endpoint)
+        guard !model.trimmed.isEmpty, keyOK else { return }
+        let key = (try? Vault.speechKey(for: endpoint)) ?? ""
+        let overrideURL = prefs.effectiveWebRTCOverride
         let guide = prefs.guideMode
         // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
         let voiceReply = false
@@ -375,9 +377,11 @@ final class SkydiveRealtimeCoordinator {
         let validated = try prefs.validated()
         let endpoint = validated.effectiveWebRTCEndpoint
         let model = validated.effectiveWebRTCModel
-        let overrideURL = validated.activeProvider.realtimeURLOverride
+        let overrideURL = validated.effectiveWebRTCOverride
         guard !model.trimmed.isEmpty else { throw DiveError("请先在设置中填写实时语音多模态模型（如 qwen3.5-omni-plus-realtime）。") }
-        let apiKey = try Vault.speechKey(for: endpoint)
+        let apiKey = Endpoint.isLocal(endpoint)
+            ? ((try? Vault.speechKey(for: endpoint)) ?? "")
+            : (try Vault.speechKey(for: endpoint))
         let appNames = catalog.names
         // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
         let voiceReply = false

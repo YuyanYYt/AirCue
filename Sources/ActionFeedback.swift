@@ -1,0 +1,294 @@
+import Foundation
+import CoreGraphics
+
+extension Observation {
+    /// Returns the active scroll pane or window content band for regional feedback verification.
+    func viewport(in region: ClickRequest.SpatialRegion = .any, at point: CGPoint? = nil) -> CGRect {
+        let window = effectiveWindowBounds.intersection(bounds)
+        let visible = (window.isNull || window.isEmpty) ? bounds : window
+        let band = region.subrect(of: visible)
+        let panes = ax.scrollAreas.map { $0.intersection(visible) }.filter { pane in
+            !pane.isNull && !pane.isEmpty && band.contains(pane.center) && (point.map(pane.contains) ?? true)
+        }
+        let ranked = panes.sorted { $0.width * $0.height > $1.width * $1.height }
+        return (point == nil ? ranked.first : ranked.last) ?? band
+    }
+}
+
+/// Regional post-action evidence collector with adaptive early-exit settling.
+/// Isolates target/editor/viewport changes from unrelated background video playback.
+struct ActionFeedback: Sendable {
+    enum Evidence: String, Sendable {
+        case window, title, focus, controls
+        case target, editor, viewport, content, screen
+        case loading, background, unchanged
+
+        func canAdvanceImmediately(after kind: Kind) -> Bool {
+            switch self {
+            case .window, .title: return true
+            case .focus, .controls: return kind != .scroll
+            default: return false
+            }
+        }
+    }
+
+    let frame: Observation
+    let evidence: Evidence
+    let samples: Int
+    let change: Double
+    private let kind: Kind
+
+    var changed: Bool { evidence != .unchanged && evidence != .background && evidence != .loading }
+    var route: String { "feedback.\(evidence.rawValue).\(samples)" }
+    var summary: String {
+        switch evidence {
+        case .window: return "前台应用或窗口已变化"
+        case .title: return "窗口标题已变化"
+        case .focus: return "输入焦点已变化"
+        case .controls: return "可见控件有变化"
+        case .target: return "操作位置的画面有变化"
+        case .editor: return "输入区域有变化"
+        case .viewport: return "滚动区域有变化"
+        case .content: return "正文列表已更新"
+        case .screen: return "画面内容有变化"
+        case .loading: return "画面仍在加载切换"
+        case .background: return "背景区域动态变化，操作目标区暂未变"
+        case .unchanged: return "暂未检测到变化"
+        }
+    }
+
+    var plannerHint: String? {
+        guard !changed else { return nil }
+        if evidence == .loading { return "画面仍在切换，等内容显示后再定位。" }
+        switch kind {
+        case .scroll: return "滚动位置附近未见变化，请核对可滚动区域、列表边界或展开入口。"
+        case .click, .clickElement: return "点击位置未见局部展开反馈（若目标是「更多」或下拉菜单，可能是悬停触发菜单被点击关闭了：请改用 {\"kind\":\"move\",\"x\":...,\"y\":...} 仅悬停指针不点击来展开菜单，或对标签栏使用横向 scroll）。"
+        case .text: return "输入已派发，请核对编辑区中的文字和焦点。"
+        case .wait: return "等待后画面未变，请根据当前可见内容选择下一步。"
+        default: return nil
+        }
+    }
+
+    @MainActor
+    static func collect(
+        before: Observation,
+        action: Action,
+        settleMS: Int,
+        practice: Bool,
+        nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
+        sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
+        observe: () async throws -> Observation
+    ) async throws -> Self {
+        let start = nowMS()
+        let nominal = min(1200, max(100, settleMS))
+        let single = practice || !action.effect || action.kind == .mouseDown || action.kind == .mouseUp
+        let canNavigate = [.activate, .click, .clickElement].contains(action.kind) ||
+            action.keys?.contains("RETURN") == true
+        let first: Int
+        switch action.kind {
+        case .activate: first = 0
+        case .key, .text: first = 35
+        case .scroll: first = 90
+        case .click, .clickElement: first = 165
+        default: first = 60
+        }
+        var due = single ? 0 : min(first, max(first, nominal / 2))
+        let region = Region(action, in: before)
+        var prior: Self?
+        var samples = 0
+        while true {
+            try Task.checkCancellation()
+            let remaining = due - (nowMS() - start)
+            if remaining > 0 { try await sleep(remaining) }
+            try Task.checkCancellation()
+            let frame = try await observe()
+            try Task.checkCancellation()
+            samples += 1
+            let result = compare(before: before, after: frame, kind: action.kind, region: region, samples: samples)
+            if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
+                return result
+            }
+
+            if result.changed, let prior, prior.evidence == result.evidence {
+                let movement = compare(before: prior.frame, after: frame, kind: action.kind, region: region, samples: 1)
+                if !movement.changed { return result }
+            }
+
+            let elapsed = nowMS() - start
+            let late = canNavigate || result.evidence == .loading
+            let limit = nominal + (late ? min(260, nominal) : 0)
+            if elapsed >= limit { return result }
+            if result.changed {
+                due = min(limit, elapsed + 65)
+            } else {
+                due = elapsed < nominal ? nominal : limit
+            }
+            prior = result
+        }
+    }
+
+    static func compare(before: Observation, after: Observation, action: Action) -> Self {
+        compare(before: before, after: after, kind: action.kind, region: Region(action, in: before), samples: 1)
+    }
+
+    private static func compare(before: Observation, after: Observation, kind: Kind, region: Region, samples: Int) -> Self {
+        let total = Core.change(before.picture.sample, after.picture.sample)
+        func result(_ evidence: Evidence) -> Self {
+            Self(frame: after, evidence: evidence, samples: samples, change: total, kind: kind)
+        }
+        let visual = !before.limitedSharing && !after.limitedSharing
+        if visual, after.contentControls == 0, !after.hasStructure, before.hasStructure { return result(.loading) }
+        if before.pid != after.pid || before.bundle != after.bundle || before.windowID != after.windowID ||
+            !before.bounds.close(to: after.bounds) { return result(.window) }
+        if before.ax.windowTitle != after.ax.windowTitle { return result(.title) }
+        if before.ax.focusedRole != after.ax.focusedRole { return result(.focus) }
+        switch (before.ax.focusedFrame, after.ax.focusedFrame) {
+        case (nil, nil): break
+        case let (a?, b?) where a.close(to: b): break
+        default: return result(.focus)
+        }
+        if region.controls(before) != region.controls(after) { return result(.controls) }
+        if case .point = region, [.click, .clickElement].contains(kind),
+           contentChanged(before, after) { return result(.content) }
+        guard visual else {
+            if before.ax.items.map(\.label) != after.ax.items.map(\.label) { return result(.controls) }
+            return result(.unchanged)
+        }
+        if region.differs(before, after, total: total) { return result(region.evidence) }
+        return result(total > 0.00012 ? .background : .unchanged)
+    }
+
+    private static func contentChanged(_ before: Observation, _ after: Observation) -> Bool {
+        func rows(_ frame: Observation) -> Set<String> {
+            let pane = frame.viewport()
+            return Set(frame.ax.items.compactMap { item in
+                guard ["AXRow", "AXCell", "AXLink"].contains(item.role), !item.label.isEmpty,
+                      pane.contains(item.frame.center) else { return nil }
+                return item.label
+            })
+        }
+        let old = rows(before), new = rows(after)
+        let size = max(old.count, new.count)
+        guard min(old.count, new.count) >= 2 else { return false }
+        let changed = size - old.intersection(new).count
+        return changed >= 2 && changed * 2 >= size
+    }
+
+    private enum Region {
+        case point(CGPoint)
+        case area(CGRect, Evidence)
+        case screen
+
+        init(_ action: Action, in frame: Observation) {
+            if action.kind == .text, let field = frame.ax.focusedFrame, field.intersects(frame.bounds) {
+                self = .area(field, .editor)
+            } else if let point = try? action.target(in: frame) {
+                if action.kind == .scroll {
+                    let window = frame.viewport(at: point)
+                    let viewport = window.contains(point) ? window : frame.bounds
+                    let w = viewport.width / 2, h = viewport.height / 2
+                    let box = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
+                    self = .area(box.intersection(viewport), .viewport)
+                } else {
+                    self = .point(action.to?.global(in: frame.bounds) ?? point)
+                }
+            } else {
+                self = .screen
+            }
+        }
+
+        var evidence: Evidence {
+            switch self {
+            case .point: return .target
+            case .area(_, let type): return type
+            case .screen: return .screen
+            }
+        }
+
+        struct Control: Hashable {
+            let role: String
+            let label: String?
+            let canPress: Bool
+        }
+
+        func controls(_ frame: Observation) -> [Control: Int] {
+            var counts = [Control: Int]()
+            for item in frame.ax.items where !item.windowControl {
+                var label: String? = item.label
+                switch self {
+                case .point(let point) where !item.frame.contains(point):
+                    guard item.frame.insetBy(dx: -64, dy: -80).contains(point) else { continue }
+                    label = nil
+                case .area(let area, _) where !item.frame.intersects(area):
+                    continue
+                default:
+                    break
+                }
+                counts[Control(role: item.role, label: label, canPress: item.canPress), default: 0] += 1
+            }
+            return counts
+        }
+
+        func differs(_ before: Observation, _ after: Observation, total: Double) -> Bool {
+            switch self {
+            case .point(let point):
+                let a = before.picture.patch(point, in: before.bounds)
+                let b = after.picture.patch(point, in: after.bounds)
+                if !a.isEmpty && !b.isEmpty && !Picture.samePatch(a, b, strict: true) {
+                    return true
+                }
+                // Detect dropdowns, popovers, tab highlight switches, and adjacent grid digit updates
+                // within a bounded local UI neighborhood (-115..+115pt X, -85..+175pt Y) without bleeding into distant video panes.
+                func neighborhood(_ frame: Observation) -> [UInt8]? {
+                    let win = frame.effectiveWindowBounds.intersection(frame.bounds)
+                    let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
+                    let box = CGRect(x: point.x - 115, y: point.y - 85, width: 230, height: 260).intersection(scope)
+                    guard box.width >= 50, box.height >= 40 else { return nil }
+                    let image = frame.picture.image
+                    let scaleX = CGFloat(image.width) / frame.bounds.width
+                    let scaleY = CGFloat(image.height) / frame.bounds.height
+                    let pixels = CGRect(
+                        x: (box.minX - frame.bounds.minX) * scaleX,
+                        y: (box.minY - frame.bounds.minY) * scaleY,
+                        width: box.width * scaleX,
+                        height: box.height * scaleY
+                    )
+                    guard let crop = image.cropping(to: pixels.integral) else { return nil }
+                    return try? Picture.luma(crop, width: 144, height: 96)
+                }
+                if let na = neighborhood(before), let nb = neighborhood(after), na.count == nb.count, !na.isEmpty {
+                    var shift = 0
+                    for i in na.indices { shift += Int(nb[i]) - Int(na[i]) }
+                    shift /= na.count
+                    var diffSum = 0
+                    for i in na.indices { diffSum += abs(Int(nb[i]) - Int(na[i]) - shift) }
+                    let meanAdjustedChange = Double(diffSum) / Double(na.count * 255)
+                    if meanAdjustedChange > 0.0032 {
+                        return true
+                    }
+                }
+                return false
+            case .area(let rect, let type):
+                func sample(_ frame: Observation) -> [UInt8]? {
+                    let image = frame.picture.image
+                    let box = rect.intersection(frame.bounds)
+                    guard !box.isEmpty else { return nil }
+                    let scaleX = CGFloat(image.width) / frame.bounds.width
+                    let scaleY = CGFloat(image.height) / frame.bounds.height
+                    let pixels = CGRect(
+                        x: (box.minX - frame.bounds.minX) * scaleX,
+                        y: (box.minY - frame.bounds.minY) * scaleY,
+                        width: box.width * scaleX,
+                        height: box.height * scaleY
+                    )
+                    guard let crop = image.cropping(to: pixels.integral) else { return nil }
+                    return try? Picture.luma(crop, width: 160, height: 64)
+                }
+                guard let a = sample(before), let b = sample(after) else { return false }
+                return Core.change(a, b) > (type == .editor ? 0.001 : 0.003)
+            case .screen:
+                return total > 0.00012
+            }
+        }
+    }
+}

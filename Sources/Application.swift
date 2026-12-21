@@ -511,6 +511,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 try? await Task.sleep(for: .milliseconds(350))
                 await self?.runVoiceGoalTest(goalText)
             }
+        } else if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-previews"),
+                  idx + 1 < CommandLine.arguments.count {
+            let outDir = URL(fileURLWithPath: CommandLine.arguments[idx + 1], isDirectory: true)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                await self?.renderUIPreviews(to: outDir)
+            }
         }
     }
 
@@ -883,15 +890,22 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             return cond()
         }
         let t0 = Date()
-        state.startVoice(global: true)
-        let up = await waitUntil(timeoutSec: 15) {
-            self.state.webrtc.isConnected && self.state.listening && self.state.phase == .idle
+        if state.prefs.usesWebRTCVoiceSession {
+            state.startVoice(global: true)
+            let up = await waitUntil(timeoutSec: 15) {
+                self.state.webrtc.isConnected && self.state.listening && self.state.phase == .idle
+            }
+            guard up else {
+                logLine("VOICE-GOAL FAIL: WebRTC did not connect: phase=\(state.phase) flash=\(state.flash)")
+                exit(1)
+            }
+            logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] WebRTC Dual-Channel Ready (300ms VAD + live stash)")
+        } else {
+            state.refreshApps()
+            state.listening = true
+            state.showResidentPointerIfNeeded()
+            logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] WS Streaming ASR + HTTP Vision Brain (\(state.prefs.model)) Ready")
         }
-        guard up else {
-            logLine("VOICE-GOAL FAIL: WebRTC did not connect: phase=\(state.phase) flash=\(state.flash)")
-            exit(1)
-        }
-        logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] WebRTC Dual-Channel Ready (300ms VAD + live stash)")
         var deltas = [String]()
         var cur = goal.startIndex
         while cur < goal.endIndex {
@@ -909,13 +923,34 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 try? await Task.sleep(for: .milliseconds(40))
             }
         }
-        await state.webrtc.injectTestTranscript(deltas: deltas, final: goal, chunkDelayMs: 260)
+        if state.prefs.usesWebRTCVoiceSession {
+            await state.webrtc.injectTestTranscript(deltas: deltas, final: goal, chunkDelayMs: 260)
+        } else {
+            var wsCursor = TranscriptCursor()
+            var cumulative = ""
+            for chunk in deltas {
+                cumulative += chunk
+                self.state.voice.onPartial?(cumulative)
+                let ready = wsCursor.update(SpeechPacket(text: cumulative, parts: [], last: false), settled: false)
+                for line in ready where !line.trimmed.isEmpty {
+                    self.state.voice.onResult?(line)
+                }
+                if let tail = wsCursor.livePartial {
+                    self.state.voice.onUncommittedPartial?(tail)
+                }
+                try? await Task.sleep(for: .milliseconds(240))
+            }
+            let finals = wsCursor.update(SpeechPacket(text: goal.trimmed, parts: [], last: true), settled: true)
+            for line in finals where !line.trimmed.isEmpty {
+                self.state.voice.onResult?(line)
+            }
+        }
         logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] --- USER FINISHED SPEAKING (backlog=\(state.backlog.count), busy=\(state.busy)) ---")
         monitor.cancel()
         _ = await waitUntil(timeoutSec: 5) { self.state.busy || !self.state.trace.isEmpty }
         var idleStable = 0
         var lastGoalPrinted = ""
-        let deadline = Date().addingTimeInterval(95)
+        let deadline = Date().addingTimeInterval(150)
         while Date() < deadline {
             if !state.activeGoal.isEmpty && state.activeGoal != lastGoalPrinted {
                 lastGoalPrinted = state.activeGoal
@@ -1072,6 +1107,73 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             logTest("SELF-TEST FAIL: \(error.localizedDescription.redacted)")
             exit(1)
         }
+    }
+
+    private func renderUIPreviews(to dir: URL) async {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func snapshot<V: View>(_ view: V, size: NSSize, name: String) {
+            let win = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.appearance = NSApp.effectiveAppearance
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(origin: .zero, size: size)
+            win.contentView = host
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: dir.appendingPathComponent(name))
+            }
+        }
+
+        state.permissions()
+        state.page = .home
+        try? await Task.sleep(for: .milliseconds(80))
+        snapshot(MenuPopoverView(state: state), size: NSSize(width: 400, height: 504), name: "01_console.png")
+
+        let vmBrain = ModelConfigViewModel()
+        vmBrain.loadIfNeeded(from: state)
+        vmBrain.channelTab = .brain
+        // Ensure a Chat/Responses preset is shown for full Tool/JSON + Thinking inspection
+        if vmBrain.form.activeProvider.apiProtocol.isRealtimeProtocol {
+            if let bailian = vmBrain.form.providers.first(where: { !$0.apiProtocol.isRealtimeProtocol }) {
+                vmBrain.form.activeProviderID = bailian.id
+            }
+        }
+        vmBrain.form.activeProvider.model = "qwen4-max"
+        vmBrain.form.activeProvider.useToolCalls = true
+        vmBrain.form.activeProvider.thinking = .high
+        snapshot(
+            ZStack {
+                FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
+                ModelConfigView(state: state, viewModel: vmBrain)
+            }.frame(width: 400, height: 760),
+            size: NSSize(width: 400, height: 760),
+            name: "02_brain_full.png"
+        )
+
+        let vmCustomSpeech = ModelConfigViewModel()
+        vmCustomSpeech.loadIfNeeded(from: state)
+        vmCustomSpeech.channelTab = .speech
+        vmCustomSpeech.voiceChoice = .customSpeech
+        vmCustomSpeech.form.customSpeechProtocol = .openaiAudio
+        vmCustomSpeech.form.customSpeechEndpoint = "https://api.openai.com/v1"
+        vmCustomSpeech.form.customSpeechModel = "gpt-4o-mini-transcribe"
+        snapshot(
+            ZStack {
+                FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
+                ModelConfigView(state: state, viewModel: vmCustomSpeech)
+            }.frame(width: 400, height: 504),
+            size: NSSize(width: 400, height: 504),
+            name: "03_custom_speech.png"
+        )
+
+        logTest("UI-PREVIEWS SAVED: \(dir.path)")
+        NSApp.terminate(nil)
     }
 }
 

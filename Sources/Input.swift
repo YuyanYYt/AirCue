@@ -867,7 +867,16 @@ struct InputExecutor {
             let origin = currentCursor ?? CGEvent(source: nil)?.location
             let target = try resolveMoveTarget(a, in: frame.bounds, currentCursor: origin)
             try await performMove(from: origin, to: target, speed: a.speed, bounds: frame.bounds, frame: frame, moveIndicator: moveIndicator, onGlide: onGlide)
-            return "已移动指针到 (\(Int(target.x)), \(Int(target.y)))"
+            if !frame.limitedSharing, a.relative != true, AXIsProcessTrusted() {
+                _ = CGWarpMouseCursorPosition(target)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+                if let hoverEv = CGEvent(mouseEventSource: self.origin, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left) {
+                    hoverEv.flags = []
+                    hoverEv.post(tap: .cghidEventTap)
+                }
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            return "已悬停指针到 (\(Int(target.x)), \(Int(target.y)))"
 
         case .click, .clickElement:
             guard var clickPoint = point else { throw DiveError("未找到点击位置。") }
@@ -937,18 +946,16 @@ struct InputExecutor {
             guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
             let spec = Self.mouseTypes(for: buttonName)
             try await preflight(frame, at: clickPoint)
-            let saved = CGEvent(source: nil)?.location
-            // Sync WindowServer hardware cursor to clickPoint before mouseDown so Chromium Views,
-            // Catalyst controls, and AppKit toolbar buttons verify NSEvent.mouseLocation inside bounds on mouseUp.
+            // Sync WindowServer hardware cursor to clickPoint and keep it resting on target after mouseUp
+            // (warping back to an old position 46ms later fires `mouseleave` and snaps hover/popover menus shut!).
             let shouldSyncHardwareCursor = AXIsProcessTrusted()
             if shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: clickPoint) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(24))
+            try await Task.sleep(for: .milliseconds(48))
             let clicks = max(1, min(a.count ?? 1, 3))
             for n in 1...clicks {
                 try Task.checkCancellation()
@@ -965,18 +972,18 @@ struct InputExecutor {
                         heldState.recordMouseUp(spec.button)
                     }
                 }
-                // Always balance down/up, including a cancelled task.
-                try? await Task.sleep(for: .milliseconds(28))
+                // Natural human button-down dwell (~58ms) prevents fast-bounce double toggles in Electron/React UIs.
+                try? await Task.sleep(for: .milliseconds(58))
                 try post(upEv, payload: upPayload)
                 heldState.recordMouseUp(spec.button)
                 released = true
-                // Allow out-of-process WebKit/Tauri/Electron/Flutter/Chromium views to finish mouseup->click synthesis before cursor warp.
-                try? await Task.sleep(for: .milliseconds(46))
+                // Keep cursor stationary on target while out-of-process WebKit/Electron/Chromium views synthesize click & open popovers.
+                try? await Task.sleep(for: .milliseconds(85))
                 try Task.checkCancellation()
-                if n < clicks { try await Task.sleep(for: .milliseconds(65)) }
+                if n < clicks { try await Task.sleep(for: .milliseconds(75)) }
             }
             try await pacing.waitQuietPeriod(.click)
-            return isolated ? "系统点击并尝试还原指针，等待核对" : "系统点击，等待核对"
+            return "系统点击，等待核对"
 
         case .mouseDown:
             guard let point else { throw DiveError("未找到按下坐标。") }
@@ -1049,12 +1056,10 @@ struct InputExecutor {
                 scrollDeltaY: Int32(dy),
                 scrollDeltaX: Int32(dx)
             )
-            let saved = CGEvent(source: nil)?.location
             if AXIsProcessTrusted() {
                 _ = CGWarpMouseCursorPosition(target)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: target) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(22))
@@ -1212,15 +1217,13 @@ struct InputExecutor {
                 }
             }
             let spec = Self.mouseTypes(for: buttonName)
-            let saved = CGEvent(source: nil)?.location
             if AXIsProcessTrusted() {
                 _ = CGWarpMouseCursorPosition(point)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: point) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(24))
+            try await Task.sleep(for: .milliseconds(48))
             let clicks = max(1, min(a.count ?? 1, 3))
             for n in 1...clicks {
                 try Task.checkCancellation()
@@ -1235,12 +1238,12 @@ struct InputExecutor {
                         heldState.recordMouseUp(spec.button)
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(28))
+                try? await Task.sleep(for: .milliseconds(58))
                 try post(upEv, payload: upPayload)
                 heldState.recordMouseUp(spec.button)
                 released = true
-                try? await Task.sleep(for: .milliseconds(46))
-                if n < clicks { try await Task.sleep(for: .milliseconds(60)) }
+                try? await Task.sleep(for: .milliseconds(85))
+                if n < clicks { try await Task.sleep(for: .milliseconds(75)) }
             }
             try await pacing.waitQuietPeriod(.click)
             return "已完成点击 (\(Int(point.x)), \(Int(point.y)))"

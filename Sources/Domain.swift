@@ -532,7 +532,7 @@ struct Observation: Sendable {
     }
     func withoutElementNumbers()->Self {
         let unnumbered=AXContext(windowTitle:ax.windowTitle,windowFrame:ax.windowFrame,items:[],
-            focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame)
+            focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame,scrollAreas:ax.scrollAreas)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
                     isDesktop:isDesktop,windowBounds:windowBounds)
@@ -703,6 +703,31 @@ struct ProgressGuard {
             } else {
                 ineffective += 1
                 if ineffective >= 3 { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
+            }
+        }
+        return changed
+    }
+    mutating func accept(_ feedback: ActionFeedback, before old: Observation, action: Action) throws -> Bool {
+        let changed = feedback.changed
+        if action.effect {
+            stagnantClick = nil
+            if !changed, [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
+                stagnantClick = (old.pid, old.windowID, point)
+            }
+            ineffective = changed ? 0 : ineffective + 1
+            let stagnantLimit = [.scroll, .click, .clickElement].contains(action.kind) ? 5 : 3
+            if ineffective >= stagnantLimit {
+                throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。")
+            }
+        } else if action.kind == .wait || action.kind == .inspect {
+            if changed {
+                same = 0
+                ineffective = 0
+            } else {
+                ineffective += 1
+                if ineffective >= 3 {
+                    throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。")
+                }
             }
         }
         return changed

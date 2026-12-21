@@ -531,11 +531,30 @@ final class VoiceInput:ObservableObject {
                 stream=pair.continuation
                 guard let account=try prefs.recognition.credentials(in:prefs) else {throw DiveError("语音配置无效。")}
                 let lookup=Date()
-                let key=try Vault.speechKey(for:account)
+                let key: String
+                if Endpoint.isLocal(account) {
+                    key = (try? Vault.speechKey(for: account)) ?? ""
+                } else {
+                    key = try Vault.speechKey(for:account)
+                }
                 onTiming?("asr.credentials",lookup,"语音凭据读取完成")
                 let transport:any SpeechTransport
-                if prefs.recognition == .ark {transport=try ArkSpeech(key:key)}
-                else {transport=try BailianSpeech(endpoint:account,key:key,model:prefs.recognition)}
+                switch prefs.recognition {
+                case .ark:
+                    transport = try ArkSpeech(key: key)
+                case .custom:
+                    switch prefs.customSpeechProtocol {
+                    case .openaiAudio:
+                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: prefs.effectiveCustomSpeechModel)
+                    case .realtimeWS:
+                        let override = prefs.customSpeechRealtimeURL.trimmed.isEmpty ? nil : prefs.customSpeechRealtimeURL.trimmed
+                        transport = try CustomRealtimeWSSpeech(baseURL: account, key: key, model: prefs.effectiveCustomSpeechModel, overrideURL: override)
+                    case .webrtcRealtime:
+                        throw DiveError("自定义 WebRTC 实时语音由 WebRTC 协调器直接接管。")
+                    }
+                case .qwen, .fun, .system:
+                    transport = try BailianSpeech(endpoint: account, key: key, model: prefs.recognition)
+                }
                 socket=transport
                 connect(transport,frames:pair.stream,session:current)
             } else {
