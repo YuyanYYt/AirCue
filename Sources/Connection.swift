@@ -139,12 +139,14 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
     var thinking: ThinkingMode
     var builtIn: Bool
     var realtimeURLOverride: String? = nil
+    var groundingProviderID: String? = nil
     var capabilities: ProviderCapabilities = .defaults(for: .chat)
 
     init(id: String = UUID().uuidString, name: String, baseURL: String, apiProtocol: APIProtocol = .chat,
          model: String = "", fallbackModel: String = "", useToolCalls: Bool = false,
          thinking: ThinkingMode = .off, builtIn: Bool = false,
          realtimeURLOverride: String? = nil,
+         groundingProviderID: String? = nil,
          capabilities: ProviderCapabilities? = nil) {
         self.id = id
         self.name = name
@@ -156,6 +158,7 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
         self.thinking = thinking
         self.builtIn = builtIn
         self.realtimeURLOverride = realtimeURLOverride
+        self.groundingProviderID = groundingProviderID
         self.capabilities = capabilities ?? .defaults(for: apiProtocol, id: id)
     }
 
@@ -171,6 +174,7 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
         thinking = try c.decodeIfPresent(ThinkingMode.self, forKey: .thinking) ?? .off
         builtIn = try c.decodeIfPresent(Bool.self, forKey: .builtIn) ?? false
         realtimeURLOverride = try c.decodeIfPresent(String.self, forKey: .realtimeURLOverride)
+        groundingProviderID = try c.decodeIfPresent(String.self, forKey: .groundingProviderID)
         capabilities = try c.decodeIfPresent(ProviderCapabilities.self, forKey: .capabilities)
             ?? .defaults(for: apiProtocol, id: id)
     }
@@ -410,6 +414,46 @@ struct Preferences: Codable, Equatable, Sendable {
     var effectiveToolCalls: Bool { activeProvider.useToolCalls }
     var effectiveThinking: ThinkingMode { activeProvider.thinking }
 
+    var activeGroundingProvider: ProviderPreset? {
+        guard let gid = activeProvider.groundingProviderID?.trimmed,
+              !gid.isEmpty, gid != activeProviderID else { return nil }
+        return providers.first(where: { $0.id == gid })
+    }
+
+    var effectiveGroundingModel: String {
+        let explicit = fallbackModel.trimmed
+        if !explicit.isEmpty { return explicit }
+        return activeGroundingProvider?.model.trimmed ?? ""
+    }
+
+    func groundingPreferences(overrideModel: String, thinking: ThinkingMode? = nil) -> Preferences {
+        let cleanOverride = overrideModel.trimmed
+        if let target = activeGroundingProvider {
+            var copy = self
+            var preset = target
+            let chosenModel = cleanOverride.isEmpty ? preset.model.trimmed : cleanOverride
+            if !chosenModel.isEmpty {
+                preset.model = chosenModel
+            }
+            if DiscoveredModel.isRealtimeVision(preset.model) {
+                if !preset.apiProtocol.isRealtimeProtocol { preset.apiProtocol = .webrtc }
+                preset.useToolCalls = true
+            } else if preset.apiProtocol.isRealtimeProtocol {
+                let lowerURL = preset.baseURL.lowercased()
+                let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
+                    lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
+                preset.apiProtocol = prefersChat ? .chat : .responses
+                preset.useToolCalls = true
+            } else {
+                preset.useToolCalls = true
+            }
+            if let thinking { preset.thinking = thinking }
+            copy.activeProvider = preset
+            return copy
+        }
+        return withModelOverride(cleanOverride, thinking: thinking)
+    }
+
     func withModelOverride(_ overrideModel: String, thinking: ThinkingMode? = nil) -> Preferences {
         var copy = self
         var preset = copy.activeProvider
@@ -449,6 +493,16 @@ struct Preferences: Codable, Equatable, Sendable {
                   p.providers[i].model == p.providers[i].model.redacted,
                   p.providers[i].fallbackModel == p.providers[i].fallbackModel.redacted else {
                 throw DiveError("请检查模型名称格式，避免填入密钥。")
+            }
+        }
+        let validIDs = Set(p.providers.map(\.id))
+        for i in p.providers.indices {
+            if let gid = p.providers[i].groundingProviderID?.trimmed {
+                if gid.isEmpty || gid == p.providers[i].id || !validIDs.contains(gid) {
+                    p.providers[i].groundingProviderID = nil
+                } else {
+                    p.providers[i].groundingProviderID = gid
+                }
             }
         }
         if !p.providers.contains(where: { $0.id == p.activeProviderID }) {
@@ -541,6 +595,18 @@ enum Endpoint {
         c.path = path
         guard let url = c.url, url.host != nil else { throw DiveError("服务地址格式无效。") }
         return url.absoluteString
+    }
+
+    /// Resolves an OpenAI-compatible HTTP API base URL, auto-appending `/v1` when given a bare origin
+    /// (e.g. `https://openapi.junliai.org` -> `https://openapi.junliai.org/v1`).
+    static func httpAPIBase(_ raw: String) throws -> String {
+        let normalized = try normalize(raw)
+        guard var c = URLComponents(string: normalized) else { return normalized }
+        if c.path.isEmpty {
+            c.path = "/v1"
+            return c.url?.absoluteString ?? (normalized + "/v1")
+        }
+        return normalized
     }
 
     static func isLocal(_ endpoint: String) -> Bool {
@@ -748,18 +814,40 @@ enum Vault {
         }
     }
 
+    private static func candidateKeys(for normalized: String) -> [String] {
+        var list = [normalized]
+        if var c = URLComponents(string: normalized) {
+            if c.path.isEmpty {
+                c.path = "/v1"
+                if let alt = c.url?.absoluteString, alt != normalized { list.append(alt) }
+            } else if c.path == "/v1" {
+                c.path = ""
+                if let alt = c.url?.absoluteString, alt != normalized { list.append(alt) }
+            }
+        }
+        return list
+    }
+
     static func clear(for endpoint: String) {
         guard let normalized = try? Endpoint.normalize(endpoint) else { return }
+        let keys = candidateKeys(for: normalized)
         lock.withLock {
             var map = loadLocked()
-            map.removeValue(forKey: normalized)
+            for k in keys { map.removeValue(forKey: k) }
             try? saveLocked(map)
         }
     }
 
     static func key(for endpoint: String) throws -> String {
         let normalized = try Endpoint.normalize(endpoint)
-        if let value = lock.withLock({ loadLocked()[normalized] }), !value.isEmpty {
+        let candidates = candidateKeys(for: normalized)
+        if let value: String = lock.withLock({
+            let map = loadLocked()
+            for k in candidates {
+                if let v = map[k], !v.isEmpty { return v }
+            }
+            return nil
+        }) {
             return value
         }
         if Endpoint.isLocal(normalized) {
@@ -771,9 +859,10 @@ enum Vault {
     static func configured(_ endpoint: String) -> Bool {
         if Endpoint.isLocal(endpoint) { return true }
         guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
+        let candidates = candidateKeys(for: normalized)
         return lock.withLock {
-            guard let v = loadLocked()[normalized] else { return false }
-            return !v.isEmpty
+            let map = loadLocked()
+            return candidates.contains { if let v = map[$0] { return !v.isEmpty } else { return false } }
         }
     }
 
@@ -817,23 +906,33 @@ enum Vault {
     static func speechConfigured(_ endpoint: String) -> Bool {
         if Endpoint.isLocal(endpoint) { return true }
         guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
+        let candidates = candidateKeys(for: normalized)
         return lock.withLock {
             let map = loadLocked()
-            if let dedicated = map[speechSlotKey(for: normalized)], !dedicated.isEmpty { return true }
-            if let shared = map[normalized], !shared.isEmpty { return true }
+            for k in candidates {
+                if let dedicated = map[speechSlotKey(for: k)], !dedicated.isEmpty { return true }
+            }
+            for k in candidates {
+                if let shared = map[k], !shared.isEmpty { return true }
+            }
             return false
         }
     }
 
     static func speechKey(for endpoint: String) throws -> String {
         let normalized = try Endpoint.normalize(endpoint)
+        let candidates = candidateKeys(for: normalized)
         let resolved: String? = lock.withLock {
             let map = loadLocked()
-            if let dedicated = map[speechSlotKey(for: normalized)], !dedicated.isEmpty {
-                return dedicated
+            for k in candidates {
+                if let dedicated = map[speechSlotKey(for: k)], !dedicated.isEmpty {
+                    return dedicated
+                }
             }
-            if let shared = map[normalized], !shared.isEmpty {
-                return shared
+            for k in candidates {
+                if let shared = map[k], !shared.isEmpty {
+                    return shared
+                }
             }
             return nil
         }
@@ -910,8 +1009,8 @@ enum ModelCatalogClient {
     }
 
     static func fetch(baseURL: String, key: String) async throws -> [DiscoveredModel] {
-        let normalized = try Endpoint.normalize(baseURL)
-        guard let url = URL(string: normalized + "/models") else { throw DiveError("服务地址无法解析。") }
+        let apiBase = try Endpoint.httpAPIBase(baseURL)
+        guard let url = URL(string: apiBase + "/models") else { throw DiveError("服务地址无法解析。") }
         let conf = URLSessionConfiguration.ephemeral
         conf.timeoutIntervalForRequest = 14
         conf.timeoutIntervalForResource = 20
@@ -1510,14 +1609,106 @@ struct ReplyStream {
     /// Repair benign extra schema fields emitted by OpenAI-compatible VLMs on `operate` tool calls
     /// (e.g., filling both `id` and `x,y` from `#id Role @x,y`, or `click_element` with `x,y` and no `id`,
     /// or `app` / empty `keys` on a click) without weakening strict `Core.parse` validation or duplicate-key checks.
+    /// Extracts balanced top-level `{...}` JSON objects from `raw` while escaping any raw `< 0x20`
+    /// control characters (e.g. unescaped `\n` inside `"summary"` or `"thought"` strings).
+    private static func extractBalancedActionJSON(_ raw: String) -> String? {
+        let bytes = Array(raw.utf8)
+        var objects = [String]()
+        var current = [UInt8]()
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if depth == 0 {
+                if b == 0x7B { // '{'
+                    depth = 1
+                    current = [b]
+                    inString = false
+                    escaped = false
+                }
+                i += 1
+                continue
+            }
+            if inString {
+                if escaped {
+                    current.append(b)
+                    escaped = false
+                } else if b == 0x5C { // '\\'
+                    current.append(b)
+                    escaped = true
+                } else if b == 0x22 { // '"'
+                    current.append(b)
+                    inString = false
+                } else if b == 0x0A {
+                    current.append(contentsOf: [0x5C, 0x6E]) // \n
+                } else if b == 0x0D {
+                    current.append(contentsOf: [0x5C, 0x72]) // \r
+                } else if b == 0x09 {
+                    current.append(contentsOf: [0x5C, 0x74]) // \t
+                } else if b < 0x20 {
+                    current.append(0x20)
+                } else {
+                    current.append(b)
+                }
+            } else {
+                if b == 0x22 {
+                    inString = true
+                    current.append(b)
+                } else if b == 0x7B {
+                    depth += 1
+                    current.append(b)
+                } else if b == 0x7D {
+                    depth -= 1
+                    current.append(b)
+                    if depth == 0 {
+                        if let s = String(bytes: current, encoding: .utf8) {
+                            objects.append(s)
+                        }
+                        current.removeAll(keepingCapacity: true)
+                    }
+                } else {
+                    current.append(b)
+                }
+            }
+            i += 1
+        }
+        guard !objects.isEmpty else { return nil }
+        if objects.count == 1 { return objects[0] }
+        for candidate in objects {
+            if let data = candidate.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               (dict["kind"] != nil || dict["action"] != nil || dict["type"] != nil) {
+                return candidate
+            }
+        }
+        return objects[0]
+    }
+
     static func sanitizeOperateArguments(_ raw: String) -> String {
         let trimmed = raw.trimmed
-        guard trimmed.first == "{", trimmed.last == "}",
-              !hasDuplicateTopLevelKeys(trimmed),
-              let data = trimmed.data(using: .utf8),
+        guard let slice = extractBalancedActionJSON(trimmed),
+              slice.first == "{", slice.last == "}",
+              !hasDuplicateTopLevelKeys(slice),
+              let data = slice.data(using: .utf8),
               var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let rawKind = ((obj["kind"] as? String) ?? (obj["action"] as? String) ?? (obj["type"] as? String))?.trimmed.lowercased()
         else { return raw }
+
+        obj["kind"] = rawKind
+        obj.removeValue(forKey: "action")
+        obj.removeValue(forKey: "type")
+        if obj["id"] == nil, let eid = obj["element_id"] { obj["id"] = eid }
+        obj.removeValue(forKey: "element_id")
+        if obj["keys"] == nil, let singleKey = obj["key"] {
+            if let s = (singleKey as? String)?.trimmed, !s.isEmpty {
+                obj["keys"] = s.split(separator: "+").map { String($0).trimmed }
+            } else if singleKey is [Any] {
+                obj["keys"] = singleKey
+            }
+        }
+        obj.removeValue(forKey: "key")
 
         func numDouble(_ v: Any?) -> Double? {
             if let n = v as? NSNumber {
@@ -1530,9 +1721,19 @@ struct ReplyStream {
             return nil
         }
         func numArray(_ v: Any?) -> [Double]? {
-            guard let arr = v as? [Any], !arr.isEmpty else { return nil }
-            let nums = arr.compactMap(numDouble)
-            return nums.count == arr.count ? nums : nil
+            if let arr = v as? [Any], !arr.isEmpty {
+                let nums = arr.compactMap(numDouble)
+                return nums.count == arr.count ? nums : nil
+            }
+            if let s = (v as? String)?.trimmed {
+                let inner = s.trimmingCharacters(in: CharacterSet(charactersIn: "[]() "))
+                if inner.contains(",") {
+                    let parts = inner.split(separator: ",").map { String($0).trimmed }
+                    let nums = parts.compactMap { Double($0) }.filter(\.isFinite)
+                    if nums.count >= 2 && nums.count == parts.count { return nums }
+                }
+            }
+            return nil
         }
         func clampedCoord(_ d: Double) -> Int? {
             let r = Int(d.rounded())
@@ -1548,7 +1749,8 @@ struct ReplyStream {
                 let a = xArr[0], b = xArr[1]
                 if let yArr = numArray(obj["y"]) {
                     if (yArr.count == 1 && abs(yArr[0] - b) < 1.0) ||
-                       (yArr.count == 2 && abs(yArr[0] - b) < 1.0 && abs(yArr[1] - b) < 1.0) {
+                       (yArr.count == 2 && abs(yArr[0] - b) < 1.0 && abs(yArr[1] - b) < 1.0) ||
+                       (yArr.count == 2 && abs(yArr[0] - a) < 1.0 && abs(yArr[1] - b) < 1.0) {
                         if let cx = clampedCoord(a), let cy = clampedCoord(b) {
                             obj["x"] = cx
                             obj["y"] = cy
@@ -1559,10 +1761,14 @@ struct ReplyStream {
                         obj["x"] = cx
                         obj["y"] = cy
                     }
-                } else if let yNum = numDouble(obj["y"]), abs(yNum - b) < 1.0,
-                          let cx = clampedCoord(a), let cy = clampedCoord(b) {
-                    obj["x"] = cx
-                    obj["y"] = cy
+                } else if let yNum = numDouble(obj["y"]) {
+                    if abs(yNum - b) < 1.0, let cx = clampedCoord(a), let cy = clampedCoord(b) {
+                        obj["x"] = cx
+                        obj["y"] = cy
+                    } else if let cx = clampedCoord((a + b) * 0.5), let cy = clampedCoord(yNum) {
+                        obj["x"] = cx
+                        obj["y"] = cy
+                    }
                 } else if obj["y"] == nil, let cx = clampedCoord(a), let cy = clampedCoord(b) {
                     obj["x"] = cx
                     obj["y"] = cy
@@ -1574,25 +1780,65 @@ struct ReplyStream {
                 obj["y"] = cy
             }
         }
-        if let yArr = numArray(obj["y"]), yArr.count == 1, let cy = clampedCoord(yArr[0]) {
-            obj["y"] = cy
+        if let remX = numArray(obj["x"]), !remX.isEmpty {
+            let avg = remX.reduce(0, +) / Double(remX.count)
+            if let cx = clampedCoord(avg) { obj["x"] = cx }
         }
-        for aliasKey in ["coordinate", "coordinates", "point", "bbox"] {
-            if obj["x"] == nil || obj["y"] == nil, let arr = numArray(obj[aliasKey]) {
-                if arr.count == 2, let cx = clampedCoord(arr[0]), let cy = clampedCoord(arr[1]) {
-                    obj["x"] = cx
-                    obj["y"] = cy
-                } else if arr.count == 4,
-                          let cx = clampedCoord((arr[0] + arr[2]) * 0.5),
-                          let cy = clampedCoord((arr[1] + arr[3]) * 0.5) {
+        if let yArr = numArray(obj["y"]), !yArr.isEmpty {
+            let avg = yArr.reduce(0, +) / Double(yArr.count)
+            if let cy = clampedCoord(avg) { obj["y"] = cy }
+        }
+        if let xd = numDouble(obj["x"]), xd > 1000, xd <= 1300 {
+            obj["x"] = min(1000, max(0, Int((xd / 1280.0 * 1000.0).rounded())))
+        }
+        for intKey in ["dx", "dy", "ms", "duration_ms", "count", "w", "h"] {
+            if let d = numDouble(obj[intKey]) {
+                obj[intKey] = Int(d.rounded())
+            }
+        }
+        for aliasKey in ["coordinate", "coordinates", "point", "bbox", "position", "location", "target"] {
+            if obj["x"] == nil || obj["y"] == nil {
+                if let arr = numArray(obj[aliasKey]) {
+                    if arr.count == 2, let cx = clampedCoord(arr[0]), let cy = clampedCoord(arr[1]) {
+                        obj["x"] = cx
+                        obj["y"] = cy
+                    } else if arr.count == 4,
+                              let cx = clampedCoord((arr[0] + arr[2]) * 0.5),
+                              let cy = clampedCoord((arr[1] + arr[3]) * 0.5) {
+                        obj["x"] = cx
+                        obj["y"] = cy
+                    }
+                } else if let dict = obj[aliasKey] as? [String: Any],
+                          let dx = numDouble(dict["x"]), let dy = numDouble(dict["y"]),
+                          let cx = clampedCoord(dx), let cy = clampedCoord(dy) {
                     obj["x"] = cx
                     obj["y"] = cy
                 }
             }
-            obj.removeValue(forKey: aliasKey)
+            if aliasKey != "target" || !(obj[aliasKey] is String) {
+                obj.removeValue(forKey: aliasKey)
+            }
         }
-        if let xd = numDouble(obj["x"]), xd.rounded() != xd, let cx = clampedCoord(xd) { obj["x"] = cx }
-        if let yd = numDouble(obj["y"]), yd.rounded() != yd, let cy = clampedCoord(yd) { obj["y"] = cy }
+        for (k, v) in Array(obj) where v is NSNull {
+            obj.removeValue(forKey: k)
+        }
+        if let xd = numDouble(obj["x"]) {
+            if xd > 1000 && xd <= 1300 {
+                obj["x"] = min(1000, max(0, Int((xd / 1280.0 * 1000.0).rounded())))
+            } else if let cx = clampedCoord(xd) {
+                obj["x"] = cx
+            }
+        }
+        if let yd = numDouble(obj["y"]) {
+            if yd > 1000 && yd <= 1300 {
+                obj["y"] = min(1000, max(0, Int((yd / 832.0 * 1000.0).rounded())))
+            } else if let cy = clampedCoord(yd) {
+                obj["y"] = cy
+            }
+        }
+        if let idd = numDouble(obj["id"]), idd >= 1 {
+            obj["id"] = Int(idd.rounded())
+        }
 
         func coordInt(_ v: Any?) -> Int? {
             if let n = v as? NSNumber {
@@ -1635,28 +1881,83 @@ struct ReplyStream {
             obj.removeValue(forKey: "element_id")
         }
 
-        if !["activate", "activate_app", "open_app", "switch_app", "open"].contains(rawKind) {
-            obj.removeValue(forKey: "app")
+        let effectiveKind = ((obj["kind"] as? String) ?? rawKind).trimmed.lowercased()
+        let isClickKind = ["click", "click_point", "tap", "left_click", "double_click", "triple_click", "right_click", "middle_click", "click_element"].contains(effectiveKind)
+        let isMouseBtnKind = isClickKind || ["mouse_down", "mousedown", "mouse_up", "mouseup", "confirm"].contains(effectiveKind)
+        let isMoveKind = ["move", "mouse_move", "move_mouse"].contains(effectiveKind)
+        let isScrollKind = effectiveKind == "scroll"
+        let isKeyKind = ["key", "press", "press_key", "hotkey"].contains(effectiveKind)
+        let isTextKind = ["text", "type_text", "input_text", "type", "search"].contains(effectiveKind)
+        let isDoneKind = ["done", "finish", "complete"].contains(effectiveKind)
+        let isAskKind = effectiveKind == "ask"
+        let isAnnotateKind = ["annotate", "draw", "highlight"].contains(effectiveKind)
+        let isActivateKind = ["activate", "activate_app", "open_app", "switch_app", "open"].contains(effectiveKind)
+        let isWaitOrConfirm = ["wait", "sleep", "confirm"].contains(effectiveKind)
+        let isDragKind = effectiveKind == "drag"
+        let usesXY = isClickKind && effectiveKind != "click_element" || isMouseBtnKind && effectiveKind != "click_element" || isMoveKind || isScrollKind || isAnnotateKind || effectiveKind == "inspect"
+
+        if !usesXY {
+            obj.removeValue(forKey: "x")
+            obj.removeValue(forKey: "y")
         }
-        if !["annotate", "draw", "highlight"].contains(rawKind) {
-            obj.removeValue(forKey: "w")
-            obj.removeValue(forKey: "h")
+        if !isActivateKind { obj.removeValue(forKey: "app") }
+        if !isAnnotateKind {
+            for k in ["w", "h", "shape", "label", "color"] { obj.removeValue(forKey: k) }
         }
-        if !["move", "mouse_move", "move_mouse"].contains(rawKind) {
+        if !isMoveKind {
             obj.removeValue(forKey: "relative")
             obj.removeValue(forKey: "speed")
         }
-        if !["key", "press", "press_key", "hotkey"].contains(rawKind),
-           let arr = obj["keys"] as? [Any], arr.isEmpty {
-            obj.removeValue(forKey: "keys")
+        if !(isMoveKind || isScrollKind) {
+            obj.removeValue(forKey: "dx")
+            obj.removeValue(forKey: "dy")
         }
-        if !["text", "type_text", "input_text", "type", "search", "ask", "done", "finish", "complete"].contains(rawKind),
-           let t = (obj["text"] as? String)?.trimmed, t.isEmpty {
+        if !isWaitOrConfirm { obj.removeValue(forKey: "ms") }
+        if !isDragKind {
+            obj.removeValue(forKey: "duration_ms")
+            obj.removeValue(forKey: "from")
+            obj.removeValue(forKey: "to")
+        }
+        if !isClickKind || effectiveKind == "click_element" { obj.removeValue(forKey: "count") }
+        if !isMouseBtnKind || effectiveKind == "click_element" { obj.removeValue(forKey: "button") }
+        if let b = (obj["button"] as? String)?.trimmed.lowercased() {
+            if ["left", "right", "middle"].contains(b) { obj["button"] = b }
+            else { obj.removeValue(forKey: "button") }
+        } else if obj["button"] != nil {
+            obj.removeValue(forKey: "button")
+        }
+        if !isKeyKind {
+            obj.removeValue(forKey: "keys")
+            obj.removeValue(forKey: "key")
+        }
+        if isDoneKind {
+            if obj["summary"] == nil, let t = (obj["text"] as? String)?.trimmed, !t.isEmpty {
+                obj["summary"] = t
+            }
             obj.removeValue(forKey: "text")
+        } else if isAskKind {
+            if obj["question"] == nil, let t = (obj["text"] as? String)?.trimmed, !t.isEmpty {
+                obj["question"] = t
+            }
+            obj.removeValue(forKey: "text")
+        } else if !isTextKind {
+            obj.removeValue(forKey: "text")
+        }
+        if !isDoneKind { obj.removeValue(forKey: "summary") }
+        if !isAskKind { obj.removeValue(forKey: "question") }
+        for strKey in ["text", "app", "summary", "question", "shape", "label"] {
+            if obj[strKey] != nil && !(obj[strKey] is String) {
+                obj.removeValue(forKey: strKey)
+            }
         }
         for proseKey in ["summary", "question"] {
             if let s = obj[proseKey] as? String, s.contains(where: \.isNewline) {
                 obj[proseKey] = s.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }.joined(separator: " ")
+            }
+        }
+        for metaKey in ["reason", "thought", "explanation", "description", "note", "intent", "intent_tag", "target"] {
+            if obj[metaKey] != nil && !(obj[metaKey] is String) {
+                obj.removeValue(forKey: metaKey)
             }
         }
         let allowedKeys: Set<String> = [
@@ -1686,7 +1987,8 @@ struct ReplyStream {
             return try Core.parse(Self.sanitizeOperateArguments(arguments))
         }
         let cleaned = Self.stripCodeFence(text.trimmed)
-        return try Core.parse(cleaned)
+        if let parsed = try? Core.parse(cleaned) { return parsed }
+        return try Core.parse(Self.sanitizeOperateArguments(cleaned))
     }
 
     func commands() throws -> [DecodedCommand] {
@@ -1700,6 +2002,10 @@ struct ReplyStream {
             return try CommandTokenizer.parse(Self.sanitizeOperateArguments(arguments))
         }
         let cleaned = Self.stripCodeFence(text.trimmed)
+        if let parsed = try? CommandTokenizer.parse(cleaned) { return parsed }
+        if cleaned.contains("{") && cleaned.contains("}") {
+            return try CommandTokenizer.parse(Self.sanitizeOperateArguments(cleaned))
+        }
         return try CommandTokenizer.parse(cleaned)
     }
 
@@ -1802,8 +2108,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     static let directive = directive(withElements: true, speakWhileExecuting: false)
     static func directive(withElements: Bool, speakWhileExecuting: Bool = false) -> String {
         let elementsRule = withElements
-            ? "click_element 只给 kind 和 id，不加坐标。优先使用本帧提供的 AX 控件 id。"
-            : "当前画面未提供任何控件编号，禁止使用 click_element；点击一律用 click 给出目标实际中心的 x、y 坐标。"
+            ? "以桌面截图视觉识别为第一依据（用 click 给出目标视觉中心的 x、y 坐标）；AX 控件列表仅作辅助参考，仅当某个 AX 控件的文字标签与画面位置 100% 精确对应独立原生按钮/条目时才可用 click_element（只传 kind 和 id，不加坐标），遇到图标按钮、VS Code 侧边栏/顶栏、网页与视频卡片、选集按钮或无标签控件时一律用 click 视觉坐标精准点击。"
+            : "当前画面未提供任何控件编号，禁止使用 click_element；点击一律基于视觉识别用 click 给出目标实际中心的 x、y 坐标。"
         let elementExample = withElements ? "\n    {\"kind\":\"click_element\",\"id\":1}" : ""
         let narrationRule = speakWhileExecuting
             ? "每回合只产出一个动作（调用 operate 工具，或输出下列 JSON / Skydive 指令行）。若使用 operate 工具或 Skydive 指令行，可先附带一句简短自然的中文口头播报（不超过 25 字），然后立即给出动作；若使用 JSON 对象模式则只输出纯 JSON。每个动作只填写该行所需字段，不要填 null。"
@@ -1824,9 +2130,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     {"kind":"wait","ms":400}
     {"kind":"ask","question":"需要用户补充什么？"}
     {"kind":"done","summary":"简短说明已观察到的结果"}
-    需要在当前应用中找具体对象且看见搜索框时，优先用 search 一次完成定位、替换与搜索，不要猜测工具栏坐标。搜索词只含用于定位的实体名，多个实体之间用空格。画面已清晰可见目标时优先用 click_element（若有对应 AX 控件 id）或用 click 坐标点击，不要反复调用 inspect 或多余的 wait。
-    思考与自我纠错规范：
-    1) 每次决定下一步前，先对比上一帧与最新画面：若上一步点击弹出了错误的菜单/下拉框（例如目标是新建文件夹却误开了新建文件类型选择框），必须立即按 ESC 关闭错误弹窗，再改用正确入口（如 CMD+O 打开系统访达面板点左下角「新建文件夹」，或在列表项上用 click 的 button="right" 打开右键菜单执行删除/重命名）。
+    需要在当前应用中找具体对象且看见搜索框时，优先用 search 一次完成定位、替换与搜索，不要猜测工具栏坐标。搜索词只含用于定位的实体名，多个实体之间用空格。画面已清晰可见目标时直接通过视觉识别用 click 给出目标像素中心坐标（或对标签完全吻合的原生控件用 click_element），不要反复调用 inspect 或多余的 wait。
+    视觉核验与点击后自我思考修正闭环（核心准则）：
+    1) 当同时提供【上一帧画面】与【当前最新画面】时，你必须先停下来观察对比两帧变化：核对上一步点击/输入/滚动是否真正触发了预期界面变化（如侧边栏是否切换、弹窗/抽屉是否展开、输入框是否获得光标、播放集号是否改变）。若上一步未生效或点偏，立即在 thought 中分析原因并自主修正（例如微调视觉中心坐标、先点展开按钮、先点击激活焦点或改用原生快捷键），严禁机械重复无效坐标；若误开了错误菜单/弹窗，立即按 ESC 关闭后再点正确位置。
     2) 在浏览器中要求「新建窗口」时优先按 ["CMD","N"]，要求「新建标签页/新建页面」时优先按 ["CMD","T"]，聚焦地址栏优先按 ["CMD","L"]，输入网址或搜索词后按 ["RETURN"]，避免盲点顶栏极小的加号坐标（除非明确提供了该按钮的 AX 控件 id）。
     3) 注意切换型控件（播放/暂停、静音、开关）：当用户要求「播放」而画面按钮已显示为暂停图标（⏸ 或文字「暂停/Pause」），说明已经在播放中，必须立即返回 done，严禁再次点击导致切回暂停！
     4) 调用 operate 工具时，可附带 intent（2 到 6 个字描述当前子目标，如「新建文件夹」「关闭误触弹窗」「输入网址」「右键菜单」，用于顶部迷你胶囊显示）与 thought（一句简短的视觉核对与纠错思考）。
@@ -1929,7 +2235,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let preset = provider.preferences.activeProvider
         let guideMode = provider.preferences.guideMode
         let speakWhileExecuting = provider.preferences.speakWhileExecuting
-        let endpoint = preset.baseURL + preset.apiProtocol.pathSuffix
+        let apiBase = (try? Endpoint.httpAPIBase(preset.baseURL)) ?? preset.baseURL
+        let endpoint = apiBase + preset.apiProtocol.pathSuffix
         guard let url = URL(string: endpoint) else { throw DiveError("地址无法解析。") }
         let body: [String: Any]
         switch preset.apiProtocol {
@@ -1972,7 +2279,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             "messages": [["role": "system", "content": sys], ["role": "user", "content": items]],
             "stream": true,
             "temperature": 0.0,
-            "max_tokens": preset.thinking == .off ? 512 : 2048
+            "max_tokens": preset.thinking == .off ? 1024 : 2048
         ]
         attachChatThinking(preset, to: &body)
         if useTools {

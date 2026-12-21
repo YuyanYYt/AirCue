@@ -138,6 +138,7 @@ final class SkydiveRealtimeCoordinator {
         var cursor = TranscriptCursor()
         var partial = ""
         var completed = false
+        var speechStopped = false
         var bargeInDispatched = false
         var emittedEarlyClause = false
         var watchdog: Task<Void, Never>?
@@ -623,8 +624,10 @@ final class SkydiveRealtimeCoordinator {
 
         case "input_audio_buffer.speech_stopped":
             let key = resolveTurnKey(from: event, allowCompleted: true)
-            if let turn = turnSlots[key], !turn.completed, !turn.partial.trimmed.isEmpty {
-                scheduleTurnWatchdog(turn, ms: 900)
+            let turn = slot(for: key)
+            turn.speechStopped = true
+            if !turn.completed, !turn.partial.trimmed.isEmpty {
+                scheduleTurnWatchdog(turn, ms: 420)
             }
 
         case "conversation.item.input_audio_transcription.text":
@@ -638,7 +641,7 @@ final class SkydiveRealtimeCoordinator {
                 turn.partial = combined
                 liveUserTranscript = combined
                 processStreamingPartial(turn)
-                scheduleTurnWatchdog(turn, ms: 2200)
+                scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
             }
 
         case "conversation.item.input_audio_transcription.delta":
@@ -649,7 +652,7 @@ final class SkydiveRealtimeCoordinator {
                 turn.partial += delta
                 liveUserTranscript = turn.partial
                 processStreamingPartial(turn)
-                scheduleTurnWatchdog(turn, ms: 2200)
+                scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
             } else {
                 let fixed = (event["text"] as? String) ?? ""
                 let stash = (event["stash"] as? String) ?? ""
@@ -661,7 +664,7 @@ final class SkydiveRealtimeCoordinator {
                     turn.partial = combined
                     liveUserTranscript = combined
                     processStreamingPartial(turn)
-                    scheduleTurnWatchdog(turn, ms: 2200)
+                    scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
                 }
             }
 

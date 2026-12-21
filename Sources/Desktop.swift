@@ -230,8 +230,20 @@ final class AppCatalog {
     }
     func resolve(_ name:String) throws -> AppTarget {
         let found=all.filter{$0.matches(name)}
-        guard found.count==1,let target=found.first else { throw DiveError("未找到唯一匹配的应用「\(name)」。请在控制台选择。") }
-        return target
+        if found.count==1,let target=found.first { return target }
+        if found.count>1 {
+            let trimmed=name.trimmed
+            let exact=found.filter { t in
+                t.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame ||
+                t.path.deletingPathExtension().lastPathComponent.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+            }
+            if exact.count==1,let target=exact.first { return target }
+            if let defBrowser=exact.first(where:\.defaultBrowser) ?? found.first(where:\.defaultBrowser),
+               ["浏览器","默认浏览器","网页浏览器","browser"].contains(trimmed.lowercased()) {
+                return defBrowser
+            }
+        }
+        throw DiveError("未找到唯一匹配的应用「\(name)」。请在控制台选择。")
     }
     func activate(_ target:AppTarget) async throws -> pid_t {
         try Task.checkCancellation()

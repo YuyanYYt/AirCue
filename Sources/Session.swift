@@ -401,7 +401,17 @@ final class Session: ObservableObject {
         }
     }
     private func checkConnections() {
-        configured=Vault.configured(prefs.activeEndpoint)
+        let mainReady = Vault.configured(prefs.activeEndpoint)
+        let groundingReady: Bool = {
+            guard prefs.apiProtocol.isRealtimeProtocol,
+                  let gp = prefs.activeGroundingProvider,
+                  !prefs.effectiveGroundingModel.isEmpty,
+                  !DiscoveredModel.isRealtimeVision(prefs.effectiveGroundingModel) else {
+                return true
+            }
+            return Vault.configured(gp.baseURL)
+        }()
+        configured = mainReady && groundingReady
         arkConfigured=Vault.speechConfigured(ArkSpeech.planURL)
         bailianConfigured=(try? BailianSpeech.address(prefs.endpoint)) != nil && Vault.speechConfigured(prefs.endpoint)
     }
@@ -588,7 +598,7 @@ final class Session: ObservableObject {
             NSWorkspace.shared.open(url)
         }
     }
-    func save(_ p:Preferences,key:String,speechKey:String="",arkKey:String="") throws {
+    func save(_ p:Preferences,key:String,speechKey:String="",arkKey:String="",groundingKey:String="") throws {
         guard !busy, !listening, let files else {throw DiveError("当前任务未结束或配置目录不可用。")}
         let p=try p.validated()
         if p.recognition.isBailian {_=try BailianSpeech.address(p.endpoint)}
@@ -599,6 +609,9 @@ final class Session: ObservableObject {
             _ = try Endpoint.webrtcURL(baseURL: p.activeEndpoint, model: p.model, override: p.activeProvider.realtimeURLOverride)
         }
         if !key.trimmed.isEmpty { try Vault.put(key,for:p.activeEndpoint) }
+        if !groundingKey.trimmed.isEmpty, let gp = p.activeGroundingProvider {
+            try Vault.put(groundingKey, for: gp.baseURL)
+        }
         if !speechKey.trimmed.isEmpty {
             let speechTarget = p.usesWebRTCVoiceSession ? p.effectiveWebRTCEndpoint : p.endpoint
             try Vault.putSpeechKey(speechKey, for: speechTarget)
@@ -1044,11 +1057,12 @@ final class Session: ObservableObject {
             lastUserUtterance = latest
         }
         enqueueSpeechPhrases(phrases,literal:literal)
-        if speechCommands.pending != nil && !speechCommands.protectsDictation {
+        if speechCommands.pending != nil && !speechCommands.protectsDictation && !speechCommands.holdsIncompleteVerbStub {
             pendingSpeechFlushTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(950))
+                try? await Task.sleep(for: .milliseconds(1100))
                 guard let self, !Task.isCancelled, self.listening else { return }
-                if let flushed = self.speechCommands.flushPending(apps: self.apps, hasContext: self.voiceWork || self.steering.hasContext()) {
+                if !self.speechCommands.holdsIncompleteVerbStub,
+                   let flushed = self.speechCommands.flushPending(apps: self.apps, hasContext: self.voiceWork || self.steering.hasContext()) {
                     self.voiceEvent("asr.flush", "静默自动放行待处理指令")
                     self.enqueueSpeechPhrases([flushed], literal: false)
                 }
@@ -1531,7 +1545,7 @@ extension Session {
             return
         }
         let path=CursorRoute(start:origin,end:target)
-        let length=path.milliseconds
+        let length = prefs.pace == .fast ? max(45, Int((Double(path.milliseconds) * 0.52).rounded())) : path.milliseconds
         if let onGlide, length > 0 {
             let stepSystem: (@MainActor (CGPoint) throws -> Void)?
             if prefs.privatePointer {
@@ -1566,11 +1580,14 @@ extension Session {
 
     private func loop(id:UUID,target:AppTarget?,goal:String,browserPlan:BrowserTask?,guideForRun:Bool=false) async throws {
         let parts=practiceMode || strictForRun || browserPlan != nil || guideForRun ? [goal] : CommandPlan.steps(goal,apps:apps)
-        guard parts.count<=prefs.maxSteps else {throw DiveError("指令段数超过单次上限。")}
+        let loopMaxSteps = (!practiceMode && (SearchSequence.episodeLabel(goal) != nil || parts.contains(where: { SearchSequence.episodeLabel($0) != nil })))
+            ? max(prefs.maxSteps, 20)
+            : prefs.maxSteps
+        guard parts.count<=loopMaxSteps else {throw DiveError("指令段数超过单次上限。")}
         var results=[String]()
         for (index,goal) in parts.enumerated() {
             try guardCurrent(id)
-            guard step<prefs.maxSteps else {throw DiveError("已到单次任务的步数上限，请检查当前结果。")}
+            guard step<loopMaxSteps else {throw DiveError("已到单次任务的步数上限，请检查当前结果。")}
             let stage=Timeline.Anchor()
             let shortcut=practiceMode || browserPlan != nil || guideForRun ? nil : ShortcutRequest.parse(goal)
             let close=(practiceMode || strictForRun || browserPlan != nil || guideForRun || shortcut != nil) ? nil:CloseCommand.parse(goal,apps:apps,current:currentTarget ?? target)
@@ -1930,10 +1947,14 @@ extension Session {
             spokenSearch=nil
             if !practiceMode,previous.voice==currentVoice,Date().timeIntervalSince(previous.time)<45,
                SpeechSteering.usesResults(goal),steering.turns.last?.app==frame.bundle {
-                guard previous.pid==frame.pid,previous.window==frame.windowID else {
+                guard previous.pid==frame.pid,(frame.isDesktop || previous.window==frame.windowID) else {
                     throw DiveError("前一次搜索的窗口已切换，未点击。")
                 }
-                history.append("同一窗口刚才查找的内容为「\(previous.query)」。代词仅指与它匹配的可见结果。先看本帧核对标题和类型，不得重搜或操作无关项目，不明确就 ask。")
+                if resultQuery == nil { resultQuery = previous.query }
+                if !actionGoal.contains(previous.query) {
+                    actionGoal = "针对刚才搜索的「\(previous.query)」，\(actionGoal)"
+                }
+                history.append("同一窗口刚才查找的内容为「\(previous.query)」。请只在与「\(previous.query)」匹配的正片/结果上操作，绝不可点击其他无关作品、推荐或广告；不明确就 ask。")
             }
         }
         if !practiceMode,WindowFrames.localCheck(goal) {
@@ -1976,6 +1997,11 @@ extension Session {
            let sequence=browserTask?.search ?? SearchSequence.parse(goal,target:target) {
             let search=sequence.command
             nextClick=sequence.followUp
+            if episode == nil, !practiceMode, !strictForRun, !guide, linkArea == nil,
+               let follow = sequence.followUp, let ep = SearchSequence.episodeLabel(follow) {
+                episode = ep
+                singleClick = false
+            }
             simpleSearch=search
             attemptedSearches.insert("\(pid)/\(search.query.lowercased())")
             if target.webCapable {
@@ -2028,17 +2054,19 @@ extension Session {
             }
         }
         var config=prefs
-        var escalationModelName=config.fallbackModel.trimmed
+        var escalationModelName=config.effectiveGroundingModel
         if !practiceMode && config.apiProtocol.isRealtimeProtocol && !escalationModelName.isEmpty &&
             !DiscoveredModel.isRealtimeVision(escalationModelName) {
             // Keep WebRTC 1:1 active for live duplex audio/video & mid-speech streaming,
-            // while delegating visual coordinate grounding & reasoning to the configured multimodal brain (e.g. qwen3.5-omni-plus),
-            // with qwen4-max as automatic L2 flagship escalation if consecutive steps stall on Bailian.
+            // while delegating visual coordinate grounding & reasoning to the configured multimodal brain
+            // (same-provider e.g. qwen3.5-omni-plus or cross-provider e.g. gpt-6-luna / gpt-6.2-sol / doubao-seed-2.1-pro).
+            let crossFallback=config.activeGroundingProvider?.fallbackModel.trimmed ?? ""
             let primaryVision=escalationModelName
-            config=config.withModelOverride(primaryVision,thinking:.off)
-            if config.activeEndpoint.lowercased().contains("aliyuncs.com"),
-               primaryVision.lowercased() != "qwen4-max" {
-                escalationModelName="qwen4-max"
+            config=config.groundingPreferences(overrideModel:primaryVision,thinking:.off)
+            if !crossFallback.isEmpty,
+               crossFallback.lowercased() != primaryVision.lowercased(),
+               !DiscoveredModel.isRealtimeVision(crossFallback) {
+                escalationModelName=crossFallback
             } else {
                 escalationModelName=""
             }
@@ -2050,11 +2078,13 @@ extension Session {
         var escalated=false
         var unverifiedTypedCommand=false
         var pendingStepActions=[Action]()
+        var previousStepJPEG:Data?=nil
         var stale=TargetRefreshBudget()
         var fence=StepFence()
         var rejected=0
         var ordinalHint=false
-        while step<config.maxSteps {
+        let stepBudget = (!practiceMode && episode != nil) ? max(config.maxSteps, 20) : config.maxSteps
+        while step<stepBudget {
             try guardCurrent(id)
             let playRow = !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
                 ? PlaybackIntent.first(in:frame.ax.items,query:resultQuery):nil
@@ -2112,6 +2142,7 @@ extension Session {
                         if let l2=try? Provider(l2Prefs,token:currentProv.token) {
                             activeProvider=l2
                             escalated=true
+                            policy.resetForModelEscalation()
                             lastEscalationModel=fallbackName
                             measure("model.escalate",modelStart,"连续未见变化，升级至 \(fallbackName)",frame:frame,route:fallbackName)
                             log("自动升级模型",detail:fallbackName,icon:"arrow.up.circle")
@@ -2137,7 +2168,12 @@ extension Session {
             let basePlanningGoal=confirmBeforeFollowUp.map {
                 "只读核实当前画面是否已显示「\($0)」的实际搜索结果列表。有明确结果条目时只返回 done，摘要必须含原搜索词和‘搜索结果’。只有历史、搜索框、联想、无结果、加载中或不确定则 ask。不可操作。"
             } ?? (episode.map { number in
-                actionGoal+"。精确选择第"+number+"集（或第"+number+"话）。先在结果中核对作品名和类型，点正片标题或封面；若已经进入播放页，在选集区选包含目标的编号区间，再找标有该数字的单集。只操作当前作品，不点推荐、预告或广告。总集数、更新至、集数范围都不是在播集号。不要把集号当第几个结果，也不要在播放画面中盲点。若已明确在播目标集，done 摘要写明作品和集号。若被会员或登录限制，返回 ask。"
+                [
+                    "\(actionGoal)。目标：精确进入该作品并播放第\(number)集（或第\(number)话）。请严格按三步通用选集法则执行：",
+                    "① 若当前仍在搜索结果页：绝不可在搜索结果页反复向下滚动找单集，也严禁在搜索结果页直接返回 done；若正片卡片旁已直接展开选集区间与「\(number)」集按钮可直接点，否则先点击匹配该作品的正片海报、主标题或「立即播放」进入作品播放详情页。",
+                    "② 进入播放页后定位「选集」区：若选集仅显示单行少量预览集数（未见完整网格或数字区间标签），先点击选集标题行的「选集」「全部」「展开」或右侧「>」箭头展开完整选集抽屉；在完整选集面板中，若当前可见集号不含 \(number)，先点击包含 \(number) 的数字区间标签（如 1-50、201-250、601-650 等）；若需滚动选集网格，将 scroll 的 x,y 放在选集列表内（向下滚找更大集号用负 dy 如 -360，向上滚找更小集号用正 dy 如 360，向左滚用正 dx，向右滚用负 dx），露出后精确 click 标有「\(number)」的单集按钮。",
+                    "③ 完成核验：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。只有点击「\(number)」集并确认播放器标题或选集高亮已处于第 \(number) 集时才可返回 done（摘要写明作品与第 \(number) 集）；若遇 VIP/付费/登录拦截无法播放则返回 ask。"
+                ].joined()
             } ?? actionGoal)
             let planningGoal = (visualOnly && confirmBeforeFollowUp == nil)
                 ? basePlanningGoal + "（当前未提供控件 id，禁止调用 click_element，必须用 click 给出 0..1000 的 x、y 坐标）"
@@ -2156,12 +2192,22 @@ extension Session {
                     self.slowConnection = true
                 }
                 defer { slowTimer.cancel() }
+                let needsSelfCorrection = !practiceMode && (policy.ineffective >= 1 || rejected >= 1)
+                let reflectionHistory: [String] = {
+                    guard needsSelfCorrection else { return planHistory }
+                    return planHistory + [
+                        "【点击后视觉自检与自我修正】上一步动作未能达成预期界面状态。请先仔细对比【上一帧画面】与【当前最新画面】，在 thought 中诊断未生效原因（如图标/卡片视觉中心落点偏差、折叠面板需先点展开箭头、输入框未聚焦或可改用快捷键），再给出修正后的下一步动作。"
+                    ]
+                }()
+                if needsSelfCorrection {
+                    self.capsuleIntentTag = "思考修正中"
+                }
                 let cmds = try await client.planStreaming(
                     provider: prov,
                     goal: planningGoal,
                     frame: planningFrame,
-                    previousImage: nil,
-                    history: planHistory,
+                    previousImage: needsSelfCorrection ? previousStepJPEG : nil,
+                    history: reflectionHistory,
                     apps: names
                 ) { [weak self] event in
                     guard let self, self.attempt == id else { return }
@@ -2241,7 +2287,11 @@ extension Session {
                 measure("model.retry",modelStart,isRealtime ? "实时流首个动作格式有误，重置会话重试。" : "首个动作格式有误，未执行。改用另一种输出格式。",frame:frame)
                 var retry=provider.preferences
                 if !isRealtime {
-                    retry.activeProvider.useToolCalls.toggle()
+                    if !practiceMode && !escalationModelName.isEmpty && escalationModelName != retry.model {
+                        retry = retry.withModelOverride(escalationModelName, thinking: .off)
+                    } else if practiceMode || !retry.activeProvider.useToolCalls {
+                        retry.activeProvider.useToolCalls.toggle()
+                    }
                 } else {
                     await client.resetSession()
                 }
@@ -2296,13 +2346,47 @@ extension Session {
                 frame=try await observe(pid,id:id)
                 continue
             }
+            let doneSummaryAdmitsIncomplete: Bool = {
+                guard a.kind == .done, !practiceMode, confirmBeforeFollowUp == nil, !searchSubmitted else { return false }
+                let markers = ["无法", "未能", "未进入", "没有进入", "尚未", "还未", "还没", "未找到第", "没找到第", "找不到第", "需先", "需要先", "请先", "不在播放页", "不在详情页", "未能定位"]
+                return markers.contains(where: a.desc.contains)
+            }()
+            if doneSummaryAdmitsIncomplete {
+                if rejected < 3 {
+                    rejected += 1
+                    measure("input.skipped", modelStart, "模型摘要表明目标尚未完成，继续下一步", frame: frame)
+                    history.append("任务尚未完成（你刚才返回了 done，但摘要指出还未进入目标页或未完成操作：\(a.desc.redacted.compact)）。严禁在未完成目标前返回 done！若刚才点错了卡片可点左上角返回或重新点击顶部搜索框搜索目标作品，否则请直接给出下一步 click 或 scroll 坐标。")
+                    frame = try await observe(pid, id: id)
+                    continue
+                }
+                finish(.question, a.desc)
+                return nil
+            }
             if let episode,a.kind == .done,
                !a.desc.contains("第"+episode+"集") && !a.desc.contains("第"+episode+"话") {
+                if rejected < 2 {
+                    rejected += 1
+                    measure("input.skipped", modelStart, "尚未核实目标集号，继续选集", frame: frame)
+                    history.append("尚未核实第\(episode)集是否已在播放。请先在选集区切换到包含 \(episode) 的集数区间并点击第 \(episode) 集，确认已在播放第 \(episode) 集后再返回 done（摘要必须写明第\(episode)集）。")
+                    frame = try await observe(pid, id: id)
+                    continue
+                }
                 finish(.question,"尚未核实第"+episode+"集是否播放。")
                 return nil
             }
             if a.kind == .done {
-                if (simpleSearch != nil && (latestInput != simpleSearch?.query || nextClick != nil)) ||
+                let alreadyShowingSimpleSearch: Bool = {
+                    guard !practiceMode, let q = simpleSearch?.query, nextClick == nil,
+                          SearchEvidence.isResultReport(a.desc) else { return false }
+                    let cleanDesc = String(a.desc.lowercased().filter { !$0.isWhitespace && !"《》“”\"'·-".contains($0) })
+                    let terms = q.lowercased().split(whereSeparator: \.isWhitespace).map {
+                        String($0.filter { !"《》“”\"'·-".contains($0) })
+                    }.filter { !$0.isEmpty }
+                    return !terms.isEmpty && terms.allSatisfy { cleanDesc.contains($0) }
+                }()
+                if alreadyShowingSimpleSearch, let q = simpleSearch?.query {
+                    rememberSearch(q, in: frame)
+                } else if (simpleSearch != nil && (latestInput != simpleSearch?.query || nextClick != nil)) ||
                     ((simpleSearch != nil || searchSubmitted) && !SearchEvidence.isResultReport(a.desc)) {
                     if readOnlyChecks==0 {
                         readOnlyChecks+=1
@@ -2388,18 +2472,32 @@ extension Session {
                 if (a.count ?? 1)>1 {a.count=1}
             }
             if searchSubmitted {
-                // A search-only command ends at its results. Wait for a slow
-                // response without ever retyping, resubmitting or opening it.
-                readOnlyChecks+=1
-                if readOnlyChecks>1 {
-                    finish(.question,"已提交一次搜索，暂时无法核对结果。")
-                    return nil
+                let targetHint: String = {
+                    if let pt = try? a.target(in: frame),
+                       let matched = frame.ax.items.first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(pt) }) {
+                        return matched.label.lowercased()
+                    }
+                    return ((a.summary ?? "") + " " + (a.label ?? "")).lowercased()
+                }()
+                let isSubmitButtonClick = readOnlyChecks == 0 &&
+                    [.click, .clickElement].contains(a.kind) &&
+                    ["搜索", "搜全网", "查找", "检索", "search", "submit"].contains(where: targetHint.contains)
+                if !isSubmitButtonClick {
+                    readOnlyChecks+=1
+                    if readOnlyChecks>3 {
+                        if !practiceMode && !backlog.isEmpty && frame.hasStructure {
+                            return "已提交搜索，继续执行后续指令。"
+                        }
+                        finish(.question,"已提交一次搜索，暂时无法核对结果。")
+                        return nil
+                    }
+                    measure("verify.wait",.init(),"已提交搜索，等待结果，跳过新的操作",frame:frame)
+                    try await Task.sleep(for:.milliseconds(650))
+                    frame=try await observe(pid,id:id)
+                    history.append("搜索已提交，当前仅核对结果。若画面已展示搜索结果列表请直接返回 done（摘要注明已显示搜索结果）；若仍在加载请 wait。")
+                    continue
                 }
-                measure("verify.wait",.init(),"已提交搜索，等待结果，跳过新的操作",frame:frame)
-                try await Task.sleep(for:.milliseconds(480))
-                frame=try await observe(pid,id:id)
-                history.append("搜索已提交，当前仅核对结果，即使没有匹配项也不要再点。请只给 done 或 ask，切勿派发新动作。")
-                continue
+                readOnlyChecks+=1
             }
             if let search=simpleSearch,!latestInput.isEmpty,latestInput==search.query,
                a.kind == .text || a.kind == .search {
@@ -2641,7 +2739,27 @@ extension Session {
                             measure("target.recheck",mark,"落点已恢复，重新核实",frame:check,target:point,route:"patch")
                         }
                     }
-                    guard let rebound=frame.rebound(a,to:check,afterReview:review) else {
+                    var resolvedRebound = frame.rebound(a,to:check,afterReview:review)
+                    if resolvedRebound == nil, visual,
+                       frame.mismatch(check, for: a, afterReview: false) == .patch,
+                       let point, frame.sameWindow(check) {
+                        let winRect = check.effectiveWindowBounds
+                        let relY = point.y - winRect.minY
+                        let relX = point.x - winRect.minX
+                        let checkHit = await desktop.hit(point, in: check)
+                        try guardCurrent(id)
+                        let sameConcreteControl: Bool = {
+                            guard let h1 = hit, let h2 = checkHit,
+                                  !["AXWebArea", "AXWindow", "AXScrollArea"].contains(h1.role) else { return false }
+                            return AXItem.sameHit(h1, h2)
+                        }()
+                        let stationaryHeaderBar = !ordinal && relY >= 26 && relY <= 96 && relX >= 110 && winRect.contains(point)
+                        if sameConcreteControl || stationaryHeaderBar {
+                            resolvedRebound = a
+                            measure("target.recheck", mark, "动态背景或轮播占位词变化，顶栏/控件位置稳定", frame: check, target: point, route: sameConcreteControl ? "control.stable" : "header.stable")
+                        }
+                    }
+                    guard let rebound = resolvedRebound else {
                         let ratio=Core.change(frame.picture.sample,check.picture.sample)
                         let cause=frame.mismatch(check,for:a,afterReview:review)?.rawValue ?? "target"
                         measure("target.refresh",mark,"目标变化，本次未输入",frame:check,target:point,change:ratio,route:cause)
@@ -2824,6 +2942,9 @@ extension Session {
             if let text=a.text {latestInput=text}
             if sending {latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"}
             let previous=frame
+            if !practiceMode && a.effect {
+                previousStepJPEG = previous.picture.jpeg
+            }
             let verifyStart=Timeline.Anchor()
             if a.effect {try await Task.sleep(for:.milliseconds(prefs.settle))}
             try guardCurrent(id)
@@ -2846,8 +2967,14 @@ extension Session {
             let outcome=changed ? "窗口或焦点有变化" : "暂未检测到变化"
             measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:Core.change(previous.picture.sample,frame.picture.sample))
             history.append("\(previous.name) / \(description) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
+            if !changed {
+                pendingStepActions.removeAll()
+            }
             if a.kind == .wait && !changed {
                 history.append("已等待过且画面已加载静止，禁止再次返回 wait；请直接在当前画面点击可见目标，若画面确实无匹配项或被拦截请立即返回 ask。")
+            }
+            if a.kind == .scroll && !changed {
+                history.append("刚才在 (\(a.x ?? 500), \(a.y ?? 500)) 处的滚动未使该区域画面变化（该处可能不是可滚动列表，或处于折叠单行预览状态）。禁止继续在同一位置重复 scroll；请点击选集标题右侧的「选集」「全部」「展开」「>」箭头展开完整列表，或点击分段区间标签。")
             }
             log(a.desc,detail:"\(previous.name) · \(a.kind == .inspect ? feedback : outcome)",icon:a.symbol,ms:elapsed)
             if playOnce,a.effect {
@@ -2883,7 +3010,7 @@ extension Session {
                 if searchSubmitted {history.append("用户只要求搜索。已提交一次，现在只核对结果。请返回 done、wait 或 ask。")}
             }
             if !practiceMode,!strictForRun,!guide,let query=pendingQuery,
-               previous.pid==frame.pid,previous.windowID==frame.windowID {
+               previous.pid==frame.pid,(frame.isDesktop || previous.windowID==frame.windowID) {
                 if [.click,.clickElement].contains(a.kind),let point {
                     lastFieldPoint=point
                 }
@@ -3433,22 +3560,29 @@ extension Session {
             record("已请求搜索焦点")
             try await Task.sleep(for:.milliseconds(85))
             try guardCurrent(id)
-            if !(await ax.searchFocused(field,frame:frame)) {
-                // A web view can acknowledge AXFocused without activating
-                // the HTML editor. Allow one verified native click at most.
+            let webEditor: Bool
+            if practiceMode {
+                webEditor = false
+            } else {
+                webEditor = await ax.isWebRenderedEditor(field, frame: frame)
+            }
+            let alreadyFocused = await ax.searchFocused(field, frame: frame)
+            if webEditor || !alreadyFocused {
+                // A web view (Chromium / Electron / WebKit) can acknowledge AXFocused
+                // without activating the DOM input's click/keydown listeners. Deliver one verified native click.
                 begin("input.focus.click")
-                let center=try await ax.editorPoint(field,frame:frame)
+                let center=(try? await ax.editorPoint(field,frame:frame)) ?? field.frame.center
                 let p=UnitPoint(center,in:frame.bounds)
                 let click=Action(kind:.click,x:p.x,y:p.y)
                 let hit=await desktop.hit(p.global(in:frame.bounds),in:frame)
                 try guardCurrent(id)
-                if let hit,!["AXTextField","AXSearchField","AXComboBox","AXTextArea"].contains(hit.role) {
+                if let hit,!["AXTextField","AXSearchField","AXComboBox","AXTextArea","AXWebArea","AXGroup"].contains(hit.role) {
                     throw DiveError("搜索框被其他控件遮挡，未点击。")
                 }
                 _=try await executor.perform(click,frame:frame,hit:hit,preferAX:false)
                 desktop.markActionCompleted()
                 record("已向核实的编辑框点击一次","system.click")
-                try await Task.sleep(for:.milliseconds(110))
+                try await Task.sleep(for:.milliseconds(120))
                 try guardCurrent(id)
             }
             if prefs.showIndicator {onHighlight?(field.frame.center);onPulse?()}
@@ -3509,6 +3643,22 @@ extension Session {
             record("已按回车提交一次搜索","system.RETURN")
             let check=Timeline.Anchor()
             frame=try await fresh(365)
+            if webEditor {
+                let hasExplicit = await ax.explicitResult(frame, query: query)
+                let stillInBox = await ax.searchMatches(field, frame: frame, query: query, needFocus: true)
+                if !hasExplicit, stillInBox, let submitPt = ax.adjacentSearchSubmitButton(for: field, in: frame) {
+                    begin("input.search.button")
+                    let p = UnitPoint(submitPt, in: frame.bounds)
+                    let btnClick = Action(kind: .click, x: p.x, y: p.y)
+                    let btnHit = await desktop.hit(p.global(in: frame.bounds), in: frame)
+                    try guardCurrent(id)
+                    try await glide(to: submitPt, frame: frame, id: id, executor: executor)
+                    _ = try await executor.perform(btnClick, frame: frame, hit: btnHit, preferAX: false)
+                    desktop.markActionCompleted()
+                    record("回车后焦点仍在网页搜索框，已点击相邻搜索按钮提交", "system.click")
+                    frame = try await fresh(420)
+                }
+            }
             if !SearchEvidence.isResultReport(frame.ax.windowTitle) || frame.ax.windowTitle.contains("正在加载") {
                 frame=try await fresh(400)
             }

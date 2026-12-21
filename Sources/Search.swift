@@ -360,9 +360,17 @@ struct SearchSequence: Equatable {
         guard raw.hasSuffix("集") || raw.hasSuffix("话"),SearchSyntax.balanced(raw) else {return nil}
         let request=AppTarget.launchText(raw.hasPrefix("并且") ? String(raw.dropFirst(2)).trimmed:raw)
         var phrase=String(request.rest.filter{!$0.isWhitespace}.dropLast())
-        let media=["播放一下","播放","点开","点击","选择","切换到","跳到","跳转到","选","放"]
+        let media=["我需要看","我想看","我要看","帮我看","给我看","替我看","播放一下","点播","播放","观看","点开","点击","选择","切换到","跳到","跳转到","选","放","看"]
         let verb=media.first(where:phrase.hasPrefix)
-        if let verb {phrase=String(phrase.dropFirst(verb.count))}
+        if let verb {
+            phrase=String(phrase.dropFirst(verb.count))
+            let hesitationTrim=CharacterSet(charactersIn:"，, ")
+            phrase=phrase.trimmingCharacters(in:hesitationTrim)
+            for filler in ["呃","嗯","那个"] where phrase.hasPrefix(filler) {
+                let after=String(phrase.dropFirst(filler.count)).trimmingCharacters(in:hesitationTrim)
+                if after.contains("第") {phrase=after;break}
+            }
+        }
         if let marker=phrase.lastIndex(of:"第") {
             let title=String(phrase[..<marker])
             guard title.isEmpty || ((verb != nil || request.explicit) && !title.contains("第") &&
@@ -375,20 +383,25 @@ struct SearchSequence: Equatable {
             let value=digits.reduce(0){$0*10+$1}
             return (1...999999).contains(value) ? String(value):nil
         }
-        // NumberFormatter accepts partial input. Require an exact round trip.
+        // NumberFormatter accepts partial input. Require an exact round trip
+        // while normalizing '〇' (U+3007) and '零' for episodes containing zero (e.g. 第二百零五集).
         let spoken=phrase.replacingOccurrences(of:"两",with:"二")
         let format=NumberFormatter()
         format.locale=Locale(identifier:"zh_CN")
         format.numberStyle = .spellOut
         guard let n=format.number(from:spoken),(1...999999).contains(n.intValue),
-              format.string(from:n)==spoken else {return nil}
+              let formatted=format.string(from:n),
+              formatted.replacingOccurrences(of:"〇",with:"零")==spoken.replacingOccurrences(of:"〇",with:"零") else {return nil}
         return String(n.intValue)
     }
 
     private static let sepPunct:Set<Character> = ["，",",","。","；",";"]
     private static let sepConnectors = ["接下来","然后","接着","并且","再","并"]
     private static let sepOptionalLead = ["然后","接着","并且","再"]
-    private static let sepFollowVerbs = ["点一下","打开第","选择第","点击","点开","单击","选第","播放"]
+    private static let sepFollowVerbs = [
+        "我需要看","我想看","我要看","帮我看","给我看","替我看","想看","要看",
+        "点一下","打开第","选择第","点击","点开","单击","选第","播放","点播","观看","看第"
+    ]
 
     private static func findFollowUpBoundary(in goal:String)->Range<String.Index>? {
         var i=goal.startIndex
@@ -412,6 +425,68 @@ struct SearchSequence: Equatable {
         }
         return nil
     }
+
+    /// Parses single-clause watch/play requests carrying both a series title and an episode target
+    /// (e.g. "我想看名侦探柯南的第六百三十一集", "打开优酷视频，我要看《名侦探柯南》第631集")
+    /// into a deterministic search for the pure title followed by episode selection.
+    private static func parseDirectWatchEpisode(_ goal:String,target:AppTarget)->Self? {
+        let trim=CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"，,。！？；;!"))
+        var s=SpokenPrefix.clean(goal).trimmingCharacters(in:trim)
+        guard SearchSyntax.balanced(s),
+              !["输入","写入","发送","回复","发给","不要","取消","搜索"].contains(where:s.contains) else {return nil}
+        @discardableResult func strip(_ choices:[String])->Bool {
+            for token in choices.sorted(by:{$0.count>$1.count}) {
+                if let r=s.range(of:token,options:[.anchored,.caseInsensitive]) {
+                    s=String(s[r.upperBound...]).trimmingCharacters(in:trim)
+                    return true
+                }
+            }
+            return false
+        }
+        func politeness() {
+            for _ in 0..<5 {
+                if !strip(["接下来","接着","然后","现在","再","并且","并","麻烦你","请你","请","麻烦","替我","帮我","给我"]) {break}
+            }
+        }
+        politeness()
+        let saved=s
+        if strip(["打开一下","打开","切换到","切到","在","使用","用","进入","去"]) {
+            strip(["我的"])
+            if strip(target.aliases.filter{$0.count>=2}) {
+                strip(["应用程序","应用","软件","客户端","桌面版","播放器","浏览器","视频","音乐","app"])
+                strip(["里面","中","里","上"])
+                politeness()
+            } else {
+                s=saved
+            }
+        }
+        let watchVerbs=["我需要看","我想看","我要看","帮我看","给我看","替我看","想看","要看",
+                        "帮我播放","我要播放","我想播放","播放一下","点播","播放","观看","看"]
+        guard strip(watchVerbs) else {return nil}
+        for _ in 0..<3 {
+            var stripped=false
+            if s.hasPrefix("一下") {s=String(s.dropFirst(2)).trimmingCharacters(in:trim);stripped=true}
+            if s.hasPrefix("我的"),s.count>4 {s=String(s.dropFirst(2)).trimmingCharacters(in:trim);stripped=true}
+            if s.hasPrefix("呃") || s.hasPrefix("嗯") {s=String(s.dropFirst()).trimmingCharacters(in:trim);stripped=true}
+            if !stripped {break}
+        }
+        guard (s.hasSuffix("集") || s.hasSuffix("话")),let marker=s.lastIndex(of:"第") else {return nil}
+        let epTail=String(s[marker...])
+        guard let epNum=episodeLabel("播放"+epTail) else {return nil}
+        var rawTitle=String(s[..<marker]).trimmingCharacters(in:trim)
+        if rawTitle.hasSuffix("的") || rawTitle.hasSuffix("里") || rawTitle.hasSuffix("中") {
+            rawTitle=String(rawTitle.dropLast()).trimmingCharacters(in:trim)
+        }
+        if rawTitle.hasPrefix("《") && rawTitle.hasSuffix("》") && rawTitle.count>=3 {
+            let inner=rawTitle.dropFirst().dropLast()
+            if !inner.contains("《") && !inner.contains("》") {rawTitle=String(inner)}
+        }
+        let cleanTitle=rawTitle.trimmingCharacters(in:CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"「」“”\"")))
+        guard !cleanTitle.isEmpty,cleanTitle.count<=60,!cleanTitle.contains("第"),
+              !["然后","接着","点击","点开"].contains(where:cleanTitle.contains) else {return nil}
+        return .init(command:SearchCommand(query:cleanTitle),followUp:"播放第\(epNum)集")
+    }
+
     static func parse(_ goal:String,target:AppTarget)->Self? {
         // Match an explicit action boundary, never words inside quoted input.
         if let boundary=Self.findFollowUpBoundary(in:goal) {
@@ -426,7 +501,10 @@ struct SearchSequence: Equatable {
                 return .init(command:search,followUp:tail)
             }
         }
-        return SearchCommand.parse(goal,target:target).map {Self(command:$0,followUp:nil)}
+        if let direct=SearchCommand.parse(goal,target:target) {
+            return Self(command:direct,followUp:nil)
+        }
+        return parseDirectWatchEpisode(goal,target:target)
     }
 }
 

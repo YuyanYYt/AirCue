@@ -27,6 +27,7 @@ enum SkydiveParityTests {
         try await testGate2ExecutionAndViewModelRegressions(base: base, key: key)
         try await testFinalPurificationRegressions()
         try await testUserLiveScenarioRegressions(base: base, key: key)
+        try testCrossProviderGroundingAndEpisodeContinuationRegressions(base: base, key: key)
         print("PASS Skydive Parity Acceptance & Regression Suite (R1-R4)")
     }
 }
@@ -1289,5 +1290,146 @@ private extension SkydiveParityTests {
         let dupUntouched = ReplyStream.sanitizeOperateArguments(#"{"kind":"click","x":10,"x":90,"y":50}"#)
         try check((try? Core.parse(dupUntouched)) == nil,
                   "sanitizeOperateArguments preserves strict duplicate-key rejection")
+    }
+
+    @MainActor
+    static func testCrossProviderGroundingAndEpisodeContinuationRegressions(base: URL, key: String) throws {
+        // 1. Long-speech hesitation & trailing-clause continuation ("我想看... 呃，名侦探柯南的第六百三十一集")
+        let youku = AppTarget(id: "com.youku.mac", name: "优酷", path: URL(fileURLWithPath: "/Applications/优酷.app"))
+        var sc = SpeechCommands()
+        let first = sc.accept("帮我打开我的优酷视频", apps: [youku], hasContext: false)
+        try check(first == ["帮我打开我的优酷视频"], "App launch clause accepted: \(first)")
+        let heldStub = sc.accept("然后我想看我的", apps: [youku], hasContext: true)
+        try check(heldStub.isEmpty && sc.pending != nil && sc.holdsIncompleteVerbStub,
+                  "Incomplete verb stub '然后我想看我的' is held across hesitation pause without premature dispatch")
+        let completed = sc.accept("呃，名侦探柯南的第六百三十一集", apps: [youku], hasContext: true)
+        try check(completed.count == 1 &&
+                  SearchSequence.episodeLabel(completed[0]) == "631",
+                  "Trailing episode clause merges with held verb stub instead of dropping as asr.ignored: \(completed)")
+
+        // Standalone transport commands ("播放", "暂停播放") must NOT be held as incomplete stubs
+        var transportSC = SpeechCommands()
+        try check(transportSC.accept("播放", apps: [youku], hasContext: true) == ["播放"] &&
+                  transportSC.accept("暂停播放", apps: [youku], hasContext: true) == ["暂停播放"],
+                  "Standalone transport commands dispatch immediately")
+
+        // 2. Universal series + episode parsing (explicit search + watch follow-up, single-clause watch+title+episode, zero-digit Chinese spellOut)
+        let explicitSeq = SearchSequence.parse("搜索《名侦探柯南》，我要看第 631 集", target: youku)
+        try check(explicitSeq?.command.query == "名侦探柯南" &&
+                  SearchSequence.episodeLabel(explicitSeq?.followUp ?? "") == "631",
+                  "Explicit search + '我要看第 631 集' splits cleanly: \(String(describing: explicitSeq))")
+        let directSeq = SearchSequence.parse(completed[0], target: youku)
+        try check(directSeq?.command.query == "名侦探柯南" &&
+                  SearchSequence.episodeLabel(directSeq?.followUp ?? "") == "631",
+                  "Single-clause '我想看...名侦探柯南的第六百三十一集' extracts pure query '名侦探柯南' + episode 631: \(String(describing: directSeq))")
+        try check(SearchSequence.episodeLabel("播放第二百零五集") == "205" &&
+                  SearchSequence.episodeLabel("我想看，呃，名侦探柯南的第二百零五集") == "205" &&
+                  SearchSequence.episodeLabel("我要看第631集") == "631" &&
+                  SearchSequence.episodeLabel("播放第一千二集") == nil,
+                  "Zero-containing Chinese numerals and hesitation-comma episode labels round-trip while ambiguous shorthand stays rejected")
+
+        let outerVideoCard = AXItem(id: 3, role: "AXLink", label: "名侦探柯南 1996 动漫 · 全1100+集", frame: CGRect(x: 180, y: 310, width: 420, height: 180), canPress: true)
+        let innerPosterLink = AXItem(id: 0, role: "AXLink", label: "立即播放", frame: CGRect(x: 260, y: 375, width: 110, height: 38), canPress: true)
+        let sameSizeDisjointCard = AXItem(id: 4, role: "AXLink", label: "海贼王 1999 动漫", frame: CGRect(x: 180, y: 310, width: 420, height: 180), canPress: true)
+        try check(AXItem.sameHit(outerVideoCard, innerPosterLink) &&
+                  !AXItem.sameHit(outerVideoCard, sameSizeDisjointCard),
+                  "Nested child AXLink inside video card passes hit-test while same-rect replaced card stays rejected")
+
+        // 3. SpeechSteering queues affirmative sequential follow-ups ("搜索...", "我要看第631集") instead of aborting active steps
+        let steer = SpeechSteering()
+        try check(steer.classify("搜索《名侦探柯南》，我要看第 631 集", active: "帮我打开优酷视频", queued: nil, target: youku, apps: [youku]) == .queue &&
+                  steer.classify("我要看第 631 集", active: "搜索《名侦探柯南》", queued: nil, target: youku, apps: [youku]) == .queue,
+                  "Sequential search+episode follow-up queues cleanly in FIFO order without aborting active work")
+
+        // 4. Cross-provider WebRTC grounding model (e.g. Bailian WebRTC qwen3.8-omni-flash-realtime + OpenAI GPT-6 Luna on bare domain)
+        let vaultDir = base.appendingPathComponent("cross_provider_vault_\(UUID().uuidString)", isDirectory: true)
+        Vault.setDirectoryForTesting(vaultDir)
+        defer { Vault.setDirectoryForTesting(nil) }
+
+        try Vault.put("sk-bailian-rtc-key", for: "https://dashscope.aliyuncs.com/compatible-mode/v1")
+        try Vault.put("sk-openai-gpt6-key", for: "https://openapi.junliai.org")
+        try check(Vault.configured("https://openapi.junliai.org") &&
+                  Vault.configured("https://openapi.junliai.org/v1") &&
+                  (try Vault.key(for: "https://openapi.junliai.org/v1")) == "sk-openai-gpt6-key",
+                  "Vault seamlessly resolves bare-domain and /v1 sibling credentials")
+        try check(try Endpoint.httpAPIBase("https://openapi.junliai.org") == "https://openapi.junliai.org/v1" &&
+                  (try Endpoint.httpAPIBase("https://dashscope.aliyuncs.com/compatible-mode/v1")) == "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                  "Endpoint.httpAPIBase appends /v1 only on bare host origins")
+
+        var prefs = Preferences()
+        let rtcMain = ProviderPreset(
+            id: "bailian-rtc-main",
+            name: "百炼 WebRTC",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .webrtc,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "gpt-6-luna",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false,
+            groundingProviderID: "openai-gpt6-grounding"
+        )
+        let gpt6Grounding = ProviderPreset(
+            id: "openai-gpt6-grounding",
+            name: "OpenAI GPT-6",
+            baseURL: "https://openapi.junliai.org",
+            apiProtocol: .chat,
+            model: "gpt-6-luna",
+            fallbackModel: "gpt-6.2-sol",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        prefs.providers = [rtcMain, gpt6Grounding]
+        prefs.activeProviderID = "bailian-rtc-main"
+
+        try check(prefs.usesWebRTCVoiceSession &&
+                  prefs.effectiveWebRTCEndpoint == "https://dashscope.aliyuncs.com/compatible-mode/v1" &&
+                  prefs.effectiveWebRTCModel == "qwen3.8-omni-flash-realtime",
+                  "Primary WebRTC session stays bound to Bailian Realtime model")
+
+        let groundingPrefs = prefs.groundingPreferences(overrideModel: prefs.effectiveGroundingModel, thinking: .off)
+        let groundingProvider = try Provider(groundingPrefs)
+        try check(groundingProvider.preferences.activeProviderID == "openai-gpt6-grounding" &&
+                  groundingProvider.preferences.model == "gpt-6-luna" &&
+                  groundingProvider.preferences.apiProtocol == .chat &&
+                  groundingProvider.token == "sk-openai-gpt6-key",
+                  "Cross-provider grounding resolves GPT-6 Luna with OpenAI endpoint & independent API key")
+
+        let req = try ModelClient().request(provider: groundingProvider, input: "测试", image: Data([0xFF, 0xD8, 0xFF]), previousImage: Data([0xFF, 0xD8, 0xFF]))
+        try check(req.url?.absoluteString == "https://openapi.junliai.org/v1/chat/completions",
+                  "ModelClient request targets https://openapi.junliai.org/v1/chat/completions: \(String(describing: req.url))")
+        let reqBodyStr = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        try check(reqBodyStr.contains("上一帧画面") && reqBodyStr.contains("当前最新画面"),
+                  "Dual-frame visual self-correction attaches both previousImage and current image")
+
+        let crossKindMixed = ReplyStream.sanitizeOperateArguments(
+            #"{"kind":"click","target":[537,74],"text":"名侦探柯南","ms":200,"dx":10,"keys":["RETURN"],"thought":"先点击搜索框"}"#
+        )
+        let parsedCrossKind = try Core.parse(crossKindMixed)
+        try check(parsedCrossKind.kind == .click && parsedCrossKind.x == 537 && parsedCrossKind.y == 74 && parsedCrossKind.text == nil,
+                  "sanitizeOperateArguments strips cross-kind text/ms/dx/keys and unpacks target:[x,y]")
+
+        let wideSpanSearchBox = ReplyStream.sanitizeOperateArguments(
+            #"{"kind":"click","x":[420,620],"y":160,"thought":"点击网页宽搜索框中心"}"#
+        )
+        let parsedWideSpan = try Core.parse(wideSpanSearchBox)
+        try check(parsedWideSpan.kind == .click && parsedWideSpan.x == 520 && parsedWideSpan.y == 160,
+                  "sanitizeOperateArguments computes midpoint for wide horizontal span x:[x1,x2] + scalar y:160")
+
+        let duplicatedPointPair = ReplyStream.sanitizeOperateArguments(
+            #"{"kind":"click","x":[25,186],"y":[25,186],"thought":"点击左侧源代码管理图标"}"#
+        )
+        let parsedDupPair = try Core.parse(duplicatedPointPair)
+        try check(parsedDupPair.kind == .click && parsedDupPair.x == 25 && parsedDupPair.y == 186,
+                  "sanitizeOperateArguments unpacks duplicated [px,py] point pair x:[25,186], y:[25,186] -> (25, 186)")
+
+        let multilineConcatenatedDone = ReplyStream.sanitizeOperateArguments(
+            "{\"thought\":\"核对完毕\"}\n{\"kind\":\"done\",\"summary\":\"已成功进入第632集\n正在播放\"}"
+        )
+        let parsedDone = try CommandTokenizer.parse(multilineConcatenatedDone)
+        try check(parsedDone.count == 1,
+                  "sanitizeOperateArguments repairs concatenated JSON objects and unescaped newlines in summary")
+        _ = key
     }
 }

@@ -241,7 +241,8 @@ struct TranscriptCursor {
             // Do not abort at a leading greeting comma (e.g. "你好，帮我打开谷歌浏览器，搜索...");
             // keep scanning forward to the first real actionable clause boundary!
             let effectivePiece=normalized(SpokenPrefix.clean(piece))
-            guard piece.count>=3, effectivePiece.count>=3 else {continue}
+            guard piece.count>=3, effectivePiece.count>=3,
+                  !SpeechCommands.isUnfinishedClause(piece) else {continue}
             var following=normalized(String(rest))
             for word in ["然后","接着","接下来","再"] where following.hasPrefix(word) {
                 following=String(following.dropFirst(word.count))

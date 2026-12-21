@@ -39,9 +39,13 @@ struct AXItem: Identifiable, Equatable, Sendable {
         guard !windowControl, !other.windowControl,
               ["AXRow","AXCell","AXButton","AXTab","AXRadioButton","AXLink","AXGroup"].contains(role),
               ["AXTextField","AXStaticText","AXCell","AXImage","AXGroup","AXLink","AXButton"].contains(other.role),
-              (role != other.role || label.isEmpty || other.label.isEmpty || label == other.label),
               frame.insetBy(dx: -4, dy: -4).contains(other.frame) else { return false }
-        return true
+        let outerArea = max(1, frame.width * frame.height)
+        let innerArea = max(0, other.frame.width * other.frame.height)
+        let strictlySmallerChild = innerArea <= outerArea * 0.85
+        let compatibleLabel = label.isEmpty || other.label.isEmpty || label == other.label ||
+            label.localizedCaseInsensitiveContains(other.label) || other.label.localizedCaseInsensitiveContains(label)
+        return role != other.role || compatibleLabel || strictlySmallerChild
     }
     static func sameHit(_ a:AXItem?,_ b:AXItem?)->Bool {
         if let a,let b {return a.corresponds(to:b) || a.containsChildHit(b) || b.containsChildHit(a)}
@@ -69,9 +73,11 @@ struct AXItem: Identifiable, Equatable, Sendable {
         }
         if let old, let new, !old.windowControl, !new.windowControl,
            old.frame.insetBy(dx: -6, dy: -6).contains(point),
-           new.frame.insetBy(dx: -6, dy: -6).contains(point),
-           (old.label.isEmpty || new.label.isEmpty || old.label == new.label) {
-            return true
+           new.frame.insetBy(dx: -6, dy: -6).contains(point) {
+            let compatible = old.label.isEmpty || new.label.isEmpty || old.label == new.label ||
+                old.label.localizedCaseInsensitiveContains(new.label) || new.label.localizedCaseInsensitiveContains(old.label) ||
+                !old.frame.close(to: new.frame, tolerance: 6)
+            if compatible { return true }
         }
         return false
     }
@@ -1049,6 +1055,33 @@ extension AXInspector {
     func searchFocused(_ address:AddressedControl,frame:Observation) async -> Bool {
         guard let match=try? sameSearch(address,frame:frame) else {return false}
         return isFocused(match.object,pid:frame.pid)
+    }
+    /// Returns true when the search input lives inside a web-rendered container (`AXWebArea`),
+    /// where setting `kAXFocusedAttribute` alone may not trigger DOM click/focus/keydown listeners.
+    func isWebRenderedEditor(_ address:AddressedControl,frame:Observation) async -> Bool {
+        if frame.ax.focusedRole == "AXWebArea" {return true}
+        guard let match=try? sameSearch(address,frame:frame) else {return false}
+        var current=match.object
+        for _ in 0..<8 {
+            guard let ancestor=parent(of:current,pid:frame.pid) else {break}
+            if let role=attributes(ancestor,[kAXRoleAttribute])?.first as? String,role=="AXWebArea" {
+                return true
+            }
+            current=ancestor
+        }
+        return false
+    }
+    /// Locates an explicit adjacent search submit button (e.g. "搜索" / "搜全网" / "Search") paired with `address`.
+    func adjacentSearchSubmitButton(for address:AddressedControl,in frame:Observation) -> CGPoint? {
+        let submitLabels=["搜全网","搜索","搜一搜","搜一下","查找","检索","search","find","go"]
+        for item in frame.ax.items where !item.windowControl && ["AXButton","AXLink"].contains(item.role) {
+            let clean=item.label.trimmed.lowercased()
+            let matchesLabel=SearchEvidence.matchesPrompt(clean) || submitLabels.contains(clean)
+            guard matchesLabel,SearchEvidence.adjacent(address.frame,button:item.frame) else {continue}
+            if let page=address.pageBounds,!page.contains(item.frame.center) {continue}
+            return item.frame.center
+        }
+        return nil
     }
     /// Read back the focused field locally. Its identifier and width may
     /// change on every keystroke, so bind by window and overlapping position.

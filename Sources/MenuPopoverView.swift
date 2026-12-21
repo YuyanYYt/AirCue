@@ -83,15 +83,22 @@ final class ModelConfigViewModel: ObservableObject {
     @Published var form = Preferences()
     @Published var hasLoadedFromSession = false
     @Published var apiKeyInput = ""
+    @Published var groundingKeyInput = ""
     @Published var speechKeyInput = ""
     @Published var feedback: Feedback? = nil
     @Published var keyRefreshToken = 0
     @Published var isAddingCustom = false
     @Published var customName = ""
     @Published var customURL = "https://api.openai.com/v1"
+    @Published var isAddingGroundingCustom = false
+    @Published var groundingCustomName = ""
+    @Published var groundingCustomURL = "https://api.openai.com/v1"
     @Published var fetchingModels = false
     @Published var catalogStatus = ""
     @Published var discoveredModels: [DiscoveredModel] = []
+    @Published var fetchingGroundingModels = false
+    @Published var groundingCatalogStatus = ""
+    @Published var discoveredGroundingModels: [DiscoveredModel] = []
     @Published var modelQuery = ""
     @Published var capabilityFilter: ModelCapabilityFilter = .all
     @Published var channelTab: ConfigChannelTab = .brain
@@ -110,6 +117,7 @@ final class ModelConfigViewModel: ObservableObject {
         form = state.prefs
         hasLoadedFromSession = true
         apiKeyInput = ""
+        groundingKeyInput = ""
         speechKeyInput = ""
         keyRefreshToken += 1
     }
@@ -433,9 +441,14 @@ private struct ClassicConsoleView: View {
     }
 
     private var footerModelLabel: String {
-        if state.prefs.apiProtocol.isRealtimeProtocol && !state.prefs.fallbackModel.trimmed.isEmpty &&
-            !DiscoveredModel.isRealtimeVision(state.prefs.fallbackModel) {
-            return state.prefs.fallbackModel
+        if state.prefs.apiProtocol.isRealtimeProtocol {
+            let grounding = state.prefs.effectiveGroundingModel
+            if !grounding.isEmpty && !DiscoveredModel.isRealtimeVision(grounding) {
+                if let gp = state.prefs.activeGroundingProvider {
+                    return "\(grounding) · \(gp.name)"
+                }
+                return grounding
+            }
         }
         return state.prefs.model.isEmpty ? "未选择模型" : state.prefs.model
     }
@@ -663,6 +676,12 @@ struct ModelConfigView: View {
         return Vault.configured(viewModel.form.activeEndpoint)
     }
 
+    private var groundingHasKey: Bool {
+        _ = viewModel.keyRefreshToken
+        guard let gp = viewModel.form.activeGroundingProvider else { return activeHasKey }
+        return Vault.configured(gp.baseURL)
+    }
+
     private var activeSpeechEndpoint: String {
         switch viewModel.voiceChoice {
         case .doubaoASR:
@@ -709,9 +728,9 @@ struct ModelConfigView: View {
     private var protocolGuideText: String {
         switch viewModel.form.activeProvider.apiProtocol {
         case .webrtc:
-            return "WebRTC 全双工音视频直连（边说边做）；下方「定位模型」负责高精度视觉坐标点击。"
+            return "WebRTC 实时主模型需为 *-realtime；下方「定位模型」可选同供应商或跨供应商非 Realtime 视觉模型（如 GPT-6 Luna）。"
         case .realtime:
-            return "WebSocket 长连接实时多模态流，适合支持 Realtime 接口的视觉/全模态模型。"
+            return "WS 实时主模型需为 *-realtime；下方「定位模型」可选同供应商或跨供应商高智力视觉模型。"
         case .chat:
             return "通用 Chat 图文多模态接口（无需 Realtime 模型），语音由「独立语音通道」负责。"
         case .responses:
@@ -954,32 +973,26 @@ struct ModelConfigView: View {
                 .disabled(viewModel.fetchingModels)
             }
 
-            labeledField("主模型") {
-                TextField("如 qwen3.8-omni-flash-realtime / qwen4-35b-a3b", text: Binding(
-                    get: { viewModel.form.activeProvider.model },
-                    set: { nextModel in
-                        var p = viewModel.form.activeProvider
-                        p.model = nextModel
-                        viewModel.form.activeProvider = p
-                    }
-                ))
+            labeledField(viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol ? "实时主模型" : "主模型") {
+                TextField(
+                    viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol
+                        ? "需 *-realtime，如 qwen3.8-omni-flash-realtime"
+                        : "如 qwen3.5-omni-plus / gpt-6-luna",
+                    text: Binding(
+                        get: { viewModel.form.activeProvider.model },
+                        set: { nextModel in
+                            var p = viewModel.form.activeProvider
+                            p.model = nextModel
+                            viewModel.form.activeProvider = p
+                        }
+                    )
+                )
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11.5, design: .monospaced))
             }
 
             if viewModel.form.activeProvider.apiProtocol.isRealtimeProtocol {
-                labeledField("定位模型") {
-                    TextField("快速视觉模型，如 qwen4-35b-a3b", text: Binding(
-                        get: { viewModel.form.activeProvider.fallbackModel },
-                        set: { nextFallback in
-                            var p = viewModel.form.activeProvider
-                            p.fallbackModel = nextFallback
-                            viewModel.form.activeProvider = p
-                        }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5, design: .monospaced))
-                }
+                crossProviderGroundingSection
             }
 
             if !viewModel.catalogStatus.isEmpty {
@@ -1041,6 +1054,209 @@ struct ModelConfigView: View {
                     }
                 }
                 .frame(maxHeight: 145)
+            }
+        }
+    }
+
+    // MARK: - Cross-Provider Grounding Section (For WebRTC / WS Realtime)
+
+    @ViewBuilder
+    private var crossProviderGroundingSection: some View {
+        let otherProviders = viewModel.form.providers.filter { $0.id != viewModel.form.activeProviderID }
+        VStack(alignment: .leading, spacing: 7) {
+            Divider().padding(.vertical, 2)
+
+            HStack {
+                Label("视觉定位模型（支持跨供应商）", systemImage: "viewfinder")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if let gp = viewModel.form.activeGroundingProvider {
+                    statusBadge(
+                        ready: groundingHasKey,
+                        readyText: Endpoint.isLocal(gp.baseURL) ? "本地免密钥" : "定位密钥就绪",
+                        missingText: "需定位密钥"
+                    )
+                }
+            }
+
+            labeledField("定位来源") {
+                HStack(spacing: 6) {
+                    Picker("定位来源", selection: Binding(
+                        get: { viewModel.form.activeProvider.groundingProviderID ?? "" },
+                        set: { nextID in
+                            var p = viewModel.form.activeProvider
+                            p.groundingProviderID = nextID.isEmpty ? nil : nextID
+                            if !nextID.isEmpty,
+                               let target = viewModel.form.providers.first(where: { $0.id == nextID }),
+                               !target.model.trimmed.isEmpty,
+                               !DiscoveredModel.isRealtimeVision(target.model) {
+                                p.fallbackModel = target.model.trimmed
+                            }
+                            viewModel.form.activeProvider = p
+                            viewModel.groundingKeyInput = ""
+                            viewModel.discoveredGroundingModels = []
+                            viewModel.groundingCatalogStatus = ""
+                            viewModel.feedback = nil
+                        }
+                    )) {
+                        Text("同主模型供应商（共用密钥）").tag("")
+                        ForEach(otherProviders) { preset in
+                            Text("\(preset.name)").tag(preset.id)
+                        }
+                    }
+                    .labelsHidden()
+
+                    Button {
+                        viewModel.isAddingGroundingCustom.toggle()
+                    } label: {
+                        Image(systemName: viewModel.isAddingGroundingCustom ? "minus" : "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .buttonStyle(Soft())
+                    .help("新增独立定位模型供应商（如 OpenAI / GPT-6 Luna）")
+                }
+            }
+
+            if viewModel.isAddingGroundingCustom {
+                VStack(spacing: 6) {
+                    TextField("定位供应商名称（如：OpenAI GPT-6）", text: $viewModel.groundingCustomName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                    HStack(spacing: 6) {
+                        TextField("https://api.openai.com/v1", text: $viewModel.groundingCustomURL)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                        Button("添加") { addGroundingCustomProvider() }
+                            .buttonStyle(Soft(emphasis: true))
+                    }
+                }
+                .padding(8)
+                .background(Color.pane, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let gp = viewModel.form.activeGroundingProvider {
+                labeledField("定位地址") {
+                    TextField("https://.../v1", text: Binding(
+                        get: { gp.baseURL },
+                        set: { nextURL in
+                            updateGroundingProvider(id: gp.id) { $0.baseURL = nextURL }
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                }
+
+                labeledField("定位协议") {
+                    Picker("定位协议", selection: Binding(
+                        get: { gp.apiProtocol.isRealtimeProtocol ? APIProtocol.chat : gp.apiProtocol },
+                        set: { nextProto in
+                            updateGroundingProvider(id: gp.id) {
+                                $0.apiProtocol = nextProto
+                                $0.useToolCalls = true
+                            }
+                        }
+                    )) {
+                        Text("Chat").tag(APIProtocol.chat)
+                        Text("Responses").tag(APIProtocol.responses)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                labeledField("定位密钥") {
+                    HStack(spacing: 6) {
+                        SecureField(
+                            groundingHasKey ? "已保存独立密钥，留空不修改" : "粘贴该定位供应商 API Key",
+                            text: $viewModel.groundingKeyInput
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11))
+
+                        if !viewModel.groundingKeyInput.trimmed.isEmpty {
+                            Button("暂存") { saveGroundingKeyOnly(for: gp.baseURL) }
+                                .buttonStyle(Soft(emphasis: true))
+                        } else if groundingHasKey && !Endpoint.isLocal(gp.baseURL) {
+                            Button("清除") {
+                                state.clearKey(for: gp.baseURL)
+                                viewModel.groundingKeyInput = ""
+                                viewModel.keyRefreshToken += 1
+                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已清除定位供应商密钥", isPositive: true)
+                            }
+                            .buttonStyle(Soft())
+                        }
+                    }
+                }
+            }
+
+            labeledField("定位模型") {
+                HStack(spacing: 6) {
+                    TextField("如 gpt-6-luna / qwen3.5-omni-plus（留空则单跑实时模型）", text: Binding(
+                        get: { viewModel.form.activeProvider.fallbackModel },
+                        set: { nextFallback in
+                            var p = viewModel.form.activeProvider
+                            p.fallbackModel = nextFallback
+                            viewModel.form.activeProvider = p
+                            if let gid = p.groundingProviderID {
+                                updateGroundingProvider(id: gid) { $0.model = nextFallback }
+                            }
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+
+                    if viewModel.form.activeGroundingProvider != nil {
+                        Button {
+                            fetchGroundingCatalog()
+                        } label: {
+                            Text(viewModel.fetchingGroundingModels ? "获取中…" : "获取")
+                        }
+                        .buttonStyle(Soft(emphasis: true))
+                        .disabled(viewModel.fetchingGroundingModels)
+                    }
+                }
+            }
+
+            if !viewModel.groundingCatalogStatus.isEmpty {
+                Text(viewModel.groundingCatalogStatus)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color.quiet)
+            }
+
+            if !viewModel.discoveredGroundingModels.isEmpty, viewModel.form.activeGroundingProvider != nil {
+                ScrollView {
+                    LazyVStack(spacing: 4) {
+                        ForEach(viewModel.discoveredGroundingModels) { item in
+                            let isSelected = viewModel.form.activeProvider.fallbackModel == item.id
+                            let canImport = item.capability.supportsVision || item.capability == .general
+                            Button {
+                                var p = viewModel.form.activeProvider
+                                p.fallbackModel = item.id
+                                viewModel.form.activeProvider = p
+                                if let gid = p.groundingProviderID {
+                                    updateGroundingProvider(id: gid) { $0.model = item.id }
+                                }
+                                viewModel.feedback = ModelConfigViewModel.Feedback(text: "已选择定位模型 \(item.id)", isPositive: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(item.id)
+                                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                        .foregroundStyle(Color.ink)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(isSelected ? "定位使用中" : (canImport ? "✓ 设为定位" : "选择"))
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(isSelected || canImport ? Color.accentBlue : Color.quiet)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(isSelected ? Color.lightSea.opacity(0.65) : Color.pane.opacity(0.55),
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxHeight: 115)
             }
         }
     }
@@ -1213,8 +1429,8 @@ struct ModelConfigView: View {
 
     private func applyDiscoveredBrainModel(_ item: DiscoveredModel) {
         var p = viewModel.form.activeProvider
-        p.model = item.id
         if item.capability == .realtime {
+            p.model = item.id
             if !p.apiProtocol.isRealtimeProtocol {
                 p.apiProtocol = .webrtc
             }
@@ -1222,12 +1438,89 @@ struct ModelConfigView: View {
             if viewModel.form.speechModel.trimmed.isEmpty {
                 viewModel.form.speechModel = item.id
             }
+            viewModel.form.activeProvider = p
+            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入实时主模型 \(item.id)", isPositive: true)
         } else if p.apiProtocol.isRealtimeProtocol {
-            // Keep WebRTC active if user just wants to set the visual grounding fallback, or switch cleanly to Chat for pure non-realtime VLM
-            p.apiProtocol = .chat
+            p.fallbackModel = item.id
+            if let gid = p.groundingProviderID {
+                updateGroundingProvider(id: gid) { $0.model = item.id }
+            }
+            viewModel.form.activeProvider = p
+            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已设为 WebRTC 定位模型 \(item.id)", isPositive: true)
+        } else {
+            p.model = item.id
+            viewModel.form.activeProvider = p
+            viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入模型 \(item.id)", isPositive: true)
         }
-        viewModel.form.activeProvider = p
-        viewModel.feedback = ModelConfigViewModel.Feedback(text: "已导入模型 \(item.id)", isPositive: true)
+    }
+
+    private func updateGroundingProvider(id: String, mutate: (inout ProviderPreset) -> Void) {
+        guard let idx = viewModel.form.providers.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&viewModel.form.providers[idx])
+        viewModel.feedback = nil
+    }
+
+    private func addGroundingCustomProvider() {
+        let trimmedURL = viewModel.groundingCustomURL.trimmed
+        let normalized = (try? Endpoint.normalize(trimmedURL)) ?? trimmedURL
+        let name = viewModel.groundingCustomName.trimmed.isEmpty
+            ? (URLComponents(string: normalized)?.host ?? "自定义定位接口")
+            : viewModel.groundingCustomName.trimmed
+        let custom = ProviderPreset(
+            id: "custom-" + UUID().uuidString.prefix(8).lowercased(),
+            name: name,
+            baseURL: normalized,
+            apiProtocol: .chat,
+            model: "",
+            fallbackModel: "",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        viewModel.form.providers.append(custom)
+        var active = viewModel.form.activeProvider
+        active.groundingProviderID = custom.id
+        viewModel.form.activeProvider = active
+        viewModel.groundingKeyInput = ""
+        viewModel.discoveredGroundingModels = []
+        viewModel.groundingCatalogStatus = ""
+        viewModel.isAddingGroundingCustom = false
+        viewModel.keyRefreshToken += 1
+    }
+
+    private func saveGroundingKeyOnly(for endpoint: String) {
+        let trimmed = viewModel.groundingKeyInput.trimmed
+        guard !trimmed.isEmpty else { return }
+        state.notice = ""
+        do {
+            let normalized = try Endpoint.normalize(endpoint)
+            try Vault.put(trimmed, for: normalized)
+            viewModel.groundingKeyInput = ""
+            viewModel.keyRefreshToken += 1
+            viewModel.feedback = ModelConfigViewModel.Feedback(text: "定位密钥已安全保存 (0600)", isPositive: true)
+        } catch {
+            viewModel.feedback = ModelConfigViewModel.Feedback(text: error.localizedDescription.redacted, isPositive: false)
+        }
+    }
+
+    private func fetchGroundingCatalog() {
+        guard !viewModel.fetchingGroundingModels, let gp = viewModel.form.activeGroundingProvider else { return }
+        viewModel.fetchingGroundingModels = true
+        let endpoint = gp.baseURL
+        viewModel.groundingCatalogStatus = "正在获取定位供应商模型列表…"
+        let typedKey = viewModel.groundingKeyInput.trimmed
+        Task {
+            defer { viewModel.fetchingGroundingModels = false }
+            do {
+                let effectiveKey = typedKey.isEmpty ? ((try? Vault.key(for: endpoint)) ?? "") : typedKey
+                let list = try await ModelCatalogClient.fetch(baseURL: endpoint, key: effectiveKey)
+                viewModel.discoveredGroundingModels = list
+                let importable = list.filter { $0.capability.supportsVision }.count
+                viewModel.groundingCatalogStatus = "共获取 \(list.count) 个模型（\(importable) 个多模态视觉模型）"
+            } catch {
+                viewModel.groundingCatalogStatus = error.localizedDescription.redacted
+            }
+        }
     }
 
     private func addCustomProvider() {
@@ -1291,7 +1584,13 @@ struct ModelConfigView: View {
         do {
             let sKey = viewModel.voiceChoice == .doubaoASR ? "" : viewModel.speechKeyInput
             let aKey = viewModel.voiceChoice == .doubaoASR ? viewModel.speechKeyInput : ""
-            try state.save(viewModel.form, key: viewModel.apiKeyInput, speechKey: sKey, arkKey: aKey)
+            try state.save(
+                viewModel.form,
+                key: viewModel.apiKeyInput,
+                speechKey: sKey,
+                arkKey: aKey,
+                groundingKey: viewModel.groundingKeyInput
+            )
             viewModel.syncSavedForm(from: state)
             viewModel.feedback = ModelConfigViewModel.Feedback(text: "设置已保存", isPositive: true)
         } catch {

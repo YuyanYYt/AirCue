@@ -88,6 +88,7 @@ struct SpeechSteering {
             let webTarget = (target?.webCapable == true ? target : apps.first(where: { $0.defaultBrowser }))
             if let app = target ?? webTarget {
                 let currentIsSearchOrOpen = SearchCommand.parse(current, target: app) != nil
+                    || SearchSequence.parse(current, target: app) != nil
                     || (app.webCapable && BrowserTask.parse(current, in: app, allowImplicitOpen: true) != nil)
                 if currentIsSearchOrOpen && Self.usesResults(phrase) { return .queue }
             }
@@ -103,6 +104,16 @@ struct SpeechSteering {
                 }
                 if prevTask?.open == true, prevTask?.destination != nil,
                    nextTask.destination == nil, nextTask.search != nil {
+                    return .queue
+                }
+            }
+            // Sequential affirmative follow-up clauses in the same app (e.g. "我想看名侦探柯南" -> "我要看第631集",
+            // or "搜索名侦探柯南" -> "点击第四个视频") must queue in FIFO order rather than cancelling active work.
+            let isExplicitClarification = ["字旁","偏旁","部首","同音","写成","打成","不对","不是","说错","改成","换成","重新"].contains(where: phrase.contains)
+            if !isExplicitClarification, (next == nil || next?.id == launching?.id) {
+                let cleanNext = SpokenPrefix.clean(phrase).trimmed
+                let sequentialStarters = ["点击","点开","点一下","选择","选第","播放","点播","我想看","我要看","我需要看","看第","搜索","搜一下","查找","在","向下","往下","向上","往上","新建"]
+                if sequentialStarters.contains(where: cleanNext.hasPrefix) || Self.usesResults(phrase) {
                     return .queue
                 }
             }

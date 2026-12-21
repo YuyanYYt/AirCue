@@ -565,7 +565,7 @@ struct Observation: Sendable {
               (isDesktop ? pid==next.pid : ax.windowTitle==next.ax.windowTitle),
               bounds.contains(point) else {return false}
         let old=picture.patch(point,in:bounds),new=next.picture.patch(point,in:next.bounds)
-        return WindowFrames.hasContent(old) && WindowFrames.hasContent(new) &&
+        return hasStructure && next.hasStructure &&
             Picture.samePatch(old,new,strict:true)
     }
     /// Resolve a snapshot-local number again after a new batch of results
@@ -649,6 +649,11 @@ struct ProgressGuard {
     private(set) var ineffective = 0
     private var lastPoint: CGPoint?
     private var stagnantClick:(pid:pid_t,window:CGWindowID,point:CGPoint)?
+    mutating func resetForModelEscalation() {
+        ineffective = 0
+        same = 0
+        stagnantClick = nil
+    }
     func uselessRepeat(_ a:Action,in frame:Observation) -> Bool {
         guard let old=stagnantClick,old.pid==frame.pid,old.window==frame.windowID,
               [.click,.clickElement].contains(a.kind),let point=try? a.target(in:frame) else {return false}
@@ -660,7 +665,8 @@ struct ProgressGuard {
         let click = [Kind.click,.clickElement]
         let repeatClick = near && click.contains(action.kind) && previous.map { click.contains($0.kind) } == true
         if previousPID == frame.pid && (action == previous || repeatClick) { same += 1 } else { same = 1 }
-        if same >= 4 || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true)) {
+        let repeatLimit = action.kind == .scroll ? 10 : 4
+        if same >= repeatLimit || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true)) {
             throw DiveError("检测到重复操作，已停下，避免重复输入或发送。")
         }
         previous=action
@@ -673,7 +679,7 @@ struct ProgressGuard {
             old.ax.windowTitle != next.ax.windowTitle
         if !changed,old.limitedSharing || next.limitedSharing {
             changed=old.ax.items.map(\.label) != next.ax.items.map(\.label)
-        } else if !changed,let target=try? action.target(in:old), [.click,.clickElement].contains(action.kind) {
+        } else if !changed,let target=try? action.target(in:old), [.click,.clickElement,.scroll].contains(action.kind) {
             let p=old.picture.patch(target,in:old.bounds)
             let n=next.picture.patch(target,in:next.bounds)
             let total=Core.change(old.picture.sample,next.picture.sample)
@@ -688,7 +694,8 @@ struct ProgressGuard {
                 stagnantClick=(old.pid,old.windowID,point)
             }
             ineffective = changed ? 0 : ineffective + 1
-            if ineffective >= 3 { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
+            let stagnantLimit = action.kind == .scroll ? 4 : 3
+            if ineffective >= stagnantLimit { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
         } else if action.kind == .wait || action.kind == .inspect {
             if changed {
                 same = 0

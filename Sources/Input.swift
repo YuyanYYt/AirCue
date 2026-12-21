@@ -883,23 +883,25 @@ struct InputExecutor {
             // (e.g., browser '+' new-tab/window button or compact app toolbar icon) without directly hitting another pressable item,
             // snap to the AX control's exact center and allow AXPress/pixel delivery on target.
             var snappedSmallControl: AXItem? = nil
-            if a.kind == .click, preferAX, (a.count ?? 1) == 1, buttonName == "left",
-               (fresh == nil || fresh?.canPress == false) {
+            if a.kind == .click, (a.count ?? 1) == 1, buttonName == "left",
+               (fresh == nil || fresh?.canPress == false || ["AXWebArea", "AXGroup"].contains(fresh?.role ?? "")) {
                 let smallRoles: Set<String> = ["AXButton", "AXTab", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox", "AXSwitch"]
+                let snapRadius: CGFloat = preferAX ? 12 : 9
+                let maxDist: CGFloat = preferAX ? 16 : 12
                 let candidates = frame.ax.items.compactMap { item -> (AXItem, CGFloat)? in
                     guard !item.windowControl, item.canPress, smallRoles.contains(item.role),
                           item.frame.width >= 8, item.frame.width <= 72,
                           item.frame.height >= 8, item.frame.height <= 52 else { return nil }
-                    let expanded = item.frame.insetBy(dx: -12, dy: -12)
+                    let expanded = item.frame.insetBy(dx: -snapRadius, dy: -snapRadius)
                     guard expanded.contains(clickPoint) else { return nil }
                     let dist = hypot(item.frame.midX - clickPoint.x, item.frame.midY - clickPoint.y)
-                    return dist <= 16 ? (item, dist) : nil
+                    return dist <= maxDist ? (item, dist) : nil
                 }.sorted { $0.1 < $1.1 }
                 if let best = candidates.first,
                    (candidates.count == 1 || candidates[1].1 - best.1 >= 4) {
                     snappedSmallControl = best.0
                     clickPoint = best.0.frame.center
-                    fresh = best.0
+                    if preferAX { fresh = best.0 }
                 }
             }
             if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed ?? snappedSmallControl {
@@ -1029,7 +1031,7 @@ struct InputExecutor {
             return "已按住并确认 \(holdMs) 毫秒"
 
         case .scroll:
-            let target = point ?? CGEvent(source: nil)?.location ?? frame.bounds.center
+            let target = point ?? currentCursor ?? CGEvent(source: nil)?.location ?? frame.bounds.center
             let dx = max(-100_000, min(100_000, a.dx ?? 0))
             let dy = max(-100_000, min(100_000, a.dy ?? 0))
             let scroll = CGEvent(
@@ -1048,13 +1050,18 @@ struct InputExecutor {
                 scrollDeltaX: Int32(dx)
             )
             let saved = CGEvent(source: nil)?.location
+            if AXIsProcessTrusted() {
+                _ = CGWarpMouseCursorPosition(target)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+            }
             defer { restore(saved, after: target) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(18))
+            try await Task.sleep(for: .milliseconds(22))
             try await preflight(frame, at: target)
             do {
                 try post(scroll, payload: scrollPayload)
+                try? await Task.sleep(for: .milliseconds(48))
             } catch {
                 if inspector.scrollPage(pid: frame.pid, at: target, dx: dx, dy: dy) {
                     try await pacing.waitQuietPeriod(.pointer)
@@ -1306,12 +1313,17 @@ struct InputExecutor {
                 scrollDeltaX: Int32(dx)
             )
             let saved = CGEvent(source: nil)?.location
+            if !isolated && AXIsProcessTrusted() {
+                _ = CGWarpMouseCursorPosition(target)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+            }
             defer { restore(saved, after: target) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(16))
+            try await Task.sleep(for: .milliseconds(20))
             do {
                 try post(scroll, payload: scrollPayload)
+                if !isolated { try? await Task.sleep(for: .milliseconds(42)) }
             } catch {
                 if inspector.scrollPage(pid: pid, at: target, dx: dx, dy: dy) {
                     try await pacing.waitQuietPeriod(.pointer)

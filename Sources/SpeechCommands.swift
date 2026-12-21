@@ -95,9 +95,13 @@ struct SpeechCommands {
     /// A nearby turn is required to give a fragment a referent. Preserve the
     /// exact correction for the model rather than guessing homophones.
     static func isClarification(_ s:String)->Bool {
-        guard s.count<=48,!ambientMarkers.contains(where:s.contains) else {return false}
+        guard s.count<=64,!ambientMarkers.contains(where:s.contains) else {return false}
+        if s.contains("《") && s.contains("》") {return true}
+        if SearchSequence.episodeLabel("播放"+s) != nil {return true}
+        if let di=s.lastIndex(of:"第"),(s.hasSuffix("集") || s.hasSuffix("话")),
+           di>s.startIndex,s.distance(from:di,to:s.endIndex)<=12 {return true}
         return ["字旁","偏旁","部首","同音","写成","打成","左边","右边","上面那个","下面那个","不是","不对","说错","刚才","怎么","为什么","没反应","没点到","重来","重试","再试","重新","单独"]
-            .contains(where:s.contains) || ["改","换","删","加","别","先别","应该是","我要的是","我说的是","我想","我要","看第","点","搜","找"].contains(where:s.hasPrefix)
+            .contains(where:s.contains) || ["改","换","删","加","别","先别","应该是","我要的是","我说的是","我想","我要","我需要","看第","看","点","搜","找"].contains(where:s.hasPrefix)
     }
     // A spoken request may span several ASR sentences, including a leading
     // connective and a courtesy phrase. Neither part is an action on its own.
@@ -116,6 +120,31 @@ struct SpeechCommands {
         }
         return !ends.isEmpty
     }
+    private static let trailingIncompleteVerbs = [
+        "点击","点一下","点开","输入","写入","切换到","切换至","切到",
+        "搜索一下","搜一下","搜一搜","搜索","检索","查找","帮我找一下","搜索一个",
+        "请打开","帮我打开","打开我的","打开一下","打开一个","给我打开","打开这个","打开",
+        "发送给","我想看","我要看","我需要看","帮我看","给我看","替我看","想看","要看",
+        "我要播放","我想播放","点播","帮我搜","我想搜","我要搜"
+    ]
+    /// True when `pending` is strictly a bare verb/preface stub with no target noun yet
+    /// (e.g. "我想看", "我需要看我的", "搜索", "打开"), so silence timers must keep holding it for the object noun.
+    var holdsIncompleteVerbStub: Bool {
+        guard let raw = held(at: Date())?.trimmingCharacters(in: trim), !raw.isEmpty else { return false }
+        if preface(raw) || BrowserTask.pendingLocation(raw) { return true }
+        let phrase = TranscriptCursor.normalized(SpokenPrefix.clean(raw))
+        if Self.trailingIncompleteVerbs.contains(where: phrase.hasSuffix) { return true }
+        if phrase.hasSuffix("我的") || phrase.hasSuffix("的") {
+            let stem = phrase.hasSuffix("我的") ? String(phrase.dropLast(2)) : String(phrase.dropLast())
+            if stem.isEmpty || Self.trailingIncompleteVerbs.contains(where: stem.hasSuffix) { return true }
+        }
+        let parsed = AppTarget.launchText(raw)
+        return parsed.explicit && parsed.rest.isEmpty
+    }
+    static func isUnfinishedClause(_ s: String) -> Bool {
+        let probe = SpeechCommands()
+        return probe.unfinished(s)
+    }
     private func unfinished(_ s:String)->Bool {
         if openQuote(s) {return true}
         if let last=s.last,"”’」』》\"".contains(last) {return false}
@@ -126,13 +155,14 @@ struct SpeechCommands {
         if let ordinal=phrase.lastIndex(of:"第"),
            phrase[phrase.index(after:ordinal)...].allSatisfy({$0.isNumber || "一二三四五六七八九十百千万零两".contains($0)}) {
             let head=phrase[..<ordinal]
-            if ["选","选择","点击","点开","打开","播放"].contains(where:head.hasSuffix) ||
-               (head.contains("播放") && !Self.dictationLeads.contains(where:head.contains)) {return true}
+            if ["选","选择","点击","点开","打开","播放","看","想看","要看"].contains(where:head.hasSuffix) ||
+               ((head.contains("播放") || head.contains("看")) && !Self.dictationLeads.contains(where:head.contains)) {return true}
         }
-        if ["然后播放","接着播放","再帮我播放","然后帮我播放"].contains(where:{phrase.hasSuffix($0) && phrase.count>$0.count}) &&
+        if ["然后播放","接着播放","再帮我播放","然后帮我播放","然后我想看","然后我要看","然后看"].contains(where:{phrase.hasSuffix($0) && phrase.count>$0.count}) &&
             !Self.dictationLeads.contains(where:phrase.contains) {return true}
-        if phrase.hasSuffix("的"),["搜索","搜一下","检索","查找","播放","帮我找"].contains(where:phrase.contains) {return true}
-        if ["点击","点一下","输入","写入","切换到","切换至","切到","搜索一下","搜一下","搜一搜","搜索","检索","请打开","帮我打开","打开我的","打开一下","打开一个","给我打开","帮我找一下","打开这个","搜索一个","查找","发送给"].contains(where:phrase.hasSuffix) {return true}
+        if phrase.hasSuffix("的"),["搜索","搜一下","检索","查找","播放","帮我找","想看","要看","需要看","帮我看","打开","点击","点开"].contains(where:phrase.contains) {return true}
+        if Self.trailingIncompleteVerbs.contains(where:phrase.hasSuffix) {return true}
+        if phrase == "看" || phrase.hasSuffix("帮我看") {return true}
         if phrase.hasSuffix("搜") {
             let before=String(phrase.dropLast())
             if before.isEmpty || preface(before) || ["里","里面","站内","中","上"].contains(where:before.hasSuffix) {return true}
@@ -141,9 +171,16 @@ struct SpeechCommands {
         return parsed.explicit && parsed.rest.isEmpty
     }
     private func joined(_ left:String,_ right:String)->String {
-        if left.last?.isNumber==true,right.first?.isNumber==true,left.contains("第") {return left+right}
-        let glue=left.last?.isASCII==true && right.first?.isASCII==true ? " ":""
-        return left+glue+right
+        var cleanRight = right
+        if !openQuote(left) && !Self.dictationLeads.contains(where: TranscriptCursor.normalized(left).hasSuffix) {
+            for filler in ["呃，", "呃,", "嗯，", "嗯,", "啊，", "啊,"] where cleanRight.hasPrefix(filler) {
+                cleanRight = String(cleanRight.dropFirst(filler.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        if left.last?.isNumber==true,cleanRight.first?.isNumber==true,left.contains("第") {return left+cleanRight}
+        let glue=left.last?.isASCII==true && cleanRight.first?.isASCII==true ? " ":""
+        return left+glue+cleanRight
     }
     /// Preserve the rest of a compound request verbatim. The only local
     /// boundary is an exact installed app launch followed by a continuation.
@@ -164,7 +201,7 @@ struct SpeechCommands {
                 for word in ["请你","请","麻烦你","麻烦","帮我","给我","替我"] where request.hasPrefix(word) {
                     request=request.dropFirst(word.count)
                 }
-                guard request.hasPrefix("搜") || request.hasPrefix("检索") else {continue}
+                guard ["搜","检索","查找","播放","点播","我想看","我要看","我需要看","想看","要看","看","点击","点开","选择","新建"].contains(where:request.hasPrefix) else {continue}
             }
             let first=String(s[..<i]).trimmingCharacters(in:trim)
             guard app.onlyLaunch(first) else {continue}
@@ -202,7 +239,8 @@ struct SpeechCommands {
                 if !contextual,["取消","取消前面","算了","不用了","不要","别","不对","先不弄了","不搜了","不用搜了"].contains(phrase) {return []}
                 if preface(prefix),!expectReply,!contextual,!preface(s),!Self.isInstruction(s),
                    AppTarget.requestedStart(s,apps:apps)==nil {return []}
-                let restart=contextual || AppTarget.launchText(s).explicit ||
+                let restart=contextual && ["不对","不是","说错","重新","改成","换成","不要","别","先别","字旁","偏旁","部首","同音","写成","打成"].contains(where:s.contains) ||
+                    AppTarget.launchText(s).explicit ||
                     ["重新","改成","取消前面","算了","不用了","不要","别","不对","换成","还是"].contains(where:s.hasPrefix) ||
                     (s.hasPrefix("请帮我") && !BrowserTask.pendingLocation(prefix)) ||
                     AppTarget.requestedStart(s,apps:apps).map{SearchCommand.parse(s,target:$0) != nil} == true
