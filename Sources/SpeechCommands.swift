@@ -125,13 +125,44 @@ struct SpeechCommands {
         "搜索一下","搜一下","搜一搜","搜索","检索","查找","帮我找一下","搜索一个",
         "请打开","帮我打开","打开我的","打开一下","打开一个","给我打开","打开这个","打开",
         "发送给","我想看","我要看","我需要看","帮我看","给我看","替我看","想看","要看",
-        "我要播放","我想播放","点播","帮我搜","我想搜","我要搜"
+        "我要播放","我想播放","点播","帮我搜","我想搜","我要搜",
+        "帮我将","帮我把","请将","请把","替我将","替我把","给我将","给我把","将","把",
+        "拖动","拖到","移动到","移到","放到"
     ]
+    private static let baPredicateMarkers = [
+        "拖","移","动到","放","扔","丢","拉","拽","拿","取","存","保","发","送","复","拷","粘","贴",
+        "剪","删","清","改","换","设","调","转","导","传","下","开","关","退","缩","置","藏",
+        "显","选","点","按","搜","查","输","写","填","回","提","标","排","整","合","拆","压",
+        "解","播","停","切","加","添","插","重命名","归档","分享","打印","固定","取消"
+    ]
+    /// True when a "把/将 + [object]" disposal clause has not yet received its predicate verb
+    /// (e.g. "帮我，将" or "帮我将交付产物" / "帮我，将移交产物" across breath pauses before "拖动到...").
+    private static func isUnfinishedBaJiangClause(_ raw: String) -> Bool {
+        let edges = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;"))
+        var s = SpokenPrefix.clean(raw).trimmingCharacters(in: edges)
+        for _ in 0..<6 {
+            if let lead = (prefaces + fillers).first(where: { s.hasPrefix($0) }) {
+                s = String(s.dropFirst(lead.count)).trimmingCharacters(in: edges)
+            } else {
+                break
+            }
+        }
+        guard (s.hasPrefix("把") || s.hasPrefix("将")),
+              !["把握","把手","把柄","把戏","将来","将军","将近"].contains(where: s.hasPrefix) else {
+            return false
+        }
+        let afterPrep = String(s.dropFirst()).trimmingCharacters(in: edges)
+        if afterPrep.isEmpty { return true }
+        // In Chinese "把/将 + [Object] + [Verb]", at least 1 object character follows "把/将" before the disposal verb.
+        let predicateZone = String(afterPrep.dropFirst())
+        guard !predicateZone.isEmpty else { return true }
+        return !baPredicateMarkers.contains(where: predicateZone.contains)
+    }
     /// True when `pending` is strictly a bare verb/preface stub with no target noun yet
     /// (e.g. "我想看", "我需要看我的", "搜索", "打开"), so silence timers must keep holding it for the object noun.
     var holdsIncompleteVerbStub: Bool {
         guard let raw = held(at: Date())?.trimmingCharacters(in: trim), !raw.isEmpty else { return false }
-        if preface(raw) || BrowserTask.pendingLocation(raw) { return true }
+        if preface(raw) || BrowserTask.pendingLocation(raw) || Self.isUnfinishedBaJiangClause(raw) { return true }
         let phrase = TranscriptCursor.normalized(SpokenPrefix.clean(raw))
         if Self.trailingIncompleteVerbs.contains(where: phrase.hasSuffix) { return true }
         if phrase.hasSuffix("我的") || phrase.hasSuffix("的") {
@@ -150,7 +181,7 @@ struct SpeechCommands {
         if let last=s.last,"”’」』》\"".contains(last) {return false}
         let phrase=TranscriptCursor.normalized(s)
         guard !phrase.isEmpty else {return false}
-        if preface(s) || BrowserTask.pendingLocation(s) {return true}
+        if preface(s) || BrowserTask.pendingLocation(s) || Self.isUnfinishedBaJiangClause(s) {return true}
         if Self.dictationLeads.contains(where:phrase.hasSuffix) {return true}
         if let ordinal=phrase.lastIndex(of:"第"),
            phrase[phrase.index(after:ordinal)...].allSatisfy({$0.isNumber || "一二三四五六七八九十百千万零两".contains($0)}) {

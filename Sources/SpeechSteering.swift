@@ -59,6 +59,28 @@ struct SpeechSteering {
         return "在当前对话框中输入并提交：\(cleanedContent)"
     }
 
+    private static let danglingDisposalPredicates = [
+        "拖动到", "拖到", "拖进", "拖入", "拖出来", "拖出",
+        "移动到", "移到", "移进", "移入", "移出",
+        "放到", "放入", "放进", "复制到", "拷贝到", "发送到", "动到"
+    ]
+
+    /// Merges an earlier incomplete object-introduction stub (e.g. "帮我交交付产物" or "帮我将交付产物")
+    /// with a split dangling disposal predicate (e.g. "拖动到交付产物二里面" or "动到移交产物二里面")
+    /// so mid-breath VAD splits preserve the source object instead of overwriting it via `.steer`.
+    static func mergeDanglingPredicateIfNeeded(previous: String, continuation: String) -> String? {
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。，,；;！？!?"))
+        let cleanPrev = previous.trimmingCharacters(in: trimSet)
+        let cleanCont = SpokenPrefix.clean(continuation).trimmingCharacters(in: trimSet)
+        guard !cleanPrev.isEmpty, !cleanCont.isEmpty,
+              danglingDisposalPredicates.contains(where: cleanCont.hasPrefix),
+              !danglingDisposalPredicates.contains(where: cleanPrev.contains),
+              !cleanPrev.contains("拖动"), !cleanPrev.contains("移动") else {
+            return nil
+        }
+        return "\(cleanPrev)，\(cleanCont)"
+    }
+
     static func continuation(_ phrase:String)->Bool {
         var raw=phrase.trimmed
         for prefix in connectors where raw.hasPrefix(prefix) {
@@ -151,7 +173,11 @@ struct SpeechSteering {
             let isExplicitClarification = ["字旁","偏旁","部首","同音","写成","打成","不对","不是","说错","改成","换成","重新"].contains(where: phrase.contains)
             if !isExplicitClarification, (next == nil || next?.id == launching?.id) {
                 let cleanNext = SpokenPrefix.clean(phrase).trimmed
-                let sequentialStarters = ["点击","点开","点一下","选择","选第","播放","点播","我想看","我要看","我需要看","看第","搜索","搜一下","查找","在","向下","往下","向上","往上","新建"]
+                let sequentialStarters = [
+                    "点击","点开","点一下","选择","选第","播放","点播","我想看","我要看","我需要看","看第",
+                    "搜索","搜一下","查找","找","在","向下","往下","向上","往上","新建",
+                    "拖动","拖到","拖进","移动","移到","放到","打开","关闭","删除","复制","粘贴","保存"
+                ]
                 if sequentialStarters.contains(where: cleanNext.hasPrefix) || Self.usesResults(phrase) {
                     return .queue
                 }

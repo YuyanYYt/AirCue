@@ -1094,6 +1094,34 @@ final class Session: ObservableObject {
                    SpeechSteering.incompleteDialogInputLeadIn(lastTurn.goal) {
                     request = SpeechSteering.mergeDialogInput(leadIn: lastTurn.goal, content: phrase)
                     lastUserUtterance = request
+                } else if let lastQueued = backlog.last,
+                          let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: lastQueued, continuation: phrase) {
+                    backlog[backlog.count - 1] = merged
+                    lastUserUtterance = merged
+                    voiceEvent("voice.clause.merge", "已拼合待执行分句宾语与谓语 → \(merged)")
+                    continue
+                } else if busy, backlog.isEmpty, steering.delivered.isEmpty,
+                          let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: activeGoal, continuation: phrase) {
+                    interruptSpeech(replacing: true)
+                    backlog.append(merged)
+                    speechTimes.append(.init())
+                    lastUserUtterance = merged
+                    voiceEvent("voice.clause.merge", "已将运行中的未完宾语分句与后续谓语合并 → \(merged)")
+                    continue
+                } else if !busy, backlog.isEmpty, let lastTurn = steering.turns.last,
+                          Date().timeIntervalSince(lastTurn.ended) < 18,
+                          (lastTurn.state == .question || lastTurn.delivered.isEmpty),
+                          let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: lastTurn.goal, continuation: phrase) {
+                    request = merged
+                    lastUserUtterance = request
+                } else if !busy, backlog.isEmpty, phase == .finished(.question),
+                          let lastTurn = steering.turns.last, lastTurn.state == .question,
+                          Date().timeIntervalSince(lastTurn.ended) < 45,
+                          phrase.count <= 36,
+                          AppTarget.requestedStart(phrase, apps: apps) == nil,
+                          !SpeechCommands.isInstruction(phrase) {
+                    request = "\(lastTurn.goal)（用户补充说明：\(phrase)）"
+                    lastUserUtterance = request
                 }
             }
             if reconsider {
@@ -1481,7 +1509,8 @@ final class Session: ObservableObject {
                 appBundle: targetBundle,
                 delivered: deliveredSnapshot,
                 state: state,
-                outcome: message
+                outcome: message,
+                lastThought: lastThought
             )
             if workingMemory.needsSemanticRefinement,
                let httpPrefs = prefs.directorPreferences() ?? (!prefs.apiProtocol.isRealtimeProtocol ? prefs : nil),
@@ -2230,7 +2259,7 @@ extension Session {
         var scopeMisses=0
         let guide = guideForRun || prefs.guideMode
         let browserTask=(!practiceMode && !strictForRun && !guide && linkArea==nil) ? (browserPlan ?? target.flatMap{BrowserTask.parse(goal,in:$0)}):nil
-        var actionGoal=goal
+        var actionGoal = practiceMode ? goal : SpokenEdit.stripLeadingCorrectionPreamble(goal)
         var nextClick:String?
         var simpleSearch:SearchCommand?
         var searchSubmitted=false
@@ -2556,7 +2585,7 @@ extension Session {
                     "\(actionGoal)。目标：精确进入该作品并播放第\(number)集（或第\(number)话）。请严格按三步通用选集法则执行：",
                     "① 若当前仍在搜索结果页：绝不可在搜索结果页反复向下滚动找单集，也严禁在搜索结果页直接返回 done；若正片卡片旁已直接展开选集区间与「\(number)」集按钮可直接点，否则先点击匹配该作品的正片海报、主标题或「立即播放」进入作品播放详情页。",
                     "② 进入播放页后定位「选集」区：若选集仅显示单行少量预览集数（未见完整网格或数字区间标签），直接点击「选集」标题行最右侧的向右「>」箭头或「查看全部 / 全部 / 展开」（注意避开「TV版 / 国语版」等版本切换的向下小箭头 v）；在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
-                    "③ 完成核验：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。只有点击「\(number)」集并确认播放器标题或选集高亮已处于第 \(number) 集时才可返回 done（摘要写明作品与第 \(number) 集）；若遇 VIP/付费/登录拦截无法播放则返回 ask。"
+                    "③ 完成核验（严禁重复点击已播放集）：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。一旦你在上一步已点击「\(number)」集，或看到选集网格中「\(number)」所在格位（可结合相邻集号如前集与后集位置确认）已变为高亮选中或动态柱状播放条图标，说明第 \(number) 集已经成功切集播放，必须立即返回 done（摘要写明作品与第 \(number) 集），严禁对已显示播放条图标的目标集再次点击（再次点击会导致视频重头重新播放）！若遇 VIP/付费/登录拦截无法播放则返回 ask。"
                 ].joined()
             } ?? actionGoal)
             let planningGoal = (visualOnly && confirmBeforeFollowUp == nil)
@@ -2568,6 +2597,10 @@ extension Session {
             @MainActor final class StreamedSpeechTracker {
                 var didStream = false
             }
+            @MainActor final class StepThoughtBox {
+                var text = ""
+            }
+            let stepThoughtBox = StepThoughtBox()
             func runPlan(_ prov: Provider, planHistory: [String]) async throws -> Action? {
                 let speechTracker = StreamedSpeechTracker()
                 let slowTimer = Task { @MainActor [weak self] in
@@ -2610,6 +2643,7 @@ extension Session {
                             self.capsuleIntentTag = intent
                         }
                         if let thought, !thought.isEmpty {
+                            stepThoughtBox.text = thought
                             self.lastThought = thought
                             self.log("思考核验", detail: thought, icon: "brain")
                         }
@@ -3437,7 +3471,8 @@ extension Session {
             }
             let outcome = postFeedback.summary
             measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:postFeedback.change,route:postFeedback.route)
-            history.append("\(previous.name) / \(description) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
+            let thoughtNote = stepThoughtBox.text.isEmpty ? "" : "（该步意图：\(String(stepThoughtBox.text.redacted.compact.prefix(72)))）"
+            history.append("第\(step)步：\(previous.name) / \(description)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
             if let hint = postFeedback.plannerHint {
                 history.append(hint)
             }

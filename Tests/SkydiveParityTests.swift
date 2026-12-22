@@ -1796,5 +1796,50 @@ private extension SkydiveParityTests {
                   "Subsequent clause merges cleanly with held browser location prefix: got \(mergedClause)")
         try check(BrowserTask.initialApp("帮我在这个浏览器里面找一个画板", from: antiApp, apps: [antiApp, chromeBrowser])?.id == "com.google.Chrome",
                   "BrowserTask.initialApp resolves '在这个浏览器里面...' to browser instead of keeping previous non-browser app")
+
+        // 11. Episode Correction Preamble Stripping ("哦，说错了，应该是第一百七十一集") + Ba/Jiang Split-Clause Holding + WorkingMemory Hygiene
+        let parsedInterjectionEdit = SpokenEdit.parse("哦，说错了，应该是第一百七十一集")
+        try check(parsedInterjectionEdit == .rank("第一百七十一", replacing: nil) &&
+                  parsedInterjectionEdit?.applying(to: "的第三百一十一集", target: nil, apps: []) == "的第一百七十一集",
+                  "SpokenEdit parses interjection + '说错了，应该是第X集' and hot-edits previous episode goal cleanly")
+        try check(SpokenEdit.stripLeadingCorrectionPreamble("哦，说错了，应该是第一百七十一集") == "播放第一百七十一集" &&
+                  SpokenEdit.stripLeadingCorrectionPreamble("加口字旁的嗯") == "加口字旁的嗯",
+                  "stripLeadingCorrectionPreamble normalizes active episode corrections without altering character clarifications")
+
+        var finderSpeech = SpeechCommands()
+        let frag1 = finderSpeech.accept("帮我，将", apps: [antiApp])
+        try check(frag1.isEmpty && finderSpeech.pending != nil && finderSpeech.holdsIncompleteVerbStub,
+                  "SpeechCommands holds bare '帮我，将' preposition stub across breath pause")
+        let frag2 = finderSpeech.accept("移交产物", apps: [antiApp])
+        try check(frag2.isEmpty && finderSpeech.pending != nil && finderSpeech.holdsIncompleteVerbStub,
+                  "SpeechCommands retains object noun '移交产物' in pending '把/将' clause until predicate arrives")
+        let frag3 = finderSpeech.accept("动到移交产物二里面", apps: [antiApp])
+        try check(frag3 == ["帮我，将移交产物动到移交产物二里面"],
+                  "SpeechCommands merges 3-part '将 + 宾语 + 谓语' breath-split utterance into one complete instruction: got \(frag3)")
+        try check(!SpeechCommands.isUnfinishedClause("帮我把它拖出来吧"),
+                  "Complete '把 + 代词 + 动词' command dispatches immediately without holding")
+
+        try check(SpeechSteering.mergeDanglingPredicateIfNeeded(previous: "帮我交交付产物", continuation: "拖动到交付产物二里面") == "帮我交交付产物，拖动到交付产物二里面",
+                  "SpeechSteering merges premature homophone object clause with split disposal predicate instead of overwriting it")
+
+        let cleanMem = ConversationWorkingMemory()
+        cleanMem.startNewSession(id: UUID())
+        cleanMem.recordTurn(goal: "帮我，将", appName: "访达", appBundle: "com.apple.finder", delivered: [], state: .question, outcome: "你的指令似乎没有写完")
+        try check(cleanMem.macroObjective.isEmpty,
+                  "WorkingMemory refuses incomplete stub ('帮我，将') as macroObjective")
+        cleanMem.recordTurn(
+            goal: "拖动到交付产物二里面",
+            appName: "访达",
+            appBundle: "com.apple.finder",
+            delivered: ["已拖放"],
+            state: .question,
+            outcome: "你想把哪个文件或文件夹拖动到「交付产物 2」里面？",
+            lastThought: "将「交付产物」拖入「交付产物 2」文件夹。"
+        )
+        let finderCtx = cleanMem.contextLines(currentGoal: "帮我把它拖出来吧").joined(separator: "\n")
+        try check(cleanMem.keyEntities.contains("交付产物") &&
+                  cleanMem.keyEntities.contains("交付产物 2") &&
+                  finderCtx.contains("意图:将「交付产物」拖入「交付产物 2」文件夹"),
+                  "WorkingMemory extracts entities & step thought so pronoun follow-up ('把它拖出来吧') resolves target accurately")
     }
 }

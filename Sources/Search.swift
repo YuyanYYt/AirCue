@@ -360,6 +360,7 @@ struct SearchSequence: Equatable {
         guard raw.hasSuffix("集") || raw.hasSuffix("话"),SearchSyntax.balanced(raw) else {return nil}
         let request=AppTarget.launchText(raw.hasPrefix("并且") ? String(raw.dropFirst(2)).trimmed:raw)
         var phrase=String(request.rest.filter{!$0.isWhitespace}.dropLast())
+        if phrase.hasPrefix("的第") {phrase=String(phrase.dropFirst())}
         let media=["我需要看","我想看","我要看","帮我看","给我看","替我看","播放一下","点播","播放","观看","点开","点击","选择","切换到","跳到","跳转到","选","放","看"]
         let verb=media.first(where:phrase.hasPrefix)
         if let verb {

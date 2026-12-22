@@ -12,10 +12,23 @@ enum SpokenEdit: Equatable {
     private static let partialPrefixes = markers + replacements +
         ["不是", "说错", "我说错", "纠正", "不要", "不用", "先别", "别点", "别再", "重新", "改点"]
 
+    private static let interjections = ["哦", "噢", "啊", "哎呀", "哎", "嗯", "呃", "那"]
+
     private static func body(_ phrase: String) -> String {
         var text = phrase.trimmingCharacters(in: trim)
-        if let intro = ["然后", "接着", "接下来"].first(where: text.hasPrefix) {
-            text = String(text.dropFirst(intro.count)).trimmingCharacters(in: trim)
+        for _ in 0..<4 {
+            if let interj = interjections.first(where: { text.hasPrefix($0) }) {
+                let rest = String(text.dropFirst(interj.count))
+                if rest.isEmpty || rest.first.map({ trim.contains($0.unicodeScalars.first!) }) == true || markers.contains(where: rest.hasPrefix) {
+                    text = rest.trimmingCharacters(in: trim)
+                    continue
+                }
+            }
+            if let intro = ["然后", "接着", "接下来"].first(where: text.hasPrefix) {
+                text = String(text.dropFirst(intro.count)).trimmingCharacters(in: trim)
+                continue
+            }
+            break
         }
         return text
     }
@@ -65,7 +78,7 @@ enum SpokenEdit: Equatable {
             previous = original
             text = replacement
         }
-        let verbs = replacements + ["改点"] + (marker == nil && previous == nil ? [] : SearchSyntax.verbs + ["是"])
+        let verbs = replacements + ["改点"] + (marker == nil && previous == nil ? [] : SearchSyntax.verbs + ["应该是", "应该", "其实是", "要的是", "是"])
         let verb = verbs.first(where: text.hasPrefix)
         if let verb { text = String(text.dropFirst(verb.count)).trimmingCharacters(in: trim) }
         guard !text.isEmpty, marker != nil || verb != nil else { return nil }
@@ -109,5 +122,32 @@ enum SpokenEdit: Equatable {
             guard verb < end, let range = goal.range(of: search.command.query, options: .backwards, range: verb..<end) else { return nil }
             return goal.replacingCharacters(in: range, with: value)
         }
+    }
+
+    /// Strips a leading correction preamble (e.g. "哦，说错了，应该是第一百七十一集" -> "播放第一百七十一集")
+    /// once the utterance is already executing as the active goal, so multi-step visual planners
+    /// do not misread "说错了，应该是..." on Step N as a brand-new mid-run user interruption.
+    /// Never alters radical/homophone character explanations (e.g. "加口字旁的嗯").
+    static func stripLeadingCorrectionPreamble(_ raw: String) -> String {
+        let characterClarifiers = ["字旁", "偏旁", "部首", "同音", "写成", "打成"]
+        guard !characterClarifiers.contains(where: raw.contains) else { return raw }
+        var text = body(raw)
+        guard let marker = markers.first(where: text.hasPrefix) else { return raw }
+        text = String(text.dropFirst(marker.count)).trimmingCharacters(in: trim)
+        let leadCopulas = ["应该是", "其实是", "要的是", "我说的是", "改成", "换成", "改为", "应该", "是"]
+        if let copula = leadCopulas.first(where: text.hasPrefix) {
+            text = String(text.dropFirst(copula.count)).trimmingCharacters(in: trim)
+        }
+        guard !text.isEmpty else { return raw }
+        if SearchSequence.episodeLabel(text) != nil {
+            return text.hasPrefix("第") ? "播放" + text : text
+        }
+        if SearchSequence.episodeLabel("播放" + text) != nil {
+            return "播放" + text
+        }
+        if SpeechCommands.isInstruction(text) {
+            return text
+        }
+        return raw
     }
 }

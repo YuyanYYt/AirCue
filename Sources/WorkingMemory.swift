@@ -93,13 +93,14 @@ final class ConversationWorkingMemory {
         appBundle: String,
         delivered: [String],
         state: RunState,
-        outcome rawOutcome: String
+        outcome rawOutcome: String,
+        lastThought rawThought: String = ""
     ) {
         let cleanGoal = String(rawGoal.redacted.compact.prefix(140)).trimmed
         guard !cleanGoal.isEmpty else { return }
 
-        // Ignore pure empty stop filler turns with zero action receipts
-        if state == .stopped && delivered.isEmpty && cleanGoal.count <= 3 {
+        // Ignore pure empty stop filler turns or incomplete verb stubs with zero action receipts
+        if state == .stopped && delivered.isEmpty && (cleanGoal.count <= 3 || SpeechCommands.isUnfinishedClause(cleanGoal)) {
             return
         }
 
@@ -110,10 +111,21 @@ final class ConversationWorkingMemory {
 
         turnCounter += 1
         let appLabel = rawApp.trimmed.isEmpty ? (appBundle.isEmpty ? "桌面" : appBundle) : rawApp.trimmed
-        let compactReceipts = Array(delivered.map { String($0.redacted.compact.prefix(36)) }.suffix(3))
+        var compactReceipts = Array(delivered.map { String($0.redacted.compact.prefix(36)) }.suffix(3))
+        let cleanThought = String(rawThought.redacted.compact.prefix(48)).trimmed
+        if !cleanThought.isEmpty, !delivered.isEmpty {
+            compactReceipts.append("意图:\(cleanThought)")
+        }
         let cleanOutcome = Self.compactOutcome(rawOutcome, state: state)
 
-        updatePinnedAnchors(goal: cleanGoal, appName: appLabel, state: state)
+        updatePinnedAnchors(
+            goal: cleanGoal,
+            appName: appLabel,
+            state: state,
+            hasReceipts: !delivered.isEmpty,
+            thought: cleanThought,
+            outcome: cleanOutcome
+        )
 
         let turn = SessionMemoryTurn(
             index: turnCounter,
@@ -141,7 +153,9 @@ final class ConversationWorkingMemory {
     /// Generates compact, high-signal 3-tier memory lines (~350-820 chars max) for LLM/VLM/Realtime prompts.
     func contextLines(currentGoal: String = "") -> [String] {
         guard hasMemory else { return [] }
-        var lines = [String]()
+        var lines = [
+            "同一听写会话上下文（供消解“它/这个/刚才”指代与分句衔接；当前目标优先，对照最新画面核实，勿重复已生效操作）："
+        ]
 
         // Tier 1: Pinned Objective & Constraints
         var anchorParts = [String]()
@@ -182,33 +196,55 @@ final class ConversationWorkingMemory {
 
     // MARK: - Tier 1 Pinned Anchor Extraction
 
-    private func updatePinnedAnchors(goal: String, appName: String, state: RunState) {
+    private func updatePinnedAnchors(
+        goal: String,
+        appName: String,
+        state: RunState,
+        hasReceipts: Bool,
+        thought: String,
+        outcome: String
+    ) {
         if !appName.isEmpty && appName != "桌面" {
             insertBoundedUnique(appName, into: &keyEntities, limit: Self.maxEntities)
         }
-        // Extract quoted titles / book-title marks 《...》 or 「...」 as pinned entities
-        for pair in [("《", "》"), ("「", "」"), ("\"", "\"")] {
-            if let r1 = goal.range(of: pair.0),
-               let r2 = goal.range(of: pair.1, range: r1.upperBound..<goal.endIndex) {
-                let entity = String(goal[r1.upperBound..<r2.lowerBound]).trimmed
-                if (2...24).contains(entity.count) {
-                    insertBoundedUnique(entity, into: &keyEntities, limit: Self.maxEntities)
+        // Extract quoted titles / book-title marks 《...》 or 「...」 across goal, step thought, and outcome as pinned entities
+        for source in [goal, thought, outcome] where !source.isEmpty {
+            var cursor = source.startIndex
+            while cursor < source.endIndex {
+                var matchedNext: String.Index?
+                for pair in [("《", "》"), ("「", "」"), ("\"", "\"")] {
+                    if let r1 = source.range(of: pair.0, range: cursor..<source.endIndex),
+                       let r2 = source.range(of: pair.1, range: r1.upperBound..<source.endIndex) {
+                        let entity = String(source[r1.upperBound..<r2.lowerBound]).trimmed
+                        if (2...24).contains(entity.count) {
+                            insertBoundedUnique(entity, into: &keyEntities, limit: Self.maxEntities)
+                        }
+                        if matchedNext == nil || r2.upperBound < matchedNext! {
+                            matchedNext = r2.upperBound
+                        }
+                    }
                 }
+                guard let next = matchedNext, next > cursor else { break }
+                cursor = next
             }
         }
 
         // Detect explicit user constraints / preferences / corrections
         let constraintMarkers = ["不要", "不能", "别", "必须", "一定要", "按照", "改成", "换成", "只要", "优先"]
-        if constraintMarkers.contains(where: goal.contains), goal.count <= 60 {
+        if constraintMarkers.contains(where: goal.contains), goal.count <= 60, !SpeechCommands.isUnfinishedClause(goal) {
             insertBoundedUnique(goal, into: &constraints, limit: Self.maxConstraints)
         }
 
         // Pin the conversation's opening substantive objective so intermediate steps never overwrite
-        // what the user originally asked for; only update when the user explicitly pivots to a brand-new topic.
+        // what the user originally asked for; never pin incomplete verb stubs (e.g. "帮我，将") or zero-action clarifications.
+        let normLen = TranscriptCursor.normalized(SpokenPrefix.clean(goal)).count
+        let isSubstantiveGoal = normLen >= 4
+            && !SpeechCommands.isUnfinishedClause(goal)
+            && !((state == .question || state == .stopped) && !hasReceipts)
         let explicitTopicPivot = ["换个任务", "换一件事", "另外帮我", "现在不弄", "不看这个了", "改做"].contains(where: goal.contains)
-        if macroObjective.isEmpty && goal.count >= 4 {
+        if macroObjective.isEmpty && isSubstantiveGoal {
             macroObjective = String(goal.prefix(96))
-        } else if explicitTopicPivot && goal.count >= 6 {
+        } else if explicitTopicPivot && isSubstantiveGoal && normLen >= 6 {
             macroObjective = String(goal.prefix(96))
         }
     }
