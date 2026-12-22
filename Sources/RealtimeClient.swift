@@ -368,6 +368,7 @@ actor RealtimeVideoPlanner {
     private var active: LiveSession?
     private var warm: LiveSession?
     private var warmingSignature: Signature?
+    private var standbyRevision: UInt64 = 0
     private var inFlightTurn = false
     private var generation: UInt64 = 0
     private var videoTransmitting = false
@@ -402,7 +403,7 @@ actor RealtimeVideoPlanner {
     private static func openAndConfigure(provider: Provider) async throws -> LiveSession {
         let endpoint = provider.preferences.activeEndpoint
         let model = provider.preferences.model
-        let overrideURL = provider.preferences.activeProvider.realtimeURLOverride
+        let overrideURL = provider.preferences.visionSocketOverride
         let guideMode = provider.preferences.guideMode
         let speakWhileExecuting = provider.preferences.speakWhileExecuting
         let sig = Signature(
@@ -461,7 +462,7 @@ actor RealtimeVideoPlanner {
         let sig = Signature(
             endpoint: provider.preferences.activeEndpoint,
             model: provider.preferences.model,
-            realtimeURLOverride: provider.preferences.activeProvider.realtimeURLOverride,
+            realtimeURLOverride: provider.preferences.visionSocketOverride,
             guideMode: provider.preferences.guideMode,
             speakWhileExecuting: provider.preferences.speakWhileExecuting
         )
@@ -470,11 +471,14 @@ actor RealtimeVideoPlanner {
             return
         }
         guard warmingSignature != sig else { return }
+        standbyRevision &+= 1
+        let revision = standbyRevision
         warmingSignature = sig
-        defer { if warmingSignature == sig { warmingSignature = nil } }
+        defer { if standbyRevision == revision { warmingSignature = nil } }
 
         do {
             let fresh = try await Self.openAndConfigure(provider: provider)
+            guard standbyRevision == revision else { fresh.socket.close(); return }
             if let old = warm { old.socket.close() }
             warm = fresh
         } catch {
@@ -482,7 +486,13 @@ actor RealtimeVideoPlanner {
         }
     }
 
-    func resetSession() async {
+    func resetSession(discardStandby: Bool = false) async {
+        if discardStandby {
+            standbyRevision &+= 1
+            warmingSignature = nil
+            warm?.socket.close()
+            warm = nil
+        }
         generation &+= 1
         inFlightTurn = false
         if let conn = active {
@@ -535,7 +545,7 @@ actor RealtimeVideoPlanner {
         let sig = Signature(
             endpoint: provider.preferences.activeEndpoint,
             model: provider.preferences.model,
-            realtimeURLOverride: provider.preferences.activeProvider.realtimeURLOverride,
+            realtimeURLOverride: provider.preferences.visionSocketOverride,
             guideMode: provider.preferences.guideMode,
             speakWhileExecuting: provider.preferences.speakWhileExecuting
         )

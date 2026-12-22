@@ -37,6 +37,10 @@ actor Stub:ActionPlanner {
 @main @MainActor struct CoreTests {
     static func main() async throws {
         let base=URL(fileURLWithPath:".build/test-\(UUID().uuidString)",isDirectory:true)
+        if CommandLine.arguments.contains("--model-config") {
+            try await SkydiveParityTests.runModelConfiguration(base: base)
+            return
+        }
         defer { try? FileManager.default.removeItem(at: base) }
         let dir=try LocalFiles(directory:base)
         var p=Preferences()

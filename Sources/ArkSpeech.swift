@@ -23,6 +23,7 @@ struct SpeechPacket: Sendable {
 final class ArkSpeech: @unchecked Sendable {
     static let planURL="https://ark.cn-beijing.volces.com/api/plan/v3"
     static let endpoint="wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async"
+    static let modelName="bigmodel"
     private let session:URLSession
     private let socket:URLSessionWebSocketTask
     init(key:String) throws {
@@ -94,7 +95,7 @@ final class ArkSpeech: @unchecked Sendable {
     func connect() async throws {
         let meta:[String:Any]=["user":["uid":"AirCue"],
             "audio":["format":"pcm","codec":"raw","rate":16000,"bits":16,"channel":1],
-            "request":["model_name":"bigmodel","enable_itn":true,"enable_punc":true,"show_utterances":true,
+            "request":["model_name":Self.modelName,"enable_itn":true,"enable_punc":true,"show_utterances":true,
                        "enable_nonstream":true,"end_window_size":520,"result_type":"full"]]
         socket.resume()
         try await socket.send(.data(Self.packet(0x10,data:try JSONSerialization.data(withJSONObject:meta))))

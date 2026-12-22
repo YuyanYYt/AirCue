@@ -167,6 +167,7 @@ final class Session: ObservableObject {
     private let clickPacing = ClickPacing()
     private let heldInput = HeldInputState()
     private let virtualInput = VirtualInput()
+    private let ephemeral: Bool
     private var files:LocalFiles?
     private var store:RunStore?
     private var task:Task<Void,Never>?
@@ -195,13 +196,14 @@ final class Session: ObservableObject {
     private var pttDraining=false
     var busy:Bool {phase.active}
     var ready:Bool {configured && screen && access}
+    var hasModelPermissions: Bool { screen && access && mic && (prefs.speechRoute != .system || speech) }
     var frontName:String { apps.first(where:{$0.id==selectedID})?.name ?? "选择应用" }
     var voiceReady:Bool {
         guard mic else {return false}
         if prefs.usesWebRTCVoiceSession {
             let rtcEp = prefs.effectiveWebRTCEndpoint
             let rtcKeyOK = Endpoint.isLocal(rtcEp) || Vault.speechConfigured(rtcEp)
-            return rtcKeyOK && configured && screen && access
+            return rtcKeyOK && !prefs.effectiveWebRTCModel.trimmed.isEmpty && configured && screen && access
         }
         switch prefs.recognition {
         case .system:return speech
@@ -209,7 +211,7 @@ final class Session: ObservableObject {
         case .qwen,.fun:return bailianConfigured
         case .custom:
             let customEp = prefs.effectiveCustomSpeechEndpoint
-            return (try? Endpoint.normalize(customEp)) != nil && (Endpoint.isLocal(customEp) || Vault.speechConfigured(customEp))
+            return !prefs.effectiveCustomSpeechModel.isEmpty && (try? Endpoint.normalize(customEp)) != nil && (Endpoint.isLocal(customEp) || Vault.speechConfigured(customEp))
         }
     }
     var accessCount:Int { [access,screen,mic,speech].filter{$0}.count }
@@ -219,6 +221,7 @@ final class Session: ObservableObject {
 
     init(directory:URL?=nil, ephemeral:Bool=false, client:any ActionPlanner=ModelClient(),
          resolveProvider:@escaping @Sendable (Preferences)throws->Provider={try Provider($0)}) {
+        self.ephemeral=ephemeral
         self.client=client
         self.resolveProvider=resolveProvider
         do {
@@ -409,7 +412,7 @@ final class Session: ObservableObject {
         }
     }
     private func checkConnections() {
-        let mainReady = Vault.configured(prefs.activeEndpoint)
+        let mainReady = !prefs.model.trimmed.isEmpty && Vault.configured(prefs.activeEndpoint)
         let groundingReady: Bool = {
             guard prefs.apiProtocol.isRealtimeProtocol,
                   let gp = prefs.activeGroundingProvider,
@@ -424,7 +427,7 @@ final class Session: ObservableObject {
         bailianConfigured=(try? BailianSpeech.address(prefs.endpoint)) != nil && Vault.speechConfigured(prefs.endpoint)
     }
     private func warmUpRealtimeIfNeeded() {
-        guard configured, !busy else { return }
+        guard !ephemeral, configured, !busy else { return }
         if prefs.usesWebRTCVoiceSession && !listening && Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) {
             webrtc.warmReserve(prefs: prefs, apps: catalog.names, store: store)
         }
@@ -599,7 +602,7 @@ final class Session: ObservableObject {
         permissions()
         if category=="Microphone" || category=="SpeechRecognition" {
             Task {
-                await voice.requestPermissions(cloud:prefs.recognition != .system && category=="Microphone")
+                await voice.requestPermissions(cloud:prefs.speechRoute != .system && category=="Microphone")
                 permissions()
                 if category=="Microphone" ? !mic : !speech { self.settingsURL(category) }
             }
@@ -619,8 +622,13 @@ final class Session: ObservableObject {
         if p.apiProtocol == .realtime {
             _ = try Endpoint.realtimeURL(baseURL: p.activeEndpoint, model: p.model, override: p.activeProvider.realtimeURLOverride)
         }
-        if p.apiProtocol == .webrtc {
-            _ = try Endpoint.webrtcURL(baseURL: p.activeEndpoint, model: p.model, override: p.activeProvider.realtimeURLOverride)
+        if p.usesWebRTCVoiceSession {
+            _ = try Endpoint.webrtcURL(baseURL: p.effectiveWebRTCEndpoint, model: p.effectiveWebRTCModel, override: p.effectiveWebRTCOverride)
+        }
+        for secret in [key, speechKey, arkKey, groundingKey] where !secret.trimmed.isEmpty {
+            guard secret.trimmed.utf8.count <= 4096, !secret.trimmed.contains(where: \.isWhitespace) else {
+                throw DiveError("密钥过长或包含空格。")
+            }
         }
         if !key.trimmed.isEmpty { try Vault.put(key,for:p.activeEndpoint) }
         if !groundingKey.trimmed.isEmpty, let gp = p.activeGroundingProvider {
@@ -640,13 +648,25 @@ final class Session: ObservableObject {
         if !arkKey.trimmed.isEmpty { try Vault.putSpeechKey(arkKey, for: ArkSpeech.planURL) }
         try files.save(p)
         prefs=p
+        refreshModelConnections()
+    }
+    private func refreshModelConnections() {
         checkConnections()
-        Task { await client.resetSession() }
-        warmUpRealtimeIfNeeded()
+        guard !ephemeral else { return }
+        Task {
+            await webrtc.reservations.clear()
+            if let model = client as? ModelClient { await model.discardConnections() }
+            else { await client.resetSession() }
+            warmUpRealtimeIfNeeded()
+        }
     }
     func clearKey(for endpoint:String) {
         Vault.clear(for:endpoint)
-        checkConnections()
+        refreshModelConnections()
+    }
+    func clearSpeechKey(for endpoint: String) {
+        Vault.clearSpeechKey(for: endpoint)
+        refreshModelConnections()
     }
     func pace(_ mode:Pace) {
         var p=prefs
@@ -759,7 +779,7 @@ final class Session: ObservableObject {
         voiceStartedByKey=false
         voiceDownAt=nil
         if Date().timeIntervalSince(downAt) > 0.50 {
-            if prefs.apiProtocol == .webrtc {
+            if prefs.usesWebRTCVoiceSession {
                 // Allow server_vad (~800ms silence) to commit the final utterance cleanly; user can stop via shortcut or Esc.
                 return
             }
@@ -792,7 +812,7 @@ final class Session: ObservableObject {
             onMain?()
             return
         }
-        let keepWebRTC = listening && prefs.apiProtocol == .webrtc && webrtc.isConnected
+        let keepWebRTC = listening && prefs.usesWebRTCVoiceSession && webrtc.isConnected
         let guideCmd=handleGuideCommandIfNeeded(trimmed)
         if guideCmd.handled { return }
         if busy || pending != nil {
@@ -860,8 +880,8 @@ final class Session: ObservableObject {
         if prefs.usesWebRTCVoiceSession {
             let rtcEp = prefs.effectiveWebRTCEndpoint
             let rtcKeyOK = Endpoint.isLocal(rtcEp) || Vault.speechConfigured(rtcEp)
-            guard configured && rtcKeyOK else {
-                page = .settings; flash = "请先保存主模型与实时语音通道的 API 密钥。"; onLauncherClose?(); onMain?(); return
+            guard configured && rtcKeyOK && !prefs.effectiveWebRTCModel.trimmed.isEmpty else {
+                page = .settings; flash = "请检查实时模型、视觉模型和密钥。"; onLauncherClose?(); onMain?(); return
             }
             guard mic, screen, access else {
                 page = .access; flash = "WebRTC 实时模式需要麦克风、屏幕录制与辅助功能权限。"; onLauncherClose?(); onMain?(); return
@@ -1290,7 +1310,7 @@ final class Session: ObservableObject {
         webrtcConnectTask?.cancel()
         webrtcConnectTask=nil
         voice.cancel()
-        let wasWebRTC = webrtc.isConnected || hadConnectTask || (prefs.apiProtocol == .webrtc && listening)
+        let wasWebRTC = webrtc.isConnected || hadConnectTask || (prefs.usesWebRTCVoiceSession && listening)
         webrtc.cancelSynchronously()
         if wasWebRTC {
             if let rid = recordingRun {
@@ -1570,7 +1590,7 @@ final class Session: ObservableObject {
                 await planner.warmUp(provider: provider)
             }
         }
-        if prefs.apiProtocol == .webrtc && configured && !listening {
+        if prefs.usesWebRTCVoiceSession && configured && !listening {
             webrtc.warmReserve(prefs: prefs, apps: catalog.names, store: store)
         }
         if !practiceMode {

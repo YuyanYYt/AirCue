@@ -350,7 +350,7 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
 final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
     private let session: URLSession
     private let socket: URLSessionWebSocketTask
-    private let model: String
+    private let transcriptionModel: String
     private let lock = NSLock()
     private var currentTranscript = ""
     private var sentenceCounter = 1
@@ -358,7 +358,7 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
 
     var status: Int { (socket.response as? HTTPURLResponse)?.statusCode ?? 0 }
 
-    init(baseURL: String, key: String, model: String, overrideURL: String? = nil) throws {
+    init(baseURL: String, key: String, model: String, overrideURL: String? = nil, transcriptionModel: String = "") throws {
         let cleanModel = model.trimmed
         guard !cleanModel.isEmpty else {
             throw DiveError("请先在语音通道中手动填写或导入实时语音模型名称。")
@@ -368,7 +368,12 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
         if !Endpoint.isLocal(baseURL) && cleanKey.isEmpty {
             throw DiveError("请先填写自定义实时语音的 API 密钥。")
         }
-        self.model = cleanModel
+        let requested = transcriptionModel.trimmed
+        let host = url.host?.lowercased() ?? ""
+        if !requested.isEmpty { self.transcriptionModel = requested }
+        else if host.hasSuffix(".aliyuncs.com") { self.transcriptionModel = "gummy-realtime-v1" }
+        else if host == "api.openai.com" { self.transcriptionModel = "gpt-4o-mini-transcribe" }
+        else { self.transcriptionModel = cleanModel }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.urlCache = nil
@@ -390,11 +395,11 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
 
     func connect() async throws {
         socket.resume()
-        let isBailian = socket.originalRequest?.url?.host?.contains("aliyuncs.com") == true
-        var sessionPayload: [String: Any] = [
+        let sessionPayload: [String: Any] = [
             "modalities": ["text"],
             "instructions": "你是实时语音转写通道，只忠实识别用户语音。",
             "input_audio_format": "pcm16",
+            "input_audio_transcription": ["model": transcriptionModel],
             "turn_detection": [
                 "type": "server_vad",
                 "threshold": 0.4,
@@ -402,11 +407,6 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
                 "silence_duration_ms": 360
             ]
         ]
-        if !isBailian {
-            sessionPayload["input_audio_transcription"] = ["model": "gpt-4o-mini-transcribe"]
-        } else {
-            sessionPayload["input_audio_transcription"] = ["model": "gummy-realtime-v1"]
-        }
         let event: [String: Any] = [
             "event_id": "evt_\(UUID().uuidString.prefix(12))",
             "type": "session.update",

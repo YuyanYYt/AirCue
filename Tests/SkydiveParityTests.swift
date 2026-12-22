@@ -14,6 +14,7 @@ private actor LegacyActionPlannerStub: ActionPlanner {
 enum SkydiveParityTests {
     @MainActor
     static func run(base: URL, key: String) async throws {
+        try await testModelProfiles(base: base)
         try testProvidersAndEndpoints(key: key)
         try await testCatalogAndLiveLoopback(key: key)
         try await testSayAndDoStreaming(key: key)
@@ -669,18 +670,11 @@ private extension SkydiveParityTests {
 private extension SkydiveParityTests {
     @MainActor
     static func testMinimalistPopoverAndCapsuleVisibility(base: URL, key: String) throws {
-        // 1. PopoverTab <-> Session.page bidirectional mapping and strict 2-tab scope
-        try check(PopoverTab.allCases == [.modelConfig, .permissions],
-                  "MenuPopoverView contains ONLY ModelConfigView & PermissionGuideView tabs")
-        try check(PopoverTab(page: .access) == .permissions &&
-                  PopoverTab(page: .settings) == .modelConfig &&
-                  PopoverTab(page: .home) == .modelConfig,
-                  "PopoverTab maps Session.page cleanly")
-        try check(PopoverTab.modelConfig.sessionPage == .settings && PopoverTab.permissions.sessionPage == .access,
-                  "PopoverTab.sessionPage syncs back to Session.page")
-
+        try check(WorkbenchSection.allCases == [.home, .models, .permissions] &&
+                  WorkbenchSection.allCases.allSatisfy { WorkbenchSection(page: $0.page) == $0 },
+                  "Menu sections round trip through Session.page")
         let session = Session(directory: base, ephemeral: true, client: Stub(), resolveProvider: { try Provider($0, token: key) })
-        let hosting = NSHostingController(rootView: MenuPopoverView(state: session))
+        let hosting = NSHostingController(rootView: MenuPopoverView(state: session, modelConfigVM: ModelConfigViewModel()))
         let fitting = hosting.view.fittingSize
         try check(fitting.width <= 420 && fitting.height <= 520,
                   "MenuPopoverView remains compact (\(fitting.width)x\(fitting.height) <= 420x520)")
@@ -1474,7 +1468,7 @@ private extension SkydiveParityTests {
 
         let vm = ModelConfigViewModel()
         vm.form = decodedPrefs
-        try check(vm.voiceChoice == .customSpeech, "ModelConfigViewModel maps .custom recognition to .customSpeech")
+        try check(vm.form.speechRoute == .http, "Custom HTTP recognition has its own route")
         vm.form.customSpeechProtocol = .webrtcRealtime
         vm.form.customSpeechModel = "gpt-4o-realtime-preview"
         try check(vm.form.usesCustomWebRTCSpeech &&
@@ -1592,8 +1586,8 @@ private extension SkydiveParityTests {
                   fresh.speechModel.isEmpty &&
                   fresh.customSpeechEndpoint.isEmpty &&
                   fresh.customSpeechModel.isEmpty &&
-                  VoiceChannelChoice.allCases == [.macSystem, .customSpeech],
-                  "Out-of-the-box Preferences and VoiceChannelChoice contain zero vendor presets")
+                  SpeechRoute.allCases == [.system, .http, .webSocket, .webRTC],
+                  "Out-of-the-box Preferences and SpeechRoute contain zero vendor presets")
 
         let dualVM = ModelConfigViewModel()
         dualVM.form = Preferences()
@@ -1875,5 +1869,226 @@ private extension SkydiveParityTests {
                   !InputExecutor.canAcceptHydratedLink(expected: nil, first: chromeLink, second: chromeLink, at: CGPoint(x: 20, y: 20), bounds: cardBounds) &&
                   !InputExecutor.canAcceptHydratedLink(expected: nil, first: hydratedLink, second: hydratedLink, at: CGPoint(x: 10, y: 700), bounds: cardBounds),
                   "Hydrated link guard strictly rejects replaced links, moving boxes, window chrome, and off-target points")
+    }
+}
+
+// MARK: - Offline menu profiles and channel switching
+
+extension SkydiveParityTests {
+    @MainActor
+    static func runModelConfiguration(base: URL) async throws {
+        _ = NSApplication.shared
+        try testProvidersAndEndpoints(key: "test-only")
+        try await testCatalogAndLiveLoopback(key: "test-only")
+        try await testModelProfiles(base: base)
+        print("PASS model setup, profile switching, catalog loopback and provider request formats")
+    }
+
+    @MainActor
+    private static func testModelProfiles(base: URL) async throws {
+        let folder = base.appendingPathComponent("model-profiles")
+        let files = try LocalFiles(directory: folder)
+        Vault.setDirectoryForTesting(folder)
+        defer { Vault.setDirectoryForTesting(nil) }
+        let state = Session(directory: folder, ephemeral: true)
+        let vm = ModelConfigViewModel()
+        vm.loadIfNeeded(from: state)
+        try check(!vm.form.hasModelSettings && vm.form.otherProfiles.isEmpty && vm.form.speechRoute == .system,
+                  "Clean install has no services")
+        try rejects("empty setup") { _ = try vm.form.validatedModelSetup() }
+        vm.chooseMode(realtime: true)
+        try check(vm.linked && vm.form.speechRoute == .webRTC && vm.form.speechTitle.isEmpty, "blank RTC")
+        vm.form.activeProvider.baseURL = "https://media.example/v1"
+        vm.form.activeProvider.model = "arbitrary-live-id"
+        vm.form.activeProvider.realtimeURLOverride = "https://media.example/sdp"
+        vm.form.profileName = "Shared"
+        vm.apiKeyInput = "test-media-secret"
+        vm.apply(to: state)
+        try check(state.prefs.sendsScreenOverWebRTC && state.prefs.effectiveWebRTCModel == "arbitrary-live-id" &&
+                  state.prefs.visionSocketOverride == nil && state.prefs.effectiveWebRTCOverride == "https://media.example/sdp" &&
+                  state.configured && !vm.hasChanges, "Shared media model with arbitrary ID and custom signaling")
+        try check(state.prefs.directorPreferences() == nil, "Do not treat an unfamiliar RTC model ID as an HTTP director")
+        var split = state.prefs
+        split.activeProvider.visionWebSocketURL = "wss://media.example/frame?model=older&region=test"
+        let wsURL = try Endpoint.realtimeURL(baseURL: split.activeEndpoint, model: "org/live", override: split.visionSocketOverride)
+        try check(wsURL.absoluteString == "wss://media.example/frame?region=test&model=org/live" &&
+                  split.effectiveWebRTCOverride == "https://media.example/sdp", "WS and SDP overrides remain independent")
+        try check(try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(split)) == split, "Socket override survives reload")
+        split.activeProvider.visionWebSocketURL = "wss://media.example/frames?api_key=no"
+        try rejects("credential in direct URL") { _ = try split.validatedModelSetup() }
+        vm.form.activeProvider.visionWebSocketURL = "wss://media.example/vision"
+        vm.apiKeyInput = "old-credential"
+        vm.editAddress("https://other.example/v1", for: .primary)
+        try check(vm.form.visionSocketOverride == nil && vm.form.effectiveWebRTCOverride == nil && vm.apiKeyInput.isEmpty,
+                  "Changing servers discards old signaling addresses and keys")
+        try check(!Endpoint.isLocal("http://10.0.0.1.example.org/v1"), "Non-local names are not LAN addresses")
+        vm.syncSavedForm(from: state)
+        let original = ModelProfile(state.prefs)
+        vm.beginProfile(from: state, copy: true)
+        vm.form.profileName = "Separate"
+        vm.setLinked(false)
+        try check(!vm.form.sendsScreenOverWebRTC && vm.form.usesWebRTCVoiceSession &&
+                  vm.form.customSpeechModel == "arbitrary-live-id", "Separate WebRTC does not receive desktop video")
+        vm.form.activeProvider.baseURL = "https://vision.example/v1"
+        vm.form.activeProvider.model = "owner/vision"
+        vm.setVisualProtocol(.responses)
+        vm.apiKeyInput = "test-vision-secret"
+        vm.apply(to: state)
+        try check(state.prefs.apiProtocol == .responses && state.prefs.effectiveWebRTCOverride == "https://media.example/sdp" &&
+                  state.prefs.otherProfiles == [original], "Copy leaves prior profile untouched")
+        let other = ModelProfile(state.prefs)
+        vm.beginProfile(from: state, copy: false)
+        try check(!vm.form.hasModelSettings && vm.form.speechService.isEmpty && vm.form.customSpeechRealtimeURL.isEmpty &&
+                  vm.form.providers.count == 1, "Blank import clears all active model fields")
+        vm.form.profileName = "Transcribe"
+        vm.form.activeProvider.baseURL = "https://vision.example/v1"
+        vm.form.activeProvider.model = "new-vision"
+        vm.selectSpeech(.webSocket)
+        vm.form.customSpeechModel = "asr"
+        vm.form.customSpeechRealtimeURL = "wss://vision.example/asr"
+        vm.form.customTranscriptionModel = "transcription"
+        vm.speechKeyInput = "test-speech-secret"
+        state.prefs.guideMode = true
+        vm.apply(to: state)
+        try check(state.prefs.guideMode && !state.prefs.usesWebRTCVoiceSession && state.prefs.speechRoute == .webSocket,
+                  "Saving a draft keeps global guide mode")
+        try check(try Vault.key(for: state.prefs.activeEndpoint) == "test-vision-secret" &&
+                  Vault.speechKey(for: state.prefs.speechService) == "test-speech-secret", "Shared address, different keys")
+        let asr = ModelProfile(state.prefs)
+        let loaded = try files.read()
+        try check(loaded == state.prefs && loaded.otherProfiles.count == 2, "Profile file round trip")
+        let encoded = try String(contentsOf: files.settingsURL, encoding: .utf8)
+        try check(!encoded.contains("-secret"), "Profile snapshots do not store credentials")
+        let plan = ModelConfigViewModel()
+        plan.loadIfNeeded(from: state)
+        plan.editAddress(ArkSpeech.planURL + "/", for: .speech)
+        plan.form.customSpeechModel = ""
+        plan.fetchCatalog(.speech)
+        try check(plan.form.usesArkPlanASR && plan.form.speechTitle == "bigmodel" &&
+                  plan.catalogSlot == nil && !plan.fetchingModels && plan.form.customTranscriptionModel.isEmpty,
+                  "Ark Plan ASR has a fixed ID and skips generic model discovery")
+        plan.form.customSpeechRealtimeURL = ArkSpeech.endpoint
+        let fixed = try plan.form.validatedModelSetup()
+        try check(fixed.usesArkPlanASR && fixed.customSpeechRealtimeURL.isEmpty &&
+                  fixed.customSpeechModel == "bigmodel" && fixed.activeProvider == state.prefs.activeProvider,
+                  "Explicit Plan WebSocket selects the native binary transport and preserves vision")
+        plan.form.customSpeechRealtimeURL = "wss://voice.example/v1/realtime"
+        try check(!plan.form.usesArkPlanASR, "Custom direct sockets keep generic handling")
+        plan.editAddress(ArkSpeech.endpoint, for: .speech)
+        try check(plan.form.usesArkPlanASR && plan.form.speechService == ArkSpeech.planURL,
+                  "Pasting the Plan socket into the service field resolves its exact credential origin")
+        plan.editAddress("https://ark.cn-beijing.volces.com.example/api/plan/v3", for: .speech)
+        try check(!plan.form.usesArkPlanASR, "Do not route lookalike services to Ark")
+        plan.selectSpeech(.http)
+        plan.editAddress(ArkSpeech.planURL, for: .speech)
+        try check(!plan.form.usesArkPlanASR, "Fixed ASR ID does not override HTTP transcription")
+        for expected in [original, other, asr, original] {
+            vm.switchProfile(expected.name, in: state)
+            try check(ModelProfile(state.prefs) == expected && state.prefs.guideMode && state.prefs.otherProfiles.count == 2,
+                      "Switch restores exact preferences for \(expected.name)")
+        }
+        state.listening = true
+        vm.switchProfile(asr.name, in: state)
+        state.listening = false
+        try check(ModelProfile(state.prefs) == original && vm.feedback?.isPositive == false, "Live switch guarded")
+        vm.selectSpeech(.http)
+        try check(!vm.form.usesWebRTCVoiceSession && vm.form.customSpeechRealtimeURL.isEmpty, "ASR escapes RTC takeover")
+        vm.form.customSpeechModel = "local-asr"
+        vm.form.customSpeechEndpoint = "http://localhost:8800/v1"
+        vm.form.activeProvider.baseURL = "http://localhost:7999/v1"
+        vm.form.activeProvider.model = "visual"
+        vm.chooseMode(realtime: true)
+        try check(vm.linked && vm.form.effectiveWebRTCModel == "arbitrary-live-id", "Restore RTC draft")
+        vm.chooseMode(realtime: false)
+        try check(vm.form.speechRoute == .http && vm.form.speechTitle == "local-asr" && vm.form.model == "visual",
+                  "Restore ASR and separate vision draft")
+        vm.form.profileName = asr.name
+        try rejects("duplicate profile name") { _ = try vm.form.validatedModelSetup() }
+        vm.form.profileName = "ASR"
+        for route in [SpeechRoute.system, .http, .webSocket, .webRTC] {
+            for proto in [APIProtocol.chat, .responses, .realtime] {
+                let editor = ModelConfigViewModel()
+                editor.form.activeProvider.baseURL = "http://127.0.0.1:8000/v1"
+                editor.form.activeProvider.model = "vision"
+                editor.setVisualProtocol(proto)
+                editor.selectSpeech(route)
+                if route != .system {
+                    editor.form.customSpeechEndpoint = "http://127.0.0.1:8001/v1"
+                    editor.form.customSpeechModel = "speech"
+                }
+                let result = try editor.form.validatedModelSetup()
+                try check(result.speechRoute == route && result.apiProtocol == proto && result.usesWebRTCVoiceSession == (route == .webRTC)
+                          && !result.sendsScreenOverWebRTC, "Independent \(route) + \(proto)")
+            }
+        }
+        vm.apiKeyInput = "sensitive"
+        vm.form.activeProvider.baseURL = "https://new.example/v1"
+        vm.speechKeyInput = "sensitive"
+        vm.form.customSpeechEndpoint = "https://other.example/v1"
+        try check(vm.apiKeyInput.isEmpty && vm.speechKeyInput.isEmpty, "Endpoint changes drop pending credentials")
+        vm.setVisualProtocol(.realtime)
+        vm.addProvider(for: .grounding)
+        vm.updateProvider(.grounding) { $0.baseURL = "https://ground.example/v1" }
+        vm.form.activeProvider.fallbackModel = "custom-vision"
+        vm.groundingKeyInput = "sensitive"
+        vm.updateProvider(.grounding) { $0.baseURL = "https://different.example/v1" }
+        try check(vm.groundingKeyInput.isEmpty && vm.form.effectiveGroundingModel == "custom-vision",
+                  "Grounding key cannot move with edited URL")
+        let server = try LoopbackHTTPServer { line in
+            if line.contains("/models") {
+                return ("200 OK", "application/json", [Data(#"{"data":[{"id":"vision-x"},{"id":"local-asr"}]}"#.utf8)])
+            }
+            return ("200 OK", "application/sdp", [Data("v=0\r\n".utf8)])
+        }
+        defer { server.close() }
+        vm.form.activeProvider.baseURL = server.baseURL
+        vm.form.customSpeechEndpoint = server.baseURL
+        vm.updateProvider(.grounding) { $0.baseURL = server.baseURL }
+        for slot in [ModelSlot.primary, .speech, .grounding] {
+            vm.fetchCatalog(slot)
+            for _ in 0..<200 where vm.fetchingModels { try await Task.sleep(for: .milliseconds(10)) }
+            try check(vm.discoveredModels.count == 2 && vm.catalogSlot == slot, "Role-specific catalog \(slot)")
+        }
+        vm.fetchCatalog(.primary)
+        vm.form.activeProvider.baseURL = "https://changed.example/v1"
+        try await Task.sleep(for: .milliseconds(60))
+        try check(vm.catalogSlot == nil && vm.discoveredModels.isEmpty, "Ignore stale catalog results")
+        let url = try Endpoint.webrtcURL(baseURL: server.baseURL, model: "custom")
+        let answer = try await CallSdpExchangeClient.exchange(offerSDP: "v=0", url: url, apiKey: "")
+        try check(answer.hasPrefix("v=0"), "Keyless local SDP exchange")
+
+        var legacy = Preferences()
+        legacy.activeProvider = ProviderPreset(id: "joined", name: "Media", baseURL: "https://live.example/v1",
+                                              apiProtocol: .webrtc, model: "legacy-live", fallbackModel: "vl",
+                                              groundingProviderID: "ground")
+        legacy.providers.append(ProviderPreset(id: "ground", name: "Vision", baseURL: "https://vl.example/v1",
+                                               apiProtocol: .responses, model: "vl"))
+        legacy.recognition = .custom
+        legacy.customSpeechProtocol = .webrtcRealtime
+        legacy.customSpeechEndpoint = legacy.activeEndpoint
+        legacy.customSpeechModel = legacy.model
+        state.prefs = legacy
+        vm.syncSavedForm(from: state)
+        vm.form.activeProvider.model = "edited-live"
+        try check(vm.form.effectiveWebRTCModel == "edited-live" && state.prefs == legacy, "Legacy duplicate voice fields never shadow edits")
+        vm.selectSpeech(.system)
+        try check(!vm.form.usesWebRTCVoiceSession && vm.form.apiProtocol == .responses && vm.form.model == "vl",
+                  "Switch from legacy combined configuration reuses dedicated vision model")
+        vm.chooseMode(realtime: true)
+        try check(vm.linked && vm.form.activeGroundingProvider?.id == "ground", "Return to original cross-provider routing")
+        let existing = ProviderPreset(name: "Imported", baseURL: "https://another.example/v1", apiProtocol: .webrtc, model: "other-live")
+        vm.form.providers.append(existing)
+        vm.useRealtimeProvider(existing)
+        try check(vm.form.effectiveWebRTCModel == existing.model && vm.form.activeProviderID == existing.id,
+                  "Choose an existing realtime provider")
+        vm.setLinked(false)
+        vm.selectSpeech(.http)
+        vm.chooseMode(realtime: true)
+        try check(!vm.linked && vm.form.usesCustomWebRTCSpeech, "Independent voice remains independent across an ASR switch")
+        for page in [Page.home, .settings, .access] {
+            state.page = page
+            let host = NSHostingController(rootView: MenuPopoverView(state: state, modelConfigVM: vm))
+            try check(host.view.fittingSize == NSSize(width: 400, height: 504), "Compact menu size \(page)")
+        }
     }
 }

@@ -24,6 +24,7 @@ actor WebRTCReservationPool {
 
     private var reserved: Entry?
     private var reserving: Signature?
+    private var reservationRevision: UInt64 = 0
     private static let ttlSeconds: TimeInterval = 40
 
     static func systemDirective(guideMode: Bool, apps: [String]) -> String {
@@ -79,8 +80,10 @@ actor WebRTCReservationPool {
             return
         }
         guard reserving != sig else { return }
+        reservationRevision &+= 1
+        let revision = reservationRevision
         reserving = sig
-        defer { if reserving == sig { reserving = nil } }
+        defer { if revision == reservationRevision { reserving = nil } }
 
         do {
             let peer = try SkydiveWebRTCPeer(endpoint: endpoint, model: model, realtimeURLOverride: realtimeURLOverride, videoDirection: .sendOnly)
@@ -91,6 +94,7 @@ actor WebRTCReservationPool {
                 peer.close()
                 throw error
             }
+            guard revision == reservationRevision else { peer.close(); return }
             if let old = reserved { old.peer.close() }
             reserved = Entry(peer: peer, signature: sig, createdAt: Date())
             onPersist?(peer.sessionID.isEmpty ? UUID().uuidString : peer.sessionID, endpoint, model)
@@ -113,6 +117,8 @@ actor WebRTCReservationPool {
     }
 
     func clear() {
+        reservationRevision &+= 1
+        reserving = nil
         if let entry = reserved {
             entry.peer.close()
             reserved = nil
@@ -378,7 +384,7 @@ final class SkydiveRealtimeCoordinator {
         let endpoint = validated.effectiveWebRTCEndpoint
         let model = validated.effectiveWebRTCModel
         let overrideURL = validated.effectiveWebRTCOverride
-        guard !model.trimmed.isEmpty else { throw DiveError("请先在设置中填写实时语音多模态模型（如 qwen3.5-omni-plus-realtime）。") }
+        guard !model.trimmed.isEmpty else { throw DiveError("请先在模型方案中填写 WebRTC 实时模型 ID。") }
         let apiKey = Endpoint.isLocal(endpoint)
             ? ((try? Vault.speechKey(for: endpoint)) ?? "")
             : (try Vault.speechKey(for: endpoint))
@@ -418,9 +424,7 @@ final class SkydiveRealtimeCoordinator {
             onMetric?("webrtc.connected", connectAnchor, "WebRTC H.264 + Opus + oai-events ready")
         }
 
-        let usesDedicatedVisualBrain = !validated.fallbackModel.trimmed.isEmpty &&
-            !DiscoveredModel.isRealtimeVision(validated.fallbackModel)
-        if usesDedicatedVisualBrain {
+        if !validated.sendsScreenOverWebRTC {
             // Dual-channel mode: Channel 1 WebRTC handles full-duplex Opus voice + mid-speech streaming (warmup H.264 frame already sent),
             // while Channel 2 captures crisp on-demand desktop frames without holding a permanent SCStream or menu-bar recording indicator.
             livePeer.capturer.pushWarmupFrame()

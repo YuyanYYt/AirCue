@@ -548,17 +548,18 @@ final class VoiceInput:ObservableObject {
                     case .openaiAudio:
                         transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: customModel)
                     case .realtimeWS:
-                        let lowerURL = account.lowercased()
                         let lowerModel = customModel.lowercased()
-                        if lowerURL.contains("volces.com") && lowerURL.contains("/plan/") {
+                        let automatic = prefs.customSpeechRealtimeURL.trimmed.isEmpty && prefs.customTranscriptionModel.trimmed.isEmpty
+                        let bailian = automatic && (try? BailianSpeech.host(from: account)) != nil
+                        if prefs.usesArkPlanASR {
                             transport = try ArkSpeech(key: key)
-                        } else if lowerModel == SpeechSource.qwen.rawValue {
+                        } else if bailian && lowerModel == SpeechSource.qwen.rawValue {
                             transport = try BailianSpeech(endpoint: account, key: key, model: .qwen)
-                        } else if lowerModel == SpeechSource.fun.rawValue {
+                        } else if bailian && lowerModel == SpeechSource.fun.rawValue {
                             transport = try BailianSpeech(endpoint: account, key: key, model: .fun)
                         } else {
                             let override = prefs.customSpeechRealtimeURL.trimmed.isEmpty ? nil : prefs.customSpeechRealtimeURL.trimmed
-                            transport = try CustomRealtimeWSSpeech(baseURL: account, key: key, model: customModel, overrideURL: override)
+                            transport = try CustomRealtimeWSSpeech(baseURL: account, key: key, model: customModel, overrideURL: override, transcriptionModel: prefs.customTranscriptionModel)
                         }
                     case .webrtcRealtime:
                         throw DiveError("自定义 WebRTC 实时语音由 WebRTC 协调器直接接管。")

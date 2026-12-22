@@ -9,7 +9,7 @@ import LiveKitWebRTC
 /// (`POST https://{host}/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime`).
 struct CallSdpExchangeClient: Sendable {
     static func exchange(offerSDP: String, url: URL, apiKey: String) async throws -> String {
-        guard !apiKey.isEmpty, !apiKey.contains(where: \.isWhitespace) else {
+        guard (!apiKey.isEmpty || Endpoint.isLocal(url.absoluteString)), !apiKey.contains(where: \.isWhitespace) else {
             throw DiveError("WebRTC 鉴权密钥无效。")
         }
         let conf = URLSessionConfiguration.ephemeral
@@ -23,7 +23,7 @@ struct CallSdpExchangeClient: Sendable {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         req.setValue("application/sdp", forHTTPHeaderField: "Content-Type")
         req.setValue("application/sdp", forHTTPHeaderField: "Accept")
         req.httpBody = Data(offerSDP.utf8)

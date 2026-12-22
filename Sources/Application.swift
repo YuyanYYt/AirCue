@@ -217,6 +217,7 @@ final class DisplayLinkCursor: NSObject {
 @MainActor
 final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     var state: Session!
+    private let modelConfig = ModelConfigViewModel()
     private var popover: NSPopover!
     private var hud: Panel!
     private var launcher: Panel!
@@ -250,14 +251,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--render-ui-previews"), idx + 1 < args.count {
+            let dir = URL(fileURLWithPath: args[idx + 1], isDirectory: true)
+            let sandbox = dir.appendingPathComponent("preview-" + UUID().uuidString, isDirectory: true)
+            Vault.setDirectoryForTesting(sandbox)
+            state = Session(directory: sandbox, ephemeral: true)
+            Task { @MainActor in await self.renderUIPreviews(to: dir) }
+            return
+        }
         state = Session()
+        modelConfig.loadIfNeeded(from: state)
 
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
         popover.contentSize = NSSize(width: 400, height: 504)
-        let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state))
+        let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state, modelConfigVM: modelConfig))
         popoverHost.sizingOptions = []
         popover.contentViewController = popoverHost
 
@@ -510,13 +521,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(350))
                 await self?.runVoiceGoalTest(goalText)
-            }
-        } else if let idx = CommandLine.arguments.firstIndex(of: "--render-ui-previews"),
-                  idx + 1 < CommandLine.arguments.count {
-            let outDir = URL(fileURLWithPath: CommandLine.arguments[idx + 1], isDirectory: true)
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(250))
-                await self?.renderUIPreviews(to: outDir)
             }
         }
     }
@@ -782,9 +786,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
     @objc private func listen() { state.startVoice(global: true) }
     @objc private func openModelConfig() {
+        modelConfig.channelTab = .overview
         state.page = .settings
         openMain()
     }
+    @objc private func switchProfile(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, !modelConfig.hasChanges else { return }
+        modelConfig.switchProfile(name, in: state)
+        if modelConfig.feedback?.isPositive == false { openModelConfig() }
+    }
+
     @objc private func openPermissionGuide() {
         state.page = .access
         openMain()
@@ -798,7 +809,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             menu.addItem(item)
         }
         add("开始/停止语音", #selector(listen))
-        add("模型配置", #selector(openModelConfig))
+        add("模型方案…", #selector(openModelConfig))
+        if !state.prefs.otherProfiles.isEmpty {
+            let profiles = NSMenu()
+            profiles.autoenablesItems = false
+            let active = profiles.addItem(withTitle: state.prefs.profileTitle, action: nil, keyEquivalent: "")
+            active.state = .on
+            active.isEnabled = false
+            for profile in state.prefs.otherProfiles {
+                let item = profiles.addItem(withTitle: profile.name, action: #selector(switchProfile(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = profile.name
+                item.isEnabled = !state.busy && !state.listening && !state.testing && !modelConfig.hasChanges
+            }
+            menu.addItem(withTitle: "切换方案", action: nil, keyEquivalent: "").submenu = profiles
+        }
         add("权限引导", #selector(openPermissionGuide))
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 AirCue", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -996,7 +1021,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             state.permissions()
 
             let quickMenuTitles = buildQuickMenu().items.map(\.title).filter { !$0.isEmpty }
-            try checkTest(quickMenuTitles == ["开始/停止语音", "模型配置", "权限引导", "退出 AirCue"],
+            try checkTest(quickMenuTitles == ["开始/停止语音", "模型方案…"] + (state.prefs.otherProfiles.isEmpty ? [] : ["切换方案"]) + ["权限引导", "退出 AirCue"],
                           "Unexpected quick menu items: \(quickMenuTitles)")
 
             openMain()
@@ -1004,10 +1029,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             try checkTest(popover.isShown, "Popover did not open")
             state.page = .access
             try? await Task.sleep(for: .milliseconds(80))
-            try checkTest(PopoverTab(page: state.page) == .permissions, "Tab sync failed for .access")
+            try checkTest(WorkbenchSection(page: state.page) == .permissions, "Tab sync failed for .access")
             state.page = .settings
             try? await Task.sleep(for: .milliseconds(80))
-            try checkTest(PopoverTab(page: state.page) == .modelConfig, "Tab sync failed for .settings")
+            try checkTest(WorkbenchSection(page: state.page) == .models, "Tab sync failed for .settings")
             popover.performClose(nil)
             try? await Task.sleep(for: .milliseconds(120))
 
@@ -1118,7 +1143,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 backing: .buffered,
                 defer: false
             )
-            win.appearance = NSApp.effectiveAppearance
+            win.appearance = NSAppearance(named: name.hasSuffix("_light.png") ? .aqua : .darkAqua)
             let host = NSHostingView(rootView: view)
             host.frame = NSRect(origin: .zero, size: size)
             win.contentView = host
@@ -1130,59 +1155,50 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             }
         }
 
-        state.permissions()
-        state.page = .home
-        try? await Task.sleep(for: .milliseconds(80))
-        snapshot(MenuPopoverView(state: state), size: NSSize(width: 400, height: 504), name: "01_console.png")
-
-        let vmOutOfBox = ModelConfigViewModel()
-        vmOutOfBox.form = Preferences()
-        vmOutOfBox.channelTab = .brain
-        snapshot(
-            ZStack {
-                FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
-                ModelConfigView(state: state, viewModel: vmOutOfBox)
-            }.frame(width: 400, height: 640),
-            size: NSSize(width: 400, height: 640),
-            name: "02_brain_out_of_box.png"
-        )
-
-        let vmDualRTC = ModelConfigViewModel()
-        vmDualRTC.form = Preferences()
-        vmDualRTC.channelTab = .brain
-        vmDualRTC.form.activeProvider.baseURL = "https://api.example.com/v1"
-        vmDualRTC.form.activeProvider.apiProtocol = .webrtc
-        vmDualRTC.discoveredModels = [
-            DiscoveredModel(id: "omni-realtime-main", capability: .realtime),
-            DiscoveredModel(id: "vision-pro-grounding", capability: .vision),
-            DiscoveredModel(id: "vision-fast-lite", capability: .vision)
-        ]
-        vmDualRTC.catalogStatus = "共获取 3 个模型（3 个多模态视觉模型）"
-        vmDualRTC.setDiscoveredAsMainModel(vmDualRTC.discoveredModels[0])
-        vmDualRTC.setDiscoveredAsFallbackModel(vmDualRTC.discoveredModels[1])
-        vmDualRTC.form.activeProvider.thinking = .high
-        snapshot(
-            ZStack {
-                FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
-                ModelConfigView(state: state, viewModel: vmDualRTC)
-            }.frame(width: 400, height: 860),
-            size: NSSize(width: 400, height: 860),
-            name: "03_webrtc_dual_catalog.png"
-        )
-
-        let vmCustomSpeech = ModelConfigViewModel()
-        vmCustomSpeech.form = Preferences()
-        vmCustomSpeech.channelTab = .speech
-        vmCustomSpeech.voiceChoice = .customSpeech
-        vmCustomSpeech.form.customSpeechProtocol = .openaiAudio
-        snapshot(
-            ZStack {
-                FrostedGlassBackground(material: .popover, blendingMode: .withinWindow)
-                ModelConfigView(state: state, viewModel: vmCustomSpeech)
-            }.frame(width: 400, height: 520),
-            size: NSSize(width: 400, height: 520),
-            name: "04_custom_speech.png"
-        )
+        let size = NSSize(width: 400, height: 504)
+        func render(_ name: String, page: Page = .settings, tab: ConfigChannelTab = .overview) {
+            state.page = page
+            modelConfig.channelTab = tab
+            let view = MenuPopoverView(state: state, modelConfigVM: modelConfig)
+            snapshot(view.background(Color.paper), size: size, name: name + ".png")
+        }
+        modelConfig.syncSavedForm(from: state)
+        render("01_console", page: .home)
+        render("02_empty")
+        render("02_empty_light")
+        modelConfig.chooseMode(realtime: true)
+        render("03_rtc_import", tab: .speech)
+        modelConfig.form.activeProvider.baseURL = "http://127.0.0.1:9400/v1"
+        modelConfig.form.activeProvider.model = "media-realtime"
+        modelConfig.form.profileName = "实时控制"
+        modelConfig.apply(to: state)
+        modelConfig.beginProfile(from: state, copy: false)
+        modelConfig.form.profileName = "日常听写"
+        modelConfig.selectSpeech(.webSocket)
+        modelConfig.form.customSpeechEndpoint = "https://voice.example.com/v1"
+        modelConfig.form.customSpeechModel = "streaming-asr"
+        modelConfig.form.activeProvider.baseURL = "https://vision.example.com/v1"
+        modelConfig.form.activeProvider.model = "vision-large"
+        modelConfig.setVisualProtocol(.responses)
+        modelConfig.apply(to: state)
+        render("04_asr")
+        render("04_asr_light")
+        render("05_speech", tab: .speech)
+        render("06_vision", tab: .brain)
+        render("07_advanced", tab: .advanced)
+        render("08_console", page: .home)
+        modelConfig.editAddress(ArkSpeech.endpoint, for: .speech)
+        render("05_ark_plan", tab: .speech)
+        modelConfig.syncSavedForm(from: state)
+        modelConfig.switchProfile("实时控制", in: state)
+        render("09_rtc")
+        render("09_rtc_light")
+        render("10_rtc_vision", tab: .brain)
+        modelConfig.setLinked(false)
+        modelConfig.form.activeProvider.baseURL = "http://127.0.0.1:9500/v1"
+        modelConfig.form.activeProvider.model = "vision-large"
+        render("11_separate_vision", tab: .brain)
+        render("12_separate_vision_light", tab: .brain)
 
         logTest("UI-PREVIEWS SAVED: \(dir.path)")
         NSApp.terminate(nil)
@@ -1270,11 +1286,10 @@ struct AirCueApp {
             let p = (try? LocalFiles().read()) ?? Preferences()
             let active = p.activeProvider
             let visionKeyOK = Vault.configured(p.activeEndpoint)
-            let asrCred = try? p.recognition.credentials(in: p)
-            let asrKeyOK = asrCred.map(Vault.configured) ?? true
+            let asrKeyOK = p.speechRoute == .system || Vault.speechConfigured(p.speechService)
             let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             print("Provider:", active.name, "Protocol:", active.apiProtocol.rawValue, "Model:", active.model.isEmpty ? "(unset)" : active.model, "Fallback:", active.fallbackModel.isEmpty ? "(none)" : active.fallbackModel)
-            print("Credentials:", "local(0600)", "VisionKey:", visionKeyOK, "ASR:", p.recognition.rawValue, "ASRKey:", asrKeyOK, "GuideMode:", p.guideMode)
+            print("Credentials:", "local(0600)", "VisionKey:", visionKeyOK, "Voice:", p.speechRoute.title, "VoiceKey:", asrKeyOK, "GuideMode:", p.guideMode)
             print("Screen:", CGPreflightScreenCaptureAccess(), "Accessibility:", AXIsProcessTrusted(), "Microphone:", micOK)
             return
         }

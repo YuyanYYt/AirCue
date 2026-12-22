@@ -8,7 +8,7 @@ AirCue 是一款面向 macOS 14+ 的极简纯菜单栏（`.accessory`）桌面�
 
 - **纯菜单栏常驻界面（`Sources/Application.swift`, `Design.swift`, `Workspace.swift`, `Panels.swift`）**
   - `LSUIElement = true` 与 `.accessory` 策略，无 Dock 图标打扰；状态栏采用模板图标 `Resources/AirCueMenuBar.svg`。
-  - 左键打开磨砂玻璃工作台（`NSPopover`，包含 **控制 / 引导 / 演练 / 记录 / 便签 / 权限 / 设置** 7 个页签）；右键弹出快捷菜单。
+  - 左键打开工作台（`NSPopover`），可选择 **控制台 / 模型方案 / 系统权限**。右键可切换已保存方案、配置模型或开始和停止语音。
   - 基于 `NSView.displayLink`（`QuartzCore`）的 60/120fps 平滑虚拟黑标（`PointerArt`），空闲时零 CPU 占用，支持独立光标与系统辅助功能（减弱动态效果 / 降低透明度）。
 - **Rust 安全内核（`Core/src/lib.rs`, `Core/CptCore.h`）**
   - 通过静态库 `libcptdive_core` 提供 JSON Schema 动作校验（`cpt_validate`）、多级风险评审（`cpt_review`）、坐标映射（`cpt_map`）与帧差计算（`cpt_delta`）。
@@ -27,7 +27,7 @@ AirCue 是一款面向 macOS 14+ 的极简纯菜单栏（`.accessory`）桌面�
    - 执行过程中可通过语音停顿/改口（`SpeechBargeIn` / `SpeechSteering`）或顶部悬浮指令条（`⌃⌥ 空格`）直接切换方向，新任务自动继承短期上下文。
    - 任务运行时动态注册全局 `Esc` 急停热键（指令条开启或模型派发 `ESC` 按键时自动让位），休眠/锁屏/切换空间自动停机并清理浮层。
 2. **双模语音、L1 → L2 自动升级与轻量预检（P1）**
-   - 语音快捷键（`⌥ 空格`）：短按（`<= 350ms`）切换持续聆听，长按（`> 350ms`）松开即完成对讲并排空多句队列。
+   - 短按 `⌥ 空格` 切换持续聆听。ASR 模式下按住超过 0.5 秒再松开可完成对讲。WebRTC 模式下由服务端判断句末，按快捷键或 Esc 停止。
    - 连续两步无明显画面变化时自动由主视觉模型（L1）升级至备选模型（L2），步态恢复后自动回落。
    - 非严格模式下先核对窗口、焦点与控件命中，未变化时跳过重复完整截屏。
 3. **风险分级保护与屏幕反馈（P2）**
@@ -39,34 +39,47 @@ AirCue 是一款面向 macOS 14+ 的极简纯菜单栏（`.accessory`）桌面�
 
 ---
 
-## 模型与密钥配置
+## 模型方案
 
-- **多供应商与双协议支持（`Sources/Connection.swift`）**
-  - 内置阿里云百炼、火山方舟、火山 Agent Plan、OpenAI、OpenRouter 与本地 Ollama / vLLM 预设，支持新增、编辑与删除自定义供应商。
-  - 每个供应商可独立配置 **Chat Completions（`/chat/completions`）** 或 **Responses（`/responses`）** 协议、思考模式（`ThinkingMode`）、Function Tool Calls 以及 L1 主模型 / L2 备选模型。
-  - 支持一键拉取在线 `/models` 目录，内置关键字实时搜索与「仅视觉」过滤及能力徽章（`视觉` / `通用` / `纯文本`）。
-- **钥匙串隔离**
-  - 所有 API 密钥均按规范化服务地址独立写入 macOS 登录钥匙串服务 `com.aircue.mac.connection`（`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`），绝不落盘到配置文件或日志。
+点击菜单栏图标，进入 **模型方案**。首次使用时，服务地址、模型 ID 和密钥均为空。已经配置过的用户可点 **复制** 保留当前组合，也可点 **空白导入** 从头填写。只有点击 **保存并启用** 才会替换当前方案，**还原** 可以放弃草稿。
+
+| 组合 | 语音输入 | 视觉处理 |
+| --- | --- | --- |
+| WebRTC 共用实时模型 | 填写支持 SDP 信令和实时转写事件的媒体模型 | 同一模型还需支持 WebSocket 图像输入与工具调用，可另填视觉直连地址 |
+| WebRTC 独立视觉 | 实时模型接收语音 | 选择 **视觉模型 → 独立视觉模型**，单独填写视觉接口。AirCue 不通过语音连接发送桌面实况 |
+| ASR + 视觉 | 系统中文听写、HTTP 分段转写或 WebSocket 流式识别 | 独立选择 Chat Completions、Responses 或 WebSocket 视觉接口 |
+
+1. 选择方式后，点 **实时模型** 或 **语音识别** 设置输入。HTTP 转写使用 `/audio/transcriptions`。WebSocket 语音需要兼容实时转写事件，可分别指定会话模型和转写模型。使用系统听写时只需配置视觉服务。
+2. 点 **视觉模型** 设置接口和模型 ID。可直接输入模型 ID，也可以点 **获取** 从服务的 `/models` 目录搜索。目录中的类型依据名称推断，实际能力取决于服务。视觉模型需要支持图片输入和对应的动作输出格式。
+3. 服务地址填写 HTTPS API 根路径。可选的 WebRTC 信令地址和 WebSocket 直连地址会携带对应接口的密钥，请仅填写可信服务。HTTP 和 WS 明文连接仅适用于本机或受支持的局域网地址。需要跨接口定位、备用模型或单独的任务规划模型时，在 **视觉模型** 和 **高级设置** 中配置。
+4. 给方案命名后点击 **保存并启用**。多个方案可从控制台、**我的方案** 或菜单栏右键的 **切换方案** 直接切换。聆听和执行期间仍可编辑，停止后再应用。界面显示的就绪状态只反映本机配置与系统权限，远端兼容性需结合实际服务验证。
+
+使用豆包方舟 Plan 双向流式识别时，选择 **ASR + 视觉 → 语音识别 → WebSocket**，在服务地址粘贴 `https://ark.cn-beijing.volces.com/api/plan/v3` 或 `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async`。AirCue 会自动匹配双向流式接口和固定模型 `bigmodel`，无需查询 `/models`。填入套餐密钥并单独选择视觉模型后即可保存。
+
+### 配置与凭据
+
+- `~/Library/Application Support/AirCue/preferences.json` 保存当前方案和其他已保存方案。旧版本的设置可直接读取。引导模式、历史记录和操作偏好独立于方案。
+- `credentials.json` 位于同一目录，使用本机文件权限保护（目录 `0700`，文件 `0600`），以明文保存。密钥按服务地址复用，相同地址的语音可使用独立密钥。移除方案会保留密钥，点 **清除** 会影响共用该地址的方案。不要将配置目录或签名私钥提交到仓库。
+- 点击 **获取** 会请求对应服务的模型目录。启用实时方案后，应用可提前建立备用连接。请在开始聆听前检查服务地址和屏幕共享范围。
 
 ---
 
 ## 构建、签名、测试与 CLI
 
-> 以下操作均在 `/Users/yuyan/工作/AirCue` 内执行。
+> 在仓库根目录执行。全新项目首次构建时可用 `python3 Scripts/sign-local.py init` 初始化本机签名。已有签名请继续使用原身份。
 
 ```bash
-# 1. 运行离线 Rust 与 Swift 单元测试
-cd /Users/yuyan/工作/AirCue
-Scripts/test-core.sh
+# 1. 测试菜单配置、方案切换、协议和本地模拟接口
+Scripts/test-core.sh --model-config
 
 # 2. 构建并签名 dist/AirCue.app（使用 .env.aircue-signing 本地证书）
 ./build.sh
 codesign --verify --strict --verbose=2 dist/AirCue.app
 
-# 3. 无头查看当前模型、钥匙串与系统权限状态（不输出任何明文密钥）
+# 3. 无头查看当前模型、本机密钥配置状态与系统权限（不输出任何明文密钥）
 dist/AirCue.app/Contents/MacOS/AirCue --status
 
-# 4. 通过标准输入写入指定供应商 API Key 到 com.aircue.mac.connection 钥匙串
+# 4. 通过标准输入将 API Key 保存到本机凭据文件
 printf '%s\n%s\n' "https://dashscope.aliyuncs.com/compatible-mode/v1" "<YOUR_API_KEY>" \
   | dist/AirCue.app/Contents/MacOS/AirCue --configure-stdin
 ```
@@ -74,4 +87,4 @@ printf '%s\n%s\n' "https://dashscope.aliyuncs.com/compatible-mode/v1" "<YOUR_API
 首次运行请前往 **系统设置 → 隐私与安全性** 为 `AirCue` 开启以下权限：
 - **辅助功能（Accessibility）**：读取前景窗口控件并执行键鼠交互。
 - **屏幕与系统音频录制（Screen Recording）**：采集目标窗口画面供视觉模型定位（不录制系统音频）。
-- **麦克风 & 语音识别（Microphone / Speech Recognition）**：开启语音指令与持续聆听。
+- **麦克风** 用于语音输入。选择系统听写时还需要 **语音识别** 权限。

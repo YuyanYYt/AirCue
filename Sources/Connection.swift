@@ -181,6 +181,7 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
     var thinking: ThinkingMode
     var builtIn: Bool
     var realtimeURLOverride: String? = nil
+    var visionWebSocketURL: String? = nil
     var groundingProviderID: String? = nil
     var capabilities: ProviderCapabilities = .defaults(for: .chat)
 
@@ -216,6 +217,7 @@ struct ProviderPreset: Codable, Identifiable, Equatable, Sendable {
         thinking = try c.decodeIfPresent(ThinkingMode.self, forKey: .thinking) ?? .off
         builtIn = try c.decodeIfPresent(Bool.self, forKey: .builtIn) ?? false
         realtimeURLOverride = try c.decodeIfPresent(String.self, forKey: .realtimeURLOverride)
+        visionWebSocketURL = try c.decodeIfPresent(String.self, forKey: .visionWebSocketURL)
         groundingProviderID = try c.decodeIfPresent(String.self, forKey: .groundingProviderID)
         capabilities = try c.decodeIfPresent(ProviderCapabilities.self, forKey: .capabilities)
             ?? .defaults(for: apiProtocol, id: id, baseURL: baseURL, model: model)
@@ -415,6 +417,8 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
 }
 
 struct Preferences: Codable, Equatable, Sendable {
+    var profileName = ""
+    var otherProfiles: [ModelProfile] = []
     var providers: [ProviderPreset] = ProviderPreset.defaults
     var activeProviderID: String = "manual-default"
     var pace: Pace = .balanced
@@ -444,6 +448,7 @@ struct Preferences: Codable, Equatable, Sendable {
     var customSpeechEndpoint: String = ""
     var customSpeechModel: String = ""
     var customSpeechRealtimeURL: String = ""
+    var customTranscriptionModel: String = ""
     /// Universal System 2 (Director Slow Brain) + System 1 (Full-Duplex Fast Operator) task coordination.
     var dualBrainEnabled: Bool = true
     var directorProviderID: String? = nil
@@ -456,7 +461,16 @@ struct Preferences: Codable, Equatable, Sendable {
     }
 
     var effectiveCustomSpeechModel: String {
-        customSpeechModel.trimmed
+        usesArkPlanASR ? ArkSpeech.modelName : customSpeechModel.trimmed
+    }
+
+    /// The Plan ASR socket uses a fixed binary protocol and a fixed model.
+    /// Match the credential origin as well as the socket before selecting it.
+    var usesArkPlanASR: Bool {
+        guard !usesWebRTCVoiceSession, recognition == .custom, customSpeechProtocol == .realtimeWS,
+              (try? Endpoint.normalize(effectiveCustomSpeechEndpoint)) == ArkSpeech.planURL else { return false }
+        let socket = customSpeechRealtimeURL.trimmed
+        return socket == ArkSpeech.endpoint || (socket.isEmpty && customTranscriptionModel.trimmed.isEmpty)
     }
 
     var usesCustomWebRTCSpeech: Bool {
@@ -484,7 +498,7 @@ struct Preferences: Codable, Equatable, Sendable {
         if useWebRTCSpeechChannel && !speechModel.trimmed.isEmpty {
             return speechModel.trimmed
         }
-        if DiscoveredModel.isRealtimeVision(model) {
+        if apiProtocol == .webrtc || DiscoveredModel.isRealtimeVision(model) {
             return model
         }
         return speechModel.trimmed
@@ -500,9 +514,8 @@ struct Preferences: Codable, Equatable, Sendable {
 
     var effectiveOutputMode: ActionOutputMode {
         if apiProtocol.isRealtimeProtocol {
-            if let gp = activeGroundingProvider,
-               !effectiveGroundingModel.isEmpty,
-               !DiscoveredModel.isRealtimeVision(effectiveGroundingModel) {
+            if !effectiveGroundingModel.isEmpty, !DiscoveredModel.isRealtimeVision(effectiveGroundingModel) {
+                let gp = activeGroundingProvider ?? activeProvider
                 return (gp.useToolCalls && gp.capabilities.supportsToolCalls) ? .toolCall : .jsonObject
             }
             return .toolCall
@@ -591,7 +604,6 @@ struct Preferences: Codable, Equatable, Sendable {
             let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
                 lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
             preset.apiProtocol = prefersChat ? .chat : .responses
-            preset.useToolCalls = true
         }
         if let thinking { preset.thinking = thinking }
         copy.activeProvider = preset
@@ -636,7 +648,7 @@ struct Preferences: Codable, Equatable, Sendable {
             (activeGroundingProvider ?? activeProvider, effectiveGroundingModel),
             (activeGroundingProvider ?? activeProvider, activeGroundingProvider?.fallbackModel.trimmed ?? ""),
             (activeProvider, activeProvider.fallbackModel.trimmed),
-            (activeProvider, activeProvider.model.trimmed)
+            (activeProvider, apiProtocol.isRealtimeProtocol ? "" : activeProvider.model.trimmed)
         ]
         for (basePreset, candidateModel) in candidates {
             let m = candidateModel.trimmed
@@ -681,6 +693,9 @@ struct Preferences: Codable, Equatable, Sendable {
                     p.providers[i].realtimeURLOverride = try Endpoint.validateRealtimeOverride(rawOverride)
                 }
             }
+            if let url = p.providers[i].visionWebSocketURL?.trimmed {
+                p.providers[i].visionWebSocketURL = url.isEmpty ? nil : try Endpoint.validateRealtimeOverride(url)
+            }
             guard p.providers[i].model.count <= 180, p.providers[i].fallbackModel.count <= 180,
                   p.providers[i].model == p.providers[i].model.redacted,
                   p.providers[i].fallbackModel == p.providers[i].fallbackModel.redacted else {
@@ -718,6 +733,10 @@ struct Preferences: Codable, Equatable, Sendable {
         if !p.customSpeechRealtimeURL.isEmpty {
             p.customSpeechRealtimeURL = try Endpoint.validateRealtimeOverride(p.customSpeechRealtimeURL)
         }
+        p.customTranscriptionModel = p.customTranscriptionModel.trimmed
+        if !p.customTranscriptionModel.isEmpty {
+            _ = try Endpoint.validateModelName(p.customTranscriptionModel)
+        }
         p.directorModel = p.directorModel.trimmed
         guard p.directorModel.count <= 180, p.directorModel == p.directorModel.redacted else {
             throw DiveError("请检查决策大脑模型名称格式，避免填入密钥。")
@@ -744,6 +763,9 @@ extension Preferences {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = Preferences()
+        profileName = try c.decodeIfPresent(String.self, forKey: .profileName) ?? ""
+        otherProfiles = try c.decodeIfPresent([ModelProfile].self, forKey: .otherProfiles) ?? []
+        customTranscriptionModel = try c.decodeIfPresent(String.self, forKey: .customTranscriptionModel) ?? ""
         providers = try c.decodeIfPresent([ProviderPreset].self, forKey: .providers) ?? defaults.providers
         activeProviderID = try c.decodeIfPresent(String.self, forKey: .activeProviderID) ?? defaults.activeProviderID
         pace = try c.decodeIfPresent(Pace.self, forKey: .pace) ?? defaults.pace
@@ -781,7 +803,9 @@ enum Endpoint {
     static func isLocalHost(_ host: String) -> Bool {
         let h = host.lowercased()
         if ["localhost", "127.0.0.1", "[::1]", "::1"].contains(h) { return true }
-        let parts = h.split(separator: ".").compactMap { Int($0) }
+        let labels = h.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count == 4, labels.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }) else { return false }
+        let parts = labels.compactMap { Int($0) }
         guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
         return parts[0] == 10 || (parts[0] == 172 && (16...31).contains(parts[1])) || (parts[0] == 192 && parts[1] == 168)
     }
@@ -835,7 +859,7 @@ enum Endpoint {
     static func validateModelName(_ model: String) throws -> String {
         let cleanModel = model.trimmed
         guard !cleanModel.isEmpty, cleanModel.count <= 180,
-              !cleanModel.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "?" || $0 == "&" || $0 == "#" }),
+              !cleanModel.contains(where: { $0.isWhitespace || $0 == "?" || $0 == "&" || $0 == "#" }),
               cleanModel == cleanModel.redacted else {
             throw DiveError("实时模型名称无效。")
         }
@@ -868,10 +892,8 @@ enum Endpoint {
             guard var comps = URLComponents(string: valid) else { throw DiveError("实时流服务地址无效。") }
             if comps.scheme == "https" { comps.scheme = "wss" }
             else if comps.scheme == "http" { comps.scheme = "ws" }
-            var query = comps.queryItems ?? []
-            if !query.contains(where: { $0.name == "model" }) {
-                query.append(URLQueryItem(name: "model", value: cleanModel))
-            }
+            var query = (comps.queryItems ?? []).filter { $0.name != "model" }
+            query.append(URLQueryItem(name: "model", value: cleanModel))
             comps.queryItems = query
             guard let url = comps.url else { throw DiveError("实时流服务地址无效。") }
             return url
@@ -903,10 +925,8 @@ enum Endpoint {
             guard var comps = URLComponents(string: valid) else { throw DiveError("WebRTC 信令服务地址无效。") }
             if comps.scheme == "wss" { comps.scheme = "https" }
             else if comps.scheme == "ws" { comps.scheme = "http" }
-            var query = comps.queryItems ?? []
-            if !query.contains(where: { $0.name == "model" }) {
-                query.append(URLQueryItem(name: "model", value: cleanModel))
-            }
+            var query = (comps.queryItems ?? []).filter { $0.name != "model" }
+            query.append(URLQueryItem(name: "model", value: cleanModel))
             comps.queryItems = query
             guard let url = comps.url else { throw DiveError("WebRTC 信令服务地址无效。") }
             return url
@@ -1077,8 +1097,11 @@ enum Vault {
     static func configured(_ endpoint: String) -> Bool {
         let clean = endpoint.trimmed
         guard !clean.isEmpty else { return false }
-        if Endpoint.isLocal(clean) { return true }
-        guard let normalized = try? Endpoint.normalize(clean) else { return false }
+        return Endpoint.isLocal(clean) || hasSavedKey(clean)
+    }
+
+    static func hasSavedKey(_ endpoint: String) -> Bool {
+        guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
         let candidates = candidateKeys(for: normalized)
         return lock.withLock {
             let map = loadLocked()
@@ -1099,9 +1122,6 @@ enum Vault {
         try lock.withLock {
             var map = loadLocked()
             map[speechSlotKey(for: normalized)] = trimmed
-            if map[normalized] == nil {
-                map[normalized] = trimmed
-            }
             try saveLocked(map)
         }
     }
@@ -1110,7 +1130,7 @@ enum Vault {
         guard let normalized = try? Endpoint.normalize(endpoint) else { return }
         lock.withLock {
             var map = loadLocked()
-            map.removeValue(forKey: speechSlotKey(for: normalized))
+            for key in candidateKeys(for: normalized) { map.removeValue(forKey: speechSlotKey(for: key)) }
             try? saveLocked(map)
         }
     }
@@ -1118,8 +1138,8 @@ enum Vault {
     static func hasDedicatedSpeechKey(_ endpoint: String) -> Bool {
         guard let normalized = try? Endpoint.normalize(endpoint) else { return false }
         return lock.withLock {
-            guard let v = loadLocked()[speechSlotKey(for: normalized)] else { return false }
-            return !v.isEmpty
+            let map = loadLocked()
+            return candidateKeys(for: normalized).contains { !(map[speechSlotKey(for: $0)] ?? "").isEmpty }
         }
     }
 
@@ -2823,6 +2843,10 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
 
     func resetSession() async {
         await realtime.resetSession()
+    }
+
+    func discardConnections() async {
+        await realtime.resetSession(discardStandby: true)
     }
 
     func cancelActiveTurn() async {
