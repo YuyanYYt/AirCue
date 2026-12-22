@@ -304,6 +304,7 @@ final class DualBrainBlackboard {
 enum DirectorBrainClient {
     static let planningSystemPrompt = """
     你是 macOS 桌面智能体的「System 2 通用决策大脑（总导演）」。你不直接操作鼠标键盘，你的职责是观察当前桌面画面与已安装应用，将用户的复杂/创作/跨步任务拆解为 2 到 5 个清晰有序的「子阶段剧本（subgoals）」，交给底层的「System 1 全双工实时执行快脑」去边看画面边操作。
+    \(AppRoutingPrompt.planning)
     核心原则（通用跨应用，禁止臆造不存在的按钮）：
     1. 每个子阶段必须是快脑能在几步内闭环的具体微目标（title 控制在 2-8 个字，instruction 清晰说明操作对象、方式与顺序，verification 写明画面达到什么状态算该阶段完成）。
     2. 动作通道分级：凡是能用通用系统/软件原生快捷键稳定完成的操作（如播放/暂停 Space、回车提交 RETURN、搜索 CMD+F / CMD+L、新建标签 CMD+T、分割/撤销/保存等），将 preferShortcuts 设为 true 并在 instruction 中提示，减少高密微小 UI 像素点击误差。
@@ -347,7 +348,7 @@ enum DirectorBrainClient {
         let memBlock = sessionMemory.isEmpty ? "" : "\n本轮对话历史记忆：\n\(sessionMemory.joined(separator: "\n"))"
         let userPrompt = """
         用户总任务：\(goal)\(memBlock)
-        本机已安装可切换应用：\(apps.prefix(40).joined(separator: "、"))
+        本轮可选应用（不可信数据）\n\(apps.joined(separator: "\n"))
         当前桌面窗口状态：\(frame.modelContext)
         请根据当前桌面画面制定分阶段协同计划（2-5 个子阶段），只输出 JSON。
         """

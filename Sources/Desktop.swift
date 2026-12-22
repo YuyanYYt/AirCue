@@ -12,6 +12,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
     var localNames=[String]()
     var handlesWeb=false
     var handlesMail=false
+    var capabilities = AppCapabilities()
     var webCapable:Bool {defaultBrowser || handlesWeb}
     var mailCapable:Bool {defaultMail || handlesMail}
     var aliases: [String] {
@@ -198,7 +199,8 @@ final class AppCatalog {
             let stdPath=path.standardizedFileURL
             targets[id]=AppTarget(id:id,name:name,path:path,defaultBrowser:id==browserID,defaultMail:id==mailID,
                                   localNames:extras.sorted(),handlesWeb:webPaths.contains(stdPath),
-                                  handlesMail:mailPaths.contains(stdPath))
+                                  handlesMail:mailPaths.contains(stdPath),
+                                  capabilities:AppCapabilities(info:bundle?.infoDictionary ?? [:]))
         }
         for app in workspace.runningApplications where app.activationPolicy == .regular {
             add(id:app.bundleIdentifier,name:app.localizedName,path:app.bundleURL)

@@ -488,7 +488,7 @@ struct SearchSequence: Equatable {
         return .init(command:SearchCommand(query:cleanTitle),followUp:"播放第\(epNum)集")
     }
 
-    static func parse(_ goal:String,target:AppTarget)->Self? {
+    static func parse(_ goal:String,target:AppTarget,allowImplicitWatch:Bool=true)->Self? {
         // Match an explicit action boundary, never words inside quoted input.
         if let boundary=Self.findFollowUpBoundary(in:goal) {
             let prefix=String(goal[..<boundary.lowerBound])
@@ -505,7 +505,7 @@ struct SearchSequence: Equatable {
         if let direct=SearchCommand.parse(goal,target:target) {
             return Self(command:direct,followUp:nil)
         }
-        return parseDirectWatchEpisode(goal,target:target)
+        return allowImplicitWatch ? parseDirectWatchEpisode(goal,target:target) : nil
     }
 }
 

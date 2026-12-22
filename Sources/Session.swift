@@ -186,6 +186,7 @@ final class Session: ObservableObject {
     private var permissionTimer:Timer?
     private var practice=Practice()
     private var selectedWhileActive=false
+    private var runInventory: AppInventory?
     private var strictForRun=false
     private var oneShotGuideForRun=false
     private var currentTarget:AppTarget?
@@ -1186,7 +1187,8 @@ final class Session: ObservableObject {
         }
         let reply=phase == .finished(.question)
         let phrases=speechCommands.accept(input,apps:apps,expectReply:reply,
-                                          hasContext:voiceWork || steering.hasContext())
+                                          hasContext:voiceWork || steering.hasContext(),
+                                          allowVisualIntent: !voiceWork && !literal && configured)
         if phrases.isEmpty {
             let hold=speechCommands.pending != nil
             // Never allow free-form non-instructional chat or background video dialogue
@@ -1404,6 +1406,7 @@ final class Session: ObservableObject {
         taskStart = .init()
         let name=simulation ? "练习会话" : (target?.name ?? "桌面")
         currentTarget=target
+        let userSelectedApp = selectedWhileActive
         selectedWhileActive=false
         currentApp=name
         activeGoal=goal
@@ -1428,6 +1431,13 @@ final class Session: ObservableObject {
         strictForRun=prefs.strict
         let runGuide = !simulation && (prefs.guideMode || oneShotGuideForRun)
         oneShotGuideForRun=false
+        // Freeze the eligible destinations for this attempt, before any model output.
+        if !simulation, !runGuide, !strictForRun, !userSelectedApp, browserPlan == nil,
+           !BrowserTask.requestedWebsite(goal), AppTarget.requestedStart(goal, apps: apps) == nil {
+            runInventory = AppInventory(apps, running: runningIDs)
+        } else {
+            runInventory = nil
+        }
         phase = .opening
         syncEscapeStop()
         recordingRun=nil
@@ -2122,6 +2132,9 @@ extension Session {
 
         capsuleIntentTag = "决策规划"
         phase = .thinking
+        let directorApps = runInventory ?? AppInventory(
+            apps.filter { $0.id == activeApp?.id || $0.mentioned(in: goal) }, running: runningIDs
+        )
         let plan: DirectorPlan
         do {
             let httpClient = (client as? ModelClient) ?? ModelClient()
@@ -2130,7 +2143,7 @@ extension Session {
                 provider: directorProvider,
                 goal: goal,
                 frame: initialFrame,
-                apps: catalog.names,
+                apps: directorApps.plannerLines,
                 sessionMemory: workingMemory.contextLines(currentGoal: goal)
             )
         } catch is CancellationError {
@@ -2170,10 +2183,14 @@ extension Session {
             let subClose = subShortcut == nil ? CloseCommand.parse(subgoal.instruction, apps: apps, current: currentTarget ?? activeApp) : nil
             var shortcutApp: AppTarget?
             if case let .spotlightOpen(name) = subShortcut {
-                shortcutApp = try? catalog.resolve(name)
+                shortcutApp = try directorApps.resolve(name, in: catalog.all)
             }
             let resolvedApp = shortcutApp ?? subClose?.target ?? initialApp(subgoal.instruction, from: currentTarget ?? activeApp)
             if let resolvedApp {
+                // A generated stage is not a fresh user authorization.
+                if resolvedApp.id != currentTarget?.id {
+                    _ = try directorApps.resolve(resolvedApp.name, in: catalog.all)
+                }
                 activeApp = resolvedApp
                 currentTarget = resolvedApp
                 currentApp = resolvedApp.name
@@ -2284,6 +2301,7 @@ extension Session {
         var scopeMisses=0
         let guide = guideForRun || prefs.guideMode
         let browserTask=(!practiceMode && !strictForRun && !guide && linkArea==nil) ? (browserPlan ?? target.flatMap{BrowserTask.parse(goal,in:$0)}):nil
+        let inventory = linkArea == nil && browserTask == nil ? runInventory : nil
         var actionGoal = practiceMode ? goal : SpokenEdit.stripLeadingCorrectionPreamble(goal)
         var nextClick:String?
         var simpleSearch:SearchCommand?
@@ -2399,7 +2417,7 @@ extension Session {
             if browserTask.search==nil {return "已打开「\(name)」网页。"}
         }
         if !practiceMode,!strictForRun,!guide,linkArea==nil,let target,
-           let sequence=browserTask?.search ?? SearchSequence.parse(goal,target:target) {
+           let sequence=browserTask?.search ?? SearchSequence.parse(goal,target:target,allowImplicitWatch:inventory == nil) {
             let search=sequence.command
             nextClick=sequence.followUp
             if episode == nil, !practiceMode, !strictForRun, !guide, linkArea == nil,
@@ -2598,7 +2616,10 @@ extension Session {
                     }
                 }
             }
-            let names=practiceMode ? ["练习会话"] : apps.filter{$0.id == frame.bundle || $0.mentioned(in:goal)}.map(\.name)
+            let offeredApps = inventory ?? AppInventory(
+                practiceMode ? [] : apps.filter { $0.id == frame.bundle || $0.mentioned(in: activeGoal) },
+                running: runningIDs
+            )
             if ordinal && !ordinalHint {
                 ordinalHint=true
                 history.append("这里的第几项指画面中内容区按视觉顺序排列的结果。控件编号不是排序。排除窗口按钮、导航、工具栏、分类和广告。请在结果卡片的标题或图片内部用 click 给出坐标。不能确定请 ask。")
@@ -2656,7 +2677,7 @@ extension Session {
                     frame: planningFrame,
                     previousImage: practiceMode ? nil : previousStepJPEG,
                     history: reflectionHistory,
-                    apps: names
+                    apps: practiceMode ? ["练习会话"] : offeredApps.plannerLines
                 ) { [weak self] event in
                     guard let self, self.attempt == id else { return }
                     switch event {
@@ -3129,7 +3150,7 @@ extension Session {
             var destination:AppTarget?
             if a.kind == .activate {
                 guard !practiceMode,let name=a.app else {throw DiveError("演练时不能打开真实应用。")}
-                destination=try catalog.resolve(name)
+                destination = try offeredApps.resolve(name, in: catalog.all)
                 if destination?.id==frame.bundle {
                     guard rejected<2 else {throw DiveError("已经在当前应用中，请指定要操作的内容。")}
                     rejected+=1

@@ -76,14 +76,18 @@ struct SpeechCommands {
         return openQuote(held) || Self.dictationLeads.contains(where:held.hasSuffix)
     }
     private static let ambientMarkers = ["大家","各位","观众","小伙伴","看过了","欢迎来到","本期视频","点赞关注","一键三连","我跟你说","跟你讲","作词","作曲","编曲","歌词"]
-    /// Recognizes free-form user conversation, questions, math queries, or remarks spoken to the capsule
-    /// while strictly rejecting background song lyrics, TV dialogue, and ambient noise.
-    static func isConversationalSpeech(_ raw: String) -> Bool {
+    // An idle operator can disambiguate a complete utterance against the current
+    // screen. Never use an unfamiliar verb as grounds for silently discarding it.
+    private static func canInterpretVisually(_ raw: String) -> Bool {
         let trimmed = raw.trimmed
         guard !trimmed.isEmpty, trimmed.count <= 400, trimmed == trimmed.redacted else { return false }
         guard !ambientMarkers.contains(where: trimmed.contains) else { return false }
         let norm = TranscriptCursor.normalized(trimmed)
-        guard norm.count >= 2, !fillers.contains(norm) else { return false }
+        return norm.count >= 2 && !fillers.contains(norm)
+    }
+    static func isConversationalSpeech(_ raw: String) -> Bool {
+        let trimmed = raw.trimmed
+        guard canInterpretVisually(trimmed) else { return false }
         let chatMarkers = [
             "？", "?", "吗", "呢", "多少", "什么", "怎么", "为什么", "哪", "谁",
             "你好", "您好", "嗨", "在吗", "你是", "你能", "你会", "能做", "可以帮",
@@ -244,8 +248,13 @@ struct SpeechCommands {
         return nil
     }
     mutating func accept(_ text:String,apps:[AppTarget],now:Date=Date(),expectReply:Bool=false,
-                         hasContext:Bool=false)->[String] {
+                         hasContext:Bool=false, allowVisualIntent:Bool=false)->[String] {
         guard text.count<=4000 else {return []}
+        func isCandidate(_ utterance: String, context: Bool = false) -> Bool {
+            (allowVisualIntent && Self.canInterpretVisually(utterance)) ||
+                Self.isInstruction(utterance, hasContext: context) ||
+                AppTarget.requestedStart(utterance, apps: apps) != nil
+        }
         let prefix=held(at:now)
         let dictating=protectsDictation(at:now)
         var s=dictating || openQuote(text) ? text.trimmed : text.trimmingCharacters(in:trim)
@@ -269,8 +278,7 @@ struct SpeechCommands {
             } else {
                 let phrase=TranscriptCursor.normalized(s)
                 if !contextual,["取消","取消前面","算了","不用了","不要","别","不对","先不弄了","不搜了","不用搜了"].contains(phrase) {return []}
-                if preface(prefix),!expectReply,!contextual,!preface(s),!Self.isInstruction(s),
-                   AppTarget.requestedStart(s,apps:apps)==nil {return []}
+                if preface(prefix),!expectReply,!contextual,!preface(s),!isCandidate(s) {return []}
                 let restart=contextual && ["不对","不是","说错","重新","改成","换成","不要","别","先别","字旁","偏旁","部首","同音","写成","打成"].contains(where:s.contains) ||
                     AppTarget.launchText(s).explicit ||
                     ["重新","改成","取消前面","算了","不用了","不要","别","不对","换成","还是"].contains(where:s.hasPrefix) ||
@@ -294,13 +302,12 @@ struct SpeechCommands {
             }
         }
         if !expectReply && !contextual && prefix == nil && !preface(s) &&
-            AppTarget.requestedStart(s,apps:apps)==nil && !Self.isInstruction(s,hasContext:hasContext) {return []}
+            !isCandidate(s, context: hasContext) {return []}
         var result=[String]()
         if let app=AppTarget.requestedStart(s,apps:apps),let (launch,rest)=splitLaunch(s,app:app) {
             result.append(launch)
             s=rest
-            if !s.isEmpty,!unfinished(s),!Self.isInstruction(s,hasContext:true),
-               !Self.isClarification(s),AppTarget.requestedStart(s,apps:apps)==nil {return result}
+            if !s.isEmpty,!unfinished(s),!isCandidate(s, context: true),!Self.isClarification(s) {return result}
         }
         guard !s.isEmpty else {return result}
         if unfinished(s) {

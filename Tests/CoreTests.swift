@@ -41,6 +41,12 @@ actor Stub:ActionPlanner {
             try await SkydiveParityTests.runModelConfiguration(base: base)
             return
         }
+        if CommandLine.arguments.contains("--app-routing") {
+            try AppRoutingTests.run()
+            try SpeechCommandsTests.run()
+            try WebScopeTests.run()
+            return
+        }
         defer { try? FileManager.default.removeItem(at: base) }
         let dir=try LocalFiles(directory:base)
         var p=Preferences()
@@ -195,6 +201,7 @@ actor Stub:ActionPlanner {
             try check(AppTarget.requestedStart(g,apps:[music])==music && music.onlyLaunch(g),"local launch \(g)")
         }
         try check(!music.onlyLaunch("打开音乐然后搜索歌曲"),"preserve goal")
+        try AppRoutingTests.run()
         try SpeechCommandsTests.run()
         try WebScopeTests.run()
         try await PageInputTests.run()
