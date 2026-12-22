@@ -127,7 +127,8 @@ struct SpeechCommands {
         "发送给","我想看","我要看","我需要看","帮我看","给我看","替我看","想看","要看",
         "我要播放","我想播放","点播","帮我搜","我想搜","我要搜",
         "帮我将","帮我把","请将","请把","替我将","替我把","给我将","给我把","将","把",
-        "拖动","拖到","移动到","移到","放到"
+        "拖动","拖到","移动到","移到","放到",
+        "我想在","我要在","我需要在","帮我在","请你在","请在","在","通过","用"
     ]
     private static let baPredicateMarkers = [
         "拖","移","动到","放","扔","丢","拉","拽","拿","取","存","保","发","送","复","拷","粘","贴",
@@ -337,10 +338,20 @@ struct SpeechCommands {
         while let word=["然后","现在","接着","接下来","再"].first(where:beginning.hasPrefix) {
             beginning=beginning.dropFirst(word.count).drop(while:{$0.isWhitespace || "，,".contains($0)})
         }
-        if ["帮我","给我","替我","麻烦","请你","请帮","请给","请看","你帮我","能不能"].contains(where:beginning.hasPrefix) {return true}
+        // Strip courtesy prefixes rather than blindly returning true: commercial slogans or video
+        // audio like "请你安心" / "给你安心" must NOT pass unless an actual UI action follows!
+        let courtesyLeads=["请你帮我","请帮我","麻烦帮我","你帮我","能不能帮我","麻烦你","请你","帮我","给我","替我","麻烦","请帮","请给","能不能","能否","请"]
+        while let polite=courtesyLeads.first(where:beginning.hasPrefix) {
+            beginning=beginning.dropFirst(polite.count).drop(while:{$0.isWhitespace || "，,".contains($0)})
+        }
+        guard !beginning.isEmpty else {return false}
+        if ["我想在","我要在","我需要在"].contains(String(beginning)) {return true}
         if beginning.hasPrefix("给") {
             let object=beginning.dropFirst()
-            return !object.isEmpty && !["了","过","出","到"].contains(where:object.hasPrefix)
+            let recipientActions=["发","回","写","打","传","转","寄","送","分享","留言","私信","看","播","点","搜","开","关","设","加","删","读","念"]
+            return !object.isEmpty
+                && !["了","过","出","到"].contains(where:object.hasPrefix)
+                && recipientActions.contains(where:object.contains)
         }
         if beginning.hasPrefix("继续") {
             beginning=beginning.dropFirst(2).drop(while:{$0.isWhitespace || "，,".contains($0)})

@@ -1841,5 +1841,23 @@ private extension SkydiveParityTests {
                   cleanMem.keyEntities.contains("交付产物 2") &&
                   finderCtx.contains("意图:将「交付产物」拖入「交付产物 2」文件夹"),
                   "WorkingMemory extracts entities & step thought so pronoun follow-up ('把它拖出来吧') resolves target accurately")
+
+        // 12. Ad Slogan Rejection ("请你安心" / "给你安心") & Prepositional "我想在" Split-Clause Holding
+        try check(!SpeechCommands.isInstruction("请你安心") &&
+                  !SpeechCommands.isInstruction("干爽不漏，给你安心") &&
+                  !SpeechCommands.isInstruction("给你带来快乐"),
+                  "Courtesy prefixes without UI action verbs ('请你安心' / '给你安心') are rejected as ambient ad audio")
+        try check(SpeechCommands.isInstruction("请你帮我暂停吧") &&
+                  SpeechCommands.isInstruction("帮我打开优酷") &&
+                  SpeechCommands.isInstruction("给小林发消息") &&
+                  SpeechCommands.isInstruction("请看这里"),
+                  "Genuine polite commands and recipient messages remain valid instructions")
+        var biliSpeech = SpeechCommands()
+        let biliLead = biliSpeech.accept("我想在", apps: [chromeBrowser])
+        try check(biliLead.isEmpty && biliSpeech.pending != nil && biliSpeech.holdsIncompleteVerbStub,
+                  "SpeechCommands holds unfinished prepositional stub '我想在' instead of firing a 2.5s ghost run")
+        let biliFull = biliSpeech.accept("哔哩哔哩上看名侦探柯南", apps: [chromeBrowser])
+        try check(biliFull == ["我想在哔哩哔哩上看名侦探柯南"],
+                  "SpeechCommands merges '我想在' + '哔哩哔哩上看名侦探柯南' into one complete request: got \(biliFull)")
     }
 }

@@ -1169,7 +1169,9 @@ final class Session: ObservableObject {
                                           hasContext:voiceWork || steering.hasContext())
         if phrases.isEmpty {
             let hold=speechCommands.pending != nil
-            if !hold, SpeechCommands.isConversationalSpeech(input) {
+            // Never allow free-form non-instructional chat or background video dialogue
+            // to interrupt an active run or wipe queued `backlog` commands (`!voiceWork`).
+            if !hold, !voiceWork, SpeechCommands.isConversationalSpeech(input) {
                 let chatText = SpokenPrefix.clean(input.trimmed)
                 let effective = chatText.isEmpty ? input.trimmed : chatText
                 lastUserUtterance = effective
@@ -2248,6 +2250,9 @@ extension Session {
         var policy=ProgressGuard()
         var history = !practiceMode && linkArea==nil
             ? workingMemory.mergedHistory(with: steering.context(for:target?.id ?? ""), currentGoal: goal):[]
+        if !practiceMode, linkArea == nil, let nextQueued = backlog.first {
+            history.append("【队列交棒加速】用户后续指令「\(String(nextQueued.redacted.compact.prefix(64)))」已在队列等待接棒！当前步骤一旦已进入目标应用/详情播放页或已提交搜索出现结果，请立即返回 done 交棒给下一步，严禁为等待贴片广告或视频缓冲发送多余的 wait！")
+        }
         var latestInput=""
         var latestSubmission:String?
         var attemptedSearches=Set<String>()
@@ -2437,33 +2442,39 @@ extension Session {
         var escalationModelName=directorEscalationModel ?? config.effectiveGroundingModel
         if !practiceMode && !preferFastOperator && config.apiProtocol.isRealtimeProtocol && !escalationModelName.isEmpty &&
             !DiscoveredModel.isRealtimeVision(escalationModelName) {
-            // Keep WebRTC 1:1 active for live duplex audio/video & mid-speech streaming,
-            // while delegating visual coordinate grounding & reasoning to the configured multimodal brain
-            // (same-provider e.g. qwen3.5-omni-plus or cross-provider e.g. gpt-6-luna / gpt-6.2-sol / doubao-seed-2.1-pro).
             let crossFallback=config.activeGroundingProvider?.fallbackModel.trimmed ?? ""
-            let primaryVision: String
-            // Result-first routing: for deeply nested episode-selection tasks on Bailian,
-            // route visual planning directly to flagship qwen4-max while keeping WebRTC active for live duplex voice;
-            // for all other tasks, start fast on primaryVision (e.g. qwen3.5-omni-plus) and escalate to qwen4-max on first friction.
-            if episode != nil,
-               config.activeGroundingProvider == nil,
-               config.activeEndpoint.lowercased().contains("aliyuncs.com") {
-                primaryVision = "qwen4-max"
-            } else {
-                primaryVision = escalationModelName
+            let primaryHasRealtimeVision = DiscoveredModel.isRealtimeVision(config.model)
+            let needsImmediateHeavyGrounding = config.activeGroundingProvider != nil
+                || !primaryHasRealtimeVision
+                || episode != nil
+                || directorEscalationModel != nil
+            if needsImmediateHeavyGrounding {
+                // Cross-provider setup, audio-only realtime primary, or deep multi-tab episode grid selection:
+                // route visual planning directly to the grounding/flagship model (e.g. qwen4-max / cross-provider VLM).
+                let primaryVision: String
+                if episode != nil,
+                   config.activeGroundingProvider == nil,
+                   config.activeEndpoint.lowercased().contains("aliyuncs.com") {
+                    primaryVision = "qwen4-max"
+                } else {
+                    primaryVision = escalationModelName
+                }
+                config=config.groundingPreferences(overrideModel:primaryVision,thinking:.off)
+                if config.activeEndpoint.lowercased().contains("aliyuncs.com"),
+                   primaryVision.lowercased() != "qwen4-max" {
+                    escalationModelName="qwen4-max"
+                } else if primaryVision.lowercased() != "qwen4-max",
+                          !crossFallback.isEmpty,
+                          crossFallback.lowercased() != primaryVision.lowercased(),
+                          !DiscoveredModel.isRealtimeVision(crossFallback) {
+                    escalationModelName=crossFallback
+                } else {
+                    escalationModelName=""
+                }
             }
-            config=config.groundingPreferences(overrideModel:primaryVision,thinking:.off)
-            if config.activeEndpoint.lowercased().contains("aliyuncs.com"),
-               primaryVision.lowercased() != "qwen4-max" {
-                escalationModelName="qwen4-max"
-            } else if primaryVision.lowercased() != "qwen4-max",
-                      !crossFallback.isEmpty,
-                      crossFallback.lowercased() != primaryVision.lowercased(),
-                      !DiscoveredModel.isRealtimeVision(crossFallback) {
-                escalationModelName=crossFallback
-            } else {
-                escalationModelName=""
-            }
+            // Otherwise (`config.activeGroundingProvider == nil && primaryHasRealtimeVision && episode == nil`):
+            // Stay on the pre-warmed persistent Realtime multimodal stream (e.g. qwen3.5-omni-plus-realtime, ~1s/step)
+            // for fast, zero-stutter execution, keeping `escalationModelName` (e.g. qwen4-max) armed to take over on first friction!
         } else if !practiceMode && config.apiProtocol.isRealtimeProtocol {
             let crossFallback = config.activeGroundingProvider?.fallbackModel.trimmed ?? ""
             if !crossFallback.isEmpty && !DiscoveredModel.isRealtimeVision(crossFallback) {
@@ -2549,7 +2560,7 @@ extension Session {
                     if !escalated && (policy.ineffective >= escalateThreshold || (!practiceMode && rejected >= 1)) {
                         let crossResolved: Provider? = practiceMode ? nil : (
                             prefs.directorPreferences().flatMap { $0.model == fallbackName ? (try? resolve($0)) : nil }
-                            ?? (try? resolve(currentProv.preferences.groundingPreferences(overrideModel: fallbackName, thinking: nil)))
+                            ?? (try? resolve(currentProv.preferences.groundingPreferences(overrideModel: fallbackName, thinking: .off)))
                         )
                         let l2Prefs=currentProv.preferences.withModelOverride(fallbackName,thinking:practiceMode ? .off : nil)
                         if let l2 = crossResolved ?? (try? Provider(l2Prefs,token:currentProv.token)) {
@@ -2788,6 +2799,8 @@ extension Session {
             }
             let doneSummaryAdmitsIncomplete: Bool = {
                 guard a.kind == .done, !practiceMode, confirmBeforeFollowUp == nil, !searchSubmitted else { return false }
+                let externalRestrictions = ["版权", "地区限制", "地区版权", "仅限", "VIP", "会员", "付费", "登录", "下架", "无结果", "未找到相关", "没有相关"]
+                if externalRestrictions.contains(where: a.desc.contains) { return false }
                 let markers = ["无法", "未能", "未进入", "没有进入", "尚未", "还未", "还没", "未找到第", "没找到第", "找不到第", "需先", "需要先", "请先", "不在播放页", "不在详情页", "未能定位"]
                 return markers.contains(where: a.desc.contains)
             }()
@@ -3325,7 +3338,33 @@ extension Session {
             var dispatchStart=Timeline.Anchor()
             var feedback=""
             if a.kind == .wait {
-                try await Task.sleep(for:.milliseconds(max(80,a.ms ?? 300)))
+                if practiceMode {
+                    try await Task.sleep(for:.milliseconds(max(80,a.ms ?? 300)))
+                } else {
+                    // Adaptive early-wake polling: cap wait at 1200ms and wake immediately once page/window settles
+                    // instead of freezing dead for 3000ms after the page has already finished loading.
+                    let budgetMs = min(max(120, a.ms ?? 350), 1200)
+                    var elapsedMs = 0
+                    var sawChange = false
+                    var lastSample = frame.picture.sample
+                    while elapsedMs < budgetMs {
+                        let slice = min(280, budgetMs - elapsedMs)
+                        try await Task.sleep(for: .milliseconds(slice))
+                        elapsedMs += slice
+                        try guardCurrent(id)
+                        if elapsedMs < budgetMs, let probe = try? await observe(pid, id: id) {
+                            let diffFromInitial = Core.change(frame.picture.sample, probe.picture.sample)
+                            let diffFromLast = Core.change(lastSample, probe.picture.sample)
+                            lastSample = probe.picture.sample
+                            if probe.ax.windowTitle != frame.ax.windowTitle || diffFromInitial >= 0.035 {
+                                sawChange = true
+                            }
+                            if sawChange && diffFromLast < 0.025 && probe.hasStructure {
+                                break
+                            }
+                        }
+                    }
+                }
                 feedback="已等待"
             } else if a.kind == .inspect {
                 feedback=hit.map{"\($0.role) \($0.label)"} ?? "未找到可访问控件"
@@ -3440,7 +3479,11 @@ extension Session {
             if sending {latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"}
             let previous=frame
             if !practiceMode && a.effect {
-                previousStepJPEG = previous.picture.jpeg
+                if [.click, .clickElement, .scroll, .drag].contains(a.kind) {
+                    previousStepJPEG = previous.picture.jpeg
+                } else {
+                    previousStepJPEG = nil
+                }
             }
             let verifyStart=Timeline.Anchor()
             phase = .observing
