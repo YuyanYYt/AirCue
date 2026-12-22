@@ -798,6 +798,21 @@ struct InputExecutor {
     /// A click-through indicator has just been ordered out. WindowServer and
     /// the target's AX bridge can disagree for a frame. Re-read only, before
     /// any AX action or mouse event, with the same recipient and target.
+    /// Universal stability predicate for lazily hydrated hover-animated cards (`none -> AXLink/AXButton`).
+    /// Requires no conflicting prior AX target (`expected == nil`), two identical hitTest frames containing
+    /// `point`, non-window control, and exclusion of top window navigation chrome for AXLink.
+    static func canAcceptHydratedLink(expected: AXItem?, first: AXItem?, second: AXItem?, at point: CGPoint, bounds: CGRect) -> Bool {
+        guard expected == nil, let first, let second,
+              AXItem.sameHit(first, second),
+              !second.windowControl,
+              ["AXLink", "AXButton", "AXCell", "AXRow", "AXImage", "AXGroup"].contains(second.role),
+              second.frame.insetBy(dx: -4, dy: -4).contains(point),
+              !(second.role == "AXLink" && ClickRequest.navigationArea(point, bounds: bounds)) else {
+            return false
+        }
+        return true
+    }
+
     private func recheck(
         _ expected: AXItem?,
         at point: CGPoint,
@@ -839,16 +854,33 @@ struct InputExecutor {
                 return expected == nil ? nil : third
             }
         }
-        guard let verifyLink, AXItem.sameHit(first, second),
-              AXItem.controlHydrated(expected, second, at: point),
-              try await verifyLink() else { throw mismatch }
-        try ready(frame, at: point)
-        let last = inspector.hitTest(pid: frame.pid, point: point)
-        guard AXItem.sameHit(last, second) || AXItem.sameHit(last, expected) else { throw mismatch }
-        await report?("pixel " + cause)
-        // The visible point and receiving window were verified, not the
-        // lazily hydrated AX wrapper. Deliver real pixel click at `point`.
-        return nil
+        let hydratedStableLink = Self.canAcceptHydratedLink(expected: expected, first: first, second: second, at: point, bounds: frame.bounds)
+        if let verifyLink, AXItem.sameHit(first, second),
+           AXItem.controlHydrated(expected, second, at: point) {
+            if try await verifyLink() {
+                try ready(frame, at: point)
+                let last = inspector.hitTest(pid: frame.pid, point: point)
+                guard AXItem.sameHit(last, second) || AXItem.sameHit(last, expected) else { throw mismatch }
+                await report?("pixel " + cause)
+                // The visible point and receiving window were verified, not the
+                // lazily hydrated AX wrapper. Deliver real pixel click at `point`.
+                return nil
+            }
+            // Hover-animated / auto-playing cards (e.g., video posters or rich web tiles)
+            // change local pixels on hover while their lazily hydrated AXLink/AXButton stays
+            // rock-solid at the same coordinates. Confirm across a 3rd probe in the same window.
+            if hydratedStableLink {
+                try await Task.sleep(for: .milliseconds(25))
+                try ready(frame, at: point)
+                let third = inspector.hitTest(pid: frame.pid, point: point)
+                if let third, AXItem.sameHit(second, third), !third.windowControl,
+                   third.frame.insetBy(dx: -4, dy: -4).contains(point) {
+                    await report?("hydrated.link " + cause)
+                    return nil
+                }
+            }
+        }
+        throw mismatch
     }
 
     func perform(

@@ -1859,5 +1859,21 @@ private extension SkydiveParityTests {
         let biliFull = biliSpeech.accept("哔哩哔哩上看名侦探柯南", apps: [chromeBrowser])
         try check(biliFull == ["我想在哔哩哔哩上看名侦探柯南"],
                   "SpeechCommands merges '我想在' + '哔哩哔哩上看名侦探柯南' into one complete request: got \(biliFull)")
+
+        // 13. Hydrated AXLink on Hover-Animated Video Card (prepress none -> AXLink) Proceeds Safely Without False TargetMoved Abort
+        let cardBounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let cardPt = CGPoint(x: 387, y: 434)
+        let hydratedLink = AXItem(id: 0, role: "AXLink", label: "火场追凶", frame: CGRect(x: 300, y: 360, width: 180, height: 150), canPress: true)
+        let shiftedLink = AXItem(id: 0, role: "AXLink", label: "火场追凶", frame: CGRect(x: 340, y: 390, width: 180, height: 150), canPress: true)
+        let otherLink = AXItem(id: 0, role: "AXLink", label: "另一部剧", frame: CGRect(x: 300, y: 360, width: 180, height: 150), canPress: true)
+        let chromeLink = AXItem(id: 0, role: "AXLink", label: "顶部导航", frame: CGRect(x: 10, y: 10, width: 80, height: 30), canPress: true)
+        try check(InputExecutor.canAcceptHydratedLink(expected: nil, first: hydratedLink, second: hydratedLink, at: cardPt, bounds: cardBounds) &&
+                  AXItem.controlHydrated(nil, hydratedLink, at: cardPt),
+                  "Stable none -> AXLink hydration on hover-animated card is admitted for visual click")
+        try check(!InputExecutor.canAcceptHydratedLink(expected: otherLink, first: hydratedLink, second: hydratedLink, at: cardPt, bounds: cardBounds) &&
+                  !InputExecutor.canAcceptHydratedLink(expected: nil, first: hydratedLink, second: shiftedLink, at: cardPt, bounds: cardBounds) &&
+                  !InputExecutor.canAcceptHydratedLink(expected: nil, first: chromeLink, second: chromeLink, at: CGPoint(x: 20, y: 20), bounds: cardBounds) &&
+                  !InputExecutor.canAcceptHydratedLink(expected: nil, first: hydratedLink, second: hydratedLink, at: CGPoint(x: 10, y: 700), bounds: cardBounds),
+                  "Hydrated link guard strictly rejects replaced links, moving boxes, window chrome, and off-target points")
     }
 }

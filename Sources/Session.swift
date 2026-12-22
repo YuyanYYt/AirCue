@@ -2960,8 +2960,14 @@ extension Session {
                 frame=try await observe(pid,id:id)
                 continue
             }
-            if singleClick,a.effect && (![.click,.clickElement,.activate].contains(a.kind) || (a.count ?? 1)>1) {
-                throw DiveError("本次仅要求单击，已跳过额外操作。")
+            if singleClick, a.effect && (![.click,.clickElement,.activate].contains(a.kind) || (a.count ?? 1)>1) {
+                if linkArea == nil && !ordinal && [.search, .scroll].contains(a.kind) {
+                    // Named target (e.g. "帮我点击火场追凶") was not visible on the current viewport;
+                    // allow the model to scroll/search to locate and click it instead of aborting.
+                    singleClick = false
+                } else {
+                    throw DiveError("本次仅要求单击，已跳过额外操作。")
+                }
             }
             if !practiceMode {
                 do {try DesktopCapture.ensure(frame)}

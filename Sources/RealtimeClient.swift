@@ -515,13 +515,12 @@ actor RealtimeVideoPlanner {
         current.lastAmbientSentAt = Date()
         current.lastFrameSample = sample
         do {
-            if !current.audioBufferPrimed {
-                try await current.socket.sendJSON([
-                    "type": "input_audio_buffer.append",
-                    "audio": Self.silentPCM16Base64
-                ])
-                current.audioBufferPrimed = true
-            }
+            // DashScope Omni Realtime strictly requires audio appended before every image frame.
+            try await current.socket.sendJSON([
+                "type": "input_audio_buffer.append",
+                "audio": Self.silentPCM16Base64
+            ])
+            current.audioBufferPrimed = true
             try await current.socket.sendJSON([
                 "type": "input_image_buffer.append",
                 "image": jpeg.base64EncodedString()
@@ -584,7 +583,6 @@ actor RealtimeVideoPlanner {
         let jpeg = try BailianRealtimeSocket.encodeFrame(frame.picture.image)
         let myGen = generation
         let firstConn = try await acquireSession(provider: provider, goal: goal)
-        let hadPriorTurns = firstConn.turnCount > 0
         let speakWhileExecuting = provider.preferences.speakWhileExecuting
 
         do {
@@ -611,13 +609,15 @@ actor RealtimeVideoPlanner {
             // Format error does not mean socket died; keep error visible to Session retry logic.
             throw formatErr
         } catch {
-            // If a reused persistent socket dropped mid-task, transparently reconnect once with history context.
+            // If a reused or pre-warmed socket dropped or desynced mid-task, transparently reconnect once.
             if active === firstConn {
                 firstConn.socket.close()
                 active = nil
                 updateVideoTransmission(false)
             }
-            guard hadPriorTurns, !Task.isCancelled, generation == myGen else { throw error }
+            let errText = error.localizedDescription.lowercased()
+            let nonRetryableAuth = errText.contains("401") || errText.contains("403") || errText.contains("invalid_api_key") || errText.contains("unauthorized")
+            guard !nonRetryableAuth, !Task.isCancelled, generation == myGen else { throw error }
             let fresh = try await Self.openAndConfigure(provider: provider)
             fresh.lastGoal = goal
             active = fresh
@@ -671,13 +671,13 @@ actor RealtimeVideoPlanner {
             conn.lastCallID = nil
         }
 
-        // 2. Ensure audio buffer precedes image buffer (DashScope Realtime invariant), then append & commit latest frame.
-        if !conn.audioBufferPrimed {
-            try await conn.socket.sendJSON([
-                "type": "input_audio_buffer.append",
-                "audio": Self.silentPCM16Base64
-            ])
-        }
+        // 2. Always pair an audio buffer chunk immediately before appending an image frame
+        //    (DashScope Omni Realtime invariant: prevents "Error append image before append audio."),
+        //    then commit the combined boundary.
+        try await conn.socket.sendJSON([
+            "type": "input_audio_buffer.append",
+            "audio": Self.silentPCM16Base64
+        ])
         try await conn.socket.sendJSON([
             "type": "input_image_buffer.append",
             "image": jpeg.base64EncodedString()
