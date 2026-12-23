@@ -66,7 +66,7 @@ struct ActionFeedback: Sendable {
         if evidence == .loading { return "画面仍在切换，等内容显示后再定位。" }
         switch kind {
         case .scroll: return "滚动位置附近未见变化，请核对可滚动区域、列表边界或展开入口。"
-        case .click, .clickElement: return "点击位置未见局部画面变化：1) 若你刚才点击的是对话框/聊天输入框（许多应用聚焦后在输入首个字符前占位提示词不会消失），光标焦点其实已激活，请下一步直接调用 {\"kind\":\"text\",\"text\":\"...\"} 输入文字，切勿重复点击同一输入框；2) 若目标是「更多」或下拉菜单未展开，才改用 {\"kind\":\"move\",\"x\":...,\"y\":...} 悬停或横向 scroll。"
+        case .click, .clickElement: return "点击后未确认目标生效。请核对新画面、焦点和目标控件，不要在同一位置重复点击或沿一个方向试点。仅确认输入框已聚焦后才可输入。"
         case .text: return "输入已派发，请核对编辑区中的文字和焦点。"
         case .wait: return "等待后画面未变，请根据当前可见内容选择下一步。"
         default: return nil
@@ -145,11 +145,18 @@ struct ActionFeedback: Sendable {
         if before.pid != after.pid || before.bundle != after.bundle || before.windowID != after.windowID ||
             !before.bounds.close(to: after.bounds) { return result(.window) }
         if before.ax.windowTitle != after.ax.windowTitle { return result(.title) }
-        if before.ax.focusedRole != after.ax.focusedRole { return result(.focus) }
-        switch (before.ax.focusedFrame, after.ax.focusedFrame) {
-        case (nil, nil): break
-        case let (a?, b?) where a.close(to: b): break
-        default: return result(.focus)
+        // A web container can change its focus rectangle even when the click
+        // landed on blank space. Only a matching editor proves focus on a tap.
+        let tap = kind == .click || kind == .clickElement
+        let editor = tap && ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(after.ax.focusedRole)
+            && region.matchesFocusedEditor(in: after)
+        if !tap || editor {
+            if before.ax.focusedRole != after.ax.focusedRole { return result(.focus) }
+            switch (before.ax.focusedFrame, after.ax.focusedFrame) {
+            case (nil, nil): break
+            case let (a?, b?) where a.close(to: b): break
+            default: return result(.focus)
+            }
         }
         if region.controls(before) != region.controls(after) { return result(.controls) }
         if case .point = region, [.click, .clickElement].contains(kind),
@@ -159,10 +166,7 @@ struct ActionFeedback: Sendable {
             return result(.unchanged)
         }
         if region.differs(before, after, total: total) { return result(region.evidence) }
-        if !practice,
-           [.click, .clickElement].contains(kind),
-           ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(after.ax.focusedRole),
-           region.matchesFocusedEditor(in: after) {
+        if !practice, editor {
             return result(.focusReady)
         }
         return result(total > 0.00012 ? .background : .unchanged)

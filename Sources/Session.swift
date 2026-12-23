@@ -2545,13 +2545,10 @@ extension Session {
             let named = allowDirectNamed
                 ? (ClickRequest.namedButton(goal,in:frame.ax.items,bounds:frame.bounds) ?? LocalActionPlanner.namedControl(goal, in: frame))
                 : nil
-            var ocrPoint:CGPoint?
-            if allowDirectNamed,named==nil,let targetDesc=ClickRequest.namedTarget(goal) {
-                ocrPoint=await VisualSearch.locateTarget(name:targetDesc.name,region:targetDesc.region,in:frame)
-                try guardCurrent(id)
-            }
+            // A text match alone cannot prove an element is interactive. For custom
+            // surfaces let the planner choose the control and use OCR only for geometry.
             let row=playRow ?? named
-            let hasLocalTarget = localDictation != nil || row != nil || ocrPoint != nil
+            let hasLocalTarget = localDictation != nil || row != nil
             if !hasLocalTarget {
                 try frame.requireVisualContent()
                 if activeProvider==nil {
@@ -2636,7 +2633,7 @@ extension Session {
                 [
                     "\(actionGoal)。目标：精确进入该作品并播放第\(number)集（或第\(number)话）。请严格按三步通用选集法则执行：",
                     "① 若当前仍在搜索结果页：绝不可在搜索结果页反复向下滚动找单集，也严禁在搜索结果页直接返回 done；若正片卡片旁已直接展开选集区间与「\(number)」集按钮可直接点，否则先点击匹配该作品的正片海报、主标题或「立即播放」进入作品播放详情页。",
-                    "② 进入播放页后定位「选集」区：若选集仅显示单行少量预览集数（未见完整网格或数字区间标签），直接点击「选集」标题行最右侧的向右「>」箭头或「查看全部 / 全部 / 展开」（注意避开「TV版 / 国语版」等版本切换的向下小箭头 v）；在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
+                    "② 进入播放页后，若当前只显示部分条目且目标不在其中，根据图标含义、文字和视觉分组找出进入完整列表的控件，单击并核实列表已展开。在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
                     "③ 完成核验（严禁重复点击已播放集）：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。一旦你在上一步已点击「\(number)」集，或看到选集网格中「\(number)」所在格位（可结合相邻集号如前集与后集位置确认）已变为高亮选中或动态柱状播放条图标，说明第 \(number) 集已经成功切集播放，必须立即返回 done（摘要写明作品与第 \(number) 集），严禁对已显示播放条图标的目标集再次点击（再次点击会导致视频重头重新播放）！若遇 VIP/付费/登录拦截无法播放则返回 ask。"
                 ].joined()
             } ?? actionGoal)
@@ -2650,9 +2647,11 @@ extension Session {
                 var didStream = false
             }
             @MainActor final class StepThoughtBox {
+                var target: String?
                 var text = ""
             }
             let stepThoughtBox = StepThoughtBox()
+            var alignment: ClickAlignment?
             func runPlan(_ prov: Provider, planHistory: [String]) async throws -> Action? {
                 let speechTracker = StreamedSpeechTracker()
                 let slowTimer = Task { @MainActor [weak self] in
@@ -2671,6 +2670,12 @@ extension Session {
                 if needsSelfCorrection {
                     self.capsuleIntentTag = "思考修正中"
                 }
+                stepThoughtBox.target = nil
+                if !practiceMode, !guide, !strictForRun, confirmBeforeFollowUp == nil,
+                   linkArea == nil, site == nil, !searchSubmitted, !prov.preferences.apiProtocol.isRealtimeProtocol {
+                    alignment = ClickAlignment(frame: frame)
+                }
+                defer { alignment?.stop() }
                 let cmds = try await client.planStreaming(
                     provider: prov,
                     goal: planningGoal,
@@ -2690,7 +2695,8 @@ extension Session {
                             speechTracker.didStream = true
                             self.bubbleReply += delta
                         }
-                    case .thinking(let intent, let thought):
+                    case .thinking(let intent, let thought, let target):
+                        stepThoughtBox.target = target
                         if let intent, !intent.isEmpty {
                             self.capsuleIntentTag = intent
                         }
@@ -2737,9 +2743,6 @@ extension Session {
                 } else if let row {
                     if playRow != nil,PlaybackIntent.isPause(row.label) {return "第一项已显示暂停按钮，保持播放。"}
                     a=Action(kind:.clickElement,id:row.id)
-                } else if let ocrPoint {
-                    let u=UnitPoint(ocrPoint,in:frame.bounds)
-                    a=Action(kind:.click,x:u.x,y:u.y,count:1,button:"left")
                 } else {
                     guard let provider=activeProvider else {throw DiveError("未读取到模型配置。")}
                     if let planned = try await runPlan(provider, planHistory: history) {
@@ -2822,12 +2825,32 @@ extension Session {
                 throw error
             }
             try guardCurrent(id)
+            let locateStage = !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
+            let locateRoute = !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : "AX"
+            measure(locateStage,modelStart,a.kind.rawValue,frame:frame,target:try? a.target(in:frame),route:locateRoute)
+            var correctedClick = false
+            if let alignment, a.isVisualTap {
+                let mark = Timeline.Anchor()
+                let decision = ClickAlignment.resolve(a, label: stepThoughtBox.target, in: frame, lines: alignment.lines)
+                switch decision {
+                case .original:
+                    measure("target.local", mark, "保留原落点", frame: frame, target: try a.target(in: frame),
+                            route: alignment.lines == nil ? "local.noWait" : "local.original")
+                case .corrected(let corrected):
+                    a = corrected
+                    correctedClick = true
+                    pendingStepActions.removeAll()
+                    measure("target.local", mark, "本机已校准落点", frame: frame, target: try a.target(in: frame), route: "local.adjusted")
+                case .ambiguous:
+                    pendingStepActions.removeAll()
+                    measure("target.local", mark, "多个同名目标，未点击", frame: frame, target: try a.target(in: frame), route: "local.ambiguous")
+                    finish(.question, "附近有多个同名控件，请说明要点哪一个。")
+                    return nil
+                }
+            }
             try fence.authorize(a,for:stepKey)
             let elapsed=Int(-start.timeIntervalSinceNow*1000)
             if !hasLocalTarget {lastLatency=elapsed}
-            let locateStage = !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
-            let locateRoute = !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : (ocrPoint != nil ? "VisionOCR" : "AX")
-            measure(locateStage,modelStart,a.kind.rawValue,frame:frame,target:try? a.target(in:frame),route:locateRoute)
             if let query=confirmBeforeFollowUp {
                 guard a.kind == .done,SearchEvidence.explicitResult(a.desc,query:query),
                       !SearchEvidence.noMatches(a.desc) else {
@@ -3119,10 +3142,11 @@ extension Session {
                 }
             }
             if policy.uselessRepeat(a,in:frame) {
+                pendingStepActions.removeAll()
                 measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
                 rejected+=1
                 guard rejected<=2 else {throw DiveError("未找到有效控件，已跳过重复点击。")}
-                history.append("同一坐标刚才已点击过，严禁再次 click 同一位置！1) 若该位置是对话框/聊天输入框（现代输入框聚焦后在输入第一个字前仍保留灰色占位提示词，属正常现象），光标焦点其实已激活，请立即改用 {\"kind\":\"text\",\"text\":\"...\"} 直接输入文字！2) 若目标是「更多」、下拉箭头或浮层菜单，才改用 {\"kind\":\"move\",\"x\":\(a.x ?? 500),\"y\":\(a.y ?? 500)} 仅悬停展开或对标签栏做横向 scroll。")
+                history.append("该位置刚才已点击过，没有可靠的生效证据。请重新核对目标，不要重复点击，未确认焦点时禁止输入。")
                 frame=try await observe(pid,id:id)
                 continue
             }
@@ -3217,7 +3241,7 @@ extension Session {
             }
             if a.effect && !practiceMode {
                 var lightVerified=false
-                if !review && !strictForRun {
+                if !review && !strictForRun && !correctedClick {
                     let preMark=Timeline.Anchor()
                     if (try? DesktopCapture.ensure(frame,point:point)) != nil {
                         let focus=desktop.focusCheck(pid:pid)
@@ -3278,7 +3302,10 @@ extension Session {
                         }
                     }
                     var resolvedRebound = frame.rebound(a,to:check,afterReview:review)
-                    if resolvedRebound == nil, visual,
+                    if correctedClick && !ClickAlignment.sameTarget(frame, check, action: a) {
+                        resolvedRebound = nil
+                    }
+                    if resolvedRebound == nil, visual, !correctedClick,
                        frame.mismatch(check, for: a, afterReview: false) == .patch,
                        let point, frame.sameWindow(check) {
                         let winRect = check.effectiveWindowBounds
@@ -3458,7 +3485,7 @@ extension Session {
                     let allowVisual = isSingleLeftTap && !review && !strictForRun
                     let isLinkOrInputTarget = ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item?.role ?? "") ||
                         ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit?.role ?? "")
-                    let clickByPoint = allowVisual && (ocrPoint != nil || ordinal || episode != nil || linkArea != nil || isLinkOrInputTarget ||
+                    let clickByPoint = allowVisual && (ordinal || episode != nil || linkArea != nil || isLinkOrInputTarget ||
                         (site != nil && !siteEntered))
                     let verifyStable: (Observation, Observation, CGPoint) -> Bool = { lhs, rhs, pt in
                         ordinal ? lhs.stableLinkPoint(pt, comparedTo: rhs) : lhs.stableControlPoint(pt, comparedTo: rhs)

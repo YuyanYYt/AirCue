@@ -653,9 +653,10 @@ struct ProgressGuard {
     private var lastPoint: CGPoint?
     private var stagnantClick:(pid:pid_t,window:CGWindowID,point:CGPoint)?
     mutating func resetForModelEscalation() {
+        // A new planner gets a fresh budget. The last ineffective click still
+        // belongs to this window, regardless of which planner proposed it.
         ineffective = 0
         same = 0
-        stagnantClick = nil
     }
     func uselessRepeat(_ a:Action,in frame:Observation) -> Bool {
         guard let old=stagnantClick,old.pid==frame.pid,old.window==frame.windowID,

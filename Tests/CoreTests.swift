@@ -47,6 +47,10 @@ actor Stub:ActionPlanner {
             try WebScopeTests.run()
             return
         }
+        if CommandLine.arguments.contains("--click-alignment") {
+            try await ClickAlignmentTests.run()
+            return
+        }
         defer { try? FileManager.default.removeItem(at: base) }
         let dir=try LocalFiles(directory:base)
         var p=Preferences()
@@ -201,6 +205,7 @@ actor Stub:ActionPlanner {
             try check(AppTarget.requestedStart(g,apps:[music])==music && music.onlyLaunch(g),"local launch \(g)")
         }
         try check(!music.onlyLaunch("打开音乐然后搜索歌曲"),"preserve goal")
+        try await ClickAlignmentTests.run()
         try AppRoutingTests.run()
         try SpeechCommandsTests.run()
         try WebScopeTests.run()
