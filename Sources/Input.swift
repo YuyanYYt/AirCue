@@ -1224,23 +1224,29 @@ struct InputExecutor {
             try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(.left, at: from)
-            defer {
+            let dragGeneration = LiveDispatchGate.current?.generation
+            func releaseDrag() {
+                guard heldState.primaryHeldButton == .left else { return }
                 let (upEv, upPayload) = mouseEvent(.leftMouseUp, last)
                 _ = try? post(upEv, payload: upPayload)
                 heldState.recordMouseUp(.left)
             }
+            var dragging = true
+            defer { if dragging { releaseDrag() } }
             for i in 1...n {
                 try await Task.sleep(for: .milliseconds(ms / n))
                 let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
                 let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
                 try DesktopCapture.ensure(frame, point: p)
                 let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
-                try await LiveDispatchGate.beforeInput(frame, at:p, since:inputGeneration)
+                try LiveDispatchGate.checkDrag(since: dragGeneration)
                 try post(dragEv, payload: dragPayload)
                 heldState.updateMouseLocation(p)
-                if let moveIndicator { await moveIndicator(p) }
                 last = p
+                if let moveIndicator { await moveIndicator(p) }
             }
+            releaseDrag()
+            dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已拖动"
 
@@ -1483,24 +1489,32 @@ struct InputExecutor {
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(16))
             let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
+            try await LiveDispatchGate.beforeInput()
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(.left, at: from)
-            defer {
+            let dragGeneration = LiveDispatchGate.current?.generation
+            func releaseDrag() {
+                guard heldState.primaryHeldButton == .left else { return }
                 let (upEv, upPayload) = mouseEvent(.leftMouseUp, last)
                 _ = try? post(upEv, payload: upPayload)
                 heldState.recordMouseUp(.left)
             }
+            var dragging = true
+            defer { if dragging { releaseDrag() } }
             for i in 1...n {
                 try await Task.sleep(for: .milliseconds(ms / n))
                 try Task.checkCancellation()
                 let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
                 let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
                 let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
+                try LiveDispatchGate.checkDrag(since: dragGeneration)
                 try post(dragEv, payload: dragPayload)
                 heldState.updateMouseLocation(p)
-                if let moveIndicator { await moveIndicator(p) }
                 last = p
+                if let moveIndicator { await moveIndicator(p) }
             }
+            releaseDrag()
+            dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已完成拖动"
 

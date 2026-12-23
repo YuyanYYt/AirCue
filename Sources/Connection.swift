@@ -2215,7 +2215,7 @@ struct ReplyStream {
             "kind", "action", "type", "x", "y", "w", "h", "shape", "label", "color",
             "id", "element_id", "count", "button", "from", "to", "duration_ms",
             "dx", "dy", "relative", "speed", "keys", "key", "text", "app", "ms",
-            "summary", "question", "reason", "thought", "explanation", "description",
+            "summary", "question", "decision_required", "reason", "thought", "explanation", "description",
             "note", "intent", "intent_tag", "target", "scope", "site", "completion", "evidence", "remaining"
         ]
         for k in Array(obj.keys) where !allowedKeys.contains(k) {
@@ -2401,7 +2401,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     {"kind":"drag","from":{"x":200,"y":300},"to":{"x":500,"y":600},"duration_ms":300}
     {"kind":"inspect","x":500,"y":500}
     {"kind":"wait","ms":400}
-    {"kind":"ask","question":"需要用户补充什么？"}
+    {"kind":"ask","question":"需要用户补充什么？","decision_required":true}
+    缺少用户独有的决定、授权、信息或偏好时须注明 decision_required=true。仅不确定操作方法时先自行尝试或重新规划。
     {"kind":"done","completion":"verified","evidence":"最新画面中可复查的目标状态","summary":"用户要求的整体结果"}
     done 会结束整个任务。动作已派发、焦点或画面发生变化都不能证明目标完成。逐项对照用户要求，不添加未经要求的交付物。仍有工作就直接给下一步操作，绝不在完成摘要中承诺稍后继续。只反馈阶段、需换方法或结果待核实时，分别填 completion 为 progress、replan 或 unverified，并填 summary、remaining 描述现状与剩余项。仅整体目标已满足才用 verified，须写实际可见依据，省略 remaining。
     \(ModelSearchPlan.directive)
@@ -2475,6 +2476,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         properties["scope"] = ["type":"string", "enum":ModelSearchScope.allCases.map(\.rawValue),
                                "description":"仅 search，区分访问网址、全网、站内和应用内"]
         properties["site"] = ["type":"string", "description":"仅 page，用户限定的站点名或域名"]
+        properties["decision_required"] = ["type":"boolean", "description":"仅 ask，缺少必须由用户作出的决定时填 true"]
         properties["completion"] = ["type":"string", "enum":["verified","progress","replan","unverified"],
                                     "description":"仅 done，核对用户要求的整体终态"]
         properties["evidence"] = ["type":"string", "description":"仅 done，最新画面上证明目标已达到的具体事实"]

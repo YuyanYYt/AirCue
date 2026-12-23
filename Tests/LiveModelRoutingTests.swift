@@ -28,6 +28,12 @@ import Foundation
                   route.stages.map(\.model) == ["vision-stream","locator","review"],
                   "two presets on one endpoint keep the WS and both HTTP tiers")
         try check(route.stages.map(\.apiProtocol) == [.webrtc,.responses,.responses], "respect each configured protocol")
+        let detail = try route.nextStage(from:0, needsEvidence:false, blocked:false, madeProgress:false, needsDetail:true)
+        try check(detail == 1 && route.nextStage(from:detail, needsEvidence:false, blocked:false, madeProgress:true) == 0,
+                  "dense handoff uses one detail phase without losing the warm channel")
+        try check(LiveModelRouting.advancesPhase(.viewport,after:.scroll) &&
+                  !LiveModelRouting.advancesPhase(.focus,after:.click) &&
+                  !LiveModelRouting.advancesPhase(.screen,after:.key), "only meaningful progress can downgrade")
         let l2 = try route.nextStage(from:0, needsEvidence:false, blocked:true, madeProgress:false)
         let l3 = try route.nextStage(from:l2, needsEvidence:false, blocked:true, madeProgress:false)
         try check(l2 == 1 && l3 == 2 && route.nextStage(from:l3, needsEvidence:false, blocked:true, madeProgress:false) == 2,

@@ -13,6 +13,7 @@ import Foundation
     var onCancelResponse: (() -> Void)?
     var onMissingSpeech: ((String) -> Void)?
     var onRequest: ((LiveRequest) -> Void)?
+    var onRejectedFollowUp: ((LiveRequest) -> Void)?
     var onMetric: ((String, Timeline.Anchor, String) -> Void)?
 
     private final class Turn {
@@ -335,7 +336,7 @@ import Foundation
                     guard !seen.contains(call) else { return }
                     remember(call)
                     callID = call
-                    let raw = (item?["arguments"] as? String ?? "").trimmed
+                    let raw = item?["arguments"] is NSNull ? "null" : (item?["arguments"] as? String ?? "").trimmed
                     let committed = active.committedArguments?.trimmed ?? ""
                     let approved = raw.isEmpty ? committed : raw
                     if !approved.isEmpty {
@@ -360,7 +361,14 @@ import Foundation
         }
 
         if let parent = active.parent {
-            guard !timedOut, let callID, let decision, decision.kind != .steer else { return }
+            guard !timedOut, let callID else { return }
+            guard let decision, decision.kind != .steer,
+                  ![.status, .resume].contains(decision.kind) else {
+                onRejectedFollowUp?(LiveRequest(id: parent.id, epoch: parent.epoch,
+                    utterance: parent.utterance, decision: .init(kind: .ask, text: "回看结果不明确"),
+                    callID: callID, anchor: parent.anchor))
+                return
+            }
             onMetric?("live.next", elapsed, decision.kind.rawValue)
             active.reply?.resume(returning: LiveRequest(id:parent.id, epoch:parent.epoch,
                 utterance:parent.utterance, decision:decision, callID:callID, anchor:parent.anchor))

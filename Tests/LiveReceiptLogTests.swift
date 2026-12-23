@@ -92,6 +92,10 @@ import Foundation
         try check(item["type"] as? String == "function_call_output" && item["call_id"] as? String == job.callID &&
                   accepted["status"] as? String == "accepted" && accepted["job_id"] as? String == job.id.uuidString,
                   "acceptance carries no claim of completion")
+        let old = LiveRequest(id:job.id, epoch:job.epoch, utterance:"private", decision:.init(kind:.click,text:"old"),
+                              callID:"old-click",anchor:.init())
+        try check(!old.sameCall(as:job), "a follow-up shares the task but never the previous call")
+        receipts.stageResult(old, state:.failed, outcome:"stale", steps:1)
         receipts.stageResult(job, state: .running, outcome: "ignore", steps: 1)
         receipts.stageResult(job, state: .completed, outcome: "first outcome", steps: 2)
         receipts.stageResult(job, state: .failed, outcome: "duplicate", steps: 3)

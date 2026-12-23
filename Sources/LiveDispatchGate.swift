@@ -23,6 +23,18 @@ final class LiveDispatchGate: @unchecked Sendable {
         guard mayCommit else { throw TargetMoved.beforeDispatch }
     }
 
+    struct InterruptedDrag: Error {}
+
+    /// Never suspend between mouse down and mouse up. A short interruption
+    /// also invalidates this gesture if the gate has already reopened.
+    static func checkDrag(since generation: UInt64?) throws {
+        try Task.checkCancellation()
+        guard let gate = current else { return }
+        guard gate.lock.withLock({ gate.state == .open && gate.revision == generation }) else {
+            throw InterruptedDrag()
+        }
+    }
+
     @discardableResult
     func pause() -> Bool {
         lock.withLock {

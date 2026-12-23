@@ -41,8 +41,13 @@ struct LiveTaskState: Sendable {
 
     mutating func begin(_ request: LiveRequest) {
         pauseRequested = false
+        let original: String
+        if let prior = request.resumeFrom {
+            original = request.decision.kind == .resume ? prior.original :
+                String((prior.original + " ➝ " + request.utterance).suffix(1400))
+        } else { original = request.utterance }
         current = Checkpoint(id: request.id, goal: request.executionGoal,
-                             original: request.resumeFrom?.original ?? request.utterance,
+                             original: original,
                              receipts: request.resumeFrom?.receipts ?? [],
                              remaining: request.resumeFrom?.remaining ?? "")
     }
@@ -90,8 +95,18 @@ struct LiveTaskState: Sendable {
     }
 
     func status(queued: Int) -> String {
+        if current?.phase == .paused, let current {
+            return current.status + (queued > 0 ? "另有 \(queued) 项任务在排队。" : "")
+        }
         if queued > 0, current?.phase != .running { return "有 \(queued) 项任务在排队，尚未开始执行。" }
         return current?.status ?? "当前没有运行中的任务。"
+    }
+
+    func continuing(_ request: LiveRequest) -> LiveRequest {
+        guard request.decision.relation == .followUp, let current, current.phase != .cancelled else { return request }
+        var next = request
+        next.resumeFrom = current
+        return next
     }
 
     func resume(_ request: LiveRequest) -> LiveRequest? {
@@ -99,6 +114,43 @@ struct LiveTaskState: Sendable {
         var next = request
         next.resumeFrom = current
         return next
+    }
+}
+
+/// Keep unrelated delegated jobs while a paused owner retains its place.
+/// Screen coordinates are transient and never survive a newer voice turn.
+struct LiveTaskQueue {
+    private var items = [LiveRequest]()
+    private(set) var paused = false
+    var isEmpty: Bool { items.isEmpty }
+    var count: Int { items.count }
+    mutating func pause() { paused = true }
+    mutating func resume() { paused = false }
+
+    mutating func enqueue(_ item: LiveRequest, replacing: Bool) -> Bool {
+        let priority = replacing || item.decision.kind == .click || item.decision.kind == .resume
+        guard priority || count < 12 else { return false }
+        if priority {
+            paused = false
+            items.insert(item, at: 0)
+        } else { items.append(item) }
+        return true
+    }
+
+    mutating func next() -> LiveRequest? {
+        guard !paused, !items.isEmpty else { return nil }
+        return items.removeFirst()
+    }
+
+    mutating func discardDirectActions() -> [LiveRequest] {
+        let removed = items.filter { $0.decision.kind == .click }
+        items.removeAll { $0.decision.kind == .click }
+        return removed
+    }
+
+    mutating func drain() -> [LiveRequest] {
+        defer { items.removeAll(); paused = false }
+        return items
     }
 }
 

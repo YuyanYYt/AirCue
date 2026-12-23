@@ -284,6 +284,7 @@ struct Action: Codable, Equatable, Sendable {
     var evidence: String?
     var remaining: String?
     var question: String?
+    var decision_required: Bool?
     var relative: Bool?
     var speed: Double?
     var color: String?

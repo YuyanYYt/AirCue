@@ -654,7 +654,18 @@ final class SkydiveRealtimeCoordinator {
     private func wireLiveRouter() {
         liveRouter.reset()
         liveRouter.onHeard = { [weak self] in self?.onHeard?($0) }
-        liveRouter.onSpeech = { [weak self] in self?.onLiveSpeech?() }
+        liveRouter.onSpeech = { [weak self] in
+            guard let self else { return }
+            // VAD retires outstanding calls, including ones awaiting local
+            // validation. Accepted jobs live separately in LiveToolReceipts.
+            self.awaitingReceipt = self.awaitingReceipt.filter { $0.value.epoch == self.liveRouter.epoch }
+            self.onLiveSpeech?()
+        }
+        liveRouter.onRejectedFollowUp = { [weak self] request in
+            guard let self, self.isCurrentLiveTurn(request) else { return }
+            self.awaitingReceipt[request.id] = request
+            self.complete(request, state: .question, outcome: "回看结果不明确，未执行该操作。", steps: 0)
+        }
         liveRouter.onSpeechEnd = { [weak self] in self?.onLiveSpeechEnd?() }
         liveRouter.onPrepare = { [weak self] in self?.onLivePrepare?() }
         liveRouter.onSpeechPartial = { [weak self] epoch, partial in
@@ -690,7 +701,7 @@ final class SkydiveRealtimeCoordinator {
     }
 
     func ownsLiveTurn(_ request: LiveRequest) -> Bool {
-        liveRouter.isCurrent(request) && awaitingReceipt[request.id] != nil
+        liveRouter.isCurrent(request) && awaitingReceipt[request.id]?.sameCall(as: request) == true
     }
 
     func isCurrentLiveTurn(_ request: LiveRequest) -> Bool {
@@ -699,14 +710,14 @@ final class SkydiveRealtimeCoordinator {
 
     func canContinue(_ request: LiveRequest) -> Bool {
         isConnected && route == .liveTools && !capturePaused && !currentGuideMode &&
-            liveRouter.isCurrent(request) && awaitingReceipt[request.id]?.callID == request.callID &&
-            request.callID != nil
+            ownsLiveTurn(request) && request.callID != nil
     }
 
     /// A tool result opens exactly one follow-up, only after a new frame has
     /// been submitted and while this voice turn still owns the task.
     func nextDecision(for request: LiveRequest, outcome: String, steps: Int,
-                      after baseline: WebRTCStatsSnapshot) async -> LiveRequest? {
+                      after baseline: WebRTCStatsSnapshot,
+                      claim: (LiveRequest) -> Bool) async -> LiveRequest? {
         let start = Timeline.Anchor()
         guard let peer, canContinue(request), let item = request.feedback(outcome: outcome, steps: steps),
               await peer.sentVideo(after: baseline), self.peer === peer, canContinue(request)
@@ -729,8 +740,14 @@ final class SkydiveRealtimeCoordinator {
             else { throw CancellationError() }
             try peer.sendEvent(["type":"response.create"])
         }
-        guard let next, !Task.isCancelled, self.peer === peer, liveRouter.isCurrent(next) else { return nil }
+        guard let next, self.peer === peer, liveRouter.isCurrent(next) else { return nil }
         awaitingReceipt[request.id] = next
+        // Transfer ownership synchronously, before either caller can suspend
+        // to capture a frame. A rejected handoff still consumes this exact call.
+        guard !Task.isCancelled, claim(next) else {
+            complete(next, state: .stopped, outcome: "原任务已结束，未继续操作。", steps: steps)
+            return nil
+        }
         // A click review may hand this already-running job to the planner.
         // Only the new delegate call gets an acceptance, never the observed click.
         if next.decision.kind == .delegate { acceptQueued(next) }
@@ -742,7 +759,7 @@ final class SkydiveRealtimeCoordinator {
     func acceptQueued(_ request: LiveRequest) {
         guard let peer, isConnected, route?.live == true,
               let latest = awaitingReceipt[request.id],
-              latest.epoch == request.epoch, latest.callID == request.callID, latest.canAcceptJob else { return }
+              latest.sameCall(as: request), latest.canAcceptJob else { return }
         awaitingReceipt[request.id] = nil
         try? liveReceipts.accept(latest, current: liveRouter.isCurrent(latest), via: peer.sendEvent)
     }
@@ -761,7 +778,8 @@ final class SkydiveRealtimeCoordinator {
             liveReceipts.stageResult(request, state: state, outcome: outcome, steps: steps)
             return
         }
-        guard let item = latest.receipt(state: state, outcome: outcome, steps: steps) else { return }
+        guard latest.sameCall(as: request),
+              let item = latest.receipt(state: state, outcome: outcome, steps: steps) else { return }
         awaitingReceipt[request.id] = nil
         do {
             // Append context only. No response.create, extra inference or

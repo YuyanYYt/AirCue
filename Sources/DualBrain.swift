@@ -250,6 +250,7 @@ enum DirectorJSONExtractor {
             guard !q.isEmpty else { return nil }
             return .ask(question: String(q.prefix(240)))
         }
+        guard verdict == "execute" else { return nil }
         let strategy = ((obj["strategy"] as? String) ?? (obj["feedback"] as? String) ?? "").trimmed.redacted
         let preferShortcuts = (obj["preferShortcuts"] as? Bool) ?? false
         var steps = [String]()

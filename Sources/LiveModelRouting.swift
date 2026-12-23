@@ -97,7 +97,8 @@ struct LiveModelRouting: Sendable {
     /// A site check may arise *after* an ordinary WS turn. Its structured
     /// evidence is only supported by the HTTP planner. An absent capability
     /// blocks the check rather than silently switching search scope.
-    func nextStage(from stage: Int, needsEvidence: Bool, blocked: Bool, madeProgress: Bool) throws -> Int {
+    func nextStage(from stage: Int, needsEvidence: Bool, blocked: Bool, madeProgress: Bool,
+                   needsDetail: Bool = false) throws -> Int {
         guard stages.indices.contains(stage) else { throw DiveError("没有可用的视觉模型。") }
         if needsEvidence && stages[stage].apiProtocol.isRealtimeProtocol {
             guard let http = stages.firstIndex(where: { !$0.apiProtocol.isRealtimeProtocol }) else {
@@ -108,8 +109,23 @@ struct LiveModelRouting: Sendable {
         if blocked && stages[0].autoEscalate && stages.indices.contains(stage + 1) {
             return stage + 1
         }
-        if madeProgress && !needsEvidence && !blocked { return 0 }
+        if needsDetail, stages[stage].apiProtocol.isRealtimeProtocol,
+           let http = stages.firstIndex(where: { !$0.apiProtocol.isRealtimeProtocol }) {
+            return http
+        }
+        if madeProgress && !needsEvidence && !needsDetail && !blocked { return 0 }
         return stage
+    }
+
+    /// A meaningful change can end one detailed subtask inside the same
+    /// window. Focus, video motion and loading alone do not warrant a switch.
+    static func advancesPhase(_ evidence: ActionFeedback.Evidence, after action: Kind) -> Bool {
+        switch evidence {
+        case .window, .title, .controls, .target, .content: return true
+        case .viewport: return action == .scroll
+        case .editor: return action == .text || action == .key
+        case .focus, .focusReady, .screen, .loading, .background, .unchanged: return false
+        }
     }
 
     /// Keep an already resolved credential only within its exact service

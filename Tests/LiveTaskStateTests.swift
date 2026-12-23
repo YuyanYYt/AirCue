@@ -5,10 +5,12 @@ import Foundation
         LiveRequest(epoch: 7, utterance: text, decision: decision, callID: UUID().uuidString, anchor: .init())
     }
 
-    static func run() throws {
+    static func run() async throws {
         try reports()
         try lifecycle()
         try intent()
+        try queueAndCompatibility()
+        try await adviceAndInterruption()
         print("PASS Live goal evidence, resume, reporting, handoff, exact query and stale owner isolation")
     }
 
@@ -91,5 +93,91 @@ import Foundation
         }
         let raw = request(.init(kind:.delegate, text:"搜索样本", needsIntentReview:true), "疑似听错")
         try check(raw.nativeSearch(in:app, selected:app) == nil && raw.executionGoal == "疑似听错", "no guessing on recovery")
+    }
+
+    private static func queueAndCompatibility() throws {
+        var state = LiveTaskState()
+        let original = request(.init(kind:.delegate, text:"排版"), "把这些段落排一下")
+        state.begin(original)
+        state.dispatched(Action(kind:.click), observed:"已选中", owner:original.id, step:1)
+        state.progress("核对标题", owner:original.id)
+        let more = state.continuing(request(.init(kind:.steer, text:"排版并统一字号", relation:.followUp), "字号也统一"))
+        try check(more.executionGoal == "排版并统一字号" && more.hint.contains("已选中") &&
+                  more.hint.contains("核对标题"), "follow-up takes latest goal plus prior checkpoint")
+        state.begin(more)
+        try check(state.current?.original.contains("字号也统一") == true && state.current?.receipts.count == 1,
+                  "follow-up preserves facts and actual words")
+        let different = state.continuing(request(.init(kind:.delegate, text:"查资料", relation:.new)))
+        try check(different.resumeFrom == nil, "independent goals have no borrowed progress")
+        let oldJSON = LiveDecision.decode(#"{"kind":"answer_user","text":"蓝色"}"#)!
+        let oldTool = LiveDecision.decode(#"{"text":"蓝色"}"#, function:"answer_user")!
+        let status = request(.init(kind:.status, text:""))
+        for phase in [RunState.running, .completed] {
+            if phase == .completed { state.finish(owner:more.id, state:phase, result:"处理成功", steps:2) }
+            for answer in [oldJSON, oldTool, LiveDecision(kind:.answer, text:"蓝色", topic:.independent)] {
+                try check(request(answer).reply(in:state, queued:0) == "蓝色", "legacy question remains answerable")
+            }
+            try check(status.reply(in:state, queued:0) == state.status(queued:0) &&
+                request(.init(kind:.answer,text:"虚构的进度",topic:.status)).reply(in:state,queued:0) == state.status(queued:0),
+                "status is resolved locally")
+        }
+        for kind in [LiveDecision.Kind.pause, .resume, .status] {
+            for raw in ["null", "{}", #"{"unused":null}"#] {
+                try check(LiveDecision.decode(raw, function:kind.rawValue)?.kind == kind, "nullable control tool")
+            }
+            try check(LiveDecision.decode(#"{"goal":"another"}"#, function:kind.rawValue) == nil, "no argument injection")
+        }
+        let valid = try Core.parse(#"{"kind":"done","summary":"成功","completion":"verified","remaining":"","evidence":"已显示结果"}"#)
+        try check(valid.remaining == "" && valid.completion == .verified, "Rust accepts empty optional result field")
+        try check(try Core.parse(#"{"kind":"ask","question":"选哪个？","decision_required":true}"#).decision_required == true,
+                  "a genuine choice is marked explicitly")
+        var queue = LiveTaskQueue()
+        let click = request(.init(kind:.click,text:"旧位置",point:UnitPoint(10,20)))
+        try check(queue.enqueue(different,replacing:false) && queue.enqueue(click,replacing:false), "enqueue")
+        queue.pause()
+        try check(queue.discardDirectActions().map(\.id) == [click.id] && queue.count == 1 &&
+                  queue.next() == nil, "pause keeps unrelated task frozen and retires old coordinates")
+        let resume = request(.init(kind:.resume, text:""))
+        try check(queue.enqueue(resume,replacing:false) && queue.next()?.id == resume.id &&
+            queue.next()?.id == different.id && queue.next() == nil, "resume only once before queue")
+    }
+
+    private static func adviceAndInterruption() async throws {
+        let version = AdvisoryPhase.Version(owner: UUID(), generation: 0, progress: 1)
+        let frame = try Practice().render()
+        guard let phase = AdvisoryPhase(frame, version: version) else { throw Failure.failed("phase") }
+        try check(phase.matches(frame,version:version) &&
+                  !phase.matches(frame,version:.init(owner:version.owner,generation:1,progress:1)) &&
+                  !phase.matches(frame,version:.init(owner:version.owner,generation:0,progress:2)) &&
+                  !phase.matches(frame,version:.init(owner:UUID(),generation:0,progress:1)), "stale advisory epoch")
+        var hidden = frame
+        hidden.limitedSharing = true
+        try check(!phase.matches(hidden,version:version) && AdvisoryPhase(hidden,version:version) == nil,
+                  "unshared frame is never sent to the advisor")
+        let bad = DirectorJSONExtractor.parseAdvice(#"{"verdict":"unknown","nextSteps":["try"]}"#)
+        try check(bad == nil, "a suggestion never implies an executable verdict")
+        let job = LiveAdvisory(phase:phase)
+        let advice = DirectorAdvice.execute(strategy:"核实状态", nextSteps:["检查"], preferShortcuts:false)
+        job.start { advice }
+        let unavailable = await job.take(wait:false)
+        let first = await job.take(wait:true)
+        let duplicate = await job.take(wait:true)
+        try check(unavailable == nil && first == advice && duplicate == nil, "nonblocking and single use advisory")
+        let expired = LiveAdvisory(phase:phase,budget:.milliseconds(8))
+        expired.start { try? await Task.sleep(for:.seconds(5)); return advice }
+        let late = await expired.take(wait:true)
+        try check(late == nil && expired.expired && expired.consumed, "one deadline closes a stalled advisor")
+        let gate = LiveDispatchGate()
+        try LiveDispatchGate.$current.withValue(gate) {
+            let generation = gate.generation
+            try LiveDispatchGate.checkDrag(since:generation)
+            gate.pause()
+            try rejects("do not hold mouse down across a pause") { try LiveDispatchGate.checkDrag(since:generation) }
+            gate.resume()
+            try rejects("old drag cannot resume after brief pause") { try LiveDispatchGate.checkDrag(since:generation) }
+            try LiveDispatchGate.checkDrag(since:gate.generation)
+            gate.cancel()
+            try check(!LiveDispatchGate.mayCommit,"cancelled AX side effects")
+        }
     }
 }

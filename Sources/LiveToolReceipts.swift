@@ -16,6 +16,8 @@ import Foundation
     }
     private struct Job {
         let id: UUID
+        let epoch: Int
+        let callID: String?
         let tags: [String: String]
         var confirmed = false
         var result: Event?
@@ -72,11 +74,13 @@ import Foundation
             let oldest = jobs.removeFirst()
             report?("live.job.skipped", .init(), "超过待同步任务上限，结果仅保留在本机", oldest.tags)
         }
-        jobs.append(Job(id: request.id, tags: tags(request)))
+        jobs.append(Job(id: request.id, epoch: request.epoch, callID: request.callID, tags: tags(request)))
     }
 
     func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
-        guard let i = jobs.firstIndex(where: { $0.id == request.id }), jobs[i].result == nil,
+        guard let i = jobs.firstIndex(where: {
+            $0.id == request.id && $0.epoch == request.epoch && $0.callID == request.callID
+        }), jobs[i].result == nil,
               let result = request.receipt(state: state, outcome: outcome, steps: steps, background: true)
         else { return }
         jobs[i].result = result

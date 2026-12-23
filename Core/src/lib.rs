@@ -130,6 +130,8 @@ pub(crate) enum Action {
     },
     Ask {
         question: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision_required: Option<bool>,
     },
     Annotate {
         x: u16,
@@ -479,9 +481,10 @@ impl Action {
             Done { summary, completion, evidence, remaining } => {
                 clean(summary, 4096) && !secret(summary)
                     && matches!(completion.as_deref(), None | Some("verified" | "progress" | "replan" | "unverified"))
-                    && [evidence, remaining].into_iter().flatten().all(|s| clean(s, 600) && !secret(s))
+                    && [evidence, remaining].into_iter().flatten()
+                        .all(|s| s.is_empty() || (clean(s, 600) && !secret(s)))
             }
-            Ask { question } => clean(question, 500) && !secret(question),
+            Ask { question, .. } => clean(question, 500) && !secret(question),
             Annotate {
                 x,
                 y,
@@ -1310,6 +1313,12 @@ mod tests {
         assert!(valid(r#"{"kind":"done","summary":"Finished","completion":"verified","evidence":"The saved item is selected"}"#));
         assert!(valid(r#"{"kind":"done","summary":"Partial","completion":"progress","remaining":"verify output"}"#));
         assert!(valid(r#"{"kind":"done","summary":"Legacy"}"#));
+        assert!(valid(r#"{"kind":"done","summary":"Complete","completion":"verified","evidence":"Visible","remaining":""}"#));
+        assert!(valid(r#"{"kind":"done","summary":"Check again","evidence":"","remaining":null}"#));
+        assert!(!valid(r#"{"kind":"done","summary":"x","remaining":42}"#));
+        assert!(!valid(r#"{"kind":"done","summary":"","remaining":""}"#));
+        assert!(valid(r#"{"kind":"ask","question":"Which folder?","decision_required":true}"#));
+        assert!(!valid(r#"{"kind":"ask","question":"Which folder?","decision_required":"false"}"#));
         assert!(!valid(r#"{"kind":"done","summary":"x","completion":"unknown"}"#));
         assert!(!valid(r#"{"kind":"click","x":1,"y":1,"evidence":"anything"}"#));
         assert!(!valid(r#"{"kind":"done","summary":"x","evidence":"first","evidence":"other"}"#));

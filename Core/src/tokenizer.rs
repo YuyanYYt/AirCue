@@ -1140,6 +1140,7 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
             }
             wrap_action(Action::Ask {
                 question: rest.to_string(),
+                decision_required: None,
             })
         }
         "speak" => {

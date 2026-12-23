@@ -4,7 +4,7 @@ import Foundation
     private typealias Event = [String: Any]
 
     static func run() async throws {
-        try LiveTaskStateTests.run()
+        try await LiveTaskStateTests.run()
         try await negotiation()
         try await cache()
         try await turns()
