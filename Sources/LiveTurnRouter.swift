@@ -18,6 +18,7 @@ import Foundation
         let id: String
         let epoch: Int
         let start = Timeline.Anchor()
+        let startedAt = ContinuousClock.now
         var end: Timeline.Anchor?
         var partial = ""
         var transcript: String?
@@ -44,14 +45,14 @@ import Foundation
     // A late response.created carries no VAD item identifier. If an older
     // request was retired before receiving one, quarantine overlaps only within
     // a short window so a silently cancelled response never poisons a turn seconds later.
-    private var unassignedExpiries = [ContinuousClock.Instant]()
+    private var unassignedExpiries = [(created: ContinuousClock.Instant, expires: ContinuousClock.Instant)]()
     private var seen = [String]()
     private var responseBudget = 950
     var waiting: Bool { turn != nil }
 
     private func pruneUnassigned() {
         let now = ContinuousClock.now
-        unassignedExpiries.removeAll { $0 <= now }
+        unassignedExpiries.removeAll { $0.expires <= now }
     }
 
     func isCurrent(_ request: LiveRequest) -> Bool {
@@ -117,7 +118,8 @@ import Foundation
         let cancel = sent && active.end != nil && active.result == nil
         if cancel && active.responseID == nil {
             pruneUnassigned()
-            unassignedExpiries.append(.now + .milliseconds(1200))
+            let now = ContinuousClock.now
+            unassignedExpiries.append((created: now, expires: now + .milliseconds(450)))
         }
         end(active)
         active.reply?.resume(returning: nil)
@@ -173,6 +175,10 @@ import Foundation
         case "input_audio_buffer.speech_stopped":
             guard active.end == nil else { return }
             active.end = .init()
+            // If this turn spoke continuously for >= 400ms, any orphaned pre-turn cancel is already past RTT.
+            if ContinuousClock.now - active.startedAt >= .milliseconds(400) {
+                unassignedExpiries.removeAll { $0.created <= active.startedAt }
+            }
             onSpeechEnd?()
             arm(active, ms: 1800)
         case "conversation.item.input_audio_transcription.text", "conversation.item.input_audio_transcription.delta":

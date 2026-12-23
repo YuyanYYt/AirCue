@@ -356,7 +356,11 @@ struct SearchSequence: Equatable {
     /// Only a specific requested episode is a label. A count, range, quote,
     /// or an approximate number must stay in the original instruction.
     static func episodeLabel(_ goal:String)->String? {
-        let raw=SpokenPrefix.clean(goal).trimmingCharacters(in:.whitespacesAndNewlines.union(CharacterSet(charactersIn:"，,。！!")))
+        var raw=SpokenPrefix.clean(goal).trimmingCharacters(in:.whitespacesAndNewlines.union(CharacterSet(charactersIn:"，,。！!")))
+        let tailParticles = CharacterSet(charactersIn: "吧啊呢呀哦呗哈")
+        while let last = raw.unicodeScalars.last, tailParticles.contains(last) {
+            raw.removeLast()
+        }
         guard raw.hasSuffix("集") || raw.hasSuffix("话"),SearchSyntax.balanced(raw) else {return nil}
         let request=AppTarget.launchText(raw.hasPrefix("并且") ? String(raw.dropFirst(2)).trimmed:raw)
         var phrase=String(request.rest.filter{!$0.isWhitespace}.dropLast())

@@ -280,6 +280,12 @@ import Foundation
         try check(LiveDecision.decode(#"{"goal":"搜","scope":"bogus"}"#, function: "delegate_task") == nil &&
                   LiveDecision.decode(#"{"goal":"搜","approve":true}"#, function: "delegate_task") == nil,
                   "invalid scope and unauthorized extra keys still fail closed")
+        let answerWithNullGoal = LiveDecision.decode(#"{"text":"正在加载","goal":null}"#, function: "answer_user")
+        let answerWithReplyKey = LiveDecision.decode(#"{"reply":"好的"}"#, function: "answer_user")
+        try check(answerWithNullGoal == .init(kind: .answer, text: "正在加载") &&
+                  answerWithReplyKey == .init(kind: .answer, text: "好的") &&
+                  LiveDecision.decode(#"{"reply":"好的","approve":true}"#, function: "answer_user") == nil,
+                  "read-only answer_user ignores null extra keys and supports reply fallback while still blocking non-null extra keys")
 
         // ActionFeedback: BACKSPACE on an empty placeholder field must never report false-positive change
         let practiceFrame = try Practice().render(includeAX: false)

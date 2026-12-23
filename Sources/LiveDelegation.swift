@@ -121,11 +121,22 @@ struct LiveDecision: Equatable, Sendable {
             return .init(kind: .click, text: target, point: UnitPoint(x, y))
         }
         let task = kind == .delegate || kind == .steer
-        var allowed: Set<String> = task ? ["goal","site","query","scope","detail"] : ["text"]
+        let readOnlyReply = kind == .answer || kind == .ask
+        var allowed: Set<String> = task ? ["goal","site","query","scope","detail"]
+            : (readOnlyReply ? ["text","reply","answer"] : ["text"])
         if function == nil { allowed.insert("kind") }
-        guard Set(object.keys).isSubset(of: allowed),
+        let nonNullKeys = Set(object.compactMap { $0.value is NSNull ? nil : $0.key })
+        guard nonNullKeys.isSubset(of: allowed),
               object.values.allSatisfy({ $0 is String || $0 is NSNull }) else { return nil }
-        let text = (object[task ? "goal" : "text"] as? String)?.trimmed ?? ""
+        let text: String = {
+            if task { return (object["goal"] as? String)?.trimmed ?? "" }
+            if let primary = (object["text"] as? String)?.trimmed, !primary.isEmpty { return primary }
+            if readOnlyReply {
+                return ((object["reply"] as? String)?.trimmed).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? ((object["answer"] as? String)?.trimmed) ?? ""
+            }
+            return ""
+        }()
         guard (kind == .cancel || !text.isEmpty), text.count <= (task ? 1200 : 600),
               text == text.redacted else { return nil }
         guard task else { return .init(kind: kind, text: text) }
@@ -162,9 +173,12 @@ struct LiveDecision: Equatable, Sendable {
             return "click_coords_or_target"
         }
         let task = kind == .delegate || kind == .steer
-        var allowed: Set<String> = task ? ["goal","site","query","scope","detail"] : ["text"]
+        let readOnlyReply = kind == .answer || kind == .ask
+        var allowed: Set<String> = task ? ["goal","site","query","scope","detail"]
+            : (readOnlyReply ? ["text","reply","answer"] : ["text"])
         if function == nil { allowed.insert("kind") }
-        let extra = Set(object.keys).subtracting(allowed)
+        let nonNullKeys = Set(object.compactMap { $0.value is NSNull ? nil : $0.key })
+        let extra = nonNullKeys.subtracting(allowed)
         if !extra.isEmpty { return "extra_keys:\(extra.sorted().joined(separator: ","))" }
         if !object.values.allSatisfy({ $0 is String || $0 is NSNull }) { return "non_string_value" }
         let text = (object[task ? "goal" : "text"] as? String)?.trimmed ?? ""

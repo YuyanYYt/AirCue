@@ -213,9 +213,17 @@ final class AXInspector: Sendable {
         let focusEmpty: Bool? = {
             guard let focusElem, let focus, !focus.secure, Self.inputRoles.contains(focus.role) else { return nil }
             var raw: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(focusElem, kAXNumberOfCharactersAttribute as CFString, &raw) == .success,
-                  let count = (raw as? NSNumber)?.intValue else { return nil }
-            return count == 0
+            if AXUIElementCopyAttributeValue(focusElem, kAXNumberOfCharactersAttribute as CFString, &raw) == .success,
+               let count = (raw as? NSNumber)?.intValue {
+                return count == 0
+            }
+            // Chromium/Electron/WebKit inputs often omit AXNumberOfCharacters; check emptiness only on stack without retaining text.
+            var val: CFTypeRef?
+            if AXUIElementCopyAttributeValue(focusElem, kAXValueAttribute as CFString, &val) == .success,
+               let text = val as? String {
+                return text.isEmpty
+            }
+            return nil
         }()
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,

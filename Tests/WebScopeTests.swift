@@ -71,8 +71,10 @@ enum WebScopeTests {
             try check(SearchSequence.episodeLabel(text)=="1200" && !ClickRequest.ordinal(text),"numbered label \(text)")
         }
         try check(SearchSequence.episodeLabel("想看名侦探柯南第一百一十集。") == "110" &&
-                  SearchSequence.episodeLabel("我想看名侦探柯南一千一百集。") == "1100",
-                  "spoken episode labels with '想看' or omitted '第'")
+                  SearchSequence.episodeLabel("我想看名侦探柯南一千一百集。") == "1100" &&
+                  SearchSequence.episodeLabel("我想看名侦探柯南第一千一百集吧！") == "1100" &&
+                  SearchSequence.episodeLabel("看第110集呢") == "110",
+                  "spoken episode labels with '想看', omitted '第', or trailing modal particles")
         for text in ["播放第1200多集","播放1200集左右","播放1200到1210集","播放第100集到第1200集","输入“播放第1200集”","搜索第1200集","播放第一千二集","播放第一个视频","播放第0集"] {
             try check(SearchSequence.episodeLabel(text)==nil,"ambiguous or non-episode request \(text)")
         }

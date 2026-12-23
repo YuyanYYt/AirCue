@@ -1997,7 +1997,9 @@ extension Session {
             }
         }
         let parts=usesLiveDelegation || practiceMode || strictForRun || guideForRun ? [goal] : CommandPlan.steps(goal,apps:apps)
-        let loopMaxSteps = (!practiceMode && (SearchSequence.episodeLabel(goal) != nil || parts.contains(where: { SearchSequence.episodeLabel($0) != nil })))
+        let clauseEpisode = CommandPlan.steps(goal, apps: apps).reversed().compactMap(SearchSequence.episodeLabel).first
+            ?? liveJob.flatMap { SearchSequence.episodeLabel($0.decision.text) }
+        let loopMaxSteps = (!practiceMode && (SearchSequence.episodeLabel(goal) != nil || clauseEpisode != nil || parts.contains(where: { SearchSequence.episodeLabel($0) != nil })))
             ? max(prefs.maxSteps, 24)
             : prefs.maxSteps
         guard parts.count<=loopMaxSteps else {throw DiveError("指令段数超过单次上限。")}
@@ -2566,7 +2568,11 @@ extension Session {
         var simpleSearch:SearchCommand?
         var readOnlyChecks=0
         var confirmBeforeFollowUp:String?
-        let episode=(!practiceMode && !strictForRun && !guide && linkArea==nil) ? SearchSequence.episodeLabel(goal):nil
+        let episode: String? = (!practiceMode && !strictForRun && !guide && linkArea == nil)
+            ? (SearchSequence.episodeLabel(goal)
+                ?? CommandPlan.steps(goal, apps: apps).reversed().compactMap(SearchSequence.episodeLabel).first
+                ?? liveJob.flatMap { SearchSequence.episodeLabel($0.decision.text) })
+            : nil
         if episode != nil {singleClick=false}
         let playFirst = !usesLiveDelegation && episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(goal)
         let media=usesLiveDelegation || practiceMode || strictForRun || guide ? nil:MediaIntent.parse(goal)
@@ -3509,10 +3515,11 @@ extension Session {
                         }
                     }
                     var resolvedRebound = frame.rebound(a,to:check,afterReview:review)
-                    if correctedClick && !ClickAlignment.sameTarget(frame, check, action: a) {
+                    let alignedStillValid = !correctedClick || ClickAlignment.sameTarget(frame, check, action: a)
+                    if !alignedStillValid {
                         resolvedRebound = nil
                     }
-                    if resolvedRebound == nil, visual, !correctedClick,
+                    if resolvedRebound == nil, visual, alignedStillValid,
                        frame.mismatch(check, for: a, afterReview: false) == .patch,
                        let point, frame.sameWindow(check) {
                         let winRect = check.effectiveWindowBounds
@@ -3521,11 +3528,11 @@ extension Session {
                         let checkHit = await desktop.hit(point, in: check)
                         try guardCurrent(id)
                         let sameConcreteControl: Bool = {
-                            guard let h1 = hit, let h2 = checkHit,
+                            guard !correctedClick, let h1 = hit, let h2 = checkHit,
                                   !["AXWebArea", "AXWindow", "AXScrollArea"].contains(h1.role) else { return false }
                             return AXItem.sameHit(h1, h2)
                         }()
-                        let stationaryHeaderBar = !ordinal && relY >= 26 && relY <= 96 && relX >= 110 && winRect.contains(point)
+                        let stationaryHeaderBar = !correctedClick && !ordinal && relY >= 26 && relY <= 96 && relX >= 110 && winRect.contains(point)
                         let settledBesideDynamicVideo: Bool = {
                             guard let firstPatchRecheck,
                                   firstPatchRecheck.ax.windowTitle == check.ax.windowTitle,

@@ -183,7 +183,7 @@ struct ActionFeedback: Sendable {
             if before.ax.items.map(\.label) != after.ax.items.map(\.label) { return result(.controls) }
             return result(.unchanged)
         }
-        if region.differs(before, after, total: total) { return result(region.evidence) }
+        if region.differs(before, after, total: total, editingKey: editingKey) { return result(region.evidence) }
         if !practice, editor {
             return result(.focusReady)
         }
@@ -277,7 +277,7 @@ struct ActionFeedback: Sendable {
             return counts
         }
 
-        func differs(_ before: Observation, _ after: Observation, total: Double) -> Bool {
+        func differs(_ before: Observation, _ after: Observation, total: Double, editingKey: Bool = false) -> Bool {
             switch self {
             case .point(let point):
                 let a = before.picture.patch(point, in: before.bounds)
@@ -333,7 +333,8 @@ struct ActionFeedback: Sendable {
                     return try? Picture.luma(crop, width: 160, height: 64)
                 }
                 guard let a = sample(before), let b = sample(after) else { return false }
-                return Core.change(a, b) > (type == .editor ? 0.001 : 0.003)
+                let editorThreshold = editingKey ? 0.016 : 0.001
+                return Core.change(a, b) > (type == .editor ? editorThreshold : 0.003)
             case .screen:
                 return total > 0.00012
             }
