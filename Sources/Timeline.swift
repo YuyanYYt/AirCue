@@ -100,8 +100,9 @@ private final class TimelineWriter {
     func flush() { try? file?.synchronize() }
 }
 
-/// Structured, append-only local measurements. No prompts, audio, screenshots,
-/// window titles or model arguments are written to this log.
+/// Structured, append-only local diagnostics (`0600` owner-only in Logs/).
+/// Captures redacted dialogue turns, routing metadata and execution timings;
+/// raw audio, screenshots, AX trees and credentials are never written.
 final class Timeline {
     private let queue=DispatchQueue(label:"com.aircue.mac.timeline",qos:.utility)
     private let limit: Int64

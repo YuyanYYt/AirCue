@@ -451,15 +451,49 @@ final class Session: ObservableObject {
         liveQueue.removeAll()
     }
 
+    private func recordLiveDialog(_ request: LiveRequest) {
+        let utterance = String(request.utterance.redacted.compact.prefix(400))
+        let reply = String(request.decision.text.redacted.compact.prefix(500))
+        var details: [String: String] = [
+            "turn": String(request.epoch),
+            "kind": request.decision.kind.rawValue,
+            "utterance": utterance,
+            "reply": reply
+        ]
+        if let scope = request.decision.scope?.rawValue { details["scope"] = scope }
+        if let site = request.decision.site?.redacted.compact, !site.isEmpty {
+            details["site"] = String(site.prefix(100))
+        }
+        if let query = request.decision.query?.redacted.compact, !query.isEmpty {
+            details["query"] = String(query.prefix(200))
+        }
+        if let detail = request.decision.detail?.rawValue { details["detail"] = detail }
+        if request.decision.needsIntentReview { details["needs_intent_review"] = "true" }
+        let appID = liveFrontApp()?.id ?? currentTarget?.id ?? ""
+        let summary = "[\(request.decision.kind.rawValue)] \(String(utterance.prefix(160))) → \(String(reply.prefix(220)))"
+        timeline.record("live.dialog", since: request.anchor, run: request.id.uuidString, step: step,
+                        app: appID, effect: summary, mode: "voice", voiceRun: voiceSession.uuidString,
+                        route: prefs.effectiveWebRTCModel, details: details)
+    }
+
     private func receiveLive(_ request: LiveRequest) {
         guard listening, webrtc.route?.live == true else { return }
         lastUserUtterance = request.utterance
+        recordLiveDialog(request)
         switch request.decision.kind {
         case .answer, .ask:
             cancelEarlyLaunch()
             result = request.decision.text
             let ask = request.decision.kind == .ask
             presentConversationalBubble(result, autoFadeAfter: ask ? 8 : 4)
+            if historyEnabled, let store {
+                let dialogID = request.id.uuidString
+                let appName = liveFrontApp()?.name ?? (currentApp.isEmpty ? "桌面" : currentApp)
+                let modelName = prefs.effectiveWebRTCModel.trimmed.isEmpty ? prefs.model : prefs.effectiveWebRTCModel
+                try? store.start(dialogID, goal: request.utterance, model: modelName, app: appName)
+                try? store.finish(dialogID, state: ask ? .question : .completed, result: result)
+                records = (try? store.list()) ?? records
+            }
             webrtc.complete(request, state: ask ? .question : .completed, outcome: result, steps: 0)
             if liveDispatchGate?.isPaused == true && !webrtc.awaitingLiveDecision {
                 liveDispatchGate?.resume()
@@ -1177,6 +1211,8 @@ final class Session: ObservableObject {
             workingMemory.startNewSession(id: voiceSession)
             trace = []
             listening = true
+            timeline.record("voice.start", since: .init(), run: voiceSession.uuidString, step: 0,
+                            app: voiceAppID, effect: prefs.effectiveWebRTCModel, mode: "voice")
             practiceMode = false
             currentApp = apps.first(where: { $0.id == voiceAppID })?.name ?? ""
             activeGoal = ""
@@ -1715,7 +1751,8 @@ final class Session: ObservableObject {
             onHUD?()
             showResidentPointerIfNeeded()
         }
-        measure("task.start",taskStart,"开始 · "+(target?.onlyLaunch(goal)==true ? "local":prefs.model))
+        measure("task.start",taskStart,"开始 · "+(target?.onlyLaunch(goal)==true ? "local":prefs.model),
+                details:simulation ? [:] : ["goal":String(goal.redacted.compact.prefix(300))])
         // Attach only after the goal has selected its actual visual recipient.
         setPlannerStreaming(false)
         liveDispatchGate?.cancel()
@@ -1791,7 +1828,8 @@ final class Session: ObservableObject {
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         finishLive(state, message)
-        measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redacted.compact : ""),finishedID:finishedID)
+        measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redacted.compact : ""),finishedID:finishedID,
+                details:practiceMode ? [:] : ["result":String(message.redacted.compact.prefix(300))])
         releaseAllHeldInput()
         if state == .stopped {
             voice.stopSpeaking()
@@ -3242,7 +3280,15 @@ extension Session {
             try guardCurrent(id)
             let locateStage = !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
             let locateRoute = liveTap != nil ? "live.webrtc" : !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : "AX"
-            measure(locateStage,modelStart,a.kind.rawValue,frame:frame,target:try? a.target(in:frame),route:locateRoute)
+            var modelDetails = [String: String]()
+            if !practiceMode && !hasLocalTarget {
+                let thought = stepThoughtBox.text.redacted.compact
+                if !thought.isEmpty { modelDetails["thought"] = String(thought.prefix(240)) }
+                if let replyText = (a.summary ?? a.question)?.redacted.compact, !replyText.isEmpty {
+                    modelDetails["summary"] = String(replyText.prefix(240))
+                }
+            }
+            measure(locateStage,modelStart,a.kind.rawValue,frame:frame,target:try? a.target(in:frame),route:locateRoute,details:modelDetails)
             var correctedClick = false
             if let alignment, a.isVisualTap {
                 let mark = Timeline.Anchor()
