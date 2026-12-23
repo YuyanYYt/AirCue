@@ -253,6 +253,10 @@ enum DecodedCommand: Equatable, Sendable {
     case speech(String)
 }
 
+enum CompletionClaim: String, Codable, Sendable {
+    case verified, progress, replan, unverified
+}
+
 struct Action: Codable, Equatable, Sendable {
     let kind: Kind
     var x: UInt16?
@@ -276,6 +280,9 @@ struct Action: Codable, Equatable, Sendable {
     var site: String?
     var ms: Int?
     var summary: String?
+    var completion: CompletionClaim?
+    var evidence: String?
+    var remaining: String?
     var question: String?
     var relative: Bool?
     var speed: Double?

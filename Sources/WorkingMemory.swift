@@ -261,8 +261,8 @@ final class ConversationWorkingMemory {
     /// Merges 3-tier cross-app working memory with any immediate same-app steering receipts without duplication.
     func mergedHistory(with immediateContext: [String], currentGoal: String, now: Date = Date()) -> [String] {
         let mem = contextLines(currentGoal: currentGoal, now: now)
-        guard !mem.isEmpty else { return immediateContext }
-        return mem
+        var seen = Set<String>()
+        return (mem + immediateContext).filter { seen.insert($0).inserted }
     }
 
     /// Compact single-paragraph summary (<= maxChars) for injecting into the frontend Live WebRTC session.

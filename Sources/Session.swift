@@ -164,6 +164,7 @@ final class Session: ObservableObject {
     private let liveSampler = LiveSceneSampler()
     private var liveQueue = [LiveRequest]()
     private var liveJob: LiveRequest?
+    private var liveState = LiveTaskState()
     private var liveDispatchGate: LiveDispatchGate?
     private var earlyLaunchState: (epoch: Int, app: AppTarget, task: Task<pid_t?, Never>)?
     private var canUseLivePrefetch = false
@@ -355,7 +356,7 @@ final class Session: ObservableObject {
         webrtc.onLivePrepare = { [weak self] in
             guard let self, self.listening else { return }
             self.liveSampler.prepareSpeech()
-            if !self.busy { self.refreshApps() }
+            if !self.busy && self.apps.isEmpty { self.refreshApps() }
         }
         webrtc.onLiveEarlyPartial = { [weak self] epoch, partial in
             self?.handleLiveEarlyPartial(epoch: epoch, partial: partial)
@@ -366,6 +367,7 @@ final class Session: ObservableObject {
                 self.liveDispatchGate?.resume()
                 self.voiceEvent("live.gate.resume", "语音轮次结束且无打断，核对画面后恢复执行")
             }
+            self.advanceLive()
         }
         webrtc.onLiveStop = { [weak self] in
             guard let self, self.listening else { return }
@@ -420,7 +422,10 @@ final class Session: ObservableObject {
     }
 
     private func allowLiveLocalFastPath(_ goal: String) -> Bool {
-        !liveClickGoal && liveJob?.decision.needsIntentReview != true && !AppTarget.hasAmbiguousRoutingMarker(goal)
+        guard let request = liveJob else { return true }
+        return !liveClickGoal && request.resumeFrom == nil && !request.decision.needsIntentReview &&
+            request.decision.scope == nil && request.decision.query == nil &&
+            request.utterance.trimmed == goal.trimmed && !AppTarget.hasAmbiguousRoutingMarker(goal)
     }
 
     private func liveFrontApp() -> AppTarget? {
@@ -433,7 +438,8 @@ final class Session: ObservableObject {
     }
 
     private func liveExplicitApp(for goal: String) -> AppTarget? {
-        guard allowLiveLocalFastPath(goal), let app = AppTarget.explicitlyRequested(goal, apps: apps) else { return nil }
+        guard !liveClickGoal, liveJob?.resumeFrom == nil, liveJob?.decision.needsIntentReview != true,
+              let app = AppTarget.explicitlyRequested(liveOriginalUtterance ?? goal, apps: apps) else { return nil }
         if let modelText = liveJob?.decision.text.trimmed, !modelText.isEmpty {
             if let modelApp = AppTarget.explicitlyRequested(modelText, apps: apps), modelApp.id != app.id {
                 return nil
@@ -455,9 +461,9 @@ final class Session: ObservableObject {
         liveQueue.removeAll()
     }
 
-    private func recordLiveDialog(_ request: LiveRequest) {
+    private func recordLiveDialog(_ request: LiveRequest, delivered: String? = nil) {
         let utterance = String(request.utterance.redacted.compact.prefix(400))
-        let reply = String(request.decision.text.redacted.compact.prefix(500))
+        let reply = String((delivered ?? request.decision.text).redacted.compact.prefix(500))
         var details: [String: String] = [
             "turn": String(request.epoch),
             "kind": request.decision.kind.rawValue,
@@ -472,6 +478,11 @@ final class Session: ObservableObject {
             details["query"] = String(query.prefix(200))
         }
         if let detail = request.decision.detail?.rawValue { details["detail"] = detail }
+        if let relation = request.decision.relation { details["relation"] = relation.rawValue }
+        if let state = liveState.current {
+            details["task_phase"] = state.phase.rawValue
+            details["task_id"] = state.id.uuidString
+        }
         if request.decision.needsIntentReview { details["needs_intent_review"] = "true" }
         let appID = liveFrontApp()?.id ?? currentTarget?.id ?? ""
         let summary = "[\(request.decision.kind.rawValue)] \(String(utterance.prefix(160))) → \(String(reply.prefix(220)))"
@@ -500,6 +511,7 @@ final class Session: ObservableObject {
 
     func clearWorkingMemory() {
         workingMemory.clearSession()
+        if !busy { liveState = LiveTaskState() }
         showBanner("已清空本次对话记忆")
     }
 
@@ -547,23 +559,6 @@ final class Session: ObservableObject {
         }
     }
 
-    private static func isManualTakeoverPhrase(_ utterance: String) -> Bool {
-        let s = SpokenPrefix.clean(utterance).trimmed
-            .trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
-        guard (2...14).contains(s.count) else { return false }
-        let exactOrLeading = ["我来帮一下他", "我来帮他", "我来帮一下", "我自己来", "我自己点", "我自己弄", "我自己操作", "让我来", "我先点", "我先弄", "先让我来"]
-        return exactOrLeading.contains(where: { s == $0 || (s.hasPrefix($0) && s.count <= $0.count + 2) })
-    }
-
-    private static func shouldPromoteDelegateToSteer(_ utterance: String) -> Bool {
-        let s = SpokenPrefix.clean(utterance).trimmed
-        guard !s.isEmpty else { return false }
-        if SpokenEdit.begins(s) { return true }
-        let markers = ["不是这个", "不是那个", "不用找", "不用管", "别找", "别点", "别滑",
-                       "已经好", "已经导", "我已经", "现在按", "现在开始", "现在帮我", "直接按", "直接帮我", "换个"]
-        return markers.contains(where: { s.contains($0) })
-    }
-
     private func purgeQueuedLiveClicks() {
         var kept = [LiveRequest]()
         for item in liveQueue {
@@ -576,18 +571,43 @@ final class Session: ObservableObject {
         liveQueue = kept
     }
 
-    private func receiveLive(_ request: LiveRequest) {
+    private func receiveLive(_ incoming: LiveRequest) {
         guard listening, webrtc.route?.live == true else { return }
+        var request = incoming
         lastUserUtterance = request.utterance
+        if request.decision.kind == .pause || request.decision.relation == .takeover {
+            let active = busy
+            liveState.pause()
+            interruptSpeech(replacing: false)
+            let text = active ? "已暂停，保留当前任务进度。" : liveState.status(queued: liveQueue.count)
+            webrtc.complete(request, state: .stopped, outcome: text, steps: 0)
+            recordLiveDialog(request, delivered: text)
+            presentConversationalBubble(text, autoFadeAfter: 4)
+            return
+        }
+        if request.decision.kind == .resume {
+            guard !busy, liveQueue.isEmpty, let resumed = liveState.resume(request) else {
+                let text = liveState.status(queued: liveQueue.count)
+                webrtc.complete(request, state: .question, outcome: text, steps: 0)
+                recordLiveDialog(request, delivered: text)
+                presentConversationalBubble(text, autoFadeAfter: 4)
+                return
+            }
+            request = resumed
+        }
         switch request.decision.kind {
-        case .answer, .ask:
+        case .pause: return
+        case .answer, .ask, .status:
             cancelEarlyLaunch()
-            result = request.decision.text
+            let readStatus = request.decision.kind == .status ||
+                (request.decision.kind == .answer && (request.decision.topic == .status ||
+                    (request.decision.topic == nil && liveState.current != nil)))
+            result = readStatus ? liveState.status(queued: liveQueue.count) : request.decision.text
             let ask = request.decision.kind == .ask
             presentConversationalBubble(result, autoFadeAfter: ask ? 8 : 4)
             // Send wire receipt first (0ms) before local logging / SQLite writes to beat Server VAD noise races.
             webrtc.complete(request, state: ask ? .question : .completed, outcome: result, steps: 0)
-            recordLiveDialog(request)
+            recordLiveDialog(request, delivered: result)
             let appTarget = liveFrontApp()
             let appName = appTarget?.name ?? (currentApp.isEmpty ? "桌面" : currentApp)
             let appBundle = appTarget?.id ?? currentTarget?.id ?? ""
@@ -616,6 +636,7 @@ final class Session: ObservableObject {
             }
         case .cancel:
             cancelEarlyLaunch()
+            liveState.cancel()
             liveDispatchGate?.cancel()
             interruptSpeech(replacing: false)
             webrtc.complete(request, state: .stopped, outcome: "已停止", steps: 0)
@@ -624,20 +645,14 @@ final class Session: ObservableObject {
             cancelEarlyLaunch()
             webrtc.complete(request, state: .question, outcome: "没有对应的操作回执", steps: 0)
             recordLiveDialog(request)
-        case .click, .delegate, .steer:
+        case .click, .delegate, .steer, .resume:
             recordLiveDialog(request)
             if !practiceMode {
                 longTermMemory.observeUserUtterance(request.utterance, enabled: prefs.longTermMemoryEnabled, store: store)
                 longTermMemories = longTermMemory.items
             }
-            if busy, request.decision.kind == .delegate, Self.isManualTakeoverPhrase(request.utterance) {
-                cancelEarlyLaunch()
-                liveDispatchGate?.cancel()
-                interruptSpeech(replacing: false)
-                webrtc.complete(request, state: .stopped, outcome: "已交由用户手动操作", steps: 0)
-                voiceEvent("live.yield.manual", "检测到用户手动接管，已释放后台任务")
-                return
-            }
+            let replaces = request.decision.kind == .steer || request.decision.relation == .correct ||
+                request.decision.relation == .followUp
             if busy, request.decision.kind == .click {
                 guard webrtc.ownsLiveTurn(request) else {
                     webrtc.complete(request, state: .stopped, outcome: "语音轮次已改变，已取消旧落点", steps: 0)
@@ -645,8 +660,7 @@ final class Session: ObservableObject {
                 }
                 liveDispatchGate?.cancel()
                 interruptSpeech(replacing: true)
-            } else if request.decision.kind == .steer ||
-                        (busy && request.decision.kind == .delegate && Self.shouldPromoteDelegateToSteer(request.utterance)) {
+            } else if replaces {
                 liveDispatchGate?.cancel()
                 interruptSpeech(replacing: true)
             } else if request.decision.kind == .delegate {
@@ -657,14 +671,15 @@ final class Session: ObservableObject {
                 showBanner("还有多条任务等待处理，请稍后再试")
                 return
             }
-            liveQueue.append(request)
+            if replaces || request.decision.kind == .click { liveQueue.insert(request, at: 0) }
+            else { liveQueue.append(request) }
             webrtc.acceptQueued(request)
             advanceLive()
         }
     }
 
     private func advanceLive() {
-        guard listening, webrtc.route?.live == true, !busy, liveJob == nil else { return }
+        guard listening, webrtc.route?.live == true, !webrtc.awaitingLiveDecision, !busy, liveJob == nil else { return }
         while !liveQueue.isEmpty {
             let request = liveQueue.removeFirst()
             if request.decision.kind == .click, !webrtc.ownsLiveTurn(request) {
@@ -680,7 +695,7 @@ final class Session: ObservableObject {
             }
             liveJob = request
             canUseLivePrefetch = true
-            instruction = raw
+            instruction = request.executionGoal
             oneShotGuideForRun = guide.oneShotGuide
             fromSpeech = true
             start()
@@ -701,6 +716,7 @@ final class Session: ObservableObject {
 
     private func finishLive(_ state: RunState, _ message: String) {
         guard let request = liveJob else { return }
+        liveState.finish(owner: request.id, state: state, result: message, steps: step)
         liveJob = nil
         canUseLivePrefetch = false
         webrtc.complete(request, state: state, outcome: message, steps: step)
@@ -970,6 +986,7 @@ final class Session: ObservableObject {
     }
     private func handleSystemInterrupt(reason:String) {
         workingMemory.clearSession()
+        liveState = LiveTaskState()
         releaseAllHeldInput()
         voice.stopSpeaking()
         desktop.invalidateSlot()
@@ -1430,7 +1447,8 @@ final class Session: ObservableObject {
     }
     private func voiceEvent(_ stage:String,_ text:String,since anchor:Timeline.Anchor = .init()) {
         timeline.record(stage,since:anchor,run:voiceSession.uuidString,step:step,app:currentTarget?.id ?? "",
-                        effect:text,mode:"voice")
+                        effect:text,mode:"voice",voiceRun:voiceSession.uuidString,
+                        details:["turn":String(webrtc.currentLiveEpoch)])
     }
     private var voiceWork:Bool {busy || pending != nil || !backlog.isEmpty}
     private func partialSpeech(_ text:String) {
@@ -1453,7 +1471,8 @@ final class Session: ObservableObject {
         cancelEarlyLaunch()
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
-        cancelQueuedLive()
+        if replacing { purgeQueuedLiveClicks() }
+        else { cancelQueuedLive() }
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
         dialogLeadHoldTask?.cancel()
@@ -1735,6 +1754,7 @@ final class Session: ObservableObject {
         liveSampler.stop()
         cancelQueuedLive()
         finishLive(.stopped, "已结束聆听")
+        liveState = LiveTaskState()
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
         spokenSearch=nil
@@ -1849,11 +1869,12 @@ final class Session: ObservableObject {
         selectedWhileActive=false
         currentApp=name
         activeGoal=goal
+        if let request = liveJob { liveState.begin(request) }
         capsuleIntentTag=""
         lastThought=""
         slowConnection=false
         if !simulation {
-            lastUserUtterance=goal
+            lastUserUtterance=liveOriginalUtterance ?? goal
             bubbleDismissTask?.cancel()
             bubbleReply=""
         }
@@ -1966,12 +1987,13 @@ final class Session: ObservableObject {
     private func finish(_ state:RunState,_ message:String,show:Bool=true,keepListening:Bool=false,
                         scheduleNext:Bool=true,finishedID:UUID?=nil) {
         let liveResult = liveClickGoal
+        let userSource = liveOriginalUtterance ?? activeGoal
         let liveNeedReview = liveJob?.decision.needsIntentReview == true
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         finishLive(state, message)
         measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redacted.compact : ""),finishedID:finishedID,
-                details:practiceMode ? [:] : ["result":String(message.redacted.compact.prefix(300))])
+                details:practiceMode ? [:] : ["result":String(message.redacted.compact.prefix(300)), "state":state.rawValue])
         releaseAllHeldInput()
         if state == .stopped {
             voice.stopSpeaking()
@@ -1994,7 +2016,7 @@ final class Session: ObservableObject {
                 outcome: message,
                 lastThought: lastThought
             )
-            longTermMemory.observeUserUtterance(activeGoal, enabled: prefs.longTermMemoryEnabled, store: store)
+            longTermMemory.observeUserUtterance(userSource, enabled: prefs.longTermMemoryEnabled, store: store)
             longTermMemories = longTermMemory.items
             scheduleLongTermDistillationIfNeeded()
             if workingMemory.needsSemanticRefinement,
@@ -2268,7 +2290,9 @@ extension Session {
                 parts.append("实时语义理解：\(String(interpreted.redacted.compact.prefix(220)))")
             }
         }
-        if !workingMemory.isExpired(), goal.trimmed.count <= 28 {
+        if let checkpoint = liveJob?.resumeFrom {
+            parts.append(checkpoint.context)
+        } else if !workingMemory.isExpired(), liveJob?.decision.relation != .new {
             let macro = workingMemory.macroObjective.trimmed
             if !macro.isEmpty, !parts.joined().contains(macro) {
                 parts.append("当前主线：\(String(macro.prefix(120)))")
@@ -2838,6 +2862,15 @@ extension Session {
             let response = await webrtc.nextDecision(for: current, outcome: result, steps: step, after: baseline)
             try guardCurrent(id)
             let fresh = try await observe(frame.pid, id:id)
+            if let response, response.decision.kind == .delegate,
+               response.id == liveJob?.id, webrtc.isCurrentLiveTurn(response) {
+                // Acceptance consumes the function ID. Only the goal is carried
+                // forward, never a coordinate from the preceding observation.
+                liveJob = response
+                liveState.adopt(response)
+                measure("live.handoff", .init(), "已保留新的委派目标与操作记录", frame: fresh)
+                return LiveReviewStep(frame:fresh, result:.fallback)
+            }
             guard let response, webrtc.canContinue(response), source.matches(fresh) else {
                 return LiveReviewStep(frame:fresh, result:.fallback)
             }
@@ -2883,6 +2916,7 @@ extension Session {
         var pid:pid_t=0
         var frame:Observation
         var policy=ProgressGuard()
+        var completion = CompletionTracker()
         var history = !practiceMode && linkArea==nil
             ? workingMemory.mergedHistory(with: steering.context(for:target?.id ?? ""), currentGoal: goal):[]
         if !practiceMode, linkArea == nil,
@@ -3057,26 +3091,21 @@ extension Session {
         if allowLocal,!practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(goal) {
             return try await scrollOnce(scroll,frame:frame,id:id)
         }
-        // Step-0 atomic search strictly for non-browser native apps (NEVER hijacks browsers!).
-        // Requires explicit app naming for implicit watch goals so wish-only goals stay model-routed.
-        if allowLocal, !isDualBrainStage, !practiceMode, !strictForRun, !guide, linkArea == nil, pendingLive == nil,
+        // Let the model select the native app and query. The local path only
+        // implements the atomic focus / type / submit transaction.
+        if !isDualBrainStage, !practiceMode, !strictForRun, !guide, linkArea == nil, pendingLive == nil,
            let hostApp = apps.first(where: { $0.id == frame.bundle }), !hostApp.webCapable {
-            let hasExplicitTargetApp = usesLiveDelegation
-                ? (explicitLiveApp?.id == hostApp.id)
-                : (AppTarget.explicitlyRequested(goal, apps: apps)?.id == hostApp.id || inventory == nil)
-            let sequence = SearchSequence.parse(goal, target: hostApp, allowImplicitWatch: hasExplicitTargetApp)
-            var stepZeroCmd = sequence?.command ?? SearchCommand.parse(goal, target: hostApp)
-            let stepZeroFollowUp = sequence?.followUp
-            // Grounded D1.5: if Live confirmed scope=.app in an explicitly named native app and the query
-            // is a literal substring of the user's transcript (e.g. "打开优酷视频，然后我要看名侦探柯南"),
-            // run atomic native search at Step 0 instead of 4 manual visual steps.
-            if stepZeroCmd == nil, hasExplicitTargetApp,
-               let liveDecision = liveJob?.decision, liveDecision.scope == .app,
-               let q = liveDecision.query?.trimmed, !q.isEmpty,
-               goal.range(of: q, options: [.caseInsensitive, .widthInsensitive]) != nil,
-               !hostApp.matches(q), BrowserSearch.plainQuery(q) {
-                stepZeroCmd = SearchCommand(query: q)
+            let sequence: SearchSequence?
+            let stepZeroCmd: SearchCommand?
+            if let request = liveJob {
+                sequence = nil
+                stepZeroCmd = request.nativeSearch(in: hostApp, selected: explicitLiveApp)
+            } else {
+                let explicit = AppTarget.explicitlyRequested(goal, apps: apps)?.id == hostApp.id || inventory == nil
+                sequence = SearchSequence.parse(goal, target: hostApp, allowImplicitWatch: explicit)
+                stepZeroCmd = sequence?.command ?? SearchCommand.parse(goal, target: hostApp)
             }
+            let stepZeroFollowUp = sequence?.followUp
             if let cmd = stepZeroCmd {
                 let searchAction = Action(kind: .search, text: cmd.query, scope: .app)
                 let reviewCheck = try? Core.review(LocalReview(
@@ -3107,7 +3136,7 @@ extension Session {
                         if search.submitted {
                             try await submittedQuery(cmd.query, in: frame)
                             log("已经提交搜索", detail: frame.name, icon: "magnifyingglass")
-                            let pureSearchOnly = stepZeroFollowUp == nil &&
+                            let pureSearchOnly = !usesLiveDelegation && stepZeroFollowUp == nil &&
                                 SearchCommand.parse(goal, target: hostApp) != nil &&
                                 episode == nil && !playFirst && !ordinal
                             if pureSearchOnly,
@@ -3432,12 +3461,7 @@ extension Session {
             let basePlanningGoal=confirmBeforeFollowUp.map {
                 "只读核实当前画面是否已显示「\($0)」的实际搜索结果列表。有明确结果条目时只返回 done，摘要必须含原搜索词和‘搜索结果’。只有历史、搜索框、联想、无结果、加载中或不确定则 ask。不可操作。"
             } ?? (episode.map { number in
-                [
-                    "\(actionGoal)。目标：精确进入该作品并播放第\(number)集（或第\(number)话）。请严格按三步通用选集法则执行：",
-                    "① 若当前仍在搜索结果页：绝不可在搜索结果页反复向下滚动找单集，也严禁在搜索结果页直接返回 done；若正片卡片旁已直接展开选集区间与「\(number)」集按钮可直接点，否则先点击匹配该作品的正片海报、主标题或「立即播放」进入作品播放详情页。",
-                    "② 进入播放页后，若当前只显示部分条目且目标不在其中，优先观察「选集/目录」标题同一行最右侧带有「>」箭头的整段入口文字（哪怕是暗灰色说明如「更新至… >」「全部 >」），单击并核实完整列表已展开，切勿被下方分类标签栏的「⌄」或播放器边缘侧边栏折叠箭头「>」误导。在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
-                    "③ 完成核验（严禁重复点击已播放集）：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。一旦你在上一步已点击「\(number)」集，或看到选集网格中「\(number)」所在格位（可结合相邻集号如前集与后集位置确认）已变为高亮选中或动态柱状播放条图标，说明第 \(number) 集已经成功切集播放，必须立即返回 done（摘要写明作品与第 \(number) 集），严禁对已显示播放条图标的目标集再次点击（再次点击会导致视频重头重新播放）！若遇 VIP/付费/登录拦截无法播放则返回 ask。"
-                ].joined()
+                "\(actionGoal)。核对作品和第\(number)集的实际播放状态。根据当前画面自主选择搜索、展开、导航或直接定位。点击记录、仅看见目标数字或仅选中条目都不足以证明已在播放。用 evidence 说明实际播放的内容和状态，无法确认时继续核实或如实提问。"
             } ?? actionGoal)
             let planningGoal = activeSiteReview != nil ? actionGoal + LiveSiteReview.instruction : (visualOnly && confirmBeforeFollowUp == nil)
                 ? basePlanningGoal + "（当前未提供控件 id，禁止调用 click_element，必须用 click 给出 0..1000 的 x、y 坐标）"
@@ -3491,6 +3515,9 @@ extension Session {
                 var context = reflectionHistory
                 if let hint = liveJob?.hint, !hint.isEmpty { context.append(hint) }
                 if let activeSiteReview { context.append(activeSiteReview.observation) }
+                if !practiceMode && !guide && (isComplexTask || completion.effects > 1 || modelRequestsDetail || episode != nil) {
+                    context.append("核对用户要求的整体结果。部分进展继续执行。结束必须给出 completion=verified 和最新画面可见的 evidence，不能仅复述动作。")
+                }
                 var stepProvider = prov
                 stepProvider.requiresSiteEvidence = activeSiteReview != nil
                 let cmds = try await client.planStreaming(
@@ -3685,35 +3712,34 @@ extension Session {
                 frame=try await observe(pid,id:id)
                 continue
             }
-            let doneSummaryAdmitsIncomplete: Bool = {
-                guard a.kind == .done, !practiceMode, confirmBeforeFollowUp == nil else { return false }
-                let externalRestrictions = ["版权", "地区限制", "地区版权", "仅限", "VIP", "会员", "付费", "登录", "下架", "无结果", "未找到相关", "没有相关"]
-                if externalRestrictions.contains(where: a.desc.contains) { return false }
-                let markers = ["无法", "未能", "未进入", "没有进入", "尚未", "还未", "还没", "未找到第", "没找到第", "找不到第", "需先", "需要先", "请先", "不在播放页", "不在详情页", "未能定位"]
-                return markers.contains(where: a.desc.contains)
-            }()
-            if doneSummaryAdmitsIncomplete {
-                if rejected < 3 {
-                    rejected += 1
-                    measure("input.skipped", modelStart, "模型摘要表明目标尚未完成，继续下一步", frame: frame)
-                    history.append("任务尚未完成（你刚才返回了 done，但摘要指出还未进入目标页或未完成操作：\(a.desc.redacted.compact)）。严禁在未完成目标前返回 done！若刚才点错了卡片可点左上角返回或重新点击顶部搜索框搜索目标作品，否则请直接给出下一步 click 或 scroll 坐标。")
+            if a.kind == .done, !practiceMode, !guide {
+                let complex = isComplexTask || episode != nil || completion.effects > 1 ||
+                    liveJob?.resumeFrom != nil || modelRequestsDetail
+                let requireProof = complex && !isDualBrainStage
+                let verdict = completion.assess(a, wholeGoal: requireProof)
+                let details = ["claim": a.completion?.rawValue ?? "legacy",
+                               "effects": String(completion.effects),
+                               "evidence": completion.lastEvidence?.rawValue ?? "initial",
+                               "has_proof": String(a.evidence?.trimmed.isEmpty == false)]
+                switch verdict {
+                case .accept:
+                    measure("goal.claim", .init(), "收到终态声明，继续核对本地条件", frame: frame, details: details)
+                case .reconsider(let hint):
+                    pendingStepActions.removeAll()
+                    let remaining = a.remaining?.trimmed.isEmpty == false ? a.remaining! : "核对整体目标和最近操作是否生效"
+                    if let request = liveJob { liveState.progress(remaining, owner: request.id) }
+                    measure("goal.progress", .init(), "保留进度，继续核对目标", frame: frame, details: details)
+                    history.append(hint + " 上次报告（观察数据）「\(String(a.desc.redacted.compact.prefix(180)))」，待核对「\(String(remaining.redacted.compact.prefix(240)))」。")
+                    if a.completion == .replan { rejected += 1 }
                     frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    completion.reobserved()
                     continue
+                case .unresolved:
+                    measure("goal.unverified", .init(), "未取得足够的完成依据", frame: frame, details: details)
+                    finish(.question, "暂时无法核实完整结果，已保留进度。可补充要求或继续。")
+                    return nil
                 }
-                finish(.question, a.desc)
-                return nil
-            }
-            if let episode,a.kind == .done,
-               !a.desc.contains("第"+episode+"集") && !a.desc.contains("第"+episode+"话") {
-                if rejected < 2 {
-                    rejected += 1
-                    measure("input.skipped", modelStart, "尚未核实目标集号，继续选集", frame: frame)
-                    history.append("尚未核实第\(episode)集是否已在播放。请先在选集区切换到包含 \(episode) 的集数区间并点击第 \(episode) 集，确认已在播放第 \(episode) 集后再返回 done（摘要必须写明第\(episode)集）。")
-                    frame = try await observe(pid, id: id)
-                    continue
-                }
-                finish(.question,"尚未核实第"+episode+"集是否播放。")
-                return nil
             }
             if a.kind == .done {
                 let alreadyShowingSimpleSearch: Bool = {
@@ -3744,6 +3770,10 @@ extension Session {
                     throw DiveError("模型提前结束了练习，消息未正确送达。")
                 }
                 if !practiceMode {try DesktopCapture.ensure(frame)}
+                if !practiceMode, !guide, a.completion == .verified {
+                    measure("goal.verified", .init(), "模型报告达成，符合本地结束条件", frame: frame,
+                            details: ["effects": String(completion.effects), "evidence": completion.lastEvidence?.rawValue ?? "initial"])
+                }
                 log("模型核对结果",detail:a.desc,icon:a.symbol,ms:elapsed)
                 return practiceMode ? "练习完成，已模拟发送一次。没有联系任何人。" : a.desc
             }
@@ -4047,8 +4077,8 @@ extension Session {
             let reviewLabel = liveTap == nil ? label : [label, proposal?.request.decision.text ?? ""].joined(separator: " ")
             let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && unverifiedTypedCommand
             let context=LocalReview(action:a,bundle:frame.bundle,role:role,label:reviewLabel,secure:frame.ax.secure,
-                        strict:strictForRun,expected_app:destination?.mentioned(in:goal) ?? false,
-                        explicit_text:a.text.map{goal.contains($0)} ?? false,
+                        strict:strictForRun,expected_app:destination?.mentioned(in:liveOriginalUtterance ?? goal) ?? false,
+                        explicit_text:a.text.map{(liveOriginalUtterance ?? goal).contains($0)} ?? false,
                         unverified_terminal:unverifiedTerm)
             let policyStart=Timeline.Anchor()
             measure("safety.started",policyStart,"本机安全审查",frame:frame,target:point)
@@ -4390,6 +4420,8 @@ extension Session {
             } else if let destination {
                 pendingQuery=nil
                 lastFieldPoint=nil
+                try await LiveDispatchGate.beforeInput(frame)
+                try guardCurrent(id)
                 try DesktopCapture.ensure(frame)
                 phase = .opening
                 pid=try await catalog.activate(destination)
@@ -4499,7 +4531,7 @@ extension Session {
             }
             if a.effect {rejected=0}
             if a.kind == .text {
-                unverifiedTypedCommand = !(a.text.map { goal.contains($0) } ?? false)
+                unverifiedTypedCommand = !(a.text.map { (liveOriginalUtterance ?? goal).contains($0) } ?? false)
             } else if a.kind == .key && (a.keys?.contains("RETURN") == true) {
                 unverifiedTypedCommand = false
             }
@@ -4540,6 +4572,10 @@ extension Session {
                 measure("verify.failed",verifyStart,error.localizedDescription.redacted.compact,frame:frame,target:point,
                         change:postFeedback.change,route:postFeedback.route)
                 throw error
+            }
+            completion.observed(a, evidence: postFeedback.evidence)
+            if let request = liveJob {
+                liveState.dispatched(a, observed: postFeedback.summary, owner: request.id, step: step)
             }
             let outcome = postFeedback.summary
             measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:postFeedback.change,route:postFeedback.route)
@@ -4586,6 +4622,11 @@ extension Session {
                         pendingLive = next.proposal
                         continue
                     case .fallback, .observe:
+                        if let request = liveJob, request.decision.kind == .delegate {
+                            actionGoal = request.executionGoal
+                            singleClick = false
+                            history.append(request.hint)
+                        }
                         break
                     }
                 }

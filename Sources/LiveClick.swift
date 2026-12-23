@@ -234,7 +234,7 @@ enum LiveClickReview {
         case .ask: return .ask(decision.text)
         case .observe: return waited ? .fallback : .observe
         case .click: return loading || decision.proposedTap == nil ? .fallback : .click
-        case .delegate, .steer, .cancel: return .fallback
+        case .delegate, .steer, .cancel, .resume, .pause, .status: return .fallback
         }
     }
 }

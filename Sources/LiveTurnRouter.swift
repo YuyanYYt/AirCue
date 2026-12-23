@@ -224,7 +224,10 @@ import Foundation
                 }
                 active.transcript = text
             }
-            if active.end == nil { active.end = .init() }
+            if active.end == nil {
+                active.end = .init()
+                onSpeechEnd?()
+            }
             arm(active, ms: active.responseID == nil ? responseBudget : max(responseBudget, 1800))
             resolve(active)
         case "response.created":

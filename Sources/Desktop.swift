@@ -365,6 +365,7 @@ final class AppCatalog {
             $0.bundleIdentifier==target.id && !$0.isTerminated && $0.activationPolicy == .regular
         }
         if running.count==1,let existing=running.first {
+            try await LiveDispatchGate.beforeInput()
             existing.unhide()
             _=existing.activate(options:[.activateAllWindows])
             for _ in 0..<18 {
@@ -383,12 +384,16 @@ final class AppCatalog {
         let configuration=NSWorkspace.OpenConfiguration()
         configuration.activates=true
         configuration.addsToRecentItems=false
+        try await LiveDispatchGate.beforeInput()
         let launched=try await workspace.openApplication(at:target.path,configuration:configuration)
         guard launched.bundleIdentifier==target.id else { throw DiveError("启动的应用与所选应用不一致。") }
         for attempt in 0..<45 {
             try Task.checkCancellation()
             if attempt==9,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
                DesktopCapture.window(for:launched.processIdentifier)==nil,let blank=URL(string:"about:blank") {
+                try await LiveDispatchGate.beforeInput()
+                guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
+                      DesktopCapture.window(for:launched.processIdentifier) == nil else { continue }
                 _=try await workspace.open([blank],withApplicationAt:target.path,configuration:configuration)
             }
             if workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,

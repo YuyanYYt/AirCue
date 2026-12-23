@@ -12,6 +12,16 @@ final class LiveDispatchGate: @unchecked Sendable {
 
     var generation: UInt64 { lock.withLock { revision } }
     var isPaused: Bool { lock.withLock { state == .paused } }
+    private var open: Bool { lock.withLock { state == .open } }
+
+    /// Synchronous AX reads can span an interruption after beforeInput().
+    /// Check at the final mutation boundary without locking across an IPC.
+    static var mayCommit: Bool { !Task.isCancelled && current?.open != false }
+
+    static func checkCommit() throws {
+        try Task.checkCancellation()
+        guard mayCommit else { throw TargetMoved.beforeDispatch }
+    }
 
     @discardableResult
     func pause() -> Bool {

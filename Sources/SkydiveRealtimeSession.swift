@@ -693,6 +693,10 @@ final class SkydiveRealtimeCoordinator {
         liveRouter.isCurrent(request) && awaitingReceipt[request.id] != nil
     }
 
+    func isCurrentLiveTurn(_ request: LiveRequest) -> Bool {
+        isConnected && route?.live == true && liveRouter.isCurrent(request)
+    }
+
     func canContinue(_ request: LiveRequest) -> Bool {
         isConnected && route == .liveTools && !capturePaused && !currentGuideMode &&
             liveRouter.isCurrent(request) && awaitingReceipt[request.id]?.callID == request.callID &&

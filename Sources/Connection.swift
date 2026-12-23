@@ -2135,7 +2135,7 @@ struct ReplyStream {
         let isScrollKind = effectiveKind == "scroll"
         let isKeyKind = ["key", "press", "press_key", "hotkey"].contains(effectiveKind)
         let isTextKind = ["text", "type_text", "input_text", "type", "search"].contains(effectiveKind)
-        let isDoneKind = ["done", "finish", "complete"].contains(effectiveKind)
+        let isDoneKind = ["done", "finish", "complete", "progress", "replan"].contains(effectiveKind)
         let isAskKind = effectiveKind == "ask"
         let isAnnotateKind = ["annotate", "draw", "highlight"].contains(effectiveKind)
         let isActivateKind = ["activate", "activate_app", "open_app", "switch_app", "open"].contains(effectiveKind)
@@ -2201,7 +2201,7 @@ struct ReplyStream {
                 obj.removeValue(forKey: strKey)
             }
         }
-        for proseKey in ["summary", "question"] {
+        for proseKey in ["summary", "question", "evidence", "remaining"] {
             if let s = obj[proseKey] as? String, s.contains(where: \.isNewline) {
                 obj[proseKey] = s.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }.joined(separator: " ")
             }
@@ -2216,7 +2216,7 @@ struct ReplyStream {
             "id", "element_id", "count", "button", "from", "to", "duration_ms",
             "dx", "dy", "relative", "speed", "keys", "key", "text", "app", "ms",
             "summary", "question", "reason", "thought", "explanation", "description",
-            "note", "intent", "intent_tag", "target", "scope", "site"
+            "note", "intent", "intent_tag", "target", "scope", "site", "completion", "evidence", "remaining"
         ]
         for k in Array(obj.keys) where !allowedKeys.contains(k) {
             obj.removeValue(forKey: k)
@@ -2402,7 +2402,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     {"kind":"inspect","x":500,"y":500}
     {"kind":"wait","ms":400}
     {"kind":"ask","question":"需要用户补充什么？"}
-    {"kind":"done","summary":"简短说明已观察到的结果"}
+    {"kind":"done","completion":"verified","evidence":"最新画面中可复查的目标状态","summary":"用户要求的整体结果"}
+    done 会结束整个任务。动作已派发、焦点或画面发生变化都不能证明目标完成。逐项对照用户要求，不添加未经要求的交付物。仍有工作就直接给下一步操作，绝不在完成摘要中承诺稍后继续。只反馈阶段、需换方法或结果待核实时，分别填 completion 为 progress、replan 或 unverified，并填 summary、remaining 描述现状与剩余项。仅整体目标已满足才用 verified，须写实际可见依据，省略 remaining。
     \(ModelSearchPlan.directive)
     画面已清晰可见目标时直接通过视觉识别用 click 给出目标像素中心坐标（或对标签完全吻合的原生控件用 click_element），不要反复调用 inspect 或多余的 wait。
     视觉核验与点击后自我思考修正闭环（核心准则）：
@@ -2474,6 +2475,10 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         properties["scope"] = ["type":"string", "enum":ModelSearchScope.allCases.map(\.rawValue),
                                "description":"仅 search，区分访问网址、全网、站内和应用内"]
         properties["site"] = ["type":"string", "description":"仅 page，用户限定的站点名或域名"]
+        properties["completion"] = ["type":"string", "enum":["verified","progress","replan","unverified"],
+                                    "description":"仅 done，核对用户要求的整体终态"]
+        properties["evidence"] = ["type":"string", "description":"仅 done，最新画面上证明目标已达到的具体事实"]
+        properties["remaining"] = ["type":"string", "description":"仅未完成时，仍需完成或核实的事项"]
         if siteEvidence {
             properties["site_status"] = ["type": "string", "enum": ["matched", "different", "uncertain"],
                                          "description": "按网站证据如实选择匹配、冲突或无法确认"]

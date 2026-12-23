@@ -1132,7 +1132,7 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
             } else {
                 rest.to_string()
             };
-            wrap_action(Action::Done { summary })
+            wrap_action(Action::Done { summary, completion: None, evidence: None, remaining: None })
         }
         "ask" => {
             if rest.is_empty() {

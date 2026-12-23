@@ -319,6 +319,7 @@ final class AXInspector: Sendable {
               item.frame.equalTo(target.item.frame), !Task.isCancelled,
               let latest = focusedWindow(pid: pid), CFEqual(window, latest),
               !secureInput(pid: pid), !Task.isCancelled else { return .notDispatched }
+        guard LiveDispatchGate.mayCommit else { return .notDispatched }
         switch AXUIElementPerformAction(target.element, kAXPressAction as CFString) {
         case .success:return .accepted
         case .actionUnsupported,.notImplemented:return .notDispatched
@@ -351,6 +352,7 @@ final class AXInspector: Sendable {
                 if !matching.isEmpty {
                     var anySucceeded = false
                     for action in matching {
+                        guard LiveDispatchGate.mayCommit else { return anySucceeded }
                         if AXUIElementPerformAction(current, action as CFString) == .success {
                             anySucceeded = true
                         }
@@ -403,7 +405,7 @@ final class AXInspector: Sendable {
     /// Request a normal close of a specific front window. Never terminate
     /// the app or answer a confirmation/save dialog on its behalf.
     func closeFrontWindow(pid:pid_t,expected:DesktopCapture.Window) async throws {
-        try Task.checkCancellation()
+        try await LiveDispatchGate.beforeInput()
         guard canRead(pid),!secureInput(pid:pid),let window=focusedWindow(pid:pid),
               let root=readNode(window),root.role=="AXWindow",root.subrole=="AXStandardWindow",
               let rect=root.frame,rect.close(to:expected.bounds,tolerance:8),
@@ -412,6 +414,7 @@ final class AXInspector: Sendable {
               let current=focusedWindow(pid:pid),CFEqual(current,window),
               DesktopCapture.window(for:pid)==expected else {throw DiveError("未找到当前窗口的关闭按钮。")}
         try Task.checkCancellation()
+        try LiveDispatchGate.checkCommit()
         let status=AXUIElementPerformAction(button,kAXPressAction as CFString)
         if status != .success && status != .cannotComplete {throw DiveError("当前应用没有接受关闭窗口请求。")}
     }
@@ -752,6 +755,7 @@ extension AXInspector {
               let current=focusedWindow(pid:frame.pid),CFEqual(current,w),
               !secureInput(pid:frame.pid) else {throw TargetMoved.beforeDispatch}
         try DesktopCapture.ensure(frame,point:rect.center)
+        try LiveDispatchGate.checkCommit()
         switch AXUIElementPerformAction(e,kAXPressAction as CFString) {
         case .success:return .accepted
         case .actionUnsupported,.notImplemented:return .notDispatched
@@ -996,7 +1000,7 @@ extension AXInspector {
         navigation(frame)?.address
     }
     func revealSearch(_ entry:AddressedControl,frame:Observation) async throws -> String? {
-        try Task.checkCancellation()
+        try await LiveDispatchGate.beforeInput(frame)
         guard let match=navigation(frame),match.address==entry,!secureInput(pid:frame.pid),
               let window=focusedWindow(pid:frame.pid),CFEqual(window,match.window),
               let node=readNode(match.object) else {return nil}
@@ -1004,17 +1008,20 @@ extension AXInspector {
         if node.role=="AXRow" {
             var settable:DarwinBoolean=false
             if AXUIElementIsAttributeSettable(match.object,kAXSelectedAttribute as CFString,&settable) == .success,settable.boolValue {
+                try LiveDispatchGate.checkCommit()
                 let status=AXUIElementSetAttributeValue(match.object,kAXSelectedAttribute as CFString,kCFBooleanTrue)
                 if status == .success || status == .cannotComplete {return "AXSelected"}
             }
             if let list=parent(of:match.object,pid:frame.pid),
                AXUIElementIsAttributeSettable(list,kAXSelectedRowsAttribute as CFString,&settable) == .success,settable.boolValue {
                 try DesktopCapture.ensure(frame)
+                try LiveDispatchGate.checkCommit()
                 let status=AXUIElementSetAttributeValue(list,kAXSelectedRowsAttribute as CFString,[match.object] as CFArray)
                 if status == .success || status == .cannotComplete {return "AXSelectedRows"}
             }
         }
         try DesktopCapture.ensure(frame)
+        try LiveDispatchGate.checkCommit()
         let status=AXUIElementPerformAction(match.object,kAXPressAction as CFString)
         return status == .success || status == .cannotComplete ? "AXPress":nil
     }
@@ -1028,6 +1035,7 @@ extension AXInspector {
         guard !Task.isCancelled,let front=focusedWindow(pid:pid),CFEqual(front,window),
               !secureInput(pid:pid) else {return false}
         if isFocused(element,pid:pid) {return true}
+        guard LiveDispatchGate.mayCommit else { return false }
         return AXUIElementSetAttributeValue(element,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success
     }
     /// Chromium and Electron often report `AXWebArea` for the application-level
@@ -1079,6 +1087,7 @@ extension AXInspector {
         return target
     }
     func focusSearch(_ address:AddressedControl,frame:Observation) async throws {
+        try await LiveDispatchGate.beforeInput(frame)
         let match=try sameSearch(address,frame:frame)
         _=focus(match.object,pid:frame.pid,window:match.window)
     }
@@ -1107,10 +1116,12 @@ extension AXInspector {
         return SearchEvidence.queryMatches(value,query)
     }
     func fillSearch(_ address:AddressedControl,frame:Observation,query:String) async throws {
+        try await LiveDispatchGate.beforeInput(frame)
         let match=try sameSearch(address,frame:frame)
         guard isFocused(match.object,pid:frame.pid) else {throw DiveError("没有定位到可编辑的搜索框。")}
         if hasQuery(match.object,query) {return}
         try DesktopCapture.ensure(frame)
+        try LiveDispatchGate.checkCommit()
         guard AXUIElementSetAttributeValue(match.object,kAXValueAttribute as CFString,query as CFString) == .success
         else {throw DiveError("目标应用不接受直接写入搜索词。")}
     }

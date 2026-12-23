@@ -121,6 +121,12 @@ pub(crate) enum Action {
     },
     Done {
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remaining: Option<String>,
     },
     Ask {
         question: String,
@@ -470,7 +476,11 @@ impl Action {
                     && !app.contains("..")
             }
             Wait { ms } => *ms <= 10000,
-            Done { summary } => clean(summary, 4096) && !secret(summary),
+            Done { summary, completion, evidence, remaining } => {
+                clean(summary, 4096) && !secret(summary)
+                    && matches!(completion.as_deref(), None | Some("verified" | "progress" | "replan" | "unverified"))
+                    && [evidence, remaining].into_iter().flatten().all(|s| clean(s, 600) && !secret(s))
+            }
             Ask { question } => clean(question, 500) && !secret(question),
             Annotate {
                 x,
@@ -835,6 +845,9 @@ struct CompatibleCall {
     app: Option<String>,
     ms: Option<serde_json::Value>,
     summary: Option<String>,
+    completion: Option<String>,
+    evidence: Option<String>,
+    remaining: Option<String>,
     question: Option<String>,
     reason: Option<String>,
     thought: Option<String>,
@@ -948,6 +961,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "press" | "press_key" | "hotkey" => ("key".into(), None, None),
         "activate_app" | "open_app" | "switch_app" | "open" => ("activate".into(), None, None),
         "finish" | "complete" => ("done".into(), None, None),
+        "progress" | "replan" => ("done".into(), None, None),
         "draw" | "highlight" if has_annotate_payload => ("annotate".into(), None, None),
         "clear_annotations" | "clear_annotate" | "clear" => ("clear_annotations".into(), None, None),
         "click" if c.id.is_some() && c.x.is_none() && c.y.is_none() => ("click_element".into(), None, None),
@@ -963,6 +977,19 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         value => (value.to_owned(), None, None),
     };
     let mut obj = json!({"kind": kind});
+    let mut completion = c.completion;
+    if matches!(raw_kind.as_str(), "progress" | "replan") {
+        if completion.as_ref().is_some_and(|v| v != &raw_kind) {
+            return None;
+        }
+        completion = Some(raw_kind);
+    }
+    for (name, value) in [("completion", completion), ("evidence", c.evidence), ("remaining", c.remaining)] {
+        if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
+            if kind != "done" { return None; }
+            obj[name] = json!(value);
+        }
+    }
     if let Some(btn) = implied_button {
         obj["button"] = json!(btn);
     }
@@ -1277,6 +1304,15 @@ mod tests {
         assert_eq!(cpt_map(500, -1440., 1440.), -720.);
         assert_eq!(cpt_map(1000, 100., 400.), 499.);
         assert!(cpt_map(1001, 0., 640.).is_nan())
+    }
+    #[test]
+    fn completion_evidence_is_scoped_to_terminal_reports() {
+        assert!(valid(r#"{"kind":"done","summary":"Finished","completion":"verified","evidence":"The saved item is selected"}"#));
+        assert!(valid(r#"{"kind":"done","summary":"Partial","completion":"progress","remaining":"verify output"}"#));
+        assert!(valid(r#"{"kind":"done","summary":"Legacy"}"#));
+        assert!(!valid(r#"{"kind":"done","summary":"x","completion":"unknown"}"#));
+        assert!(!valid(r#"{"kind":"click","x":1,"y":1,"evidence":"anything"}"#));
+        assert!(!valid(r#"{"kind":"done","summary":"x","evidence":"first","evidence":"other"}"#));
     }
     #[test]
     fn schema() {
