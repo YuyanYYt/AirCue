@@ -73,15 +73,12 @@ import Carbon
             guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { return "frame_expired" }
             guard !source.ax.secure, !source.limitedSharing else { return "protected_control" }
             guard LiveOperation.kinds.contains(action.kind), matches(frame) else { return "window_or_frame_changed" }
-            if action.kind != .scroll && action.kind != .drag {
-                guard source.ax.windowTitle == frame.ax.windowTitle, stillShowsResult(in: frame) else {
+            if action.kind != .drag {
+                guard stillShowsResult(in: frame) else {
                     return "scene_changed"
                 }
             }
             if action.kind == .scroll {
-                guard source.ax.windowTitle == frame.ax.windowTitle || stillShowsResult(in: frame) else {
-                    return "scene_changed"
-                }
                 guard action.point != nil else { return "outside_window" }
             }
             if action.kind == .drag {

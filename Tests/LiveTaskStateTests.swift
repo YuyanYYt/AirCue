@@ -87,11 +87,38 @@ import Foundation
         try check(state.resume(resume) == nil, "cancelled goal cannot auto-resume")
         let direct = request(.init(kind: .click, text: "展开"), "定位选项")
         state.begin(direct)
+        let followUpPerform = LiveRequest(id: direct.id, epoch: direct.epoch, utterance: direct.utterance,
+            decision: .init(kind: .perform, text: "往下滑看看", query: "剧集", detail: .compare, scope: .page,
+                            operation: Action(kind: .scroll, x: 500, y: 500, dy: -240)),
+            callID: "follow-perf", anchor: .init())
+        state.adopt(followUpPerform)
+        try check(state.current?.goal == direct.executionGoal && state.current?.detail == .compare &&
+                  state.current?.scope == .page && state.current?.query == "剧集",
+                  "follow-up perform sub-step preserves parent overarching user goal while adopting metadata")
         let delegated = LiveRequest(id:direct.id, epoch:direct.epoch, utterance:direct.utterance,
             decision:.init(kind:.delegate, text:"展开后选择目标项", detail:.dense), callID:"follow", anchor:.init())
         state.adopt(delegated)
         try check(state.current?.goal == delegated.decision.text && state.current?.detail == .dense,
                   "accepted handoff replaces the first click hint and preserves detail")
+
+        // Explicit steer / correct replacements must NOT archive the replaced resumable checkpoint into suspended
+        var corrected = LiveTaskState()
+        let abandoned = request(.init(kind: .delegate, text: "找旧电影", relation: .new), "找旧电影")
+        corrected.begin(abandoned, target: AppTarget(id: "test.video", name: "视频", path: URL(fileURLWithPath: "/Applications/Video.app")))
+        corrected.finish(owner: abandoned.id, state: .question, result: "选哪部？", steps: 1)
+        let steerReplace = request(.init(kind: .steer, text: "改找新电影", relation: .correct), "不对，找新电影")
+        corrected.begin(steerReplace)
+        try check(corrected.suspended == nil, "explicit steer/correct replacement does not archive replaced checkpoint into suspended")
+        corrected.finish(owner: steerReplace.id, state: .completed, result: "已找到", steps: 1)
+        try check(corrected.resume(resume) == nil, "replaced checkpoint cannot resurrect on later resume")
+
+        var correctRelation = LiveTaskState()
+        correctRelation.begin(abandoned)
+        correctRelation.pause()
+        correctRelation.finish(owner: abandoned.id, state: .stopped, result: "paused", steps: 1)
+        let delegateCorrect = request(.init(kind: .delegate, text: "换成另一个", relation: .correct), "换成另一个")
+        correctRelation.begin(delegateCorrect)
+        try check(correctRelation.suspended == nil, "delegate with relation=.correct does not archive replaced checkpoint into suspended")
 
         // Preserving paused checkpoint across subsequent click/perform/new runs and brief TTL
         var preserved = LiveTaskState()
@@ -158,6 +185,14 @@ import Foundation
         state.begin(more)
         try check(state.current?.original.contains("字号也统一") == true && state.current?.receipts.count == 1,
                   "follow-up preserves facts and actual words")
+        var followState = LiveTaskState()
+        let firstApp = AppTarget(id: "test.first", name: "首选应用", path: URL(fileURLWithPath: "/Applications/First.app"))
+        let firstJob = request(.init(kind: .delegate, text: "打开首选应用", relation: .new), "打开首选应用")
+        followState.begin(firstJob, target: firstApp)
+        followState.finish(owner: firstJob.id, state: .completed, result: "已打开", steps: 1)
+        let followReq = followState.continuing(request(.init(kind: .delegate, text: "接着点下一步", relation: .followUp), "接着点下一步"))
+        try check(followReq.resumeFrom?.targetBundle == firstApp.id, "followUp carries prior targetBundle for app restoration")
+
         let different = state.continuing(request(.init(kind:.delegate, text:"查资料", relation:.new)))
         try check(different.resumeFrom == nil, "independent goals have no borrowed progress")
         let oldJSON = LiveDecision.decode(#"{"kind":"answer_user","text":"蓝色"}"#)!
@@ -253,6 +288,17 @@ import Foundation
             gate.cancel()
             try check(!LiveDispatchGate.mayCommit,"cancelled AX side effects")
         }
+
+        // Pausing LiveDispatchGate mid-glide rejects moveSystem with TargetMoved.beforeDispatch
+        let glideGate = LiveDispatchGate()
+        let exec = InputExecutor(isolated: false, virtualInput: VirtualInput(cgPoster: { _ in true }, transport: { _ in noErr }))
+        try LiveDispatchGate.$current.withValue(glideGate) {
+            glideGate.pause()
+            do {
+                try exec.moveSystem(frame.bounds.center, frame: frame)
+                throw Failure.failed("expected TargetMoved.beforeDispatch when gate is paused during moveSystem")
+            } catch TargetMoved.beforeDispatch {}
+        }
     }
 
     private static func postActionOwnership() async throws {
@@ -294,8 +340,10 @@ import Foundation
         let finish = LiveDecision(kind:.finish,text:"已选定",evidence:"目标行被选中")
         try check(!LiveClickReview.canFinish(finish,evidence:.focus,refreshed:false,multiStep:false) &&
                   !LiveClickReview.canFinish(finish,evidence:.loading,refreshed:false,multiStep:true) &&
+                  !LiveClickReview.canFinish(finish,evidence:.loading,refreshed:true,multiStep:true) &&
                   LiveClickReview.canFinish(finish,evidence:.controls,refreshed:false,multiStep:true) &&
+                  LiveClickReview.canFinish(finish,evidence:.controls,refreshed:true,multiStep:true) &&
                   !LiveClickReview.canFinish(.init(kind:.finish,text:"完成"),evidence:.controls,refreshed:false,multiStep:true),
-                  "focus is not completion and complex goals need evidence")
+                  "focus and still-loading frames are not completion and complex goals need evidence")
     }
 }

@@ -2427,7 +2427,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     5) 折叠列表与展开入口准则：当详情页/播放页局部仅露出少量条目（如几集/几章）且滚动无效时，优先观察区块标题（如「选集」「目录」「章节」「全部」）同一行最右侧带有「>」箭头的整段入口文字（哪怕样式较暗，例如「更新至… >」「共…章 >」「全部 >」），它往往才是展开完整面板的真正入口；不要被下方横向分类标签栏末尾的「⌄」或播放器边线用于收起侧边栏的「>」误导。
     6) 极简输出提速：调用 operate 工具时，intent 保持 2 到 5 字（如「点销量」「搜袜子」）；常规明确步骤可省略 thought 或控制在 12 字以内，仅在纠偏/疑难场景写简短推理，以压低首字与总响应耗时。
     用户明确要求全网搜索或浏览器是空白新标签页，才使用地址栏。用户要求在某个页面里搜索，或者刚进入网站后继续说搜索时，必须在该网站正文内找搜索框，不能切到浏览器地址栏、新建标签页或用页面查找快捷键。先看到所需网站的结果区，再按顺序点选条目。输入框已经显示目标文字时，不重复输入也不点击清除按钮；需要提交搜索请直接按 RETURN。已提交搜索后，若结果还未加载请等待，不要再次按回车或重复点搜索。搜索框里的文字、最近搜索、历史记录、热搜和联想下拉不能证明搜索成功。看到实际结果区、明确的无匹配提示或实时筛选列表才可报告完成，在 summary 简述看到的结果。用户只要求搜索时，不要打开某个条目。若用户在和你对话、提问（如数学计算、询问当前屏幕内容、闲聊或确认状态）且不需要点击或键入，请直接一步返回 {"kind":"done","summary":"直接自然友好的中文回答"}（若需反问用户则用 ask），不要点击任何屏幕位置。
-    可以使用的 macOS 原生按键包括 RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[、CMD+]、CMD+=、CMD+-、CMD+0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。组合键要拆成数组。向下滚动 dy 为负。
+    可以使用的 macOS 原生按键包括 RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[、CMD+]、CMD+=、CMD+-、CMD+0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。组合键要拆成数组。滚轮单位为像素，往上看前文 dy 为正，往下看后文 dy 为负。
     """
     }
 

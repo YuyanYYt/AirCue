@@ -753,6 +753,7 @@ struct InputExecutor {
 
     func moveSystem(_ p: CGPoint, frame: Observation) throws {
         guard !isolated else { return }
+        try LiveDispatchGate.checkCommit()
         try DesktopCapture.ensure(frame)
         let (ev, payload) = mouseEvent(.mouseMoved, p)
         try post(ev, payload: payload)

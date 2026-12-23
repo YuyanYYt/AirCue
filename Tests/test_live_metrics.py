@@ -1,6 +1,9 @@
 """Synthetic timestamps only. No speech, desktop or provider credentials."""
+import os
+import sys
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from LiveRunMetrics import summarize
 
 
@@ -62,6 +65,20 @@ class CorrelationTests(unittest.TestCase):
         self.assertEqual(result["events"]["input.close"], 1)
         self.assertEqual(result["events"]["input.media"], 1)
         self.assertNotIn("ended_without_recorded_input", result["events"])
+
+    def test_takeover_and_interrupted_input_stages_are_counted(self):
+        result = summarize([
+            row("live.job.takeover", 10, 12, run="r-take"),
+            row("input.click.interrupted", 20, 25, run="r-take"),
+            row("input.confirm.interrupted", 30, 36, run="r-take"),
+            row("input.click_element.interrupted", 40, 44, run="r-take"),
+            row("input.move.interrupted", 50, 55, run="r-take"),
+        ])
+        self.assertEqual(result["events"]["live.job.takeover"], 1)
+        self.assertEqual(result["events"]["input.click.interrupted"], 1)
+        self.assertEqual(result["events"]["input.confirm.interrupted"], 1)
+        self.assertEqual(result["events"]["input.click_element.interrupted"], 1)
+        self.assertEqual(result["events"]["input.move.interrupted"], 1)
 
 
 if __name__ == "__main__":

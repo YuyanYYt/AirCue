@@ -550,6 +550,13 @@ import AppKit
         let scrollAct = Action(kind: .scroll, x: 500, y: 500, dy: -300)
         try check(scrollEv.operationRejection(scrollAct, in: scrollFrame) == nil,
                   "scroll survives minor title badge and background video updates")
+        // Major intra-window sub-pane swap must reject scroll even when windowTitle is unchanged
+        scene.image = try Scene.picture(1536, reversed: true)
+        let swappedScrollFrame = await scene.read()
+        try check(scrollEv.operationRejection(scrollAct, in: swappedScrollFrame) == "scene_changed",
+                  "scroll rejects major intra-window content change even when windowTitle matches")
+        scene.image = try Scene.picture(1536)
+        scene.title = ""
         let outsideScroll = Action(kind: .scroll, x: 500, y: 10, dy: -300)
         try check(scrollEv.operationRejection(outsideScroll, in: scrollFrame) == "outside_window",
                   "scroll outside window is rejected")
@@ -598,6 +605,15 @@ import AppKit
         let keyFrame = frameWithFocus("", nil)
         try check(textEv.operationRejection(Action(kind: .key, keys: ["DOWN"]), in: keyFrame) == nil,
                   "nav key allowed when focused role/frame unchanged")
+        // Dynamic window title badge update must not falsely reject .key or .activate when stillShowsResult passes
+        let badgeKeyAX = AXContext(windowTitle: "Editor · 进度 80%", windowFrame: scene.surface.bounds, items: [],
+                                   focusedRole: "", secure: false, focusedFrame: nil)
+        let badgeKeyFrame = Observation(pid: scene.surface.pid, bundle: "test.scene", name: "", windowID: scene.surface.window,
+                                        bounds: scene.surface.display, ax: badgeKeyAX, picture: scene.image, captured: Date(),
+                                        limitedSharing: false, isDesktop: true, windowBounds: scene.surface.bounds)
+        try check(textEv.operationRejection(Action(kind: .key, keys: ["DOWN"]), in: badgeKeyFrame) == nil &&
+                  textEv.operationRejection(Action(kind: .activate, app: "Notes"), in: badgeKeyFrame) == nil,
+                  "dynamic title badge does not cause false rejection when stillShowsResult passes")
 
         // 4. Kind-aware repeat protection in LiveTapProposal: allows multi-step scroll & nav key, blocks duplicate text
         let navKey = Action(kind: .key, keys: ["DOWN"])

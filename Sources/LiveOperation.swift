@@ -13,7 +13,7 @@ enum LiveOperation {
             "kind": ["type": "string", "enum": kinds.map(\.rawValue)],
             "x": coordinate, "y": coordinate, "to_x": coordinate, "to_y": coordinate,
             "dx": ["type": "integer", "minimum": -2400, "maximum": 2400],
-            "dy": ["type": "integer", "minimum": -2400, "maximum": 2400],
+            "dy": ["type": "integer", "minimum": -2400, "maximum": 2400, "description": "滚轮像素。向上看前文用正值，向下看后文用负值"],
             "duration_ms": ["type": "integer", "minimum": 60, "maximum": 5000],
             "keys": ["type": "array", "items": ["type": "string"]],
             "text": ["type": "string", "description": "输入原文或实际检索词、已知网址"],
@@ -25,7 +25,7 @@ enum LiveOperation {
             "required": ["kind", "goal"], "additionalProperties": false]
         return [
             "type": "function", "name": LiveDecision.Kind.perform.rawValue,
-            "description": "根据当前画面提议一个动作。scroll 给 x,y,dx,dy（下滚 dy 为负）；drag 从 x,y 到 to_x,to_y；key 给 keys；text 给 text；search 给 scope 和 text；activate 给 app。只填该动作字段。",
+            "description": "根据当前画面提议一个动作。scroll 给 x,y,dx,dy（向上 dy>0，向下 dy<0）；drag 从 x,y 到 to_x,to_y；key 给 keys；text 给 text；search 给 scope 和 text；activate 给 app。只填该动作字段。",
             "parameters": parameters
         ]
     }

@@ -68,7 +68,8 @@ struct LiveTaskState: Sendable {
         expireIfIdle(now: now)
         pauseRequested = false
         if let prev = current, prev.phase.resumable,
-           request.decision.kind != .resume, request.decision.relation != .followUp {
+           request.decision.kind != .resume, request.decision.kind != .steer,
+           request.decision.relation != .followUp, request.decision.relation != .correct {
             if prev.phase == .paused || prev.phase == .awaitingUser || suspended == nil || suspended?.phase == .blocked {
                 suspended = prev
             }
@@ -128,7 +129,9 @@ struct LiveTaskState: Sendable {
     mutating func adopt(_ request: LiveRequest) {
         guard (request.decision.kind == .delegate || request.decision.kind == .perform),
               current?.id == request.id, current?.phase == .running else { return }
-        current?.goal = request.executionGoal
+        if request.decision.kind == .delegate {
+            current?.goal = request.executionGoal
+        }
         if let detail = request.decision.detail { current?.detail = detail }
         if let scope = request.decision.scope { current?.scope = scope }
         if let site = request.decision.site { current?.site = site }
@@ -261,6 +264,11 @@ struct CompletionTracker {
         case accept
         case reconsider(String)
         case unresolved
+    }
+
+    /// A request for consent in a mixed batch must precede all effects.
+    static func requiredDecision(in actions: [Action]) -> Action? {
+        actions.first { $0.kind == .ask && $0.decision_required == true }
     }
 
     /// A terminal claim made before an input cannot verify its aftermath.

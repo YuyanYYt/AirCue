@@ -280,8 +280,7 @@ enum LiveClickReview {
     static func canFinish(_ decision: LiveDecision, evidence: ActionFeedback.Evidence,
                           refreshed: Bool, multiStep: Bool) -> Bool {
         guard decision.kind == .finish, decision.remaining?.trimmed.isEmpty != false else { return false }
-        guard ![.unchanged, .focus, .focusReady, .background].contains(evidence),
-              evidence != .loading || refreshed else { return false }
+        guard ![.unchanged, .focus, .focusReady, .background, .loading].contains(evidence) else { return false }
         return !(multiStep || refreshed) || decision.evidence?.trimmed.isEmpty == false
     }
 

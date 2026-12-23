@@ -53,6 +53,62 @@ import Foundation
         try check(!session.busy && !session.listening && session.records.first?.state == .stopped &&
                   session.tasks.first?.state == .stopped && calls == 0,
                   "ending voice must not record successful execution on an interrupted run")
+
+        // Cancelling a ReviewCard confirmation keeps active resident listening alive
+        actor StrictConfirmStub: ActionPlanner {
+            func plan(provider: Provider, goal: String, frame: Observation, history: [String], apps: [String]) async throws -> Action {
+                try Core.parse(#"{"kind":"click_element","id":2}"#)
+            }
+        }
+        var strictPrefs = Preferences()
+        strictPrefs.activeProvider = ProviderPreset(
+            id: "test-strict", name: "Test Strict",
+            baseURL: "https://example.invalid/v1", apiProtocol: .chat,
+            model: "test-model", useToolCalls: false, thinking: .off, builtIn: false
+        )
+        strictPrefs.strict = true
+        let keepSession = Session(directory: directory, ephemeral: true, client: StrictConfirmStub(),
+                                  resolveProvider: { try Provider($0, token: "fake-token") })
+        keepSession.prefs = strictPrefs
+        keepSession.configured = true
+        keepSession.start(simulation: true)
+        keepSession.listening = true
+        let deadline = ContinuousClock.now + .seconds(2)
+        while keepSession.pending == nil && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard let card = keepSession.pending else {
+            throw Failure.failed("expected ReviewCard prompt in strict mode")
+        }
+        keepSession.respond(false, card: card.id)
+        let stopDeadline = ContinuousClock.now + .seconds(2)
+        while keepSession.busy && .now < stopDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try check(!keepSession.busy && keepSession.listening && keepSession.phase == .finished(.stopped),
+                  "cancelling ReviewCard preserves active resident voice listening")
+        keepSession.listening = false
+
+        // Task CancellationError while attempt == id also preserves active resident listening
+        actor CancellingStub: ActionPlanner {
+            func plan(provider: Provider, goal: String, frame: Observation, history: [String], apps: [String]) async throws -> Action {
+                throw CancellationError()
+            }
+        }
+        let cancelSession = Session(directory: directory, ephemeral: true, client: CancellingStub(),
+                                    resolveProvider: { try Provider($0, token: "fake-token") })
+        cancelSession.prefs = strictPrefs
+        cancelSession.prefs.strict = false
+        cancelSession.configured = true
+        cancelSession.start(simulation: true)
+        cancelSession.listening = true
+        let cancelDeadline = ContinuousClock.now + .seconds(2)
+        while cancelSession.busy && .now < cancelDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try check(!cancelSession.busy && cancelSession.listening && cancelSession.phase == .finished(.stopped),
+                  "CancellationError with matching attempt preserves active resident voice listening")
+        cancelSession.listening = false
         print("PASS stopping a WebRTC task records stopped in both history and tasks")
     }
 
