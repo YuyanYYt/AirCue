@@ -70,7 +70,7 @@ actor WebRTCReservationPool {
             "instructions": instructions,
             "turn_detection": [
                 "type": "server_vad", "threshold": 0.4,
-                "prefix_padding_ms": 180, "silence_duration_ms": 360
+                "prefix_padding_ms": 140, "silence_duration_ms": 240
             ],
             "tools": route == .liveTools ? LiveDecision.tools(guide: guideMode) : []
         ]

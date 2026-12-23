@@ -262,17 +262,17 @@ final class AppCatalog {
         if running.count==1,let existing=running.first {
             existing.unhide()
             _=existing.activate(options:[.activateAllWindows])
-            for _ in 0..<8 {
+            for _ in 0..<18 {
                 try Task.checkCancellation()
                 if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
                    DesktopCapture.window(for:existing.processIdentifier) != nil {
-                    try await Task.sleep(for:.milliseconds(120))
+                    try await Task.sleep(for:.milliseconds(40))
                     if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
                        DesktopCapture.window(for:existing.processIdentifier) != nil {
                         return existing.processIdentifier
                     }
                 }
-                try await Task.sleep(for:.milliseconds(75))
+                try await Task.sleep(for:.milliseconds(25))
             }
         }
         let configuration=NSWorkspace.OpenConfiguration()

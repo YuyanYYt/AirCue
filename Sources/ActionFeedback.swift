@@ -27,6 +27,9 @@ struct ActionFeedback: Sendable {
             switch self {
             case .window, .title: return true
             case .focus, .focusReady, .controls: return kind != .scroll
+            case .editor: return kind == .text
+            case .viewport: return kind == .scroll
+            case .content: return kind == .click || kind == .clickElement
             default: return false
             }
         }
@@ -101,10 +104,10 @@ struct ActionFeedback: Sendable {
         let first: Int
         switch action.kind {
         case .activate: first = 0
-        case .key, .text: first = 35
-        case .scroll: first = 90
+        case .key, .text: first = 25
+        case .scroll: first = 65
         case .click, .clickElement: first = 165
-        default: first = 60
+        default: first = 50
         }
         var due = single ? 0 : min(first, max(first, nominal / 2))
         let region = Region(action, in: before)
@@ -133,7 +136,7 @@ struct ActionFeedback: Sendable {
             let limit = nominal + (late ? min(260, nominal) : 0)
             if elapsed >= limit { return result }
             if result.changed {
-                due = min(limit, elapsed + 65)
+                due = min(limit, elapsed + 45)
             } else {
                 due = elapsed < nominal ? nominal : limit
             }

@@ -115,21 +115,21 @@ final class BailianRealtimeSocket: @unchecked Sendable {
 
     /// Encode CGImage to JPEG guaranteed under `maxRawBytes` (DashScope realtime server enforces
     /// a strict 262,144-byte WebSocket frame limit; 192KB raw ≈ 256KB base64 + ~50B JSON envelope).
-    /// Preserves high initial resolution (up to 1440px) and gentle quality/scale ladders so dense
-    /// UI text stays sharp without tripping close code 1009.
+    /// Caps WS fast-path at 1280px so encoding completes in 1 pass with minimal latency and crisp UI text,
+    /// while HTTP VL models receive full 1568px captures directly.
     static func encodeFrame(_ image: CGImage, maxRawBytes: Int = 192_000) throws -> Data {
         var current = image
         let longEdge = max(current.width, current.height)
-        if longEdge > 1440, let scaled = downscale(current, scale: 1440.0 / CGFloat(longEdge)) {
+        if longEdge > 1280, let scaled = downscale(current, scale: 1280.0 / CGFloat(longEdge)) {
             current = scaled
         }
-        for pass in 0..<4 {
-            let qualities = pass == 0 ? [0.86, 0.80, 0.74, 0.68, 0.60] : [0.78, 0.70, 0.60, 0.50]
+        for pass in 0..<3 {
+            let qualities = pass == 0 ? [0.78, 0.68, 0.56] : [0.68, 0.56, 0.44]
             for q in qualities {
                 let data = try jpegData(current, quality: q)
                 if data.count <= maxRawBytes { return data }
             }
-            guard let smaller = downscale(current, scale: 0.84) else { break }
+            guard let smaller = downscale(current, scale: 0.82) else { break }
             current = smaller
         }
         let fallback = try jpegData(current, quality: 0.30)
@@ -463,12 +463,11 @@ actor RealtimeVideoPlanner {
     }
 
     static func instructions(guideMode: Bool, speakWhileExecuting: Bool = false) -> String {
-        ModelClient.directive(withElements: false, speakWhileExecuting: speakWhileExecuting)
+        _ = speakWhileExecuting
+        return ModelClient.directive(withElements: false, speakWhileExecuting: false)
             + (guideMode ? "\n" + ModelClient.guideDirective : "")
             + "\n调用 operate 执行 click / move / scroll 时，必须直接传顶层整数 x 和 y（0..1000），严禁把点击坐标放进 to 或 from（from/to 仅用于 drag 拖拽），且确保 JSON 无多余逗号。"
-            + (speakWhileExecuting
-               ? "\n当前处于实时视频流模式：屏幕最新画面帧会持续传入。每一步在调用 operate 工具前可先用一句简短自然中文播报动作，禁止只回复聊天文字。"
-               : "\n当前处于实时视频流模式：屏幕最新画面帧会持续传入。每一步必须且仅调用一次 operate 工具，禁止只回复聊天文字。")
+            + "\n当前处于极速实时视频流模式：不要输出前置口头播报文字，每一步直接且仅调用一次 operate 工具；常规明确步骤省略 thought 或不超过 10 字，优先用原子 search 一步完成访问网址或搜索。"
     }
 
     private func handshake(for provider: Provider) -> Handshake {

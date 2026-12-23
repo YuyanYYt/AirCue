@@ -4148,13 +4148,13 @@ extension Session {
         var location=await ax.locationState(frame,query:query,afterShortcut:false)
         if !BrowserSearch.blankTitle(frame.ax.windowTitle) || location?.1 != .empty {
             try await shortcut("T","已请求新标签页")
-            try await Task.sleep(for:.milliseconds(235))
+            try await Task.sleep(for:.milliseconds(150))
             frame=try await observe(first.pid,id:id)
             location=await ax.locationState(frame,query:query,afterShortcut:false)
             if location?.1 != .empty {
                 try await shortcut("L","已请求定位地址栏")
                 afterShortcut=true
-                try await Task.sleep(for:.milliseconds(110))
+                try await Task.sleep(for:.milliseconds(75))
                 frame=try await observe(first.pid,id:id)
                 location=await ax.locationState(frame,query:query,afterShortcut:true)
             }
@@ -4181,10 +4181,10 @@ extension Session {
         let checking=Timeline.Anchor()
         let editingWindow=frame.windowID
         var stateAfterTyping=AXInspector.FieldState.missing
-        for delay in [45,85,150,200] {
+        for delay in [30,60,120,180] {
             try await Task.sleep(for:.milliseconds(delay))
             try guardCurrent(id)
-            if delay==150 {
+            if delay==120 {
                 try DesktopCapture.ensure(frame)
                 frame=try await observe(first.pid,id:id)
                 guard frame.windowID==editingWindow else {throw WindowTransition.changing}
@@ -4218,7 +4218,7 @@ extension Session {
         log("已提交搜索",detail:frame.name,icon:"magnifyingglass")
         phase = .observing
         let result=Timeline.Anchor()
-        for delay in [100,180,300,500,800,1200] {
+        for delay in [80,140,240,420,700,1000] {
             try await Task.sleep(for:.milliseconds(delay))
             frame = try await observe(first.pid,id:id)
             let surface = await ax.browserSurface(frame)
