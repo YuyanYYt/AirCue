@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import Foundation
 import Vision
 
@@ -44,13 +45,21 @@ enum VisualSearch {
     }
     private static let recognition=DispatchQueue(label:"com.aircue.mac.local.ocr",qos:.userInitiated)
     // Vision can spend seconds loading the language model on first use. Get
-    // this out of the input path. A blank buffer needs no screen permission.
+    // this out of the input path. A blank image may skip the recognition
+    // stage entirely. Render only a small local sample, without screen access.
     private static let preheat:Void = {
         recognition.async {
             guard let ctx=CGContext(data:nil,width:384,height:96,bitsPerComponent:8,bytesPerRow:0,
-                space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue),
-                let image=ctx.makeImage() else {return}
-            try? VNImageRequestHandler(cgImage:image,options:[:]).perform([request(height:48)])
+                space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue) else {return}
+            ctx.setFillColor(gray:1,alpha:1)
+            ctx.fill(CGRect(x:0,y:0,width:384,height:96))
+            let sample = NSAttributedString(string:"文字 Aa 123", attributes:[
+                NSAttributedString.Key(kCTFontAttributeName as String):CTFontCreateWithName("Helvetica" as CFString,40,nil),
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String):CGColor.black])
+            ctx.textPosition = CGPoint(x:24,y:28)
+            CTLineDraw(CTLineCreateWithAttributedString(sample),ctx)
+            guard let image=ctx.makeImage() else {return}
+            try? VNImageRequestHandler(cgImage:image,options:[:]).perform([request(height:96)])
         }
     }()
     static func prepare() {_=preheat}

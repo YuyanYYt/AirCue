@@ -93,6 +93,57 @@ enum ClickAlignmentTests {
                 return samples == 1 ? focusOnly : frame(nil, id: 10)
             })
         try check(delayed.evidence == .window && delayed.samples == 2, "wait for actual navigation after a web focus change")
+        try await clickPacing(tap)
         print("PASS single-request click alignment, rejection, stale frame checks, focus and navigation feedback")
+    }
+
+    private static func clickPacing(_ tap: Action) async throws {
+        func preview(_ action: Action, _ decision: Review.Decision = .allow, risk: RiskLevel = .low,
+                     pace: Pace = .fast, isolated: Bool = true, strict: Bool = false, practice: Bool = false) -> Bool {
+            CursorRoute.canPreview(action, review: Review(decision: decision, reason: "", risk: risk),
+                pace: pace, privatePointer: isolated, strict: strict, practice: practice)
+        }
+        try check(preview(tap) && !preview(tap, .block) && !preview(tap, .confirm) &&
+                  !preview(tap, risk: .high) && !preview(tap, isolated: false) &&
+                  !preview(tap, strict: true) && !preview(tap, practice: true) &&
+                  !preview(tap, pace: .balanced) && !preview(tap, pace: .precise),
+                  "only preview unprompted fast private coordinate taps")
+        for other in [Action(kind: .clickElement, id: 1), Action(kind: .click, x: 15, y: 31, count: 2),
+                      Action(kind: .click, x: 15, y: 31, button: "right"), Action(kind: .move, x: 15, y: 31)] {
+            try check(!preview(other), "never preview semantic clicks, gestures or hardware moves")
+        }
+        for (quiet, final, minimum) in [(0, true, 85), (60, true, 85), (135, true, 135), (60, false, 160)] {
+            let pacing = ClickPacing(config: .init(clickQuietPeriodMs: quiet))
+            let start = ContinuousClock.now
+            try await pacing.afterMouseUp(final: final)
+            let elapsed = start.duration(to: .now)
+            try check(elapsed >= .milliseconds(minimum), "preserve hover, configured quiet period and inter-click gap")
+        }
+        let pacing = ClickPacing(config: .init(clickQuietPeriodMs: 2000))
+        let settling = Task { try await pacing.afterMouseUp(final: true) }
+        try await Task.sleep(for: .milliseconds(15))
+        settling.cancel()
+        do {
+            try await settling.value
+            throw Failure.failed("stop should cancel settling after mouse up")
+        } catch is CancellationError {}
+        pacing.cancel()
+        try await pacing.waitIfNeeded()
+
+        let timing = ClickTiming(start: 1_000_000)
+        timing.mark(.focus, at: 3_250_000)
+        timing.mark(.hit, at: 4_000_000)
+        timing.mark(.settle, at: 89_000_000)
+        let log = Timeline()
+        let directory = URL(fileURLWithPath: ".build/clock-\(UUID().uuidString)", isDirectory: true)
+        try log.setDirectory(directory)
+        log.record("input.click", since: .init(), run: "fixture", step: 1, app: "", effect: "ok",
+                   clickMS: timing.milliseconds)
+        log.flush()
+        guard let url = log.url, let row = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String:Any],
+              let measured = row["click_ms"] as? [String:Double] else { throw Failure.failed("click timing JSON") }
+        try check(measured == ["focus":2.25, "hit":0.75, "settle":85] && row["live_meta"] == nil,
+                  "phase durations are numeric, disjoint and carry no UI contents")
+        print("PASS private click preview eligibility, release timers, cancellation and click timeline")
     }
 }

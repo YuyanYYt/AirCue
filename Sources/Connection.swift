@@ -419,6 +419,8 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
 struct Preferences: Codable, Equatable, Sendable {
     var profileName = ""
     var otherProfiles: [ModelProfile] = []
+    /// A missing value keeps the screen-sharing scope of a pre-existing profile.
+    var allowWebRTCScreen: Bool?
     var providers: [ProviderPreset] = ProviderPreset.defaults
     var activeProviderID: String = "manual-default"
     var pace: Pace = .balanced
@@ -765,6 +767,7 @@ extension Preferences {
         let defaults = Preferences()
         profileName = try c.decodeIfPresent(String.self, forKey: .profileName) ?? ""
         otherProfiles = try c.decodeIfPresent([ModelProfile].self, forKey: .otherProfiles) ?? []
+        allowWebRTCScreen = try c.decodeIfPresent(Bool.self, forKey: .allowWebRTCScreen)
         customTranscriptionModel = try c.decodeIfPresent(String.self, forKey: .customTranscriptionModel) ?? ""
         providers = try c.decodeIfPresent([ProviderPreset].self, forKey: .providers) ?? defaults.providers
         activeProviderID = try c.decodeIfPresent(String.self, forKey: .activeProviderID) ?? defaults.activeProviderID
@@ -1183,6 +1186,8 @@ enum Vault {
 }
 
 struct Provider: Sendable {
+    // Per-request evidence, deliberately excluded from saved model profiles.
+    var requiresSiteEvidence = false
     let preferences: Preferences
     let token: String
     init(_ preferences: Preferences, token: String? = nil) throws {
@@ -1769,7 +1774,7 @@ struct ReplyStream {
         ended = true
     }
 
-    private static func hasDuplicateTopLevelKeys(_ jsonText: String) -> Bool {
+    static func hasDuplicateTopLevelKeys(_ jsonText: String) -> Bool {
         let bytes = Array(jsonText.utf8)
         var i = 0
         func skipWS() {
@@ -1779,22 +1784,20 @@ struct ReplyStream {
             guard i < bytes.count, bytes[i] == 0x22 else { return nil }
             i += 1
             let start = i
-            var out = [UInt8]()
+            var escaped = false
             while i < bytes.count {
                 let b = bytes[i]
                 if b == 0x22 {
                     i += 1
-                    return String(bytes: out.isEmpty ? Array(bytes[start..<(i - 1)]) : out, encoding: .utf8)
+                    if escaped {
+                        return try? JSONDecoder().decode(String.self, from: Data(bytes[(start - 1)..<i]))
+                    }
+                    return String(bytes: bytes[start..<(i - 1)], encoding: .utf8)
                 }
                 if b == 0x5C {
-                    if out.isEmpty { out.append(contentsOf: bytes[start..<i]) }
+                    escaped = true
                     i += 1
-                    guard i < bytes.count else { return nil }
-                    out.append(bytes[i])
-                    i += 1
-                    continue
                 }
-                if !out.isEmpty { out.append(b) }
                 i += 1
             }
             return nil
@@ -2249,6 +2252,15 @@ struct ReplyStream {
         return try CommandTokenizer.parse(cleaned)
     }
 
+    func siteStatus() -> String? {
+        let raw = arguments.trimmed.isEmpty ? Self.stripCodeFence(text.trimmed) : arguments.trimmed
+        guard ended, !Self.hasDuplicateTopLevelKeys(raw),
+              let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let status = object["site_status"] as? String,
+              ["matched", "different", "uncertain"].contains(status) else { return nil }
+        return status
+    }
+
     func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
         let rawSource = !arguments.trimmed.isEmpty ? arguments.trimmed : Self.stripCodeFence(text.trimmed)
         guard let start = rawSource.firstIndex(of: "{"),
@@ -2283,6 +2295,7 @@ struct ReplyStream {
 }
 
 enum PlannerStreamEvent: Sendable {
+    case siteStatus(String)
     case spokenDelta(String)
     case thinking(intent: String?, thought: String?, target: String? = nil)
     case command(DecodedCommand)
@@ -2398,7 +2411,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     annotate 中，x/y 为 0 到 1000 整数；若给出 w/h（大于 0），则 (x,y) 为框的左上角；若 w/h 为 0，则 (x,y) 为中心点。shape 支持 box、rectangle、circle、arc、line、polyline、arrow、text1、label；可附带 color、strokeWidth、radius、startAngle、endAngle、points；label 为简短中文提示（最多 120 字）。
     """
 
-    private static func actionParameters(guideMode: Bool, withElements: Bool = true) -> [String: Any] {
+    private static func actionParameters(guideMode: Bool, withElements: Bool = true, siteEvidence: Bool = false) -> [String: Any] {
         let integer: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
         let point: [String: Any] = ["type": "object", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
         if guideMode {
@@ -2441,14 +2454,18 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             "intent": ["type": "string", "description": "2-6字当前子目标短签（如：新建文件夹、关闭弹窗）"],
             "thought": ["type": "string", "description": "一句简短的画面变化核对与推理"]
         ]
+        if siteEvidence {
+            properties["site_status"] = ["type": "string", "enum": ["matched", "different", "uncertain"],
+                                         "description": "按网站证据如实选择匹配、冲突或无法确认"]
+        }
         if withElements {
             properties["id"] = ["type": "integer", "minimum": 1]
         }
         return ["type": "object", "properties": properties, "required": ["kind"], "additionalProperties": false]
     }
 
-    static func chatTool(guideMode: Bool = false, withElements: Bool = true) -> [String: Any] {
-        ["type": "function", "function": ["name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements)]]
+    static func chatTool(guideMode: Bool = false, withElements: Bool = true, siteEvidence: Bool = false) -> [String: Any] {
+        ["type": "function", "function": ["name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence)]]
     }
 
     /// Full-display WebRTC tool schema: uses pure 0..1000 visual coordinates (omits window-scoped `click_element` id and local `search` shortcut).
@@ -2484,8 +2501,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return ["type": "function", "function": ["name": "operate", "description": "只提交一步桌面操作，坐标相对整个显示器左上角为 0..1000 整数。", "parameters": params]]
     }
 
-    static func responsesTool(guideMode: Bool = false, withElements: Bool = true) -> [String: Any] {
-        ["type": "function", "name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements)]
+    static func responsesTool(guideMode: Bool = false, withElements: Bool = true, siteEvidence: Bool = false) -> [String: Any] {
+        ["type": "function", "name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence)]
     }
 
     func request(provider: Provider, input: String, image: Data?, previousImage: Data? = nil, withElements: Bool = true) throws -> URLRequest {
@@ -2498,9 +2515,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let body: [String: Any]
         switch preset.apiProtocol {
         case .chat:
-            body = chatBody(preset: preset, guideMode: guideMode, withElements: withElements, speakWhileExecuting: speakWhileExecuting, input: input, image: image, previousImage: previousImage)
+            body = chatBody(preset: preset, guideMode: guideMode, withElements: withElements, siteEvidence: provider.requiresSiteEvidence, speakWhileExecuting: speakWhileExecuting, input: input, image: image, previousImage: previousImage)
         case .responses:
-            body = responsesBody(preset: preset, guideMode: guideMode, withElements: withElements, speakWhileExecuting: speakWhileExecuting, input: input, image: image, previousImage: previousImage)
+            body = responsesBody(preset: preset, guideMode: guideMode, withElements: withElements, siteEvidence: provider.requiresSiteEvidence, speakWhileExecuting: speakWhileExecuting, input: input, image: image, previousImage: previousImage)
         case .realtime, .webrtc:
             throw DiveError("实时流 / WebRTC 模式不走 HTTP 请求。")
         }
@@ -2514,7 +2531,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return request
     }
 
-    private func chatBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, speakWhileExecuting: Bool, input: String, image: Data?, previousImage: Data? = nil) -> [String: Any] {
+    private func chatBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, siteEvidence: Bool, speakWhileExecuting: Bool, input: String, image: Data?, previousImage: Data? = nil) -> [String: Any] {
         var items: [[String: Any]] = [["type": "text", "text": input]]
         if let previousImage {
             items.append(["type": "text", "text": "【上一帧画面（上一步动作前，供对比核验弹窗与状态变化）】"])
@@ -2540,7 +2557,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         ]
         attachChatThinking(preset, to: &body)
         if useTools {
-            body["tools"] = [Self.chatTool(guideMode: guideMode, withElements: withElements)]
+            body["tools"] = [Self.chatTool(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence)]
             if preset.thinking == .off && preset.capabilities.forcedToolChoiceSupported {
                 body["tool_choice"] = ["type": "function", "function": ["name": "operate"]]
             } else {
@@ -2552,7 +2569,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return body
     }
 
-    private func responsesBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, speakWhileExecuting: Bool, input: String, image: Data?, previousImage: Data? = nil) -> [String: Any] {
+    private func responsesBody(preset: ProviderPreset, guideMode: Bool, withElements: Bool, siteEvidence: Bool, speakWhileExecuting: Bool, input: String, image: Data?, previousImage: Data? = nil) -> [String: Any] {
         var content: [[String: Any]] = [["type": "input_text", "text": input]]
         if let previousImage {
             content.append(["type": "input_text", "text": "【上一帧画面（动作前对比）】"])
@@ -2579,7 +2596,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         ]
         attachResponsesThinking(preset, to: &body)
         if useTools {
-            body["tools"] = [Self.responsesTool(guideMode: guideMode, withElements: withElements)]
+            body["tools"] = [Self.responsesTool(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence)]
             if preset.thinking == .off && preset.capabilities.forcedToolChoiceSupported {
                 body["tool_choice"] = ["type": "function", "name": "operate"] as [String: Any]
             } else {
@@ -2737,6 +2754,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     ) async throws -> [DecodedCommand] {
         var reply = try await streamReply(provider: provider, input: input, image: image, previousImage: previousImage, withElements: withElements) { delta in
             onEvent(.spokenDelta(delta))
+        }
+        if provider.requiresSiteEvidence, let status = reply.siteStatus() {
+            await onEvent(.siteStatus(status))
         }
         let meta = reply.thinkingMetadata()
         if meta.intent != nil || meta.thought != nil || meta.target != nil {

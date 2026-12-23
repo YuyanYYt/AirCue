@@ -10,6 +10,13 @@ struct ModelConfigView: View {
     private var form: Preferences { viewModel.form }
     private var rtc: Bool { form.usesWebRTCVoiceSession }
     private var blocked: Bool { state.busy || state.listening || state.testing }
+    private var webRTCStatus: String? {
+        guard rtc, let status = state.webRTCStatusText else { return nil }
+        if !viewModel.editsCurrentWebRTC(state) {
+            return "当前仍使用原方案 · \(status)。草稿尚未生效。"
+        }
+        return "当前连接 · \(status)"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -165,9 +172,13 @@ struct ModelConfigView: View {
             modeButton(true, title: "WebRTC", subtitle: "实时音视频", icon: "waveform")
             modeButton(false, title: "ASR + 视觉", subtitle: "语音转文字", icon: "text.bubble")
         }
-        hint(rtc
-             ? (viewModel.linked ? "实时模型处理语音，视觉可共用该模型或单独配置。" : "WebRTC 接收语音，画面交给独立的视觉模型。")
-             : "用系统听写、HTTP 或 WebSocket 识别语音，再交给视觉模型。")
+        if rtc {
+            hint(webRTCStatus ?? (form.allowsWebRTCScreen
+                ? "已允许实时模型看画面，连接后根据模型能力自动启用 Live。"
+                : "WebRTC 仅接收语音。可在实时模型中允许共享画面。"))
+        } else {
+            hint("用系统听写、HTTP 或 WebSocket 识别语音，再交给视觉模型。")
+        }
         Card(0, padding: 0) {
             detailRow(.speech, icon: "waveform", title: rtc ? "实时模型" : "语音识别",
                       value: form.speechTitle, badge: form.speechRoute.title)
@@ -234,6 +245,17 @@ struct ModelConfigView: View {
 
     // MARK: - Channels
 
+    private var sharingHint: String {
+        if !form.allowsWebRTCScreen {
+            return "此方案的实时通道只接收语音。执行操作时，视觉模型仍会收到画面。"
+        }
+        if viewModel.editsCurrentWebRTC(state), state.prefs.allowsWebRTCScreen, state.busy || state.listening {
+            return "关闭会立即停止当前聆听和任务，其他修改仍需保存。"
+        }
+        let prefix = viewModel.hasChanges ? "保存后，" : ""
+        return prefix + "支持看屏时自动启用 Live，按需发送画面。接口未声明视觉能力时，首次连接会用一张测试图验证，可能计费。"
+    }
+
     @ViewBuilder private var speechEditor: some View {
         if rtc {
             Card(9, padding: 12) {
@@ -251,6 +273,15 @@ struct ModelConfigView: View {
                         }.fixedSize().controlSize(.small)
                     }
                 }
+                Toggle("允许实时模型看画面", isOn: Binding(
+                    get: { form.allowsWebRTCScreen },
+                    set: { viewModel.setWebRTCScreenAllowed($0, in: state) }
+                ))
+                .toggleStyle(.switch).controlSize(.small)
+                .font(.system(size: 12, weight: .medium))
+                hint(sharingHint)
+                if let webRTCStatus { hint(webRTCStatus) }
+                Divider()
                 if viewModel.linked {
                     serviceFields(.primary)
                     if Vault.hasDedicatedSpeechKey(form.activeEndpoint) || !viewModel.speechKeyInput.isEmpty {

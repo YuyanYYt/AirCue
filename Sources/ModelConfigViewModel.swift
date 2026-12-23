@@ -27,6 +27,11 @@ final class ModelConfigViewModel: ObservableObject {
                 speechKeyInput = ""
                 invalidateCatalog(.speech)
             }
+            // Check the recipient that was actually approved, even after an
+            // intervening ASR draft or when editing an unsaved copy.
+            if form.allowsWebRTCScreen, screenGrant != .initialDraft, screenGrant != .recipient(form) {
+                form.allowWebRTCScreen = false
+            }
             if oldValue != form { feedback = nil }
         }
     }
@@ -45,17 +50,31 @@ final class ModelConfigViewModel: ObservableObject {
     @Published var capabilityFilter: ModelCapabilityFilter = .all
     private var fetchTask: Task<Void, Never>?
     private var baseline: Preferences?
+    private var activeProfileName: String?
+    private var screenGrant: ScreenGrant = .initialDraft
     private var savedSpeech: [SpeechRoute: SpeechDraft] = [:]
     private var previousASR: SpeechRoute = .system
     private var resumeShared = false
     private var sharedProviderID: String?
     private var independentProviderID: String?
 
+    private enum ScreenGrant: Equatable {
+        // The visible default of a blank setup becomes a grant only on Save.
+        case initialDraft, off
+        case allowed(endpoint: String, model: String, signaling: String)
+
+        static func recipient(_ p: Preferences) -> Self {
+            .allowed(endpoint: p.effectiveWebRTCEndpoint.trimmed, model: p.effectiveWebRTCModel.trimmed,
+                     signaling: p.effectiveWebRTCOverride?.trimmed ?? "")
+        }
+    }
+
     private struct SpeechDraft {
         let endpoint: String
         let model: String
         let override: String
         let transcription: String
+        let allowScreen: Bool?
     }
 
     var hasChanges: Bool {
@@ -70,6 +89,8 @@ final class ModelConfigViewModel: ObservableObject {
     private static func editable(_ prefs: Preferences) -> Preferences {
         var p = prefs
         if p.usesWebRTCVoiceSession {
+            // Freeze the old scope before changing channels in the editor.
+            p.allowWebRTCScreen = prefs.allowsWebRTCScreen
             let service = p.effectiveWebRTCEndpoint
             let model = p.effectiveWebRTCModel
             let override = p.effectiveWebRTCOverride
@@ -108,12 +129,16 @@ final class ModelConfigViewModel: ObservableObject {
     }
 
     func syncSavedForm(from state: Session) {
-        load(state.prefs)
+        load(state.prefs, blank: !state.prefs.hasModelSettings && !state.prefs.usesWebRTCVoiceSession)
+        if state.prefs.hasModelSettings { activeProfileName = state.prefs.profileTitle }
         baseline = form
     }
 
-    private func load(_ prefs: Preferences) {
-        form = Self.editable(prefs)
+    private func load(_ prefs: Preferences, blank: Bool) {
+        activeProfileName = nil
+        let draft = Self.editable(prefs)
+        screenGrant = blank ? .initialDraft : (draft.allowsWebRTCScreen ? .recipient(draft) : .off)
+        form = draft
         apiKeyInput = ""
         groundingKeyInput = ""
         speechKeyInput = ""
@@ -129,7 +154,7 @@ final class ModelConfigViewModel: ObservableObject {
 
     func beginProfile(from state: Session, copy: Bool) {
         loadIfNeeded(from: state)
-        load(state.prefs.newProfile(copy: copy))
+        load(state.prefs.newProfile(copy: copy), blank: !copy)
         channelTab = .overview
     }
 
@@ -187,6 +212,33 @@ final class ModelConfigViewModel: ObservableObject {
         selectSpeech(realtime ? .webRTC : previousASR)
     }
 
+    func editsCurrentWebRTC(_ state: Session) -> Bool {
+        activeProfileName == state.prefs.profileTitle && state.prefs.usesWebRTCVoiceSession &&
+            form.usesWebRTCVoiceSession && ScreenGrant.recipient(form) == .recipient(state.prefs)
+    }
+
+    func setWebRTCScreenAllowed(_ allowed: Bool, in state: Session) {
+        guard form.usesWebRTCVoiceSession else { return }
+        // Grants take effect with Save. Revoking consent on the running profile
+        // stops sharing now, without applying unrelated settings or draft keys.
+        if !allowed, editsCurrentWebRTC(state), state.prefs.allowsWebRTCScreen {
+            if state.listening || state.busy || state.webrtc.isConnected {
+                state.stop("已停止实时画面共享。")
+            }
+            var next = state.prefs
+            next.allowWebRTCScreen = false
+            do {
+                try state.save(next, key: "")
+                baseline?.allowWebRTCScreen = false
+            } catch {
+                showError(error)
+                return
+            }
+        }
+        screenGrant = allowed ? .recipient(form) : .off
+        form.allowWebRTCScreen = allowed
+    }
+
     func selectSpeech(_ route: SpeechRoute) {
         let current = form.speechRoute
         guard route != current else { return }
@@ -196,7 +248,8 @@ final class ModelConfigViewModel: ObservableObject {
             savedSpeech[current] = SpeechDraft(endpoint: linked ? form.activeEndpoint : form.customSpeechEndpoint,
                                                model: form.speechTitle,
                                                override: linked ? (form.effectiveWebRTCOverride ?? "") : form.customSpeechRealtimeURL,
-                                               transcription: form.customTranscriptionModel)
+                                               transcription: form.customTranscriptionModel,
+                                               allowScreen: form.allowWebRTCScreen)
         }
         if linked { setLinked(false) }
         var p = form
@@ -204,6 +257,7 @@ final class ModelConfigViewModel: ObservableObject {
         p.recognition = route == .system ? .system : .custom
         p.customSpeechProtocol = route.transport
         let draft = savedSpeech[route]
+        p.allowWebRTCScreen = route == .webRTC ? (draft?.allowScreen ?? (screenGrant == .initialDraft)) : nil
         p.customSpeechEndpoint = draft?.endpoint ?? ""
         p.customSpeechModel = draft?.model ?? ""
         p.customSpeechRealtimeURL = draft?.override ?? ""

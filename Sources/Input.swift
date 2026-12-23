@@ -7,6 +7,17 @@ struct CursorRoute {
     let end: CGPoint
     var length: Double { hypot(end.x - start.x, end.y - start.y) }
     var milliseconds: Int { length < 2 ? 0 : min(280, 90 + Int(sqrt(length) * 4.6)) }
+    func duration(for pace: Pace) -> Int {
+        pace == .fast ? max(45, Int((Double(milliseconds) * 0.52).rounded())) : milliseconds
+    }
+
+    // Only the private indicator can move while the target is being revalidated.
+    // A real pointer move can change hover state and must wait for approval.
+    static func canPreview(_ action: Action, review: Review, pace: Pace, privatePointer: Bool,
+                           strict: Bool, practice: Bool) -> Bool {
+        action.isVisualTap && review.decision == .allow && review.effectiveRisk != .high &&
+            pace == .fast && privatePointer && !strict && !practice
+    }
     func point(at fraction: Double) -> CGPoint {
         let t = max(0, min(fraction, 1))
         let u = t * t * (3 - 2 * t)
@@ -115,6 +126,19 @@ final class ClickPacing: @unchecked Sendable {
     func waitQuietPeriod(_ category: Category) async throws {
         markCompleted(category)
         try await waitIfNeeded()
+    }
+
+    /// Start both release timers at mouse-up. Keep the cursor over the target
+    /// for web views to dispatch the click, even when pacing is disabled.
+    func afterMouseUp(final: Bool) async throws {
+        if final { markCompleted(.click) }
+        try await Task.sleep(for: .milliseconds(85))
+        if final {
+            try await waitIfNeeded()
+        } else {
+            // Preserve the spacing between presses in a multi-click gesture.
+            try await Task.sleep(for: .milliseconds(75))
+        }
     }
 
     func cancel() {
@@ -414,6 +438,24 @@ final class HeldInputState: @unchecked Sendable {
                 payload: HIDEventPayload(kind: .flagsChanged, flags: UInt32(truncatingIfNeeded: remainingFlags.rawValue), keyCode: m.code)
             )
         }
+    }
+}
+
+/// A single invocation owns this stopwatch. The caller reads it only after
+/// perform returns. No event contents, UI labels or additional log writes.
+final class ClickTiming {
+    enum Phase: String {
+        case wait, focus, hit, beforeMove, hover, beforeDown, pressed, settle
+    }
+    private var previous: UInt64
+    private(set) var milliseconds = [String:Double]()
+
+    init(start: UInt64 = DispatchTime.now().uptimeNanoseconds) { previous = start }
+
+    func mark(_ phase: Phase, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        guard now >= previous else { return }
+        milliseconds[phase.rawValue, default: 0] += Double(now - previous) / 1_000_000
+        previous = now
     }
 }
 
@@ -889,6 +931,7 @@ struct InputExecutor {
         hit: AXItem?,
         preferAX: Bool = true,
         currentCursor: CGPoint? = nil,
+        clickTiming: ClickTiming? = nil,
         verifyLink: (@MainActor @Sendable () async throws -> Bool)? = nil,
         reportRecheck: (@MainActor @Sendable (String) -> Void)? = nil,
         onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)? = nil,
@@ -909,6 +952,7 @@ struct InputExecutor {
                 try await Task.sleep(for: .milliseconds(40))
             }
         }
+        clickTiming?.mark(.wait)
         let point = try a.target(in: frame)
         let needsTextFocus = (a.kind == .text)
         // A changing results view can exceed one AX timeout. Retry only the
@@ -923,6 +967,7 @@ struct InputExecutor {
         }
         try Task.checkCancellation()
         try await preflight(frame, at: point, protection: protection, allowHeld: allowHeld, requiresTextFocus: needsTextFocus)
+        clickTiming?.mark(.focus)
 
         switch a.kind {
         case .move:
@@ -949,6 +994,7 @@ struct InputExecutor {
             let canVerifyLink = (a.count ?? 1) == 1 && (a.button == nil || a.button?.lowercased() == "left")
             var fresh = try await recheck(hit, at: clickPoint, in: frame, stage: "prepress",
                                           verifyLink: canVerifyLink ? verifyLink : nil, report: reportRecheck)
+            clickTiming?.mark(.hit)
             let addressed = frame.ax.items.first(where: { $0.id == a.id })
             if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
                 throw TargetMoved.hitChanged("address " + AXItem.comparison(addressed, fresh))
@@ -1012,6 +1058,7 @@ struct InputExecutor {
             guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
             let spec = Self.mouseTypes(for: buttonName)
             try await preflight(frame, at: clickPoint)
+            clickTiming?.mark(.beforeMove)
             let saved = CGEvent(source: nil)?.location
             // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
             // (which updates hardware cursor sprite WITHOUT posting `.mouseMoved`/`mouseleave`, preserving open popovers
@@ -1024,6 +1071,7 @@ struct InputExecutor {
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(48))
+            clickTiming?.mark(.hover)
             let clicks = max(1, min(a.count ?? 1, 3))
             for n in 1...clicks {
                 try Task.checkCancellation()
@@ -1032,6 +1080,7 @@ struct InputExecutor {
                 let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 try post(downEv, payload: downPayload)
+                clickTiming?.mark(.beforeDown)
                 heldState.recordMouseDown(spec.button, at: clickPoint)
                 var released = false
                 defer {
@@ -1045,12 +1094,10 @@ struct InputExecutor {
                 try post(upEv, payload: upPayload)
                 heldState.recordMouseUp(spec.button)
                 released = true
-                // Keep cursor stationary on target while out-of-process WebKit/Electron/Chromium views synthesize click & open popovers.
-                try? await Task.sleep(for: .milliseconds(85))
-                try Task.checkCancellation()
-                if n < clicks { try await Task.sleep(for: .milliseconds(75)) }
+                clickTiming?.mark(.pressed)
+                try await pacing.afterMouseUp(final: n == clicks)
+                clickTiming?.mark(.settle)
             }
-            try await pacing.waitQuietPeriod(.click)
             return isolated ? "系统点击并尝试还原指针，等待核对" : "系统点击，等待核对"
 
         case .mouseDown:
@@ -1314,10 +1361,8 @@ struct InputExecutor {
                 try post(upEv, payload: upPayload)
                 heldState.recordMouseUp(spec.button)
                 released = true
-                try? await Task.sleep(for: .milliseconds(85))
-                if n < clicks { try await Task.sleep(for: .milliseconds(75)) }
+                try await pacing.afterMouseUp(final: n == clicks)
             }
-            try await pacing.waitQuietPeriod(.click)
             return "已完成点击 (\(Int(point.x)), \(Int(point.y)))"
 
         case .mouseDown:

@@ -1,0 +1,345 @@
+import Foundation
+
+/// One server-VAD item owns at most one terminal model response. The response
+/// and the final transcript may arrive in either order. Do not run deltas.
+@MainActor final class LiveTurnRouter {
+    var onHeard: ((String) -> Void)?
+    var onSpeech: (() -> Void)?
+    var onSpeechEnd: (() -> Void)?
+    var onStop: (() -> Void)?
+    var onCancelResponse: (() -> Void)?
+    var onMissingSpeech: ((String) -> Void)?
+    var onRequest: ((LiveRequest) -> Void)?
+    var onMetric: ((String, Timeline.Anchor, String) -> Void)?
+
+    private final class Turn {
+        let id: String
+        let epoch: Int
+        let start = Timeline.Anchor()
+        var end: Timeline.Anchor?
+        var partial = ""
+        var transcript: String?
+        var stopSent = false
+        var responseID: String?
+        var stream = RealtimeEventAccumulator()
+        var invalidStream = false
+        var committedArguments: String?
+        var committedText: String?
+        var parent: LiveRequest?
+        var reply: CheckedContinuation<LiveRequest?, Never>?
+        var result: [String: Any]?
+        var failed = false
+        var timeout: Task<Void, Never>?
+        init(_ id: String, epoch: Int) {
+            self.id = id
+            self.epoch = epoch
+        }
+    }
+    private var turn: Turn?
+    private(set) var epoch = 0
+    // A late response.created carries no VAD item identifier. If an older
+    // request was retired before receiving one, do not lend it a new voice.
+    private var unassignedResponses = 0
+    private var seen = [String]()
+    private var responseBudget = 950
+    var waiting: Bool { turn != nil }
+
+    func isCurrent(_ request: LiveRequest) -> Bool {
+        request.epoch == epoch && turn == nil
+    }
+
+    /// The only speech-free way to get another decision is the outcome of
+    /// a real action from the same user turn. Never synthesize a transcript.
+    func next(after request: LiveRequest, send: () throws -> Void) async -> LiveRequest? {
+        guard !Task.isCancelled, isCurrent(request), request.callID != nil,
+              request.decision.kind == .click || request.decision.kind == .observe else { return nil }
+        let follow = Turn(UUID().uuidString, epoch: epoch)
+        follow.parent = request
+        follow.transcript = request.utterance
+        follow.end = .init()
+        turn = follow
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                follow.reply = continuation
+                guard !Task.isCancelled else { retire(follow, sent:false); return }
+                arm(follow, ms: max(responseBudget, 1400))
+                do { try send() } catch { retire(follow, sent:false) }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.turn === follow else { return }
+                self.retire(follow)
+            }
+        }
+    }
+
+    func supersede() {
+        if let current = turn { retire(current) }
+        epoch += 1
+    }
+
+    func reset() {
+        unassignedResponses = 0
+        turn?.timeout?.cancel()
+        turn?.reply?.resume(returning: nil)
+        turn?.reply = nil
+        turn = nil
+        seen.removeAll()
+        epoch = 0
+        responseBudget = 950
+    }
+
+    private func remember(_ id: String) {
+        seen.append(id)
+        if seen.count > 128 { seen.removeFirst() }
+    }
+
+    private func end(_ active: Turn) {
+        guard turn === active else { return }
+        active.timeout?.cancel()
+        if let id = active.responseID { remember(id) }
+        remember(active.id)
+        turn = nil
+    }
+
+    private func retire(_ active: Turn, sent: Bool = true) {
+        guard turn === active else { return }
+        let cancel = sent && active.end != nil && active.result == nil
+        if cancel && active.responseID == nil { unassignedResponses += 1 }
+        end(active)
+        active.reply?.resume(returning: nil)
+        active.reply = nil
+        if cancel { onCancelResponse?() }
+    }
+
+    private func begin(_ id: String) {
+        guard !id.isEmpty, id != turn?.id, !seen.contains(id) else { return }
+        if let prior = turn { retire(prior) }
+        epoch += 1
+        turn = Turn(id, epoch: epoch)
+        onSpeech?()
+    }
+
+    /// A watchdog is a ceiling for missing data, never a delay before a valid call.
+    private func arm(_ active: Turn, ms: Int) {
+        active.timeout?.cancel()
+        active.timeout = Task { [weak self, weak active] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            guard !Task.isCancelled, let self, let active, self.turn === active else { return }
+            self.resolve(active, timedOut: true)
+        }
+    }
+
+    func ingest(_ event: [String: Any]) {
+        guard let type = event["type"] as? String else { return }
+        let itemID = (event["item_id"] as? String)?.trimmed
+        if type == "input_audio_buffer.speech_started" {
+            begin(itemID ?? UUID().uuidString)
+            return
+        }
+        if type == "response.created", unassignedResponses > 0,
+           let id = (event["response"] as? [String:Any])?["id"] as? String,
+           !id.isEmpty, !seen.contains(id) {
+            unassignedResponses -= 1
+            remember(id)
+            // If speech B also ended, this reply could belong to either
+            // A or B. Quarantine the overlap instead of dispatching either.
+            if let active = turn, active.end != nil {
+                active.invalidStream = true
+                active.responseID = id
+            }
+            return
+        }
+        guard let active = turn else { return }
+        if type.hasPrefix("conversation.item.input_audio_transcription.") || type == "input_audio_buffer.speech_stopped" {
+            guard active.parent == nil, itemID == nil || itemID == active.id else { return }
+        }
+        switch type {
+        case "input_audio_buffer.speech_stopped":
+            guard active.end == nil else { return }
+            active.end = .init()
+            onSpeechEnd?()
+            arm(active, ms: 1800)
+        case "conversation.item.input_audio_transcription.text", "conversation.item.input_audio_transcription.delta":
+            guard active.transcript == nil, !active.failed else { return }
+            if let delta = event["delta"] as? String, !delta.isEmpty {
+                active.partial += delta
+            } else {
+                active.partial = (event["text"] as? String ?? "") + (event["stash"] as? String ?? "")
+            }
+            guard active.partial.count <= 4000 else { retire(active); return }
+            onHeard?(active.partial.redacted)
+            // Emergency stop is local. General language, including corrections,
+            // never goes through the old partial-clause executor in Live.
+            if !active.stopSent, SpeechBargeIn.isStop(active.partial, partial: true) {
+                active.stopSent = true
+                onStop?()
+            }
+        case "conversation.item.input_audio_transcription.failed",
+             "conversation.item.input_audio_transcription.completed":
+            guard active.transcript == nil, !active.failed else { return }
+            let text = (event["transcript"] as? String ?? "").trimmed
+            if type.hasSuffix(".failed") || text.isEmpty || text.count > 4000 || text != text.redacted {
+                active.failed = true
+            } else {
+                onHeard?(text)
+                if SpeechBargeIn.isStop(text, partial: false) {
+                    retire(active)
+                    if !active.stopSent { onStop?() }
+                    return
+                }
+                active.transcript = text
+            }
+            if active.end == nil { active.end = .init() }
+            arm(active, ms: active.responseID == nil ? responseBudget : max(responseBudget, 1800))
+            resolve(active)
+        case "response.created":
+            guard let response = event["response"] as? [String: Any],
+                  let id = response["id"] as? String, !id.isEmpty, !seen.contains(id),
+                  active.responseID == nil, active.result == nil else { return }
+            // Late replies during a new utterance must not become its decision.
+            guard active.end != nil else { remember(id); return }
+            active.responseID = id
+            // Once a reply is streaming, allow it to finish. This timer only
+            // handles missing terminal events, never a normal successful call.
+            arm(active, ms: max(responseBudget, 1800))
+        case "response.output_item.added", "response.output_item.done",
+             "response.function_call_arguments.delta", "response.function_call_arguments.done",
+             "response.text.delta", "response.output_text.delta", "response.text.done", "response.output_text.done":
+            guard let id = event["response_id"] as? String, id == active.responseID, active.result == nil,
+                  !active.invalidStream else { return }
+            if let index = event["output_index"] as? Int, index != 0 { active.invalidStream = true; return }
+            let item = event["item"] as? [String: Any]
+            if type == "response.output_item.done", let status = item?["status"] as? String, status != "completed" {
+                active.invalidStream = true
+                return
+            }
+            if type == "response.function_call_arguments.done" || type == "response.output_item.done",
+               let args = (event["arguments"] ?? item?["arguments"]) as? String, !args.trimmed.isEmpty {
+                if let previous = active.committedArguments, previous != args {
+                    active.invalidStream = true
+                }
+                active.committedArguments = args
+            }
+            if type == "response.text.done" || type == "response.output_text.done" {
+                active.committedText = event["text"] as? String
+            }
+            do { try active.stream.ingest(event) }
+            catch { active.invalidStream = true }
+        case "response.done":
+            guard let response = event["response"] as? [String: Any],
+                  let id = response["id"] as? String, id == active.responseID, active.result == nil else { return }
+            let status = response["status"] as? String
+            if status == "cancelled" || status == "canceled" {
+                active.result = response
+                retire(active)
+                return
+            }
+            active.result = response
+            resolve(active)
+        default: break
+        }
+    }
+
+    private func resolve(_ active: Turn, timedOut: Bool = false) {
+        guard turn === active, timedOut || ((active.failed || active.transcript != nil) && active.result != nil) else { return }
+        let elapsed = active.end ?? active.start
+        if timedOut {
+            retire(active)
+        } else {
+            responseBudget = max(650, min(1800, (responseBudget * 3 + elapsed.ms * 2 + 160) / 4))
+            end(active)
+        }
+        let response = active.result ?? [:]
+        // A call must be complete, unique and bound to the response.
+        // Partial arguments can recover an answer but never authorize input.
+        defer {
+            active.reply?.resume(returning: nil)
+            active.reply = nil
+        }
+        let output = response["output"] as? [[String: Any]]
+        let item = output?.first
+        let stream = active.stream
+        var decision: LiveDecision?
+        var callID: String?
+        if !active.invalidStream, response["status"] as? String == "completed",
+           (output == nil || output?.count == 1),
+           (item?["status"] as? String ?? "completed") == "completed" {
+            if item?["type"] as? String == "function_call" || (item == nil && !stream.name.isEmpty) {
+                let name = item?["name"] as? String ?? stream.name
+                if let call = item?["call_id"] as? String ?? stream.callID, (1...256).contains(call.count),
+                   stream.callID == nil || stream.callID == call, stream.name.isEmpty || stream.name == name,
+                   stream.text.trimmed.isEmpty {
+                    guard !seen.contains(call) else { return }
+                    remember(call)
+                    callID = call
+                    let raw = (item?["arguments"] as? String ?? "").trimmed
+                    let committed = active.committedArguments?.trimmed ?? ""
+                    let approved = raw.isEmpty ? committed : raw
+                    if !approved.isEmpty {
+                        let decoded = LiveDecision.decode(approved, function: name)
+                        if committed.isEmpty || LiveDecision.decode(committed, function: name) == decoded {
+                            decision = decoded
+                        }
+                    } else if let fallback = LiveDecision.decode(stream.arguments, function: name),
+                              fallback.kind == .answer || fallback.kind == .ask {
+                        decision = fallback
+                    }
+                }
+            } else if (item == nil || item?["type"] as? String == "message"),
+                      stream.callID == nil, stream.name.isEmpty {
+                let content = item?["content"] as? [[String: Any]]
+                if content == nil || content?.count == 1 {
+                    if let raw = content?.first?["text"] as? String ?? active.committedText {
+                        decision = LiveDecision.decode(raw)
+                    }
+                }
+            }
+        }
+
+        if let parent = active.parent {
+            guard !timedOut, let callID, let decision, decision.kind != .steer else { return }
+            onMetric?("live.next", elapsed, decision.kind.rawValue)
+            active.reply?.resume(returning: LiveRequest(id:parent.id, epoch:parent.epoch,
+                utterance:parent.utterance, decision:decision, callID:callID, anchor:parent.anchor))
+            active.reply = nil
+            return
+        }
+        if decision?.kind == .finish || decision?.kind == .observe || active.stopSent { decision = nil }
+        guard let transcript = active.transcript else {
+            // When ASR fails, a native audio model can still ask for clarification.
+            // It cannot authorize a desktop action without a usable user turn.
+            let clarification = decision?.kind == .ask ? decision?.text : nil
+            let message = clarification ?? "没有听清完整指令，请再说一次。"
+            onMetric?("live.missing", elapsed, "无有效原话，未执行")
+            if let callID {
+                onRequest?(LiveRequest(epoch:active.epoch, utterance:"", decision:.init(kind:.ask, text:message),
+                                       callID:callID, anchor:active.start))
+            } else { onMissingSpeech?(message) }
+            return
+        }
+        guard let decision else {
+            // A malformed answer, timeout or missing argument is not an
+            // instruction. Never turn a question into a desktop operation.
+            let message = timedOut ? "实时模型未及时回复，未操作。请再说一次。" : "没有收到完整答复，未操作。请再说一次。"
+            let reason: String
+            if timedOut { reason = "回复超时" }
+            else if active.invalidStream { reason = "流式调用事件冲突" }
+            else if response["status"] as? String != "completed" { reason = "模型未正常结束" }
+            else if let output, output.count != 1 { reason = "返回项数量不为一" }
+            else if callID == nil { reason = "缺少有效调用标识或消息" }
+            else if active.committedArguments == nil && (item?["arguments"] as? String)?.trimmed.isEmpty != false {
+                reason = "工具参数为空"
+            } else { reason = "参数或动作未通过校验" }
+            onMetric?("live.incomplete", elapsed, reason)
+            if let callID {
+                onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:.init(kind:.ask, text:message),
+                                       callID:callID, anchor:active.start))
+            } else { onMissingSpeech?(message) }
+            return
+        }
+        onMetric?("live.route", elapsed, decision.kind.rawValue)
+        onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:decision,
+                               callID:callID, anchor:active.start))
+    }
+}

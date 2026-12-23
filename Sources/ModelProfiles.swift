@@ -9,6 +9,7 @@ struct ModelProfile: Codable, Equatable, Sendable, Identifiable {
     let recognition: SpeechSource
     let bailianSpeechEndpoint: String
     let useWebRTCSpeechChannel: Bool
+    let allowWebRTCScreen: Bool?
     let speechModel: String
     let customSpeechProtocol: CustomSpeechProtocol
     let customSpeechEndpoint: String
@@ -30,6 +31,7 @@ struct ModelProfile: Codable, Equatable, Sendable, Identifiable {
         recognition = p.recognition
         bailianSpeechEndpoint = p.bailianSpeechEndpoint
         useWebRTCSpeechChannel = p.useWebRTCSpeechChannel
+        allowWebRTCScreen = p.usesWebRTCVoiceSession ? p.allowWebRTCScreen : nil
         speechModel = p.speechModel
         customSpeechProtocol = p.customSpeechProtocol
         customSpeechEndpoint = p.customSpeechEndpoint
@@ -61,6 +63,7 @@ struct ModelProfile: Codable, Equatable, Sendable, Identifiable {
         p.directorModel = directorModel
         p.directorThinking = directorThinking
         p.speakWhileExecuting = speakWhileExecuting
+        p.allowWebRTCScreen = p.usesWebRTCVoiceSession ? allowWebRTCScreen : nil
     }
 }
 
@@ -138,7 +141,13 @@ extension Preferences {
     func newProfile(copy: Bool) -> Self {
         var next = self
         if hasModelSettings { next.otherProfiles.append(ModelProfile(self)) }
-        if !copy { ModelProfile(Preferences()).apply(to: &next) }
+        if copy {
+            // Credentials are scoped to the endpoint, but screen consent belongs
+            // to one profile. An explicit denial also overrides legacy defaults.
+            next.allowWebRTCScreen = usesWebRTCVoiceSession ? false : nil
+        } else {
+            ModelProfile(Preferences()).apply(to: &next)
+        }
         let base = copy ? String(profileTitle.prefix(32)) + " 副本" : "新方案"
         var name = base
         var i = 1
@@ -208,8 +217,15 @@ extension Preferences {
         apiProtocol == .webrtc ? activeProvider.visionWebSocketURL : activeProvider.realtimeURLOverride
     }
 
+    /// Consent is independent of the negotiated model capabilities. Older profiles
+    /// keep only the sharing scope they had before per-profile consent was added.
+    var allowsWebRTCScreen: Bool {
+        usesWebRTCVoiceSession && (allowWebRTCScreen ?? sendsScreenOverWebRTC)
+    }
+
+    /// Legacy combined-channel policy, never evidence of a live connection.
     var sendsScreenOverWebRTC: Bool {
-        apiProtocol == .webrtc && effectiveWebRTCEndpoint == activeEndpoint &&
+        allowWebRTCScreen != false && apiProtocol == .webrtc && effectiveWebRTCEndpoint == activeEndpoint &&
             effectiveWebRTCModel == model && (effectiveGroundingModel.isEmpty || DiscoveredModel.isRealtimeVision(effectiveGroundingModel))
     }
 }

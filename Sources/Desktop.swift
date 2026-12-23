@@ -451,7 +451,9 @@ struct DesktopCapture: Sendable {
     func setAmbientFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
         frameSlot.setFrameObserver(handler)
     }
-    func focusCheck(pid:pid_t) -> (role:String, frame:CGRect?, secure:Bool, title:String?, readable:Bool) {
+    // AX reads can wait for the foreground app. Keep them off the UI actor
+    // so the display link and emergency stop keep working during preflight.
+    func focusCheck(pid:pid_t) async -> (role:String, frame:CGRect?, secure:Bool, title:String?, readable:Bool) {
         inspector.focusInfo(pid:pid)
     }
     func observe(pid:pid_t,limit:Int,quality:Double=0.72,notBeforeNs:UInt64=0,slot:FrameSlot?=nil) async throws -> Observation {

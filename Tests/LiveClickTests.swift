@@ -1,0 +1,199 @@
+import Foundation
+
+@MainActor enum LiveClickTests {
+    typealias Event = [String: Any]
+
+    static func run() async throws {
+        try schema()
+        try await flow()
+        try await stopHistory()
+        print("PASS Live click proposals, step feedback, stale responses, cancellation and fallback")
+    }
+
+    private static func stopHistory() async throws {
+        let directory = URL(fileURLWithPath:".build/live-history-\(UUID().uuidString)",isDirectory:true)
+        let stub = Stub()
+        let session = Session(directory:directory,ephemeral:true,client:stub)
+        session.prefs.keepHistory = true
+        session.prefs.useWebRTCSpeechChannel = true
+        session.configured = true
+        session.start(simulation:true)
+        try check(session.busy && session.tasks.first?.state == .running, "simulated run started")
+        session.listening = true
+        session.configured = false
+        session.stop("测试中断",show:false)
+        await Task.yield()
+        let calls = await stub.calls
+        try check(!session.busy && !session.listening && session.records.first?.state == .stopped &&
+                  session.tasks.first?.state == .stopped && calls == 0,
+                  "ending voice must not record successful execution on an interrupted run")
+        print("PASS stopping a WebRTC task records stopped in both history and tasks")
+    }
+
+    private static func schema() throws {
+        let click = "locate_click"
+        let valid = #"{"x":621,"y":147,"target":"活动记录"}"#
+        let parsed = LiveDecision.decode(valid, function: click)
+        try check(parsed?.proposedTap == Action(kind:.click, x:621, y:147), "one coordinate, no extra action")
+        let bad = [
+            #"{"x":true,"y":1,"target":"A"}"#,
+            #"{"x":1,"y":null,"target":"A"}"#,
+            #"{"x":1,"y":0.25,"target":"A"}"#,
+            #"{"x":-1,"y":0,"target":"A"}"#,
+            #"{"x":1001,"y":0,"target":"A"}"#,
+            #"{"x":"1","y":1,"target":"A"}"#,
+            #"{"x":100,"y":1,"target":""}"#,
+            #"{"x":100,"y":1,"target":"A","keys":["RETURN"]}"#,
+            #"{"x":100,"y":1,"target":"A","count":2}"#,
+            #"{"x":100,"y":1,"target":"A","approve":true}"#,
+            #"{"x":100,"y":1,"target":"A","\u0078":10}"#
+        ]
+        try check(bad.allSatisfy { LiveDecision.decode($0, function:click) == nil },
+                  "malformed proposals cannot inject inputs")
+        try check(LiveDecision.decode(#"{"kind":"locate_click","x":19,"y":15,"target":"A"}"#) == nil,
+                  "the text-only fallback cannot propose coordinates")
+        try check(WebRTCRoute.declaredVision(["video":["input":["codec":"H264"]]]) == nil,
+                  "transport codec is not declared visual input")
+        let guide = WebRTCReservationPool.sessionConfig(guideMode:true,voiceReply:false,apps:[],route:.liveTools)
+        let names = (guide["tools"] as? [Event])?.compactMap { $0["name"] as? String } ?? []
+        try check(!names.contains(click) && !names.contains("finish_task"), "guide does not advertise direct actions")
+        try check(!LiveClickReview.canReview(.focus) && !LiveClickReview.canReview(.unchanged) &&
+                  !LiveClickReview.canReview(.background) && !LiveClickReview.canReview(.window) &&
+                  LiveClickReview.canReview(.target), "a focus or background change is not completion")
+        let finish = LiveDecision(kind:.finish,text:"任务完成")
+        let wait = LiveDecision(kind:.observe,text:"内容仍在加载")
+        try check(LiveClickReview.interpret(.init(kind:.answer,text:"还没看清"),loading:false,waited:false) == .fallback,
+                  "a conversational reply must not become proof of success")
+        try check(LiveClickReview.interpret(finish,loading:true,waited:false) == .fallback &&
+                  LiveClickReview.interpret(wait,loading:true,waited:false) == .observe &&
+                  LiveClickReview.interpret(wait,loading:true,waited:true) == .fallback,
+                  "no premature success or waiting loop")
+    }
+
+    private static func flow() async throws {
+        let router = LiveTurnRouter()
+        defer { router.reset() }
+        var requests = [LiveRequest]()
+        var stopped = 0
+        var missing = 0
+        router.onMissingSpeech = { _ in missing += 1 }
+        router.onRequest = { requests.append($0) }
+        router.onCancelResponse = { stopped += 1 }
+        let raw = "我想看看这个月借过几本书"
+        let tap = #"{"target":"借阅历史","x":320,"y":430}"#
+        func speech(_ id:String) {
+            router.ingest(["type":"input_audio_buffer.speech_started","item_id":id])
+            router.ingest(["type":"input_audio_buffer.speech_stopped","item_id":id])
+            router.ingest(["type":"conversation.item.input_audio_transcription.completed","item_id":id,"transcript":raw])
+        }
+        func created(_ id:String) {
+            router.ingest(["type":"response.created","response":["id":id]])
+        }
+        func end(_ id:String, _ name:String, _ arguments:String) {
+            let tool:Event = ["type":"function_call", "status":"completed", "call_id":"c-"+id,
+                              "name":name,"arguments":arguments]
+            let response:Event = ["id":id,"status":"completed","output":[tool]]
+            router.ingest(["type":"response.done","response":response])
+        }
+        func begin(_ id:String) throws -> LiveRequest {
+            speech("u-"+id)
+            created(id)
+            end(id,"locate_click",tap)
+            guard let request = requests.last, request.callID == "c-"+id, request.decision.kind == .click else {
+                throw Failure.failed("no click request")
+            }
+            return request
+        }
+        let first = try begin("initial")
+        guard let item = first.feedback(outcome:"可见控件已变化", steps:1)?["item"] as? Event,
+              let output = item["output"] as? String,
+              let status = try JSONSerialization.jsonObject(with:Data(output.utf8)) as? Event else {
+            throw Failure.failed("missing observation")
+        }
+        try check(item["call_id"] as? String == first.callID && status["status"] as? String == "observed" &&
+                  status["job_id"] as? String == first.id.uuidString, "job and call IDs bound to feedback")
+        let second = await router.next(after:first) {
+            created("second")
+            end("initial","locate_click",tap)
+            end("second","locate_click",#"{"x":480,"y":502,"target":"本月"}"#)
+        }
+        guard let second else { throw Failure.failed("no second decision") }
+        try check(second.id == first.id && second.epoch == first.epoch && second.utterance == first.utterance &&
+                  second.callID == "c-second" && second.decision.point == UnitPoint(480,502) && requests.count == 1,
+                  "only a fresh reply can continue the same task, without re-queuing speech")
+        let finish = await router.next(after:second) {
+            created("third")
+            end("third","finish_task",#"{"text":"显示本月 12 册"}"#)
+        }
+        try check(finish?.decision.kind == .finish && finish?.id == first.id && finish?.callID == "c-third",
+                  "completion follows an observation and correlates to the last tool")
+        if let finish {
+            let extra = await router.next(after:finish) { throw Failure.failed("cannot resume terminal reply") }
+            try check(extra == nil && finish.feedback(outcome:"",steps:3) == nil, "no next action after completion")
+        }
+        let beforeStop = try begin("interrupt")
+        let stale = await router.next(after:beforeStop) {
+            created("late")
+            speech("replacement")
+            end("late","locate_click",tap)
+        }
+        try check(stale == nil && stopped == 1 && !router.isCurrent(beforeStop), "new utterance retires the old decision")
+        created("replacement-r")
+        end("replacement-r","answer_user",#"{"text":"已暂停"}"#)
+        try check(requests.last?.decision.kind == .answer && requests.count == 3, "late input never queued")
+        let closed = try begin("closed")
+        let aborted = await router.next(after:closed) { router.reset() }
+        try check(aborted == nil && !router.waiting, "disconnect releases outstanding continuation")
+        let interrupted = try begin("taskcancel")
+        let pending = Task { await router.next(after:interrupted) { created("pending") } }
+        for _ in 0..<100 where !router.waiting { await Task.yield() }
+        pending.cancel()
+        let cancelled = await pending.value
+        try check(cancelled == nil && !router.waiting, "task cancellation releases outstanding continuation")
+        let failed = try begin("failed")
+        let unavailable = await router.next(after:failed) { throw Failure.failed("disconnected") }
+        try check(unavailable == nil && !router.waiting, "a failed send releases outstanding continuation")
+        for (i,kind) in ["locate_click","delegate_task"].enumerated() {
+            let id = "partial-\(i)"
+            speech("u-"+id)
+            created(id)
+            router.ingest(["type":"response.function_call_arguments.delta","response_id":id,
+                           "call_id":"c-"+id,"delta":i == 0 ? tap : #"{"goal":"打开记录"}"#])
+            end(id,kind,"")
+            try check(requests.last?.decision.kind == .ask, "a delta cannot authorize a task")
+        }
+        speech("u-conflict")
+        created("conflict")
+        router.ingest(["type":"response.function_call_arguments.done","response_id":"conflict",
+                       "call_id":"c-conflict","arguments":tap])
+        end("conflict","locate_click",#"{"x":1,"y":2,"target":"另一个目标"}"#)
+        try check(requests.last?.decision.kind == .ask, "conflicting committed and final data")
+        speech("u-finish")
+        created("early")
+        end("early","finish_task",#"{"text":"完成"}"#)
+        try check(requests.last?.decision.kind == .ask, "no success claim without a preceding action")
+
+        let oldCount = requests.count
+        let missed = missing
+        speech("ended-but-no-reply")
+        speech("new-speaker")
+        created("old-after-new")
+        end("old-after-new","locate_click",tap)
+        created("also-in-doubt")
+        end("also-in-doubt","locate_click",tap)
+        try check(requests.count == oldCount && missing == missed + 1 && !router.waiting,
+                  "a late reply with no prior ID cannot borrow another transcript")
+        let count = requests.count
+        speech("launcher")
+        created("queued-click")
+        router.supersede()
+        end("queued-click","locate_click",tap)
+        try check(requests.count == count && !router.waiting, "typed steering supersedes a pending voice proposal")
+        speech("before-launcher")
+        router.supersede()
+        created("late-after-launcher")
+        end("late-after-launcher","locate_click",tap)
+        _ = try begin("healthy-after-cancellation")
+        try check(requests.count == count + 1, "late replies drained while idle never contaminate a new voice round")
+    }
+}

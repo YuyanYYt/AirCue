@@ -194,15 +194,18 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
         delegate?.capturer(self, didCapture: frame)
     }
 
-    /// Push a synthetic CGImage (e.g. Practice window) into the live WebRTC H.264 track as NV12 CVPixelBuffer.
-    func pushCGImage(_ image: CGImage) {
-        guard let pb = Self.makeNV12PixelBuffer(from: image) else { return }
+    /// True only if this frame was submitted locally. The media transport
+    /// does not acknowledge model perception of an individual video frame.
+    @discardableResult func pushCGImage(_ image: CGImage) -> Bool {
+        guard let delegate, !lock.withLock({ _paused }),
+              let pb = Self.makeNV12PixelBuffer(from: image) else { return false }
         let ts = Self.hostNowNs()
         lock.withLock { latestPtsNs = max(latestPtsNs, ts) }
         notifyTransmission(true)
         let rtcBuf = LKRTCCVPixelBuffer(pixelBuffer: pb)
         let frame = LKRTCVideoFrame(buffer: rtcBuf, rotation: ._0, timeStampNs: ts)
-        delegate?.capturer(self, didCapture: frame)
+        delegate.capturer(self, didCapture: frame)
+        return true
     }
 
     static func makeNV12PixelBuffer(from image: CGImage) -> CVPixelBuffer? {
@@ -361,6 +364,10 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
     private var dcOpen = false
     private var dcOpenWaiters = [CheckedContinuation<Bool, Never>]()
     private var sessionCreated = false
+    private var inputVision: Bool?
+    private var registeredFunctions: Set<String>?
+    var declaredInputVision: Bool? { lock.withLock { inputVision } }
+    var acknowledgedTools: Set<String>? { lock.withLock { registeredFunctions } }
     private var sessionCreatedWaiters = [CheckedContinuation<Bool, Never>]()
     private var sessionUpdateWaiter: CheckedContinuation<Void, Error>?
     private var closed = false
@@ -557,6 +564,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         try Task.checkCancellation()
         let timer = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(timeoutMs))
+            guard !Task.isCancelled else { return }
             self?.resolveSessionUpdate(.failure(DiveError("WebRTC 等待 session.updated 超时。")))
         }
         defer { timer.cancel() }
@@ -613,6 +621,20 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         guard dataChannel.readyState == .open else { return }
         let data = Data(#"{"type":"response.cancel"}"#.utf8)
         _ = dataChannel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+    }
+
+    /// The data channel can overtake a new RTP image. Wait only for the
+    /// outbound encoder counters to advance, never for a fixed video interval.
+    /// This is local delivery evidence, not a model acknowledgement.
+    func sentVideo(after baseline: WebRTCStatsSnapshot, timeoutMs: Int = 240) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while !Task.isCancelled, .now < deadline {
+            let stats = await pollStats()
+            if stats.videoFramesEncoded > baseline.videoFramesEncoded,
+               stats.videoBytesSent > baseline.videoBytesSent { return true }
+            try? await Task.sleep(for: .milliseconds(12))
+        }
+        return false
     }
 
     func pollStats() async -> WebRTCStatsSnapshot {
@@ -789,11 +811,20 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         guard let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
         let type = obj["type"] as? String ?? ""
         if type == "session.created" {
-            if let sess = obj["session"] as? [String: Any], let sid = sess["id"] as? String {
-                lock.withLock { sessionID = sid }
+            if let sess = obj["session"] as? [String: Any] {
+                lock.withLock {
+                    sessionID = sess["id"] as? String ?? ""
+                    inputVision = WebRTCRoute.declaredVision(sess)
+                }
             }
             finishSessionCreatedWaiters(true)
         } else if type == "session.updated" {
+            let session = obj["session"] as? [String: Any]
+            let functions = session?["tools"] as? [[String: Any]]
+            lock.withLock {
+                registeredFunctions = functions.map { Set($0.compactMap { $0["name"] as? String }) }
+                if let session, let declared = WebRTCRoute.declaredVision(session) { inputVision = declared }
+            }
             resolveSessionUpdate(.success(()))
         } else if type == "error" {
             let msg = (obj["error"] as? [String: Any])?["message"] as? String ?? "WebRTC session.update 被拒绝"

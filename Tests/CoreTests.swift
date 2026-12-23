@@ -37,6 +37,17 @@ actor Stub:ActionPlanner {
 @main @MainActor struct CoreTests {
     static func main() async throws {
         let base=URL(fileURLWithPath:".build/test-\(UUID().uuidString)",isDirectory:true)
+        if CommandLine.arguments.contains("--live") {
+            try LiveReceiptLogTests.run()
+            try await LiveLogRetentionTests.run()
+            try LiveModeConfigTests.run()
+            try await LiveDelegationTests.run()
+            try await LiveClickTests.run()
+            try await LiveSiteTests.run()
+            try await LiveSceneTests.run()
+            try WebScopeTests.run()
+            return
+        }
         if CommandLine.arguments.contains("--model-config") {
             try await SkydiveParityTests.runModelConfiguration(base: base)
             return
@@ -866,7 +877,7 @@ private extension CoreTests {
         let obs2 = try Practice(focused: true).render()
         try check(obs1.mismatch(obs2, for: Action(kind: .text, text: "a"), afterReview: false) == .focus, "Observation detects focus mismatch")
         try check(obs1.mismatch(obs2, for: Action(kind: .clickElement, id: 99), afterReview: false) == .element, "Observation detects missing element")
-        _ = DesktopCapture().focusCheck(pid: -1)
+        _ = await DesktopCapture().focusCheck(pid: -1)
 
         // 3. Dual-mode voice hotkey & finishUtterance offline checks
         s.listening = true
