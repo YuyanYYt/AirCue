@@ -361,7 +361,7 @@ struct SearchSequence: Equatable {
         let request=AppTarget.launchText(raw.hasPrefix("并且") ? String(raw.dropFirst(2)).trimmed:raw)
         var phrase=String(request.rest.filter{!$0.isWhitespace}.dropLast())
         if phrase.hasPrefix("的第") {phrase=String(phrase.dropFirst())}
-        let media=["我需要看","我想看","我要看","帮我看","给我看","替我看","播放一下","点播","播放","观看","点开","点击","选择","切换到","跳到","跳转到","选","放","看"]
+        let media=["我需要看","我想看","我要看","帮我看","给我看","替我看","想看","要看","帮我放","给我放","播放一下","点播","播放","观看","点开","点击","选择","切换到","跳到","跳转到","选","放","看"]
         let verb=media.first(where:phrase.hasPrefix)
         if let verb {
             phrase=String(phrase.dropFirst(verb.count))
@@ -372,12 +372,27 @@ struct SearchSequence: Equatable {
                 if after.contains("第") {phrase=after;break}
             }
         }
+        let blockedTitleTokens=["搜索","输入","然后","回复","发给","点击","不要","取消","到","至","，",","]
         if let marker=phrase.lastIndex(of:"第") {
             let title=String(phrase[..<marker])
             guard title.isEmpty || ((verb != nil || request.explicit) && !title.contains("第") &&
-                !["搜索","输入","然后","回复","发给","点击","不要","取消","到","至","，",","].contains(where:title.contains)) else {return nil}
+                !blockedTitleTokens.contains(where:title.contains)) else {return nil}
             phrase=String(phrase[phrase.index(after:marker)...])
-        } else if verb==nil {return nil}
+        } else if verb==nil {
+            return nil
+        } else {
+            // Support spoken "<title><number>集" without "第" (e.g. "我想看名侦探柯南一千一百集")
+            // while still rejecting ranges/counts like "1200到1210集" or "一共十集".
+            let numChars = Set("0123456789０１２３４５６７８９零〇一二两三四五六七八九十百千万")
+            if let split = phrase.lastIndex(where: { !numChars.contains($0) }) {
+                let title = String(phrase[...split])
+                let tail = String(phrase[phrase.index(after: split)...])
+                let countMarkers = blockedTitleTokens + ["多","共","一共","总计","全","看了","更新","大约","大概","左右","约"]
+                if !tail.isEmpty, !countMarkers.contains(where: title.contains) {
+                    phrase = tail
+                }
+            }
+        }
         guard !phrase.isEmpty,phrase.count<=12 else {return nil}
         let digits=phrase.compactMap(\.wholeNumberValue)
         if digits.count==phrase.count,digits.allSatisfy({(0...9).contains($0)}) {

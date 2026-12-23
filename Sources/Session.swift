@@ -2566,7 +2566,7 @@ extension Session {
         var simpleSearch:SearchCommand?
         var readOnlyChecks=0
         var confirmBeforeFollowUp:String?
-        let episode=(!usesLiveDelegation && !practiceMode && !strictForRun && !guide && linkArea==nil) ? SearchSequence.episodeLabel(goal):nil
+        let episode=(!practiceMode && !strictForRun && !guide && linkArea==nil) ? SearchSequence.episodeLabel(goal):nil
         if episode != nil {singleClick=false}
         let playFirst = !usesLiveDelegation && episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(goal)
         let media=usesLiveDelegation || practiceMode || strictForRun || guide ? nil:MediaIntent.parse(goal)
@@ -2691,6 +2691,7 @@ extension Session {
         var fence=StepFence()
         var rejected=0
         var ordinalHint=false
+        var phaseBoundary=false
         let stepBudget = stepLimitOverride ?? ((!practiceMode && episode != nil) ? max(config.maxSteps, 24) : config.maxSteps)
         while step<stepBudget {
             try guardCurrent(id)
@@ -2801,8 +2802,13 @@ extension Session {
                 let needsEvidence = activeSiteReview != nil || confirmBeforeFollowUp != nil
                 let blocked = practiceMode ? policy.ineffective >= 2 :
                     (needsSelfCorrection && (!liveFirst || groundingHasPlanned || policy.ineffective > 0))
+                // In real desktop runs, hold the upgraded visual model within the current
+                // window/sub-phase; only return to Stage 0 after a true macro phase boundary
+                // (e.g. app switch) or inside synthetic practiceMode escalation checks.
+                let canResumeFast = (practiceMode || phaseBoundary) && policy.ineffective == 0 && rejected == 0 && groundingHasPlanned
                 let next = try routing.nextStage(from:modelStage, needsEvidence:needsEvidence,
-                    blocked:blocked, madeProgress:policy.ineffective == 0 && rejected == 0 && groundingHasPlanned)
+                    blocked:blocked, madeProgress:canResumeFast)
+                phaseBoundary = false
                 try await switchPlanner(to:next, reason:needsEvidence ? "site_evidence" : (blocked ? "blocked" : "progress"))
             }
             let offeredApps = inventory ?? AppInventory(
@@ -2825,7 +2831,7 @@ extension Session {
                 [
                     "\(actionGoal)。目标：精确进入该作品并播放第\(number)集（或第\(number)话）。请严格按三步通用选集法则执行：",
                     "① 若当前仍在搜索结果页：绝不可在搜索结果页反复向下滚动找单集，也严禁在搜索结果页直接返回 done；若正片卡片旁已直接展开选集区间与「\(number)」集按钮可直接点，否则先点击匹配该作品的正片海报、主标题或「立即播放」进入作品播放详情页。",
-                    "② 进入播放页后，若当前只显示部分条目且目标不在其中，根据图标含义、文字和视觉分组找出进入完整列表的控件，单击并核实列表已展开。在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
+                    "② 进入播放页后，若当前只显示部分条目且目标不在其中，优先观察「选集/目录」标题同一行最右侧带有「>」箭头的整段入口文字（哪怕是暗灰色说明如「更新至… >」「全部 >」），单击并核实完整列表已展开，切勿被下方分类标签栏的「⌄」或播放器边缘侧边栏折叠箭头「>」误导。在完整选集面板中，若当前高亮区间不含 \(number)，先点击（或点「更多」展开后点击）包含 \(number) 的数字区间标签（如 1-60、61-120、181-240、601-660 等）；一旦包含 \(number) 的区间标签已经高亮选中，若下方网格暂时只露出该区间前半段（如 61~102 尚未露出 \(number)），严禁再切去其他区间或重复点标签，必须立即将 scroll 的 x,y 放在下方选集数字网格中心向下滚动（dy: -360），露出后精确 click 标有「\(number)」的单集按钮。",
                     "③ 完成核验（严禁重复点击已播放集）：总集数（如全1000+集/更新至）、区间标签（如 601-650）都不是当前在播集。一旦你在上一步已点击「\(number)」集，或看到选集网格中「\(number)」所在格位（可结合相邻集号如前集与后集位置确认）已变为高亮选中或动态柱状播放条图标，说明第 \(number) 集已经成功切集播放，必须立即返回 done（摘要写明作品与第 \(number) 集），严禁对已显示播放条图标的目标集再次点击（再次点击会导致视频重头重新播放）！若遇 VIP/付费/登录拦截无法播放则返回 ask。"
                 ].joined()
             } ?? actionGoal)
@@ -3867,6 +3873,7 @@ extension Session {
                     currentTarget = matched
                 }
                 currentApp = frame.name
+                if a.kind == .activate { phaseBoundary = true }
             }
             let changed:Bool
             do {changed=try policy.accept(postFeedback, before: previous, action: a)}

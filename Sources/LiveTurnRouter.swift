@@ -42,11 +42,17 @@ import Foundation
     private var turn: Turn?
     private(set) var epoch = 0
     // A late response.created carries no VAD item identifier. If an older
-    // request was retired before receiving one, do not lend it a new voice.
-    private var unassignedResponses = 0
+    // request was retired before receiving one, quarantine overlaps only within
+    // a short window so a silently cancelled response never poisons a turn seconds later.
+    private var unassignedExpiries = [ContinuousClock.Instant]()
     private var seen = [String]()
     private var responseBudget = 950
     var waiting: Bool { turn != nil }
+
+    private func pruneUnassigned() {
+        let now = ContinuousClock.now
+        unassignedExpiries.removeAll { $0 <= now }
+    }
 
     func isCurrent(_ request: LiveRequest) -> Bool {
         request.epoch == epoch && turn == nil
@@ -83,7 +89,7 @@ import Foundation
     }
 
     func reset() {
-        unassignedResponses = 0
+        unassignedExpiries.removeAll()
         turn?.timeout?.cancel()
         turn?.reply?.resume(returning: nil)
         turn?.reply = nil
@@ -109,7 +115,10 @@ import Foundation
     private func retire(_ active: Turn, sent: Bool = true) {
         guard turn === active else { return }
         let cancel = sent && active.end != nil && active.result == nil
-        if cancel && active.responseID == nil { unassignedResponses += 1 }
+        if cancel && active.responseID == nil {
+            pruneUnassigned()
+            unassignedExpiries.append(.now + .milliseconds(1200))
+        }
         end(active)
         active.reply?.resume(returning: nil)
         active.reply = nil
@@ -141,18 +150,20 @@ import Foundation
             begin(itemID ?? UUID().uuidString)
             return
         }
-        if type == "response.created", unassignedResponses > 0,
+        if type == "response.created",
            let id = (event["response"] as? [String:Any])?["id"] as? String,
            !id.isEmpty, !seen.contains(id) {
-            unassignedResponses -= 1
-            remember(id)
-            // If speech B also ended, this reply could belong to either
-            // A or B. Quarantine the overlap instead of dispatching either.
-            if let active = turn, active.end != nil {
-                active.invalidStream = true
-                active.responseID = id
+            pruneUnassigned()
+            if !unassignedExpiries.isEmpty {
+                unassignedExpiries.removeFirst()
+                remember(id)
+                // If speech B also ended within the overlap window, quarantine it.
+                if let active = turn, active.end != nil {
+                    active.invalidStream = true
+                    active.responseID = id
+                }
+                return
             }
-            return
         }
         guard let active = turn else { return }
         if type.hasPrefix("conversation.item.input_audio_transcription.") || type == "input_audio_buffer.speech_stopped" {
@@ -222,7 +233,7 @@ import Foundation
                   !active.invalidStream else { return }
             let item = event["item"] as? [String: Any]
             if let index = event["output_index"] as? Int {
-                guard (0...1).contains(index) else { active.invalidStream = true; return }
+                guard (0...3).contains(index) else { active.invalidStream = true; return }
                 let isTool = type.contains("function_call_arguments") || item?["type"] as? String == "function_call"
                 let other = isTool ? active.messageIndex : active.toolIndex
                 let own = isTool ? active.toolIndex : active.messageIndex
@@ -235,7 +246,7 @@ import Foundation
             }
             if type == "response.function_call_arguments.done" || type == "response.output_item.done",
                let args = (event["arguments"] ?? item?["arguments"]) as? String, !args.trimmed.isEmpty {
-                if let previous = active.committedArguments, previous != args {
+                if let previous = active.committedArguments, previous.trimmed != args.trimmed {
                     active.invalidStream = true
                 }
                 active.committedArguments = args
@@ -382,7 +393,10 @@ import Foundation
             else if callID == nil { reason = "缺少有效调用标识或消息" }
             else if active.committedArguments == nil && (item?["arguments"] as? String)?.trimmed.isEmpty != false {
                 reason = "工具参数为空"
-            } else { reason = "参数或动作未通过校验" }
+            } else {
+                let diag = LiveDecision.diagnoseFailure(raw, function: name.isEmpty ? nil : name)
+                reason = "参数或动作未通过校验(\(name.isEmpty ? "msg" : name):\(diag))"
+            }
             onMetric?("live.incomplete", elapsed, reason)
             if let callID {
                 onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:.init(kind:.ask, text:message),

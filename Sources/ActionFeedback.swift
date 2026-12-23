@@ -37,6 +37,13 @@ struct ActionFeedback: Sendable {
     let samples: Int
     let change: Double
     private let kind: Kind
+    private let editingKey: Bool
+
+    private static func isEditorEditingKey(_ action: Action) -> Bool {
+        guard action.kind == .key, let keys = action.keys else { return false }
+        return keys == ["BACKSPACE"] || keys == ["FORWARD_DELETE"] ||
+            keys == ["CMD", "A"] || keys == ["CMD", "X"] || keys == ["CMD", "BACKSPACE"]
+    }
 
     var changed: Bool { evidence != .unchanged && evidence != .background && evidence != .loading }
     var route: String { "feedback.\(evidence.rawValue).\(samples)" }
@@ -63,6 +70,9 @@ struct ActionFeedback: Sendable {
             return "当前输入框已确认持有键盘光标焦点（现代对话框在键入首个字前仍保留灰色占位提示词且无明显像素变化，属正常现象）！下一步请立即调用 {\"kind\":\"text\",\"text\":\"...\"} 输入文字，严禁再次点击该输入框。"
         }
         guard !changed else { return nil }
+        if editingKey {
+            return "在已聚焦输入框中执行全选或删除后输入区内容未变化，框内文字极大概率是不可删除的占位提示（placeholder）或输入框实际已为空！下一步请直接调用 {\"kind\":\"text\",\"text\":\"...\"} 输入目标文字，严禁继续按 BACKSPACE 或 CMD+A。"
+        }
         if evidence == .loading { return "画面仍在切换，等内容显示后再定位。" }
         switch kind {
         case .scroll: return "滚动位置附近未见变化，请核对可滚动区域、列表边界或展开入口。"
@@ -108,13 +118,13 @@ struct ActionFeedback: Sendable {
             let frame = try await observe()
             try Task.checkCancellation()
             samples += 1
-            let result = compare(before: before, after: frame, kind: action.kind, region: region, samples: samples, practice: practice)
+            let result = compare(before: before, after: frame, kind: action.kind, editingKey: isEditorEditingKey(action), region: region, samples: samples, practice: practice)
             if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
                 return result
             }
 
             if result.changed, let prior, prior.evidence == result.evidence {
-                let movement = compare(before: prior.frame, after: frame, kind: action.kind, region: region, samples: 1, practice: practice)
+                let movement = compare(before: prior.frame, after: frame, kind: action.kind, editingKey: isEditorEditingKey(action), region: region, samples: 1, practice: practice)
                 if !movement.changed { return result }
             }
 
@@ -132,19 +142,24 @@ struct ActionFeedback: Sendable {
     }
 
     static func compare(before: Observation, after: Observation, action: Action, practice: Bool = false) -> Self {
-        compare(before: before, after: after, kind: action.kind, region: Region(action, in: before), samples: 1, practice: practice)
+        compare(before: before, after: after, kind: action.kind, editingKey: isEditorEditingKey(action), region: Region(action, in: before), samples: 1, practice: practice)
     }
 
-    private static func compare(before: Observation, after: Observation, kind: Kind, region: Region, samples: Int, practice: Bool = false) -> Self {
+    private static func compare(before: Observation, after: Observation, kind: Kind, editingKey: Bool, region: Region, samples: Int, practice: Bool = false) -> Self {
         let total = Core.change(before.picture.sample, after.picture.sample)
         func result(_ evidence: Evidence) -> Self {
-            Self(frame: after, evidence: evidence, samples: samples, change: total, kind: kind)
+            Self(frame: after, evidence: evidence, samples: samples, change: total, kind: kind, editingKey: editingKey)
         }
         let visual = !before.limitedSharing && !after.limitedSharing
         if visual, after.contentControls == 0, !after.hasStructure, before.hasStructure { return result(.loading) }
         if before.pid != after.pid || before.bundle != after.bundle || before.windowID != after.windowID ||
             !before.bounds.close(to: after.bounds) { return result(.window) }
         if before.ax.windowTitle != after.ax.windowTitle { return result(.title) }
+        // Pressing BACKSPACE/CMD+A inside an already-empty field (placeholder only) never changes content.
+        if editingKey, before.ax.focusedIsEmpty == true, after.ax.focusedIsEmpty == true,
+           before.ax.focusedRole == after.ax.focusedRole {
+            return result(.unchanged)
+        }
         // A web container can change its focus rectangle even when the click
         // landed on blank space. Only a matching editor proves focus on a tap.
         let tap = kind == .click || kind == .clickElement
@@ -194,7 +209,8 @@ struct ActionFeedback: Sendable {
         case screen
 
         init(_ action: Action, in frame: Observation) {
-            if action.kind == .text, let field = frame.ax.focusedFrame, field.intersects(frame.bounds) {
+            if (action.kind == .text || ActionFeedback.isEditorEditingKey(action)),
+               let field = frame.ax.focusedFrame, field.intersects(frame.bounds) {
                 self = .area(field, .editor)
             } else if let point = try? action.target(in: frame) {
                 if action.kind == .scroll {

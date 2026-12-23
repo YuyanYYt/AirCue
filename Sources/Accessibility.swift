@@ -120,6 +120,8 @@ struct AXContext: Sendable {
     let secure: Bool
     let focusedFrame: CGRect?
     var scrollAreas: [CGRect] = []
+    /// Safe non-content boolean for non-secure editable inputs (read via kAXNumberOfCharactersAttribute only).
+    var focusedIsEmpty: Bool? = nil
 }
 
 /// AX reads are synchronous IPC. Run these methods off the main thread.
@@ -161,7 +163,8 @@ final class AXInspector: Sendable {
         guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute,
                                            kAXFocusedUIElementAttribute]),
               state[0] as? Bool == true else { return Self.empty() }
-        let focus = element(state[2], pid: pid).flatMap(readNode)
+        let focusElem = element(state[2], pid: pid)
+        let focus = focusElem.flatMap(readNode)
         if focus?.secure == true { return Self.empty(secure: true) }
         guard let window = element(state[1], pid: pid), let root = readNode(window),
               !root.hidden, !root.secure, let windowFrame = root.frame,
@@ -207,9 +210,16 @@ final class AXInspector: Sendable {
             return Self.empty()
         }
         let focusFrame = focus?.frame.flatMap { visible.contains($0) ? $0 : nil }
+        let focusEmpty: Bool? = {
+            guard let focusElem, let focus, !focus.secure, Self.inputRoles.contains(focus.role) else { return nil }
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(focusElem, kAXNumberOfCharactersAttribute as CFString, &raw) == .success,
+                  let count = (raw as? NSNumber)?.intValue else { return nil }
+            return count == 0
+        }()
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
-                         scrollAreas: scrollAreas)
+                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty)
     }
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {

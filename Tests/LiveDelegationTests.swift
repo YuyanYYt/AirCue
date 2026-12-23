@@ -264,5 +264,35 @@ import Foundation
         let withoutApps = LiveDecision.directive(guide: false, json: false)
         try check(withApps.contains("DemoBrowser[default-browser]") && !withoutApps.contains("本机已安装应用能力摘要"),
                   "LiveDecision.directive includes app capability summary only when provided")
+
+        // Tolerant optional-field decoding for Live delegate_task while still blocking extra keys/bad scopes
+        let withNulls = LiveDecision.decode(#"{"goal":"搜柯南","site":null,"scope":"","detail":"normal","query":"名侦探柯南"}"#, function: "delegate_task")
+        try check(withNulls?.kind == .delegate && withNulls?.site == nil && withNulls?.scope == nil &&
+                  withNulls?.detail == nil && withNulls?.query == "名侦探柯南",
+                  "null/empty optional fields and query-without-scope decode cleanly")
+        let appScoped = LiveDecision.decode(#"{"goal":"在优酷搜柯南","site":"优酷","scope":"app","query":"名侦探柯南","detail":"dense"}"#, function: "delegate_task")
+        try check(appScoped?.kind == .delegate && appScoped?.site == nil && appScoped?.scope == .app &&
+                  appScoped?.query == "名侦探柯南" && appScoped?.detail == .dense,
+                  "app-scoped search drops redundant site instead of rejecting delegate_task")
+        let pageScoped = LiveDecision.decode(#"{"goal":"在1688搜袜子","site":"1688","scope":"page","query":"袜子"}"#, function: "delegate_task")
+        try check(pageScoped?.site == "1688" && pageScoped?.scope == .page && pageScoped?.query == "袜子",
+                  "page-scoped site search preserves site and query")
+        try check(LiveDecision.decode(#"{"goal":"搜","scope":"bogus"}"#, function: "delegate_task") == nil &&
+                  LiveDecision.decode(#"{"goal":"搜","approve":true}"#, function: "delegate_task") == nil,
+                  "invalid scope and unauthorized extra keys still fail closed")
+
+        // ActionFeedback: BACKSPACE on an empty placeholder field must never report false-positive change
+        let practiceFrame = try Practice().render(includeAX: false)
+        let box = CGRect(x: 400, y: 50, width: 320, height: 36)
+        let emptyAX = AXContext(windowTitle: "优酷", windowFrame: practiceFrame.bounds, items: [],
+                                focusedRole: "AXTextField", secure: false, focusedFrame: box,
+                                scrollAreas: [], focusedIsEmpty: true)
+        let beforeEmpty = Observation(pid: 99, bundle: "test.video", name: "优酷", windowID: 1,
+                                      bounds: practiceFrame.bounds, ax: emptyAX, picture: practiceFrame.picture,
+                                      captured: Date(), isDesktop: true, windowBounds: practiceFrame.bounds)
+        let bsFeedback = ActionFeedback.compare(before: beforeEmpty, after: beforeEmpty, action: Action(kind: .key, keys: ["BACKSPACE"]))
+        try check(!bsFeedback.changed && (bsFeedback.plannerHint?.contains("placeholder") == true) &&
+                  beforeEmpty.modelContext.contains("placeholder"),
+                  "empty focused field reports placeholder hint and never loops on BACKSPACE")
     }
 }

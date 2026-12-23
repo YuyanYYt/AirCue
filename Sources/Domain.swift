@@ -535,7 +535,8 @@ struct Observation: Sendable {
     }
     func withoutElementNumbers()->Self {
         let unnumbered=AXContext(windowTitle:ax.windowTitle,windowFrame:ax.windowFrame,items:[],
-            focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame,scrollAreas:ax.scrollAreas)
+            focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame,
+            scrollAreas:ax.scrollAreas,focusedIsEmpty:ax.focusedIsEmpty)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
                     isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds)
@@ -628,9 +629,15 @@ struct Observation: Sendable {
             return "#\(item.id) \(item.role) \(item.label) @\(p.x),\(p.y)"
         }
         let scopePrefix = isDesktop ? "全桌面画面（0..1000 对应整块显示器），当前前台应用 \(name)" : "应用 \(name)"
-        let focusDescription = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(ax.focusedRole)
-            ? "\(ax.focusedRole)（当前输入框已聚焦就绪，需要输入时请直接调用 text，无需再次点击输入框）"
-            : ax.focusedRole
+        let focusDescription: String = {
+            guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(ax.focusedRole) else {
+                return ax.focusedRole
+            }
+            if ax.focusedIsEmpty == true {
+                return "\(ax.focusedRole)（当前输入框已聚焦且实际为空，框内可见文字仅为热搜/占位提示 placeholder，无法被选中或删除，请直接调用 text 输入，严禁按 CMD+A 或 BACKSPACE）"
+            }
+            return "\(ax.focusedRole)（当前输入框已聚焦就绪，需要输入时请直接调用 text，无需再次点击输入框；若框内是灰色占位提示词同样不可删除，直接 text 输入）"
+        }()
         return "\(scopePrefix)，窗口 \(ax.windowTitle)，焦点 \(focusDescription)\n" + items.joined(separator:"\n")
     }
 }
