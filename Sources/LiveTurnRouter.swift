@@ -7,6 +7,7 @@ import Foundation
     var onSpeech: (() -> Void)?
     var onSpeechEnd: (() -> Void)?
     var onPrepare: (() -> Void)?
+    var onSpeechPartial: ((Int, String) -> Void)?
     var onSettled: (() -> Void)?
     var onStop: (() -> Void)?
     var onCancelResponse: (() -> Void)?
@@ -49,6 +50,7 @@ import Foundation
     private var seen = [String]()
     private var responseBudget = 950
     var waiting: Bool { turn != nil }
+    var isSpeechOpen: Bool { turn != nil && turn?.end == nil && turn?.parent == nil }
 
     private func pruneUnassigned() {
         let now = ContinuousClock.now
@@ -200,8 +202,11 @@ import Foundation
                 active.stopSent = true
                 onStop?()
             } else if !active.stopSent, active.end == nil, !active.partial.trimmed.isEmpty {
-                // No partial text is provided to the desktop executor.
+                // Partial text never triggers desktop input; only safe non-input app pre-launch may inspect it.
                 onPrepare?()
+                if active.parent == nil, active.transcript == nil {
+                    onSpeechPartial?(active.epoch, active.partial)
+                }
             }
         case "conversation.item.input_audio_transcription.failed",
              "conversation.item.input_audio_transcription.completed":

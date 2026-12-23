@@ -201,6 +201,23 @@ import Foundation
             $0.decision.kind == .delegate && $0.decision.needsIntentReview && $0.decision.text == raw &&
             $0.hint.contains("独立判断真实目的")
         }, "recoverable timeout or missing delegate arguments hand full transcript to planner for intent review")
+
+        // Streaming early partial callback & isSpeechOpen invariants for safe early pre-launch.
+        var partials = [(Int, String)]()
+        router.onSpeechPartial = { partials.append(($0, $1)) }
+        router.ingest(["type":"input_audio_buffer.speech_started", "item_id":"early-1"])
+        try check(router.isSpeechOpen, "speech_started opens active speech window")
+        router.ingest(["type":"conversation.item.input_audio_transcription.delta", "item_id":"early-1", "delta":"帮我打开星辰视频，然后我"])
+        try check(partials.count == 1 && partials[0].1 == "帮我打开星辰视频，然后我",
+                  "onSpeechPartial emits while top-level speech is open")
+        router.ingest(["type":"input_audio_buffer.speech_stopped", "item_id":"early-1"])
+        try check(!router.isSpeechOpen, "speech_stopped closes active speech window")
+        router.ingest(["type":"conversation.item.input_audio_transcription.delta", "item_id":"early-1", "delta":"要看第12集"])
+        try check(partials.count == 1, "onSpeechPartial must not fire after speech_stopped")
+        router.ingest(["type":"input_audio_buffer.speech_started", "item_id":"early-stop"])
+        router.ingest(["type":"conversation.item.input_audio_transcription.delta", "item_id":"early-stop", "delta":"停下"])
+        try check(partials.count == 1, "onSpeechPartial must not fire on emergency stop phrase")
+        router.onSpeechPartial = nil
     }
 
     private static func receipts(_ request: LiveRequest) throws {

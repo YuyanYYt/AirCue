@@ -155,6 +155,111 @@ struct AppTarget: Identifiable, Hashable, Sendable {
               !compactMatches.contains(where: { $0.0 == bestCompact.0 && $0.1.id != bestCompact.1.id }) else { return nil }
         return bestCompact.1
     }
+
+    /// Reject local app/search fast-paths when the utterance contains inline corrections,
+    /// negations, alternatives, or question markers.
+    static func hasAmbiguousRoutingMarker(_ goal: String) -> Bool {
+        let markers = ["不对","不是","说错","算了","不要","不用","别","改成","换成","改为","还是","或者","如果","要是","吗","？","?"]
+        return markers.contains(where: goal.contains)
+    }
+
+    /// Strict explicit installed-app resolver for Live fast-paths (zero single-app hardcoding).
+    /// Requires an explicit launch verb or leading scope preposition, rejects bare subject nouns,
+    /// rejects file/folder/UI object nouns following the app name, and never hijacks website requests.
+    static func explicitlyRequested(_ goal: String, apps: [Self]) -> Self? {
+        let raw = SpokenPrefix.clean(goal).trimmed
+        guard !raw.isEmpty, !hasAmbiguousRoutingMarker(raw) else { return nil }
+        if let firstChar = raw.first, "“「『《\"‘".contains(firstChar) { return nil }
+        let (rest, explicit) = launchText(raw)
+        guard !rest.isEmpty else { return nil }
+        if !explicit {
+            var s = raw.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            let courtesy = ["接下来","然后","接着","现在","再","麻烦你","麻烦","请你","请","please ",
+                            "你来","你","能不能","能否","试着","尝试一下","尝试","试试","帮我","给我","替我","让他","让它"]
+            for _ in 0..<5 {
+                guard let prefix = courtesy.first(where: { s.hasPrefix($0) }) else { break }
+                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            }
+            guard ["去","在","使用","用","通过"].contains(where: { s.hasPrefix($0) }) else { return nil }
+        }
+        guard let app = requestedStart(raw, apps: apps) else { return nil }
+        if BrowserTask.requestedWebsite(raw) && !app.webCapable { return nil }
+        // Verify the token right after the matched app alias (+ optional app-type suffix) is a valid boundary,
+        // never a file/folder/UI object noun like "打开微信这个文件夹" or "打开优酷官网".
+        let forbiddenObjects = ["文件夹","文件","文档","图片","照片","表格","邮件","消息","聊天","群","好友","联系人","窗口","标签","网页","官网","网站","链接","的","发来"]
+        let aliasLengths = app.aliases.compactMap { alias -> Int? in
+            let lower = alias.lowercased()
+            return lower.count > 1 && rest.hasPrefix(lower) ? lower.count : nil
+        }
+        if let matchedLen = aliasLengths.max() {
+            var after = String(rest.dropFirst(matchedLen)).trimmed
+            let appSuffixes = ["这个应用","这个软件","这个程序","那个应用","那个软件","应用程序","客户端","桌面版","播放器","浏览器","应用","软件","视频","音乐","app","一下","吧"]
+            for _ in 0..<2 {
+                if let suf = appSuffixes.first(where: { after.hasPrefix($0) }) {
+                    after = String(after.dropFirst(suf.count)).trimmed
+                } else { break }
+            }
+            if !after.isEmpty {
+                var checkAfter = after
+                for demo in ["这个","那个","这","那"] where checkAfter.hasPrefix(demo) {
+                    checkAfter = String(checkAfter.dropFirst(demo.count)).trimmed
+                    break
+                }
+                if forbiddenObjects.contains(where: { after.hasPrefix($0) || checkAfter.hasPrefix($0) }) { return nil }
+                let validBoundaries = ["里面","里","中","上","然后","接着","接下来","并且","并","再","去",
+                                       "搜","搜索","查找","检索","看","想看","要看","我想看","我要看","我需要看",
+                                       "播放","点播","点","点击","点开","输入","新建","发","打开","关","退","按","滚"]
+                let startsWithPunct = after.first.map { "，,。；;！! ".contains($0) } ?? false
+                if !startsWithPunct && !validBoundaries.contains(where: { after.hasPrefix($0) }) {
+                    return nil
+                }
+            }
+        } else {
+            // Space-insensitive / phonetic fallback match: still reject object nouns in the opening clause.
+            let head = rest.split(maxSplits: 1, whereSeparator: { "，,。；;".contains($0) }).first.map(String.init) ?? rest
+            if forbiddenObjects.contains(where: { $0.count >= 2 && head.contains($0) }) { return nil }
+        }
+        return app
+    }
+
+    /// Safe streaming early pre-launch detector ("边说边干"): triggers ONLY on an explicit
+    /// installed-app launch clause followed by a positive forward continuation (never on corrections/questions).
+    static func earlyLaunchCandidate(_ partial: String, apps: [Self]) -> Self? {
+        let trimmed = partial.trimmed
+        guard trimmed.count >= 4, trimmed.count <= 200,
+              !hasAmbiguousRoutingMarker(trimmed),
+              !SpeechBargeIn.isStop(trimmed, partial: true),
+              !trimmed.contains(where: { "“「『《\"‘".contains($0) }),
+              launchText(trimmed).explicit else { return nil }
+        let links = ["然后","接下来","接着","并且","再帮我","再搜索","再输入","再打开","再看","再点"]
+        let positiveActions = ["搜索","搜","检索","查找","播放","点播","我想看","我要看","我需要看","想看","要看","看","点击","点开","选择","新建","输入","发","查","找","问","打开","去"]
+        let positiveLinkHeads = ["请你","请","麻烦","帮我","给我","替我","我","把","给","再"] + positiveActions
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。；;！!"))
+        for i in trimmed.indices.dropFirst().prefix(120) {
+            let ch = trimmed[i]
+            let isPunct = "，,。；;".contains(ch)
+            guard isPunct || "然接并再".contains(ch) else { continue }
+            var rest = trimmed[i...].drop(while: { "，,。；;".contains($0) || $0.isWhitespace })
+            if let link = links.first(where: { rest.hasPrefix($0) }) {
+                rest = rest.dropFirst(link.hasPrefix("再") ? 1 : link.count)
+                let tail = String(rest).trimmingCharacters(in: trimChars)
+                guard !tail.isEmpty, positiveLinkHeads.contains(where: { tail.hasPrefix($0) }) else { continue }
+            } else {
+                guard isPunct else { continue }
+                var req = rest
+                for word in ["请你","请","麻烦你","麻烦","帮我","给我","替我"] where req.hasPrefix(word) {
+                    req = req.dropFirst(word.count)
+                }
+                guard let verb = positiveActions.first(where: { req.hasPrefix($0) }) else { continue }
+                let afterVerb = String(req.dropFirst(verb.count)).trimmingCharacters(in: trimChars)
+                guard !afterVerb.isEmpty else { continue }
+            }
+            let first = String(trimmed[..<i]).trimmingCharacters(in: trimChars)
+            guard let app = explicitlyRequested(first, apps: apps), app.onlyLaunch(first) else { continue }
+            return app
+        }
+        return nil
+    }
     static func blocked(_ bundle:String) -> Bool {
         let s=bundle.lowercased()
         return s.isEmpty || s == Bundle.main.bundleIdentifier?.lowercased() || s=="com.aircue.mac" || s=="com.cptdive.mac"

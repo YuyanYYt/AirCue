@@ -224,10 +224,13 @@ final class SkydiveRealtimeCoordinator {
     private(set) var route: WebRTCRoute?
     private var capturePaused = false
     var awaitingLiveDecision: Bool { liveRouter.waiting }
+    var currentLiveEpoch: Int { liveRouter.epoch }
+    var isLiveSpeechOpen: Bool { liveRouter.isSpeechOpen }
     var onRoute: ((WebRTCRoute?) -> Void)?
     var onLiveSpeech: (() -> Void)?
     var onLiveSpeechEnd: (() -> Void)?
     var onLivePrepare: (() -> Void)?
+    var onLiveEarlyPartial: ((Int, String) -> Void)?
     var onLiveSettled: (() -> Void)?
     var onLiveStop: (() -> Void)?
     var onLiveRequest: ((LiveRequest) -> Void)?
@@ -633,6 +636,9 @@ final class SkydiveRealtimeCoordinator {
         liveRouter.onSpeech = { [weak self] in self?.onLiveSpeech?() }
         liveRouter.onSpeechEnd = { [weak self] in self?.onLiveSpeechEnd?() }
         liveRouter.onPrepare = { [weak self] in self?.onLivePrepare?() }
+        liveRouter.onSpeechPartial = { [weak self] epoch, partial in
+            self?.onLiveEarlyPartial?(epoch, partial)
+        }
         liveRouter.onSettled = { [weak self] in
             self?.flushJobSummariesIfIdle()
             self?.onLiveSettled?()

@@ -4,13 +4,86 @@ import Foundation
 enum AppRoutingTests {
     static func run() throws {
         try inventoryAndScope()
+        try explicitAndEarlyLaunch()
         try spokenIntent()
         try transcription()
         try check(ModelClient.directive(withElements: false).contains(AppRoutingPrompt.execution),
                   "visual actions must use the screen and the capability directory")
         try check(DirectorBrainClient.planningSystemPrompt.contains(AppRoutingPrompt.planning),
                   "planning and execution share intent rules but have different output contracts")
-        print("PASS dynamic app inventory, exact activation, visual voice intent and missing transcripts")
+        print("PASS dynamic app inventory, exact activation, explicit fast-path guards, visual voice intent and missing transcripts")
+    }
+
+    private static func explicitAndEarlyLaunch() throws {
+        let player = AppTarget(id: "fixture.video", name: "星辰视频",
+                               path: URL(fileURLWithPath: "/Applications/StarVideo.app"),
+                               localNames: ["星辰"])
+        let chat = AppTarget(id: "fixture.chat", name: "微聊",
+                             path: URL(fileURLWithPath: "/Applications/WeiLiao.app"))
+        var browser = AppTarget(id: "com.google.Chrome", name: "Google Chrome",
+                                path: URL(fileURLWithPath: "/Applications/Google Chrome.app"),
+                                defaultBrowser: true, handlesWeb: true)
+        browser.localNames = ["Chrome"]
+        let apps = [player, chat, browser]
+
+        // Positive explicit installed-app requests
+        try check(AppTarget.explicitlyRequested("帮我打开星辰视频，然后我要看夏日来信", apps: apps)?.id == player.id,
+                  "explicit launch verb + installed app resolves cleanly")
+        try check(AppTarget.explicitlyRequested("在星辰视频里面搜索夏日来信", apps: apps)?.id == player.id,
+                  "leading scope preposition + installed app resolves cleanly")
+        try check(AppTarget.explicitlyRequested("打开Chrome搜索1688这个网站", apps: apps)?.id == browser.id,
+                  "browser app still resolves for browser launch while search stays model-routed")
+
+        // Negative cases: bare subject nouns, file/folder/UI objects, websites on non-browser, corrections, wishes
+        for blocked in [
+            "我想看夏日来信第12集",
+            "微聊发来的那封邮件点开",
+            "打开微聊这个文件夹",
+            "打开微聊那个图片",
+            "打开星辰官网",
+            "打开星辰视频网页",
+            "帮我打开Chrome，不对，打开星辰",
+            "打开星辰视频还是打开Chrome",
+            "打开星辰视频是什么意思？",
+            "“打开星辰视频”这几个字删掉"
+        ] {
+            try check(AppTarget.explicitlyRequested(blocked, apps: apps) == nil,
+                      "ambiguous, quoted, bare-subject, or object-noun utterance must not fast-route: \(blocked)")
+        }
+
+        // Streaming early pre-launch ("边说边干"): requires explicit onlyLaunch clause + positive continuation
+        try check(AppTarget.earlyLaunchCandidate("帮我打开星辰视频，然后我", apps: apps)?.id == player.id,
+                  "early launch fires once explicit app clause is followed by positive forward continuation")
+        try check(AppTarget.earlyLaunchCandidate("打开Chrome，搜1688", apps: apps)?.id == browser.id,
+                  "early launch fires on comma + positive action verb with non-empty object")
+        for held in [
+            "帮我打开星辰视频",
+            "帮我打开星辰视频，",
+            "帮我打开星辰视频，然后",
+            "帮我打开星辰视频，然后不",
+            "帮我打开星辰视频，然后算",
+            "帮我打开Chrome，不对",
+            "帮我打开Chrome，搜",
+            "打开微聊这个文件夹，然后搜索",
+            "打开星辰视频，停一下",
+            "打开星辰官网，然后搜索"
+        ] {
+            try check(AppTarget.earlyLaunchCandidate(held, apps: apps) == nil,
+                      "early launch must hold or reject incomplete/correction/object partials: \(held)")
+        }
+
+        // Terminal bundle RETURN review gate must block Step-0 unverified search submission on terminals
+        // while allowing ordinary native apps (verified through Rust Core.review without Swift bundle hardcoding).
+        let termReturn = try Core.review(LocalReview(
+            action: Action(kind: .key, keys: ["RETURN"]), bundle: "com.apple.Terminal", role: "AXTextField",
+            label: "", secure: false, strict: false, expected_app: true, explicit_text: false, unverified_terminal: true
+        ))
+        let appReturn = try Core.review(LocalReview(
+            action: Action(kind: .key, keys: ["RETURN"]), bundle: player.id, role: "AXTextField",
+            label: "", secure: false, strict: false, expected_app: true, explicit_text: false, unverified_terminal: true
+        ))
+        try check(termReturn.decision == .confirm && appReturn.decision == .allow,
+                  "Core.review must gate unverified RETURN in terminal apps while allowing ordinary native apps")
     }
 
     private static func inventoryAndScope() throws {

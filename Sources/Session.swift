@@ -163,6 +163,7 @@ final class Session: ObservableObject {
     private var liveQueue = [LiveRequest]()
     private var liveJob: LiveRequest?
     private var liveDispatchGate: LiveDispatchGate?
+    private var earlyLaunchState: (epoch: Int, app: AppTarget, task: Task<pid_t?, Never>)?
     private var canUseLivePrefetch = false
     private var usesLiveDelegation: Bool { liveJob != nil }
     private var liveClickGoal: Bool { liveJob?.decision.kind == .click }
@@ -332,6 +333,7 @@ final class Session: ObservableObject {
         }
         webrtc.onLiveSpeech = { [weak self] in
             guard let self, self.listening else { return }
+            self.cancelEarlyLaunch()
             // A new utterance invalidates outstanding screen coordinates immediately,
             // and freezes any pending background keyboard/mouse dispatch until intent settles.
             if self.liveClickGoal {
@@ -351,6 +353,9 @@ final class Session: ObservableObject {
             self.liveSampler.prepareSpeech()
             if !self.busy { self.refreshApps() }
         }
+        webrtc.onLiveEarlyPartial = { [weak self] epoch, partial in
+            self?.handleLiveEarlyPartial(epoch: epoch, partial: partial)
+        }
         webrtc.onLiveSettled = { [weak self] in
             guard let self, self.listening else { return }
             if self.liveDispatchGate?.isPaused == true && !self.webrtc.awaitingLiveDecision {
@@ -360,12 +365,83 @@ final class Session: ObservableObject {
         }
         webrtc.onLiveStop = { [weak self] in
             guard let self, self.listening else { return }
+            self.cancelEarlyLaunch()
             self.liveDispatchGate?.cancel()
             self.interruptSpeech(replacing: false, partial: true)
         }
         webrtc.onLiveRequest = { [weak self] request in
             self?.receiveLive(request)
         }
+    }
+
+    private func cancelEarlyLaunch() {
+        earlyLaunchState?.task.cancel()
+        earlyLaunchState = nil
+    }
+
+    /// Safe streaming early pre-launch ("边说边干"): activates only an explicitly named installed
+    /// app once per speech epoch when followed by a positive forward continuation (zero irreversible input).
+    private func handleLiveEarlyPartial(epoch: Int, partial: String) {
+        guard listening, webrtc.route?.live == true, !busy, liveJob == nil, liveQueue.isEmpty,
+              pending == nil, !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
+              access, screen, SymbolicHotKeys.canSendSystemShortcut() else { return }
+        guard earlyLaunchState?.epoch != epoch else { return }
+        guard let app = AppTarget.earlyLaunchCandidate(partial, apps: apps) else { return }
+        let inspector = desktop.inspector
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier == app.id, !front.isHidden,
+           DesktopCapture.window(for: front.processIdentifier) != nil {
+            let frontPID = front.processIdentifier
+            earlyLaunchState = (epoch, app, Task<pid_t?, Never> {
+                guard !Task.isCancelled else { return nil }
+                _ = await inspector.requestControlTree(pid: frontPID)
+                return Task.isCancelled ? nil : frontPID
+            })
+            return
+        }
+        let anchor = Timeline.Anchor()
+        let catalogRef = catalog
+        let launchTask = Task<pid_t?, Never> { [weak self] in
+            guard !Task.isCancelled else { return nil }
+            guard let pid = try? await catalogRef.activate(app), !Task.isCancelled else { return nil }
+            _ = await inspector.requestControlTree(pid: pid)
+            guard !Task.isCancelled, let self else { return pid }
+            self.voiceEvent("live.early_launch", "边说边预启动 \(app.name)", since: anchor)
+            if self.listening, self.webrtc.currentLiveEpoch == epoch, self.webrtc.isLiveSpeechOpen {
+                self.liveSampler.request(.speech)
+            }
+            return pid
+        }
+        earlyLaunchState = (epoch, app, launchTask)
+    }
+
+    private func allowLiveLocalFastPath(_ goal: String) -> Bool {
+        !liveClickGoal && liveJob?.decision.needsIntentReview != true && !AppTarget.hasAmbiguousRoutingMarker(goal)
+    }
+
+    private func liveFrontApp() -> AppTarget? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        if front.processIdentifier == getpid(), let surface = liveSampler.currentSurface(),
+           let under = NSRunningApplication(processIdentifier: surface.pid)?.bundleIdentifier {
+            return apps.first(where: { $0.id == under })
+        }
+        return front.bundleIdentifier.flatMap { bid in apps.first(where: { $0.id == bid }) }
+    }
+
+    private func liveExplicitApp(for goal: String) -> AppTarget? {
+        guard allowLiveLocalFastPath(goal), let app = AppTarget.explicitlyRequested(goal, apps: apps) else { return nil }
+        if let modelText = liveJob?.decision.text.trimmed, !modelText.isEmpty {
+            if let modelApp = AppTarget.explicitlyRequested(modelText, apps: apps), modelApp.id != app.id {
+                return nil
+            }
+            if app.onlyLaunch(goal) {
+                let modelAgrees = app.mentioned(in: modelText) ||
+                    (app.webCapable && modelText.contains("浏览器")) ||
+                    (app.mailCapable && (modelText.contains("邮箱") || modelText.contains("邮件")))
+                if !modelAgrees { return nil }
+            }
+        }
+        return app
     }
 
     private func cancelQueuedLive() {
@@ -380,6 +456,7 @@ final class Session: ObservableObject {
         lastUserUtterance = request.utterance
         switch request.decision.kind {
         case .answer, .ask:
+            cancelEarlyLaunch()
             result = request.decision.text
             let ask = request.decision.kind == .ask
             presentConversationalBubble(result, autoFadeAfter: ask ? 8 : 4)
@@ -389,10 +466,12 @@ final class Session: ObservableObject {
                 voiceEvent("live.gate.resume", "插话为纯问答，恢复后台任务")
             }
         case .cancel:
+            cancelEarlyLaunch()
             liveDispatchGate?.cancel()
             interruptSpeech(replacing: false)
             webrtc.complete(request, state: .stopped, outcome: "已停止", steps: 0)
         case .finish, .observe:
+            cancelEarlyLaunch()
             webrtc.complete(request, state: .question, outcome: "没有对应的操作回执", steps: 0)
         case .click, .delegate, .steer:
             if request.decision.kind == .steer {
@@ -421,6 +500,7 @@ final class Session: ObservableObject {
             let raw = request.utterance
             let guide = handleGuideCommandIfNeeded(raw)
             if guide.handled {
+                cancelEarlyLaunch()
                 webrtc.complete(request, state: .completed, outcome: "已处理引导控制", steps: 0)
                 continue
             }
@@ -541,6 +621,7 @@ final class Session: ObservableObject {
         }
         webrtc.onDisconnected = { [weak self] errMsg in
             guard let self else { return }
+            self.cancelEarlyLaunch()
             if self.liveJob != nil || !self.liveQueue.isEmpty {
                 self.interruptSpeech(replacing: false)
             }
@@ -1191,6 +1272,7 @@ final class Session: ObservableObject {
     }
     private func interruptSpeech(replacing:Bool,partial:Bool=false) {
         let start=Timeline.Anchor()
+        cancelEarlyLaunch()
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         cancelQueuedLive()
@@ -1494,6 +1576,7 @@ final class Session: ObservableObject {
         webrtc.stopImmediately()
         listening=false
         pttDraining=false
+        cancelEarlyLaunch()
         backlog=[]
         speechTimes=[]
         updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
@@ -1523,16 +1606,24 @@ final class Session: ObservableObject {
         guard goal.count<=4000,goal==goal.redacted else {
             flash="请缩短指令并移除密钥、密码或验证码。";onMain?();return
         }
+        let liveFastOK = !usesLiveDelegation || allowLiveLocalFastPath(goal)
         if !simulation {
             refreshApps()
-            if !usesLiveDelegation,let app=AppTarget.requestedStart(goal,apps:apps),app.onlyLaunch(goal) {
-                selectedID=app.id
-                if fromSpeech { voiceAppID=app.id }
-                begin(goal:raw,target:app,simulation:false)
+            if usesLiveDelegation {
+                if let app = liveExplicitApp(for: goal), app.onlyLaunch(goal) {
+                    selectedID = app.id
+                    if fromSpeech { voiceAppID = app.id }
+                    begin(goal: raw, target: app, simulation: false)
+                    return
+                }
+            } else if let app = AppTarget.requestedStart(goal, apps: apps), app.onlyLaunch(goal) {
+                selectedID = app.id
+                if fromSpeech { voiceAppID = app.id }
+                begin(goal: raw, target: app, simulation: false)
                 return
             }
         }
-        let localShortcut = (!usesLiveDelegation && !simulation && !prefs.strict) ? ShortcutRequest.parse(goal) : nil
+        let localShortcut = (liveFastOK && !simulation && !prefs.strict) ? ShortcutRequest.parse(goal) : nil
         guard configured || (!simulation && (WindowFrames.localCheck(goal) || localShortcut != nil)) else {page = .settings;flash="请先保存模型连接。";onMain?();return}
         if simulation {
             page = .practice
@@ -1544,18 +1635,23 @@ final class Session: ObservableObject {
         guard access,screen else {
             page = .access;flash="指令已保留。请开启辅助功能和屏幕录制，回控制台启动。";onMain?();return
         }
+        let liveFront = usesLiveDelegation ? liveFrontApp() : apps.first(where: { $0.id == NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
         var shortcutTarget: AppTarget?
         if let localShortcut {
             switch localShortcut {
             case .spotlightOpen(let name):
                 shortcutTarget = try? catalog.resolve(name)
             case .commandSpace, .menu, .chord:
-                shortcutTarget = target ?? apps.first(where: { $0.id == NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) ?? apps.first
+                shortcutTarget = usesLiveDelegation ? (liveFront ?? apps.first) : (target ?? liveFront ?? apps.first)
             }
         }
-        let frontFallback = apps.first(where: { $0.id == NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
-        let chosen = usesLiveDelegation ? frontFallback :
-            (shortcutTarget ?? ((!prefs.strict ? CloseCommand.parse(goal,apps:apps,current:target ?? frontFallback)?.target:nil) ?? initialApp(goal,from:target ?? frontFallback)))
+        let chosen: AppTarget?
+        if usesLiveDelegation {
+            let closeTarget = (liveFastOK && !prefs.strict) ? CloseCommand.parse(goal, apps: apps, current: liveFront)?.target : nil
+            chosen = shortcutTarget ?? closeTarget ?? liveExplicitApp(for: goal) ?? liveFront
+        } else {
+            chosen = shortcutTarget ?? ((!prefs.strict ? CloseCommand.parse(goal,apps:apps,current:target ?? liveFront)?.target:nil) ?? initialApp(goal,from:target ?? liveFront))
+        }
         if let app = chosen {
             selectedID = app.id
             if fromSpeech { voiceAppID = app.id }
@@ -2008,13 +2104,22 @@ extension Session {
             try guardCurrent(id)
             guard step<loopMaxSteps else {throw DiveError("已到单次任务的步数上限，请检查当前结果。")}
             let stage=Timeline.Anchor()
-            let shortcut=usesLiveDelegation || practiceMode || guideForRun ? nil : ShortcutRequest.parse(goal)
-            let close=(usesLiveDelegation || practiceMode || strictForRun || guideForRun || shortcut != nil) ? nil:CloseCommand.parse(goal,apps:apps,current:currentTarget ?? target)
+            let allowLocalClause = !usesLiveDelegation || allowLiveLocalFastPath(goal)
+            let shortcut = (!allowLocalClause || practiceMode || guideForRun) ? nil : ShortcutRequest.parse(goal)
+            let closeBase = usesLiveDelegation ? liveFrontApp() : (currentTarget ?? target)
+            let close = (!allowLocalClause || practiceMode || strictForRun || guideForRun || shortcut != nil) ? nil : CloseCommand.parse(goal, apps: apps, current: closeBase)
             var shortcutApp: AppTarget?
             if case let .spotlightOpen(name) = shortcut {
                 shortcutApp = try catalog.resolve(name)
             }
-            let app=practiceMode ? nil : (usesLiveDelegation ? target : shortcutApp ?? close?.target ?? initialApp(goal,from:currentTarget ?? target))
+            let app: AppTarget?
+            if practiceMode {
+                app = nil
+            } else if usesLiveDelegation {
+                app = shortcutApp ?? close?.target ?? target
+            } else {
+                app = shortcutApp ?? close?.target ?? initialApp(goal, from: currentTarget ?? target)
+            }
             if let app {
                 currentTarget=app
                 currentApp=app.name
@@ -2056,6 +2161,7 @@ extension Session {
                 guard ok else {finish(.stopped,"已取消，未派发聚焦搜索。");return nil}
             }
             phase = .opening
+            try await LiveDispatchGate.beforeInput()
             let launched=try await MacSpotlight.open(resolved,catalog:catalog,isolated:prefs.privatePointer)
             try guardCurrent(id)
             desktop.markActionCompleted()
@@ -2083,6 +2189,7 @@ extension Session {
                 guard ok else {finish(.stopped,"已取消，未派发快捷键。");return nil}
             }
             phase = .executing
+            try await LiveDispatchGate.beforeInput()
             let events=try makeExecutor().shortcutEvents(["CMD","SPACE"])
             try makeExecutor().postEvents(events)
             desktop.markActionCompleted()
@@ -2558,26 +2665,30 @@ extension Session {
         if liveFirst, let request = liveJob, webrtc.canContinue(request), let source = liveSampler.takeEvidence() {
             pendingLive = LiveTapProposal(request: request, source: source)
         }
-        var singleClick = !practiceMode && (linkArea != nil || (!usesLiveDelegation && ClickRequest.isSingle(goal)))
+        let allowLocal = !usesLiveDelegation || allowLiveLocalFastPath(goal)
+        var singleClick = !practiceMode && (linkArea != nil ||
+            (usesLiveDelegation
+                ? ((liveFirst && ClickRequest.isSingle(goal)) || (allowLocal && ClickRequest.namedTarget(goal) != nil && liveJob?.decision.detail == nil))
+                : ClickRequest.isSingle(goal)))
         var site:BrowserSurface?
         var siteEntered=false
         var scopeMisses=0
         let guide = guideForRun || prefs.guideMode
         let inventory = linkArea == nil ? runInventory : nil
-        var actionGoal = practiceMode || usesLiveDelegation ? goal : SpokenEdit.stripLeadingCorrectionPreamble(goal)
+        var actionGoal = (!practiceMode && allowLocal) ? SpokenEdit.stripLeadingCorrectionPreamble(goal) : goal
         var simpleSearch:SearchCommand?
         var readOnlyChecks=0
         var confirmBeforeFollowUp:String?
-        let episode: String? = (!practiceMode && !strictForRun && !guide && linkArea == nil)
+        var episode: String? = (!practiceMode && !strictForRun && !guide && linkArea == nil)
             ? (SearchSequence.episodeLabel(goal)
                 ?? CommandPlan.steps(goal, apps: apps).reversed().compactMap(SearchSequence.episodeLabel).first
                 ?? liveJob.flatMap { SearchSequence.episodeLabel($0.decision.text) })
             : nil
         if episode != nil {singleClick=false}
-        let playFirst = !usesLiveDelegation && episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(goal)
-        let media=usesLiveDelegation || practiceMode || strictForRun || guide ? nil:MediaIntent.parse(goal)
-        let playOnce=playFirst || media != nil || (!usesLiveDelegation && !practiceMode && !strictForRun && !guide && MediaIntent.oneResult(goal))
-        let ordinal = !usesLiveDelegation && !practiceMode && !guide && ClickRequest.ordinal(goal)
+        var playFirst = allowLocal && episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(goal)
+        let media = (allowLocal && !practiceMode && !strictForRun && !guide) ? MediaIntent.parse(goal) : nil
+        var playOnce = playFirst || media != nil || (allowLocal && !practiceMode && !strictForRun && !guide && MediaIntent.oneResult(goal))
+        var ordinal = allowLocal && !practiceMode && !guide && ClickRequest.ordinal(goal)
         var resultQuery:String?
         var playbackIssued=false
         func submittedQuery(_ query:String, in current:Observation) async throws {
@@ -2594,7 +2705,35 @@ extension Session {
             pendingQuery = nil
             history.append("已提交「\(query)」一次。用当前画面核实真实结果，再按原始目标决定下一步。历史、建议和输入框本身不是结果，禁止重复提交。")
         }
-        if usesLiveDelegation {
+        let explicitLiveApp = usesLiveDelegation ? liveExplicitApp(for: goal) : nil
+        if usesLiveDelegation, let explicitApp = explicitLiveApp {
+            let opened = Timeline.Anchor()
+            try await LiveDispatchGate.beforeInput()
+            let activatedPID: pid_t
+            if let early = earlyLaunchState, early.epoch == liveJob?.epoch, early.app.id == explicitApp.id {
+                earlyLaunchState = nil
+                if let readyPID = await early.task.value,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == readyPID,
+                   DesktopCapture.window(for: readyPID) != nil {
+                    activatedPID = readyPID
+                } else {
+                    activatedPID = try await catalog.activate(explicitApp)
+                }
+            } else {
+                cancelEarlyLaunch()
+                activatedPID = try await catalog.activate(explicitApp)
+            }
+            try guardCurrent(id)
+            pid = activatedPID
+            currentTarget = explicitApp
+            currentApp = explicitApp.name
+            canUseLivePrefetch = false
+            pendingLive = nil
+            log("已定位 \(explicitApp.name)", icon: "macwindow")
+            measure("input.activate", opened, "前台窗口已就绪")
+            if explicitApp.onlyLaunch(goal) { step += 1; return "已打开 \(explicitApp.name)。" }
+        } else if usesLiveDelegation {
+            cancelEarlyLaunch()
             // A proposal is bound to the actual surface, never a stale menu selection.
             guard let front = NSWorkspace.shared.frontmostApplication else {
                 throw DiveError("没有可核对的前台窗口。")
@@ -2609,6 +2748,7 @@ extension Session {
             }
         } else if let target {
             let opened=Timeline.Anchor()
+            try await LiveDispatchGate.beforeInput()
             pid=try await catalog.activate(target)
             try guardCurrent(id)
             log("已定位 \(target.name)",icon:"macwindow")
@@ -2617,7 +2757,9 @@ extension Session {
         }
         try guardCurrent(id)
         phase = .observing
-        if !practiceMode, !usesLiveDelegation, pid>0 {try await requestControls(pid,id:id)}
+        if !practiceMode, pid > 0, pendingLive == nil {
+            if try await requestControls(pid, id: id) { canUseLivePrefetch = false }
+        }
         frame=try await observe(pid,id:id)
         if !practiceMode,pid==0,frame.pid>0 {pid=frame.pid}
         if let previous=spokenSearch {
@@ -2634,7 +2776,7 @@ extension Session {
                 history.append("同一窗口刚才查找的内容为「\(previous.query)」。请只在与「\(previous.query)」匹配的正片/结果上操作，绝不可点击其他无关作品、推荐或广告；不明确就 ask。")
             }
         }
-        if !usesLiveDelegation,!practiceMode,WindowFrames.localCheck(goal) {
+        if allowLocal,!practiceMode,WindowFrames.localCheck(goal) {
             let start=Timeline.Anchor()
             let controls=frame.contentControls
             if frame.limitedSharing {
@@ -2662,8 +2804,80 @@ extension Session {
             }
             history.append("只操作一次当前媒体的\(media.verb)按钮，若已处于请求的状态直接 done。不要在输入框中按空格。")
         }
-        if !usesLiveDelegation,!practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(goal) {
+        if allowLocal,!practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(goal) {
             return try await scrollOnce(scroll,frame:frame,id:id)
+        }
+        // Step-0 atomic search strictly for non-browser native apps (NEVER hijacks browsers!).
+        // Requires explicit app naming for implicit watch goals so wish-only goals stay model-routed.
+        if allowLocal, !practiceMode, !strictForRun, !guide, linkArea == nil, pendingLive == nil,
+           let hostApp = apps.first(where: { $0.id == frame.bundle }), !hostApp.webCapable {
+            let hasExplicitTargetApp = usesLiveDelegation
+                ? (explicitLiveApp?.id == hostApp.id)
+                : (AppTarget.explicitlyRequested(goal, apps: apps)?.id == hostApp.id || inventory == nil)
+            let sequence = SearchSequence.parse(goal, target: hostApp, allowImplicitWatch: hasExplicitTargetApp)
+            var stepZeroCmd = sequence?.command ?? SearchCommand.parse(goal, target: hostApp)
+            let stepZeroFollowUp = sequence?.followUp
+            // Grounded D1.5: if Live confirmed scope=.app in an explicitly named native app and the query
+            // is a literal substring of the user's transcript (e.g. "打开优酷视频，然后我要看名侦探柯南"),
+            // run atomic native search at Step 0 instead of 4 manual visual steps.
+            if stepZeroCmd == nil, hasExplicitTargetApp,
+               let liveDecision = liveJob?.decision, liveDecision.scope == .app,
+               let q = liveDecision.query?.trimmed, !q.isEmpty,
+               goal.range(of: q, options: [.caseInsensitive, .widthInsensitive]) != nil,
+               !hostApp.matches(q), BrowserSearch.plainQuery(q) {
+                stepZeroCmd = SearchCommand(query: q)
+            }
+            if let cmd = stepZeroCmd {
+                let searchAction = Action(kind: .search, text: cmd.query, scope: .app)
+                let reviewCheck = try? Core.review(LocalReview(
+                    action: searchAction, bundle: hostApp.id, role: frame.ax.focusedRole,
+                    label: "", secure: frame.ax.secure, strict: strictForRun,
+                    expected_app: true, explicit_text: true, unverified_terminal: true
+                ))
+                let returnReview = try? Core.review(LocalReview(
+                    action: Action(kind: .key, keys: ["RETURN"]), bundle: hostApp.id, role: frame.ax.focusedRole,
+                    label: "", secure: frame.ax.secure, strict: strictForRun,
+                    expected_app: true, explicit_text: false, unverified_terminal: true
+                ))
+                if reviewCheck?.decision == .allow, returnReview?.decision == .allow {
+                    let searchKey = "\(pid)/app/\(cmd.query.lowercased())"
+                    if attemptedSearches.insert(searchKey).inserted {
+                        let search = try await runSearch(cmd, first: frame, id: id, page: nil)
+                        try guardCurrent(id)
+                        frame = search.frame
+                        history.append(contentsOf: search.notes)
+                        if !(search.typed || search.submitted) {
+                            attemptedSearches.remove(searchKey)
+                        }
+                        if search.typed { latestInput = cmd.query }
+                        if let follow = stepZeroFollowUp, let ep = SearchSequence.episodeLabel(follow) {
+                            episode = ep
+                            singleClick = false
+                        }
+                        if search.submitted {
+                            try await submittedQuery(cmd.query, in: frame)
+                            log("已经提交搜索", detail: frame.name, icon: "magnifyingglass")
+                            let pureSearchOnly = stepZeroFollowUp == nil &&
+                                SearchCommand.parse(goal, target: hostApp) != nil &&
+                                episode == nil && !playFirst && !ordinal
+                            if pureSearchOnly,
+                               await desktop.inspector.explicitResult(frame, query: cmd.query) ||
+                               SearchEvidence.confirmedRows(frame.ax.items, query: cmd.query) {
+                                return "已在 \(hostApp.name) 搜索「\(cmd.query)」。"
+                            }
+                            if let follow = stepZeroFollowUp {
+                                actionGoal = "已搜索「\(cmd.query)」。\(follow)"
+                                playFirst = episode == nil && PlaybackIntent.isFirst(follow)
+                                playOnce = playFirst || media != nil || MediaIntent.oneResult(follow)
+                                ordinal = ClickRequest.ordinal(follow)
+                            }
+                        } else {
+                            simpleSearch = cmd
+                            if !search.typed { pendingQuery = cmd }
+                        }
+                    }
+                }
+            }
         }
         // Only a model operation can start a search. The transcript and
         // the title of the active tab are evidence, never routing rules.
@@ -2723,9 +2937,9 @@ extension Session {
             }
             let playRow = activeSiteReview==nil && !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
                 ? PlaybackIntent.first(in:frame.ax.items,query:resultQuery):nil
-            let localDictation = (!usesLiveDelegation && activeSiteReview==nil && !guide && confirmBeforeFollowUp==nil && step==0 && !strictForRun && !practiceMode)
+            let localDictation = (allowLocal && liveTap == nil && activeSiteReview==nil && !guide && confirmBeforeFollowUp==nil && step==0 && !strictForRun && !practiceMode)
                 ? LocalActionPlanner.dictation(goal, in: frame) : nil
-            let allowDirectNamed = !usesLiveDelegation && !guide && confirmBeforeFollowUp==nil && singleClick && !ordinal && !strictForRun && !practiceMode && localDictation == nil
+            let allowDirectNamed = allowLocal && liveTap == nil && !guide && confirmBeforeFollowUp==nil && singleClick && !ordinal && !strictForRun && !practiceMode && localDictation == nil
             let named = allowDirectNamed
                 ? (ClickRequest.namedButton(goal,in:frame.ax.items,bounds:frame.bounds) ?? LocalActionPlanner.namedControl(goal, in: frame))
                 : nil
@@ -4118,14 +4332,17 @@ extension Session {
         if status == .incomplete {throw DiveError("暂时无法读到原网页，未继续输入。")}
         throw DiveError("网页或搜索位置已经变化，未继续输入。")
     }
-    private func requestControls(_ pid:pid_t,id:UUID) async throws {
+    @discardableResult
+    private func requestControls(_ pid:pid_t,id:UUID) async throws -> Bool {
         let start=Timeline.Anchor()
-        if await desktop.inspector.requestControlTree(pid:pid) {
+        let enabled = await desktop.inspector.requestControlTree(pid:pid)
+        if enabled {
             try guardCurrent(id)
             measure("ax.request",start,"已请求目标进程提供网页控件",route:"AXManualAccessibility")
             try await Task.sleep(for:.milliseconds(85))
         }
         try guardCurrent(id)
+        return enabled
     }
     /// This executor receives only a validated model payload. Verify the
     /// actual address field before typing and read it back before Return.
