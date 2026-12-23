@@ -10,14 +10,25 @@ import Foundation
     private struct Pending {
         let event: String
         let call: String
+        let job: UUID?
         let sent: Timeline.Anchor
         let tags: [String: String]
     }
+    private struct Job {
+        let id: UUID
+        let tags: [String: String]
+        var confirmed = false
+        var result: Event?
+    }
     private var pending = [Pending]()
+    private var jobs = [Job]()
     private var numbers = [String: Int]()
     private var sequence = 0
     private var advertised = Set<String>()
     private var arguments = Set<String>()
+    // Retain consumed IDs even after acknowledgement or delivery failure.
+    // An acknowledgement arriving twice never reopens a function.
+    private var consumed = Set<String>()
 
     private func number(_ id: String) -> String {
         if let n = numbers[id] { return String(n) }
@@ -26,6 +37,7 @@ import Foundation
             numbers.removeValue(forKey: oldest)
             advertised.remove(oldest)
             arguments.remove(oldest)
+            consumed.remove(oldest)
         }
         numbers[id] = sequence
         return String(sequence)
@@ -42,16 +54,66 @@ import Foundation
             report?("live.receipt.unconfirmed", entry.sent, "连接结束时未收到服务端确认", entry.tags)
         }
         pending.removeAll()
+        jobs.removeAll()
         numbers.removeAll()
         advertised.removeAll()
         arguments.removeAll()
+        consumed.removeAll()
         sequence = 0
+    }
+
+    /// An accepted task owns a job ID, never a second function output. The
+    /// coordinator consumes its pending request even if this send fails.
+    func accept(_ request: LiveRequest, current: Bool, via transmit: (Event) throws -> Void) throws {
+        guard !jobs.contains(where: { $0.id == request.id }), let packet = request.acceptance() else { return }
+        guard try send(packet, for: request, status: "accepted", current: current, job: request.id,
+                       via: transmit) else { return }
+        if jobs.count >= 64 {
+            let oldest = jobs.removeFirst()
+            report?("live.job.skipped", .init(), "超过待同步任务上限，结果仅保留在本机", oldest.tags)
+        }
+        jobs.append(Job(id: request.id, tags: tags(request)))
+    }
+
+    func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
+        guard let i = jobs.firstIndex(where: { $0.id == request.id }), jobs[i].result == nil,
+              let result = request.receipt(state: state, outcome: outcome, steps: steps, background: true)
+        else { return }
+        jobs[i].result = result
+        var fields = jobs[i].tags
+        fields["status"] = state.rawValue
+        report?("live.job.staged", .init(), "后台任务已结束，等待空闲时同步", fields)
+    }
+
+    /// Never hold up an action, interrupt a VAD turn, or issue response.create.
+    /// The ordered channel must have confirmed the acceptance and settled any
+    /// newer tool receipt first. A failed sync is local only and never retried.
+    func flushJobSummaries(ifIdle idle: Bool, turn: Int, via transmit: (Event) throws -> Void) {
+        guard idle, !jobs.isEmpty, !pending.contains(where: { $0.tags["turn"] == String(turn) }) else { return }
+        while let i = jobs.firstIndex(where: { $0.confirmed && $0.result != nil }) {
+            let job = jobs.remove(at: i)
+            guard var event = job.result else { continue }
+            let start = Timeline.Anchor()
+            event["event_id"] = "event_" + UUID().uuidString
+            do {
+                try transmit(event)
+                report?("live.job.sent", start, "已发出后台结果摘要", job.tags)
+            } catch {
+                report?("live.job.failed", start, "后台结果未能同步，已保留在本机", job.tags)
+            }
+        }
+    }
+
+    private func settle(_ entry: Pending, accepted: Bool) {
+        guard let id = entry.job, let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        if accepted { jobs[index].confirmed = true }
+        else { jobs.remove(at: index) }
     }
 
     /// Queueing a packet does not imply acceptance by the server. Never add
     /// a round trip to the action path or retry an already delivered action.
-    func send(_ packet: Event, for request: LiveRequest, status: String, current: Bool,
-              via transmit: (Event) throws -> Void) throws {
+    @discardableResult func send(_ packet: Event, for request: LiveRequest, status: String, current: Bool,
+                                 job: UUID? = nil, via transmit: (Event) throws -> Void) throws -> Bool {
         let start = Timeline.Anchor()
         var fields = tags(request)
         fields["current"] = String(current)
@@ -61,7 +123,18 @@ import Foundation
         guard current else {
             fields["reason"] = "turn_changed"
             report?("live.receipt.skipped", start, "语音轮次已改变，旧结果仅保留在本机", fields)
-            return
+            return false
+        }
+        let item = packet["item"] as? Event
+        if let id = request.callID {
+            guard !id.trimmed.isEmpty, item?["type"] as? String == "function_call_output",
+                  item?["call_id"] as? String == id, consumed.insert(id).inserted else {
+                fields["reason"] = "invalid_or_used_call"
+                report?("live.receipt.skipped", start, "工具回执标识不匹配或已使用", fields)
+                return false
+            }
+        } else if item?["type"] as? String != "message" || item?["role"] as? String != "assistant" {
+            return false
         }
         var event = packet
         let eventID = "event_" + UUID().uuidString
@@ -73,16 +146,18 @@ import Foundation
         }
         guard let id = request.callID else {
             report?("live.message.sent", start, "已发送会话消息", fields)
-            return
+            return true
         }
         fields["item_seen"] = String(advertised.contains(id))
         fields["args_seen"] = String(arguments.contains(id))
         if pending.count >= 64 {
             let earliest = pending.removeFirst()
+            settle(earliest, accepted: false)
             report?("live.receipt.unconfirmed", earliest.sent, "超出回执跟踪范围，未确认", earliest.tags)
         }
-        pending.append(Pending(event:eventID, call:id, sent:start, tags:fields))
+        pending.append(Pending(event:eventID, call:id, job:job, sent:start, tags:fields))
         report?("live.receipt.sent", start, "已发出工具回执，等待服务端确认", fields)
+        return true
     }
 
     func receive(_ event: Event, turn: Int) {
@@ -105,8 +180,11 @@ import Foundation
                 }
             } else if item["type"] as? String == "function_call_output", type != "conversation.item.added",
                       let i = pending.firstIndex(where: { $0.call == call }) {
+                let status = item["status"] as? String
+                guard status != "in_progress" && status != "queued" else { return }
                 let entry = pending.remove(at: i)
-                let failed = item["status"] as? String == "failed"
+                let failed = status != nil && status != "completed"
+                settle(entry, accepted: !failed)
                 report?(failed ? "live.receipt.rejected" : "live.receipt.ack", entry.sent,
                         failed ? "服务端拒绝了工具回执" : "服务端已确认工具回执", entry.tags)
             }
@@ -121,6 +199,7 @@ import Foundation
             let byCall = pending.filter { $0.call == call || ($0.call.count > 3 && raw.contains($0.call)) }
             let matched = exact ?? (byCall.count == 1 ? pending.firstIndex { $0.event == byCall[0].event } : nil)
             let entry = matched.map { pending.remove(at: $0) }
+            if let entry { settle(entry, accepted: false) }
             var fields = entry?.tags ?? ["turn":String(turn)]
             fields["reason"] = reason
             fields["match"] = exact != nil ? "event" : entry != nil ? "call" : "none"

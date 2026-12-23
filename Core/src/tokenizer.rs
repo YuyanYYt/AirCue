@@ -1122,6 +1122,8 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
             }
             wrap_action(Action::Search {
                 text: rest.to_string(),
+                scope: None,
+                site: None,
             })
         }
         "done" => {

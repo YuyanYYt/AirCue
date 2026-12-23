@@ -720,7 +720,7 @@ struct InputExecutor {
             if !held { break }
             try await Task.sleep(for: .milliseconds(40))
         }
-        try Task.checkCancellation()
+        try await LiveDispatchGate.beforeInput()
         guard AXIsProcessTrusted(), !held, !IsSecureEventInputEnabled(),
               inspector.focusProtection(pid: pid) != .protected,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
@@ -930,6 +930,7 @@ struct InputExecutor {
         frame: Observation,
         hit: AXItem?,
         preferAX: Bool = true,
+        preservePoint: Bool = false,
         currentCursor: CGPoint? = nil,
         clickTiming: ClickTiming? = nil,
         verifyLink: (@MainActor @Sendable () async throws -> Bool)? = nil,
@@ -937,6 +938,7 @@ struct InputExecutor {
         onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)? = nil,
         moveIndicator: (@MainActor @Sendable (CGPoint) -> Void)? = nil
     ) async throws -> String {
+        let inputGeneration = LiveDispatchGate.current?.generation
         try Task.checkCancellation()
         try await pacing.waitIfNeeded()
 
@@ -954,6 +956,9 @@ struct InputExecutor {
         }
         clickTiming?.mark(.wait)
         let point = try a.target(in: frame)
+        if a.kind != .mouseUp {
+            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
+        }
         let needsTextFocus = (a.kind == .text)
         // A changing results view can exceed one AX timeout. Retry only the
         // read, before any event, and never retry protected input.
@@ -999,12 +1004,14 @@ struct InputExecutor {
             if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
                 throw TargetMoved.hitChanged("address " + AXItem.comparison(addressed, fresh))
             }
+            guard hit?.isProtectedInput != true, fresh?.isProtectedInput != true,
+                  addressed?.isProtectedInput != true else { throw DiveError("安全输入区域不可操作。") }
             let buttonName = a.button?.lowercased() ?? "left"
             // Magnetic Small-Control Snap: when a visual click lands within 12pt of a small pressable AX control
             // (e.g., browser '+' new-tab/window button or compact app toolbar icon) without directly hitting another pressable item,
             // snap to the AX control's exact center and allow AXPress/pixel delivery on target.
             var snappedSmallControl: AXItem? = nil
-            if a.kind == .click, (a.count ?? 1) == 1, buttonName == "left",
+            if !preservePoint, a.kind == .click, (a.count ?? 1) == 1, buttonName == "left",
                (fresh == nil || fresh?.canPress == false || ["AXWebArea", "AXGroup"].contains(fresh?.role ?? "")) {
                 let smallRoles: Set<String> = ["AXButton", "AXTab", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox", "AXSwitch"]
                 let snapRadius: CGFloat = preferAX ? 12 : 9
@@ -1025,6 +1032,7 @@ struct InputExecutor {
                     if preferAX { fresh = best.0 }
                 }
             }
+            try await LiveDispatchGate.beforeInput(frame, at:clickPoint, since:inputGeneration)
             if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed ?? snappedSmallControl {
                 let isRowContainer = addressed.map { ["AXRow", "AXCell"].contains($0.role) } == true
                 let editable = !isRowContainer && ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item.role)
@@ -1079,6 +1087,7 @@ struct InputExecutor {
                 else { try ready(frame, at: clickPoint) }
                 let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
+                try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
                 try post(downEv, payload: downPayload)
                 clickTiming?.mark(.beforeDown)
                 heldState.recordMouseDown(spec.button, at: clickPoint)
@@ -1109,6 +1118,7 @@ struct InputExecutor {
             try await Task.sleep(for: .milliseconds(16))
             try ready(frame, at: point)
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(spec.button, at: point)
             try await pacing.waitQuietPeriod(.pointer)
@@ -1136,6 +1146,7 @@ struct InputExecutor {
             try ready(frame, at: point)
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
             let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
+            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(spec.button, at: point)
             var released = false
@@ -1181,6 +1192,7 @@ struct InputExecutor {
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(22))
             try await preflight(frame, at: target)
+            try await LiveDispatchGate.beforeInput(frame, at:target, since:inputGeneration)
             do {
                 try post(scroll, payload: scrollPayload)
                 try? await Task.sleep(for: .milliseconds(48))
@@ -1209,6 +1221,7 @@ struct InputExecutor {
             try await Task.sleep(for: .milliseconds(18))
             try ready(frame, at: from)
             let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
+            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(.left, at: from)
             defer {
@@ -1222,6 +1235,7 @@ struct InputExecutor {
                 let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
                 try DesktopCapture.ensure(frame, point: p)
                 let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
+                try await LiveDispatchGate.beforeInput(frame, at:p, since:inputGeneration)
                 try post(dragEv, payload: dragPayload)
                 heldState.updateMouseLocation(p)
                 if let moveIndicator { await moveIndicator(p) }
@@ -1235,6 +1249,7 @@ struct InputExecutor {
             try ready(frame)
             // Deliberately synchronous. Once started we always release the
             // primary key and unwind every modifier in reverse order.
+            try await LiveDispatchGate.beforeInput(frame, at:nil, since:inputGeneration)
             for event in events { try post(event) }
             try await pacing.waitQuietPeriod(.keyboard)
             return "已派发按键，等待核对"
@@ -1249,6 +1264,7 @@ struct InputExecutor {
             let delay = desktopText.chunkDelay
             for (index, chars) in parts.enumerated() {
                 let pair = try keyPair(0, chars: chars)
+                try await LiveDispatchGate.beforeInput(frame, at:nil, since:inputGeneration)
                 try ready(frame, requiresTextFocus: true)
                 try post(pair.0, frame)
                 try post(pair.1, frame)

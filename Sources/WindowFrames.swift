@@ -188,7 +188,8 @@ enum WindowFrames {
             return match && seen.insert(app.processID).inserted
         }
     }
-    static func captureDesktop(display:SCDisplay,available:SCShareableContent,excludedWindows:[SCWindow],size:(width:Int,height:Int),
+    static func captureDesktop(display:SCDisplay,available:SCShareableContent,excludedWindows:[SCWindow],
+                               onlyWindow:SCWindow?=nil,size:(width:Int,height:Int),
                                validate:() throws -> Void) async throws -> (CGImage,String,Bool) {
         func configuration()->SCStreamConfiguration {
             let config=SCStreamConfiguration()
@@ -202,19 +203,25 @@ enum WindowFrames {
             config.colorSpaceName=CGColorSpace.sRGB
             return config
         }
-        let ownApps=await ownApplications(in:available)
-        let filter:SCContentFilter = !ownApps.isEmpty
-            ? SCContentFilter(display:display,excludingApplications:ownApps,exceptingWindows:[])
-            : SCContentFilter(display:display,excludingWindows:excludedWindows)
+        let filter:SCContentFilter
+        if let onlyWindow {
+            filter=SCContentFilter(display:display,including:[onlyWindow])
+        } else {
+            let ownApps=await ownApplications(in:available)
+            filter = !ownApps.isEmpty
+                ? SCContentFilter(display:display,excludingApplications:ownApps,exceptingWindows:[])
+                : SCContentFilter(display:display,excludingWindows:excludedWindows)
+        }
+        let routePrefix = onlyWindow != nil ? "SC.underlay" : "SC.desktop"
         do {
             let shot=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:configuration())
-            if usable(shot) {return (shot,"SC.desktop",false)}
+            if usable(shot) {return (shot,routePrefix,false)}
         } catch {
             guard DesktopCapture.transientCaptureError(error as NSError) != nil else {throw error}
         }
         try validate()
         let image=try await SingleFrameOutput.capture(filter,configuration:configuration())
-        return (image,"SC.desktop.stream",false)
+        return (image,routePrefix+".stream",false)
     }
     static func displayCrop(window:CGRect,display:CGRect) -> CGRect? {
         guard display.contains(window),!window.isEmpty else {return nil}

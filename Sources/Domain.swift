@@ -272,6 +272,8 @@ struct Action: Codable, Equatable, Sendable {
     var keys: [String]?
     var text: String?
     var app: String?
+    var scope: ModelSearchScope?
+    var site: String?
     var ms: Int?
     var summary: String?
     var question: String?
@@ -309,7 +311,7 @@ struct Action: Codable, Equatable, Sendable {
         case .inspect: return "检查位置 (\(x ?? 0), \(y ?? 0))"
         case .key: return "按下 " + (keys ?? []).joined(separator: " + ")
         case .text: return "输入文字 · \((text ?? "").count) 字"
-        case .search: return "应用内搜索"
+        case .search: return scope?.title ?? "应用内搜索"
         case .activate: return "切换到 " + (app ?? "")
         case .wait: return "等待 \(ms ?? 0) 毫秒"
         case .done: return summary ?? "已完成"
@@ -518,6 +520,7 @@ struct Observation: Sendable {
     var captureRoute:String="local"
     var limitedSharing=false
     var isDesktop=false
+    var isIsolatedUnderlay=false
     var windowBounds:CGRect?
     var effectiveWindowBounds:CGRect { windowBounds ?? ax.windowFrame ?? bounds }
     var hasStructure:Bool {WindowFrames.hasContent(picture.sample)}
@@ -535,7 +538,7 @@ struct Observation: Sendable {
             focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame,scrollAreas:ax.scrollAreas)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
-                    isDesktop:isDesktop,windowBounds:windowBounds)
+                    isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds)
     }
     func sameWindow(_ next:Self)->Bool {
         if isDesktop && next.isDesktop {

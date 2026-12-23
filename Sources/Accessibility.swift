@@ -24,11 +24,20 @@ struct AXItem: Identifiable, Equatable, Sendable {
     var isEditableInput: Bool {
         ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(role)
     }
+    var isProtectedInput: Bool { role == kAXSecureTextFieldSubrole }
+
+    /// Preserve the distinction between missing AX metadata and a protected
+    /// hit. Never expose the field's actual bounds, label or AX reference.
+    static func protectedInput(at point: CGPoint) -> Self {
+        AXItem(id:0, role:kAXSecureTextFieldSubrole, label:"",
+               frame:CGRect(x:point.x, y:point.y, width:1, height:1), canPress:false)
+    }
     /// Web containers often rebuild the backing AX element on focus/hover.
     /// Never reuse that stale reference. This comparison is only for a fresh
     /// hit at the same location and in an already validated foreground window.
     func corresponds(to other:AXItem) -> Bool {
-        guard role==other.role,frame.close(to:other.frame,tolerance:1),canPress==other.canPress,
+        guard !isProtectedInput, !other.isProtectedInput,
+              role==other.role,frame.close(to:other.frame,tolerance:1),canPress==other.canPress,
               windowControl==other.windowControl else {return false}
         if self==other || (identity != nil && identity==other.identity && label==other.label) {return true}
         if ["AXTextField","AXSearchField","AXComboBox"].contains(role) {
@@ -70,6 +79,7 @@ struct AXItem: Identifiable, Equatable, Sendable {
     /// (e.g. `none -> AXTextField` or `AXGroup -> AXButton` when hovering or focusing a web/app control)
     /// once visual pixel-patch stability at `point` has been verified across frames.
     static func controlHydrated(_ old:AXItem?,_ new:AXItem?,at point:CGPoint)->Bool {
+        guard old?.isProtectedInput != true, new?.isProtectedInput != true else { return false }
         if linkAppearedOrDisappeared(old, new, at: point) { return true }
         if (old == nil) != (new == nil), let item = old ?? new {
             return !item.windowControl && item.frame.insetBy(dx: -6, dy: -6).contains(point)
@@ -204,9 +214,10 @@ final class AXInspector: Sendable {
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {
         guard canRead(pid), !IsSecureEventInputEnabled(),
-              let window = focusedWindow(pid: pid),
-              let target = control(at: point, pid: pid, window: window) else { return nil }
-        return target.item
+              let window = focusedWindow(pid: pid) else { return nil }
+        var protected = false
+        let target = control(at: point, pid: pid, window: window, onProtected: { protected = true })
+        return protected ? .protectedInput(at:point) : target?.item
     }
 
     func focusInfo(pid: pid_t) -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
@@ -556,14 +567,19 @@ final class AXInspector: Sendable {
         return false
     }
 
-    private func control(at point: CGPoint, pid: pid_t, window: AXUIElement)
+    private func control(at point: CGPoint, pid: pid_t, window: AXUIElement, onProtected: (() -> Void)? = nil)
         -> (item: AXItem, element: AXUIElement)? {
         let deadline = DispatchTime.now() + .milliseconds(140)
         guard var current = topmost(at: point, pid: pid) else { return nil }
         for _ in 0..<5 {
             guard DispatchTime.now() < deadline, !Task.isCancelled,
                   !CFEqual(current, window), let node = readNode(current),
-                  !node.hidden, !node.secure, node.enabled else { return nil }
+                  !node.hidden else { return nil }
+            if node.secure {
+                onProtected?()
+                return nil
+            }
+            guard node.enabled else { return nil }
             if Self.controls.contains(node.role), let frame = node.frame, frame.contains(point) {
                 var owner: CFTypeRef?
                 if AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &owner) == .success,

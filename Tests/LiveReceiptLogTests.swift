@@ -3,6 +3,8 @@ import Foundation
 @MainActor enum LiveReceiptLogTests {
     static func run() throws {
         try replaySpeechOverlap()
+        try replayBackgroundJob()
+        try replayRejectedJobs()
         typealias Event = [String:Any]
         let tracker = LiveToolReceipts()
         var lines = [(String, [String:String])]()
@@ -56,6 +58,100 @@ import Foundation
         try check(!events.contains("private") && !events.contains("secret") && !events.contains(id1),
                   "no provider IDs, prompt, raw errors or tool arguments in diagnostics")
         print("PASS Live receipt acknowledgement, rejection, interruption, disconnect and redaction")
+    }
+
+    private static func replayBackgroundJob() throws {
+        typealias Event = LiveToolReceipts.Event
+        let receipts = LiveToolReceipts()
+        let job = LiveRequest(epoch: 1, utterance: "private", decision: .init(kind: .delegate, text: "private"),
+                              callID: "first", anchor: .init())
+        let next = LiveRequest(epoch: 2, utterance: "new", decision: .init(kind: .answer, text: "ok"),
+                               callID: "second", anchor: .init())
+        var wire = [Event]()
+        func transmit(_ event: Event) { wire.append(event) }
+        func flush(_ idle: Bool) { receipts.flushJobSummaries(ifIdle: idle, turn: 2, via: transmit) }
+        func acknowledge(_ call: String, status: String = "completed") {
+            let item: Event = ["type":"function_call_output", "call_id":call, "status":status]
+            receipts.receive(["type":"conversation.item.created", "item":item], turn: 2)
+        }
+        func payload(_ item: Event, output: Bool) throws -> Event {
+            let content = item["content"] as? [Event]
+            guard let json = (output ? item["output"] : content?.first?["text"]) as? String,
+                  let body = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? Event
+            else { throw Failure.failed("invalid job payload") }
+            return body
+        }
+        try receipts.accept(job, current: true, via: transmit)
+        try receipts.accept(job, current: true, via: transmit)
+        try receipts.accept(next, current: true, via: transmit)
+        guard wire.count == 1, let item = wire[0]["item"] as? Event
+        else { throw Failure.failed("only a single queued job has an acceptance") }
+        let accepted = try payload(item, output: true)
+        try check(item["type"] as? String == "function_call_output" && item["call_id"] as? String == job.callID &&
+                  accepted["status"] as? String == "accepted" && accepted["job_id"] as? String == job.id.uuidString,
+                  "acceptance carries no claim of completion")
+        receipts.stageResult(job, state: .running, outcome: "ignore", steps: 1)
+        receipts.stageResult(job, state: .completed, outcome: "first outcome", steps: 2)
+        receipts.stageResult(job, state: .failed, outcome: "duplicate", steps: 3)
+        acknowledge("first", status: "in_progress")
+        flush(true)
+        acknowledge("first")
+        flush(false)
+        try check(wire.count == 1, "do not publish before acknowledgement or during speech")
+        let reply = next.receipt(state: .completed, outcome: "ok", steps: 0)!
+        try receipts.send(reply, for: next, status: "completed", current: true, via: transmit)
+        flush(true)
+        try check(wire.count == 2, "do not interrupt a newer tool receipt")
+        acknowledge("second")
+        flush(true)
+        flush(true)
+        try receipts.accept(job, current: true, via: transmit)
+        try receipts.send(reply, for: next, status: "completed", current: true, via: transmit)
+        guard wire.count == 3, let summary = wire.last?["item"] as? Event
+        else { throw Failure.failed("one final summary, never a second function output") }
+        let record = try payload(summary, output: false)
+        try check(wire.allSatisfy { $0["type"] as? String == "conversation.item.create" } &&
+                  summary["type"] as? String == "message" && summary["role"] as? String == "assistant" &&
+                  summary["call_id"] == nil && record["type"] as? String == "job_result" &&
+                  record["job_id"] as? String == job.id.uuidString && record["status"] as? String == "completed" &&
+                  record["observed_state"] as? String == "first outcome",
+                  "independent context preserves the job and never starts a response")
+    }
+
+    private static func replayRejectedJobs() throws {
+        typealias Event = LiveToolReceipts.Event
+        for failure in ["stale", "rejected", "disconnect", "transport", "result", "mismatch"] {
+            let receipts = LiveToolReceipts()
+            let job = LiveRequest(epoch: 1, utterance: "test", decision: .init(kind: .steer, text: "new"),
+                                  callID: "private-call", anchor: .init())
+            var packets = [Event]()
+            func transmit(_ event: Event) throws {
+                if failure == "transport" || failure == "result" && !packets.isEmpty {
+                    throw DiveError("test only")
+                }
+                packets.append(event)
+            }
+            if failure == "mismatch" {
+                let wrong = ["item":["type":"function_call_output", "call_id":"other"]]
+                try receipts.send(wrong, for: job, status: "completed", current: true, via: transmit)
+            } else {
+                do { try receipts.accept(job, current: failure != "stale", via: transmit) }
+                catch { if failure != "transport" { throw error } }
+            }
+            let initial = packets.count
+            if failure == "disconnect" { receipts.reset() }
+            if failure == "rejected" {
+                let error: Event = ["event_id":packets.first?["event_id"] as? String ?? "", "message":"Unknown function ID"]
+                receipts.receive(["type":"error", "error":error], turn: 1)
+            }
+            let ack: Event = ["type":"function_call_output", "call_id":"private-call"]
+            receipts.receive(["type":"conversation.item.created", "item":ack], turn: 2)
+            receipts.stageResult(job, state: .stopped, outcome: "test", steps: 0)
+            receipts.flushJobSummaries(ifIdle: true, turn: 2, via: transmit)
+            receipts.flushJobSummaries(ifIdle: true, turn: 2) { packets.append($0) }
+            try check(initial == (["stale", "transport", "mismatch"].contains(failure) ? 0 : 1) &&
+                      packets.count == initial, "\(failure) cannot replay a receipt or a stale result")
+        }
     }
 
     /// A background job can finish during new speech. A tap can also be

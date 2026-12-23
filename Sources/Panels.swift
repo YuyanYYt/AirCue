@@ -8,6 +8,8 @@ struct CapsuleHideReason: OptionSet, Sendable, Hashable {
     static let webrtcVideoTransmission = CapsuleHideReason(rawValue: 1 << 0)
     static let activeScreenCapture      = CapsuleHideReason(rawValue: 1 << 1)
     static let osScreenSharing          = CapsuleHideReason(rawValue: 1 << 2)
+    static let liveSampling            = CapsuleHideReason(rawValue: 1 << 3)
+    static let plannerCapture          = CapsuleHideReason(rawValue: 1 << 4)
 }
 
 @MainActor

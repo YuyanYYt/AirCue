@@ -339,6 +339,13 @@ struct DesktopCapture: Sendable {
         func even(_ n:CGFloat)->Int {max(2,Int((n*scale/2).rounded())*2)}
         return (even(bounds.width),even(bounds.height))
     }
+    /// Shared geometry for the speculative Live frame and the executor's
+    /// observation, even when the grounding model lives in a separate profile.
+    static func visualSettings(_ prefs: Preferences) -> (limit: Int, quality: Double) {
+        let detailed = !prefs.strict && prefs.apiProtocol.isRealtimeProtocol && !prefs.effectiveGroundingModel.isEmpty
+        return (max(detailed ? 1280 : 0, prefs.pace.imageLimit),
+                max(detailed ? 0.72 : 0, prefs.pace.jpegQuality))
+    }
     struct Window: Equatable, Sendable {
         let id: CGWindowID
         let bounds: CGRect
@@ -361,14 +368,33 @@ struct DesktopCapture: Sendable {
         if let exact=stack.first(where:{$0.bounds.close(to:focused,tolerance:1)}) {return exact}
         return stack.first(where:{$0.bounds.close(to:focused,tolerance:8)})
     }
+    static func normalWindow(_ info: [String:Any]) -> Window? {
+        guard (info[kCGWindowLayer as String] as? Int) == 0,
+              (info[kCGWindowIsOnscreen as String] as? Bool) != false,
+              let id = info[kCGWindowNumber as String] as? CGWindowID, id != kCGNullWindowID,
+              let bounds = rect(info), bounds.width >= 68, bounds.height >= 38,
+              bounds.midX.isFinite, bounds.midY.isFinite,
+              (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.05 else { return nil }
+        return Window(id:id, bounds:bounds)
+    }
+    /// CGWindowList returns front to back. When owner is nil the first
+    /// non-AirCue window must be checked as-is, even if its owner is unknown
+    /// or it explicitly disallows sharing. Never look through it.
+    static func topWindow(in rows: [[String:Any]], owner: pid_t?, excluding selfPID: pid_t)
+        -> (pid:pid_t, window:Window, shared:Bool)? {
+        for row in rows {
+            guard let window = normalWindow(row) else { continue }
+            let pid = row[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            if pid == selfPID || (owner != nil && owner != pid) { continue }
+            return (pid, window, (row[kCGWindowSharingState as String] as? Int) != 0)
+        }
+        return nil
+    }
     static func window(for pid:pid_t) -> Window? {
         var stack=[Window]()
         for info in windows() where info[kCGWindowOwnerPID as String] as? Int32 == pid {
-            guard (info[kCGWindowLayer as String] as? Int)==0,
-                  let id=info[kCGWindowNumber as String] as? CGWindowID,
-                  let r=rect(info),r.width>=68,r.height>=38,
-                  (info[kCGWindowAlpha as String] as? Double ?? 1)>0.05 else {continue}
-            stack.append(Window(id:id,bounds:r))
+            guard let window = normalWindow(info) else { continue }
+            stack.append(window)
         }
         guard stack.count>1 else {return stack.first}
         return selectWindow(stack,focused:AXInspector().focusedWindowBounds(pid:pid))
@@ -407,6 +433,20 @@ struct DesktopCapture: Sendable {
         guard AXIsProcessTrusted(),CGPreflightScreenCaptureAccess() else { throw DiveError("请在「权限」开启屏幕录制和辅助功能。") }
         if frame.isDesktop {
             guard !IsSecureEventInputEnabled() else { throw DiveError("安全输入已开启，无法继续。") }
+            if frame.isIsolatedUnderlay {
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                guard front == getpid() || front == frame.pid,
+                      let top = topWindow(in:windows(), owner:nil, excluding:getpid()), top.shared,
+                      top.pid == frame.pid, top.window.id == frame.windowID,
+                      top.window.bounds.close(to:frame.effectiveWindowBounds, tolerance:0.5)
+                else { throw DiveError("开麦时的目标窗口已改变，已停止使用原画面。") }
+                if let point {
+                    let hit = recipient(at:point)
+                    guard frame.effectiveWindowBounds.contains(point), hit == Int(frame.windowID) else {
+                        throw PointerObstruction(expected:frame.windowID, recipient:hit)
+                    }
+                }
+            }
             if let point {
                 guard frame.bounds.contains(point) else { throw DiveError("目标位置已超出当前桌面范围。") }
             }
@@ -476,11 +516,11 @@ struct DesktopCapture: Sendable {
         let effectivePID: pid_t
         let bundle: String
         let appName: String
-        if let frontApp, !AppTarget.blocked(frontApp.bundleIdentifier ?? "") {
+        if let frontApp, frontApp.processIdentifier != getpid(), !AppTarget.blocked(frontApp.bundleIdentifier ?? "") {
             effectivePID = frontApp.processIdentifier
             bundle = frontApp.bundleIdentifier ?? ""
             appName = frontApp.localizedName ?? (bundle.isEmpty ? "桌面" : bundle)
-        } else if requestedPID > 0,
+        } else if requestedPID > 0, requestedPID != getpid(),
                   let reqApp = NSRunningApplication(processIdentifier: requestedPID),
                   !reqApp.isTerminated,
                   !AppTarget.blocked(reqApp.bundleIdentifier ?? "") {
@@ -497,11 +537,24 @@ struct DesktopCapture: Sendable {
             throw WindowTransition.focusUnavailable
         }
 
-        let frontWin = effectivePID > 0 ? Self.window(for: effectivePID) : nil
-        var available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        // While our menu owns focus, the app underneath is inactive. Its AX
+        // focused window can be nil or a different window of the same app.
+        let ownMenu = frontApp?.processIdentifier == getpid() && requestedPID > 0
+        let frontWin: Window?
+        if ownMenu {
+            guard effectivePID == requestedPID, inspector.focusProtection(pid:0) == .clear,
+                  let app = NSRunningApplication(processIdentifier:effectivePID),
+                  app.activationPolicy == .regular, !app.isHidden,
+                  let top = Self.topWindow(in:Self.windows(), owner:nil, excluding:getpid()),
+                  top.pid == effectivePID, top.shared else { throw WindowTransition.focusUnavailable }
+            frontWin = top.window
+        } else {
+            frontWin = effectivePID > 0 ? Self.window(for:effectivePID) : nil
+        }
+        var available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
         for delayMs in [120, 240] where available.displays.isEmpty {
             try await Task.sleep(for: .milliseconds(delayMs))
-            available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
         }
         let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
         let display = available.displays.first(where: { $0.frame.contains(refPoint) })
@@ -512,14 +565,23 @@ struct DesktopCapture: Sendable {
         let displayBounds = display.frame
         let winBounds = frontWin?.bounds ?? displayBounds
         let ownPID = getpid()
-        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+        let included: SCWindow?
+        if ownMenu {
+            guard let frontWin, displayBounds.contains(refPoint),
+                  let target = available.windows.first(where: { $0.windowID == frontWin.id }),
+                  target.isOnScreen, target.owningApplication?.processID == effectivePID,
+                  target.frame.close(to:frontWin.bounds,tolerance:1) else { throw WindowTransition.notShared }
+            included = target
+        } else { included = nil }
+        let excluded = ownMenu ? [] : available.windows.filter { $0.owningApplication?.processID == ownPID }
 
         async let context: AXContext = effectivePID > 0
             ? snapshot(pid: effectivePID, bounds: winBounds)
             : AXContext(windowTitle: "桌面", windowFrame: displayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
 
         let size = Self.dimensions(displayBounds, limit: limit)
-        let (cg, route, limited) = try await WindowFrames.captureDesktop(display: display, available: available, excludedWindows: excluded, size: size) {
+        let (cg, route, limited) = try await WindowFrames.captureDesktop(display:display, available:available,
+            excludedWindows:excluded, onlyWindow:included, size:size) {
             try Task.checkCancellation()
             guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
                 throw WindowTransition.changing
@@ -527,7 +589,7 @@ struct DesktopCapture: Sendable {
         }
         try Task.checkCancellation()
         let ax = await context
-        guard !ax.secure, !IsSecureEventInputEnabled(),
+        guard !ax.secure, !IsSecureEventInputEnabled(), !ownMenu || inspector.focusProtection(pid:0) == .clear,
               (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
             throw DiveError("检测到安全输入，已停止。")
         }
@@ -543,6 +605,7 @@ struct DesktopCapture: Sendable {
             captureRoute: route,
             limitedSharing: limited,
             isDesktop: true,
+            isIsolatedUnderlay: ownMenu,
             windowBounds: winBounds
         )
         try Self.ensure(frame)

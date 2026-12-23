@@ -107,6 +107,10 @@ pub(crate) enum Action {
     },
     Search {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<String>,
     },
     Activate {
         app: String,
@@ -452,7 +456,14 @@ impl Action {
             }
             Key { keys } => normalize_keys(keys),
             Text { text } => clean(text, 4096) && !secret(text),
-            Search { text } => clean(text, 200) && !secret(text),
+            Search { text, scope, site } => {
+                clean(text, 200)
+                    && !secret(text)
+                    && matches!(scope.as_deref(), None | Some("app" | "page" | "web" | "navigate"))
+                    && site.as_ref().is_none_or(|name| {
+                        scope.as_deref() == Some("page") && clean(name, 100) && !secret(name)
+                    })
+            }
             Activate { app } => {
                 clean(app, 90)
                     && !app.contains(['/', ':', '\\', ';', '|', '\u{0}'])
@@ -819,6 +830,8 @@ struct CompatibleCall {
     #[serde(alias = "key")]
     keys: Option<serde_json::Value>,
     text: Option<String>,
+    scope: Option<String>,
+    site: Option<String>,
     app: Option<String>,
     ms: Option<serde_json::Value>,
     summary: Option<String>,
@@ -1109,6 +1122,18 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                 _ => return None,
             }
         }
+    }
+    if let Some(scope) = c.scope.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if kind != "search" {
+            return None;
+        }
+        obj["scope"] = json!(scope);
+    }
+    if let Some(site) = c.site.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "search" {
+            return None;
+        }
+        obj["site"] = json!(site);
     }
     for (name, value) in [
         ("text", c.text),

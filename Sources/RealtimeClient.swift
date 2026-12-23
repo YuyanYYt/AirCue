@@ -180,6 +180,15 @@ struct RealtimeEventAccumulator: Sendable {
             if appendArgs {
                 deltaArguments += args
             } else if authoritativeDone {
+                if !doneArguments.isEmpty, doneArguments.trimmed != args.trimmed {
+                    guard !ReplyStream.hasDuplicateTopLevelKeys(doneArguments),
+                          !ReplyStream.hasDuplicateTopLevelKeys(args),
+                          let old = try? JSONSerialization.jsonObject(with:Data(doneArguments.utf8)) as? NSDictionary,
+                          let new = try? JSONSerialization.jsonObject(with:Data(args.utf8)) as? NSDictionary,
+                          old.isEqual(new) else {
+                        throw ModelFormatError(description:"同一实时工具的最终参数冲突，未执行。")
+                    }
+                }
                 doneArguments = args
             } else if deltaArguments.isEmpty && doneArguments.isEmpty {
                 // Only keep initial output_item.added arguments as fallback if no delta/done ever arrives.
@@ -224,6 +233,9 @@ struct RealtimeEventAccumulator: Sendable {
 
         case "response.output_item.done":
             if let item = event["item"] as? [String: Any], item["type"] as? String == "function_call" {
+                guard (item["status"] as? String ?? "completed") == "completed" else {
+                    throw ModelFormatError(description: "实时工具调用未完成。")
+                }
                 try recordCall(itemID: item["id"] as? String, callID: item["call_id"] as? String,
                                fnName: item["name"] as? String, args: item["arguments"] as? String,
                                appendArgs: false, authoritativeDone: true)
@@ -252,16 +264,24 @@ struct RealtimeEventAccumulator: Sendable {
                     let reason = (resp["status_details"] as? [String: Any])?["reason"] as? String ?? "incomplete"
                     throw DiveError("实时流响应未完成（\(reason.redacted.compact)），已阻止执行。")
                 }
-                if arguments.isEmpty && text.isEmpty, let output = resp["output"] as? [[String: Any]] {
+                guard status == "completed" else {
+                    throw ModelFormatError(description: "实时流未确认本轮完成。")
+                }
+                // A terminal tool is authoritative even when accompanied by a
+                // subtitle. Check it for conflicts with all streamed items.
+                if let output = resp["output"] as? [[String: Any]] {
                     var callCount = 0
+                    let collectText = text.isEmpty
                     for item in output {
                         if item["type"] as? String == "function_call" {
                             callCount += 1
-                            guard callCount == 1 else { throw DiveError("实时流试图在同一轮执行多个动作，已拒绝。") }
+                            guard callCount == 1, (item["status"] as? String ?? "completed") == "completed" else {
+                                throw ModelFormatError(description: "实时流动作不唯一或未完成。")
+                            }
                             try recordCall(itemID: item["id"] as? String, callID: item["call_id"] as? String,
                                            fnName: item["name"] as? String, args: item["arguments"] as? String,
                                            appendArgs: false, authoritativeDone: true)
-                        } else if item["type"] as? String == "message",
+                        } else if collectText, item["type"] as? String == "message",
                                   let content = item["content"] as? [[String: Any]] {
                             for part in content where part["type"] as? String == "text" || part["type"] as? String == "output_text" {
                                 if let t = part["text"] as? String {
@@ -272,7 +292,7 @@ struct RealtimeEventAccumulator: Sendable {
                         }
                     }
                 }
-            }
+            } else { throw ModelFormatError(description: "实时流缺少最终响应。") }
             spokenFilter.finish()
             ended = true
 
@@ -281,40 +301,46 @@ struct RealtimeEventAccumulator: Sendable {
         }
     }
 
-    func finish() throws -> (action: Action, callID: String?) {
+    private func payload() throws -> String {
         guard ended else { throw DiveError("实时流连接中断，未执行未完成的动作。") }
-        if !name.isEmpty || !arguments.isEmpty || callID != nil || itemID != nil {
-            guard name == "operate" else {
-                throw ModelFormatError(description: name.isEmpty ? "实时流未提供动作工具名。" : "实时流返回了未声明的工具名。")
-            }
-            guard !arguments.trimmed.isEmpty else {
-                throw ModelFormatError(description: "实时流未提供动作参数。")
-            }
-            return (try Core.parse(arguments), callID)
+        let tool = !name.isEmpty || !arguments.isEmpty || callID != nil || itemID != nil
+        guard !tool || name == "operate" else {
+            throw ModelFormatError(description: "实时流返回了缺失或未声明的工具名。")
         }
-        let cleaned = Self.stripCodeFence(text.trimmed)
-        guard !cleaned.isEmpty else {
-            throw ModelFormatError(description: "实时流未返回可执行动作。")
+        let raw = tool ? arguments.trimmed : Self.stripCodeFence(text.trimmed)
+        guard !raw.isEmpty, !ReplyStream.hasDuplicateTopLevelKeys(raw),
+              !tool || (raw.first == "{" && raw.last == "}") else {
+            throw ModelFormatError(description: "实时流参数重复或不完整。")
         }
-        return (try Core.parse(cleaned), nil)
+        return raw
+    }
+
+    private func parse<T>(_ decode: (String) throws -> T) throws -> T {
+        let raw = try payload()
+        do { return try decode(raw) }
+        catch {
+            // Only repair a single complete object. Never extract an action
+            // from a second object or from an uncommitted partial stream.
+            guard raw.first == "{", raw.last == "}",
+                  (try? JSONSerialization.jsonObject(with:Data(raw.utf8))) is [String:Any] else { throw error }
+            return try decode(ReplyStream.sanitizeOperateArguments(raw))
+        }
+    }
+
+    func finish() throws -> (action: Action, callID: String?) {
+        (try parse(Core.parse), callID)
     }
 
     func finishCommands() throws -> (commands: [DecodedCommand], callID: String?) {
-        guard ended else { throw DiveError("实时流连接中断，未执行未完成的动作。") }
-        if !name.isEmpty || !arguments.isEmpty || callID != nil || itemID != nil {
-            guard name == "operate" else {
-                throw ModelFormatError(description: name.isEmpty ? "实时流未提供动作工具名。" : "实时流返回了未声明的工具名。")
-            }
-            guard !arguments.trimmed.isEmpty else {
-                throw ModelFormatError(description: "实时流未提供动作参数。")
-            }
-            return (try CommandTokenizer.parse(arguments), callID)
+        let commands = try parse(CommandTokenizer.parse)
+        guard commands.filter({ if case .action = $0 { return true }; return false }).count <= 1 else {
+            throw ModelFormatError(description: "实时流同一轮返回多个操作，未执行。")
         }
-        let cleaned = Self.stripCodeFence(text.trimmed)
-        guard !cleaned.isEmpty else {
-            throw ModelFormatError(description: "实时流未返回可执行动作。")
-        }
-        return (try CommandTokenizer.parse(cleaned), nil)
+        return (commands, callID)
+    }
+
+    func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
+        ReplyStream.thinkingMetadata(from:arguments.trimmed.isEmpty ? Self.stripCodeFence(text.trimmed) : arguments)
     }
 
     private static func stripCodeFence(_ raw: String) -> String {
@@ -326,6 +352,17 @@ struct RealtimeEventAccumulator: Sendable {
     }
 }
 
+/// The planner's transport is injectable so concurrency and cancellation can
+/// be exercised with synthetic events, without an account or screen access.
+protocol RealtimePlannerSocket: AnyObject, Sendable {
+    func connect()
+    func sendJSON(_ object: [String:Any]) async throws
+    func receiveJSON(timeoutSec: Double) async throws -> [String:Any]
+    func sendCancelBestEffort()
+    func close()
+}
+extension BailianRealtimeSocket: RealtimePlannerSocket {}
+
 /// Persistent streaming-video computer-use session backed by DashScope Realtime WebSocket
 /// (`qwen3.8-omni-flash-realtime` / `qwen3.5-omni-plus-realtime`).
 /// Features:
@@ -334,29 +371,46 @@ struct RealtimeEventAccumulator: Sendable {
 /// - Continuous 1 fps dirty-frame ambient video streaming between steps (deduped via luma diff)
 /// - Instant `response.cancel` barge-in & mid-task transparent reconnect recovery
 actor RealtimeVideoPlanner {
+    typealias OpenSocket = @Sendable (Provider) throws -> any RealtimePlannerSocket
     private struct Signature: Equatable {
         let endpoint: String
         let model: String
         let realtimeURLOverride: String?
         let guideMode: Bool
         let speakWhileExecuting: Bool
+        private let credential: String
+
+        init(_ provider: Provider) {
+            let p = provider.preferences
+            endpoint = p.activeEndpoint
+            model = p.model
+            realtimeURLOverride = p.visionSocketOverride
+            guideMode = p.guideMode
+            speakWhileExecuting = p.speakWhileExecuting
+            credential = provider.token
+        }
     }
 
-    private final class LiveSession {
-        let socket: BailianRealtimeSocket
+    private final class LiveSession: @unchecked Sendable {
+        let socket: any RealtimePlannerSocket
         let signature: Signature
         var lastCallID: String?
         var turnCount = 0
         var lastGoal = ""
         var lastFrameSample: [UInt8]?
         var lastAmbientSentAt = Date.distantPast
-        var audioBufferPrimed = false
         let createdAt = Date()
 
-        init(socket: BailianRealtimeSocket, signature: Signature) {
+        init(socket: any RealtimePlannerSocket, signature: Signature) {
             self.socket = socket
             self.signature = signature
         }
+    }
+
+    private struct Handshake {
+        let id = UUID()
+        let signature: Signature
+        let task: Task<LiveSession, Error>
     }
 
     /// DashScope Omni Realtime requires audio in the buffer before appending an image frame.
@@ -367,8 +421,11 @@ actor RealtimeVideoPlanner {
 
     private var active: LiveSession?
     private var warm: LiveSession?
-    private var warmingSignature: Signature?
-    private var standbyRevision: UInt64 = 0
+    private let openSocket: OpenSocket
+    private var warming: Handshake?
+    private var acquiring: Handshake?
+    private var renewal: Task<Void,Never>?
+    private var ambient: Task<Void,Error>?
     private var inFlightTurn = false
     private var generation: UInt64 = 0
     private var videoTransmitting = false
@@ -380,15 +437,28 @@ actor RealtimeVideoPlanner {
         set { callbackLock.withLock { _onVideoTransmissionChanged = newValue } }
     }
 
-    private func updateVideoTransmission(_ active: Bool) {
+    init(openSocket: @escaping OpenSocket = { provider in
+        try BailianRealtimeSocket(endpoint: provider.preferences.activeEndpoint, key: provider.token,
+                                  model: provider.preferences.model,
+                                  realtimeURLOverride: provider.preferences.visionSocketOverride)
+    }) {
+        self.openSocket = openSocket
+    }
+
+    deinit {
+        renewal?.cancel()
+        warming?.task.cancel()
+        acquiring?.task.cancel()
+        ambient?.cancel()
+        warm?.socket.close()
+        active?.socket.close()
+    }
+
+    private func updateVideoTransmission(_ active: Bool) async {
         guard videoTransmitting != active else { return }
         videoTransmitting = active
         let handler = callbackLock.withLock { _onVideoTransmissionChanged }
-        if let handler {
-            Task { @MainActor in
-                handler(active)
-            }
-        }
+        if let handler { await handler(active) }
     }
 
     static func instructions(guideMode: Bool, speakWhileExecuting: Bool = false) -> String {
@@ -400,25 +470,24 @@ actor RealtimeVideoPlanner {
                : "\n当前处于实时视频流模式：屏幕最新画面帧会持续传入。每一步必须且仅调用一次 operate 工具，禁止只回复聊天文字。")
     }
 
-    private static func openAndConfigure(provider: Provider) async throws -> LiveSession {
-        let endpoint = provider.preferences.activeEndpoint
-        let model = provider.preferences.model
-        let overrideURL = provider.preferences.visionSocketOverride
-        let guideMode = provider.preferences.guideMode
-        let speakWhileExecuting = provider.preferences.speakWhileExecuting
-        let sig = Signature(
-            endpoint: endpoint,
-            model: model,
-            realtimeURLOverride: overrideURL,
-            guideMode: guideMode,
-            speakWhileExecuting: speakWhileExecuting
-        )
-        let socket = try BailianRealtimeSocket(
-            endpoint: endpoint,
-            key: provider.token,
-            model: model,
-            realtimeURLOverride: overrideURL
-        )
+    private func handshake(for provider: Provider) -> Handshake {
+        let signature = Signature(provider)
+        let open = openSocket
+        let task = Task<LiveSession, Error> {
+            try Task.checkCancellation()
+            let socket = try open(provider)
+            return try await withTaskCancellationHandler {
+                try await Self.configure(socket, signature:signature)
+            } onCancel: {
+                socket.close()
+            }
+        }
+        return Handshake(signature:signature, task:task)
+    }
+
+    private static func configure(_ socket: any RealtimePlannerSocket, signature sig: Signature) async throws -> LiveSession {
+        let guideMode = sig.guideMode
+        let speakWhileExecuting = sig.speakWhileExecuting
         do {
             socket.connect()
             let created = try await socket.receiveJSON(timeoutSec: 12)
@@ -458,97 +527,114 @@ actor RealtimeVideoPlanner {
     }
 
     func warmUp(provider: Provider) async {
-        guard provider.preferences.apiProtocol.isRealtimeProtocol else { return }
-        let sig = Signature(
-            endpoint: provider.preferences.activeEndpoint,
-            model: provider.preferences.model,
-            realtimeURLOverride: provider.preferences.visionSocketOverride,
-            guideMode: provider.preferences.guideMode,
-            speakWhileExecuting: provider.preferences.speakWhileExecuting
-        )
+        guard !Task.isCancelled, LiveModelRouting.canWarm(provider.preferences) else { return }
+        let sig = Signature(provider)
         if let existing = warm, existing.signature == sig,
            Date().timeIntervalSince(existing.createdAt) < Self.warmTTLSeconds - 8 {
             return
         }
-        guard warmingSignature != sig else { return }
-        standbyRevision &+= 1
-        let revision = standbyRevision
-        warmingSignature = sig
-        defer { if standbyRevision == revision { warmingSignature = nil } }
-
+        guard warming?.signature != sig, acquiring?.signature != sig else { return }
+        renewal?.cancel()
+        warming?.task.cancel()
+        if let old = warm, old.signature != sig {
+            old.socket.close()
+            warm = nil
+        }
+        let opening = handshake(for:provider)
+        warming = opening
         do {
-            let fresh = try await Self.openAndConfigure(provider: provider)
-            guard standbyRevision == revision else { fresh.socket.close(); return }
-            if let old = warm { old.socket.close() }
+            let fresh = try await opening.task.value
+            // A task may have claimed this exact in-progress handshake.
+            guard warming?.id == opening.id else { return }
+            warming = nil
+            warm?.socket.close()
             warm = fresh
+            // Retain the old ready connection throughout the next handshake.
+            // No frames, utterances or tool calls are sent on standby.
+            scheduleRenewal(provider, after:Self.warmTTLSeconds - 8)
         } catch {
-            // Pre-warming is best-effort; plan() surfaces real errors when invoked.
+            guard warming?.id == opening.id else { return }
+            warming = nil
+            if LiveModelRouting.transportInterrupted(error) { scheduleRenewal(provider, after:15) }
+        }
+    }
+
+    private func scheduleRenewal(_ provider: Provider, after seconds: Double) {
+        renewal = Task { [weak self] in
+            do { try await Task.sleep(for:.seconds(seconds)) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.warmUp(provider:provider)
         }
     }
 
     func resetSession(discardStandby: Bool = false) async {
         if discardStandby {
-            standbyRevision &+= 1
-            warmingSignature = nil
+            renewal?.cancel()
+            renewal = nil
+            warming?.task.cancel()
+            warming = nil
             warm?.socket.close()
             warm = nil
         }
         generation &+= 1
+        acquiring?.task.cancel()
+        acquiring = nil
+        ambient?.cancel()
+        ambient = nil
         inFlightTurn = false
-        if let conn = active {
-            conn.socket.close()
-            active = nil
-        }
-        updateVideoTransmission(false)
+        active?.socket.close()
+        active = nil
+        await updateVideoTransmission(false)
     }
 
     func cancelActiveTurn() async {
-        generation &+= 1
-        inFlightTurn = false
-        if let conn = active {
-            conn.socket.sendCancelBestEffort()
-            conn.socket.close()
-            active = nil
+        active?.socket.sendCancelBestEffort()
+        await resetSession()
+    }
+
+    /// Commit and ambient updates use the very same audio/image ordering.
+    /// Hide the capsule *before* sending, including failures and cancellation.
+    private func transmit(_ jpeg: Data, to conn: LiveSession, generation epoch: UInt64,
+                          commit: Bool) async throws {
+        guard generation == epoch, active === conn else { throw CancellationError() }
+        await updateVideoTransmission(true)
+        do {
+            try Task.checkCancellation()
+            guard generation == epoch, active === conn else { throw CancellationError() }
+            try await conn.socket.sendJSON(["type":"input_audio_buffer.append", "audio":Self.silentPCM16Base64])
+            guard generation == epoch, active === conn else { throw CancellationError() }
+            try await conn.socket.sendJSON(["type":"input_image_buffer.append", "image":jpeg.base64EncodedString()])
+            if commit { try await conn.socket.sendJSON(["type":"input_audio_buffer.commit"]) }
+        } catch {
+            if generation == epoch { await updateVideoTransmission(false) }
+            throw error
         }
-        updateVideoTransmission(false)
+        if generation == epoch { await updateVideoTransmission(false) }
     }
 
     /// Stream dirty frames from SCStream into the live Realtime video buffer between turns (≤ 1 fps).
     func pushAmbientFrame(_ image: CGImage) async {
-        guard !inFlightTurn, let conn = active, conn.lastCallID == nil else { return }
+        guard !inFlightTurn, ambient == nil, let conn = active, conn.lastCallID == nil else { return }
         guard Date().timeIntervalSince(conn.lastAmbientSentAt) >= 0.9 else { return }
         guard let sample = try? Picture.luma(image, width: 48, height: 32) else { return }
         if let prev = conn.lastFrameSample, Core.change(prev, sample) < 0.015 { return }
         guard let jpeg = try? BailianRealtimeSocket.encodeFrame(image) else { return }
-        // Re-check actor state after encoding
-        guard !inFlightTurn, let current = active, current === conn, current.lastCallID == nil else { return }
-        current.lastAmbientSentAt = Date()
-        current.lastFrameSample = sample
-        do {
-            // DashScope Omni Realtime strictly requires audio appended before every image frame.
-            try await current.socket.sendJSON([
-                "type": "input_audio_buffer.append",
-                "audio": Self.silentPCM16Base64
-            ])
-            current.audioBufferPrimed = true
-            try await current.socket.sendJSON([
-                "type": "input_image_buffer.append",
-                "image": jpeg.base64EncodedString()
-            ])
-            updateVideoTransmission(true)
-        } catch {
-            // Ambient frame failure will be cleanly handled on the next explicit plan() turn.
+        conn.lastAmbientSentAt = Date()
+        conn.lastFrameSample = sample
+        let epoch = generation
+        let task = Task { try await transmit(jpeg, to:conn, generation:epoch, commit:false) }
+        ambient = task
+        do { try await task.value } catch {
+            if generation == epoch && active === conn {
+                conn.socket.close()
+                active = nil
+            }
         }
+        if generation == epoch { ambient = nil }
     }
 
-    private func acquireSession(provider: Provider, goal: String) async throws -> LiveSession {
-        let sig = Signature(
-            endpoint: provider.preferences.activeEndpoint,
-            model: provider.preferences.model,
-            realtimeURLOverride: provider.preferences.visionSocketOverride,
-            guideMode: provider.preferences.guideMode,
-            speakWhileExecuting: provider.preferences.speakWhileExecuting
-        )
+    private func acquireSession(provider: Provider, goal: String, generation epoch: UInt64) async throws -> LiveSession {
+        let sig = Signature(provider)
         if let conn = active {
             if conn.signature == sig && conn.turnCount < Self.maxTurnsPerSocket && conn.lastGoal == goal {
                 return conn
@@ -556,16 +642,35 @@ actor RealtimeVideoPlanner {
             conn.socket.close()
             active = nil
         }
-        if let standby = warm {
+        if let standby = warm, standby.signature == sig {
             warm = nil
-            if standby.signature == sig && Date().timeIntervalSince(standby.createdAt) < Self.warmTTLSeconds {
+            if Date().timeIntervalSince(standby.createdAt) < Self.warmTTLSeconds {
+                renewal?.cancel()
+                renewal = nil
                 standby.lastGoal = goal
                 active = standby
                 return standby
             }
             standby.socket.close()
         }
-        let fresh = try await Self.openAndConfigure(provider: provider)
+        let pending: Handshake
+        if let shared = warming, shared.signature == sig {
+            pending = shared
+            warming = nil
+        } else {
+            pending = handshake(for:provider)
+        }
+        acquiring = pending
+        defer { if acquiring?.id == pending.id { acquiring = nil } }
+        let fresh = try await withTaskCancellationHandler {
+            try await pending.task.value
+        } onCancel: {
+            pending.task.cancel()
+        }
+        guard !Task.isCancelled, generation == epoch, acquiring?.id == pending.id else {
+            fresh.socket.close()
+            throw CancellationError()
+        }
         fresh.lastGoal = goal
         active = fresh
         return fresh
@@ -590,9 +695,16 @@ actor RealtimeVideoPlanner {
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
         try Task.checkCancellation()
-        let jpeg = try BailianRealtimeSocket.encodeFrame(frame.picture.image)
+        guard !inFlightTurn else { throw DiveError("实时模型正在处理上一轮操作。") }
+        guard LiveModelRouting.canWarm(provider.preferences) else { throw DiveError("当前视觉通道未获准共享画面。") }
         let myGen = generation
-        let firstConn = try await acquireSession(provider: provider, goal: goal)
+        inFlightTurn = true
+        defer { if generation == myGen { inFlightTurn = false } }
+        if let ambient { _ = await ambient.result }
+        try Task.checkCancellation()
+        guard generation == myGen else { throw CancellationError() }
+        let jpeg = try BailianRealtimeSocket.encodeFrame(frame.picture.image)
+        let firstConn = try await acquireSession(provider: provider, goal: goal, generation:myGen)
         let speakWhileExecuting = provider.preferences.speakWhileExecuting
 
         do {
@@ -612,7 +724,7 @@ actor RealtimeVideoPlanner {
             if active === firstConn {
                 firstConn.socket.close()
                 active = nil
-                updateVideoTransmission(false)
+                await updateVideoTransmission(false)
             }
             throw CancellationError()
         } catch let formatErr as ModelFormatError {
@@ -623,14 +735,12 @@ actor RealtimeVideoPlanner {
             if active === firstConn {
                 firstConn.socket.close()
                 active = nil
-                updateVideoTransmission(false)
+                await updateVideoTransmission(false)
             }
             let errText = error.localizedDescription.lowercased()
             let nonRetryableAuth = errText.contains("401") || errText.contains("403") || errText.contains("invalid_api_key") || errText.contains("unauthorized")
             guard !nonRetryableAuth, !Task.isCancelled, generation == myGen else { throw error }
-            let fresh = try await Self.openAndConfigure(provider: provider)
-            fresh.lastGoal = goal
-            active = fresh
+            let fresh = try await acquireSession(provider: provider, goal: goal, generation:myGen)
             return try await executeTurn(
                 conn: fresh,
                 myGen: myGen,
@@ -657,8 +767,6 @@ actor RealtimeVideoPlanner {
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
         guard generation == myGen else { throw CancellationError() }
-        inFlightTurn = true
-        defer { inFlightTurn = false }
 
         // 1. If a prior tool call is open on this persistent conversation, close it with
         //    function_call_output BEFORE committing the next audio+image buffer. DashScope
@@ -684,17 +792,8 @@ actor RealtimeVideoPlanner {
         // 2. Always pair an audio buffer chunk immediately before appending an image frame
         //    (DashScope Omni Realtime invariant: prevents "Error append image before append audio."),
         //    then commit the combined boundary.
-        try await conn.socket.sendJSON([
-            "type": "input_audio_buffer.append",
-            "audio": Self.silentPCM16Base64
-        ])
-        try await conn.socket.sendJSON([
-            "type": "input_image_buffer.append",
-            "image": jpeg.base64EncodedString()
-        ])
-        updateVideoTransmission(true)
-        try await conn.socket.sendJSON(["type": "input_audio_buffer.commit"])
-        conn.audioBufferPrimed = false
+        try await transmit(jpeg, to:conn, generation:myGen, commit:true)
+        guard generation == myGen else { throw CancellationError() }
         conn.lastFrameSample = frame.picture.sample
         conn.lastAmbientSentAt = Date()
 
@@ -748,6 +847,10 @@ actor RealtimeVideoPlanner {
         try Task.checkCancellation()
         guard generation == myGen else { throw CancellationError() }
         let result = try acc.finishCommands()
+        let metadata = acc.thinkingMetadata()
+        if metadata.intent != nil || metadata.thought != nil || metadata.target != nil {
+            await onEvent(.thinking(intent:metadata.intent?.redacted, thought:metadata.thought?.redacted, target:metadata.target))
+        }
         conn.lastCallID = result.callID
         conn.turnCount += 1
         for cmd in result.commands {

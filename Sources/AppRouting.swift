@@ -32,6 +32,8 @@ struct AppCapabilities: Hashable, Sendable {
 struct AppInventory {
     private let targets: [String: AppTarget]
     let plannerLines: [String]
+    /// Compact capability summary for the frontend Live model (under ~800 chars, zero private paths).
+    let compactSummaryLines: [String]
 
     private struct Group: Encodable {
         let names: [String]
@@ -42,6 +44,7 @@ struct AppInventory {
         let counts = Dictionary(grouping: apps, by: { $0.name.lowercased() })
         var eligible = [String: AppTarget]()
         var groups = [[String]: [String]]()
+        var prioritized = [(rank: Int, line: String)]()
         for app in apps {
             let name = app.name
             guard counts[name.lowercased()]?.count == 1, !AppTarget.blocked(app.id),
@@ -58,6 +61,13 @@ struct AppInventory {
             if running.contains(app.id) { hints.append("running") }
             eligible[name] = app
             groups[hints, default: []].append(name)
+
+            let roleTags = hints.filter { !$0.hasPrefix("Viewer ") && !$0.hasPrefix("Editor ") && $0 != "running" }
+            let tagStr = roleTags.isEmpty ? "" : "[\(roleTags.prefix(2).joined(separator: ","))]"
+            let isUserApp = app.path.path.hasPrefix("/Applications/") && !app.path.path.hasPrefix("/Applications/Utilities/")
+            let rank = (app.defaultBrowser || app.defaultMail) ? 0
+                : (running.contains(app.id) ? 1 : (isUserApp ? 2 : 3))
+            prioritized.append((rank, name + tagStr))
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -65,6 +75,15 @@ struct AppInventory {
             guard let data = try? encoder.encode(Group(names: names.sorted(), hints: hints)) else { return nil }
             return String(decoding: data, as: UTF8.self)
         }.sorted()
+        var compact = [String]()
+        var totalChars = 0
+        for item in prioritized.sorted(by: { $0.rank != $1.rank ? $0.rank < $1.rank : $0.line.localizedStandardCompare($1.line) == .orderedAscending }) {
+            let nextLen = totalChars + item.line.count + (compact.isEmpty ? 0 : 1)
+            if nextLen > 760 { break }
+            compact.append(item.line)
+            totalChars = nextLen
+        }
+        compactSummaryLines = compact
         targets = eligible
     }
 

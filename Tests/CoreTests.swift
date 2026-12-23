@@ -45,6 +45,7 @@ actor Stub:ActionPlanner {
             try await LiveClickTests.run()
             try await LiveSiteTests.run()
             try await LiveSceneTests.run()
+            try await LiveModelRoutingTests.run()
             try WebScopeTests.run()
             return
         }

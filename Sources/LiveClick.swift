@@ -1,42 +1,91 @@
 import Foundation
 import CoreGraphics
 
-/// Verify the visible label at the proposed position. This never chooses an
-/// app or infers an intent from the user's words. A contradiction takes
-/// precedence over an OCR match, and missing evidence goes to grounding.
+/// The model chooses the target. Local text is a veto only when it actually
+/// identifies a different control. Missing text carries no negative vote.
 enum LiveControlEvidence {
+    private enum Match {
+        case conflict, neutral, confirmed(CGRect)
+    }
+
     static func supports(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem? = nil,
                          lines: [VisualSearch.Line]?) -> Bool {
-        controlBounds(label, at:point, in:frame, hit:hit, lines:lines) != nil
+        if case .conflict = match(label, at:point, in:frame, hit:hit, lines:lines) { return false }
+        return true
     }
 
     static func controlBounds(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem? = nil,
                               lines: [VisualSearch.Line]?) -> CGRect? {
+        if case .confirmed(let rect) = match(label, at:point, in:frame, hit:hit, lines:lines) { return rect }
+        return nil
+    }
+
+    private static func match(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem?,
+                              lines: [VisualSearch.Line]?) -> Match {
         let viewport = frame.effectiveWindowBounds.intersection(frame.bounds)
-        guard !frame.ax.secure, !frame.limitedSharing, viewport.contains(point), hit?.windowControl != true else { return nil }
+        guard !frame.ax.secure, !frame.limitedSharing, viewport.contains(point), hit?.windowControl != true,
+              hit?.isProtectedInput != true, !label.trimmed.isEmpty else { return .conflict }
         func key(_ text: String) -> String {
-            text.precomposedStringWithCanonicalMapping.lowercased().filter { !$0.isWhitespace }
+            let normalized = text.folding(options:[.widthInsensitive, .caseInsensitive],
+                                          locale:Locale(identifier:"en_US_POSIX"))
+                .precomposedStringWithCanonicalMapping.filter { !$0.isWhitespace }
+            // A glyph alone is an icon. A number alone may be the entire target.
+            return normalized.contains(where: { $0.isLetter || $0.isNumber }) ? normalized : ""
+        }
+        func labelsCompatible(_ actual: String, _ expected: String) -> Bool {
+            if actual == expected { return true }
+            guard !actual.isEmpty && !expected.isEmpty else { return false }
+            // Strip parenthesized shortcut hints (e.g. "搜索(⇧⌘f)") or trailing unread counts ("重要64")
+            // while keeping pure numeric targets (e.g. episode "170" vs "171") strictly distinct.
+            func core(_ s: String) -> String {
+                var out = s
+                if let paren = out.range(of: "("), paren.lowerBound > out.startIndex {
+                    out = String(out[..<paren.lowerBound])
+                }
+                let strippedDigits = String(out.reversed().drop(while: { $0.isNumber }).reversed())
+                if !strippedDigits.isEmpty && strippedDigits.contains(where: { $0.isLetter }) {
+                    out = strippedDigits
+                }
+                return out
+            }
+            let ca = core(actual), ce = core(expected)
+            if !ca.isEmpty && ca == ce { return true }
+            if ce.count >= 2 && ca.contains(ce) { return true }
+            if ca.count >= 2 && ce.contains(ca) { return true }
+            return false
         }
         let expected = key(label)
-        guard !expected.isEmpty else { return nil }
         var items = frame.ax.items
         if let hit { items.append(hit) }
         let atPoint = items.filter { $0.frame.contains(point) }
-        guard !atPoint.contains(where: \.windowControl) else { return nil }
+        guard !atPoint.contains(where: { $0.windowControl || $0.isProtectedInput })
+        else { return .conflict }
         let controls = atPoint.filter {
-            ($0.canPress || $0.isEditableInput) && !$0.label.trimmed.isEmpty &&
-            $0.frame.height <= viewport.height / 3 && viewport.contains($0.frame.center)
+            ($0.canPress || $0.isEditableInput) && $0.frame.height <= viewport.height / 3 &&
+                viewport.contains($0.frame.center)
         }
-        if !controls.isEmpty {
-            guard controls.allSatisfy({ key($0.label) == expected }) else { return nil }
-            return controls.min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }?.frame
+        // A containing card/row is not the label of its smaller button.
+        if let inner = controls.min(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
+            var confirmed = false
+            for control in controls {
+                if control.frame.contains(inner.frame) &&
+                    control.frame.width * control.frame.height > inner.frame.width * inner.frame.height * 1.25 { continue }
+                let actual = key(control.label)
+                guard !actual.isEmpty else { continue }
+                guard labelsCompatible(actual, expected) else { return .conflict }
+                confirmed = true
+            }
+            if confirmed { return .confirmed(inner.frame) }
         }
-        let nearby = (lines ?? []).filter {
-            $0.confidence >= 0.5 && viewport.contains($0.rect.center) &&
-                $0.rect.insetBy(dx:-3, dy:-3).contains(point)
+        // Do not treat nearby captions, low-confidence OCR or ambiguous
+        // overlapping lines as proof against an icon or an image.
+        guard let lines else { return .neutral }
+        let direct = lines.filter {
+            $0.confidence >= 0.85 && viewport.contains($0.rect.center) &&
+                $0.rect.contains(point) && !key($0.value).isEmpty
         }
-        guard nearby.count == 1, key(nearby[0].value) == expected else { return nil }
-        return nearby[0].rect
+        guard let line = direct.first, direct.count == 1 else { return .neutral }
+        return labelsCompatible(key(line.value), expected) ? .confirmed(line.rect) : .conflict
     }
 }
 
@@ -55,7 +104,7 @@ enum LiveControlEvidence {
         else { return (nil, "invalid_proposal") }
         if let reason = source.rejection(of:tap, in:frame) { return (nil, reason) }
         guard source.supports(request.decision.text, at:point, in:frame) else {
-            return (nil, source.recognitionReady ? "label_unconfirmed" : "no_control_ocr_pending")
+            return (nil, "control_conflict")
         }
         guard previous?.repeats(tap, in:frame) != true else { return (nil, "repeat") }
         return (tap, "confirmed")
@@ -89,6 +138,82 @@ struct LiveTapRecord {
 }
 
 enum LiveClickReview {
+    /// Compare the same rectangle in screen points even if the model and the
+    /// executor captured at different pixel densities. Surface identity and
+    /// geometry must already have been checked by the caller.
+    static func patch(in frame: Observation, at point: CGPoint, matching reference: CGImage) -> [UInt8] {
+        let image = frame.picture.image
+        if image.width == reference.width && image.height == reference.height {
+            return frame.picture.patch(point, in: frame.bounds)
+        }
+        let dx = CGFloat(image.width) / CGFloat(reference.width)
+        let dy = CGFloat(image.height) / CGFloat(reference.height)
+        let x = (point.x - frame.bounds.minX) * CGFloat(image.width) / frame.bounds.width
+        let y = (point.y - frame.bounds.minY) * CGFloat(image.height) / frame.bounds.height
+        let rect = CGRect(x:x - 44 * dx, y:y - 24 * dy, width:88 * dx, height:48 * dy).integral
+        guard let crop = image.cropping(to:rect) else { return [] }
+        return (try? Picture.luma(crop, width:88, height:48)) ?? []
+    }
+
+    /// An animated neighbor can fill much of the normal patch. Fall back to a
+    /// strict comparison of its center only when that center has structure.
+    static func stablePoint(_ old: [UInt8], _ new: [UInt8]) -> Bool {
+        guard old.count == 88 * 48, new.count == old.count,
+              WindowFrames.hasContent(old), WindowFrames.hasContent(new) else { return false }
+        if Picture.samePatch(old, new, strict:false) { return true }
+        func center(_ patch: [UInt8]) -> [UInt8] {
+            var result = [UInt8]()
+            result.reserveCapacity(32 * 24)
+            for y in 12..<36 {
+                result.append(contentsOf: patch[(y * 88 + 28)..<(y * 88 + 60)])
+            }
+            return result
+        }
+        let a = center(old), b = center(new)
+        return WindowFrames.hasContent(a) && WindowFrames.hasContent(b) && Core.change(a,b) < 0.035
+    }
+
+    /// Recheck a model's result against the current visible window. A video,
+    /// carousel or illustration can move in one region while the surrounding
+    /// controls stay put. A broad redraw needs another observation.
+    static func stableResult(from before: Observation, to after: Observation) -> Bool {
+        let old = before.picture.sample, new = after.picture.sample
+        let width = 320, height = 200 // Picture.sample dimensions
+        guard old.count == width * height, new.count == old.count else { return false }
+        let window = before.effectiveWindowBounds.intersection(before.bounds)
+        guard !window.isEmpty else { return false }
+        let sx = CGFloat(width) / before.bounds.width, sy = CGFloat(height) / before.bounds.height
+        let x0 = max(0, Int((window.minX - before.bounds.minX) * sx))
+        let y0 = max(0, Int((window.minY - before.bounds.minY) * sy))
+        let x1 = min(width, Int((window.maxX - before.bounds.minX) * sx))
+        let y1 = min(height, Int((window.maxY - before.bounds.minY) * sy))
+        let area = (x1 - x0) * (y1 - y0)
+        guard area > 0 else { return false }
+        var changed = 0, busy = 0, stableEdges = 0, cells = 0
+        // Work on the existing low-resolution sample. No crop, screenshot,
+        // recognition wait or additional request is needed.
+        for y in stride(from:y0, to:y1, by:20) {
+            for x in stride(from:x0, to:x1, by:20) {
+                let right = min(x + 20, x1), bottom = min(y + 20, y1)
+                var delta = 0, low = UInt8.max, high = UInt8.min
+                for row in y..<bottom {
+                    for i in (row * width + x)..<(row * width + right) {
+                        if abs(Int(old[i]) - Int(new[i])) > 20 { delta += 1 }
+                        low = min(low, old[i])
+                        high = max(high, old[i])
+                    }
+                }
+                let pixels = (right - x) * (bottom - y)
+                changed += delta
+                cells += 1
+                if delta * 5 > pixels { busy += 1 }
+                if delta * 20 < pixels && high - low > 32 { stableEdges += 1 }
+            }
+        }
+        if changed * 100 < area * 12 { return true }
+        return changed * 100 < area * 40 && busy * 2 < cells && stableEdges >= 3
+    }
+
     /// Distinguish an observable transition from fulfillment of the goal.
     /// Only the model seeing the post-action image can decide the latter.
     static func canReview(_ evidence: ActionFeedback.Evidence) -> Bool {

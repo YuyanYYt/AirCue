@@ -2144,6 +2144,10 @@ struct ReplyStream {
             obj.removeValue(forKey: "y")
         }
         if !isActivateKind { obj.removeValue(forKey: "app") }
+        if effectiveKind != "search" {
+            obj.removeValue(forKey: "scope")
+            obj.removeValue(forKey: "site")
+        }
         if !isAnnotateKind {
             for k in ["w", "h", "shape", "label", "color"] { obj.removeValue(forKey: k) }
         }
@@ -2208,7 +2212,7 @@ struct ReplyStream {
             "id", "element_id", "count", "button", "from", "to", "duration_ms",
             "dx", "dy", "relative", "speed", "keys", "key", "text", "app", "ms",
             "summary", "question", "reason", "thought", "explanation", "description",
-            "note", "intent", "intent_tag", "target"
+            "note", "intent", "intent_tag", "target", "scope", "site"
         ]
         for k in Array(obj.keys) where !allowedKeys.contains(k) {
             obj.removeValue(forKey: k)
@@ -2262,7 +2266,10 @@ struct ReplyStream {
     }
 
     func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
-        let rawSource = !arguments.trimmed.isEmpty ? arguments.trimmed : Self.stripCodeFence(text.trimmed)
+        Self.thinkingMetadata(from: !arguments.trimmed.isEmpty ? arguments.trimmed : Self.stripCodeFence(text.trimmed))
+    }
+
+    static func thinkingMetadata(from rawSource: String) -> (intent: String?, thought: String?, target: String?) {
         guard let start = rawSource.firstIndex(of: "{"),
               let end = rawSource.lastIndex(of: "}"),
               start <= end else { return (nil, nil, nil) }
@@ -2384,7 +2391,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     \(clickExample)
     {"kind":"move","x":500,"y":500}
     {"kind":"text","text":"原文"}
-    {"kind":"search","text":"搜索关键词"}
+    {"kind":"search","scope":"web","text":"实际检索词"}
     {"kind":"key","keys":["CMD","F"]}
     {"kind":"scroll","x":500,"y":500,"dx":0,"dy":-400}
     {"kind":"drag","from":{"x":200,"y":300},"to":{"x":500,"y":600},"duration_ms":300}
@@ -2392,7 +2399,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     {"kind":"wait","ms":400}
     {"kind":"ask","question":"需要用户补充什么？"}
     {"kind":"done","summary":"简短说明已观察到的结果"}
-    需要在当前应用中找具体对象且看见搜索框时，优先用 search 一次完成定位、替换与搜索，不要猜测工具栏坐标。搜索词只含用于定位的实体名，多个实体之间用空格。画面已清晰可见目标时直接通过视觉识别用 click 给出目标像素中心坐标（或对标签完全吻合的原生控件用 click_element），不要反复调用 inspect 或多余的 wait。
+    \(ModelSearchPlan.directive)
+    画面已清晰可见目标时直接通过视觉识别用 click 给出目标像素中心坐标（或对标签完全吻合的原生控件用 click_element），不要反复调用 inspect 或多余的 wait。
     视觉核验与点击后自我思考修正闭环（核心准则）：
     1) 当同时提供【上一帧画面】与【当前最新画面】时，你必须先停下来观察对比两帧变化：核对上一步点击/输入/滚动是否真正触发了预期界面变化（如侧边栏是否切换、弹窗/抽屉是否展开、输入框是否获得光标、播放集号是否改变）。若上一步未生效或点偏，立即在 thought 中分析原因并自主修正（例如微调视觉中心坐标、先点展开按钮、先点击激活焦点或改用原生快捷键），严禁机械重复无效坐标；若误开了错误菜单/弹窗，立即按 ESC 关闭后再点正确位置。
     2) 在浏览器中要求「新建窗口」时优先按 ["CMD","N"]，要求「新建标签页/新建页面」时优先按 ["CMD","T"]，聚焦地址栏优先按 ["CMD","L"]，输入网址或搜索词后按 ["RETURN"]，避免盲点顶栏极小的加号坐标（除非明确提供了该按钮的 AX 控件 id）。当需要从当前网页「返回 / 回退」到原页面（或点错新开标签页需幂等回归原列表）时：先尝试 ["CMD","["]；若该页为新打开标签页无后退历史导致 ["CMD","["] 未生效，可点击当前标签页上的关闭小叉「×」或按 ["CTRL","SHIFT","TAB"] 切回原标签页以幂等回归。
@@ -2454,6 +2462,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             "intent": ["type": "string", "description": "2-6字当前子目标短签（如：新建文件夹、关闭弹窗）"],
             "thought": ["type": "string", "description": "一句简短的画面变化核对与推理"]
         ]
+        properties["scope"] = ["type":"string", "enum":ModelSearchScope.allCases.map(\.rawValue),
+                               "description":"仅 search，区分访问网址、全网、站内和应用内"]
+        properties["site"] = ["type":"string", "description":"仅 page，用户限定的站点名或域名"]
         if siteEvidence {
             properties["site_status"] = ["type": "string", "enum": ["matched", "different", "uncertain"],
                                          "description": "按网站证据如实选择匹配、冲突或无法确认"]

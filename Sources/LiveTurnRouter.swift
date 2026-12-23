@@ -6,6 +6,8 @@ import Foundation
     var onHeard: ((String) -> Void)?
     var onSpeech: (() -> Void)?
     var onSpeechEnd: (() -> Void)?
+    var onPrepare: (() -> Void)?
+    var onSettled: (() -> Void)?
     var onStop: (() -> Void)?
     var onCancelResponse: (() -> Void)?
     var onMissingSpeech: ((String) -> Void)?
@@ -23,6 +25,8 @@ import Foundation
         var responseID: String?
         var stream = RealtimeEventAccumulator()
         var invalidStream = false
+        var toolIndex: Int?
+        var messageIndex: Int?
         var committedArguments: String?
         var committedText: String?
         var parent: LiveRequest?
@@ -167,13 +171,20 @@ import Foundation
             } else {
                 active.partial = (event["text"] as? String ?? "") + (event["stash"] as? String ?? "")
             }
-            guard active.partial.count <= 4000 else { retire(active); return }
+            guard active.partial.count <= 4000 else {
+                retire(active)
+                onSettled?()
+                return
+            }
             onHeard?(active.partial.redacted)
             // Emergency stop is local. General language, including corrections,
             // never goes through the old partial-clause executor in Live.
             if !active.stopSent, SpeechBargeIn.isStop(active.partial, partial: true) {
                 active.stopSent = true
                 onStop?()
+            } else if !active.stopSent, active.end == nil, !active.partial.trimmed.isEmpty {
+                // No partial text is provided to the desktop executor.
+                onPrepare?()
             }
         case "conversation.item.input_audio_transcription.failed",
              "conversation.item.input_audio_transcription.completed":
@@ -186,6 +197,7 @@ import Foundation
                 if SpeechBargeIn.isStop(text, partial: false) {
                     retire(active)
                     if !active.stopSent { onStop?() }
+                    onSettled?()
                     return
                 }
                 active.transcript = text
@@ -208,8 +220,15 @@ import Foundation
              "response.text.delta", "response.output_text.delta", "response.text.done", "response.output_text.done":
             guard let id = event["response_id"] as? String, id == active.responseID, active.result == nil,
                   !active.invalidStream else { return }
-            if let index = event["output_index"] as? Int, index != 0 { active.invalidStream = true; return }
             let item = event["item"] as? [String: Any]
+            if let index = event["output_index"] as? Int {
+                guard (0...1).contains(index) else { active.invalidStream = true; return }
+                let isTool = type.contains("function_call_arguments") || item?["type"] as? String == "function_call"
+                let other = isTool ? active.messageIndex : active.toolIndex
+                let own = isTool ? active.toolIndex : active.messageIndex
+                guard other != index, own == nil || own == index else { active.invalidStream = true; return }
+                if isTool { active.toolIndex = index } else { active.messageIndex = index }
+            }
             if type == "response.output_item.done", let status = item?["status"] as? String, status != "completed" {
                 active.invalidStream = true
                 return
@@ -233,6 +252,7 @@ import Foundation
             if status == "cancelled" || status == "canceled" {
                 active.result = response
                 retire(active)
+                if active.parent == nil { onSettled?() }
                 return
             }
             active.result = response
@@ -244,6 +264,9 @@ import Foundation
     private func resolve(_ active: Turn, timedOut: Bool = false) {
         guard turn === active, timedOut || ((active.failed || active.transcript != nil) && active.result != nil) else { return }
         let elapsed = active.end ?? active.start
+        defer {
+            if active.parent == nil, active.epoch == epoch, turn == nil { onSettled?() }
+        }
         if timedOut {
             retire(active)
         } else {
@@ -258,18 +281,32 @@ import Foundation
             active.reply = nil
         }
         let output = response["output"] as? [[String: Any]]
-        let item = output?.first
+        let calls = output?.filter { $0["type"] as? String == "function_call" } ?? []
+        let messages = output?.filter { $0["type"] as? String == "message" } ?? []
+        let item = calls.first ?? messages.first
         let stream = active.stream
+        // Accept one accompanying assistant message without interpreting
+        // its prose as another command or concatenating it into arguments.
+        let unique = output.map { values in
+            guard values.count == calls.count + messages.count,
+                  messages.count <= 1, calls.count <= 1,
+                  values.allSatisfy({ ($0["status"] as? String ?? "completed") == "completed" }),
+                  messages.allSatisfy({ ($0["role"] as? String ?? "assistant") == "assistant" }) else { return false }
+            if let index = active.toolIndex, !calls.isEmpty {
+                guard values.indices.contains(index), values[index]["type"] as? String == "function_call" else { return false }
+            }
+            return true
+        } ?? true
         var decision: LiveDecision?
         var callID: String?
         if !active.invalidStream, response["status"] as? String == "completed",
-           (output == nil || output?.count == 1),
+           unique, (output == nil || output?.isEmpty == false),
            (item?["status"] as? String ?? "completed") == "completed" {
             if item?["type"] as? String == "function_call" || (item == nil && !stream.name.isEmpty) {
                 let name = item?["name"] as? String ?? stream.name
                 if let call = item?["call_id"] as? String ?? stream.callID, (1...256).contains(call.count),
                    stream.callID == nil || stream.callID == call, stream.name.isEmpty || stream.name == name,
-                   stream.text.trimmed.isEmpty {
+                   item?["id"] as? String == nil || stream.itemID == nil || stream.itemID == item?["id"] as? String {
                     guard !seen.contains(call) else { return }
                     remember(call)
                     callID = call
@@ -305,7 +342,8 @@ import Foundation
             active.reply = nil
             return
         }
-        if decision?.kind == .finish || decision?.kind == .observe || active.stopSent { decision = nil }
+        guard !active.stopSent else { return }
+        if decision?.kind == .finish || decision?.kind == .observe { decision = nil }
         guard let transcript = active.transcript else {
             // When ASR fails, a native audio model can still ask for clarification.
             // It cannot authorize a desktop action without a usable user turn.
@@ -319,14 +357,28 @@ import Foundation
             return
         }
         guard let decision else {
-            // A malformed answer, timeout or missing argument is not an
-            // instruction. Never turn a question into a desktop operation.
+            // A complete, safe transcript can be assessed once by the
+            // planner. Never reuse an ambiguous, partial or unknown tool.
+            let name = item?["name"] as? String ?? stream.name
+            let raw = (item?["arguments"] as? String ?? active.committedArguments ?? "").trimmed
+            let missing = raw.isEmpty || (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) == nil
+            let recoverable = (timedOut && active.result == nil) ||
+                (response["status"] as? String == "completed" &&
+                    (output?.isEmpty == true || (calls.count == 1 && callID != nil && missing)))
+            if unique, recoverable, !active.invalidStream, !active.failed,
+               name.isEmpty || name == LiveDecision.Kind.delegate.rawValue || name == LiveDecision.Kind.steer.rawValue {
+                onMetric?("live.recover", elapsed, timedOut ? "答复超时，使用完整原话重新判断" : "工具参数缺失，使用完整原话重新判断")
+                let review = LiveDecision(kind:.delegate, text:transcript, needsIntentReview:true)
+                onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:review,
+                                       callID:callID, anchor:active.start))
+                return
+            }
             let message = timedOut ? "实时模型未及时回复，未操作。请再说一次。" : "没有收到完整答复，未操作。请再说一次。"
             let reason: String
             if timedOut { reason = "回复超时" }
             else if active.invalidStream { reason = "流式调用事件冲突" }
             else if response["status"] as? String != "completed" { reason = "模型未正常结束" }
-            else if let output, output.count != 1 { reason = "返回项数量不为一" }
+            else if !unique { reason = "返回多项冲突的工具或消息" }
             else if callID == nil { reason = "缺少有效调用标识或消息" }
             else if active.committedArguments == nil && (item?["arguments"] as? String)?.trimmed.isEmpty != false {
                 reason = "工具参数为空"

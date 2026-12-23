@@ -8,6 +8,8 @@ import Carbon
     /// True only if the active WebRTC peer accepted this frame for transmission.
     var onFrame: ((CGImage) -> Bool)?
     var onMetric: ((String, Timeline.Anchor, String) -> Void)?
+    var onSamplingChanged: ((Bool) -> Void)?
+    private var activeSamples = 0
 
     struct Surface: Equatable {
         let pid: pid_t
@@ -39,13 +41,19 @@ import Carbon
         fileprivate var current: Bool {
             guard let owner else { return false }
             return owner.revision == revision && owner.settings != nil && .now < expires &&
-                owner.foreground() == surface
+                owner.currentSurface() == surface
         }
 
         func matches(_ frame: Observation) -> Bool {
-            current && surface.matches(frame) && frame.bundle == source.bundle && source.sameWindow(frame) &&
-                frame.ax.windowTitle == source.ax.windowTitle && !frame.limitedSharing &&
+            current && surface.matches(frame) && frame.bundle == source.bundle &&
+                !frame.limitedSharing &&
                 !frame.ax.secure && frame.hasStructure && (0...0.7).contains(-frame.captured.timeIntervalSinceNow)
+        }
+
+        // A title can acquire a badge or progress text while the very same
+        // window is visible. Keep pixel evidence independent of that metadata.
+        func stillShowsResult(in frame: Observation) -> Bool {
+            matches(frame) && LiveClickReview.stableResult(from: source, to: frame)
         }
 
         func supports(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem? = nil) -> Bool {
@@ -55,8 +63,6 @@ import Carbon
         func controlBounds(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem?) -> CGRect? {
             LiveControlEvidence.controlBounds(label, at:point, in:frame, hit:hit, lines:scan.lines)
         }
-
-        var recognitionReady: Bool { scan.lines != nil }
 
         func permits(_ action: Action, in frame: Observation) -> Bool {
             rejection(of:action, in:frame) == nil
@@ -70,12 +76,16 @@ import Carbon
                   action.from == nil, action.to == nil,
                   let point = try? action.target(in: frame), surface.bounds.contains(point),
                   surface.display.contains(point), frame.effectiveWindowBounds.contains(point) else { return "outside_window" }
+            guard owner?.receivesPoint(surface, point) == true else { return "window_obscured" }
             let patch = frame.picture.patch(point, in: frame.bounds)
             guard WindowFrames.hasContent(patch) else { return "blank_patch" }
-            guard Picture.samePatch(source.picture.patch(point, in:source.bounds), patch, strict:true)
-            else { return "speech_patch_changed" }
-            if let supplement, !supplement.sameWindow(frame) ||
-                !Picture.samePatch(supplement.picture.patch(point, in:supplement.bounds), patch, strict:true) {
+            func stable(_ prior: Observation) -> Bool {
+                guard surface.matches(prior), prior.bundle == frame.bundle else { return false }
+                let original = LiveClickReview.patch(in:prior, at:point, matching:frame.picture.image)
+                return LiveClickReview.stablePoint(original, patch)
+            }
+            guard stable(source) else { return "speech_patch_changed" }
+            if let supplement, !stable(supplement) {
                 return "speech_end_patch_changed"
             }
             return nil
@@ -85,13 +95,17 @@ import Carbon
     typealias Capture = @Sendable (pid_t, Int, Double) async throws -> Observation
     typealias FocusCheck = @Sendable (pid_t) async -> Bool
     private let capture: Capture
-    private let foreground: () -> Surface?
+    private let resolve: () -> Result<Surface, SurfaceIssue>
+    private let receivesPoint: (Surface, CGPoint) -> Bool
     private let focusClear: FocusCheck
     private var revision: UInt64 = 0
     private var evidence: Evidence?
     private var evidenceExpiry: Task<Void, Never>?
     private var settings: (limit: Int, quality: Double)?
-    private var pending: (reason: Reason, surface: Surface, anchor: Timeline.Anchor)?
+    private var pending: (reason: Reason, surface: Surface, anchor: Timeline.Anchor, includesSpeechStart: Bool)?
+    private var openingSurface: Surface?
+    private var speechOpen = false
+    private var deltaRetry: Surface?
     private var worker: Task<Void, Never>?
     private var nextCapture = ContinuousClock.now
     private var previous: (surface: Surface, sample: [UInt8])?
@@ -102,28 +116,59 @@ import Carbon
         let desktop = DesktopCapture()
         self.init(capture: { pid, limit, quality in
             try await desktop.observe(pid: pid, limit: limit, quality: quality)
-        }, foreground: Self.frontSurface, focusClear: { pid in
-            desktop.inspector.focusProtection(pid: pid) == .clear
+        }, resolve: Self.frontSurface, focusClear: { pid in
+            guard desktop.inspector.focusProtection(pid: pid) == .clear else { return false }
+            // The underlying app cannot tell us if the actual focused field
+            // in our own panel is secure. Check both before publishing.
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() ||
+                desktop.inspector.focusProtection(pid: 0) == .clear
+        }, receivesPoint: { surface, point in
+            DesktopCapture.recipient(at: point) == Int(surface.window)
         })
     }
 
-    init(capture: @escaping Capture, foreground: @escaping () -> Surface?,
-         focusClear: @escaping FocusCheck = { _ in true }) {
+    convenience init(capture: @escaping Capture, foreground: @escaping () -> Surface?,
+                     focusClear: @escaping FocusCheck = { _ in true },
+                     receivesPoint: @escaping (Surface, CGPoint) -> Bool = { _, _ in true }) {
+        self.init(capture:capture, resolve:{ foreground().map(Result.success) ?? .failure(.unavailable) },
+                  focusClear:focusClear, receivesPoint:receivesPoint)
+    }
+
+    private init(capture: @escaping Capture, resolve: @escaping () -> Result<Surface, SurfaceIssue>,
+                 focusClear: @escaping FocusCheck, receivesPoint: @escaping (Surface, CGPoint) -> Bool) {
         self.capture = capture
-        self.foreground = foreground
+        self.resolve = resolve
+        self.receivesPoint = receivesPoint
         self.focusClear = focusClear
+    }
+
+    func currentSurface() -> Surface? {
+        guard settings != nil else { return nil }
+        return try? resolve().get()
+    }
+
+    // A cancelled read may finish after the next one starts. Never unhide
+    // the overlay while any capture or handoff is still in flight.
+    private func beginSampling() {
+        activeSamples += 1
+        if activeSamples == 1 { onSamplingChanged?(true) }
+    }
+
+    private func endSampling() {
+        activeSamples -= 1
+        if activeSamples == 0 { onSamplingChanged?(false) }
     }
 
     func start(prefs: Preferences) {
         stop()
         guard prefs.usesWebRTCVoiceSession, prefs.allowsWebRTCScreen else { return }
-        let detailed = !prefs.strict && prefs.apiProtocol.isRealtimeProtocol && !prefs.fallbackModel.trimmed.isEmpty
-        settings = (max(detailed ? 1280 : 0, prefs.pace.imageLimit),
-                    max(detailed ? 0.72 : 0, prefs.pace.jpegQuality))
+        settings = DesktopCapture.visualSettings(prefs)
     }
 
     func stop() {
         settings = nil
+        speechOpen = false
+        deltaRetry = nil
         reset()
     }
 
@@ -133,6 +178,7 @@ import Carbon
         worker?.cancel()
         worker = nil
         pending = nil
+        openingSurface = nil
         nextCapture = .now
         previous = nil
         discardCache()
@@ -140,16 +186,41 @@ import Carbon
 
     func request(_ reason: Reason) {
         guard settings != nil else { return }
+        if reason == .speech || reason == .speechEnd {
+            speechOpen = reason == .speech
+            deltaRetry = nil
+        }
         let anchor = Timeline.Anchor()
-        guard let surface = foreground() else {
+        let surface: Surface
+        switch resolve() {
+        case .success(let selected): surface = selected
+        case .failure(let issue):
             reset()
-            onMetric?("live.frame", anchor, "\(reason.rawValue) · 跳过不可共享的窗口")
+            onMetric?("live.frame", anchor, "\(reason.rawValue) · \(issue.rawValue)")
             return
         }
+        enqueue(reason, surface:surface, anchor:anchor)
+    }
+
+    /// ASR deltas are a chance to recover a missing opening frame. They never
+    /// start a new utterance, run the partial words, or poll the same image.
+    func prepareSpeech() {
+        guard speechOpen, worker == nil, let surface = currentSurface(),
+              surface != deltaRetry, surface != evidence?.surface else { return }
+        deltaRetry = surface
+        enqueue(.speech, surface:surface, anchor:.init())
+    }
+
+    private func enqueue(_ reason: Reason, surface: Surface, anchor: Timeline.Anchor) {
         revision &+= 1
         if reason != .speechEnd { discardEvidence() }
         discardCache()
-        pending = (reason, surface, anchor)
+        // For a short utterance speechEnd can supersede a capture still in
+        // flight. Only a coalesced start on this exact surface can grant
+        // one-use evidence. An isolated end event never can.
+        let includesStart = reason == .speech || (reason == .speechEnd && openingSurface == surface)
+        openingSurface = reason == .speech ? surface : nil
+        pending = (reason, surface, anchor, includesStart)
         guard worker == nil else { return }
         worker = Task { [weak self] in await self?.drain() }
     }
@@ -160,6 +231,7 @@ import Carbon
             guard !Task.isCancelled, let event = pending, let settings else { return }
             pending = nil
             let requestRevision = revision
+            defer { if requestRevision == revision { openingSurface = nil } }
             let reason = event.reason.rawValue
             let anchor = event.anchor
             guard anchor.ms < 700 else {
@@ -169,15 +241,29 @@ import Carbon
             }
             let start = ContinuousClock.now
             nextCapture = start + .milliseconds(180)
-            let result = try? await Self.prepare(capture, event.surface, settings.limit, settings.quality, focusClear)
+            beginSampling()
+            defer { endSampling() }
+            let result: (Observation, CGImage)
+            do {
+                result = try await Self.prepare(capture, event.surface, settings.limit, settings.quality, focusClear)
+            } catch {
+                guard !Task.isCancelled else { return }
+                guard requestRevision == revision else { continue }
+                discardEvidence()
+                previous = nil
+                let issue = error as? SurfaceIssue ?? .capture
+                onMetric?("live.frame", anchor, "\(reason) · \(issue.rawValue)")
+                continue
+            }
             guard !Task.isCancelled else { return }
             // A newer request supersedes a frame still being encoded.
             guard requestRevision == revision else { continue }
-            guard let (frame, preview) = result, foreground() == event.surface, anchor.ms <= 700,
+            let (frame, preview) = result
+            guard currentSurface() == event.surface, anchor.ms <= 700,
                   (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else {
                 discardEvidence()
                 previous = nil
-                onMetric?("live.frame", anchor, "\(reason) · 无可用的当前画面")
+                onMetric?("live.frame", anchor, "\(reason) · 窗口已改变或画面已过期")
                 continue
             }
             if event.reason != .result {
@@ -197,6 +283,7 @@ import Carbon
             // Refresh the last frame of speech even on a static page. A
             // single initial RTP frame can be missed while the encoder starts.
             let submitted = !duplicate || event.reason == .speechEnd
+            openingSurface = nil
             let accepted = !submitted || onFrame?(preview) == true
             guard !Task.isCancelled else { return }
             guard requestRevision == revision else { continue }
@@ -208,12 +295,12 @@ import Carbon
                 continue
             }
             if submitted { previous = (event.surface, frame.picture.sample) }
-            if event.reason == .speech {
+            if event.includesSpeechStart {
                 keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
                               supplement: nil, scan: ClickAlignment(frame: frame), expires: start + .seconds(5)))
             } else if event.reason == .speechEnd, let first = evidence {
                 guard first.surface == event.surface, first.source.bundle == frame.bundle,
-                      first.source.ax.windowTitle == frame.ax.windowTitle, first.expires > .now else {
+                      first.expires > .now else {
                     discardEvidence()
                     onMetric?("live.frame", anchor, "\(reason) · 窗口已改变或首帧已过期")
                     continue
@@ -253,13 +340,15 @@ import Carbon
     /// window or issue a second desktop read merely to follow up a tool call.
     func publishFeedback(_ frame: Observation) async -> Evidence? {
         guard !Task.isCancelled, let settings, worker == nil, evidence == nil,
-              let surface = foreground(), surface.matches(frame) else { return nil }
+              let surface = currentSurface(), surface.matches(frame) else { return nil }
         reset()
         let token = revision
         let start = Timeline.Anchor()
+        beginSampling()
+        defer { endSampling() }
         let result = try? await Self.prepare({ _, _, _ in frame }, surface, settings.limit, settings.quality, focusClear)
         guard !Task.isCancelled, token == revision, let (_, preview) = result,
-              foreground() == surface, (0...0.7).contains(-frame.captured.timeIntervalSinceNow),
+              currentSurface() == surface, (0...0.7).contains(-frame.captured.timeIntervalSinceNow),
               onFrame?(preview) == true, !Task.isCancelled, token == revision else { return nil }
         previous = (surface, frame.picture.sample)
         onMetric?("live.frame", start, "feedback · \(preview.width)×\(preview.height)")
@@ -271,7 +360,7 @@ import Carbon
     func takeFreshFrame(for pid: pid_t) -> Observation? {
         guard let cached else { return nil }
         discardCache()
-        guard pid == cached.surface.pid, foreground() == cached.surface, .now < cached.until,
+        guard pid == cached.surface.pid, currentSurface() == cached.surface, .now < cached.until,
               (0...0.3).contains(-cached.frame.captured.timeIntervalSinceNow) else { return nil }
         return cached.frame
     }
@@ -282,43 +371,92 @@ import Carbon
         cached = nil
     }
 
-    // No AX messaging on the input thread. Check the top normal window of the
-    // foreground app independently of DesktopCapture's display-wide bounds.
-    private static func frontSurface() -> Surface? {
-        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-              let app = NSWorkspace.shared.frontmostApplication, !AppTarget.blocked(app.bundleIdentifier ?? ""),
-              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                        kCGNullWindowID) as? [[String: Any]] else { return nil }
-        let pid = app.processIdentifier
-        for row in windows where row[kCGWindowOwnerPID as String] as? pid_t == pid {
-            guard row[kCGWindowLayer as String] as? Int == 0,
-                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-                  let id = row[kCGWindowNumber as String] as? CGWindowID,
-                  let rect = row[kCGWindowBounds as String] as? [String: Any],
-                  let bounds = CGRect(dictionaryRepresentation: rect as CFDictionary), !bounds.isEmpty,
-                  let display = DisplayGeometry.display(containingQuartzPoint: bounds.center) else { continue }
-            return Surface(pid: pid, window: id, bounds: bounds, display: display.quartzBounds)
+    enum SurfaceIssue: String, Error {
+        case permission = "缺少录屏或辅助功能权限"
+        case secure = "安全输入已开启"
+        case focus = "无法确认输入焦点安全"
+        case unavailable = "未取得前台应用或窗口列表"
+        case blocked = "前台应用不可共享"
+        case protectedUnderlay = "下层窗口不可共享"
+        case noWindow = "没有可见的普通窗口"
+        case display = "窗口不在有效显示器内"
+        case moved = "采集时窗口已改变"
+        case limited = "系统限制共享画面"
+        case blank = "画面为空白"
+        case expired = "画面已过期"
+        case capture = "采集失败"
+        case encode = "缩略图生成失败"
+    }
+
+    // Resolve the visible stacking order every time. Only this process can
+    // stand in front of the selected app. A different blocked app, an unknown
+    // owner or a private window must never be skipped to find a lower one.
+    static func selectSurface(frontPID: pid_t, frontBundle: String, ownPID: pid_t,
+                              windows: [[String: Any]], shareableApp: (pid_t) -> Bool,
+                              display: (CGPoint) -> CGRect?) -> Result<Surface, SurfaceIssue> {
+        let behindMenu = frontPID == ownPID
+        guard frontPID > 0, behindMenu || !AppTarget.blocked(frontBundle) else { return .failure(.blocked) }
+        for row in windows {
+            guard let window = DesktopCapture.normalWindow(row) else { continue }
+            guard let pid = row[kCGWindowOwnerPID as String] as? pid_t, pid > 0 else {
+                if behindMenu { return .failure(.protectedUnderlay) }
+                continue
+            }
+            if pid == ownPID { continue }
+            if behindMenu {
+                guard shareableApp(pid), (row[kCGWindowSharingState as String] as? Int) != 0
+                else { return .failure(.protectedUnderlay) }
+            } else if pid != frontPID { continue }
+            guard let screen = display(window.bounds.center), screen.contains(window.bounds.center)
+            else { return .failure(.display) }
+            return .success(Surface(pid:pid, window:window.id, bounds:window.bounds, display:screen))
         }
-        return nil
+        return .failure(.noWindow)
+    }
+
+    // No AX messaging on the input thread. Before capture, block our own
+    // secure field even if the system has not raised secure event input yet.
+    private static func frontSurface() -> Result<Surface, SurfaceIssue> {
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { return .failure(.permission) }
+        guard !IsSecureEventInputEnabled() else { return .failure(.secure) }
+        guard let app = NSWorkspace.shared.frontmostApplication else { return .failure(.unavailable) }
+        if app.processIdentifier == getpid(), let responder = NSApp?.keyWindow?.firstResponder,
+           responder is NSSecureTextField || (responder as? NSTextView)?.delegate is NSSecureTextField {
+            return .failure(.secure)
+        }
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] else {
+            return .failure(.unavailable)
+        }
+        return selectSurface(frontPID:app.processIdentifier, frontBundle:app.bundleIdentifier ?? "",
+                             ownPID:getpid(), windows:windows, shareableApp:{ pid in
+            guard let candidate = NSRunningApplication(processIdentifier:pid) else { return false }
+            return !candidate.isTerminated && !candidate.isHidden && candidate.activationPolicy == .regular &&
+                !AppTarget.blocked(candidate.bundleIdentifier ?? "")
+        }, display:{ DisplayGeometry.display(containingQuartzPoint:$0)?.quartzBounds })
     }
 
     private nonisolated static func prepare(_ capture: Capture, _ surface: Surface, _ limit: Int, _ quality: Double,
                                             _ focusClear: FocusCheck)
-        async throws -> (Observation, CGImage)? {
+        async throws -> (Observation, CGImage) {
         try Task.checkCancellation()
         let frame = try await capture(surface.pid, limit, quality)
         try Task.checkCancellation()
-        guard surface.matches(frame), !frame.ax.secure, !frame.limitedSharing, frame.hasStructure,
-              (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { return nil }
+        guard surface.matches(frame) else { throw SurfaceIssue.moved }
+        guard !frame.ax.secure else { throw SurfaceIssue.secure }
+        guard !frame.limitedSharing else { throw SurfaceIssue.limited }
+        guard frame.hasStructure else { throw SurfaceIssue.blank }
+        guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { throw SurfaceIssue.expired }
         let image = frame.picture.image
         let size = DesktopCapture.dimensions(CGRect(x: 0, y: 0, width: image.width, height: image.height),
                                              limit: min(768, max(image.width, image.height)))
         guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw SurfaceIssue.encode }
         context.interpolationQuality = .medium
         context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
-        guard let preview = context.makeImage(), await focusClear(surface.pid) else { return nil }
+        guard let preview = context.makeImage() else { throw SurfaceIssue.encode }
+        guard await focusClear(surface.pid) else { throw SurfaceIssue.focus }
         try Task.checkCancellation()
         return (frame, preview)
     }

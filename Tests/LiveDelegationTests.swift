@@ -7,7 +7,8 @@ import Foundation
         try await negotiation()
         try await cache()
         try await turns()
-        print("PASS Live capability negotiation, turn ownership, safe fallback and receipts")
+        try await dispatchGateAndAppSummary()
+        print("PASS Live capability negotiation, turn ownership, safe fallback, dispatch gate, app summary and receipts")
     }
 
     private static func negotiation() async throws {
@@ -46,11 +47,20 @@ import Foundation
                   "undeclared vision needs positive evidence")
         for mode in [denied, rejected, unknown, .liveTools, .liveJSON] {
             let config = WebRTCReservationPool.sessionConfig(guideMode: false, voiceReply: false,
-                                                            apps: ["PrivateAppFixture"], route: mode)
+                                                            apps: ["SampleVideoApp[entertainment]", "/Applications/Secret.app"],
+                                                            route: mode)
             let names = (config["tools"] as? [Event])?.compactMap { $0["name"] as? String }
             let expected = mode == .liveTools ? LiveDecision.Kind.allCases.map(\.rawValue) : []
-            try check(names == expected && !String(describing: config).contains("PrivateAppFixture"),
-                      "realtime model has no desktop tools or private inventory")
+            let serialized = String(describing: config)
+            try check(names == expected && !serialized.contains("/Applications/Secret.app"),
+                      "realtime model has no desktop tools or local filesystem paths")
+            if mode.live {
+                try check(serialized.contains("SampleVideoApp[entertainment]"),
+                          "consented live route receives compact app capability summary")
+            } else {
+                try check(!serialized.contains("SampleVideoApp"),
+                          "unconsented or audio-only route receives no app summary")
+            }
         }
     }
 
@@ -142,7 +152,7 @@ import Foundation
 
         requests.removeAll()
         let invalid: [[Event]] = [
-            [], [call("empty", "answer_user", "")], [call("bad", "operate", #"{"kind":"click"}"#)],
+            [call("empty", "answer_user", "")], [call("bad", "operate", #"{"kind":"click"}"#)],
             [call("duplicates", "delegate_task", #"{"goal":"A","goal":"B"}"#)],
             [call("escaped-duplicate", "delegate_task", #"{"goal":"A","\u0067oal":"B"}"#)],
             [call("extra", "delegate_task", #"{"goal":"整理","approve":true}"#)],
@@ -170,16 +180,27 @@ import Foundation
         start("asr")
         router.ingest(["type":"conversation.item.input_audio_transcription.failed", "item_id":"asr"])
         done("asr", [call("unheard")])
-        start("timeout", raw)
-        let deadline = ContinuousClock.now + .seconds(3)
-        while router.waiting && .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-        try check(!router.waiting, "missing response ends the current turn")
-        done("timeout", [call("late")])
         start("reset", raw)
         router.reset()
         done("reset", [call("closed")])
         try check(!requests.contains { $0.decision.kind == .delegate || $0.decision.kind == .steer },
                   "no desktop action for invalid, ambiguous, incomplete, untranscribed, stale or late responses")
+
+        // Valid transcripts with empty output, missing delegate args, or timeout recover once via intent review.
+        requests.removeAll()
+        start("empty-output", raw)
+        done("empty-output", [])
+        start("missing-delegate-args", raw)
+        done("missing-delegate-args", [call("missing-args", "delegate_task", "")])
+        start("timeout", raw)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while router.waiting && .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        try check(!router.waiting, "missing response ends the current turn")
+        done("timeout", [call("late")])
+        try check(requests.count == 3 && requests.allSatisfy {
+            $0.decision.kind == .delegate && $0.decision.needsIntentReview && $0.decision.text == raw &&
+            $0.hint.contains("独立判断真实目的")
+        }, "recoverable timeout or missing delegate arguments hand full transcript to planner for intent review")
     }
 
     private static func receipts(_ request: LiveRequest) throws {
@@ -198,5 +219,50 @@ import Foundation
                       record["needs_user_decision"] as? Bool == (state == .question) && !output.contains("fixture-value"),
                       "receipt preserves task identity, terminal state and redaction")
         }
+    }
+
+    private static func dispatchGateAndAppSummary() async throws {
+        let gate = LiveDispatchGate()
+        let openWaited = try await gate.wait()
+        try check(!gate.isPaused && !openWaited, "open gate does not suspend")
+        try check(gate.pause() && gate.isPaused && !gate.pause(), "pause transitions once and records revision")
+        let waiter = Task { try await gate.wait() }
+        try await Task.sleep(for: .milliseconds(15))
+        gate.resume()
+        let suspended = try await waiter.value
+        try check(suspended && !gate.isPaused, "resume unblocks paused dispatch gate cleanly")
+
+        let cancelGate = LiveDispatchGate()
+        _ = cancelGate.pause()
+        let cancelling = Task {
+            do {
+                _ = try await cancelGate.wait()
+                return false
+            } catch is CancellationError {
+                return true
+            }
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        cancelGate.cancel()
+        cancelGate.resume()
+        let didCancel = try await cancelling.value
+        try check(didCancel, "cancel throws CancellationError and cannot be resumed")
+
+        let browser = AppTarget(id: "com.demo.browser", name: "DemoBrowser",
+                                path: URL(fileURLWithPath: "/Applications/DemoBrowser.app"), defaultBrowser: true)
+        let video = AppTarget(id: "com.demo.video", name: "影视盒子",
+                              path: URL(fileURLWithPath: "/Applications/VideoBox.app"),
+                              capabilities: AppCapabilities(info: ["LSApplicationCategoryType": "public.app-category.entertainment"]))
+        let sys = AppTarget(id: "com.demo.sys", name: "系统计算器",
+                            path: URL(fileURLWithPath: "/System/Applications/Calc.app"))
+        let inventory = AppInventory([sys, video, browser], running: ["com.demo.video"])
+        try check(inventory.compactSummaryLines.first == "DemoBrowser[default-browser]" &&
+                  inventory.compactSummaryLines.contains("影视盒子[entertainment]") &&
+                  inventory.compactSummaryLines.joined(separator: "、").count <= 760,
+                  "AppInventory.compactSummaryLines prioritizes default handlers, running apps and stays bounded")
+        let withApps = LiveDecision.directive(guide: false, json: false, appSummary: inventory.compactSummaryLines.joined(separator: "、"))
+        let withoutApps = LiveDecision.directive(guide: false, json: false)
+        try check(withApps.contains("DemoBrowser[default-browser]") && !withoutApps.contains("本机已安装应用能力摘要"),
+                  "LiveDecision.directive includes app capability summary only when provided")
     }
 }

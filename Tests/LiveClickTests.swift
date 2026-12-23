@@ -5,9 +5,33 @@ import Foundation
 
     static func run() async throws {
         try schema()
+        try localMotion()
         try await flow()
         try await stopHistory()
         print("PASS Live click proposals, step feedback, stale responses, cancellation and fallback")
+    }
+
+    private static func localMotion() throws {
+        let empty = [UInt8](repeating: 0, count: 88 * 48)
+        var icon = empty
+        for y in 16..<32 {
+            for x in 40..<48 { icon[y * 88 + x] = 255 }
+        }
+        var movingNeighbor = icon
+        var emptyNeighbor = empty
+        for y in 0..<48 {
+            for x in 0..<26 {
+                movingNeighbor[y * 88 + x] = 255
+                emptyNeighbor[y * 88 + x] = 255
+            }
+        }
+        try check(!Picture.samePatch(icon,movingNeighbor,strict:false) &&
+                  LiveClickReview.stablePoint(icon,movingNeighbor),
+                  "a moving preview next to an unchanged icon does not force a second model request")
+        try check(!LiveClickReview.stablePoint(icon,emptyNeighbor) &&
+                  !LiveClickReview.stablePoint(empty,empty) &&
+                  !LiveClickReview.stablePoint([],icon),
+                  "motion cannot conceal an erased target or an invalid capture")
     }
 
     private static func stopHistory() async throws {
@@ -160,7 +184,15 @@ import Foundation
             router.ingest(["type":"response.function_call_arguments.delta","response_id":id,
                            "call_id":"c-"+id,"delta":i == 0 ? tap : #"{"goal":"打开记录"}"#])
             end(id,kind,"")
-            try check(requests.last?.decision.kind == .ask, "a delta cannot authorize a task")
+            if i == 0 {
+                try check(requests.last?.decision.kind == .ask, "a delta cannot authorize a click")
+            } else {
+                try check(requests.last?.decision.kind == .delegate &&
+                          requests.last?.decision.needsIntentReview == true &&
+                          requests.last?.decision.text == raw &&
+                          requests.last?.decision.text != "打开记录",
+                          "missing final delegate arguments discard delta text and recover via raw transcript intent review")
+            }
         }
         speech("u-conflict")
         created("conflict")

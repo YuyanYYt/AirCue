@@ -15,6 +15,7 @@ actor WebRTCReservationPool {
         let guideMode: Bool
         let voiceReply: Bool
         let screenAllowed: Bool
+        let hasApps: Bool
     }
 
     struct Ready: Sendable {
@@ -53,8 +54,16 @@ actor WebRTCReservationPool {
 
     static func sessionConfig(guideMode: Bool, voiceReply: Bool, apps: [String],
                               route: WebRTCRoute = .sharingOff) -> [String: Any] {
-        // The realtime model never gets the local app inventory or direct input tools.
-        let instructions = route.live ? LiveDecision.directive(guide: guideMode, json: route == .liveJSON)
+        // Share only a compact capability summary with Live (zero private paths or direct input APIs).
+        let safeApps = apps.compactMap { raw -> String? in
+            let item = raw.trimmed
+            guard (1...80).contains(item.count), item == item.redacted,
+                  !item.contains("/"), !item.contains("\\"),
+                  item.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
+            return item
+        }
+        let summary = safeApps.isEmpty ? "" : String(safeApps.joined(separator: "、").prefix(800))
+        let instructions = route.live ? LiveDecision.directive(guide: guideMode, json: route == .liveJSON, appSummary: summary)
             : "你是全双工语音指令接收通道。仅回复「好」，不展开说明。"
         return [
             "modalities": voiceReply ? ["text", "audio"] : ["text"],
@@ -124,7 +133,8 @@ actor WebRTCReservationPool {
                  guideMode: Bool, voiceReply: Bool, apps: [String], screenAllowed: Bool = false,
                  onPersist: (@Sendable (String, String, String) -> Void)? = nil) async {
         let sig = Signature(endpoint: endpoint, model: model, realtimeURLOverride: realtimeURLOverride,
-                            guideMode: guideMode, voiceReply: voiceReply, screenAllowed: screenAllowed)
+                            guideMode: guideMode, voiceReply: voiceReply, screenAllowed: screenAllowed,
+                            hasApps: !apps.isEmpty)
         if let existing = reserved, existing.signature == sig,
            existing.ready.peer.isHealthy, Date().timeIntervalSince(existing.createdAt) < Self.ttlSeconds - 6 {
             return
@@ -157,9 +167,10 @@ actor WebRTCReservationPool {
     }
 
     func claim(endpoint: String, model: String, realtimeURLOverride: String? = nil,
-               guideMode: Bool, voiceReply: Bool, screenAllowed: Bool = false) -> Ready? {
+               guideMode: Bool, voiceReply: Bool, screenAllowed: Bool = false, hasApps: Bool = false) -> Ready? {
         let sig = Signature(endpoint: endpoint, model: model, realtimeURLOverride: realtimeURLOverride,
-                            guideMode: guideMode, voiceReply: voiceReply, screenAllowed: screenAllowed)
+                            guideMode: guideMode, voiceReply: voiceReply, screenAllowed: screenAllowed,
+                            hasApps: hasApps)
         guard let entry = reserved else { return nil }
         reserved = nil
         if entry.signature == sig && entry.ready.peer.isHealthy && Date().timeIntervalSince(entry.createdAt) < Self.ttlSeconds {
@@ -208,6 +219,7 @@ final class SkydiveRealtimeCoordinator {
     private let liveRouter = LiveTurnRouter()
     let liveReceipts = LiveToolReceipts()
     private var awaitingReceipt = [UUID: LiveRequest]()
+    private var pendingFollowUp: UUID?
     private var generation = UUID()
     private(set) var route: WebRTCRoute?
     private var capturePaused = false
@@ -215,6 +227,8 @@ final class SkydiveRealtimeCoordinator {
     var onRoute: ((WebRTCRoute?) -> Void)?
     var onLiveSpeech: (() -> Void)?
     var onLiveSpeechEnd: (() -> Void)?
+    var onLivePrepare: (() -> Void)?
+    var onLiveSettled: (() -> Void)?
     var onLiveStop: (() -> Void)?
     var onLiveRequest: ((LiveRequest) -> Void)?
     private var eventLoopTask: Task<Void, Never>?
@@ -340,6 +354,7 @@ final class SkydiveRealtimeCoordinator {
         liveReceipts.reset()
         liveRouter.reset()
         awaitingReceipt.removeAll()
+        pendingFollowUp = nil
         onRoute?(nil)
         responseInFlight = false
         activeAssistantSubtitle = ""
@@ -462,7 +477,12 @@ final class SkydiveRealtimeCoordinator {
         let apiKey = Endpoint.isLocal(endpoint)
             ? ((try? Vault.speechKey(for: endpoint)) ?? "")
             : (try Vault.speechKey(for: endpoint))
-        let appNames = catalog.names
+        let runningIDs = Set(
+            NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy == .regular && !$0.isTerminated }
+                .compactMap(\.bundleIdentifier)
+        )
+        let appNames = AppInventory(catalog.all, running: runningIDs).compactSummaryLines
         // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
         let voiceReply = false
         currentGuideMode = guideMode
@@ -482,7 +502,8 @@ final class SkydiveRealtimeCoordinator {
         let ready: WebRTCReservationPool.Ready
         if let claimed = await reservations.claim(endpoint: endpoint, model: model, realtimeURLOverride: overrideURL,
                                                   guideMode: guideMode, voiceReply: voiceReply,
-                                                  screenAllowed: validated.allowsWebRTCScreen) {
+                                                  screenAllowed: validated.allowsWebRTCScreen,
+                                                  hasApps: !appNames.isEmpty) {
             ready = claimed
             try? store?.clearRTCReservation()
             onMetric?("webrtc.reserved_hit", connectAnchor, "Used the reserved WebRTC answer.")
@@ -603,6 +624,7 @@ final class SkydiveRealtimeCoordinator {
         capturePaused = paused
         peer?.capturer.setPaused(paused)
         if paused { updateVideoTransmission(false) }
+        else { flushJobSummariesIfIdle() }
     }
 
     private func wireLiveRouter() {
@@ -610,9 +632,17 @@ final class SkydiveRealtimeCoordinator {
         liveRouter.onHeard = { [weak self] in self?.onHeard?($0) }
         liveRouter.onSpeech = { [weak self] in self?.onLiveSpeech?() }
         liveRouter.onSpeechEnd = { [weak self] in self?.onLiveSpeechEnd?() }
+        liveRouter.onPrepare = { [weak self] in self?.onLivePrepare?() }
+        liveRouter.onSettled = { [weak self] in
+            self?.flushJobSummariesIfIdle()
+            self?.onLiveSettled?()
+        }
         liveRouter.onStop = { [weak self] in self?.onLiveStop?() }
         liveRouter.onCancelResponse = { [weak self] in self?.peer?.sendCancelBestEffort() }
-        liveRouter.onMissingSpeech = { [weak self] in self?.onModelSubtitle?($0) }
+        liveRouter.onMissingSpeech = { [weak self] in
+            self?.onModelSubtitle?($0)
+            self?.flushJobSummariesIfIdle()
+        }
         liveRouter.onMetric = { [weak self] in self?.onMetric?($0, $1, $2) }
         liveRouter.onRequest = { [weak self] request in
             guard let self, self.isConnected, self.route?.live == true else { return }
@@ -651,22 +681,56 @@ final class SkydiveRealtimeCoordinator {
               await peer.sentVideo(after: baseline), self.peer === peer, canContinue(request)
         else { return nil }
         onMetric?("live.frame.sent", start, "回看帧已编码并发出")
+        // The router resumes a continuation before its new call ID is claimed.
+        // Keep the conversation reserved across that actor handoff as well.
+        pendingFollowUp = request.id
+        defer {
+            if pendingFollowUp == request.id {
+                pendingFollowUp = nil
+                flushJobSummariesIfIdle()
+            }
+        }
         let next = await liveRouter.next(after: request) {
             // next() has claimed the follow-up; a new voice turn changes the epoch.
-            try liveReceipts.send(item, for:request, status:"observed",
-                                  current:liveRouter.epoch == request.epoch, via:peer.sendEvent)
             awaitingReceipt[request.id] = nil
+            guard try liveReceipts.send(item, for:request, status:"observed",
+                                        current:liveRouter.epoch == request.epoch, via:peer.sendEvent)
+            else { throw CancellationError() }
             try peer.sendEvent(["type":"response.create"])
         }
         guard let next, !Task.isCancelled, self.peer === peer, liveRouter.isCurrent(next) else { return nil }
         awaitingReceipt[request.id] = next
+        // A click review may hand this already-running job to the planner.
+        // Only the new delegate call gets an acceptance, never the observed click.
+        if next.decision.kind == .delegate { acceptQueued(next) }
         return next
     }
 
-    func complete(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
+    /// Called synchronously after the executor has actually enqueued the task.
+    /// Consume the call ID first, including on a transport failure; never retry it.
+    func acceptQueued(_ request: LiveRequest) {
         guard let peer, isConnected, route?.live == true,
               let latest = awaitingReceipt[request.id],
-              let item = latest.receipt(state: state, outcome: outcome, steps: steps) else { return }
+              latest.epoch == request.epoch, latest.callID == request.callID, latest.canAcceptJob else { return }
+        awaitingReceipt[request.id] = nil
+        try? liveReceipts.accept(latest, current: liveRouter.isCurrent(latest), via: peer.sendEvent)
+    }
+
+    private func flushJobSummariesIfIdle() {
+        guard let peer, isConnected, route?.live == true, !capturePaused else { return }
+        let idle = !liveRouter.waiting && pendingFollowUp == nil &&
+            !awaitingReceipt.values.contains(where: { $0.epoch == liveRouter.epoch })
+        liveReceipts.flushJobSummaries(ifIdle: idle, turn: liveRouter.epoch, via: peer.sendEvent)
+    }
+
+    func complete(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
+        guard let peer, isConnected, route?.live == true else { return }
+        defer { flushJobSummariesIfIdle() }
+        guard let latest = awaitingReceipt[request.id] else {
+            liveReceipts.stageResult(request, state: state, outcome: outcome, steps: steps)
+            return
+        }
+        guard let item = latest.receipt(state: state, outcome: outcome, steps: steps) else { return }
         awaitingReceipt[request.id] = nil
         do {
             // Append context only. No response.create, extra inference or
@@ -858,6 +922,7 @@ final class SkydiveRealtimeCoordinator {
             liveReceipts.receive(event, turn:liveRouter.epoch)
             if type != "error" {
                 liveRouter.ingest(event)
+                flushJobSummariesIfIdle()
                 return
             }
         }
