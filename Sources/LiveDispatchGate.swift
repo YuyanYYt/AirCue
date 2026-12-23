@@ -35,6 +35,20 @@ final class LiveDispatchGate: @unchecked Sendable {
         }
     }
 
+    static func hold(milliseconds: Int) async throws {
+        guard let gate = current else {
+            try await Task.sleep(for: .milliseconds(milliseconds))
+            return
+        }
+        let generation = gate.generation
+        let until = ContinuousClock.now + .milliseconds(milliseconds)
+        repeat {
+            try checkDrag(since: generation)
+            try await Task.sleep(until: min(until, ContinuousClock.now + .milliseconds(12)), clock: .continuous)
+        } while ContinuousClock.now < until
+        try checkDrag(since: generation)
+    }
+
     @discardableResult
     func pause() -> Bool {
         lock.withLock {

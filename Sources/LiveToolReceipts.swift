@@ -70,11 +70,26 @@ import Foundation
         guard !jobs.contains(where: { $0.id == request.id }), let packet = request.acceptance() else { return }
         guard try send(packet, for: request, status: "accepted", current: current, job: request.id,
                        via: transmit) else { return }
+        register(request, confirmed: false)
+    }
+
+    /// A direct tool can already have sent "observed" when follow-up expires.
+    /// Give the continuing planner its own result slot without claiming the
+    /// consumed tool a second time. Never synthesize speech or response.create.
+    func registerTakeover(_ request: LiveRequest) {
+        guard request.callID == nil, request.decision.kind == .delegate,
+              !jobs.contains(where: { $0.id == request.id }) else { return }
+        register(request, confirmed: true)
+        report?("live.job.takeover", .init(), "转交执行器，最终结果将单独同步", tags(request))
+    }
+
+    private func register(_ request: LiveRequest, confirmed: Bool) {
         if jobs.count >= 64 {
             let oldest = jobs.removeFirst()
             report?("live.job.skipped", .init(), "超过待同步任务上限，结果仅保留在本机", oldest.tags)
         }
-        jobs.append(Job(id: request.id, epoch: request.epoch, callID: request.callID, tags: tags(request)))
+        jobs.append(Job(id: request.id, epoch: request.epoch, callID: request.callID,
+                        tags: tags(request), confirmed: confirmed))
     }
 
     func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
@@ -203,7 +218,14 @@ import Foundation
             let call = error["call_id"] as? String
             let reason = Self.reason(message, code: error["code"] as? String)
             let exact = pending.firstIndex { $0.event == eventID }
-            let byCall = pending.filter { $0.call == call || ($0.call.count > 3 && raw.contains($0.call)) }
+            // Some providers report only the ID inside a human-readable
+            // message. Never let a prefix or a foreign event delete a job.
+            let tokens = Set(raw.split(whereSeparator: { !$0.isLetter && !$0.isNumber && !"-_.".contains($0) }).map(String.init))
+            func mentions(_ id: String) -> Bool {
+                if let call { return call == id }
+                return id.count > 3 && tokens.contains(id)
+            }
+            let byCall = eventID == nil ? pending.filter { mentions($0.call) } : []
             let matched = exact ?? (byCall.count == 1 ? pending.firstIndex { $0.event == byCall[0].event } : nil)
             let entry = matched.map { pending.remove(at: $0) }
             if let entry { settle(entry, accepted: false) }
@@ -217,7 +239,7 @@ import Foundation
             }
             report?(entry == nil ? "live.error" : "live.receipt.rejected", entry?.sent ?? .init(),
                     entry == nil ? "实时服务返回错误" : "服务端拒绝了工具回执", fields)
-            let matchesConsumed = entry != nil || consumed.contains(where: { $0 == call || ($0.count > 3 && raw.contains($0)) })
+            let matchesConsumed = entry != nil || (eventID == nil && consumed.contains(where: mentions))
             return (reason == "unknown_function_id" || reason == "cancel") && matchesConsumed
         default: return false
         }

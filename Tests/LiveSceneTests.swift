@@ -236,6 +236,7 @@ import AppKit
                   visibility.enumerated().allSatisfy { $0.element == $0.offset.isMultiple(of:2) },
                   "sampling is balanced across supersession, failure and cancellation")
         try await clickEvidence(prefs)
+        try await operationEvidence(prefs)
         try await shortSpeech(prefs)
         try await recoverSpeechFrame(prefs)
         try await feedback(prefs)
@@ -521,5 +522,97 @@ import AppKit
         sampler.onFrame = { _ in false }
         let rejected = await sampler.publishFeedback(scene.read())
         try check(rejected == nil, "failed feedback delivery cannot authorize a continuation")
+    }
+
+    private static func operationEvidence(_ prefs: Preferences) async throws {
+        let scene = try Scene()
+        let sampler = LiveSceneSampler(capture: { _, _, _ in await scene.read() }, foreground: { scene.current },
+                                       focusClear: { _ in await scene.checkFocus() },
+                                       receivesPoint: { _, _ in scene.unobscured })
+        sampler.start(prefs: prefs)
+        defer { sampler.stop() }
+        var events = 0
+        sampler.onFrame = { _ in return true }
+        sampler.onMetric = { _, _, _ in events += 1 }
+        func sample(_ reason: LiveSceneSampler.Reason) async throws {
+            let before = events
+            sampler.request(reason)
+            try await waitFor("await operation evidence") { events > before }
+        }
+
+        // 1. Scroll tolerates title badge update & localized video motion, rejects obscured/outside window
+        try await sample(.speech)
+        try await sample(.speechEnd)
+        guard let scrollEv = sampler.takeEvidence() else { throw Failure.failed("missing scroll evidence") }
+        scene.title = "进度 75%"
+        scene.image = try Scene.picture(1536, background: true)
+        let scrollFrame = await scene.read()
+        let scrollAct = Action(kind: .scroll, x: 500, y: 500, dy: -300)
+        try check(scrollEv.operationRejection(scrollAct, in: scrollFrame) == nil,
+                  "scroll survives minor title badge and background video updates")
+        let outsideScroll = Action(kind: .scroll, x: 500, y: 10, dy: -300)
+        try check(scrollEv.operationRejection(outsideScroll, in: scrollFrame) == "outside_window",
+                  "scroll outside window is rejected")
+
+        let okScroll = LiveRequest(epoch: 1, utterance: "往下滑",
+                                   decision: .init(kind: .perform, text: "往下滑", operation: scrollAct),
+                                   callID: "s1", anchor: .init())
+        let scrollProposal = LiveTapProposal(request: okScroll, source: scrollEv)
+        let prevScroll = LiveTapRecord(in: scrollFrame, at: UnitPoint(500, 500).global(in: scrollFrame.bounds), action: scrollAct)
+        try check(scrollProposal.evaluate(in: scrollFrame, after: prevScroll).action == scrollAct,
+                  "multi-step scroll is not blocked as a repeat")
+
+        // 2. Drag checks BOTH source and supplement (speechEnd) patches
+        scene.image = try Scene.picture(1536)
+        try await sample(.speech)
+        scene.image = try Scene.picture(1536, reversed: true)
+        try await sample(.speechEnd)
+        guard let dragEv = sampler.takeEvidence() else { throw Failure.failed("missing drag evidence") }
+        scene.image = try Scene.picture(1536)
+        let dragCheckFrame = await scene.read()
+        let dragAct = Action(kind: .drag, from: UnitPoint(300, 500), to: UnitPoint(700, 500), duration_ms: 250)
+        try check(dragEv.operationRejection(dragAct, in: dragCheckFrame) == "drag_target_changed",
+                  "drag checks speech-end supplement frame so changed target cannot drag")
+
+        // 3. Text requires editable focusedRole and rejects protected/non-editable focus
+        let focusBox = CGRect(x: -1000, y: 200, width: 300, height: 36)
+        func frameWithFocus(_ role: String, _ rect: CGRect?, items: [AXItem] = [], secure: Bool = false) -> Observation {
+            let ax = AXContext(windowTitle: "Editor", windowFrame: scene.surface.bounds, items: items,
+                               focusedRole: role, secure: secure, focusedFrame: rect)
+            return Observation(pid: scene.surface.pid, bundle: "test.scene", name: "", windowID: scene.surface.window,
+                               bounds: scene.surface.display, ax: ax, picture: scene.image, captured: Date(),
+                               limitedSharing: false, isDesktop: true, windowBounds: scene.surface.bounds)
+        }
+        scene.title = "Editor"
+        try await sample(.speech)
+        guard let textEv = sampler.takeEvidence() else { throw Failure.failed("missing text evidence") }
+        let noRoleFrame = frameWithFocus("", focusBox)
+        let buttonRoleFrame = frameWithFocus("AXButton", focusBox)
+        let protectedItem = AXItem.protectedInput(at: focusBox.center)
+        let protectedFrame = frameWithFocus("AXTextField", focusBox, items: [protectedItem])
+        let textAct = Action(kind: .text, text: "hello")
+        try check(textEv.operationRejection(textAct, in: noRoleFrame) == "focus_changed" &&
+                  textEv.operationRejection(textAct, in: buttonRoleFrame) == "focus_changed" &&
+                  textEv.operationRejection(textAct, in: protectedFrame) == "protected_control",
+                  "text rejects non-editable roles and protected inputs")
+        let keyFrame = frameWithFocus("", nil)
+        try check(textEv.operationRejection(Action(kind: .key, keys: ["DOWN"]), in: keyFrame) == nil,
+                  "nav key allowed when focused role/frame unchanged")
+
+        // 4. Kind-aware repeat protection in LiveTapProposal: allows multi-step scroll & nav key, blocks duplicate text
+        let navKey = Action(kind: .key, keys: ["DOWN"])
+        let okKey = LiveRequest(epoch: 1, utterance: "下一项",
+                                decision: .init(kind: .perform, text: "下一项", operation: navKey),
+                                callID: "k1", anchor: .init())
+        let prevKey = LiveTapRecord(in: keyFrame, at: .zero, action: navKey)
+        try check(LiveTapProposal(request: okKey, source: textEv).evaluate(in: keyFrame, after: prevKey).action == navKey,
+                  "multi-step navigation key is not blocked as a repeat")
+        let returnKey = Action(kind: .key, keys: ["RETURN"])
+        let dupReturn = LiveRequest(epoch: 1, utterance: "提交",
+                                    decision: .init(kind: .perform, text: "提交", operation: returnKey),
+                                    callID: "k2", anchor: .init())
+        let prevReturn = LiveTapRecord(in: keyFrame, at: .zero, action: returnKey)
+        try check(LiveTapProposal(request: dupReturn, source: textEv).evaluate(in: keyFrame, after: prevReturn).reason == "repeat",
+                  "consecutive RETURN key is blocked as a repeat")
     }
 }

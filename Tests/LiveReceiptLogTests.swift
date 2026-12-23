@@ -50,6 +50,11 @@ import Foundation
         let handledByCall = tracker.receive(["type":"error", "error":["message":"Unknown function id private-call-3"]], turn:3)
         try check(handledByCall && lines.last?.1["match"] == "call", "correlate providers that report a call but no event ID")
         _ = try send(request(4), current:true)
+        let unrelated = tracker.receive(["type":"error", "error":["message":"Unknown function id private-call-40"]], turn:5)
+        try check(!unrelated && lines.last?.1["match"] == "none", "call prefix may not release another job")
+        let stale = tracker.receive(["type":"error", "error":["event_id":"absent","call_id":"private-call-4",
+                                     "message":"Unknown function ID"]], turn:5)
+        try check(!stale && lines.last?.1["match"] == "none", "unmatched event ID beats a matching call")
         let handledUnmatched = tracker.receive(["type":"error", "error":["message":"private error", "code":"password=secret"]], turn:5)
         try check(!handledUnmatched && lines.last?.0 == "live.error" && lines.last?.1["match"] == "none",
                   "unmatched errors cannot reject an unrelated pending call and remain surfaced")
@@ -59,6 +64,16 @@ import Foundation
         let events = String(describing:lines)
         try check(!events.contains("private") && !events.contains("secret") && !events.contains(id1),
                   "no provider IDs, prompt, raw errors or tool arguments in diagnostics")
+        let takeover = request(7).delegated(goal:"已交给执行器",keepCall:false)
+        var forwarded = [Event]()
+        tracker.registerTakeover(takeover)
+        tracker.registerTakeover(takeover)
+        tracker.stageResult(takeover,state:.completed,outcome:"done",steps:3)
+        tracker.flushJobSummaries(ifIdle:false,turn:8) { forwarded.append($0) }
+        try check(forwarded.isEmpty, "no background sync during an interruption")
+        for _ in 0..<2 { tracker.flushJobSummaries(ifIdle:true,turn:8) { forwarded.append($0) } }
+        try check(forwarded.count == 1 && (forwarded.first?["item"] as? Event)?["role"] as? String == "assistant",
+                  "expired direct call gets one independent final result, never a second tool reply")
         print("PASS Live receipt acknowledgement, rejection, interruption, disconnect and redaction")
     }
 

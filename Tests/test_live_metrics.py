@@ -45,6 +45,24 @@ class CorrelationTests(unittest.TestCase):
         self.assertEqual(result["milliseconds"]["speech_end_event_to_first_input_end_legacy"]["p50"], 80)
         self.assertNotIn("speech_end_event_to_first_input_end", result["milliseconds"])
 
+    def test_legacy_prior_route_survives_intermediate_stages_and_tracks_close_media_inputs(self):
+        result = summarize([
+            row("live.route", 80, 95, voice=None, turn=None),
+            row("live.frame", 96, 100, voice="a", turn=None),
+            row("live.dialog", 10, 120, voice="a", turn=None),
+            row("live.begin", 10, 130, voice="a", turn=None, run="r-close"),
+            row("input.close", 140, 160, voice="a", turn=None, run="r-close"),
+            row("task.end", 10, 170, voice="a", turn=None, run="r-close"),
+            row("live.begin", 200, 220, voice="a", turn=2, run="r-media"),
+            row("input.media", 230, 250, voice="a", turn=2, run="r-media"),
+            row("task.end", 200, 260, voice="a", turn=2, run="r-media"),
+        ])
+        self.assertEqual(result["events"]["inferred_route"], 1)
+        self.assertEqual(result["events"]["live.frame"], 1)
+        self.assertEqual(result["events"]["input.close"], 1)
+        self.assertEqual(result["events"]["input.media"], 1)
+        self.assertNotIn("ended_without_recorded_input", result["events"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -479,9 +479,14 @@ impl Action {
             }
             Wait { ms } => *ms <= 10000,
             Done { summary, completion, evidence, remaining } => {
+                for s in [evidence.as_mut(), remaining.as_mut()].into_iter().flatten() {
+                    if s.trim().is_empty() {
+                        *s = String::new();
+                    }
+                }
                 clean(summary, 4096) && !secret(summary)
                     && matches!(completion.as_deref(), None | Some("verified" | "progress" | "replan" | "unverified"))
-                    && [evidence, remaining].into_iter().flatten()
+                    && [evidence.as_deref(), remaining.as_deref()].into_iter().flatten()
                         .all(|s| s.is_empty() || (clean(s, 600) && !secret(s)))
             }
             Ask { question, .. } => clean(question, 500) && !secret(question),
@@ -852,6 +857,8 @@ struct CompatibleCall {
     evidence: Option<String>,
     remaining: Option<String>,
     question: Option<String>,
+    #[serde(default)]
+    decision_required: Option<bool>,
     reason: Option<String>,
     thought: Option<String>,
     explanation: Option<String>,
@@ -992,6 +999,12 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             if kind != "done" { return None; }
             obj[name] = json!(value);
         }
+    }
+    if let Some(decision_required) = c.decision_required {
+        if kind != "ask" {
+            return None;
+        }
+        obj["decision_required"] = json!(decision_required);
     }
     if let Some(btn) = implied_button {
         obj["button"] = json!(btn);
@@ -1315,9 +1328,14 @@ mod tests {
         assert!(valid(r#"{"kind":"done","summary":"Legacy"}"#));
         assert!(valid(r#"{"kind":"done","summary":"Complete","completion":"verified","evidence":"Visible","remaining":""}"#));
         assert!(valid(r#"{"kind":"done","summary":"Check again","evidence":"","remaining":null}"#));
+        assert!(valid(r#"{"kind":"done","summary":"Trimmed","completion":"verified","evidence":"Visible","remaining":"   "}"#));
         assert!(!valid(r#"{"kind":"done","summary":"x","remaining":42}"#));
         assert!(!valid(r#"{"kind":"done","summary":"","remaining":""}"#));
         assert!(valid(r#"{"kind":"ask","question":"Which folder?","decision_required":true}"#));
+        assert!(valid(r#"{"kind":"ask","text":"Which folder?","decision_required":true}"#));
+        assert_eq!(validated(br#"{"kind":"ask","text":"Which folder?","decision_required":true}"#)["action"]["decision_required"], true);
+        assert!(valid(r#"{"kind":"click","x":10,"y":20,"decision_required":null}"#));
+        assert!(!valid(r#"{"kind":"click","x":10,"y":20,"decision_required":true}"#));
         assert!(!valid(r#"{"kind":"ask","question":"Which folder?","decision_required":"false"}"#));
         assert!(!valid(r#"{"kind":"done","summary":"x","completion":"unknown"}"#));
         assert!(!valid(r#"{"kind":"click","x":1,"y":1,"evidence":"anything"}"#));

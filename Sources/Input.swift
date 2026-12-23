@@ -342,10 +342,26 @@ final class HeldInputState: @unchecked Sendable {
         lock.withLock { !heldKeys.isEmpty || !heldModifiers.isEmpty || !heldButtons.isEmpty }
     }
 
-    func recordMouseDown(_ button: CGMouseButton, at location: CGPoint) {
+    private var presses = [UInt32: UUID]()
+    @discardableResult
+    func recordMouseDown(_ button: CGMouseButton, at location: CGPoint) -> UUID {
         lock.withLock {
             heldButtons.removeAll { $0.button == button }
             heldButtons.append((button, location))
+            let identity = UUID()
+            presses[button.rawValue] = identity
+            return identity
+        }
+    }
+
+    /// Interruption may have released this press and started another one.
+    /// An older gesture must not release the new owner's button.
+    func takePress(_ button: CGMouseButton, owner: UUID) -> Bool {
+        lock.withLock {
+            guard presses[button.rawValue] == owner else { return false }
+            presses[button.rawValue] = nil
+            heldButtons.removeAll { $0.button == button }
+            return true
         }
     }
 
@@ -359,6 +375,7 @@ final class HeldInputState: @unchecked Sendable {
 
     func recordMouseUp(_ button: CGMouseButton) {
         lock.withLock {
+            presses[button.rawValue] = nil
             heldButtons.removeAll { $0.button == button }
         }
     }
@@ -398,6 +415,7 @@ final class HeldInputState: @unchecked Sendable {
             let k = heldKeys
             let m = heldModifiers
             heldButtons.removeAll()
+            presses.removeAll()
             heldKeys.removeAll()
             heldModifiers.removeAll()
             return (b, k, m)
@@ -786,6 +804,11 @@ struct InputExecutor {
         }
 
         let activeButton = heldState.primaryHeldButton
+        let generation = LiveDispatchGate.current?.generation
+        func checkMotion() throws {
+            if activeButton != nil { try LiveDispatchGate.checkDrag(since: generation) }
+            else { try LiveDispatchGate.checkCommit() }
+        }
         let moveType: CGEventType
         let moveBtn: CGMouseButton
         let moveBtnNum: UInt8
@@ -801,6 +824,7 @@ struct InputExecutor {
                 try await onGlide(start, target, durationMs) { p in
                     if let frame { try DesktopCapture.ensure(frame, point: p) }
                     if !isolated || activeButton != nil {
+                        try checkMotion()
                         let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
                         try post(ev, payload: payload)
                     }
@@ -817,6 +841,7 @@ struct InputExecutor {
                     let p = route.point(at: Double(i) / Double(steps))
                     if let frame { try DesktopCapture.ensure(frame, point: p) }
                     if !isolated || activeButton != nil {
+                        try checkMotion()
                         let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
                         try post(ev, payload: payload)
                     }
@@ -828,6 +853,7 @@ struct InputExecutor {
         } else {
             if let frame { try DesktopCapture.ensure(frame, point: target) }
             if !isolated || activeButton != nil {
+                try checkMotion()
                 let (ev, payload) = mouseEvent(moveType, target, button: moveBtn, buttonNumber: moveBtnNum)
                 try post(ev, payload: payload)
             }
@@ -980,6 +1006,7 @@ struct InputExecutor {
             let target = try resolveMoveTarget(a, in: frame.bounds, currentCursor: origin)
             try await performMove(from: origin, to: target, speed: a.speed, bounds: frame.bounds, frame: frame, moveIndicator: moveIndicator, onGlide: onGlide)
             if !frame.limitedSharing, a.relative != true {
+                try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
                 let saved = CGEvent(source: nil)?.location
                 if shouldSyncHardwareCursor {
                     _ = CGWarpMouseCursorPosition(target)
@@ -1067,6 +1094,7 @@ struct InputExecutor {
             let spec = Self.mouseTypes(for: buttonName)
             try await preflight(frame, at: clickPoint)
             clickTiming?.mark(.beforeMove)
+            try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
             // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
             // (which updates hardware cursor sprite WITHOUT posting `.mouseMoved`/`mouseleave`, preserving open popovers
@@ -1087,21 +1115,20 @@ struct InputExecutor {
                 else { try ready(frame, at: clickPoint) }
                 let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
-                try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
+                try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
                 try post(downEv, payload: downPayload)
                 clickTiming?.mark(.beforeDown)
-                heldState.recordMouseDown(spec.button, at: clickPoint)
+                let press = heldState.recordMouseDown(spec.button, at: clickPoint)
                 var released = false
                 defer {
-                    if !released {
+                    if !released, heldState.takePress(spec.button, owner:press) {
                         _ = try? post(upEv, payload: upPayload)
-                        heldState.recordMouseUp(spec.button)
                     }
                 }
                 // Natural human button-down dwell (~58ms) prevents fast-bounce double toggles in Electron/React UIs.
-                try? await Task.sleep(for: .milliseconds(58))
+                try await Task.sleep(for: .milliseconds(58))
+                guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
                 try post(upEv, payload: upPayload)
-                heldState.recordMouseUp(spec.button)
                 released = true
                 clickTiming?.mark(.pressed)
                 try await pacing.afterMouseUp(final: n == clicks)
@@ -1113,12 +1140,13 @@ struct InputExecutor {
             guard let point else { throw DiveError("未找到按下坐标。") }
             guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发鼠标按下。") }
             let spec = Self.mouseTypes(for: a.button)
+            try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(16))
             try ready(frame, at: point)
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
-            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
+            try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(spec.button, at: point)
             try await pacing.waitQuietPeriod(.pointer)
@@ -1138,6 +1166,7 @@ struct InputExecutor {
             guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发长按。") }
             let holdMs = max(1, min(10_000, a.ms ?? 400))
             let spec = Self.mouseTypes(for: a.button)
+            try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
             defer { restore(saved, after: point) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
@@ -1146,20 +1175,17 @@ struct InputExecutor {
             try ready(frame, at: point)
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
             let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
-            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
+            try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             try post(downEv, payload: downPayload)
-            heldState.recordMouseDown(spec.button, at: point)
-            var released = false
+            let press = heldState.recordMouseDown(spec.button, at: point)
             defer {
-                if !released {
+                if heldState.takePress(spec.button, owner:press) {
                     _ = try? post(upEv, payload: upPayload)
-                    heldState.recordMouseUp(spec.button)
                 }
             }
-            try await Task.sleep(for: .milliseconds(holdMs))
+            try await LiveDispatchGate.hold(milliseconds: holdMs)
+            guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
             try post(upEv, payload: upPayload)
-            heldState.recordMouseUp(spec.button)
-            released = true
             try await pacing.waitQuietPeriod(.click)
             return "已按住并确认 \(holdMs) 毫秒"
 
@@ -1182,6 +1208,7 @@ struct InputExecutor {
                 scrollDeltaY: Int32(dy),
                 scrollDeltaX: Int32(dx)
             )
+            try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(target)
@@ -1192,7 +1219,7 @@ struct InputExecutor {
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(22))
             try await preflight(frame, at: target)
-            try await LiveDispatchGate.beforeInput(frame, at:target, since:inputGeneration)
+            try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
             do {
                 try post(scroll, payload: scrollPayload)
                 try? await Task.sleep(for: .milliseconds(48))
@@ -1214,6 +1241,7 @@ struct InputExecutor {
             let ms = max(60, a.duration_ms ?? 300)
             let n = max(3, ms / 14)
             var last = from
+            try await LiveDispatchGate.beforeInput(frame, at: from, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
             defer { restore(saved, after: last) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, from)
@@ -1221,15 +1249,14 @@ struct InputExecutor {
             try await Task.sleep(for: .milliseconds(18))
             try ready(frame, at: from)
             let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
-            try await LiveDispatchGate.beforeInput(frame, at:point, since:inputGeneration)
+            try await LiveDispatchGate.beforeInput(frame, at: from, since: inputGeneration)
             try post(downEv, payload: downPayload)
-            heldState.recordMouseDown(.left, at: from)
+            let press = heldState.recordMouseDown(.left, at: from)
             let dragGeneration = LiveDispatchGate.current?.generation
             func releaseDrag() {
-                guard heldState.primaryHeldButton == .left else { return }
+                guard heldState.takePress(.left, owner:press) else { return }
                 let (upEv, upPayload) = mouseEvent(.leftMouseUp, last)
                 _ = try? post(upEv, payload: upPayload)
-                heldState.recordMouseUp(.left)
             }
             var dragging = true
             defer { if dragging { releaseDrag() } }
@@ -1371,17 +1398,16 @@ struct InputExecutor {
                 let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: n)
                 try post(downEv, payload: downPayload)
-                heldState.recordMouseDown(spec.button, at: point)
+                let press = heldState.recordMouseDown(spec.button, at: point)
                 var released = false
                 defer {
-                    if !released {
+                    if !released, heldState.takePress(spec.button, owner:press) {
                         _ = try? post(upEv, payload: upPayload)
-                        heldState.recordMouseUp(spec.button)
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(58))
+                try await Task.sleep(for: .milliseconds(58))
+                guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
                 try post(upEv, payload: upPayload)
-                heldState.recordMouseUp(spec.button)
                 released = true
                 try await pacing.afterMouseUp(final: n == clicks)
             }
@@ -1420,18 +1446,15 @@ struct InputExecutor {
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
             let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
             try post(downEv, payload: downPayload)
-            heldState.recordMouseDown(spec.button, at: point)
-            var released = false
+            let press = heldState.recordMouseDown(spec.button, at: point)
             defer {
-                if !released {
+                if heldState.takePress(spec.button, owner:press) {
                     _ = try? post(upEv, payload: upPayload)
-                    heldState.recordMouseUp(spec.button)
                 }
             }
-            try await Task.sleep(for: .milliseconds(holdMs))
+            try await LiveDispatchGate.hold(milliseconds: holdMs)
+            guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
             try post(upEv, payload: upPayload)
-            heldState.recordMouseUp(spec.button)
-            released = true
             try await pacing.waitQuietPeriod(.click)
             return "已按住并确认 \(holdMs) 毫秒"
 
@@ -1491,13 +1514,12 @@ struct InputExecutor {
             let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
             try await LiveDispatchGate.beforeInput()
             try post(downEv, payload: downPayload)
-            heldState.recordMouseDown(.left, at: from)
+            let press = heldState.recordMouseDown(.left, at: from)
             let dragGeneration = LiveDispatchGate.current?.generation
             func releaseDrag() {
-                guard heldState.primaryHeldButton == .left else { return }
+                guard heldState.takePress(.left, owner:press) else { return }
                 let (upEv, upPayload) = mouseEvent(.leftMouseUp, last)
                 _ = try? post(upEv, payload: upPayload)
-                heldState.recordMouseUp(.left)
             }
             var dragging = true
             defer { if dragging { releaseDrag() } }

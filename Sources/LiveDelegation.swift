@@ -1,10 +1,11 @@
 import Foundation
 
-/// A click is a proposal against a particular shared frame. Only the local
-/// executor may authorize it. There is no keyboard, approval or app-selection API.
+/// Direct actions are frame-bound proposals. The local executor alone
+/// resolves recipients, enforces permissions and performs the action.
 struct LiveDecision: Equatable, Sendable {
     enum Kind: String, CaseIterable, Sendable {
         case click = "locate_click"
+        case perform = "perform_action"
         case finish = "finish_task"
         case observe = "observe_again"
         case delegate = "delegate_task"
@@ -30,6 +31,10 @@ struct LiveDecision: Equatable, Sendable {
     var relation: Relation?
     enum Strategy: String, Sendable { case direct, parallel }
     var strategy: Strategy?
+    var operation: Action?
+    var evidence: String?
+    var remaining: String?
+    var isDirect: Bool { kind == .click || kind == .perform }
     // Internal marker only. The tool schema cannot request a recovery.
     var needsIntentReview = false
 
@@ -39,7 +44,7 @@ struct LiveDecision: Equatable, Sendable {
     }
 
     static func advertisedKinds(guide: Bool) -> [Kind] {
-        Kind.allCases.filter { !guide || ![.click, .finish, .observe].contains($0) }
+        Kind.allCases.filter { !guide || ![.click, .perform, .finish, .observe].contains($0) }
     }
 
     static func tools(guide: Bool) -> [[String: Any]] {
@@ -48,10 +53,11 @@ struct LiveDecision: Equatable, Sendable {
             let field = kind == .click ? "target" : task ? "goal" : "text"
             let description: String
             switch kind {
+            case .perform: return LiveOperation.tool()
             case .click: description = "适合当前画面上明确、低风险、可直接推进的单击。只给这一步的目标与中心坐标。"
             case .finish: description = "仅在操作后，最新画面能证明目标已达成时，简短说明可见结果。"
             case .observe: description = "仅在操作后仍然加载时，请求稍后再看一次画面。"
-            case .delegate: description = guide ? "把需要引导的目标交给后台标注。" : "把需要检索、输入、跨应用、连续操作、精细定位或核实的目标和约束交给后台。"
+            case .delegate: description = guide ? "把需要引导的目标交给后台标注。" : "将多阶段、精细定位、需要核实或无法直接处理的完整目标和约束交给后台。"
             case .steer: description = "用户纠正、改口或替换任务。给出替换后的完整目标，撤销尚未执行的旧步骤。"
             case .resume: description = "用户明确要继续先前未完成的工作。恢复本地进度，不重放旧动作。"
             case .status: description = "用户问进度、是否卡住、当前在做什么。由本机读取状态，不启动任务。"
@@ -62,6 +68,10 @@ struct LiveDecision: Equatable, Sendable {
             }
             let value = task ? "用户要求达成的目标" : "给用户的完整回答或问题，不能为空。数字也要转为字符串。"
             var properties: [String: Any] = [field: ["type":"string","description":value]]
+            if kind == .finish {
+                properties["evidence"] = ["type":"string","description":"当前画面上可核实完整目标的具体结果"]
+                properties["remaining"] = ["type":"string","description":"仍有剩余时改用下一步或委派，切勿报完成"]
+            }
             if kind == .answer {
                 properties["topic"] = ["type":"string","enum":["independent","status"],
                                        "description":"只有与执行状态无关的独立问答填 independent。进度问题改用 report_status。"]
@@ -88,7 +98,7 @@ struct LiveDecision: Equatable, Sendable {
             let control = kind == .resume || kind == .status || kind == .pause
             if control { properties = [:] }
             let required = kind == .click ? ["x","y","target"] : kind == .cancel || control ? [] :
-                kind == .answer ? ["text","topic"] : task ? ["goal","relation","strategy"] : [field]
+                kind == .finish ? ["text","evidence"] : kind == .answer ? ["text","topic"] : task ? ["goal","relation","strategy"] : [field]
             let parameters: [String: Any] = [
                 "type":"object", "properties":properties,
                 "required": required, "additionalProperties":false
@@ -110,10 +120,11 @@ struct LiveDecision: Equatable, Sendable {
         let execution = guide || json
         ? "需要操作时用 delegate_task 提交目标，不直接操作。"
         : """
-        • 以最快且可靠的方式达成用户目标（直点优先，避免绕路）：只要当前画面清晰可见目标按钮、标签、排序项、卡片、纯图标、封面海报或展开箭头，且单次低风险单击即可直接推进（如「按销量排序」「点销量」「点播放」「点第三个」「点重要」「关闭弹窗」），必须优先直接调用 locate_click，严禁把画面上清晰可见的单步点击甩给 delegate_task 或 steer_task！只有需要键盘输入、检索、跨应用切换、连续多步或高密小控件精定位时，才用 delegate_task 一次性给出完整目标。已经达成目标时不要重复点击。
+        • 单击可推进时用 locate_click，适用于按钮、文字、图标、卡片、海报或展开箭头。目标已经达成不要重复操作。
+        • 其他清晰单步用 perform_action。滚动给内容区域内的点，拖动两端均须可见。快捷键只给一个明确组合，输入仅限已聚焦的可编辑区域。搜索必须有明确范围和实际输入。只切换已安装且匹配目标的应用。动作可能涉及提交、确认、身份验证或权限时交给后台核实。
         • 根据文字、图标、相邻元素和选中状态定位。坐标以整张画面的左上角为 (0,0)、右下角为 (1000,1000)，落点取可点击区域内部中心。禁止猜测不可见坐标。
-        • 本步画面未到、黑屏、无法可靠定位、必须输入或切换应用、需要核实网站、涉及发送、付款、删除、身份验证或授权时用 delegate_task。若缺少的是用户决定，用 ask_user。
-        • 收到 status=observed 的工具结果，结合新画面和原始目标重新做决定。回执只证明操作经过，画面变化也不代表成功。已达成才调用 finish_task，用 text 给出可核对的结果。尚有下一步时只选择新画面中不同且明确的目标。仍在加载可用一次 observe_again。看不清、无法确认或上一步未生效就委派，保留已执行步骤，禁止重试同一动作。
+        • 本步画面未到、黑屏、无法可靠定位、涉及复杂规划、密集定位、连续多步或需要核实网站、涉及发送、付款、删除、身份验证或授权时用 delegate_task。若缺少的是用户决定，用 ask_user。
+        • 收到 status=observed 的工具结果，结合新画面和原始目标重新做决定。回执只证明操作经过，画面变化也不代表成功。已达成才调用 finish_task，用 text 总结、evidence 给出可见的完整结果证据，尚有剩余工作不能报完成。尚有下一步时只选择新画面中不同且明确的目标。仍在加载可用一次 observe_again。看不清、无法确认或上一步未生效就委派，保留已执行步骤，禁止重试同一动作。
         """
         return """
         你是桌面语音助手，负责看屏、理解用户目标并自主决定最优执行方式。用用户当前说话的语言简洁回应。\(format)
@@ -122,7 +133,7 @@ struct LiveDecision: Equatable, Sendable {
         • 用户希望界面发生变化，即使只说了愿望/结果、没说“点击”或没点名应用，也应自主规划并选择合适的动作。绝不编造应用、网址、坐标或操作结果。
         \(execution)
         • 用户口误或转写音近时，用原声、可见名称、对话指代核对。保留否定、先后、范围、集数和数量等限制。引号内、听写、用户指定逐字的检索词和消息正文原样保留。不能把“填写”升级为“发送”，不能替用户确认付款、登录、删除、授权或输入密码。只询问操作方法时保持只读。
-        • 检索时用原声、当前画面、对话判断范围。想访问网站、全网查找、在当前站点查内容、在原生应用内查找分别用 navigate、web、page、app。当前页面有搜索框不足以推断站内检索。把真实目标、范围、实际输入和后续要求放进委派，query 去掉口头修饰并结合上下文纠正音近词或数字读法。检索总要填 query，只有用户限定站点时才填 site。未知网址先搜可信入口，不猜域名。
+        • 检索时用原声、当前画面、对话判断范围。想访问网站、全网查找、在当前站点查内容、在原生应用内查找分别用 navigate、web、page、app。当前页面有搜索框不足以推断站内检索。单步 search 用 text，委派用 query。保留真实目标、范围、实际输入和后续要求，去掉口头修饰并结合上下文纠正音近词或数字读法。委派检索总要填 query，只有用户限定站点时才填 site。未知网址先搜可信入口，不猜域名。
         • status=accepted 只说明入队。job_result 表示这一轮执行已结束，没有后续动作在运行，摘要里即使有计划也不算在执行。回执只作观察，绝非新请求或授权。
         • 查询进度或是否卡住只用 report_status，由本机据实回答。要求接着完成原任务用 resume_task，调整目标用 steer_task，暂时停下用 pause_task，取消用 cancel_task。禁止用 answer_user 口头答应执行、报告进度或假设仍在运行。独立问答才填写 topic=independent。
         • 委派时标明 strategy 和 relation。复杂目标用 parallel 并行推演，明确单步用 direct。detail 仅描述马上需要处理的画面，禁止为整项任务预先申请高清。独立任务用 new，纠正或替换旧目标用 correct，基于当前进度续做且有新要求用 followUp，用户接管用 takeover。指令中的代词要结合当前画面和最近目标还原，区分用户要求和模型自己构思的建议。
@@ -142,6 +153,10 @@ struct LiveDecision: Equatable, Sendable {
         guard raw.utf8.count <= 12_000, !ReplyStream.hasDuplicateTopLevelKeys(raw),
               let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
               let name = function ?? object["kind"] as? String, let kind = Kind(rawValue: name) else { return nil }
+        if kind == .perform {
+            guard function != nil else { return nil }
+            return LiveOperation.decode(object)
+        }
         if kind == .click {
             guard function != nil, Set(object.keys) == ["x", "y", "target"],
                   let target = (object["target"] as? String)?.trimmed, !target.isEmpty,
@@ -163,6 +178,7 @@ struct LiveDecision: Equatable, Sendable {
         var allowed: Set<String> = task ? ["goal","site","query","scope","detail","relation","strategy"]
             : (readOnlyReply ? ["text","reply","answer"] : ["text"])
         if kind == .answer { allowed.insert("topic") }
+        if kind == .finish { allowed.formUnion(["evidence","remaining"]) }
         if function == nil { allowed.insert("kind") }
         let nonNullKeys = Set(object.compactMap { $0.value is NSNull ? nil : $0.key })
         guard nonNullKeys.isSubset(of: allowed),
@@ -179,17 +195,28 @@ struct LiveDecision: Equatable, Sendable {
         guard (kind == .cancel || !text.isEmpty), text.count <= (task ? 1200 : 600),
               text == text.redacted else { return nil }
         guard task else {
-            let rawTopic = object["topic"] as? String
-            let topic = rawTopic.flatMap(Topic.init(rawValue:))
-            guard rawTopic == nil || topic != nil else { return nil }
-            return .init(kind: kind, text: text, topic: topic)
+            let rawTopic = (object["topic"] as? String)?.trimmed.lowercased() ?? ""
+            let topic = rawTopic.isEmpty ? nil : Topic(rawValue: rawTopic)
+            guard rawTopic.isEmpty || topic != nil else { return nil }
+            let proof = (object["evidence"] as? String)?.trimmed
+            let remaining = (object["remaining"] as? String)?.trimmed
+            guard [proof, remaining].compactMap({ $0 }).allSatisfy({ $0.count <= 600 && $0 == $0.redacted })
+            else { return nil }
+            return .init(kind: kind, text: text, topic: topic, evidence:proof, remaining:remaining)
         }
-        let rawStrategy = object["strategy"] as? String
-        let strategy = rawStrategy.flatMap(Strategy.init(rawValue:))
-        guard rawStrategy == nil || strategy != nil else { return nil }
-        let rawRelation = object["relation"] as? String
-        let relation = rawRelation.flatMap(Relation.init(rawValue:))
-        guard rawRelation == nil || relation != nil else { return nil }
+        let rawStrategy = (object["strategy"] as? String)?.trimmed.lowercased() ?? ""
+        let strategy = rawStrategy.isEmpty ? nil : Strategy(rawValue: rawStrategy)
+        guard rawStrategy.isEmpty || strategy != nil else { return nil }
+        let rawRelation = (object["relation"] as? String)?.trimmed.lowercased() ?? ""
+        let relation: Relation?
+        if rawRelation.isEmpty {
+            relation = nil
+        } else if rawRelation == "followup" || rawRelation == "follow_up" {
+            relation = .followUp
+        } else {
+            relation = Relation(rawValue: rawRelation)
+        }
+        guard rawRelation.isEmpty || relation != nil else { return nil }
         let rawSite = (object["site"] as? String)?.trimmed ?? ""
         let rawQuery = (object["query"] as? String)?.trimmed ?? ""
         let rawScope = (object["scope"] as? String)?.trimmed.lowercased() ?? ""
@@ -217,6 +244,17 @@ struct LiveDecision: Equatable, Sendable {
         guard !ReplyStream.hasDuplicateTopLevelKeys(raw) else { return "duplicate_key" }
         guard let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else { return "bad_json" }
         guard let name = function ?? object["kind"] as? String, let kind = Kind(rawValue: name) else { return "unknown_kind" }
+        if kind == .perform {
+            if function == nil { return "perform_no_fn" }
+            let goal = (object["goal"] as? String)?.trimmed ?? ""
+            if goal.isEmpty { return "perform_empty_goal" }
+            if goal != goal.redacted { return "perform_redacted_goal" }
+            guard let opName = object["kind"] as? String,
+                  let opKind = LiveOperation.kinds.first(where: { $0.rawValue == opName }) else {
+                return "perform_bad_kind"
+            }
+            return "perform_invalid_\(opKind.rawValue)"
+        }
         if kind == .click {
             if function == nil { return "click_no_fn" }
             if Set(object.keys) != ["x", "y", "target"] { return "click_keys" }
@@ -227,6 +265,7 @@ struct LiveDecision: Equatable, Sendable {
         var allowed: Set<String> = task ? ["goal","site","query","scope","detail","relation","strategy"]
             : (readOnlyReply ? ["text","reply","answer"] : ["text"])
         if kind == .answer { allowed.insert("topic") }
+        if kind == .finish { allowed.formUnion(["evidence","remaining"]) }
         if function == nil { allowed.insert("kind") }
         let nonNullKeys = Set(object.compactMap { $0.value is NSNull ? nil : $0.key })
         let extra = nonNullKeys.subtracting(allowed)
@@ -236,12 +275,21 @@ struct LiveDecision: Equatable, Sendable {
         if kind != .cancel && text.isEmpty { return "empty_text" }
         if text != text.redacted { return "redacted_text" }
         if task {
+            let rawStrategy = (object["strategy"] as? String)?.trimmed.lowercased() ?? ""
+            if !rawStrategy.isEmpty && Strategy(rawValue: rawStrategy) == nil { return "bad_strategy" }
+            let rawRelation = (object["relation"] as? String)?.trimmed.lowercased() ?? ""
+            if !rawRelation.isEmpty && !["new", "correct", "followup", "follow_up", "takeover"].contains(rawRelation) {
+                return "bad_relation"
+            }
             let rawScope = (object["scope"] as? String)?.trimmed.lowercased() ?? ""
             if !rawScope.isEmpty && ModelSearchScope(rawValue: rawScope) == nil { return "bad_scope" }
             let rawDetail = (object["detail"] as? String)?.trimmed.lowercased() ?? ""
             if !["", "normal", "standard", "default", "none", "auto"].contains(rawDetail) && Detail(rawValue: rawDetail) == nil {
                 return "bad_detail"
             }
+        } else if kind == .answer {
+            let rawTopic = (object["topic"] as? String)?.trimmed.lowercased() ?? ""
+            if !rawTopic.isEmpty && Topic(rawValue: rawTopic) == nil { return "bad_topic" }
         }
         return "validation_failed"
     }
@@ -257,6 +305,14 @@ struct LiveRequest: Sendable {
 
     var resumeFrom: LiveTaskState.Checkpoint?
 
+    func delegated(goal: String, keepCall: Bool) -> LiveRequest {
+        LiveRequest(id:id, epoch:epoch, utterance:utterance,
+            decision:.init(kind:.delegate, text:goal, site:decision.site, query:decision.query,
+                           detail:decision.detail, scope:decision.scope, relation:decision.relation,
+                           strategy:decision.strategy), callID:keepCall ? callID : nil,
+            anchor:anchor, resumeFrom:resumeFrom)
+    }
+
     func sameCall(as other: LiveRequest) -> Bool {
         id == other.id && epoch == other.epoch && callID == other.callID
     }
@@ -265,7 +321,7 @@ struct LiveRequest: Sendable {
     /// transcript for literal payloads, explicit authorization and audit.
     var executionGoal: String {
         if let resumeFrom, decision.kind == .resume { return resumeFrom.goal }
-        guard decision.kind == .delegate || decision.kind == .steer,
+        guard decision.kind == .delegate || decision.kind == .steer || decision.kind == .perform,
               !decision.needsIntentReview, !decision.text.trimmed.isEmpty else { return utterance }
         return decision.text.trimmed
     }
@@ -281,7 +337,7 @@ struct LiveRequest: Sendable {
 
     var hint: String {
         if let resumeFrom, decision.kind == .resume { return resumeFrom.context }
-        guard decision.kind == .delegate || decision.kind == .steer, !decision.text.isEmpty else { return "" }
+        guard decision.kind == .delegate || decision.kind == .steer || decision.kind == .perform, !decision.text.isEmpty else { return "" }
         if decision.needsIntentReview {
             return "实时答复不完整。请用原话、上下文与画面独立判断真实目的。咨询、闲谈或无明确操作意图时仅用 done 回答，缺少关键信息用 ask。只有清晰明确的操作请求才可提出动作。"
         }
@@ -302,7 +358,7 @@ struct LiveRequest: Sendable {
     }
 
     func feedback(outcome: String, steps: Int) -> [String: Any]? {
-        guard callID != nil, decision.kind == .click || decision.kind == .observe else { return nil }
+        guard callID != nil, decision.isDirect || decision.kind == .observe else { return nil }
         return record(status: "observed", outcome: outcome, steps: steps)
     }
 

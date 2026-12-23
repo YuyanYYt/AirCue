@@ -2194,8 +2194,16 @@ struct ReplyStream {
         } else if !isTextKind {
             obj.removeValue(forKey: "text")
         }
-        if !isDoneKind { obj.removeValue(forKey: "summary") }
-        if !isAskKind { obj.removeValue(forKey: "question") }
+        if !isDoneKind {
+            obj.removeValue(forKey: "summary")
+            obj.removeValue(forKey: "completion")
+            obj.removeValue(forKey: "evidence")
+            obj.removeValue(forKey: "remaining")
+        }
+        if !isAskKind {
+            obj.removeValue(forKey: "question")
+            obj.removeValue(forKey: "decision_required")
+        }
         for strKey in ["text", "app", "summary", "question", "shape", "label"] {
             if obj[strKey] != nil && !(obj[strKey] is String) {
                 obj.removeValue(forKey: strKey)

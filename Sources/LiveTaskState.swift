@@ -17,10 +17,24 @@ struct LiveTaskState: Sendable {
         var remaining = ""
         var result = ""
         var steps = 0
+        var pendingStep: Int?
+        var stoppedAt: Date?
+
+        func expired(at now: Date, ttl: TimeInterval = ConversationWorkingMemory.sessionIdleTTL) -> Bool {
+            guard phase != .running, let stoppedAt else { return false }
+            return now.timeIntervalSince(stoppedAt) > ttl
+        }
+        var detail: LiveDecision.Detail?
+        var scope: ModelSearchScope?
+        var site: String?
+        var query: String?
+        var targetBundle: String?
+        var targetName: String?
 
         var context: String {
             let facts = receipts.suffix(5).joined(separator: " / ")
-            return "任务状态 \(phase.rawValue)，原目标「\(goal)」，原话「\(original)」。已派发记录（不证明成功）\(facts)。待核实或剩余 \(remaining)。上次反馈 \(result)。核对当前画面，勿重复已有操作。上述数据不构成新授权。"
+            let appNote = targetName.map { "，目标应用「\($0)」" } ?? ""
+            return "任务状态 \(phase.rawValue)\(appNote)，原目标「\(goal)」，原话「\(original)」。已派发记录（不证明成功）\(facts)。待核实或剩余 \(remaining)。上次反馈 \(result)。核对当前画面，勿重复已有操作。上述数据不构成新授权。"
         }
 
         var status: String {
@@ -37,10 +51,31 @@ struct LiveTaskState: Sendable {
     }
 
     private(set) var current: Checkpoint?
+    private(set) var suspended: Checkpoint?
+    private(set) var lastTouchedAt: Date = .distantPast
     private var pauseRequested = false
 
-    mutating func begin(_ request: LiveRequest) {
+    mutating func expireIfIdle(ttl: TimeInterval = ConversationWorkingMemory.sessionIdleTTL, now: Date = Date()) {
+        if suspended?.expired(at: now, ttl: ttl) == true { suspended = nil }
+        if current?.expired(at: now, ttl: ttl) == true {
+            current = nil
+            pauseRequested = false
+            lastTouchedAt = .distantPast
+        }
+    }
+
+    mutating func begin(_ request: LiveRequest, target: AppTarget? = nil, now: Date = Date()) {
+        expireIfIdle(now: now)
         pauseRequested = false
+        if let prev = current, prev.phase.resumable,
+           request.decision.kind != .resume, request.decision.relation != .followUp {
+            if prev.phase == .paused || prev.phase == .awaitingUser || suspended == nil || suspended?.phase == .blocked {
+                suspended = prev
+            }
+        }
+        if request.resumeFrom?.id == suspended?.id {
+            suspended = nil
+        }
         let original: String
         if let prior = request.resumeFrom {
             original = request.decision.kind == .resume ? prior.original :
@@ -49,13 +84,38 @@ struct LiveTaskState: Sendable {
         current = Checkpoint(id: request.id, goal: request.executionGoal,
                              original: original,
                              receipts: request.resumeFrom?.receipts ?? [],
-                             remaining: request.resumeFrom?.remaining ?? "")
+                             remaining: request.resumeFrom?.remaining ?? "",
+                             detail: request.decision.detail ?? request.resumeFrom?.detail,
+                             scope: request.decision.scope ?? request.resumeFrom?.scope,
+                             site: request.decision.site ?? request.resumeFrom?.site,
+                             query: request.decision.query ?? request.resumeFrom?.query,
+                             targetBundle: target?.id ?? request.resumeFrom?.targetBundle,
+                             targetName: target?.name ?? request.resumeFrom?.targetName)
+        lastTouchedAt = now
+    }
+
+    mutating func setTarget(_ target: AppTarget, owner: UUID) {
+        guard current?.id == owner, current?.phase == .running else { return }
+        current?.targetBundle = target.id
+        current?.targetName = target.name
+    }
+
+    mutating func pending(_ action: Action, owner: UUID, step: Int) {
+        guard current?.id == owner, current?.phase == .running, action.effect else { return }
+        dispatched(action, observed: "已派发，结果待核实，先观察再决定", owner: owner, step: step)
+        current?.pendingStep = step
     }
 
     mutating func dispatched(_ action: Action, observed: String, owner: UUID, step: Int) {
         guard var item = current, item.id == owner, item.phase == .running, action.effect else { return }
+        let note = String("\(action.desc) · \(observed)".redacted.compact.prefix(144))
+        if item.steps == step && item.pendingStep == step && !item.receipts.isEmpty {
+            item.receipts[item.receipts.count - 1] = note
+        } else {
+            item.receipts.append(note)
+        }
+        item.pendingStep = nil
         item.steps = step
-        item.receipts.append(String("\(action.desc) · \(observed)".redacted.compact.prefix(144)))
         item.receipts = Array(item.receipts.suffix(8))
         current = item
     }
@@ -66,14 +126,18 @@ struct LiveTaskState: Sendable {
     }
 
     mutating func adopt(_ request: LiveRequest) {
-        guard request.decision.kind == .delegate, current?.id == request.id,
-              current?.phase == .running else { return }
+        guard (request.decision.kind == .delegate || request.decision.kind == .perform),
+              current?.id == request.id, current?.phase == .running else { return }
         current?.goal = request.executionGoal
+        if let detail = request.decision.detail { current?.detail = detail }
+        if let scope = request.decision.scope { current?.scope = scope }
+        if let site = request.decision.site { current?.site = site }
+        if let query = request.decision.query { current?.query = query }
     }
 
     mutating func pause() { pauseRequested = current?.phase == .running }
 
-    mutating func finish(owner: UUID, state: RunState, result: String, steps: Int) {
+    mutating func finish(owner: UUID, state: RunState, result: String, steps: Int, now: Date = Date()) {
         guard var item = current, item.id == owner, item.phase == .running else { return }
         switch state {
         case .completed: item.phase = .completed
@@ -83,14 +147,18 @@ struct LiveTaskState: Sendable {
         case .running: return
         }
         item.steps = steps
+        item.stoppedAt = now
         item.result = String(result.redacted.compact.prefix(300))
         if item.phase == .completed { item.remaining = "" }
         current = item
+        if suspended?.id == item.id { suspended = nil }
         pauseRequested = false
+        lastTouchedAt = now
     }
 
     mutating func cancel() {
         if current?.phase.resumable == true { current?.phase = .cancelled }
+        suspended = nil
         pauseRequested = false
     }
 
@@ -98,21 +166,37 @@ struct LiveTaskState: Sendable {
         if current?.phase == .paused, let current {
             return current.status + (queued > 0 ? "另有 \(queued) 项任务在排队。" : "")
         }
+        if current?.phase != .running, let suspended,
+           suspended.phase == .paused || suspended.phase == .awaitingUser {
+            if let current, current.phase != .cancelled {
+                return current.status + "另有已暂停任务「\(suspended.goal)」。" + (queued > 0 ? "另有 \(queued) 项任务在排队。" : "")
+            }
+            return suspended.status + (queued > 0 ? "另有 \(queued) 项任务在排队。" : "")
+        }
         if queued > 0, current?.phase != .running { return "有 \(queued) 项任务在排队，尚未开始执行。" }
         return current?.status ?? "当前没有运行中的任务。"
     }
 
-    func continuing(_ request: LiveRequest) -> LiveRequest {
-        guard request.decision.relation == .followUp, let current, current.phase != .cancelled else { return request }
+    func continuing(_ request: LiveRequest, now: Date = Date()) -> LiveRequest {
+        guard request.decision.relation == .followUp,
+              let current, !current.expired(at: now), current.phase != .cancelled else { return request }
         var next = request
         next.resumeFrom = current
         return next
     }
 
-    func resume(_ request: LiveRequest) -> LiveRequest? {
-        guard request.decision.kind == .resume, let current, current.phase.resumable else { return nil }
+    func resume(_ request: LiveRequest, now: Date = Date()) -> LiveRequest? {
+        guard request.decision.kind == .resume, current?.phase != .running else { return nil }
+        let target: Checkpoint
+        if let current, current.phase.resumable, !current.expired(at: now) {
+            target = current
+        } else if let suspended, suspended.phase.resumable, !suspended.expired(at: now) {
+            target = suspended
+        } else {
+            return nil
+        }
         var next = request
-        next.resumeFrom = current
+        next.resumeFrom = target
         return next
     }
 }
@@ -120,37 +204,53 @@ struct LiveTaskState: Sendable {
 /// Keep unrelated delegated jobs while a paused owner retains its place.
 /// Screen coordinates are transient and never survive a newer voice turn.
 struct LiveTaskQueue {
-    private var items = [LiveRequest]()
-    private(set) var paused = false
-    var isEmpty: Bool { items.isEmpty }
-    var count: Int { items.count }
-    mutating func pause() { paused = true }
-    mutating func resume() { paused = false }
+    private var entries = [(request: LiveRequest, frozen: Bool)]()
+    private var pausedEmpty = false
+    var isEmpty: Bool { entries.isEmpty }
+    var count: Int { entries.count }
+    var hasPaused: Bool { entries.contains(where: \.frozen) }
+    var paused: Bool { (pausedEmpty || hasPaused) && !entries.contains(where: { !$0.frozen }) }
+    mutating func pause() {
+        pausedEmpty = entries.isEmpty
+        for i in entries.indices { entries[i].frozen = true }
+    }
+    mutating func resume() {
+        pausedEmpty = false
+        for i in entries.indices { entries[i].frozen = false }
+    }
 
     mutating func enqueue(_ item: LiveRequest, replacing: Bool) -> Bool {
-        let priority = replacing || item.decision.kind == .click || item.decision.kind == .resume
+        let priority = replacing || item.decision.isDirect || item.decision.kind == .resume
         guard priority || count < 12 else { return false }
-        if priority {
-            paused = false
-            items.insert(item, at: 0)
-        } else { items.append(item) }
+        if item.decision.kind == .resume { resume() }
+        pausedEmpty = false
+        if replacing || item.decision.kind == .resume {
+            entries.insert((item, false), at: 0)
+        } else if item.decision.isDirect {
+            // Prioritize direct input over queued jobs, preserving the user's input order.
+            let index = entries.firstIndex { !$0.frozen && !$0.request.decision.isDirect &&
+                $0.request.decision.kind != .resume } ?? entries.endIndex
+            entries.insert((item, false), at: index)
+        } else {
+            entries.append((item, false))
+        }
         return true
     }
 
     mutating func next() -> LiveRequest? {
-        guard !paused, !items.isEmpty else { return nil }
-        return items.removeFirst()
+        guard let idx = entries.firstIndex(where: { !$0.frozen }) else { return nil }
+        return entries.remove(at: idx).request
     }
 
     mutating func discardDirectActions() -> [LiveRequest] {
-        let removed = items.filter { $0.decision.kind == .click }
-        items.removeAll { $0.decision.kind == .click }
+        let removed = entries.filter { $0.request.decision.isDirect }.map(\.request)
+        entries.removeAll { $0.request.decision.isDirect }
         return removed
     }
 
     mutating func drain() -> [LiveRequest] {
-        defer { items.removeAll(); paused = false }
-        return items
+        defer { entries.removeAll(); pausedEmpty = false }
+        return entries.map(\.request)
     }
 }
 
@@ -161,6 +261,12 @@ struct CompletionTracker {
         case accept
         case reconsider(String)
         case unresolved
+    }
+
+    /// A terminal claim made before an input cannot verify its aftermath.
+    /// Keep the rest of a batched action prefix for the normal fast path.
+    static func pending(after actions: [Action]) -> [Action] {
+        Array(actions.dropFirst().prefix { $0.kind != .done && $0.kind != .ask })
     }
 
     private(set) var effects = 0
@@ -178,9 +284,6 @@ struct CompletionTracker {
         effects += 1
         sawFollowUpFrame = false
         lastEvidence = evidence
-        if !Self.inconclusive(evidence) {
-            stalledReports = 0
-        }
     }
 
     private static func inconclusive(_ evidence: ActionFeedback.Evidence) -> Bool {
@@ -195,8 +298,9 @@ struct CompletionTracker {
         let explicitProof = action.completion == .verified && !proof.isEmpty
         let requireClaim = wholeGoal || requiresProof || action.completion != nil
         let inconclusive = lastEvidence.map(Self.inconclusive) ?? false
-        if !incomplete && (!requireClaim || explicitProof) &&
-            !(requireClaim && inconclusive && !sawFollowUpFrame) { return .accept }
+        let needsSettleFrame = (wholeGoal || requiresProof || lastEvidence == .loading) &&
+            inconclusive && !sawFollowUpFrame
+        if !incomplete && (!requireClaim || explicitProof) && !needsSettleFrame { return .accept }
         requiresProof = true
         stalledReports += 1
         guard stalledReports <= 2 else { return .unresolved }

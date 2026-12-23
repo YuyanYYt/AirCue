@@ -68,6 +68,72 @@ import Carbon
             rejection(of:action, in:frame) == nil
         }
 
+        func operationRejection(_ action: Action, in frame: Observation) -> String? {
+            guard .now < expires else { return "evidence_expired" }
+            guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { return "frame_expired" }
+            guard !source.ax.secure, !source.limitedSharing else { return "protected_control" }
+            guard LiveOperation.kinds.contains(action.kind), matches(frame) else { return "window_or_frame_changed" }
+            if action.kind != .scroll && action.kind != .drag {
+                guard source.ax.windowTitle == frame.ax.windowTitle, stillShowsResult(in: frame) else {
+                    return "scene_changed"
+                }
+            }
+            if action.kind == .scroll {
+                guard source.ax.windowTitle == frame.ax.windowTitle || stillShowsResult(in: frame) else {
+                    return "scene_changed"
+                }
+                guard action.point != nil else { return "outside_window" }
+            }
+            if action.kind == .drag {
+                guard action.point != nil, action.to != nil else { return "outside_window" }
+            }
+            if action.kind == .text || action.kind == .key {
+                guard source.ax.focusedRole != kAXSecureTextFieldSubrole,
+                      frame.ax.focusedRole != kAXSecureTextFieldSubrole else { return "protected_control" }
+                if let focusFrame = frame.ax.focusedFrame,
+                   frame.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(focusFrame) }) {
+                    return "protected_control"
+                }
+                if let srcFocus = source.ax.focusedFrame,
+                   source.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(srcFocus) }) {
+                    return "protected_control"
+                }
+                guard source.ax.focusedRole == frame.ax.focusedRole else { return "focus_changed" }
+                switch (source.ax.focusedFrame, frame.ax.focusedFrame) {
+                case (nil, nil): break
+                case let (a?, b?) where a.close(to: b, tolerance: 2): break
+                default: return "focus_changed"
+                }
+                if action.kind == .text {
+                    let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+                    guard editableRoles.contains(frame.ax.focusedRole),
+                          frame.ax.focusedFrame != nil else { return "unknown_editor" }
+                }
+            }
+            let safeBounds = surface.bounds.insetBy(dx: -0.5, dy: -0.5)
+            let safeWindow = frame.effectiveWindowBounds.insetBy(dx: -0.5, dy: -0.5)
+            for unit in [action.point, action.to].compactMap({ $0 }) {
+                let point = unit.global(in: frame.bounds)
+                guard safeBounds.contains(point), surface.display.contains(point),
+                      safeWindow.contains(point),
+                      owner?.receivesPoint(surface, point) == true else { return "outside_window" }
+                if frame.ax.items.contains(where: {
+                    ($0.windowControl || $0.isProtectedInput) && $0.frame.contains(point)
+                }) { return "protected_control" }
+                if action.kind == .drag {
+                    func dragPatchStable(_ prior: Observation) -> Bool {
+                        guard surface.matches(prior), prior.bundle == frame.bundle else { return false }
+                        let old = LiveClickReview.patch(in: prior, at: point, matching: frame.picture.image)
+                        let new = frame.picture.patch(point, in: frame.bounds)
+                        return Picture.samePatch(old, new, strict: false)
+                    }
+                    guard dragPatchStable(source) else { return "drag_target_changed" }
+                    if let supplement, !dragPatchStable(supplement) { return "drag_target_changed" }
+                }
+            }
+            return nil
+        }
+
         func rejection(of action: Action, in frame: Observation) -> String? {
             guard .now < expires else { return "evidence_expired" }
             guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { return "frame_expired" }

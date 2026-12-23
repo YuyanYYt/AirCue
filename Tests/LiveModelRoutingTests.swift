@@ -32,6 +32,10 @@ import Foundation
         try check(detail == 1 && route.nextStage(from:detail, needsEvidence:false, blocked:false, madeProgress:true) == 0,
                   "dense handoff uses one detail phase without losing the warm channel")
         try check(LiveModelRouting.advancesPhase(.viewport,after:.scroll) &&
+                  LiveModelRouting.advancesPhase(.controls,after:.click) &&
+                  LiveModelRouting.advancesPhase(.content,after:.click) &&
+                  !LiveModelRouting.advancesPhase(.target,after:.click) &&
+                  !LiveModelRouting.advancesPhase(.editor,after:.text) &&
                   !LiveModelRouting.advancesPhase(.focus,after:.click) &&
                   !LiveModelRouting.advancesPhase(.screen,after:.key), "only meaningful progress can downgrade")
         let l2 = try route.nextStage(from:0, needsEvidence:false, blocked:true, madeProgress:false)

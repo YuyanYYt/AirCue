@@ -754,6 +754,22 @@ final class SkydiveRealtimeCoordinator {
         return next
     }
 
+    /// Transfer the original user goal to the planner. A pending call gets
+    /// one acceptance; a previously observed or retired call gets no reply.
+    func takeOver(_ owner: LiveRequest, goal: String) -> LiveRequest {
+        let pending = awaitingReceipt[owner.id]
+        let canAccept = pending?.sameCall(as: owner) == true && liveRouter.isCurrent(owner) && owner.callID != nil
+        let next = owner.delegated(goal: goal, keepCall: canAccept)
+        if canAccept {
+            awaitingReceipt[owner.id] = next
+            acceptQueued(next)
+        } else {
+            if pending?.sameCall(as: owner) == true { awaitingReceipt[owner.id] = nil }
+            liveReceipts.registerTakeover(next)
+        }
+        return next
+    }
+
     /// Called synchronously after the executor has actually enqueued the task.
     /// Consume the call ID first, including on a transport failure; never retry it.
     func acceptQueued(_ request: LiveRequest) {

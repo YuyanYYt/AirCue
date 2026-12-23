@@ -12,18 +12,30 @@ from statistics import median
 
 
 INPUTS = {
-    "input.activate", "input.click", "input.click_element", "input.drag",
-    "input.key", "input.scroll", "input.text", "input.search", "input.search.submit",
+    "input.activate", "input.click", "input.click_element", "input.close", "input.confirm",
+    "input.drag", "input.key", "input.media", "input.mouse_down", "input.mouse_up",
+    "input.move", "input.scroll", "input.text", "input.search", "input.search.open",
+    "input.search.select", "input.search.submit", "input.search.button",
     "input.spotlight", "input.focus.click", "input.autofocus",
 }
 STAGES = {
     "live.route", "live.begin", "live.early_launch", "live.early_action", "live.handoff",
-    "live.fallback", "live.target", "live.receipt.ack", "live.receipt.rejected",
-    "live.job.sent", "live.gate.pause", "live.gate.resume", "dualbrain.advise.hit",
-    "dualbrain.rescue_ask", "dualbrain.wait", "dualbrain.expired", "dualbrain.ready",
-    "goal.progress", "goal.verified", "goal.unverified", "task.start", "task.end",
-    "live.recover", "dualbrain.start", "dualbrain.failed", "input.drag.interrupted",
-    "goal.claim", "model", "model.retry", "model.escalate", "model.fallback", "capture", "verify",
+    "live.fallback", "live.target", "live.dialog", "live.delivered", "live.verified",
+    "live.next", "live.missing", "live.incomplete", "live.frame", "live.frame.sent",
+    "live.receipt.sent", "live.receipt.ack", "live.receipt.rejected", "live.receipt.skipped",
+    "live.receipt.failed", "live.receipt.unconfirmed", "live.job.staged", "live.job.sent",
+    "live.job.skipped", "live.job.failed", "live.message.sent", "live.error",
+    "live.tool.created", "live.tool.arguments", "live.gate.pause", "live.gate.resume",
+    "dualbrain.plan", "dualbrain.review", "dualbrain.replan", "dualbrain.fallback",
+    "dualbrain.advise.hit", "dualbrain.rescue_ask", "dualbrain.wait", "dualbrain.expired",
+    "dualbrain.ready", "dualbrain.start", "dualbrain.failed",
+    "goal.progress", "goal.verified", "goal.unverified", "goal.claim",
+    "task.start", "task.end", "live.recover", "input.drag.interrupted", "input.skipped",
+    "model", "model.prepare", "model.retry", "model.escalate", "model.fallback", "model.failed",
+    "target.preflight", "target.local", "target.recheck", "target.refresh",
+    "capture", "verify", "verify.failed", "verify.media", "verify.close",
+    "safety.started", "safety.finished", "review", "confirm",
+    "webrtc.barge_in", "voice.stop_cmd", "voice.steer", "escape.interrupt",
 }
 
 
@@ -101,8 +113,9 @@ def summarize(rows):
             else:
                 speech_end, decision = None, stamp
             turns[voice, key, start] = (decision, speech_end, inferred)
-        prior_route = None
+            prior_route = None
         if stage == "live.begin" and run:
+            prior_route = None
             decision, speech_end, inferred = turns.pop((voice, key, start), (None, None, False))
             if decision:
                 times["decision_to_start" + ("_legacy" if inferred else "")].append(elapsed(decision, stamp))
@@ -117,6 +130,7 @@ def summarize(rows):
         if stage in INPUTS and run in tasks:
             first_input(times, tasks.pop(run), stamp)
         if stage == "task.end":
+            prior_route = None
             if run in tasks:
                 counts["ended_without_recorded_input"] += 1
                 tasks.pop(run)

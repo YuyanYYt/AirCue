@@ -11,6 +11,7 @@ import Foundation
         try intent()
         try queueAndCompatibility()
         try await adviceAndInterruption()
+        try await postActionOwnership()
         print("PASS Live goal evidence, resume, reporting, handoff, exact query and stale owner isolation")
     }
 
@@ -32,9 +33,26 @@ import Foundation
         try check(checkGoal.assess(claim, wholeGoal: true) == .accept, "concrete evidence uses existing frame")
         try check(changed.completion == .replan && checkGoal.assess(changed, wholeGoal: false) != .accept,
                   "replanning never masquerades as success")
+        // 1-step .verified on .focus / .focusReady / .background when wholeGoal == false must be accepted
+        for ev in [ActionFeedback.Evidence.focus, .focusReady, .background] {
+            var oneStep = CompletionTracker()
+            oneStep.observed(Action(kind: .click), evidence: ev)
+            try check(oneStep.assess(claim, wholeGoal: false) == .accept,
+                      "1-step verified claim with \(ev.rawValue) is accepted when wholeGoal == false")
+        }
+        // Alternating click -> progress must NOT reset stalledReports and bypass the 3-strike unresolved limit
+        var osc = CompletionTracker()
+        osc.observed(Action(kind: .click), evidence: .controls)
+        try check(osc.assess(progress, wholeGoal: false) != .unresolved, "1st progress reconsiders")
+        osc.observed(Action(kind: .click), evidence: .controls)
+        try check(osc.assess(progress, wholeGoal: false) != .unresolved, "2nd progress reconsiders")
+        osc.observed(Action(kind: .click), evidence: .controls)
+        try check(osc.assess(progress, wholeGoal: false) == .unresolved, "3rd progress after click hits unresolved")
+
         var fresh = CompletionTracker()
         fresh.observed(Action(kind: .click), evidence: .loading)
         try check(fresh.assess(claim, wholeGoal: true) != .accept, "loading must settle")
+        try check(fresh.assess(claim, wholeGoal: false) != .accept, "loading still settles on 1-step goal")
         try check(fresh.assess(claim, wholeGoal: true) != .accept, "repeating the claim is not a new observation")
         fresh.reobserved()
         try check(fresh.assess(claim, wholeGoal: true) == .accept, "another observation can confirm")
@@ -72,7 +90,40 @@ import Foundation
         let delegated = LiveRequest(id:direct.id, epoch:direct.epoch, utterance:direct.utterance,
             decision:.init(kind:.delegate, text:"展开后选择目标项", detail:.dense), callID:"follow", anchor:.init())
         state.adopt(delegated)
-        try check(state.current?.goal == delegated.decision.text, "accepted handoff replaces the first click hint")
+        try check(state.current?.goal == delegated.decision.text && state.current?.detail == .dense,
+                  "accepted handoff replaces the first click hint and preserves detail")
+
+        // Preserving paused checkpoint across subsequent click/perform/new runs and brief TTL
+        var preserved = LiveTaskState()
+        let appTarget = AppTarget(id: "test.editor", name: "文档", path: URL(fileURLWithPath: "/Applications/Doc.app"))
+        let pausedJob = request(.init(kind: .delegate, text: "整理排版", site: "docs.example", query: "模板",
+                                      detail: .compare, scope: .page, relation: .new), "帮我整理排版")
+        let t0 = Date()
+        preserved.begin(pausedJob, target: appTarget, now: t0)
+        preserved.pause()
+        preserved.finish(owner: pausedJob.id, state: .stopped, result: "paused", steps: 2, now: t0)
+        let quickClick = request(.init(kind: .click, text: "关闭弹窗", point: UnitPoint(50, 50)))
+        preserved.begin(quickClick, now: t0.addingTimeInterval(5))
+        preserved.finish(owner: quickClick.id, state: .completed, result: "已关闭", steps: 1, now: t0.addingTimeInterval(6))
+        let quickNew = request(.init(kind: .delegate, text: "查看时间", relation: .new))
+        preserved.begin(quickNew, now: t0.addingTimeInterval(10))
+        preserved.finish(owner: quickNew.id, state: .completed, result: "10:00", steps: 1, now: t0.addingTimeInterval(11))
+        guard let recovered = preserved.resume(resume, now: t0.addingTimeInterval(20)) else {
+            throw Failure.failed("paused checkpoint was lost after subsequent click/.new")
+        }
+        try check(recovered.resumeFrom?.id == pausedJob.id &&
+                  recovered.resumeFrom?.detail == .compare &&
+                  recovered.resumeFrom?.scope == .page &&
+                  recovered.resumeFrom?.site == "docs.example" &&
+                  recovered.resumeFrom?.query == "模板" &&
+                  recovered.resumeFrom?.targetBundle == appTarget.id &&
+                  recovered.resumeFrom?.targetName == appTarget.name,
+                  "resume recovers paused checkpoint and all metadata after intermediate runs")
+        try check(preserved.resume(resume, now: t0.addingTimeInterval(ConversationWorkingMemory.sessionIdleTTL + 1)) == nil,
+                  "paused checkpoint expires cleanly after WorkingMemory TTL")
+        preserved.cancel()
+        try check(preserved.resume(resume, now: t0.addingTimeInterval(20)) == nil,
+                  "cancel clears both current and suspended checkpoints")
     }
 
     private static func intent() throws {
@@ -140,6 +191,29 @@ import Foundation
         let resume = request(.init(kind:.resume, text:""))
         try check(queue.enqueue(resume,replacing:false) && queue.next()?.id == resume.id &&
             queue.next()?.id == different.id && queue.next() == nil, "resume only once before queue")
+
+        // Queue pause UX traps: .new must not freeze, and .click/.perform must not unfreeze unrelated frozen tasks
+        var uxQueue = LiveTaskQueue()
+        let bg = request(.init(kind: .delegate, text: "后台长任务", relation: .new))
+        let freshNew = request(.init(kind: .delegate, text: "新独立任务", relation: .new))
+        let quickTap = request(.init(kind: .click, text: "确认", point: UnitPoint(100, 100)))
+        let quickPerform = request(.init(kind: .perform, text: "下滑",
+                                         operation: Action(kind: .scroll, x: 500, y: 500, dy: -200)))
+        try check(uxQueue.enqueue(bg, replacing: false), "enqueue bg")
+        uxQueue.pause()
+        try check(uxQueue.paused && uxQueue.hasPaused && uxQueue.next() == nil, "bg frozen")
+        try check(uxQueue.enqueue(quickTap, replacing: false) && uxQueue.enqueue(quickPerform, replacing: false), "enqueue direct")
+        try check(uxQueue.next()?.id == quickTap.id && uxQueue.next()?.id == quickPerform.id && uxQueue.next() == nil,
+                  "direct click/perform run immediately without unpausing frozen bg")
+        try check(uxQueue.hasPaused && uxQueue.paused, "bg stays paused after direct actions")
+        try check(uxQueue.enqueue(freshNew, replacing: false) && !uxQueue.paused &&
+                  uxQueue.next()?.id == freshNew.id && uxQueue.next() == nil && uxQueue.hasPaused,
+                  "delegate(relation: .new) runs immediately without freezing while paused bg remains frozen")
+        try check(uxQueue.enqueue(quickPerform, replacing: false) &&
+                  uxQueue.discardDirectActions().map(\.id) == [quickPerform.id],
+                  "discardDirectActions retires both click and perform")
+        uxQueue.resume()
+        try check(!uxQueue.hasPaused && uxQueue.next()?.id == bg.id, "explicit resume unfreezes bg")
     }
 
     private static func adviceAndInterruption() async throws {
@@ -179,5 +253,49 @@ import Foundation
             gate.cancel()
             try check(!LiveDispatchGate.mayCommit,"cancelled AX side effects")
         }
+    }
+
+    private static func postActionOwnership() async throws {
+        let pointer = HeldInputState()
+        let firstPress = pointer.recordMouseDown(.left, at:.zero)
+        try check(pointer.takePress(.left,owner:firstPress) && !pointer.takePress(.left,owner:firstPress),
+                  "release each mouse press at most once")
+        let other = pointer.recordMouseDown(.left,at:.zero)
+        try check(!pointer.takePress(.left,owner:firstPress) && pointer.hasHeldMouseButton &&
+                  pointer.takePress(.left,owner:other), "previous task cannot release a new press")
+        let gate = LiveDispatchGate()
+        let sleeper = Task {
+            try await LiveDispatchGate.$current.withValue(gate) {
+                try await LiveDispatchGate.hold(milliseconds: 1500)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(24))
+        gate.pause()
+        do { try await sleeper.value; throw Failure.failed("paused long press reached full duration") }
+        catch is LiveDispatchGate.InterruptedDrag {}
+        let done = Action(kind:.done, summary:"完成", completion:.verified,evidence:"已显示")
+        let click = Action(kind:.click,x:21,y:90)
+        let scroll = Action(kind:.scroll,x:100,y:400,dy:150)
+        try check(CompletionTracker.pending(after:[click,scroll,done]) == [scroll],
+                  "a batched terminal claim never verifies an action in that batch")
+        var task = LiveTaskState()
+        let job = request(.init(kind:.delegate,text:"处理"))
+        task.begin(job)
+        task.pending(click,owner:job.id,step:1)
+        task.dispatched(click,observed:"控件变化",owner:job.id,step:1)
+        try check(task.current?.receipts.count == 1 && task.current?.pendingStep == nil,
+                  "post-action frame replaces the in-flight record")
+        task.pending(scroll,owner:job.id,step:2)
+        task.pause()
+        task.finish(owner:job.id,state:.stopped,result:"暂停",steps:2)
+        let resumed = task.resume(request(.init(kind:.resume,text:"")))
+        try check(resumed?.resumeFrom?.receipts.count == 2 && resumed?.hint.contains("结果待核实") == true,
+                  "interruption between dispatch and feedback retains the pending effect")
+        let finish = LiveDecision(kind:.finish,text:"已选定",evidence:"目标行被选中")
+        try check(!LiveClickReview.canFinish(finish,evidence:.focus,refreshed:false,multiStep:false) &&
+                  !LiveClickReview.canFinish(finish,evidence:.loading,refreshed:false,multiStep:true) &&
+                  LiveClickReview.canFinish(finish,evidence:.controls,refreshed:false,multiStep:true) &&
+                  !LiveClickReview.canFinish(.init(kind:.finish,text:"完成"),evidence:.controls,refreshed:false,multiStep:true),
+                  "focus is not completion and complex goals need evidence")
     }
 }

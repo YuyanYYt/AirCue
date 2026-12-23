@@ -5,8 +5,10 @@ import Foundation
 
     static func run() async throws {
         try schema()
+        try performSchemaAndReview()
         try localMotion()
         try await flow()
+        try await performRouterRecoveryAndQuarantine()
         try await stopHistory()
         print("PASS Live click proposals, step feedback, stale responses, cancellation and fallback")
     }
@@ -227,5 +229,97 @@ import Foundation
         end("late-after-launcher","locate_click",tap)
         _ = try begin("healthy-after-cancellation")
         try check(requests.count == count + 1, "late replies drained while idle never contaminate a new voice round")
+    }
+
+    private static func performSchemaAndReview() throws {
+        let scroll = LiveDecision.decode(#"{"kind":"scroll","goal":"往下翻一页","x":500,"y":500,"dy":-400}"#, function: "perform_action")
+        try check(scroll?.isDirect == true && scroll?.operation == Action(kind: .scroll, x: 500, y: 500, dx: 0, dy: -400),
+                  "perform_action decodes scroll cleanly")
+        let drag = LiveDecision.decode(#"{"kind":"drag","goal":"拖动滑块","x":200,"y":300,"to_x":500,"to_y":300,"duration_ms":240}"#, function: "perform_action")
+        try check(drag?.operation == Action(kind: .drag, from: UnitPoint(200, 300), to: UnitPoint(500, 300), duration_ms: 240),
+                  "perform_action decodes drag cleanly")
+        try check(LiveDecision.decode(#"{"kind":"drag","goal":"零距离","x":200,"y":300,"to_x":200,"to_y":300}"#, function: "perform_action") == nil,
+                  "perform_action rejects zero-distance drag")
+        let key = LiveDecision.decode(#"{"kind":"key","goal":"复制","keys":["Command","C"]}"#, function: "perform_action")
+        try check(key?.operation == Action(kind: .key, keys: ["CMD", "C"]), "perform_action normalizes shortcut keys")
+        try check(LiveDecision.decode(#"{"kind":"key","goal":"锁屏","keys":["CMD","ALT","ESC"]}"#, function: "perform_action") == nil,
+                  "perform_action enforces key whitelist")
+        let searchApp = LiveDecision.decode(#"{"kind":"search","goal":"在应用内搜","scope":"APP","site":"示例站点","text":"柯南"}"#, function: "perform_action")
+        try check(searchApp?.scope == .app && searchApp?.site == nil && searchApp?.query == "柯南",
+                  "perform_action search drops redundant site on app scope")
+        let searchPage = LiveDecision.decode(#"{"kind":"search","goal":"站内搜","scope":"page","site":"example.com","text":"袜子"}"#, function: "perform_action")
+        try check(searchPage?.scope == .page && searchPage?.site == "example.com" && searchPage?.query == "袜子",
+                  "perform_action search retains site on page scope")
+        try check(LiveDecision.decode(#"{"kind":"search","goal":"站内搜","scope":"page","site":"sk-secret12345678","text":"袜子"}"#, function: "perform_action") == nil,
+                  "perform_action rejects secret in site field")
+        try check(LiveDecision.decode(#"{"kind":"activate","goal":"打开设置","app":"/Applications/Bad.app"}"#, function: "perform_action") == nil,
+                  "perform_action rejects filesystem path in activate")
+        try check(LiveDecision.diagnoseFailure(#"{"kind":"scroll","goal":"往下滑"}"#, function: "perform_action") == "perform_invalid_scroll" &&
+                  LiveDecision.diagnoseFailure(#"{"kind":"bad","goal":"x"}"#, function: "perform_action") == "perform_bad_kind",
+                  "diagnoseFailure reports safe perform_action codes")
+
+        try check(!LiveClickReview.canReview(.window, for: .click) &&
+                  !LiveClickReview.canReview(.focus, for: .click) &&
+                  LiveClickReview.canReview(.window, for: .activate) &&
+                  LiveClickReview.canReview(.focus, for: .key) &&
+                  LiveClickReview.canReview(.focusReady, for: .text) &&
+                  LiveClickReview.canReview(.viewport, for: .scroll) &&
+                  !LiveClickReview.canReview(.window, for: .scroll),
+                  "canReview respects action-specific transitions")
+    }
+
+    private static func performRouterRecoveryAndQuarantine() async throws {
+        let router = LiveTurnRouter()
+        defer { router.reset() }
+        var requests = [LiveRequest]()
+        router.onRequest = { requests.append($0) }
+
+        func sendTurn(_ id: String, _ transcript: String, createdID: String, toolName: String, args: String) {
+            router.ingest(["type": "input_audio_buffer.speech_started", "item_id": id])
+            router.ingest(["type": "input_audio_buffer.speech_stopped", "item_id": id])
+            router.ingest(["type": "conversation.item.input_audio_transcription.completed",
+                           "item_id": id, "transcript": transcript])
+            router.ingest(["type": "response.created", "response": ["id": createdID]])
+            let item: Event = ["type": "function_call", "status": "completed", "call_id": "call-\(createdID)",
+                               "name": toolName, "arguments": args]
+            router.ingest(["type": "response.done", "response": ["id": createdID, "status": "completed", "output": [item]]])
+        }
+
+        // 1. Malformed perform_action recovers via needsIntentReview (without approving extra keys)
+        sendTurn("bad-perf", "往下翻一下", createdID: "r-bad-perf", toolName: "perform_action", args: #"{"kind":"scroll","goal":"往下翻"}"#)
+        try check(requests.last?.decision.kind == .delegate && requests.last?.decision.needsIntentReview == true &&
+                  requests.last?.utterance == "往下翻一下",
+                  "malformed perform_action recovers safely via intent review")
+        let beforeDup = requests.count
+        sendTurn("dup-perf", "往下翻一下", createdID: "r-dup-perf", toolName: "perform_action", args: #"{"kind":"scroll","kind":"key","goal":"x"}"#)
+        try check(requests.count == beforeDup || requests.last?.decision.kind == .ask,
+                  "duplicate keys in perform_action never recover as delegate")
+
+        // 2. Timeout on Turn A must not poison a subsequent <400ms Turn B
+        router.ingest(["type": "input_audio_buffer.speech_started", "item_id": "timeout-a"])
+        router.ingest(["type": "input_audio_buffer.speech_stopped", "item_id": "timeout-a"])
+        router.ingest(["type": "conversation.item.input_audio_transcription.completed",
+                       "item_id": "timeout-a", "transcript": "前一句话"])
+        let deadline = ContinuousClock.now + .seconds(3)
+        while router.waiting && .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        let beforeShort = requests.count
+        sendTurn("short-b", "继续", createdID: "r-short-b", toolName: "resume_task", args: "{}")
+        try check(requests.count == beforeShort + 1 && requests.last?.decision.kind == .resume,
+                  "timed-out turn does not quarantine subsequent short <400ms turn")
+
+        // 3. >=400ms turn where transcription.completed arrives before speech_stopped still prunes pre-turn orphan quarantine
+        router.ingest(["type": "input_audio_buffer.speech_started", "item_id": "pre-c"])
+        router.ingest(["type": "input_audio_buffer.speech_stopped", "item_id": "pre-c"])
+        router.ingest(["type": "input_audio_buffer.speech_started", "item_id": "long-d"])
+        try await Task.sleep(for: .milliseconds(420))
+        router.ingest(["type": "conversation.item.input_audio_transcription.completed",
+                       "item_id": "long-d", "transcript": "往下滚动页面"])
+        router.ingest(["type": "input_audio_buffer.speech_stopped", "item_id": "long-d"])
+        router.ingest(["type": "response.created", "response": ["id": "r-long-d"]])
+        let scrollCall: Event = ["type": "function_call", "status": "completed", "call_id": "call-long-d",
+                                 "name": "perform_action", "arguments": #"{"kind":"scroll","goal":"往下滚动","x":500,"y":500,"dy":-300}"#]
+        router.ingest(["type": "response.done", "response": ["id": "r-long-d", "status": "completed", "output": [scrollCall]]])
+        try check(requests.last?.decision.kind == .perform && requests.last?.decision.operation?.kind == .scroll,
+                  ">=400ms turn with completed before speech_stopped clears pre-turn orphan quarantine")
     }
 }

@@ -121,10 +121,9 @@ struct LiveModelRouting: Sendable {
     /// window. Focus, video motion and loading alone do not warrant a switch.
     static func advancesPhase(_ evidence: ActionFeedback.Evidence, after action: Kind) -> Bool {
         switch evidence {
-        case .window, .title, .controls, .target, .content: return true
+        case .window, .title, .controls, .content: return true
         case .viewport: return action == .scroll
-        case .editor: return action == .text || action == .key
-        case .focus, .focusReady, .screen, .loading, .background, .unchanged: return false
+        case .target, .editor, .focus, .focusReady, .screen, .loading, .background, .unchanged: return false
         }
     }
 

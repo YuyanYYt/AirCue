@@ -95,11 +95,26 @@ enum LiveControlEvidence {
     let request: LiveRequest
     let source: LiveSceneSampler.Evidence
 
+    func permits(_ action: Action, in frame: Observation) -> Bool {
+        switch request.decision.kind {
+        case .click:
+            return action == request.decision.proposedTap && source.permits(action, in: frame)
+        case .perform:
+            return action == request.decision.operation && source.operationRejection(action, in: frame) == nil
+        default: return false
+        }
+    }
+
     func candidate(in frame: Observation, after previous: LiveTapRecord?) -> Action? {
         evaluate(in:frame, after:previous).action
     }
 
     func evaluate(in frame: Observation, after previous: LiveTapRecord?) -> (action:Action?, reason:String) {
+        if let action = request.decision.operation, request.decision.kind == .perform {
+            if let reason = source.operationRejection(action, in: frame) { return (nil, reason) }
+            guard previous?.repeats(action, in: frame) != true else { return (nil, "repeat") }
+            return (action, "confirmed")
+        }
         guard let tap = request.decision.proposedTap, let point = tap.point?.global(in:frame.bounds)
         else { return (nil, "invalid_proposal") }
         if let reason = source.rejection(of:tap, in:frame) { return (nil, reason) }
@@ -118,22 +133,39 @@ struct LiveTapRecord {
     let window: CGWindowID
     let point: CGPoint
     let control: CGRect?
+    let action: Action?
 
-    init(in frame: Observation, at point: CGPoint, control: CGRect? = nil) {
+    init(in frame: Observation, at point: CGPoint, control: CGRect? = nil, action: Action? = nil) {
         self.pid = frame.pid
         self.window = frame.windowID
         self.point = point
         self.control = control
+        self.action = action
     }
 
     func sameWindow(_ frame: Observation) -> Bool {
         pid == frame.pid && window == frame.windowID
     }
 
-    func repeats(_ action: Action, in frame: Observation) -> Bool {
-        guard sameWindow(frame), [.click, .clickElement, .confirm, .mouseDown].contains(action.kind),
-              let next = try? action.target(in: frame) else { return false }
-        return control?.contains(next) == true || hypot(point.x - next.x, point.y - next.y) < 15
+    func repeats(_ nextAction: Action, in frame: Observation) -> Bool {
+        guard sameWindow(frame) else { return false }
+        if [.click, .clickElement, .confirm, .mouseDown].contains(nextAction.kind),
+           let next = try? nextAction.target(in: frame) {
+            if let prev = action, ![.click, .clickElement, .confirm, .mouseDown].contains(prev.kind) {
+                return false
+            }
+            return control?.contains(next) == true || hypot(point.x - next.x, point.y - next.y) < 15
+        }
+        guard let prev = action, prev.kind == nextAction.kind else { return false }
+        switch nextAction.kind {
+        case .text: return prev.text == nextAction.text
+        case .activate: return prev.app?.lowercased() == nextAction.app?.lowercased()
+        case .search: return prev.scope == nextAction.scope && prev.text == nextAction.text
+        case .drag: return prev.from == nextAction.from && prev.to == nextAction.to
+        case .key: return prev.keys == ["RETURN"] && nextAction.keys == ["RETURN"]
+        case .scroll: return false
+        default: return false
+        }
     }
 }
 
@@ -223,8 +255,38 @@ enum LiveClickReview {
         }
     }
 
+    static func canReview(_ evidence: ActionFeedback.Evidence, for kind: Kind) -> Bool {
+        switch kind {
+        case .activate:
+            switch evidence {
+            case .unchanged, .background, .focus, .focusReady: return false
+            case .window, .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+            }
+        case .key, .text, .search:
+            switch evidence {
+            case .unchanged, .background: return false
+            case .focus, .focusReady, .window, .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+            }
+        case .scroll, .drag:
+            switch evidence {
+            case .unchanged, .background, .focus, .focusReady, .window: return false
+            case .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+            }
+        default:
+            return canReview(evidence)
+        }
+    }
+
+    static func canFinish(_ decision: LiveDecision, evidence: ActionFeedback.Evidence,
+                          refreshed: Bool, multiStep: Bool) -> Bool {
+        guard decision.kind == .finish, decision.remaining?.trimmed.isEmpty != false else { return false }
+        guard ![.unchanged, .focus, .focusReady, .background].contains(evidence),
+              evidence != .loading || refreshed else { return false }
+        return !(multiStep || refreshed) || decision.evidence?.trimmed.isEmpty == false
+    }
+
     enum Result: Equatable {
-        case finish(String), ask(String), click, observe, fallback
+        case finish(String), ask(String), click, perform, observe, pause(String), cancel(String), fallback
     }
 
     static func interpret(_ decision: LiveDecision, loading: Bool, waited: Bool) -> Result {
@@ -234,6 +296,7 @@ enum LiveClickReview {
         case .ask: return .ask(decision.text)
         case .observe: return waited ? .fallback : .observe
         case .click: return loading || decision.proposedTap == nil ? .fallback : .click
+        case .perform: return loading || decision.operation == nil ? .fallback : .perform
         case .delegate, .steer, .cancel, .resume, .pause, .status: return .fallback
         }
     }

@@ -66,7 +66,7 @@ import Foundation
     /// a real action from the same user turn. Never synthesize a transcript.
     func next(after request: LiveRequest, send: () throws -> Void) async -> LiveRequest? {
         guard !Task.isCancelled, isCurrent(request), request.callID != nil,
-              request.decision.kind == .click || request.decision.kind == .observe else { return nil }
+              request.decision.isDirect || request.decision.kind == .observe else { return nil }
         let follow = Turn(UUID().uuidString, epoch: epoch)
         follow.parent = request
         follow.transcript = request.utterance
@@ -116,10 +116,10 @@ import Foundation
         turn = nil
     }
 
-    private func retire(_ active: Turn, sent: Bool = true) {
+    private func retire(_ active: Turn, sent: Bool = true, quarantine: Bool = true) {
         guard turn === active else { return }
         let cancel = sent && active.end != nil && active.result == nil
-        if cancel && active.responseID == nil {
+        if quarantine && cancel && active.responseID == nil && active.parent == nil {
             pruneUnassigned()
             let now = ContinuousClock.now
             unassignedExpiries.append((created: now, expires: now + .milliseconds(450)))
@@ -128,6 +128,16 @@ import Foundation
         active.reply?.resume(returning: nil)
         active.reply = nil
         if cancel { onCancelResponse?() }
+    }
+
+    private func markSpeechEnded(_ active: Turn) {
+        guard active.end == nil else { return }
+        active.end = .init()
+        // If this turn spoke continuously for >= 400ms, any orphaned pre-turn cancel is already past RTT.
+        if ContinuousClock.now - active.startedAt >= .milliseconds(400) {
+            unassignedExpiries.removeAll { $0.created <= active.startedAt }
+        }
+        onSpeechEnd?()
     }
 
     private func begin(_ id: String) {
@@ -162,8 +172,8 @@ import Foundation
             if !unassignedExpiries.isEmpty {
                 unassignedExpiries.removeFirst()
                 remember(id)
-                // If speech B also ended within the overlap window, quarantine it.
-                if let active = turn, active.end != nil {
+                // If speech B also ended within the overlap window without a response yet, quarantine it.
+                if let active = turn, active.end != nil, active.responseID == nil, active.parent == nil {
                     active.invalidStream = true
                     active.responseID = id
                 }
@@ -177,12 +187,7 @@ import Foundation
         switch type {
         case "input_audio_buffer.speech_stopped":
             guard active.end == nil else { return }
-            active.end = .init()
-            // If this turn spoke continuously for >= 400ms, any orphaned pre-turn cancel is already past RTT.
-            if ContinuousClock.now - active.startedAt >= .milliseconds(400) {
-                unassignedExpiries.removeAll { $0.created <= active.startedAt }
-            }
-            onSpeechEnd?()
+            markSpeechEnded(active)
             arm(active, ms: 1800)
         case "conversation.item.input_audio_transcription.text", "conversation.item.input_audio_transcription.delta":
             guard active.transcript == nil, !active.failed else { return }
@@ -226,8 +231,7 @@ import Foundation
                 active.transcript = text
             }
             if active.end == nil {
-                active.end = .init()
-                onSpeechEnd?()
+                markSpeechEnded(active)
             }
             arm(active, ms: active.responseID == nil ? responseBudget : max(responseBudget, 1800))
             resolve(active)
@@ -294,7 +298,7 @@ import Foundation
             if active.parent == nil, active.epoch == epoch, turn == nil { onSettled?() }
         }
         if timedOut {
-            retire(active)
+            retire(active, sent: true, quarantine: false)
         } else {
             responseBudget = max(650, min(1800, (responseBudget * 3 + elapsed.ms * 2 + 160) / 4))
             end(active)
@@ -403,10 +407,17 @@ import Foundation
             let recoverable = (timedOut && active.result == nil) ||
                 (response["status"] as? String == "completed" &&
                     (output?.isEmpty == true || plainProseReply || (calls.count == 1 && callID != nil && missing)))
-            if unique, recoverable, !active.invalidStream, !active.failed,
-               name.isEmpty || name == LiveDecision.Kind.delegate.rawValue || name == LiveDecision.Kind.steer.rawValue {
+            let badPerform = name == LiveDecision.Kind.perform.rawValue &&
+                response["status"] as? String == "completed" && calls.count == 1 && callID != nil &&
+                !ReplyStream.hasDuplicateTopLevelKeys(raw) && raw == raw.redacted &&
+                ((try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])?["approve"] == nil)
+            if unique, (recoverable || badPerform), !active.invalidStream, !active.failed,
+               name.isEmpty || name == LiveDecision.Kind.delegate.rawValue ||
+               name == LiveDecision.Kind.steer.rawValue || name == LiveDecision.Kind.perform.rawValue {
                 let note = timedOut ? "答复超时，使用完整原话重新判断"
-                    : (plainProseReply ? "实时模型返回纯文本未调工具，使用完整原话重新判断" : "工具参数缺失，使用完整原话重新判断")
+                    : (plainProseReply ? "实时模型返回纯文本未调工具，使用完整原话重新判断"
+                       : (name == LiveDecision.Kind.perform.rawValue ? "perform_action 参数不完整，使用完整原话重新判断"
+                          : "工具参数缺失，使用完整原话重新判断"))
                 onMetric?("live.recover", elapsed, note)
                 let review = LiveDecision(kind:.delegate, text:transcript, needsIntentReview:true)
                 onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:review,

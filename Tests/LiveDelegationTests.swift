@@ -5,6 +5,7 @@ import Foundation
 
     static func run() async throws {
         try await LiveTaskStateTests.run()
+        try await LiveOperationTests.run()
         try await negotiation()
         try await cache()
         try await turns()
@@ -322,5 +323,32 @@ import Foundation
         try check(!bsFeedback.changed && (bsFeedback.plannerHint?.contains("placeholder") == true) &&
                   beforeEmpty.modelContext.contains("placeholder"),
                   "empty focused field reports placeholder hint and never loops on BACKSPACE")
+
+        // Normalized strategy / relation / topic decoding + sanitizeOperateArguments decision_required stripping
+        let normalizedDelegate = LiveDecision.decode(
+            #"{"goal":"继续排版","relation":" followUp ","strategy":" PARALLEL "}"#,
+            function: "delegate_task"
+        )
+        let snakeFollow = LiveDecision.decode(
+            #"{"goal":"继续排版","relation":"follow_up","strategy":"direct"}"#,
+            function: "delegate_task"
+        )
+        let normalizedTopic = LiveDecision.decode(#"{"text":"当前第 3 页","topic":" INDEPENDENT "}"#, function: "answer_user")
+        try check(normalizedDelegate?.relation == .followUp && normalizedDelegate?.strategy == .parallel &&
+                  snakeFollow?.relation == .followUp && snakeFollow?.strategy == .direct &&
+                  normalizedTopic?.topic == .independent,
+                  "normalizes strategy, relation and topic case/whitespace")
+        try check(LiveDecision.diagnoseFailure(#"{"goal":"x","strategy":"bogus"}"#, function: "delegate_task") == "bad_strategy" &&
+                  LiveDecision.diagnoseFailure(#"{"goal":"x","relation":"bogus"}"#, function: "delegate_task") == "bad_relation" &&
+                  LiveDecision.diagnoseFailure(#"{"text":"x","topic":"bogus"}"#, function: "answer_user") == "bad_topic",
+                  "diagnoses bad strategy, relation and topic")
+        let sanitizedClick = ReplyStream.sanitizeOperateArguments(#"{"kind":"click","x":100,"y":200,"decision_required":false}"#)
+        let parsedClick = try Core.parse(sanitizedClick)
+        try check(!sanitizedClick.contains("decision_required") && parsedClick.decision_required == nil &&
+                  parsedClick == (try Core.parse(#"{"kind":"click","x":100,"y":200}"#)),
+                  "sanitizeOperateArguments strips decision_required from non-ask actions")
+        let sanitizedAsk = ReplyStream.sanitizeOperateArguments(#"{"kind":"ask","question":"选哪项？","decision_required":true}"#)
+        try check(try Core.parse(sanitizedAsk).decision_required == true,
+                  "sanitizeOperateArguments preserves decision_required on ask")
     }
 }
