@@ -1843,6 +1843,35 @@ private extension SkydiveParityTests {
                   "BrowserTask.initialApp resolves '在这个浏览器里面...' to browser instead of keeping previous non-browser app")
 
         // 11. Episode Correction Preamble Stripping ("哦，说错了，应该是第一百七十一集") + Ba/Jiang Split-Clause Holding + WorkingMemory Hygiene
+        try check(DirectorBrainClient.advisorySystemPrompt.contains(AppRoutingPrompt.planning),
+                  "Parallel Slow Brain advisor shares universal AppRoutingPrompt.planning rules")
+        let adviceExec = DirectorJSONExtractor.parseAdvice("""
+        <think>当前已有单一素材，可拆分为多段短镜头重排。</think>
+        {"verdict":"execute","strategy":"拆分现有片段做快切蒙太奇","nextSteps":["将素材拖入时间轴","使用快捷键分割为多段镜头"],"preferShortcuts":true}
+        """)
+        let adviceAsk = DirectorJSONExtractor.parseAdvice(#"{"verdict":"ask","question":"请问要处理哪一个文件？"}"#)
+        try check(adviceExec == .execute(strategy: "拆分现有片段做快切蒙太奇",
+                                         nextSteps: ["将素材拖入时间轴", "使用快捷键分割为多段镜头"],
+                                         preferShortcuts: true) &&
+                  adviceAsk == .ask(question: "请问要处理哪一个文件？"),
+                  "DirectorJSONExtractor.parseAdvice parses both execute and ask verdicts cleanly")
+        try check(DirectorBrainClient.isProtectedUserGateQuestion("该剧需要 VIP 会员，是否继续？") &&
+                  DirectorBrainClient.isProtectedUserGateQuestion("需要输入登录密码才能继续") &&
+                  !DirectorBrainClient.isProtectedUserGateQuestion("当前只有一个日落片段，需要导入更多素材吗？"),
+                  "isProtectedUserGateQuestion protects auth/VIP/payment/delete gates without blocking normal creative rescues")
+
+        var autoDirPrefs = Preferences()
+        let groundProv = ProviderPreset(id: "ground-http", name: "VL", baseURL: "https://api.example.com/v1",
+                                        apiProtocol: .responses, model: "fast-vl-35b", fallbackModel: "flagship-vl-max")
+        var rtcProv = ProviderPreset(id: "rtc-main", name: "RTC", baseURL: "https://api.example.com/v1",
+                                     apiProtocol: .webrtc, model: "qwen3.8-omni-flash-realtime", fallbackModel: "fast-vl-35b")
+        rtcProv.groundingProviderID = groundProv.id
+        autoDirPrefs.providers = [rtcProv, groundProv]
+        autoDirPrefs.activeProviderID = rtcProv.id
+        autoDirPrefs.dualBrainEnabled = true
+        try check(autoDirPrefs.directorPreferences()?.model == "flagship-vl-max",
+                  "directorPreferences() auto-prefers strongest configured fallback tier over mid-tier grounding model")
+
         let parsedInterjectionEdit = SpokenEdit.parse("哦，说错了，应该是第一百七十一集")
         try check(parsedInterjectionEdit == .rank("第一百七十一", replacing: nil) &&
                   parsedInterjectionEdit?.applying(to: "的第三百一十一集", target: nil, apps: []) == "的第一百七十一集",

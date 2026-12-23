@@ -1966,6 +1966,7 @@ final class Session: ObservableObject {
     private func finish(_ state:RunState,_ message:String,show:Bool=true,keepListening:Bool=false,
                         scheduleNext:Bool=true,finishedID:UUID?=nil) {
         let liveResult = liveClickGoal
+        let liveNeedReview = liveJob?.decision.needsIntentReview == true
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         finishLive(state, message)
@@ -2024,7 +2025,7 @@ final class Session: ObservableObject {
         capsuleIntentTag=""
         slowConnection=false
         let isConversationalReply = state == .question || (!practiceMode && state == .completed &&
-            (liveResult || (step <= 1 && SpeechCommands.isConversationalSpeech(activeGoal))))
+            (liveResult || (liveNeedReview && step <= 1) || (step <= 1 && SpeechCommands.isConversationalSpeech(activeGoal))))
         if isConversationalReply && !message.trimmed.isEmpty {
             presentConversationalBubble(message, autoFadeAfter: state == .question ? 8.0 : 4.2)
         } else if state == .failed && !message.trimmed.isEmpty {
@@ -2259,24 +2260,30 @@ extension Session {
                 route:prefs.privatePointer ? "overlay":"system")
     }
 
-    private func loop(id:UUID,target:AppTarget?,goal:String,guideForRun:Bool=false) async throws {
-        let complexWorkflow = !practiceMode && !strictForRun && !guideForRun && !liveClickGoal &&
-            liveJob?.decision.needsIntentReview != true &&
-            DualBrainRouter.requiresDirectorPlan(goal, apps: apps)
-        if complexWorkflow,
-           prefs.dualBrainEnabled,
-           let directorPrefs = prefs.directorPreferences(),
-           let directorProvider = try? resolveProvider(directorPrefs) {
-            if let dualSummary = try await performDualBrainLoop(
-                id: id,
-                target: target,
-                goal: goal,
-                directorProvider: directorProvider
-            ) {
-                finish(.completed, dualSummary)
-                return
+    private func effectivePlanningGoal(for goal: String) -> String {
+        var parts = [goal.trimmed]
+        if let decision = liveJob?.decision, !decision.needsIntentReview {
+            let interpreted = decision.text.trimmed
+            if !interpreted.isEmpty, interpreted != goal.trimmed, !goal.contains(interpreted) {
+                parts.append("实时语义理解：\(String(interpreted.redacted.compact.prefix(220)))")
             }
         }
+        if !workingMemory.isExpired(), goal.trimmed.count <= 28 {
+            let macro = workingMemory.macroObjective.trimmed
+            if !macro.isEmpty, !parts.joined().contains(macro) {
+                parts.append("当前主线：\(String(macro.prefix(120)))")
+            }
+        }
+        return parts.joined(separator: "；")
+    }
+
+    private func loop(id:UUID,target:AppTarget?,goal:String,guideForRun:Bool=false) async throws {
+        // Fast Brain starts at 0ms without blocking on an upfront 4–5s serial Director call;
+        // Slow Brain runs concurrently inside `performGoal` (phase-synchronized) and takes over on stall or premature ask.
+        let planningGoal = effectivePlanningGoal(for: goal)
+        let complexWorkflow = !practiceMode && !strictForRun && !guideForRun && !liveClickGoal &&
+            liveJob?.decision.needsIntentReview != true &&
+            DualBrainRouter.requiresDirectorPlan(planningGoal, apps: apps)
         let parts=usesLiveDelegation || practiceMode || strictForRun || guideForRun ? [goal] : CommandPlan.steps(goal,apps:apps)
         let clauseEpisode = CommandPlan.steps(goal, apps: apps).reversed().compactMap(SearchSequence.episodeLabel).first
             ?? liveJob.flatMap { SearchSequence.episodeLabel($0.decision.text) }
@@ -3156,8 +3163,109 @@ extension Session {
         var consecutiveDeadScrolls=0
         var ordinalHint=false
         var phaseBoundary=false
-        let needsExtendedBudget = !practiceMode && (episode != nil || DualBrainRouter.requiresDirectorPlan(goal, apps: apps))
+        let planningGoalForSlowBrain = effectivePlanningGoal(for: goal)
+        let isComplexTask = !practiceMode && !strictForRun && !guide && !liveClickGoal && linkArea == nil &&
+            DualBrainRouter.requiresDirectorPlan(planningGoalForSlowBrain, apps: apps)
+        let needsExtendedBudget = !practiceMode && (episode != nil || isComplexTask)
         let stepBudget = stepLimitOverride ?? (needsExtendedBudget ? max(config.maxSteps, 24) : config.maxSteps)
+
+        struct ShadowPhase {
+            let pid: pid_t
+            let bundle: String
+            let windowID: CGWindowID
+            let windowTitle: String
+            let sample: [UInt8]
+            func matches(_ f: Observation) -> Bool {
+                pid == f.pid && bundle == f.bundle && windowID == f.windowID &&
+                    windowTitle == f.ax.windowTitle && Core.change(sample, f.picture.sample) < 0.18
+            }
+        }
+        @MainActor final class ShadowResultBox {
+            private(set) var settled = false
+            private(set) var value: DirectorAdvice?
+            private var waiters: [(UUID, CheckedContinuation<DirectorAdvice?, Never>)] = []
+            func complete(_ advice: DirectorAdvice?) {
+                guard !settled else { return }
+                settled = true
+                value = advice
+                let pending = waiters
+                waiters.removeAll()
+                for (_, cont) in pending { cont.resume(returning: advice) }
+            }
+            func wait(timeoutMs: Int) async -> DirectorAdvice? {
+                if settled { return value }
+                let token = UUID()
+                return await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        if settled { cont.resume(returning: value); return }
+                        waiters.append((token, cont))
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(timeoutMs))
+                            self?.cancelWaiter(token)
+                        }
+                    }
+                } onCancel: {
+                    Task { @MainActor [weak self] in self?.cancelWaiter(token) }
+                }
+            }
+            private func cancelWaiter(_ token: UUID) {
+                guard let idx = waiters.firstIndex(where: { $0.0 == token }) else { return }
+                let (_, cont) = waiters.remove(at: idx)
+                cont.resume(returning: nil)
+            }
+        }
+        struct ShadowAdvisory {
+            let phase: ShadowPhase
+            let box: ShadowResultBox
+            let task: Task<Void, Never>
+            var consumed: Bool = false
+        }
+        let shadowDirectorPrefs: Preferences? = (!practiceMode && !ephemeral && !strictForRun && !guide &&
+            !liveClickGoal && linkArea == nil && prefs.dualBrainEnabled && client is ModelClient)
+            ? prefs.directorPreferences() : nil
+        var shadowAdvisory: ShadowAdvisory?
+        var shadowLaunches = 0
+        var rescuedAskPhases = Set<String>()
+        var totalAskRescues = 0
+        defer { shadowAdvisory?.task.cancel() }
+
+        func launchShadowSlowBrain(on currentFrame: Observation, appsLines: [String], histSnapshot: [String], fastQuestion: String? = nil) -> ShadowAdvisory? {
+            guard let httpClient = client as? ModelClient, let dirPrefs = shadowDirectorPrefs else { return nil }
+            let phase = ShadowPhase(pid: currentFrame.pid, bundle: currentFrame.bundle, windowID: currentFrame.windowID,
+                                    windowTitle: currentFrame.ax.windowTitle, sample: currentFrame.picture.sample)
+            let box = ShadowResultBox()
+            let jpeg = currentFrame.picture.jpeg
+            let ctx = currentFrame.modelContext
+            let goalSnap = planningGoalForSlowBrain
+            let task = Task<Void, Never> {
+                do {
+                    let dirProvider = try await Task.detached(priority: .userInitiated) { try resolve(dirPrefs) }.value
+                    guard !Task.isCancelled else { box.complete(nil); return }
+                    let advice = try await DirectorBrainClient.advise(
+                        client: httpClient,
+                        provider: dirProvider,
+                        goal: goalSnap,
+                        frameJPEG: jpeg,
+                        modelContext: ctx,
+                        apps: appsLines,
+                        history: histSnapshot,
+                        fastBrainQuestion: fastQuestion
+                    )
+                    box.complete(Task.isCancelled ? nil : advice)
+                } catch {
+                    box.complete(nil)
+                }
+            }
+            return ShadowAdvisory(phase: phase, box: box, task: task)
+        }
+
+        func formatSlowBrainGuidance(strategy: String, nextSteps: [String], preferShortcuts: Bool, rejectedAsk: String? = nil) -> String {
+            let stepList = nextSteps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "；")
+            let askNote = rejectedAsk.map { "（慢脑已判定无需因「\(String($0.redacted.compact.prefix(48)))」反问停止，请直接基于当前画面动手推进）" } ?? ""
+            let shortcutNote = preferShortcuts ? "（优先使用确定性原生快捷键）" : ""
+            return "【并行慢脑深度解法接管（须对照当前最新画面核实后执行，严禁盲用旧坐标）】总体思路：\(strategy)。建议按序推进：\(stepList)\(shortcutNote)\(askNote)"
+        }
+
         while step<stepBudget {
             try guardCurrent(id)
             let activeSiteReview = siteEntered ? nil : siteReview
@@ -3280,6 +3388,37 @@ extension Session {
                 practiceMode ? [] : apps.filter { $0.id == frame.bundle || $0.mentioned(in: activeGoal) },
                 running: runningIDs
             )
+            // Phase-Synchronized Parallel Slow Brain: runs concurrently off the critical path (0ms fast-brain delay)
+            // and seamlessly hands over its concrete strategy whenever Fast Brain stalls on the same screen phase.
+            if !hasLocalTarget, let dirPrefs = shadowDirectorPrefs,
+               activeSiteReview == nil, confirmBeforeFollowUp == nil,
+               (isComplexTask || episode != nil || modelRequestsDetail || step >= 2) {
+                if let existing = shadowAdvisory, !existing.phase.matches(frame) {
+                    existing.task.cancel()
+                    shadowAdvisory = nil
+                }
+                if (needsSelfCorrection || consecutiveDeadScrolls >= 1),
+                   let existing = shadowAdvisory, !existing.consumed, existing.phase.matches(frame) {
+                    let waitMs = existing.box.settled ? 0 : (policy.ineffective >= 1 || consecutiveDeadScrolls >= 1 ? 1800 : 0)
+                    let advice: DirectorAdvice? = existing.box.settled ? existing.box.value : (waitMs > 0 ? await existing.box.wait(timeoutMs: waitMs) : nil)
+                    try guardCurrent(id)
+                    if case let .execute(strategy, nextSteps, preferShortcuts) = advice, existing.phase.matches(frame) {
+                        shadowAdvisory?.consumed = true
+                        lastThought = strategy
+                        history.append(formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps, preferShortcuts: preferShortcuts))
+                        measure("dualbrain.advise.hit", modelStart, "并行慢脑接管 · \(strategy)", frame: frame, route: dirPrefs.model)
+                        log("并行慢脑介入", detail: strategy, icon: "brain.head.profile")
+                        let topStage = routing.stages.count - 1
+                        if modelStage < topStage {
+                            try await switchPlanner(to: topStage, reason: "dualbrain_advise")
+                        }
+                    }
+                }
+                if shadowAdvisory == nil, shadowLaunches < 3, activeProvider?.preferences.model != dirPrefs.model {
+                    shadowLaunches += 1
+                    shadowAdvisory = launchShadowSlowBrain(on: frame, appsLines: offeredApps.plannerLines, histSnapshot: Array(history.suffix(6)))
+                }
+            }
             if ordinal && !ordinalHint {
                 ordinalHint=true
                 history.append("这里的第几项指画面中内容区按视觉顺序排列的结果。控件编号不是排序。排除窗口按钮、导航、工具栏、分类和广告。请在结果卡片的标题或图片内部用 click 给出坐标。不能确定请 ask。")
@@ -3609,6 +3748,52 @@ extension Session {
                 return practiceMode ? "练习完成，已模拟发送一次。没有联系任何人。" : a.desc
             }
             if a.kind == .ask {
+                // Trigger B: Before surfacing a fast-brain `ask` on non-sensitive tasks, consult the parallel Slow Brain
+                // (at most once per window phase, max 2 per run) to rescue premature refusals with an executable plan.
+                let phaseKey = "\(frame.pid)|\(frame.windowID)|\(frame.ax.windowTitle)"
+                let canRescueAsk = !practiceMode && !ephemeral && !strictForRun && !guide &&
+                    activeSiteReview == nil && confirmBeforeFollowUp == nil &&
+                    !DirectorBrainClient.isProtectedUserGateQuestion(a.desc) &&
+                    totalAskRescues < 2 && !rescuedAskPhases.contains(phaseKey) &&
+                    shadowDirectorPrefs != nil &&
+                    (activeProvider?.preferences.model != shadowDirectorPrefs?.model || modelStage < routing.stages.count - 1)
+                if canRescueAsk, let dirPrefs = shadowDirectorPrefs {
+                    rescuedAskPhases.insert(phaseKey)
+                    totalAskRescues += 1
+                    var advice: DirectorAdvice?
+                    if let existing = shadowAdvisory, !existing.consumed, existing.phase.matches(frame) {
+                        advice = await existing.box.wait(timeoutMs: 4500)
+                        try guardCurrent(id)
+                        if advice != nil { shadowAdvisory?.consumed = true }
+                    }
+                    if advice == nil {
+                        if let fresh = launchShadowSlowBrain(on: frame, appsLines: offeredApps.plannerLines,
+                                                             histSnapshot: Array(history.suffix(6)), fastQuestion: a.desc) {
+                            shadowAdvisory?.task.cancel()
+                            shadowAdvisory = fresh
+                            advice = await fresh.box.wait(timeoutMs: 9000)
+                            try guardCurrent(id)
+                            shadowAdvisory?.consumed = true
+                        }
+                    }
+                    if case let .execute(strategy, nextSteps, preferShortcuts) = advice {
+                        let freshFrame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        if frame.sameWindow(freshFrame) {
+                            frame = freshFrame
+                            lastThought = strategy
+                            history.append(formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps,
+                                                                   preferShortcuts: preferShortcuts, rejectedAsk: a.desc))
+                            measure("dualbrain.rescue_ask", modelStart, "慢脑拦截过早反问并接管 · \(strategy)", frame: frame, route: dirPrefs.model)
+                            log("慢脑接管继续执行", detail: strategy, icon: "brain.head.profile")
+                            let topStage = routing.stages.count - 1
+                            if modelStage < topStage {
+                                try await switchPlanner(to: topStage, reason: "dualbrain_rescue")
+                            }
+                            continue
+                        }
+                    }
+                }
                 log("等待补充",detail:a.desc,icon:a.symbol,ms:elapsed)
                 finish(.question,a.desc);return nil
             }

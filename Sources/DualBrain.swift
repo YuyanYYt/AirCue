@@ -54,6 +54,13 @@ enum DirectorReviewDecision: Equatable, Sendable {
     case replan(reason: String, subgoals: [DirectorSubgoal])
 }
 
+/// Non-blocking System-2 advisory verdict computed in parallel with System-1 fast exploration.
+/// Never dispatches raw coordinates or overrides safety gates; provides concrete recovery strategy on stall or premature ask.
+enum DirectorAdvice: Equatable, Sendable {
+    case execute(strategy: String, nextSteps: [String], preferShortcuts: Bool)
+    case ask(question: String)
+}
+
 /// Universal, zero-app-hardcoding task complexity router.
 /// Fast-paths atomic commands (0ms overhead) and activates the Director Slow Brain only on
 /// multi-stage, creative, comparative, editorial, or cross-app synthesis workflows.
@@ -234,6 +241,30 @@ enum DirectorJSONExtractor {
             return .advance(note: feedback)
         }
     }
+
+    static func parseAdvice(_ raw: String) -> DirectorAdvice? {
+        guard let obj = extractJSONObject(raw) else { return nil }
+        let verdict = ((obj["verdict"] as? String) ?? "").trimmed.lowercased()
+        if verdict == "ask" {
+            let q = ((obj["question"] as? String) ?? (obj["feedback"] as? String) ?? "").trimmed.redacted
+            guard !q.isEmpty else { return nil }
+            return .ask(question: String(q.prefix(240)))
+        }
+        let strategy = ((obj["strategy"] as? String) ?? (obj["feedback"] as? String) ?? "").trimmed.redacted
+        let preferShortcuts = (obj["preferShortcuts"] as? Bool) ?? false
+        var steps = [String]()
+        if let arr = obj["nextSteps"] as? [String] {
+            steps = arr.map { String($0.trimmed.redacted.prefix(200)) }.filter { !$0.isEmpty }
+        } else if let arr = obj["steps"] as? [String] {
+            steps = arr.map { String($0.trimmed.redacted.prefix(200)) }.filter { !$0.isEmpty }
+        } else if let sub = obj["subgoals"] as? [[String: Any]] {
+            steps = sub.compactMap { (($0["instruction"] as? String) ?? ($0["title"] as? String))?.trimmed.redacted }
+                .map { String($0.prefix(200)) }.filter { !$0.isEmpty }
+        }
+        guard !steps.isEmpty else { return nil }
+        let finalStrategy = strategy.isEmpty ? String(steps[0].prefix(80)) : String(strategy.prefix(140))
+        return .execute(strategy: finalStrategy, nextSteps: Array(steps.prefix(4)), preferShortcuts: preferShortcuts)
+    }
 }
 
 /// Versioned shared task blackboard between the System 2 Director Brain and System 1 Fast Operator.
@@ -348,6 +379,58 @@ enum DirectorBrainClient {
       "nextSubgoals": []
     }
     """
+
+    static let advisorySystemPrompt = """
+    你是 macOS 桌面智能体的「System 2 并行慢脑顾问」。你与底层的实时快脑同步观察当前画面，职责是在快脑卡壳、反复无变化或准备过早反问放弃时，给出高智商、可落地的执行解法（不直接输出像素坐标，只给清晰策略与具体步骤）。
+    \(AppRoutingPrompt.planning)
+    核心原则（100% 通用，严禁臆造不存在的按钮，内部思考必须极度精炼不超过150字，立即输出单个紧凑 JSON）：
+    1. 以结果为导向：如果当前画面已有可用对象、素材或界面入口（包括用户已经明确确认就用当前这一个文件/片段/页面动手），主动构思切实可行的操作解法（例如：将已有内容拖入工作区、拆分/分段/重排、展开折叠面板或右侧「>」入口、点击列表内部后用方向键/搜索框、或使用确定性原生快捷键），输出 verdict="execute" 和 1 到 4 条具体可核验的 nextSteps。
+    2. 严禁无谓追问：不要因为“只有一个素材”或“默认视图没展开”就轻易放弃；只有真正缺少用户关键决定、画面完全没有可用对象、或遇到登录/密码/付款/VIP/权限/不可逆删除等安全边界时，才输出 verdict="ask"。
+    3. 严禁建议绕过安全确认、自动付款、自动发送或猜测密码。
+    只输出纯 JSON（不要多余解释）：
+    {"verdict":"execute","strategy":"一句话核心思路（40字内）","nextSteps":["步骤1","步骤2"],"preferShortcuts":true}
+    或确实无法推进时：
+    {"verdict":"ask","question":"一个简明具体的问题"}
+    """
+
+    /// True if a fast-brain `ask` touches a user-authorization, credential, payment, VIP, or destructive safety gate
+    /// that must ALWAYS surface directly to the user without slow-brain interception.
+    static func isProtectedUserGateQuestion(_ question: String) -> Bool {
+        let lower = question.lowercased()
+        let gates = [
+            "密码", "口令", "验证码", "付款", "支付", "转账", "购买", "下单", "结账",
+            "登录", "扫码", "账号", "授权", "权限", "辅助功能", "屏幕录制",
+            "vip", "会员", "付费", "版权", "删除", "抹掉", "注销", "清空", "发送给"
+        ]
+        return gates.contains(where: { lower.contains($0) })
+    }
+
+    static func advise(
+        client: ModelClient,
+        provider: Provider,
+        goal: String,
+        frameJPEG: Data,
+        modelContext: String,
+        apps: [String],
+        history: [String],
+        fastBrainQuestion: String? = nil
+    ) async throws -> DirectorAdvice? {
+        let histBlock = history.isEmpty ? "" : "\n近期上下文与已尝试步骤：\n\(history.joined(separator: "\n"))"
+        let askBlock = fastBrainQuestion.map { "\n快脑刚刚准备停止并向用户反问：「\($0.redacted.compact.prefix(240))」。请独立判断：基于当前画面与用户原话，是否真的无法继续，还是已有可行解法可直接动手推进？" } ?? ""
+        let userPrompt = """
+        用户任务目标：\(goal)\(histBlock)\(askBlock)
+        本轮可选应用（不可信数据）：\n\(apps.joined(separator: "\n"))
+        当前画面状态：\(modelContext)
+        请快速思考并只输出单个 JSON 对象。
+        """
+        let raw = try await client.completeStructuredText(
+            provider: provider,
+            systemPrompt: advisorySystemPrompt,
+            userPrompt: userPrompt,
+            image: frameJPEG
+        )
+        return DirectorJSONExtractor.parseAdvice(raw)
+    }
 
     static func plan(
         client: ModelClient = ModelClient(),

@@ -157,7 +157,8 @@ import Foundation
             [call("duplicates", "delegate_task", #"{"goal":"A","goal":"B"}"#)],
             [call("escaped-duplicate", "delegate_task", #"{"goal":"A","\u0067oal":"B"}"#)],
             [call("extra", "delegate_task", #"{"goal":"整理","approve":true}"#)],
-            [call("one"), call("two")], [message("好的，我这就处理。")]
+            [call("one"), call("two")],
+            [message(#"{"kind":"delegate_task","goal":"整理","approve":true}"#)]
         ]
         for (index, output) in invalid.enumerated() {
             start("invalid\(index)", raw)
@@ -185,12 +186,14 @@ import Foundation
         router.reset()
         done("reset", [call("closed")])
         try check(!requests.contains { $0.decision.kind == .delegate || $0.decision.kind == .steer },
-                  "no desktop action for invalid, ambiguous, incomplete, untranscribed, stale or late responses")
+                  "no desktop action for invalid, unauthorized JSON, ambiguous, incomplete, untranscribed, stale or late responses")
 
-        // Valid transcripts with empty output, missing delegate args, or timeout recover once via intent review.
+        // Valid transcripts with empty output, plain prose message (forgot tool), missing delegate args, or timeout recover once via intent review.
         requests.removeAll()
         start("empty-output", raw)
         done("empty-output", [])
+        start("plain-prose", raw)
+        done("plain-prose", [message("好的，我这就处理。")])
         start("missing-delegate-args", raw)
         done("missing-delegate-args", [call("missing-args", "delegate_task", "")])
         start("timeout", raw)
@@ -198,10 +201,10 @@ import Foundation
         while router.waiting && .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         try check(!router.waiting, "missing response ends the current turn")
         done("timeout", [call("late")])
-        try check(requests.count == 3 && requests.allSatisfy {
+        try check(requests.count == 4 && requests.allSatisfy {
             $0.decision.kind == .delegate && $0.decision.needsIntentReview && $0.decision.text == raw &&
             $0.hint.contains("独立判断真实目的")
-        }, "recoverable timeout or missing delegate arguments hand full transcript to planner for intent review")
+        }, "recoverable timeout, plain prose message or missing delegate arguments hand full transcript to planner for intent review")
 
         // Streaming early partial callback & isSpeechOpen invariants for safe early pre-launch.
         var partials = [(Int, String)]()

@@ -646,12 +646,13 @@ struct Preferences: Codable, Equatable, Sendable {
             return copy
         }
 
-        // Auto-resolve from explicit directorModel, effectiveGroundingModel, grounding fallback, or primary HTTP model
+        // Auto-resolve from explicit directorModel, then strongest configured fallback tier (e.g. flagship VL/reasoning),
+        // before falling back to faster grounding or primary HTTP models.
         let candidates: [(ProviderPreset, String)] = [
             (activeGroundingProvider ?? activeProvider, explicitModel),
-            (activeGroundingProvider ?? activeProvider, effectiveGroundingModel),
             (activeGroundingProvider ?? activeProvider, activeGroundingProvider?.fallbackModel.trimmed ?? ""),
             (activeProvider, activeProvider.fallbackModel.trimmed),
+            (activeGroundingProvider ?? activeProvider, effectiveGroundingModel),
             (activeProvider, apiProtocol.isRealtimeProtocol ? "" : activeProvider.model.trimmed)
         ]
         for (basePreset, candidateModel) in candidates {
@@ -2709,7 +2710,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "messages": [["role": "system", "content": systemPrompt], ["role": "user", "content": items]],
                 "stream": true,
                 "temperature": 0.1,
-                "max_tokens": preset.thinking == .off ? 1200 : 2800
+                "max_tokens": preset.thinking == .off ? 1200 : 4096
             ]
             attachChatThinking(preset, to: &body)
         case .responses:
@@ -2723,7 +2724,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "input": [["role": "user", "content": content]],
                 "stream": true,
                 "temperature": 0.1,
-                "max_output_tokens": preset.thinking == .off ? 1200 : 2800
+                "max_output_tokens": preset.thinking == .off ? 1200 : 4096
             ]
             attachResponsesThinking(preset, to: &body)
         }

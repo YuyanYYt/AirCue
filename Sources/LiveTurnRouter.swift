@@ -380,16 +380,23 @@ import Foundation
         }
         guard let decision else {
             // A complete, safe transcript can be assessed once by the
-            // planner. Never reuse an ambiguous, partial or unknown tool.
+            // planner. Never reuse an ambiguous, partial or unknown tool,
+            // and never recover malformed/unauthorized JSON payloads in message output.
             let name = item?["name"] as? String ?? stream.name
             let raw = (item?["arguments"] as? String ?? active.committedArguments ?? "").trimmed
             let missing = raw.isEmpty || (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) == nil
+            let messageProse = ((item?["content"] as? [[String: Any]])?.first?["text"] as? String ?? active.committedText ?? "").trimmed
+            let plainProseReply = calls.isEmpty && messages.count == 1 && callID == nil &&
+                stream.callID == nil && stream.name.isEmpty &&
+                !messageProse.isEmpty && !messageProse.hasPrefix("{") && !messageProse.hasPrefix("[")
             let recoverable = (timedOut && active.result == nil) ||
                 (response["status"] as? String == "completed" &&
-                    (output?.isEmpty == true || (calls.count == 1 && callID != nil && missing)))
+                    (output?.isEmpty == true || plainProseReply || (calls.count == 1 && callID != nil && missing)))
             if unique, recoverable, !active.invalidStream, !active.failed,
                name.isEmpty || name == LiveDecision.Kind.delegate.rawValue || name == LiveDecision.Kind.steer.rawValue {
-                onMetric?("live.recover", elapsed, timedOut ? "答复超时，使用完整原话重新判断" : "工具参数缺失，使用完整原话重新判断")
+                let note = timedOut ? "答复超时，使用完整原话重新判断"
+                    : (plainProseReply ? "实时模型返回纯文本未调工具，使用完整原话重新判断" : "工具参数缺失，使用完整原话重新判断")
+                onMetric?("live.recover", elapsed, note)
                 let review = LiveDecision(kind:.delegate, text:transcript, needsIntentReview:true)
                 onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:review,
                                        callID:callID, anchor:active.start))
