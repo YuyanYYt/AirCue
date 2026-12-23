@@ -39,18 +39,20 @@ import Foundation
         tracker.receive(ack, turn:3)
         try check(lines.filter { $0.0 == "live.receipt.ack" }.count == 1 && lines.last?.1["turn"] == "2",
                   "late and duplicate service acknowledgements stay bound to the original request")
-        tracker.receive(["type":"error", "error":["event_id":id1, "message":"Unknown function ID private-call-1"]],
+        let handledReject = tracker.receive(["type":"error", "error":["event_id":id1, "message":"Unknown function ID private-call-1"]],
                         turn:3)
-        try check(lines.last?.0 == "live.receipt.rejected" && lines.last?.1["turn"] == "1" &&
+        try check(handledReject && lines.last?.0 == "live.receipt.rejected" && lines.last?.1["turn"] == "1" &&
                   lines.last?.1["reason"] == "unknown_function_id" && lines.last?.1["current"] == "true" &&
-                  lines.last?.1["match"] == "event", "a rejected receipt retains its turn after interruption")
+                  lines.last?.1["match"] == "event", "a rejected receipt retains its turn after interruption and suppresses redundant HUD error")
+        let handledDuplicate = tracker.receive(["type":"error", "error":["message":"Unknown function id private-call-1"]], turn:3)
+        try check(handledDuplicate, "late duplicate unknown_function_id referencing a consumed call is also suppressed cleanly")
         _ = try send(request(3), current:true)
-        tracker.receive(["type":"error", "error":["message":"Unknown function id private-call-3"]], turn:3)
-        try check(lines.last?.1["match"] == "call", "correlate providers that report a call but no event ID")
+        let handledByCall = tracker.receive(["type":"error", "error":["message":"Unknown function id private-call-3"]], turn:3)
+        try check(handledByCall && lines.last?.1["match"] == "call", "correlate providers that report a call but no event ID")
         _ = try send(request(4), current:true)
-        tracker.receive(["type":"error", "error":["message":"private error", "code":"password=secret"]], turn:5)
-        try check(lines.last?.0 == "live.error" && lines.last?.1["match"] == "none",
-                  "unmatched errors cannot reject an unrelated pending call")
+        let handledUnmatched = tracker.receive(["type":"error", "error":["message":"private error", "code":"password=secret"]], turn:5)
+        try check(!handledUnmatched && lines.last?.0 == "live.error" && lines.last?.1["match"] == "none",
+                  "unmatched errors cannot reject an unrelated pending call and remain surfaced")
         tracker.reset()
         try check(lines.last?.0 == "live.receipt.unconfirmed" && lines.last?.1["turn"] == "4",
                   "disconnection is not delivery")

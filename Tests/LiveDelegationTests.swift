@@ -48,18 +48,19 @@ import Foundation
         for mode in [denied, rejected, unknown, .liveTools, .liveJSON] {
             let config = WebRTCReservationPool.sessionConfig(guideMode: false, voiceReply: false,
                                                             apps: ["SampleVideoApp[entertainment]", "/Applications/Secret.app"],
-                                                            route: mode)
+                                                            route: mode, memorySummary: "主题：蒙太奇剪辑手法")
             let names = (config["tools"] as? [Event])?.compactMap { $0["name"] as? String }
             let expected = mode == .liveTools ? LiveDecision.Kind.allCases.map(\.rawValue) : []
             let serialized = String(describing: config)
             try check(names == expected && !serialized.contains("/Applications/Secret.app"),
                       "realtime model has no desktop tools or local filesystem paths")
             if mode.live {
-                try check(serialized.contains("SampleVideoApp[entertainment]"),
-                          "consented live route receives compact app capability summary")
+                try check(serialized.contains("SampleVideoApp[entertainment]") &&
+                          serialized.contains("蒙太奇剪辑手法"),
+                          "consented live route receives compact app capability summary and bounded memory context")
             } else {
-                try check(!serialized.contains("SampleVideoApp"),
-                          "unconsented or audio-only route receives no app summary")
+                try check(!serialized.contains("SampleVideoApp") && !serialized.contains("蒙太奇剪辑手法"),
+                          "unconsented or audio-only route receives no app summary or memory context")
             }
         }
     }

@@ -62,7 +62,10 @@ enum DualBrainRouter {
         "按照", "根据", "对比", "比较", "汇总", "整理成", "整理到", "总结并",
         "分步", "分阶段", "依次", "分别", "批量", "逐个",
         "蒙太奇", "剪辑", "剪一个", "剪一段", "卡点", "粗剪", "精剪",
-        "排版", "筛选出", "挑出", "分析并", "生成一份", "制作一个", "整理一份",
+        "排版", "筛选出", "挑出", "分析并", "生成一份", "制作一个", "整理一份"
+    ]
+
+    private static let leadingStageSignals: [String] = [
         "先在", "先去", "先打开"
     ]
 
@@ -89,14 +92,23 @@ enum DualBrainRouter {
         if CloseCommand.parse(goal, apps: apps, current: nil) != nil {
             return false
         }
+        // Dedicated fast-path + 3-step episode selector already handles episodic viewing without 4s Director HTTP latency.
+        if SearchSequence.episodeLabel(goal) != nil && !multiStageConnectors.contains(where: goal.contains) {
+            return false
+        }
         if ClickRequest.isSingle(goal) && !complexWorkflowSignals.contains(where: goal.contains) {
             return false
         }
 
-        // 3. Fast-path standard 1-to-2 step search / episode selection ("打开优酷搜索柯南看第225集", "在B站搜柯南点第三个视频")
+        // 3. Fast-path single-clause UI sort commands (e.g. "按照销量从高到低排序") & standard 1-to-2 step pipelines
         let steps = CommandPlan.steps(goal, apps: apps)
-        if steps.count <= 2 && !complexWorkflowSignals.contains(where: goal.contains) &&
-            !multiStageConnectors.contains(where: goal.contains) {
+        if steps.count == 1 && goal.contains("排序") && !multiStageConnectors.contains(where: goal.contains) {
+            return false
+        }
+        let hasComplex = complexWorkflowSignals.contains(where: goal.contains)
+        let hasConnector = multiStageConnectors.contains(where: goal.contains)
+        let hasLeadingMulti = leadingStageSignals.contains(where: goal.contains) && (steps.count >= 3 || hasConnector || hasComplex)
+        if steps.count <= 2 && !hasComplex && !hasConnector && !hasLeadingMulti {
             return false
         }
 
@@ -104,7 +116,7 @@ enum DualBrainRouter {
         if steps.count >= 3 {
             return true
         }
-        if complexWorkflowSignals.contains(where: goal.contains) || multiStageConnectors.contains(where: goal.contains) {
+        if hasComplex || hasConnector || hasLeadingMulti {
             return true
         }
         return false

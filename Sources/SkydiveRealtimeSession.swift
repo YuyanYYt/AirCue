@@ -21,6 +21,7 @@ actor WebRTCReservationPool {
     struct Ready: Sendable {
         let peer: SkydiveWebRTCPeer
         let route: WebRTCRoute
+        let memorySummary: String
     }
 
     private struct Entry {
@@ -53,7 +54,7 @@ actor WebRTCReservationPool {
     }
 
     static func sessionConfig(guideMode: Bool, voiceReply: Bool, apps: [String],
-                              route: WebRTCRoute = .sharingOff) -> [String: Any] {
+                              route: WebRTCRoute = .sharingOff, memorySummary: String = "") -> [String: Any] {
         // Share only a compact capability summary with Live (zero private paths or direct input APIs).
         let safeApps = apps.compactMap { raw -> String? in
             let item = raw.trimmed
@@ -63,13 +64,18 @@ actor WebRTCReservationPool {
             return item
         }
         let summary = safeApps.isEmpty ? "" : String(safeApps.joined(separator: "、").prefix(800))
-        let instructions = route.live ? LiveDecision.directive(guide: guideMode, json: route == .liveJSON, appSummary: summary)
+        let safeMemory: String = {
+            guard route.live else { return "" }
+            let clean = memorySummary.redacted.compact.trimmed
+            return clean.isEmpty ? "" : String(clean.prefix(640))
+        }()
+        let instructions = route.live ? LiveDecision.directive(guide: guideMode, json: route == .liveJSON, appSummary: summary, memorySummary: safeMemory)
             : "你是全双工语音指令接收通道。仅回复「好」，不展开说明。"
         return [
             "modalities": voiceReply ? ["text", "audio"] : ["text"],
             "instructions": instructions,
             "turn_detection": [
-                "type": "server_vad", "threshold": 0.4,
+                "type": "server_vad", "threshold": 0.52,
                 "prefix_padding_ms": 140, "silence_duration_ms": 240
             ],
             "tools": route == .liveTools ? LiveDecision.tools(guide: guideMode) : []
@@ -85,7 +91,8 @@ actor WebRTCReservationPool {
     }
 
     static func handshakeAndConfigure(peer: SkydiveWebRTCPeer, guideMode: Bool, voiceReply: Bool,
-                                      apps: [String], screenAllowed: Bool, apiKey: String, override: String?) async throws -> Ready {
+                                      apps: [String], screenAllowed: Bool, apiKey: String, override: String?,
+                                      memorySummary: String = "") async throws -> Ready {
         _ = await peer.awaitSessionCreated(timeoutMs: 5000)
         try Task.checkCancellation()
         let endpoint = peer.endpoint, model = peer.model
@@ -96,10 +103,12 @@ actor WebRTCReservationPool {
             }
         }
         try Task.checkCancellation()
+        let normalizedMemory = String(memorySummary.redacted.compact.trimmed.prefix(640))
         // A black warm-up can be mistaken for the user's screen on the first turn.
         // Let Live send its first protected, visible frame when speech begins.
         func update(_ next: WebRTCRoute) async throws {
-            let config = sessionConfig(guideMode: guideMode, voiceReply: voiceReply, apps: apps, route: next)
+            let config = sessionConfig(guideMode: guideMode, voiceReply: voiceReply, apps: apps,
+                                       route: next, memorySummary: next.live ? normalizedMemory : "")
             try await peer.updateSessionAndAwaitAck(config)
             try Task.checkCancellation()
         }
@@ -109,7 +118,7 @@ actor WebRTCReservationPool {
                 let expected = Set(LiveDecision.advertisedKinds(guide: guideMode).map(\.rawValue))
                 if peer.declaredInputVision == false { route = .audioOnly }
                 else if let accepted = peer.acknowledgedTools, !expected.isSubset(of: accepted) { route = .liveJSON }
-                else { return Ready(peer: peer, route: .liveTools) }
+                else { return Ready(peer: peer, route: .liveTools, memorySummary: normalizedMemory) }
             } catch {
                 try Task.checkCancellation()
                 route = .liveJSON
@@ -117,7 +126,7 @@ actor WebRTCReservationPool {
             if route == .liveJSON {
                 do {
                     try await update(.liveJSON)
-                    if peer.declaredInputVision != false { return Ready(peer: peer, route: .liveJSON) }
+                    if peer.declaredInputVision != false { return Ready(peer: peer, route: .liveJSON, memorySummary: normalizedMemory) }
                     route = .audioOnly
                 } catch {
                     try Task.checkCancellation()
@@ -126,11 +135,12 @@ actor WebRTCReservationPool {
             }
         }
         try await update(route)
-        return Ready(peer: peer, route: route)
+        return Ready(peer: peer, route: route, memorySummary: "")
     }
 
     func reserve(endpoint: String, apiKey: String, model: String, realtimeURLOverride: String? = nil,
                  guideMode: Bool, voiceReply: Bool, apps: [String], screenAllowed: Bool = false,
+                 memorySummary: String = "",
                  onPersist: (@Sendable (String, String, String) -> Void)? = nil) async {
         let sig = Signature(endpoint: endpoint, model: model, realtimeURLOverride: realtimeURLOverride,
                             guideMode: guideMode, voiceReply: voiceReply, screenAllowed: screenAllowed,
@@ -152,7 +162,7 @@ actor WebRTCReservationPool {
                 try await peer.connect(apiKey: apiKey)
                 ready = try await Self.handshakeAndConfigure(peer: peer, guideMode: guideMode, voiceReply: voiceReply,
                                                              apps: apps, screenAllowed: screenAllowed, apiKey: apiKey,
-                                                             override: realtimeURLOverride)
+                                                             override: realtimeURLOverride, memorySummary: memorySummary)
             } catch {
                 peer.close()
                 throw error
@@ -327,7 +337,7 @@ final class SkydiveRealtimeCoordinator {
     }
 
     /// Pre-warm a reserved WebRTC PeerConnection in the background (Skydive `rtc_reservation`).
-    func warmReserve(prefs: Preferences, apps: [String], store: RunStore?) {
+    func warmReserve(prefs: Preferences, apps: [String], store: RunStore?, memorySummary: String = "") {
         guard prefs.usesWebRTCVoiceSession else { return }
         let endpoint = prefs.effectiveWebRTCEndpoint
         let model = prefs.effectiveWebRTCModel
@@ -339,9 +349,11 @@ final class SkydiveRealtimeCoordinator {
         // Always keep Channel 1 WebRTC silent (text-only transcription + conversation capsule bubbles, zero synthesized audio).
         let voiceReply = false
         let pool = reservations
+        let memSnapshot = memorySummary
         Task.detached(priority: .utility) {
             await pool.reserve(endpoint: endpoint, apiKey: key, model: model, realtimeURLOverride: overrideURL,
-                               guideMode: guide, voiceReply: voiceReply, apps: apps, screenAllowed: prefs.allowsWebRTCScreen) { sid, ep, mod in
+                               guideMode: guide, voiceReply: voiceReply, apps: apps, screenAllowed: prefs.allowsWebRTCScreen,
+                               memorySummary: memSnapshot) { sid, ep, mod in
                 try? store?.saveRTCReservation(id: sid, pid: getpid(), endpoint: ep, model: mod)
             }
         }
@@ -465,7 +477,7 @@ final class SkydiveRealtimeCoordinator {
     }
 
     /// Activate a fresh or preconfigured duplex peer after permission and capability checks.
-    func startSession(prefs: Preferences, catalog: AppCatalog, store: RunStore?, guideMode: Bool) async throws {
+    func startSession(prefs: Preferences, catalog: AppCatalog, store: RunStore?, guideMode: Bool, memorySummary: String = "") async throws {
         try Task.checkCancellation()
         let cleanup = stopImmediately()
         let starting = generation
@@ -502,13 +514,21 @@ final class SkydiveRealtimeCoordinator {
         clearTurnSlots()
 
         let connectAnchor = Timeline.Anchor()
+        let normalizedMemory = String(memorySummary.redacted.compact.trimmed.prefix(640))
         let ready: WebRTCReservationPool.Ready
         if let claimed = await reservations.claim(endpoint: endpoint, model: model, realtimeURLOverride: overrideURL,
                                                   guideMode: guideMode, voiceReply: voiceReply,
                                                   screenAllowed: validated.allowsWebRTCScreen,
                                                   hasApps: !appNames.isEmpty) {
-            ready = claimed
             try? store?.clearRTCReservation()
+            if claimed.route.live && claimed.memorySummary != normalizedMemory {
+                let updatedCfg = WebRTCReservationPool.sessionConfig(
+                    guideMode: guideMode, voiceReply: voiceReply, apps: appNames,
+                    route: claimed.route, memorySummary: normalizedMemory
+                )
+                try? await claimed.peer.updateSessionAndAwaitAck(updatedCfg, timeoutMs: 1200)
+            }
+            ready = WebRTCReservationPool.Ready(peer: claimed.peer, route: claimed.route, memorySummary: normalizedMemory)
             onMetric?("webrtc.reserved_hit", connectAnchor, "Used the reserved WebRTC answer.")
         } else {
             onMetric?("webrtc.connect", connectAnchor, "Opening fresh LiveKitWebRTC peer...")
@@ -517,7 +537,8 @@ final class SkydiveRealtimeCoordinator {
                 try await fresh.connect(apiKey: apiKey)
                 ready = try await WebRTCReservationPool.handshakeAndConfigure(
                     peer: fresh, guideMode: guideMode, voiceReply: voiceReply, apps: appNames,
-                    screenAllowed: validated.allowsWebRTCScreen, apiKey: apiKey, override: overrideURL)
+                    screenAllowed: validated.allowsWebRTCScreen, apiKey: apiKey, override: overrideURL,
+                    memorySummary: normalizedMemory)
             } catch {
                 fresh.close()
                 throw error
@@ -925,10 +946,13 @@ final class SkydiveRealtimeCoordinator {
         _ = catalog
         guard let type = event["type"] as? String else { return }
         if route?.live == true {
-            liveReceipts.receive(event, turn:liveRouter.epoch)
+            let handledError = liveReceipts.receive(event, turn: liveRouter.epoch)
             if type != "error" {
                 liveRouter.ingest(event)
                 flushJobSummariesIfIdle()
+                return
+            }
+            if handledError {
                 return
             }
         }

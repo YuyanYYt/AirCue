@@ -128,6 +128,7 @@ private final class HistoryDatabase: @unchecked Sendable {
         try run("CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, task_id TEXT, path TEXT DEFAULT '', contents TEXT NOT NULL, touched REAL)")
         try run("CREATE TABLE IF NOT EXISTS state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), steering_rev INTEGER DEFAULT 0, last_run_id TEXT DEFAULT '', updated REAL)")
         try run("CREATE TABLE IF NOT EXISTS rtc_reservation (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), id TEXT NOT NULL, pid INTEGER NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL, created REAL NOT NULL)")
+        try run("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, category TEXT NOT NULL, content TEXT NOT NULL, hits INTEGER DEFAULT 1, updated REAL NOT NULL)")
         try run("UPDATE sessions SET state='stopped', result='上次退出时任务尚未结束，未自动重放。' WHERE state='running'")
     }
     deinit { sqlite3_close_v2(db) }
@@ -323,6 +324,40 @@ final class RunStore {
 
     func clearRTCReservation() throws {
         try run("DELETE FROM rtc_reservation WHERE singleton=1", [])
+    }
+
+    func upsertMemory(_ memory: MemoryRecord) throws {
+        guard let safe = LongTermMemoryStore.validate(category: memory.category, rawContent: memory.content) else { return }
+        try run(
+            """
+            INSERT INTO memories(id,category,content,hits,updated) VALUES(?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET category=excluded.category, content=excluded.content, hits=excluded.hits, updated=excluded.updated
+            """,
+            [memory.id, memory.category.rawValue, safe, String(max(1, memory.hits)), String(memory.updated.timeIntervalSince1970)]
+        )
+    }
+
+    func listMemories(limit: Int = LongTermMemoryStore.maxItems) throws -> [MemoryRecord] {
+        let capped = max(1, min(limit, 100))
+        return try rows("SELECT id,category,content,hits,updated FROM memories ORDER BY updated DESC LIMIT ?", [String(capped)]).compactMap { row in
+            guard let cat = LongTermMemoryCategory(rawValue: row[1]),
+                  let safe = LongTermMemoryStore.validate(category: cat, rawContent: row[2]) else { return nil }
+            return MemoryRecord(
+                id: row[0],
+                category: cat,
+                content: safe,
+                hits: max(1, Int(row[3]) ?? 1),
+                updated: Date(timeIntervalSince1970: Double(row[4]) ?? 0)
+            )
+        }
+    }
+
+    func deleteMemory(id: String) throws {
+        try run("DELETE FROM memories WHERE id=?", [id])
+    }
+
+    func clearMemories() throws {
+        try run("DELETE FROM memories", [])
     }
 }
 

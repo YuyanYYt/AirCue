@@ -29,10 +29,13 @@ final class ConversationWorkingMemory {
     nonisolated static let maxSynopsisChars = 360
     nonisolated static let maxConstraints = 4
     nonisolated static let maxEntities = 8
+    /// Continuity window across brief mic toggles (10 minutes); cleared on expiry, lock/sleep, or explicit reset.
+    nonisolated static let sessionIdleTTL: TimeInterval = 600
 
     private(set) var sessionID: UUID = UUID()
     private(set) var isSessionActive: Bool = false
     private(set) var turnCounter: Int = 0
+    private(set) var lastActivityAt: Date = .distantPast
 
     // Tier 1: Pinned Anchor
     private(set) var macroObjective: String = ""
@@ -54,6 +57,7 @@ final class ConversationWorkingMemory {
         sessionID = id
         isSessionActive = true
         turnCounter = 0
+        lastActivityAt = .distantPast
         macroObjective = ""
         constraints.removeAll()
         keyEntities.removeAll()
@@ -63,6 +67,21 @@ final class ConversationWorkingMemory {
         recentTurns.removeAll()
     }
 
+    func isExpired(now: Date = Date()) -> Bool {
+        guard hasMemory, lastActivityAt != .distantPast else { return false }
+        return now.timeIntervalSince(lastActivityAt) > Self.sessionIdleTTL
+    }
+
+    /// Re-attaches a fresh voice session while preserving recent working memory within `sessionIdleTTL`.
+    func attachVoiceSession(id: UUID = UUID(), now: Date = Date()) {
+        if !hasMemory || isExpired(now: now) {
+            startNewSession(id: id)
+            return
+        }
+        sessionID = id
+        isSessionActive = true
+    }
+
     /// Wipes all memory of the ended conversation session so zero state leaks into future sessions.
     func clearSession() {
         semanticTask?.cancel()
@@ -70,6 +89,7 @@ final class ConversationWorkingMemory {
         sessionID = UUID()
         isSessionActive = false
         turnCounter = 0
+        lastActivityAt = .distantPast
         macroObjective = ""
         constraints.removeAll()
         keyEntities.removeAll()
@@ -94,8 +114,12 @@ final class ConversationWorkingMemory {
         delivered: [String],
         state: RunState,
         outcome rawOutcome: String,
-        lastThought rawThought: String = ""
+        lastThought rawThought: String = "",
+        now: Date = Date()
     ) {
+        if isExpired(now: now) {
+            startNewSession(id: sessionID)
+        }
         let cleanGoal = String(rawGoal.redacted.compact.prefix(140)).trimmed
         guard !cleanGoal.isEmpty else { return }
 
@@ -105,9 +129,10 @@ final class ConversationWorkingMemory {
         }
 
         if !isSessionActive {
-            // Transient non-voice session until stop() or startVoice() resets it
+            // Transient non-voice session until explicit reset or idle TTL
             isSessionActive = true
         }
+        lastActivityAt = now
 
         turnCounter += 1
         let appLabel = rawApp.trimmed.isEmpty ? (appBundle.isEmpty ? "桌面" : appBundle) : rawApp.trimmed
@@ -124,7 +149,8 @@ final class ConversationWorkingMemory {
             state: state,
             hasReceipts: !delivered.isEmpty,
             thought: cleanThought,
-            outcome: cleanOutcome
+            outcome: cleanOutcome,
+            allowObjectivePin: true
         )
 
         let turn = SessionMemoryTurn(
@@ -150,9 +176,54 @@ final class ConversationWorkingMemory {
         evictAndCompactIfNeeded()
     }
 
+    /// Records pure Live conversational turns (`answer_user` / `ask_user`) so front-end discussion
+    /// (e.g. style, technique, constraints) flows seamlessly to the background planner without hijacking `macroObjective`.
+    func recordConversationTurn(
+        utterance rawUtterance: String,
+        reply rawReply: String,
+        appName rawApp: String,
+        appBundle: String,
+        isQuestion: Bool,
+        now: Date = Date()
+    ) {
+        if isExpired(now: now) {
+            startNewSession(id: sessionID)
+        }
+        let cleanUtterance = String(rawUtterance.redacted.compact.prefix(140)).trimmed
+        guard cleanUtterance.count >= 2 else { return }
+        if !isSessionActive { isSessionActive = true }
+        lastActivityAt = now
+        turnCounter += 1
+        let appLabel = rawApp.trimmed.isEmpty ? (appBundle.isEmpty ? "对话" : appBundle) : rawApp.trimmed
+        let state: RunState = isQuestion ? .question : .completed
+        let cleanReply = Self.compactOutcome(rawReply, state: state)
+
+        updatePinnedAnchors(
+            goal: cleanUtterance,
+            appName: appLabel,
+            state: state,
+            hasReceipts: false,
+            thought: "",
+            outcome: cleanReply,
+            allowObjectivePin: false
+        )
+
+        let turn = SessionMemoryTurn(
+            index: turnCounter,
+            goal: cleanUtterance,
+            appName: appLabel,
+            appBundle: appBundle,
+            receipts: [],
+            state: state,
+            outcome: cleanReply
+        )
+        recentTurns.append(turn)
+        evictAndCompactIfNeeded()
+    }
+
     /// Generates compact, high-signal 3-tier memory lines (~350-820 chars max) for LLM/VLM/Realtime prompts.
-    func contextLines(currentGoal: String = "") -> [String] {
-        guard hasMemory else { return [] }
+    func contextLines(currentGoal: String = "", now: Date = Date()) -> [String] {
+        guard hasMemory, !isExpired(now: now) else { return [] }
         var lines = [
             "同一听写会话上下文（供消解“它/这个/刚才”指代与分句衔接；当前目标优先，对照最新画面核实，勿重复已生效操作）："
         ]
@@ -188,10 +259,27 @@ final class ConversationWorkingMemory {
     }
 
     /// Merges 3-tier cross-app working memory with any immediate same-app steering receipts without duplication.
-    func mergedHistory(with immediateContext: [String], currentGoal: String) -> [String] {
-        let mem = contextLines(currentGoal: currentGoal)
+    func mergedHistory(with immediateContext: [String], currentGoal: String, now: Date = Date()) -> [String] {
+        let mem = contextLines(currentGoal: currentGoal, now: now)
         guard !mem.isEmpty else { return immediateContext }
         return mem
+    }
+
+    /// Compact single-paragraph summary (<= maxChars) for injecting into the frontend Live WebRTC session.
+    func liveMemorySummary(maxChars: Int = 340, now: Date = Date()) -> String {
+        guard hasMemory, !isExpired(now: now) else { return "" }
+        var parts = [String]()
+        if !macroObjective.isEmpty { parts.append("主线：\(String(macroObjective.prefix(64)))") }
+        if !constraints.isEmpty { parts.append("要求：\(constraints.joined(separator: "、"))") }
+        if !keyEntities.isEmpty { parts.append("主题：\(keyEntities.suffix(5).joined(separator: "、"))") }
+        if !compressedSynopsis.isEmpty { parts.append("前情：\(String(compressedSynopsis.prefix(96)))") }
+        let tail = recentTurns.suffix(2).map { t in
+            let out = t.outcome.isEmpty ? t.state.label : String(t.outcome.prefix(32))
+            return "「\(String(t.goal.prefix(36)))」→\(out)"
+        }
+        if !tail.isEmpty { parts.append("最近：\(tail.joined(separator: "；"))") }
+        let joined = parts.joined(separator: "｜").redacted.compact
+        return joined.count <= maxChars ? joined : String(joined.prefix(maxChars - 1)) + "…"
     }
 
     // MARK: - Tier 1 Pinned Anchor Extraction
@@ -202,9 +290,10 @@ final class ConversationWorkingMemory {
         state: RunState,
         hasReceipts: Bool,
         thought: String,
-        outcome: String
+        outcome: String,
+        allowObjectivePin: Bool
     ) {
-        if !appName.isEmpty && appName != "桌面" {
+        if !appName.isEmpty && appName != "桌面" && appName != "对话" {
             insertBoundedUnique(appName, into: &keyEntities, limit: Self.maxEntities)
         }
         // Extract quoted titles / book-title marks 《...》 or 「...」 across goal, step thought, and outcome as pinned entities
@@ -229,11 +318,42 @@ final class ConversationWorkingMemory {
             }
         }
 
-        // Detect explicit user constraints / preferences / corrections
-        let constraintMarkers = ["不要", "不能", "别", "必须", "一定要", "按照", "改成", "换成", "只要", "优先"]
-        if constraintMarkers.contains(where: goal.contains), goal.count <= 60, !SpeechCommands.isUnfinishedClause(goal) {
+        // Extract unquoted technique/style/format topic phrases from user voice ASR (which rarely adds 《》 quotes),
+        // e.g. "你知道什么是蒙太奇剪辑手法吗" -> pins "蒙太奇剪辑手法" in Tier 1.
+        let topicPattern = #"([\p{Han}A-Za-z0-9]{2,12}(?:手法|风格|节奏|模式|格式|模板|滤镜|特效|色调|布局))"#
+        if let regex = try? NSRegularExpression(pattern: topicPattern) {
+            let nsGoal = goal as NSString
+            let matches = regex.matches(in: goal, range: NSRange(location: 0, length: nsGoal.length))
+            let leadMarkers = ["什么是","什么叫","了解一下","了解","知道","用的是","采用","使用","按照","根据","需要","想要","关于","一下","的","用","按","把"]
+            for m in matches.prefix(2) {
+                var token = nsGoal.substring(with: m.range(at: 1)).trimmed
+                for _ in 0..<3 {
+                    var bestCut: String.Index?
+                    for lead in leadMarkers {
+                        if let r = token.range(of: lead, options: .backwards),
+                           token.distance(from: r.upperBound, to: token.endIndex) >= 3 {
+                            if bestCut == nil || r.upperBound > bestCut! {
+                                bestCut = r.upperBound
+                            }
+                        }
+                    }
+                    guard let cut = bestCut else { break }
+                    token = String(token[cut...]).trimmed
+                }
+                if (3...16).contains(token.count) && !["什么手法","什么风格","什么格式","什么模式"].contains(token) {
+                    insertBoundedUnique(token, into: &keyEntities, limit: Self.maxEntities)
+                }
+            }
+        }
+
+        // Detect explicit user constraints / preferences / corrections (skip bare questions)
+        let isQuestionUtterance = goal.contains("？") || goal.contains("?") || goal.hasSuffix("吗")
+        let constraintMarkers = ["不要", "不能", "别", "必须", "一定要", "按照", "改成", "换成", "只要", "优先", "需要", "风格", "手法"]
+        if !isQuestionUtterance, constraintMarkers.contains(where: goal.contains), goal.count <= 60, !SpeechCommands.isUnfinishedClause(goal) {
             insertBoundedUnique(goal, into: &constraints, limit: Self.maxConstraints)
         }
+
+        guard allowObjectivePin else { return }
 
         // Pin the conversation's opening substantive objective so intermediate steps never overwrite
         // what the user originally asked for; never pin incomplete verb stubs (e.g. "帮我，将") or zero-action clarifications.

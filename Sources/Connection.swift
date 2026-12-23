@@ -456,6 +456,8 @@ struct Preferences: Codable, Equatable, Sendable {
     var directorProviderID: String? = nil
     var directorModel: String = ""
     var directorThinking: ThinkingMode = .high
+    /// Local SQLite long-term user preference memory (Scheme B; zero cloud sync, zero bundled presets).
+    var longTermMemoryEnabled: Bool = true
 
     var effectiveCustomSpeechEndpoint: String {
         let trimmed = customSpeechEndpoint.trimmed
@@ -799,6 +801,7 @@ extension Preferences {
         directorProviderID = try c.decodeIfPresent(String.self, forKey: .directorProviderID) ?? defaults.directorProviderID
         directorModel = try c.decodeIfPresent(String.self, forKey: .directorModel) ?? defaults.directorModel
         directorThinking = try c.decodeIfPresent(ThinkingMode.self, forKey: .directorThinking) ?? defaults.directorThinking
+        longTermMemoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .longTermMemoryEnabled) ?? defaults.longTermMemoryEnabled
     }
 }
 

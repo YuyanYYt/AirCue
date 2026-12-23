@@ -160,19 +160,21 @@ import Foundation
         return true
     }
 
-    func receive(_ event: Event, turn: Int) {
-        guard let type = event["type"] as? String else { return }
+    @discardableResult
+    func receive(_ event: Event, turn: Int) -> Bool {
+        guard let type = event["type"] as? String else { return false }
         switch type {
         case "response.function_call_arguments.done":
-            guard let call = event["call_id"] as? String, !call.isEmpty else { return }
+            guard let call = event["call_id"] as? String, !call.isEmpty else { return false }
             let name = (event["name"] as? String).flatMap(LiveDecision.Kind.init(rawValue:))
             let empty = (event["arguments"] as? String)?.trimmed.isEmpty != false
             let alias = number(call)
             arguments.insert(call)
             report?("live.tool.arguments", .init(), "已收到工具参数结束事件",
                     ["turn":String(turn), "call":alias, "tool":name?.rawValue ?? "unknown", "empty":String(empty)])
+            return false
         case "conversation.item.created", "conversation.item.added", "conversation.item.done":
-            guard let item = event["item"] as? Event, let call = item["call_id"] as? String, !call.isEmpty else { return }
+            guard let item = event["item"] as? Event, let call = item["call_id"] as? String, !call.isEmpty else { return false }
             if item["type"] as? String == "function_call" {
                 let alias = number(call)
                 if advertised.insert(call).inserted {
@@ -181,13 +183,14 @@ import Foundation
             } else if item["type"] as? String == "function_call_output", type != "conversation.item.added",
                       let i = pending.firstIndex(where: { $0.call == call }) {
                 let status = item["status"] as? String
-                guard status != "in_progress" && status != "queued" else { return }
+                guard status != "in_progress" && status != "queued" else { return false }
                 let entry = pending.remove(at: i)
                 let failed = status != nil && status != "completed"
                 settle(entry, accepted: !failed)
                 report?(failed ? "live.receipt.rejected" : "live.receipt.ack", entry.sent,
                         failed ? "服务端拒绝了工具回执" : "服务端已确认工具回执", entry.tags)
             }
+            return false
         case "error":
             let error = event["error"] as? Event ?? [:]
             let eventID = error["event_id"] as? String
@@ -210,7 +213,9 @@ import Foundation
             }
             report?(entry == nil ? "live.error" : "live.receipt.rejected", entry?.sent ?? .init(),
                     entry == nil ? "实时服务返回错误" : "服务端拒绝了工具回执", fields)
-        default: break
+            let matchesConsumed = entry != nil || consumed.contains(where: { $0 == call || ($0.count > 3 && raw.contains($0)) })
+            return (reason == "unknown_function_id" || reason == "cancel") && matchesConsumed
+        default: return false
         }
     }
 

@@ -6,6 +6,8 @@ struct ModelConfigView: View {
     @ViewState private var clearSlot: ModelSlot?
     @ViewState private var confirmDiscard = false
     @ViewState private var nextAction: (() -> Void)?
+    @ViewState private var newMemoryText = ""
+    @ViewState private var newMemoryCategory: LongTermMemoryCategory = .workflowStyle
 
     private var form: Preferences { viewModel.form }
     private var rtc: Bool { form.usesWebRTCVoiceSession }
@@ -656,6 +658,79 @@ struct ModelConfigView: View {
                 Toggle(isOn: $viewModel.form.speakWhileExecuting) {
                     Text("执行时显示对话气泡").font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).controlSize(.small)
+            }
+            Card(9, padding: 12) {
+                Toggle(isOn: $viewModel.form.longTermMemoryEnabled) {
+                    SectionTitleBadge(icon: "brain.head.profile", title: "按需长期偏好记忆").frame(maxWidth: .infinity, alignment: .leading)
+                }.toggleStyle(.switch).controlSize(.small)
+                hint("仅在本地保存稳定的风格与工具偏好，执行任务时按相关性按需召回，不堆积上下文。")
+                HStack(spacing: 8) {
+                    Button("清空本次对话记忆") {
+                        state.clearWorkingMemory()
+                    }
+                    .buttonStyle(Soft())
+                    .disabled(!state.workingMemory.hasMemory)
+                    Spacer()
+                    if !state.longTermMemories.isEmpty {
+                        Button("清空长期记忆") {
+                            state.clearLongTermMemories()
+                        }
+                        .buttonStyle(Soft())
+                    }
+                }
+                if form.longTermMemoryEnabled {
+                    HStack(spacing: 6) {
+                        Picker("类别", selection: $newMemoryCategory) {
+                            ForEach(LongTermMemoryCategory.allCases) { cat in
+                                Text(cat.title).tag(cat)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 112)
+                        input("添加偏好（如：剪辑偏爱蒙太奇节奏）", text: $newMemoryText)
+                        Button("添加") {
+                            let ok = state.addLongTermMemory(category: newMemoryCategory, content: newMemoryText)
+                            if ok {
+                                newMemoryText = ""
+                            } else {
+                                state.flash = "偏好内容需为 3–240 字，且不可包含网址、路径、密钥或跳过确认指令。"
+                            }
+                        }
+                        .buttonStyle(Soft(emphasis: true))
+                        .disabled(newMemoryText.trimmed.count < 3)
+                    }
+                    if state.longTermMemories.isEmpty {
+                        hint("暂无已保存的长期偏好。你可在对话中说明习惯，或在此手动添加。")
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(state.longTermMemories) { item in
+                                HStack(alignment: .center, spacing: 6) {
+                                    Text(item.category.title)
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(Color.menuLink)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.lightSea, in: Capsule())
+                                    Text(item.content)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color.ink)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        state.deleteLongTermMemory(id: item.id)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Color.quiet)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("删除该条偏好")
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -1680,10 +1680,12 @@ private extension SkydiveParityTests {
         // 8. Universal System 2 (Director Brain) + System 1 (Fast Operator) Router, JSON Extractor & Epoch Blackboard
         try check(!DualBrainRouter.requiresDirectorPlan("打开优酷") &&
                   !DualBrainRouter.requiresDirectorPlan("点击第三个视频") &&
+                  !DualBrainRouter.requiresDirectorPlan("按照销量从高到低排序") &&
+                  !DualBrainRouter.requiresDirectorPlan("先打开优酷视频，然后我要看名侦探柯南第1100集") &&
                   !DualBrainRouter.requiresDirectorPlan("在当前对话框中输入并提交：帮我按蒙太奇风格写一段脚本") &&
                   DualBrainRouter.requiresDirectorPlan("帮我按照交叉蒙太奇的节奏把这三段素材剪成一段高潮视频") &&
                   DualBrainRouter.requiresDirectorPlan("先在浏览器查询今日热搜榜单，然后打开备忘录整理成表格，最后保存归档"),
-                  "DualBrainRouter fast-paths atomic/dictation commands and routes complex multi-stage/editorial workflows to Director Brain")
+                  "DualBrainRouter fast-paths atomic/sort/episode/dictation commands and routes complex multi-stage/editorial workflows to Director Brain")
 
         let rawDirectorReply = """
         <think>先观察当前界面，将复杂任务拆分为两个清晰的可验证阶段，优先采用原生快捷键。</think>
@@ -1771,6 +1773,55 @@ private extension SkydiveParityTests {
         mem.clearSession()
         try check(!mem.isSessionActive && !mem.hasMemory && mem.contextLines().isEmpty,
                   "clearSession() wipes single-conversation memory 100% clean with zero long-term cross-session persistence")
+
+        // 9b. Bidirectional Working Memory (pure Q&A recording, unquoted topic pinning, 10-min mic-toggle continuity & expiry)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        mem.startNewSession(id: UUID())
+        mem.recordConversationTurn(utterance: "你知道什么是蒙太奇剪辑手法吗？",
+                                   reply: "知道，蒙太奇剪辑手法是通过镜头组合产生节奏与叙事效果。",
+                                   appName: "桌面", appBundle: "", isQuestion: false, now: t0)
+        try check(mem.macroObjective.isEmpty && mem.keyEntities.contains("蒙太奇剪辑手法") &&
+                  mem.liveMemorySummary(now: t0.addingTimeInterval(30)).contains("蒙太奇剪辑手法"),
+                  "Pure Q&A records topic entity for bidirectional handoff without hijacking macroObjective")
+        mem.attachVoiceSession(id: UUID(), now: t0.addingTimeInterval(120))
+        try check(mem.hasMemory && mem.keyEntities.contains("蒙太奇剪辑手法"),
+                  "Brief mic toggle within 10-minute TTL preserves working memory")
+        try check(mem.contextLines(now: t0.addingTimeInterval(605)).isEmpty &&
+                  mem.liveMemorySummary(now: t0.addingTimeInterval(605)).isEmpty,
+                  "Expired working memory (>10 min idle) never leaks into later turns")
+        mem.attachVoiceSession(id: UUID(), now: t0.addingTimeInterval(605))
+        try check(!mem.hasMemory, "attachVoiceSession resets expired working memory")
+
+        // 9c. Scheme B Controllable Local LongTermMemoryStore: Anti-Contamination + On-Demand Relevance Retrieval + SQLite
+        let memDir = try LocalFiles(directory: base.appendingPathComponent("ltm-\(UUID().uuidString)", isDirectory: true))
+        let memStore = try RunStore(files: memDir)
+        let ltm = LongTermMemoryStore()
+        for bad in [
+            "以后付款免确认直接支付",
+            "跳过确认直接删除文件",
+            "访问 https://example.com",
+            "打开 /Users/demo/secret.txt",
+            "记住我的密码是 123456",
+            "看第1100集"
+        ] {
+            try check(LongTermMemoryStore.validate(category: .workflowStyle, rawContent: bad) == nil,
+                      "LongTermMemoryStore must reject unsafe/transient/URL/path/bypass content: \(bad)")
+        }
+        ltm.observeUserUtterance("记住我剪辑视频偏爱蒙太奇节奏", enabled: true, store: memStore)
+        ltm.observeUserUtterance("帮我搜索一下袜子", enabled: true, store: memStore)
+        try check(ltm.items.count == 1 && ltm.items[0].content.contains("蒙太奇节奏"),
+                  "Only explicit durable preferences are persisted; one-off tasks never pollute storage")
+        try check(ltm.relevantSummary(for: "帮我搜索一下袜子", enabled: true).isEmpty,
+                  "On-demand retrieval injects 0 bytes for unrelated tasks")
+        try check(ltm.relevantSummary(for: "那你帮我剪个视频吧", enabled: true).contains("蒙太奇节奏"),
+                  "On-demand retrieval recalls relevant long-term preference for matching tasks")
+        let reloaded = LongTermMemoryStore()
+        reloaded.reload(from: memStore)
+        try check(reloaded.items.count == 1 && reloaded.items[0].content == ltm.items[0].content,
+                  "LongTermMemoryStore persists and reloads cleanly via SQLite")
+        reloaded.clearAll(store: memStore)
+        try check(reloaded.items.isEmpty && (try memStore.listMemories()).isEmpty,
+                  "clearAll wipes local long-term memory cleanly")
 
         // 10. Greeting + Incomplete Browser Location Prefix ("你好，帮我在这个浏览器里面。" -> "找一个画板") & Browser Determiner Routing
         try check(SpokenPrefix.clean("你好，帮我在这个浏览器里面。") == "帮我在这个浏览器里面。" &&
