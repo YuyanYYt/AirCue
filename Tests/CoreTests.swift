@@ -1340,7 +1340,7 @@ private extension CoreTests {
         // 5. Frame JPEG size budget + NV12 CVPixelBuffer conversion for LiveKitWebRTC H.264
         let frame = try Practice().render(includeAX: false)
         let jpeg = try BailianRealtimeSocket.encodeFrame(frame.picture.image)
-        try check(jpeg.count <= 185_000 && jpeg.base64EncodedString().count <= 262_144, "realtime frame stays within DashScope size budget")
+        try check(jpeg.count <= 192_000 && jpeg.base64EncodedString().count + 64 <= 262_144, "realtime frame stays within DashScope size budget")
         let nv12 = ScreenVideoCapturer.makeNV12PixelBuffer(from: frame.picture.image)
         try check(nv12 != nil && CVPixelBufferGetPlaneCount(nv12!) == 2 && CVPixelBufferGetPixelFormatType(nv12!) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, "NV12 pixel buffer valid for VideoToolbox H.264")
 

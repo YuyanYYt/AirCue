@@ -392,7 +392,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
 
     init(endpoint: String, model: String, realtimeURLOverride: String? = nil,
          videoDirection: LKRTCRtpTransceiverDirection = .sendOnly,
-         maxBitrateBps: Int = 1_500_000, maxFps: Int = 10) throws {
+         maxBitrateBps: Int = 3_500_000, maxFps: Int = 10) throws {
         self.endpoint = endpoint
         self.model = model.trimmed
         self.signalingURL = try Endpoint.webrtcURL(baseURL: endpoint, model: self.model, override: realtimeURLOverride)

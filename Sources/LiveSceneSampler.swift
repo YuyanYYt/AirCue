@@ -449,11 +449,11 @@ import Carbon
         guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { throw SurfaceIssue.expired }
         let image = frame.picture.image
         let size = DesktopCapture.dimensions(CGRect(x: 0, y: 0, width: image.width, height: image.height),
-                                             limit: min(768, max(image.width, image.height)))
+                                             limit: min(1280, max(image.width, image.height)))
         guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw SurfaceIssue.encode }
-        context.interpolationQuality = .medium
+        context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
         guard let preview = context.makeImage() else { throw SurfaceIssue.encode }
         guard await focusClear(surface.pid) else { throw SurfaceIssue.focus }

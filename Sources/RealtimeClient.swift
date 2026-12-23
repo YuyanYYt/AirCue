@@ -113,27 +113,28 @@ final class BailianRealtimeSocket: @unchecked Sendable {
         return out as Data
     }
 
-    /// Encode CGImage to JPEG guaranteed under `maxRawBytes` (DashScope realtime limit is 256KB base64 ≈ 190KB raw).
-    /// Downscales proportionally if dense screen content exceeds the byte budget at moderate quality.
-    static func encodeFrame(_ image: CGImage, maxRawBytes: Int = 185_000) throws -> Data {
+    /// Encode CGImage to JPEG guaranteed under `maxRawBytes` (DashScope realtime server enforces
+    /// a strict 262,144-byte WebSocket frame limit; 192KB raw ≈ 256KB base64 + ~50B JSON envelope).
+    /// Preserves high initial resolution (up to 1440px) and gentle quality/scale ladders so dense
+    /// UI text stays sharp without tripping close code 1009.
+    static func encodeFrame(_ image: CGImage, maxRawBytes: Int = 192_000) throws -> Data {
         var current = image
-        // Cap initial long edge at 1280 for optimal realtime vision latency and bandwidth
         let longEdge = max(current.width, current.height)
-        if longEdge > 1280, let scaled = downscale(current, scale: 1280.0 / CGFloat(longEdge)) {
+        if longEdge > 1440, let scaled = downscale(current, scale: 1440.0 / CGFloat(longEdge)) {
             current = scaled
         }
-        for pass in 0..<3 {
-            let qualities = pass == 0 ? [0.70, 0.56, 0.44] : [0.60, 0.46, 0.34]
+        for pass in 0..<4 {
+            let qualities = pass == 0 ? [0.86, 0.80, 0.74, 0.68, 0.60] : [0.78, 0.70, 0.60, 0.50]
             for q in qualities {
                 let data = try jpegData(current, quality: q)
                 if data.count <= maxRawBytes { return data }
             }
-            guard let smaller = downscale(current, scale: 0.72) else { break }
+            guard let smaller = downscale(current, scale: 0.84) else { break }
             current = smaller
         }
-        let fallback = try jpegData(current, quality: 0.28)
+        let fallback = try jpegData(current, quality: 0.30)
         guard fallback.count <= maxRawBytes else {
-            throw DiveError("单帧 JPEG 体积超过 185KB 限制。")
+            throw DiveError("单帧 JPEG 体积超过 192KB 限制。")
         }
         return fallback
     }

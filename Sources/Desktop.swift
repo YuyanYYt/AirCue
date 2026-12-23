@@ -342,9 +342,9 @@ struct DesktopCapture: Sendable {
     /// Shared geometry for the speculative Live frame and the executor's
     /// observation, even when the grounding model lives in a separate profile.
     static func visualSettings(_ prefs: Preferences) -> (limit: Int, quality: Double) {
-        let detailed = !prefs.strict && prefs.apiProtocol.isRealtimeProtocol && !prefs.effectiveGroundingModel.isEmpty
-        return (max(detailed ? 1280 : 0, prefs.pace.imageLimit),
-                max(detailed ? 0.72 : 0, prefs.pace.jpegQuality))
+        let detailed = !prefs.strict && (prefs.apiProtocol.isRealtimeProtocol || prefs.usesWebRTCVoiceSession)
+        return (max(detailed ? 1568 : 0, prefs.pace.imageLimit),
+                max(detailed ? 0.82 : 0, prefs.pace.jpegQuality))
     }
     struct Window: Equatable, Sendable {
         let id: CGWindowID

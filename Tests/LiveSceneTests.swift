@@ -156,7 +156,7 @@ import AppKit
         try await sample(.speech)
         try check(scene.count == 1 && previews.count == 1, "burst coalesced")
         try check(visibility == [true,false], "hide before capture and restore once after handoff")
-        try check(previews[0].width == 768 && previews[0].height == 384, "bounded video dimensions")
+        try check(previews[0].width == 1280 && previews[0].height == 640, "bounded high-res video dimensions")
         try check(sampler.takeFreshFrame(for: pid)?.picture.image.width == 1536, "unscaled executor frame")
         try check(sampler.takeFreshFrame(for: pid) == nil, "prefetch consumed once")
 
