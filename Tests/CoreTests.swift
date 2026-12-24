@@ -707,6 +707,7 @@ actor Stub:ActionPlanner {
         try await testP3AnnotationsGuideAndStore(base:base,key:key)
         try await testGate2Regressions(base:base,key:key)
         try testRealtimeVideoStreaming(base:base)
+        try await testRealtimeSocketFramingAndReconnect()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
     }
@@ -1697,5 +1698,284 @@ private extension CoreTests {
                   "Full-desktop Observation preserves display bounds continuity and effectiveWindowBounds")
 
         print("PASS WebRTC 1:1 Skydive protocol, NV12 H.264 buffer, rtc_reservation, webrtcTool, local Vault & escalation")
+    }
+
+    private final class ReconnectMockSocket: RealtimePlannerSocket, @unchecked Sendable {
+        enum DropMode {
+            case none
+            case sendImage(Error)
+            case receiveResponse(Error)
+        }
+
+        private let lock = NSLock()
+        private let dropMode: DropMode
+        private var recvStep = 0
+        private(set) var closed = false
+        private(set) var imageRawSizes: [Int] = []
+
+        init(dropMode: DropMode) {
+            self.dropMode = dropMode
+        }
+
+        var recordedImageSizes: [Int] { lock.withLock { imageRawSizes } }
+        var wasClosed: Bool { lock.withLock { closed } }
+
+        func connect() {}
+        func sendCancelBestEffort() {}
+        func close() { lock.withLock { closed = true } }
+
+        func sendJSON(_ object: [String: Any]) async throws {
+            let type = object["type"] as? String ?? ""
+            if type == "input_image_buffer.append", let b64 = object["image"] as? String, let raw = Data(base64Encoded: b64) {
+                lock.withLock { imageRawSizes.append(raw.count) }
+                if case .sendImage(let err) = dropMode {
+                    throw err
+                }
+            }
+        }
+
+        func receiveJSON(timeoutSec: Double) async throws -> [String: Any] {
+            let step = lock.withLock { recvStep += 1; return recvStep }
+            if step == 1 { return ["type": "session.created"] }
+            if step == 2 { return ["type": "session.updated"] }
+            if case .receiveResponse(let err) = dropMode {
+                throw err
+            }
+            let call: [String: Any] = [
+                "type": "function_call",
+                "name": "operate",
+                "call_id": "call-reconnect-\(step)",
+                "arguments": #"{"kind":"click","x":412,"y":308}"#
+            ]
+            return ["type": "response.done", "response": ["status": "completed", "output": [call]]]
+        }
+    }
+
+    private static func makeDenseTestImage(width: Int = 1280, height: Int = 832) throws -> CGImage {
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        var state: UInt64 = 0x9E3779B97F4A7C15
+        for y in 0..<height {
+            let tileY = y / 2
+            for x in 0..<width {
+                let offset = (y * width + x) * 4
+                // Blend structured UI-like bands with high-frequency 2x2 deterministic detail
+                // so a 1280x832 screenshot lands in the dense 140KB-185KB JPEG range.
+                if y % 2 == 0 && x % 2 == 0 {
+                    state = state &* 6364136223846793005 &+ 1442695040888963407
+                }
+                let hash = UInt32((state >> 32) ^ UInt64(tileY * 131 + (x / 2) * 17))
+                let inDenseZone = (y % 16) < 11 && (x % 32) < 26
+                if inDenseZone {
+                    pixels[offset] = UInt8(hash & 0xFF)
+                    pixels[offset + 1] = UInt8((hash >> 8) & 0xFF)
+                    pixels[offset + 2] = UInt8((hash >> 16) & 0xFF)
+                } else {
+                    let stripe = UInt8(((x + y) * 3) & 0xFF)
+                    pixels[offset] = stripe
+                    pixels[offset + 1] = 240
+                    pixels[offset + 2] = 248
+                }
+                pixels[offset + 3] = 255
+            }
+        }
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw Failure.failed("failed to synthesize dense 1280x832 test image")
+        }
+        return image
+    }
+
+    @MainActor static func testRealtimeSocketFramingAndReconnect() async throws {
+        // (a) Dense 1280x832 image: zero escaped slashes (`\/`), wire JSON strictly <= 256,000 bytes
+        let denseImage = try makeDenseTestImage(width: 1280, height: 832)
+        let denseJPEG = try BailianRealtimeSocket.encodeFrame(denseImage)
+        try check(denseJPEG.count <= BailianRealtimeSocket.defaultMaxRawImageBytes,
+                  "dense 1280x832 JPEG raw size (\(denseJPEG.count)) stays <= \(BailianRealtimeSocket.defaultMaxRawImageBytes)")
+        try check(denseJPEG.count > BailianRealtimeSocket.retryMaxRawImageBytes,
+                  "dense 1280x832 fixture exercises >120KB regime (actual=\(denseJPEG.count))")
+        let payload = BailianRealtimeSocket.imageFramePayload(jpeg: denseJPEG)
+        let b64 = payload["image"] as? String ?? ""
+        try check(b64.contains("/"), "dense JPEG base64 contains '/' to exercise slash escaping")
+        let wireData = try BailianRealtimeSocket.serializeJSON(payload)
+        let wireText = String(decoding: wireData, as: UTF8.self)
+        let legacyEscapedData = try JSONSerialization.data(withJSONObject: payload)
+        try check(!wireText.contains(#"\/"#), "BailianRealtimeSocket JSON serialization never escapes '/' as '\\/'")
+        try check(wireData.count < legacyEscapedData.count, "withoutEscapingSlashes eliminates base64 slash bloat")
+        try check(wireData.count <= BailianRealtimeSocket.maxImageWireBytes && wireData.count < 262_144,
+                  "wire JSON frame (\(wireData.count)B) stays strictly <= 256,000B and below 262,144B")
+        try check(wireData.count == BailianRealtimeSocket.imageFrameWireSize(rawBytes: denseJPEG.count),
+                  "imageFrameWireSize matches exact serialized UTF-8 byte count")
+
+        // (b) LiveModelRouting.transportInterrupted & RealtimeTransportError diagnostics
+        let enotconn = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTCONN),
+                               userInfo: [NSLocalizedDescriptionKey: "未能完成该操作。Socket未连接"])
+        let econnreset = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNRESET))
+        let epipe = NSError(domain: NSPOSIXErrorDomain, code: Int(EPIPE))
+        let etimedout = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+        let econnaborted = NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNABORTED))
+        let enetdown = NSError(domain: NSPOSIXErrorDomain, code: Int(ENETDOWN))
+        let enetunreach = NSError(domain: NSPOSIXErrorDomain, code: Int(ENETUNREACH))
+        for posixErr in [enotconn, econnreset, epipe, etimedout, econnaborted, enetdown, enetunreach] {
+            try check(LiveModelRouting.transportInterrupted(posixErr),
+                      "POSIX error code=\(posixErr.code) recognized as transport interruption")
+        }
+        try check(LiveModelRouting.transportInterrupted(POSIXError(.ENOTCONN)), "Swift POSIXError.ENOTCONN recognized")
+        try check(LiveModelRouting.transportInterrupted(URLError(.notConnectedToInternet)), "URLError.notConnectedToInternet recognized")
+
+        let nested1 = NSError(domain: "AirCue.Test", code: 1, userInfo: [NSUnderlyingErrorKey: enotconn])
+        var nested4: NSError = enotconn
+        for lvl in 1...4 {
+            nested4 = NSError(domain: "AirCue.Test", code: lvl, userInfo: [NSUnderlyingErrorKey: nested4])
+        }
+        var nested6: NSError = enotconn
+        for lvl in 1...6 {
+            nested6 = NSError(domain: "AirCue.Test", code: lvl, userInfo: [NSUnderlyingErrorKey: nested6])
+        }
+        try check(LiveModelRouting.transportInterrupted(nested1), "wrapped POSIX error (depth 1) recognized")
+        try check(LiveModelRouting.transportInterrupted(nested4), "wrapped POSIX error (depth 4) recognized")
+        try check(!LiveModelRouting.transportInterrupted(nested6), "recursion strictly bounded at depth <= 4")
+
+        let tooBigErr = BailianRealtimeSocket.classifyTransportError(
+            enotconn, httpStatus: 101, closeCode: .messageTooBig, closeReason: "Message Too Big"
+        )
+        guard let tooBigTransport = tooBigErr as? RealtimeTransportError else {
+            throw Failure.failed("expected RealtimeTransportError for close=1009")
+        }
+        try check(tooBigTransport.isRetryable &&
+                  LiveModelRouting.transportInterrupted(tooBigTransport) &&
+                  (tooBigTransport.errorDescription ?? "").contains("close=1009"),
+                  "close=1009 produces retryable RealtimeTransportError with close code diagnostics")
+
+        let rateLimitErr = BailianRealtimeSocket.classifyTransportError(
+            URLError(.badServerResponse), httpStatus: 429, closeCode: .invalid, closeReason: nil
+        ) as? RealtimeTransportError
+        try check(rateLimitErr?.isRetryable == true &&
+                  LiveModelRouting.transportInterrupted(rateLimitErr!) &&
+                  (rateLimitErr?.errorDescription ?? "").contains("HTTP 429"),
+                  "HTTP 429 produces retryable RealtimeTransportError with HTTP status diagnostics")
+
+        let auth401 = BailianRealtimeSocket.classifyTransportError(
+            enotconn, httpStatus: 401, closeCode: .invalid, closeReason: nil
+        ) as? RealtimeTransportError
+        let auth403 = RealtimeTransportError(httpStatus: 403, closeCode: .invalid, closeReason: nil,
+                                             underlyingDescription: "Forbidden", isRetryable: true)
+        try check(auth401?.isRetryable == false && !LiveModelRouting.transportInterrupted(auth401!) &&
+                  (auth401?.errorDescription ?? "").contains("HTTP 401"),
+                  "HTTP 401 RealtimeTransportError is never retryable")
+        try check(!auth403.isRetryable && !LiveModelRouting.transportInterrupted(auth403),
+                  "HTTP 403 RealtimeTransportError is never retryable")
+        try check(!LiveModelRouting.transportInterrupted(ModelFormatError(description: "bad json")),
+                  "ModelFormatError never classified as transport interruption")
+        try check(!LiveModelRouting.transportInterrupted(CancellationError()),
+                  "CancellationError never classified as transport interruption")
+        let preservedCancel = BailianRealtimeSocket.classifyTransportError(
+            CancellationError(), httpStatus: 101, closeCode: .goingAway, closeReason: nil
+        )
+        try check(preservedCancel is CancellationError, "CancellationError rethrown directly without wrapping")
+
+        // (c) RealtimeVideoPlanner.planStreaming transparent reconnect with tighter retry JPEG frame
+        var rtPrefs = Preferences()
+        rtPrefs.activeProvider = ProviderPreset(
+            id: "rt-reconnect-test",
+            name: "Realtime Test",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .realtime,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "qwen4-35b-a3b",
+            useToolCalls: true,
+            thinking: .off,
+            builtIn: false
+        )
+        let provider = try Provider(rtPrefs, token: "fixture-token")
+        let baseAX = try Practice().render(includeAX: false).ax
+        let densePicture = try Picture(denseImage)
+        let denseObs = Observation(
+            pid: 99, bundle: "com.test.dense", name: "DenseApp", windowID: 1,
+            bounds: CGRect(x: 0, y: 0, width: 1280, height: 832),
+            ax: baseAX, picture: densePicture, captured: Date(), captureRoute: "test"
+        )
+        let expectedClick = try Core.parse(#"{"kind":"click","x":412,"y":308}"#)
+
+        final class SocketFactory: @unchecked Sendable {
+            private let lock = NSLock()
+            private let sockets: [ReconnectMockSocket]
+            private var opened = 0
+            init(_ sockets: [ReconnectMockSocket]) { self.sockets = sockets }
+            var openCount: Int { lock.withLock { opened } }
+            func next() -> ReconnectMockSocket {
+                lock.withLock {
+                    let idx = min(opened, sockets.count - 1)
+                    opened += 1
+                    return sockets[idx]
+                }
+            }
+        }
+
+        // (c1) Drop with ENOTCONN during sendJSON -> reconnects with tighter JPEG <= 120KB and succeeds
+        let firstSendDrop = ReconnectMockSocket(dropMode: .sendImage(enotconn))
+        let secondSendOK = ReconnectMockSocket(dropMode: .none)
+        let sendFactory = SocketFactory([firstSendDrop, secondSendOK])
+        let sendPlanner = RealtimeVideoPlanner(openSocket: { _ in sendFactory.next() })
+        let sendCmds = try await sendPlanner.planStreaming(
+            provider: provider, goal: "点击目标", frame: denseObs, history: [], apps: []
+        ) { _ in }
+        let firstSendSize = firstSendDrop.recordedImageSizes.first ?? 0
+        let retrySendSize = secondSendOK.recordedImageSizes.first ?? 0
+        try check(sendFactory.openCount == 2 && firstSendDrop.wasClosed,
+                  "planStreaming transparently reconnected once after ENOTCONN on sendJSON")
+        try check(firstSendSize > BailianRealtimeSocket.retryMaxRawImageBytes &&
+                  retrySendSize > 0 && retrySendSize <= BailianRealtimeSocket.retryMaxRawImageBytes &&
+                  retrySendSize < firstSendSize,
+                  "reconnect re-encoded dense frame tightly (first=\(firstSendSize)B -> retry=\(retrySendSize)B)")
+        try check(sendCmds == [DecodedCommand.action(expectedClick)],
+                  "reconnected turn returned expected click action")
+        await sendPlanner.resetSession(discardStandby: true)
+
+        // (c2) Drop with ENOTCONN during receiveJSON -> reconnects with tighter JPEG <= 120KB and succeeds
+        let firstRecvDrop = ReconnectMockSocket(dropMode: .receiveResponse(enotconn))
+        let secondRecvOK = ReconnectMockSocket(dropMode: .none)
+        let recvFactory = SocketFactory([firstRecvDrop, secondRecvOK])
+        let recvPlanner = RealtimeVideoPlanner(openSocket: { _ in recvFactory.next() })
+        let recvCmds = try await recvPlanner.planStreaming(
+            provider: provider, goal: "点击目标", frame: denseObs, history: [], apps: []
+        ) { _ in }
+        let firstRecvSize = firstRecvDrop.recordedImageSizes.first ?? 0
+        let retryRecvSize = secondRecvOK.recordedImageSizes.first ?? 0
+        try check(recvFactory.openCount == 2 && firstRecvDrop.wasClosed &&
+                  retryRecvSize > 0 && retryRecvSize <= BailianRealtimeSocket.retryMaxRawImageBytes &&
+                  retryRecvSize < firstRecvSize &&
+                  recvCmds == [DecodedCommand.action(expectedClick)],
+                  "planStreaming transparently reconnected with tighter JPEG after ENOTCONN on receiveJSON")
+        await recvPlanner.resetSession(discardStandby: true)
+
+        // (c3) Non-retryable 401 RealtimeTransportError must NOT reconnect
+        let authDrop = ReconnectMockSocket(dropMode: .receiveResponse(auth401!))
+        let authFactory = SocketFactory([authDrop])
+        let authPlanner = RealtimeVideoPlanner(openSocket: { _ in authFactory.next() })
+        var sawAuthFailure = false
+        do {
+            _ = try await authPlanner.planStreaming(
+                provider: provider, goal: "点击目标", frame: denseObs, history: [], apps: []
+            ) { _ in }
+        } catch let err as RealtimeTransportError {
+            sawAuthFailure = (err.httpStatus == 401 && !err.isRetryable)
+        }
+        try check(sawAuthFailure && authFactory.openCount == 1,
+                  "non-retryable 401 RealtimeTransportError fails immediately without reconnecting")
+
+        print("PASS Realtime WebSocket framing (zero slash escape, <=256KB), transport diagnostics & tighter-JPEG reconnect")
     }
 }

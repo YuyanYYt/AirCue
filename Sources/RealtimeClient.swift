@@ -3,12 +3,99 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Structured transport error for DashScope Realtime WebSocket failures so HTTP status,
+/// WebSocket close code/reason, and retryability are preserved instead of opaque POSIX errors.
+struct RealtimeTransportError: LocalizedError, Sendable {
+    let httpStatus: Int
+    let closeCode: URLSessionWebSocketTask.CloseCode
+    let closeReason: String?
+    let underlyingDescription: String
+    let isRetryable: Bool
+
+    init(
+        httpStatus: Int = 0,
+        closeCode: URLSessionWebSocketTask.CloseCode = .invalid,
+        closeReason: String? = nil,
+        underlyingDescription: String,
+        isRetryable: Bool
+    ) {
+        self.httpStatus = httpStatus
+        self.closeCode = closeCode
+        let cleanedReason = closeReason?.redacted.compact.trimmed
+        self.closeReason = (cleanedReason?.isEmpty == false) ? String(cleanedReason!.prefix(160)) : nil
+        self.underlyingDescription = String(underlyingDescription.redacted.compact.prefix(200))
+        self.isRetryable = (httpStatus == 401 || httpStatus == 403) ? false : isRetryable
+    }
+
+    static func isRetryableCloseCode(_ code: URLSessionWebSocketTask.CloseCode) -> Bool {
+        switch code.rawValue {
+        case 1001, 1006, 1009, 1011, 1012, 1013:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var errorDescription: String? {
+        var parts = [String]()
+        if httpStatus > 0 && httpStatus != 101 {
+            parts.append("HTTP \(httpStatus)")
+        }
+        if closeCode != .invalid {
+            parts.append("close=\(closeCode.rawValue)")
+        }
+        if let closeReason, !closeReason.isEmpty {
+            parts.append(closeReason)
+        }
+        if !underlyingDescription.isEmpty {
+            parts.append(underlyingDescription)
+        }
+        guard !parts.isEmpty else { return "实时流连接断开。" }
+        return "实时流连接断开（\(parts.joined(separator: "，"))）。"
+    }
+}
+
+private final class RealtimeSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var capturedCloseCode: URLSessionWebSocketTask.CloseCode = .invalid
+    private var capturedCloseReason: Data?
+
+    var closeInfo: (code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        lock.withLock { (capturedCloseCode, capturedCloseReason) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        lock.withLock {
+            capturedCloseCode = closeCode
+            capturedCloseReason = reason
+        }
+    }
+}
+
 /// DashScope Qwen-Omni-Realtime WebSocket transport (`wss://{host}/api-ws/v1/realtime?model=...`).
 /// Supports full-duplex streaming audio (`input_audio_buffer.append`), continuous JPEG video frames
 /// (`input_image_buffer.append`), semantic/server VAD barge-in, and native function calling.
 final class BailianRealtimeSocket: @unchecked Sendable {
+    /// DashScope Realtime enforces a strict 262,144-byte (256 KiB) WebSocket text frame limit.
+    /// Keep a safety ceiling of 256,000 bytes on the serialized JSON text frame.
+    static let maxImageWireBytes = 256_000
+    static let defaultMaxRawImageBytes = 188_000
+    static let retryMaxRawImageBytes = 120_000
+    /// Byte length of `{"type":"input_image_buffer.append","image":""}` without slash escaping.
+    private static let imageEnvelopeOverheadBytes = 47
+
     private let session: URLSession
+    private let delegate: RealtimeSocketDelegate
     private let socket: URLSessionWebSocketTask
+    private let stateLock = NSLock()
+    private var locallyClosed = false
     let url: URL
     let model: String
 
@@ -26,7 +113,9 @@ final class BailianRealtimeSocket: @unchecked Sendable {
         conf.httpCookieStorage = nil
         conf.urlCredentialStorage = nil
         conf.timeoutIntervalForRequest = 20
-        session = URLSession(configuration: conf, delegate: StopRedirects(), delegateQueue: nil)
+        let delegate = RealtimeSocketDelegate()
+        self.delegate = delegate
+        session = URLSession(configuration: conf, delegate: delegate, delegateQueue: nil)
         var req = URLRequest(url: url)
         if !cleanKey.isEmpty {
             req.setValue("Bearer " + cleanKey, forHTTPHeaderField: "Authorization")
@@ -37,15 +126,106 @@ final class BailianRealtimeSocket: @unchecked Sendable {
 
     var statusCode: Int { (socket.response as? HTTPURLResponse)?.statusCode ?? 0 }
 
+    static func serializeJSON(_ object: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+    }
+
+    static func imageFramePayload(jpeg: Data) -> [String: Any] {
+        ["type": "input_image_buffer.append", "image": jpeg.base64EncodedString()]
+    }
+
+    /// Exact UTF-8 byte count of an `input_image_buffer.append` frame when serialized with
+    /// `.withoutEscapingSlashes` (Base64 alphabet contains no JSON-escaped characters).
+    static func imageFrameWireSize(rawBytes: Int) -> Int {
+        guard rawBytes > 0 else { return imageEnvelopeOverheadBytes }
+        return ((rawBytes + 2) / 3) * 4 + imageEnvelopeOverheadBytes
+    }
+
+    static func classifyTransportError(
+        _ error: Error,
+        httpStatus: Int,
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        closeReason: String?
+    ) -> Error {
+        if error is CancellationError { return error }
+        if let existing = error as? RealtimeTransportError { return existing }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled {
+            return RealtimeTransportError(
+                httpStatus: httpStatus,
+                closeCode: .invalid,
+                closeReason: closeReason,
+                underlyingDescription: error.localizedDescription,
+                isRetryable: false
+            )
+        }
+        let lowerReason = (closeReason ?? "").lowercased()
+        let authRejected = httpStatus == 401 || httpStatus == 403
+            || lowerReason.contains("401") || lowerReason.contains("403")
+            || lowerReason.contains("unauthorized") || lowerReason.contains("invalid_api_key")
+        let retryable: Bool
+        if authRejected {
+            retryable = false
+        } else if httpStatus == 408 || httpStatus == 429 || (500...599).contains(httpStatus) {
+            retryable = true
+        } else if httpStatus != 0 && httpStatus != 101 && (400...499).contains(httpStatus) {
+            retryable = false
+        } else if RealtimeTransportError.isRetryableCloseCode(closeCode) {
+            retryable = true
+        } else {
+            retryable = LiveModelRouting.transportInterrupted(error)
+        }
+        return RealtimeTransportError(
+            httpStatus: httpStatus,
+            closeCode: closeCode,
+            closeReason: closeReason,
+            underlyingDescription: error.localizedDescription,
+            isRetryable: retryable
+        )
+    }
+
+    private func currentCloseInfo() -> (code: URLSessionWebSocketTask.CloseCode, reason: String?) {
+        let isLocal = stateLock.withLock { locallyClosed }
+        let delegateInfo = delegate.closeInfo
+        let code: URLSessionWebSocketTask.CloseCode
+        if delegateInfo.code != .invalid {
+            code = delegateInfo.code
+        } else if !isLocal && socket.closeCode != .invalid {
+            code = socket.closeCode
+        } else {
+            code = .invalid
+        }
+        let reasonData = delegateInfo.reason ?? (isLocal ? nil : socket.closeReason)
+        let reason = reasonData.flatMap { String(data: $0, encoding: .utf8) }
+        return (code, reason)
+    }
+
+    private func transportError(from error: Error) -> Error {
+        if error is CancellationError { return error }
+        if Task.isCancelled { return CancellationError() }
+        let close = currentCloseInfo()
+        return Self.classifyTransportError(
+            error,
+            httpStatus: statusCode,
+            closeCode: close.code,
+            closeReason: close.reason
+        )
+    }
+
     func connect() {
         socket.resume()
     }
 
     func sendJSON(_ object: [String: Any]) async throws {
         try Task.checkCancellation()
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try Self.serializeJSON(object)
         let text = String(decoding: data, as: UTF8.self)
-        try await socket.send(.string(text))
+        do {
+            try await socket.send(.string(text))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw transportError(from: error)
+        }
     }
 
     func sendCancelBestEffort() {
@@ -57,7 +237,14 @@ final class BailianRealtimeSocket: @unchecked Sendable {
         try Task.checkCancellation()
         return try await withThrowingTaskGroup(of: [String: Any].self) { group in
             group.addTask {
-                let message = try await self.socket.receive()
+                let message: URLSessionWebSocketTask.Message
+                do {
+                    message = try await self.socket.receive()
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw self.transportError(from: error)
+                }
                 let data: Data
                 switch message {
                 case .string(let s): data = Data(s.utf8)
@@ -71,17 +258,34 @@ final class BailianRealtimeSocket: @unchecked Sendable {
             }
             group.addTask {
                 try await Task.sleep(for: .milliseconds(Int(timeoutSec * 1000)))
-                throw DiveError("等待实时流模型响应超时（\(Int(timeoutSec))s）。")
+                let status = self.statusCode
+                let close = self.currentCloseInfo()
+                throw RealtimeTransportError(
+                    httpStatus: status,
+                    closeCode: close.code,
+                    closeReason: close.reason,
+                    underlyingDescription: "等待实时流模型响应超时（\(Int(timeoutSec))s）",
+                    isRetryable: status != 401 && status != 403
+                )
             }
             defer { group.cancelAll() }
             guard let first = try await group.next() else {
-                throw DiveError("实时流连接已中断。")
+                let status = self.statusCode
+                let close = self.currentCloseInfo()
+                throw RealtimeTransportError(
+                    httpStatus: status,
+                    closeCode: close.code,
+                    closeReason: close.reason,
+                    underlyingDescription: "实时流连接已中断",
+                    isRetryable: status != 401 && status != 403
+                )
             }
             return first
         }
     }
 
     func close() {
+        stateLock.withLock { locallyClosed = true }
         socket.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()
     }
@@ -113,28 +317,41 @@ final class BailianRealtimeSocket: @unchecked Sendable {
         return out as Data
     }
 
-    /// Encode CGImage to JPEG guaranteed under `maxRawBytes` (DashScope realtime server enforces
-    /// a strict 262,144-byte WebSocket frame limit; 192KB raw ≈ 256KB base64 + ~50B JSON envelope).
+    private static func fitsImageBudget(_ data: Data, maxRawBytes: Int) -> Bool {
+        data.count <= maxRawBytes && imageFrameWireSize(rawBytes: data.count) <= maxImageWireBytes
+    }
+
+    /// Encode CGImage to JPEG guaranteed under `maxRawBytes` and DashScope's strict 262,144-byte
+    /// WebSocket frame limit (serialized JSON text frame `<= 256,000` bytes; default 188KB raw
+    /// serializes to ~250.7KB with `.withoutEscapingSlashes`, leaving >11KB headroom under 256 KiB).
     /// Caps WS fast-path at 1280px so encoding completes in 1 pass with minimal latency and crisp UI text,
     /// while HTTP VL models receive full 1568px captures directly.
-    static func encodeFrame(_ image: CGImage, maxRawBytes: Int = 192_000) throws -> Data {
+    static func encodeFrame(_ image: CGImage, maxRawBytes: Int = defaultMaxRawImageBytes) throws -> Data {
+        let wireRawCap = ((maxImageWireBytes - imageEnvelopeOverheadBytes) / 4) * 3
+        let targetRawBytes = max(1, min(maxRawBytes, wireRawCap))
         var current = image
         let longEdge = max(current.width, current.height)
         if longEdge > 1280, let scaled = downscale(current, scale: 1280.0 / CGFloat(longEdge)) {
             current = scaled
         }
-        for pass in 0..<3 {
-            let qualities = pass == 0 ? [0.78, 0.68, 0.56] : [0.68, 0.56, 0.44]
+        let passQualities: [[Double]] = [
+            [0.78, 0.68, 0.56],
+            [0.68, 0.56, 0.44],
+            [0.68, 0.56, 0.44],
+            [0.56, 0.44, 0.34],
+            [0.44, 0.34, 0.28]
+        ]
+        for qualities in passQualities {
             for q in qualities {
                 let data = try jpegData(current, quality: q)
-                if data.count <= maxRawBytes { return data }
+                if fitsImageBudget(data, maxRawBytes: targetRawBytes) { return data }
             }
             guard let smaller = downscale(current, scale: 0.82) else { break }
             current = smaller
         }
-        let fallback = try jpegData(current, quality: 0.30)
-        guard fallback.count <= maxRawBytes else {
-            throw DiveError("单帧 JPEG 体积超过 192KB 限制。")
+        let fallback = try jpegData(current, quality: 0.26)
+        guard fitsImageBudget(fallback, maxRawBytes: targetRawBytes) else {
+            throw DiveError("单帧 JPEG 体积超过 \(targetRawBytes / 1000)KB 限制。")
         }
         return fallback
     }
@@ -603,7 +820,7 @@ actor RealtimeVideoPlanner {
             guard generation == epoch, active === conn else { throw CancellationError() }
             try await conn.socket.sendJSON(["type":"input_audio_buffer.append", "audio":Self.silentPCM16Base64])
             guard generation == epoch, active === conn else { throw CancellationError() }
-            try await conn.socket.sendJSON(["type":"input_image_buffer.append", "image":jpeg.base64EncodedString()])
+            try await conn.socket.sendJSON(BailianRealtimeSocket.imageFramePayload(jpeg: jpeg))
             if commit { try await conn.socket.sendJSON(["type":"input_audio_buffer.commit"]) }
         } catch {
             if generation == epoch { await updateVideoTransmission(false) }
@@ -737,21 +954,44 @@ actor RealtimeVideoPlanner {
                 active = nil
                 await updateVideoTransmission(false)
             }
+            let transportNonRetryable = (error as? RealtimeTransportError).map { !$0.isRetryable } ?? false
             let errText = error.localizedDescription.lowercased()
             let nonRetryableAuth = errText.contains("401") || errText.contains("403") || errText.contains("invalid_api_key") || errText.contains("unauthorized")
-            guard !nonRetryableAuth, !Task.isCancelled, generation == myGen else { throw error }
+            guard !transportNonRetryable, !nonRetryableAuth, !Task.isCancelled, generation == myGen else { throw error }
+            let isMessageTooBig = (error as? RealtimeTransportError)?.closeCode == .messageTooBig
+            let retryJPEG: Data
+            if isMessageTooBig || jpeg.count > BailianRealtimeSocket.retryMaxRawImageBytes {
+                let retryBudget = isMessageTooBig
+                    ? min(BailianRealtimeSocket.retryMaxRawImageBytes, max(32_000, jpeg.count * 2 / 3))
+                    : BailianRealtimeSocket.retryMaxRawImageBytes
+                retryJPEG = try BailianRealtimeSocket.encodeFrame(frame.picture.image, maxRawBytes: retryBudget)
+            } else {
+                retryJPEG = jpeg
+            }
             let fresh = try await acquireSession(provider: provider, goal: goal, generation:myGen)
-            return try await executeTurn(
-                conn: fresh,
-                myGen: myGen,
-                goal: goal,
-                frame: frame,
-                jpeg: jpeg,
-                history: history,
-                apps: apps,
-                speakWhileExecuting: speakWhileExecuting,
-                onEvent: onEvent
-            )
+            do {
+                return try await executeTurn(
+                    conn: fresh,
+                    myGen: myGen,
+                    goal: goal,
+                    frame: frame,
+                    jpeg: retryJPEG,
+                    history: history,
+                    apps: apps,
+                    speakWhileExecuting: speakWhileExecuting,
+                    onEvent: onEvent
+                )
+            } catch let formatErr as ModelFormatError {
+                throw formatErr
+            } catch {
+                if error is CancellationError { fresh.socket.sendCancelBestEffort() }
+                if active === fresh {
+                    fresh.socket.close()
+                    active = nil
+                    await updateVideoTransmission(false)
+                }
+                throw error
+            }
         }
     }
 

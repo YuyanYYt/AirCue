@@ -610,7 +610,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         guard dataChannel.readyState == .open else {
             throw DiveError("The Transceiver data channel is closed.")
         }
-        let data = try JSONSerialization.data(withJSONObject: object)
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
         let buffer = LKRTCDataBuffer(data: data, isBinary: false)
         guard dataChannel.sendData(buffer) else {
             throw DiveError("Could not send a Transceiver event.")

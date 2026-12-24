@@ -35,12 +35,65 @@ struct LiveModelRouting: Sendable {
     }
 
     static func transportInterrupted(_ error: Error) -> Bool {
-        guard let transport = error as? URLError else { return false }
-        switch transport.code {
-        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
-            return true
-        default: return false
+        transportInterrupted(error, depth: 0)
+    }
+
+    private static func transportInterrupted(_ error: Error, depth: Int) -> Bool {
+        guard depth <= 4 else { return false }
+        if error is CancellationError || error is ModelFormatError { return false }
+        if let realtime = error as? RealtimeTransportError {
+            guard realtime.httpStatus != 401, realtime.httpStatus != 403 else { return false }
+            return realtime.isRetryable
         }
+        if let transport = error as? URLError {
+            switch transport.code {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost,
+                 .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet:
+                return true
+            case .cancelled, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                 .clientCertificateRejected, .clientCertificateRequired,
+                 .secureConnectionFailed, .userAuthenticationRequired, .badURL:
+                return false
+            default:
+                break
+            }
+        }
+        if let posix = error as? POSIXError {
+            switch posix.code {
+            case .ENOTCONN, .ECONNRESET, .EPIPE, .ETIMEDOUT, .ECONNABORTED, .ENETDOWN, .ENETUNREACH:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain {
+            switch Int32(nsError.code) {
+            case ENOTCONN, ECONNRESET, EPIPE, ETIMEDOUT, ECONNABORTED, ENETDOWN, ENETUNREACH:
+                return true
+            default:
+                return false
+            }
+        }
+        if nsError.domain == NSURLErrorDomain {
+            switch URLError.Code(rawValue: nsError.code) {
+            case .timedOut, .networkConnectionLost, .cannotConnectToHost,
+                 .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet:
+                return true
+            case .cancelled, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+                 .clientCertificateRejected, .clientCertificateRequired,
+                 .secureConnectionFailed, .userAuthenticationRequired, .badURL:
+                return false
+            default:
+                break
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return transportInterrupted(underlying, depth: depth + 1)
+        }
+        return false
     }
 
     /// True when the user configured a non-realtime HTTP visual grounding model

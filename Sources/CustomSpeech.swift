@@ -412,7 +412,7 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
             "type": "session.update",
             "session": sessionPayload
         ]
-        let json = try JSONSerialization.data(withJSONObject: event)
+        let json = try JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes])
         if let str = String(data: json, encoding: .utf8) {
             try await socket.send(.string(str))
         }
@@ -425,7 +425,7 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
                 "type": "input_audio_buffer.append",
                 "audio": bytes.base64EncodedString()
             ]
-            if let data = try? JSONSerialization.data(withJSONObject: event),
+            if let data = try? JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes]),
                let text = String(data: data, encoding: .utf8) {
                 try await socket.send(.string(text))
             }
