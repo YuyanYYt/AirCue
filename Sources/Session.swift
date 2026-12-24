@@ -5456,6 +5456,51 @@ extension Session {
             if stateAfterTyping == .correct {break}
         }
         var evidence="AX"
+        var autocompleteProbe: SearchEvidence.AutocompleteCheck?
+        var strippedAutocomplete = false
+        if stateAfterTyping == .other {
+            try guardCurrent(id)
+            try await LiveDispatchGate.beforeInput(frame)
+            try DesktopCapture.ensure(frame)
+            frame = try await observe(first.pid, id: id)
+            guard frame.windowID == editingWindow else { throw WindowTransition.changing }
+            let gateGeneration = LiveDispatchGate.current?.generation
+            let probe = await ax.probeLocationAutocomplete(control, frame: frame, query: query, afterShortcut: afterShortcut)
+            autocompleteProbe = probe
+            if let probe, probe.canStrip {
+                try guardCurrent(id)
+                guard LiveDispatchGate.current?.generation == gateGeneration else { throw TargetMoved.beforeDispatch }
+                try DesktopCapture.ensure(frame)
+                try LiveDispatchGate.checkCommit()
+                let trimStart = Timeline.Anchor()
+                _ = try await executor.perform(Action(kind: .key, keys: ["BACKSPACE"]), frame: frame, hit: nil)
+                desktop.markActionCompleted()
+                strippedAutocomplete = true
+                try guardCurrent(id)
+                measure("input.search.trim_autocomplete", trimStart, "清除地址栏尾部自动补全",
+                        frame: frame, target: point, route: "system.BACKSPACE",
+                        details: ["scope": plan.scope.rawValue,
+                                  "query_len": String(query.count),
+                                  "val_len": String(probe.valueLength),
+                                  "sel_loc": String(probe.selectionLocation),
+                                  "sel_len": String(probe.selectionLength)])
+                for delay in [30, 60, 120] {
+                    try await Task.sleep(for: .milliseconds(delay))
+                    try guardCurrent(id)
+                    if delay == 120 {
+                        try DesktopCapture.ensure(frame)
+                        frame = try await observe(first.pid, id: id)
+                        guard frame.windowID == editingWindow else { throw WindowTransition.changing }
+                    }
+                    stateAfterTyping = await ax.readBack(control, frame: frame, query: query)
+                    if stateAfterTyping == .missing,
+                       let located = await ax.locationState(frame, query: query, afterShortcut: afterShortcut, matching: control) {
+                        stateAfterTyping = located.1
+                    }
+                    if stateAfterTyping == .correct { break }
+                }
+            }
+        }
         if stateAfterTyping == .missing,["AXTextField","AXComboBox","AXSearchField"].contains(frame.ax.focusedRole),
            let field=frame.ax.focusedFrame,control.overlapsEditor(.init(frame:field,tag:0)),
            await VisualSearch.contains(query,near:CGPoint(x:field.minX+30,y:field.midY),in:frame) {
@@ -5469,7 +5514,18 @@ extension Session {
             evidence="AXFocus+Vision"
         }
         guard stateAfterTyping == .correct else {
-            measure("verify.search.failed",checking,"地址栏未核实 · \(stateAfterTyping)",frame:frame,target:point,route:"AX")
+            var diag: [String: String] = [
+                "scope": plan.scope.rawValue,
+                "query_len": String(query.count),
+                "stripped_once": String(strippedAutocomplete)
+            ]
+            if let probe = autocompleteProbe {
+                diag["probe_reason"] = strippedAutocomplete ? "strip_still_\(stateAfterTyping)" : probe.reason
+                diag["val_len"] = String(probe.valueLength)
+                diag["sel_loc"] = String(probe.selectionLocation)
+                diag["sel_len"] = String(probe.selectionLength)
+            }
+            measure("verify.search.failed",checking,"地址栏未核实 · \(stateAfterTyping)",frame:frame,target:point,route:"AX",details:diag)
             throw DiveError("地址栏中的文字未能核实，未提交。")
         }
         measure("verify.search",checking,"地址栏焦点与搜索词均一致",frame:frame,target:point,route:evidence)

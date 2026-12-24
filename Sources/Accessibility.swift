@@ -1290,10 +1290,41 @@ extension AXInspector {
                        matching prior:AddressedControl?=nil) async -> (AddressedControl,FieldState)? {
         guard let field=locationField(frame,afterShortcut:afterShortcut) else {return nil}
         if let prior,!prior.overlapsEditor(field.address) {return nil}
-        var raw:CFTypeRef?
-        guard AXUIElementCopyAttributeValue(field.object,kAXValueAttribute as CFString,&raw) == .success,
-              let value=raw as? String else {return nil}
-        return (field.address,value==query ? .correct : (value.isEmpty ? .empty:.other))
+        guard let value=fieldValue(field.object) else {return nil}
+        return (field.address,SearchEvidence.queryMatches(value,query) ? .correct : (value.isEmpty ? .empty:.other))
+    }
+
+    /// Atomically reads value + UTF-16 selected range from a verified browser address bar.
+    /// Never exports or logs raw address-bar text.
+    func probeLocationAutocomplete(_ prior: AddressedControl, frame: Observation,
+                                   query: String, afterShortcut: Bool) async -> SearchEvidence.AutocompleteCheck? {
+        guard let field = locationField(frame, afterShortcut: afterShortcut),
+              prior.overlapsEditor(field.address),
+              let winBounds = focusedWindowBounds(pid: frame.pid),
+              frame.effectiveWindowBounds.close(to: winBounds, tolerance: 8) else { return nil }
+        guard let values = attributes(field.object, [kAXValueAttribute, kAXSelectedTextRangeAttribute]) else { return nil }
+        let rawValue = values[0]
+        let value: String?
+        if let s = rawValue as? String {
+            value = s
+        } else if let rich = rawValue as? NSAttributedString {
+            value = rich.string
+        } else {
+            value = nil
+        }
+        guard let value else { return nil }
+        var selectedRange: CFRange?
+        let rawRange = values[1]
+        if CFGetTypeID(rawRange) == AXValueGetTypeID() {
+            let axValue = rawRange as! AXValue
+            if AXValueGetType(axValue) == .cfRange {
+                var parsed = CFRange(location: 0, length: 0)
+                if AXValueGetValue(axValue, .cfRange, &parsed) {
+                    selectedRange = parsed
+                }
+            }
+        }
+        return SearchEvidence.inspectTrailingAutocomplete(value: value, selectedUTF16Range: selectedRange, expected: query)
     }
     // The public snapshot omits long titles and redacts identifiers. Compare
     // in process when that title was truncated, without exporting its value.

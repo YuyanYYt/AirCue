@@ -1,9 +1,73 @@
 import Foundation
 
 enum SearchEvidence {
+    struct AutocompleteCheck: Equatable, Sendable {
+        let canStrip: Bool
+        let reason: String
+        let valueLength: Int
+        let selectionLocation: Int
+        let selectionLength: Int
+    }
+
     static func queryMatches(_ text:String,_ expected:String)->Bool {
         let edge=CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"\u{200B}\u{FEFF}"))
         return !expected.isEmpty && text.trimmingCharacters(in:edge)==expected.trimmingCharacters(in:edge)
+    }
+
+    /// Strictly verifies that `selectedUTF16Range` covers ONLY a non-empty trailing
+    /// inline-autocomplete suffix whose unselected prefix matches `expected` verbatim
+    /// (no trailing space, no scheme/www expansion, no case drift, no mid-surrogate cut).
+    static func inspectTrailingAutocomplete(
+        value: String,
+        selectedUTF16Range: CFRange?,
+        expected: String
+    ) -> AutocompleteCheck {
+        let edge = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{200B}\u{FEFF}"))
+        let invisible = CharacterSet(charactersIn: "\u{200B}\u{FEFF}")
+        let target = expected.trimmingCharacters(in: edge)
+        let total = value.utf16.count
+        guard let range = selectedUTF16Range else {
+            return .init(canStrip: false, reason: "no_sel_range", valueLength: total, selectionLocation: -1, selectionLength: -1)
+        }
+        guard range.location >= 0, range.length >= 0 else {
+            return .init(canStrip: false, reason: "negative_sel", valueLength: total, selectionLocation: range.location, selectionLength: range.length)
+        }
+        guard range.length > 0 else {
+            return .init(canStrip: false, reason: "empty_sel", valueLength: total, selectionLocation: range.location, selectionLength: 0)
+        }
+        guard range.location > 0 else {
+            return .init(canStrip: false, reason: "full_or_leading_sel", valueLength: total, selectionLocation: 0, selectionLength: range.length)
+        }
+        guard range.location <= total, range.length <= total - range.location else {
+            return .init(canStrip: false, reason: "oob_sel", valueLength: total, selectionLocation: range.location, selectionLength: range.length)
+        }
+        guard range.length == total - range.location else {
+            return .init(canStrip: false, reason: "non_trailing_sel", valueLength: total, selectionLocation: range.location, selectionLength: range.length)
+        }
+        let u16Split = value.utf16.index(value.utf16.startIndex, offsetBy: range.location)
+        guard let split = u16Split.samePosition(in: value) else {
+            return .init(canStrip: false, reason: "split_boundary", valueLength: total, selectionLocation: range.location, selectionLength: range.length)
+        }
+        guard !target.isEmpty else {
+            return .init(canStrip: false, reason: "empty_query", valueLength: total, selectionLocation: range.location, selectionLength: range.length)
+        }
+        let prefix = String(value[..<split]).trimmingCharacters(in: invisible)
+        if prefix == target {
+            return .init(canStrip: true, reason: "trailing_autocomplete", valueLength: total, selectionLocation: range.location, selectionLength: range.length)
+        }
+        let lowerPrefix = prefix.lowercased()
+        let lowerTarget = target.lowercased()
+        let reason: String
+        if lowerPrefix == lowerTarget {
+            reason = "case_diff"
+        } else if lowerPrefix.hasPrefix("https://") || lowerPrefix.hasPrefix("http://") {
+            reason = "scheme_prefix"
+        } else if lowerPrefix.hasPrefix("www.") {
+            reason = "www_prefix"
+        } else {
+            reason = "prefix_mismatch"
+        }
+        return .init(canStrip: false, reason: reason, valueLength: total, selectionLocation: range.location, selectionLength: range.length)
     }
     static func eligibleEditor(role:String,label:String,identifier:String,rect:CGRect,webPage:Bool=false) -> Bool {
         let hint=(label+" "+identifier).lowercased()
