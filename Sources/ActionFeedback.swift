@@ -97,18 +97,12 @@ struct ActionFeedback: Sendable {
         action: Action,
         settleMS: Int,
         practice: Bool,
-        anchorMS: Int? = nil,
+        clickTiming: ClickTiming? = nil,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
         observe: () async throws -> Observation
     ) async throws -> Self {
-        let currentNow = nowMS()
-        let start: Int
-        if let anchorMS, anchorMS <= currentNow, currentNow - anchorMS <= 1000 {
-            start = anchorMS
-        } else {
-            start = currentNow
-        }
+        let start = nowMS()
         let nominal = min(1200, max(100, settleMS))
         let single = practice || !action.effect || action.kind == .mouseDown || action.kind == .mouseUp
         let canNavigate = [.activate, .click, .clickElement].contains(action.kind) ||
@@ -121,7 +115,10 @@ struct ActionFeedback: Sendable {
         case .click, .clickElement: first = 165
         default: first = 50
         }
-        var due = single ? 0 : min(first, max(first, nominal / 2))
+        // Count the physical post-release dwell toward the first probe only.
+        // A slow navigation still gets the full original observation window.
+        let releaseWait = clickTiming?.takeReleaseWaitMS(for: action) ?? 0
+        var due = single ? 0 : max(0, first - releaseWait)
         let region = Region(action, in: before)
         let editingKey = isEditorEditingKey(action, in: before)
         var prior: Self?
@@ -149,9 +146,12 @@ struct ActionFeedback: Sendable {
             let limit = nominal + (late ? min(260, nominal) : 0)
             if elapsed >= limit { return result }
             if result.changed {
-                due = min(limit, elapsed + 45)
+                // Weak pixel evidence needs a stable sample at or beyond
+                // the previous first-probe time, even after a long dwell.
+                due = min(limit, max(first, elapsed + 45))
             } else {
-                due = elapsed < nominal ? nominal : limit
+                let retry = max(first, nominal)
+                due = elapsed < retry ? retry : limit
             }
             prior = result
         }

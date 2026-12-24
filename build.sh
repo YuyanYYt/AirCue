@@ -10,6 +10,16 @@ bash Scripts/bootstrap-webrtc.sh
 WEBRTC_SRC="$ROOT/.build/frameworks/LiveKitWebRTC.framework"
 ARCH="$(uname -m)"
 
+ISOLATED=0
+if [ "${1:-}" = "--isolated" ]; then
+    ISOLATED=1
+    shift
+fi
+if [ "$#" -ne 0 ]; then
+    echo "用法: ./build.sh [--isolated]" >&2
+    exit 1
+fi
+
 DESTINATION="${APP_DIR:-$ROOT/dist}"
 RELEASE="$(mktemp -d "$ROOT/.build/release.XXXXXXXX")"
 CANDIDATE="$RELEASE/AirCue.app"
@@ -21,6 +31,15 @@ cp Resources/AppIcon.icns "$CONTENTS/Resources/AppIcon.icns"
 cp Resources/AirCue.svg "$CONTENTS/Resources/AirCue.svg"
 cp Resources/AirCueMenuBar.svg "$CONTENTS/Resources/AirCueMenuBar.svg"
 cp Resources/Info.plist "$CONTENTS/Info.plist"
+SWIFT_FLAGS=()
+SIGN_FLAGS=(--destination "$DESTINATION")
+if [ "$ISOLATED" -eq 1 ]; then
+    plutil -replace CFBundleIdentifier -string com.aircue.mac.dev "$CONTENTS/Info.plist"
+    plutil -replace CFBundleName -string "AirCue Dev" "$CONTENTS/Info.plist"
+    plutil -replace CFBundleDisplayName -string "AirCue Dev" "$CONTENTS/Info.plist"
+    SWIFT_FLAGS=(-DAIRCUE_ISOLATED)
+    SIGN_FLAGS=(--isolated)
+fi
 plutil -lint "$CONTENTS/Info.plist"
 
 # Bundle LiveKitWebRTC.framework preserving versioned symlinks, stripping headers/stale sigs, thinning to host arch
@@ -36,9 +55,9 @@ if /usr/bin/lipo -archs "$FW_BIN" | grep -qw "$ARCH" && [ "$(/usr/bin/lipo -arch
     chmod 0755 "$FW_BIN"
 fi
 
-swiftc -swift-version 5 -target "${ARCH}-apple-macosx14.0" -whole-module-optimization -O \
+swiftc -swift-version 5 -target "${ARCH}-apple-macosx14.0" -whole-module-optimization -O ${SWIFT_FLAGS[@]+"${SWIFT_FLAGS[@]}"} \
   -module-cache-path .build/modules -module-name AirCue -parse-as-library -import-objc-header Core/CptCore.h \
   -F "$ROOT/.build/frameworks" -framework LiveKitWebRTC \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   Sources/*.swift -L "$CARGO_TARGET_DIR/release" -lcptdive_core -lsqlite3 -lz -o "$CONTENTS/MacOS/AirCue"
-python3 Scripts/sign-local.py build "$CANDIDATE" --destination "$DESTINATION"
+python3 Scripts/sign-local.py build "$CANDIDATE" "${SIGN_FLAGS[@]}"

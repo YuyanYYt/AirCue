@@ -233,6 +233,7 @@ def activate(candidate, target, expected, migrate=False, keep_source=False):
 
 
 def main():
+    global APP_ID
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="action", required=True)
     commands.add_parser("init", help="全新项目仅执行一次，绝不替换现有身份")
@@ -242,6 +243,9 @@ def main():
     for name in ("install", "build"):
         command = commands.add_parser(name, help="安装已签名候选" if name == "install" else "供 build.sh 调用")
         command.add_argument("candidate", type=Path)
+        if name == "build":
+            command.add_argument("--isolated", action="store_true",
+                                 help="仅签发独立测试应用，目标固定在当前项目 dist")
         command.add_argument("--destination", type=Path, default=ROOT / "dist")
         command.add_argument("--migrate-adhoc", action="store_true")
     args = cli.parse_args()
@@ -255,7 +259,13 @@ def main():
         expected = local_requirement(IDENTITY)
         compare(args.current, candidate, verify(args.current, expected), verify(candidate, expected))
         return
-    target = args.destination.absolute() / "AirCue.app"
+    if args.action == "build" and args.isolated:
+        APP_ID = "com.aircue.mac.dev"
+        target = ROOT / "dist" / "AirCue Dev.app"
+        if target.parent.is_symlink() or target.parent.resolve().parent != ROOT:
+            raise ValueError("测试版只能放在本项目的 dist 目录。")
+    else:
+        target = args.destination.absolute() / "AirCue.app"
     if (candidate.resolve() == target.resolve() or candidate.resolve() in target.resolve().parents
             or target.resolve() in candidate.resolve().parents):
         raise ValueError("候选包与安装目标不能重叠。")

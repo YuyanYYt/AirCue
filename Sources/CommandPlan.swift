@@ -72,6 +72,8 @@ enum CommandPlan {
     }
 
     static func steps(_ goal: String, apps: [AppTarget]) -> [String] {
+        // Never split multi-line ULB preemptive-replan meta-prompts.
+        if goal.trimmed.hasPrefix("原目标：") { return [goal] }
         let collapsedGoal = DestructiveGuard.collapseStutteredVerbs(goal)
         let text = SpokenPrefix.clean(collapsedGoal).trimmingCharacters(in: trim)
         guard !text.isEmpty, !["输入", "写入", "写下", "转发", "发给", "发消息", "发送", "回复", "粘贴", "复制", "记录", "内容是", "告诉", "原样", "不要", "不用", "别再", "如果", "除非"]

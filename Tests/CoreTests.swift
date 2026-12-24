@@ -43,6 +43,8 @@ actor Stub:ActionPlanner {
             try LiveModeConfigTests.run()
             try await LiveDelegationTests.run()
             try await LiveClickTests.run()
+            try await LiveClickTimingTests.run()
+            try await LiveSpeechContinuityTests.run()
             try await LiveSiteTests.run()
             try await LiveSceneTests.run()
             try await LiveModelRoutingTests.run()

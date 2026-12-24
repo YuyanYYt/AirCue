@@ -111,7 +111,8 @@ final class Session: ObservableObject {
     private var lastMediaToggle:(intent:MediaIntent,at:Date)?
     @Published private(set) var heardAt:Date = .distantPast
     @Published private(set) var finishedAt:Date = .distantPast
-    @Published var backlog=[String]()
+    @Published private var speechQueue = [QueuedSpeech]()
+    var backlog: [String] { speechQueue.map(\.text) }
     @Published var arkConfigured=false
     @Published var bailianConfigured=false
     @Published var testing=false
@@ -132,7 +133,6 @@ final class Session: ObservableObject {
     private var dialogLeadHoldTask: Task<Void, Never>?
     private var taskStart=Timeline.Anchor()
     private var voiceSession=UUID()
-    private var speechTimes=[Timeline.Anchor]()
     private var steering=SpeechSteering()
     private var currentVoice:String?
     private var spokenSearch:(voice:String,pid:pid_t,window:CGWindowID,query:String,time:Date)?
@@ -871,6 +871,9 @@ final class Session: ObservableObject {
                 return
             }
             webrtc.acceptQueued(request)
+            timeline.record("live.queued", since: .init(), run: request.id.uuidString, step: step, app: "",
+                            effect: "已入队", mode: "voice", voiceRun: voiceSession.uuidString,
+                            details: webrtc.liveReceipts.tags(request))
             advanceLive()
         }
     }
@@ -897,7 +900,9 @@ final class Session: ObservableObject {
             start()
             fromSpeech = false
             if busy {
-                measure("live.begin", request.anchor, "语音开始至任务启动", details:webrtc.liveReceipts.tags(request))
+                var tags = webrtc.liveReceipts.tags(request)
+                tags["request_id"] = request.id.uuidString
+                measure("live.begin", request.anchor, "语音开始至任务启动", details: tags)
                 return
             }
             if liveJob != nil {
@@ -1524,8 +1529,7 @@ final class Session: ObservableObject {
             Task { await planner.cancelActiveTurn() }
             nextQueued?.cancel()
             nextQueued=nil
-            backlog=[]
-            speechTimes=[]
+            speechQueue=[]
             steering.interrupt()
             let interrupted=attempt
             attempt=UUID()
@@ -1596,10 +1600,9 @@ final class Session: ObservableObject {
             result = ""
             heardAt = .distantPast
             finishedAt = .distantPast
-            backlog = []
+            speechQueue = []
             pttDraining = false
             speechCommands = SpeechCommands()
-            speechTimes = []
             voiceSession = UUID()
             steering = SpeechSteering()
             workingMemory.attachVoiceSession(id: voiceSession)
@@ -1655,10 +1658,9 @@ final class Session: ObservableObject {
         heard=""
         heardAt = .distantPast
         finishedAt = .distantPast
-        backlog=[]
+        speechQueue=[]
         pttDraining=false
         speechCommands=SpeechCommands()
-        speechTimes=[]
         voiceSession=UUID()
         steering=SpeechSteering()
         workingMemory.attachVoiceSession(id: voiceSession)
@@ -1813,9 +1815,13 @@ final class Session: ObservableObject {
                     self.liveDispatchGate?.resume()
                 case .queueFollowup:
                     self.softFreeze.clearFreezeOnCommand()
-                    if let nextGoal = decision.newGoal, !nextGoal.isEmpty, self.backlog.count < 12 {
-                        self.backlog.append(nextGoal)
-                        self.speechTimes.append(anchor ?? .init())
+                    if let nextGoal = decision.newGoal, !nextGoal.isEmpty {
+                        if self.speechQueue.count < 12 {
+                            self.speechQueue.append(QueuedSpeech(nextGoal, at: anchor))
+                        } else {
+                            self.showBanner("队列已满，新指令未加入")
+                            self.voiceEvent("voice.queue.full", "保留当前任务及待执行指令")
+                        }
                     }
                     self.liveDispatchGate?.resume()
                 case .steer:
@@ -1823,9 +1829,13 @@ final class Session: ObservableObject {
                     self.activeBatch?.invalidate()
                     self.activeBatch = nil
                     let revised = decision.newGoal ?? utterance
+                    let previousQueue = self.speechQueue
+                    let previousTarget = self.currentTarget
                     self.interruptSpeech(replacing: true, note: "用户插话改口：\(utterance)")
-                    self.backlog.insert(revised, at: 0)
-                    self.speechTimes.insert(anchor ?? .init(), at: 0)
+                    let retained = LiveSpeechContinuity.independentTail(
+                        previousQueue, after: revised, target: previousTarget, apps: self.apps
+                    )
+                    self.speechQueue = [QueuedSpeech(revised, at: anchor)] + Array(retained.prefix(11))
                     self.lastUserUtterance = revised
                     self.advanceSpeech()
                 case .pause, .cancel:
@@ -1884,8 +1894,7 @@ final class Session: ObservableObject {
         nextQueued?.cancel()
         nextQueued=nil
         blackboard.bumpEpoch()
-        backlog=[]
-        speechTimes=[]
+        speechQueue=[]
         if !replacing {
             speechCommands=SpeechCommands()
             spokenSearch=nil
@@ -1909,7 +1918,31 @@ final class Session: ObservableObject {
         voiceEvent(replacing ? "voice.steer":"voice.stop_cmd",
                    (replacing ? "改口，取消尚未派发的动作":(partial ? "听到口头暂停":"已停止本轮操作"))+" · 第 \(steering.revision) 次调整，保持聆听",since:start)
     }
-    private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool,anchor:Timeline.Anchor?=nil) {
+    private func mergeDialogContent(_ content: String, anchor: Timeline.Anchor?) -> Bool {
+        guard busy || !speechQueue.isEmpty else { return false }
+        let lead = speechQueue.last?.text ?? activeGoal
+        guard SpeechSteering.incompleteDialogInputLeadIn(lead) else { return false }
+        if !prefs.usesWebRTCVoiceSession,
+           SpokenEdit.begins(content) || SpeechRevision.parse(content, previous: lead, target: currentTarget, apps: apps) != nil {
+            return false
+        }
+        let merged = SpeechSteering.mergeDialogInput(leadIn: lead, content: content)
+        if speechQueue.isEmpty {
+            interruptSpeech(replacing: true)
+            speechQueue.append(QueuedSpeech(merged, at: anchor))
+        } else {
+            speechQueue[speechQueue.count - 1].text = merged
+            dialogLeadHoldTask?.cancel()
+            dialogLeadHoldTask = nil
+        }
+        lastUserUtterance = merged
+        voiceEvent("voice.dialog.merge", "已合并对话框输入引导与正文 → \(merged)")
+        return true
+    }
+    private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool,anchor:Timeline.Anchor?=nil,
+                                      route:LiveSpeechContinuity.Route = .normal) {
+        let localASR = !prefs.usesWebRTCVoiceSession
+        var retained = [QueuedSpeech]()
         for (i,rawPhrase) in phrases.enumerated() {
             let phrase = literal ? rawPhrase : SpokenEdit.resolvingInline(rawPhrase, target: currentTarget, apps: apps)
             var request=phrase
@@ -1927,10 +1960,10 @@ final class Session: ObservableObject {
             if reconsider && !literal, let edit = SpokenEdit.parse(phrase) {
                 var updatedQueued = false
                 var sameTask = true
-                for idx in backlog.indices.reversed() {
-                    let queuedGoal = backlog[idx]
+                for idx in speechQueue.indices.reversed() {
+                    let queuedGoal = speechQueue[idx].text
                     if let revised = edit.applying(to: queuedGoal, target: currentTarget, apps: apps) {
-                        backlog[idx] = revised
+                        speechQueue[idx].text = revised
                         lastUserUtterance = revised
                         showBanner("已热改待执行指令")
                         voiceEvent("voice.edit.queued", "就地更新队列槽位 → \(revised)")
@@ -1943,72 +1976,51 @@ final class Session: ObservableObject {
                     }
                 }
                 if updatedQueued { continue }
-                if sameTask, busy, !activeGoal.isEmpty,
+                if sameTask || localASR, busy, !activeGoal.isEmpty,
                    let revisedActive = edit.applying(to: activeGoal, target: currentTarget, apps: apps) {
-                    let preservedTail = backlog
-                    let preservedTimes = speechTimes
+                    let preservedTail = speechQueue
                     interruptSpeech(replacing: true)
-                    backlog = [revisedActive] + preservedTail
-                    speechTimes = [.init()] + preservedTimes
+                    speechQueue = [QueuedSpeech(revisedActive, at: anchor)] + Array(preservedTail.prefix(11))
                     lastUserUtterance = revisedActive
                     advanceSpeech()
                     continue
                 }
-                if !busy, backlog.isEmpty, let previous = steering.turns.last,
+                if !busy, speechQueue.isEmpty, let previous = steering.turns.last,
                    Date().timeIntervalSince(previous.ended) < 45,
                    previous.app == currentTarget?.id,
                    let revisedPrev = edit.applying(to: previous.goal, target: currentTarget, apps: apps) {
-                    backlog.append(revisedPrev)
-                    speechTimes.append(.init())
+                    speechQueue.append(QueuedSpeech(revisedPrev, at: anchor))
                     lastUserUtterance = revisedPrev
                     continue
                 }
             }
             if reconsider && !literal, !SpeechBargeIn.isStop(phrase, partial: false) {
-                if let lastQueued = backlog.last, SpeechSteering.incompleteDialogInputLeadIn(lastQueued) {
-                    let merged = SpeechSteering.mergeDialogInput(leadIn: lastQueued, content: phrase)
-                    backlog[backlog.count - 1] = merged
-                    lastUserUtterance = merged
-                    dialogLeadHoldTask?.cancel()
-                    dialogLeadHoldTask = nil
-                    voiceEvent("voice.dialog.merge", "已合并对话框输入引导与正文 → \(merged)")
-                    continue
-                }
-                if busy, backlog.isEmpty, SpeechSteering.incompleteDialogInputLeadIn(activeGoal) {
-                    let merged = SpeechSteering.mergeDialogInput(leadIn: activeGoal, content: phrase)
-                    interruptSpeech(replacing: true)
-                    backlog.append(merged)
-                    speechTimes.append(.init())
-                    lastUserUtterance = merged
-                    voiceEvent("voice.dialog.merge", "已将运行中的输入框引导补全为 → \(merged)")
-                    continue
-                }
-                if !busy, backlog.isEmpty, let lastTurn = steering.turns.last,
+                if mergeDialogContent(phrase, anchor: anchor) { continue }
+                if !busy, speechQueue.isEmpty, let lastTurn = steering.turns.last,
                    Date().timeIntervalSince(lastTurn.ended) < 12,
                    SpeechSteering.incompleteDialogInputLeadIn(lastTurn.goal) {
                     request = SpeechSteering.mergeDialogInput(leadIn: lastTurn.goal, content: phrase)
                     lastUserUtterance = request
-                } else if let lastQueued = backlog.last,
+                } else if let lastQueued = speechQueue.last?.text,
                           let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: lastQueued, continuation: phrase) {
-                    backlog[backlog.count - 1] = merged
+                    speechQueue[speechQueue.count - 1].text = merged
                     lastUserUtterance = merged
                     voiceEvent("voice.clause.merge", "已拼合待执行分句宾语与谓语 → \(merged)")
                     continue
-                } else if busy, backlog.isEmpty, steering.delivered.isEmpty,
+                } else if busy, speechQueue.isEmpty, steering.delivered.isEmpty,
                           let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: activeGoal, continuation: phrase) {
                     interruptSpeech(replacing: true)
-                    backlog.append(merged)
-                    speechTimes.append(.init())
+                    speechQueue.append(QueuedSpeech(merged, at: anchor))
                     lastUserUtterance = merged
                     voiceEvent("voice.clause.merge", "已将运行中的未完宾语分句与后续谓语合并 → \(merged)")
                     continue
-                } else if !busy, backlog.isEmpty, let lastTurn = steering.turns.last,
+                } else if !busy, speechQueue.isEmpty, let lastTurn = steering.turns.last,
                           Date().timeIntervalSince(lastTurn.ended) < 18,
                           (lastTurn.state == .question || lastTurn.delivered.isEmpty),
                           let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: lastTurn.goal, continuation: phrase) {
                     request = merged
                     lastUserUtterance = request
-                } else if !busy, backlog.isEmpty, phase == .finished(.question),
+                } else if !busy, speechQueue.isEmpty, phase == .finished(.question),
                           let lastTurn = steering.turns.last, lastTurn.state == .question,
                           Date().timeIntervalSince(lastTurn.ended) < 45,
                           phrase.count <= 36,
@@ -2020,35 +2032,63 @@ final class Session: ObservableObject {
             }
             if !reconsider && !literal && !DestructiveGuard.hasExplicitRepeatOrBatch(phrase) {
                 if CloseCommand.parse(phrase, apps: apps, current: currentTarget) != nil,
-                   let tail = backlog.last, SpeechSteering.equivalent(phrase, tail) {
+                   let tail = speechQueue.last?.text, SpeechSteering.equivalent(phrase, tail) {
                     voiceEvent("voice.dedup", "同句重复关闭指令已折叠为单次")
                     continue
                 }
             }
-            if reconsider {
-                let decision=steering.classify(phrase,active:busy ? activeGoal:nil,queued:backlog.last,
+            if reconsider && !(localASR && literal) {
+                let decision=steering.classify(phrase,active:busy ? activeGoal:nil,queued:speechQueue.last?.text,
                     target:currentTarget,apps:apps,dictating:literal)
                 switch decision {
                 case .stop:
+                    retained.removeAll()
                     interruptSpeech(replacing:false)
                     continue
                 case .duplicate:
                     voiceEvent("voice.dedup","同一指令已经在执行或刚刚完成，已跳过")
                     continue
                 case .steer(let updated):
+                    if route == .enqueue && updated == phrase && !SpokenEdit.begins(phrase) { break }
+                    let previous = speechQueue
+                    let previousTarget = currentTarget
                     interruptSpeech(replacing:true)
+                    if localASR {
+                        // Cancel first. Resolving installed apps for the tail must not delay a correction.
+                        retained = LiveSpeechContinuity.independentTail(previous + retained, after: updated,
+                                                                         target: previousTarget, apps: apps)
+                    }
+                    // Keep the total queue strictly bounded at 12 slots (replacement + retained tail).
+                    if localASR && retained.count + (phrases.count - i) > 12 {
+                        let combined = ([updated] + phrases.dropFirst(i + 1)).joined(separator: "，")
+                        speechQueue.append(QueuedSpeech(combined, at: anchor))
+                        speechQueue.append(contentsOf: retained.prefix(max(0, 12 - speechQueue.count)))
+                        advanceSpeech()
+                        return
+                    }
                     request=updated
                 case .queue:break
                 }
             }
-            guard backlog.count<12 else {stop("待处理指令过多，已暂停。");return}
-            backlog.append(request)
-            speechTimes.append(anchor ?? .init())
+            if localASR && speechQueue.count + (phrases.count - i) > 12 {
+                speechCommands = SpeechCommands()
+                showBanner("队列已满，新指令未加入")
+                voiceEvent("voice.queue.full", "保留当前任务及待执行指令")
+                break
+            }
+            guard speechQueue.count<12 else {stop("待处理指令过多，已暂停。");return}
+            speechQueue.append(QueuedSpeech(request, at: anchor))
+        }
+        // The replacement may consist of an app launch and a second ASR clause.
+        // Both must precede the independent requests retained from the previous goal.
+        if !retained.isEmpty {
+            speechQueue.append(contentsOf: retained.prefix(max(0, 12 - speechQueue.count)))
         }
         advanceSpeech()
     }
     private func receivedSpeech(_ text:String,anchor:Timeline.Anchor?=nil) {
         guard listening,!text.trimmed.isEmpty,text==text.redacted,text.count<=4000 else {return}
+        let startAttempt = attempt
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
         noiseCheckTask?.cancel()
@@ -2071,7 +2111,42 @@ final class Session: ObservableObject {
             guard !stop.remainder.isEmpty else {return}
             input=stop.remainder
         }
-        if !literal, !prefs.usesWebRTCVoiceSession, busy, !practiceMode {
+        // Attach the original payload before command parsing or busy routing can split it at an app
+        // launch, handle a guide command, or reinterpret a question as an aside.
+        if !prefs.usesWebRTCVoiceSession, speechCommands.pending == nil, mergeDialogContent(input, anchor: anchor) {
+            softFreeze.clearFreezeOnCommand()
+            if liveDispatchGate?.isPaused == true { liveDispatchGate?.resume() }
+            advanceSpeech()
+            return
+        }
+        var continuityRoute = LiveSpeechContinuity.Route.normal
+        if !prefs.usesWebRTCVoiceSession, voiceWork, speechCommands.pending == nil {
+            continuityRoute = LiveSpeechContinuity.route(input, apps: apps)
+            if continuityRoute == .aside {
+                // Keep pure progress/status asides out of the action queue. Show the actual
+                // running state without changing the goal, dismissing a review card, or degrading VAD.
+                lastUserUtterance = input
+                let progress = step > 0 ? "第 \(step) 步 · " : ""
+                let queued = speechQueue.isEmpty ? "" : " · 另有 \(speechQueue.count) 条待执行"
+                showBanner(progress + phase.title + queued)
+                softFreeze.clearFreezeOnCommand()
+                if liveDispatchGate?.isPaused == true { liveDispatchGate?.resume() }
+                voiceEvent("voice.aside", "保持当前任务与队列")
+                return
+            }
+        }
+        let localContinuityHandled: Bool = {
+            if continuityRoute == .enqueue { return true }
+            if speechCommands.pending != nil { return true }
+            if SpeechSteering.continuation(input) { return true }
+            if SpokenEdit.begins(input),
+               (SpokenEdit.parse(input) != nil ||
+                SpeechRevision.parse(input, previous: activeGoal, target: currentTarget, apps: apps) != nil) {
+                return true
+            }
+            return false
+        }()
+        if !literal, !prefs.usesWebRTCVoiceSession, busy, !practiceMode, !localContinuityHandled {
             let route = BusyInterruptionRouter.route(
                 utterance: input,
                 plannerInFlight: plannerInFlight,
@@ -2086,14 +2161,23 @@ final class Session: ObservableObject {
                 softFreeze.clearFreezeOnCommand()
                 activeBatch?.invalidate()
                 activeBatch = nil
+                let previousQueue = speechQueue
+                let previousTarget = currentTarget
                 interruptSpeech(replacing: true, note: "规划在飞期间收到用户插话，取消旧规划并合并：\(input)")
-                backlog.insert(mergedGoal, at: 0)
-                speechTimes.insert(anchor ?? .init(), at: 0)
+                let retained = LiveSpeechContinuity.independentTail(
+                    previousQueue, after: input, target: previousTarget, apps: apps
+                )
+                speechQueue = [QueuedSpeech(mergedGoal, at: anchor)] + Array(retained.prefix(11))
                 lastUserUtterance = input
                 voiceEvent("ulb.preempt", "规划在飞乐观抢占，合并新插话直出")
                 advanceSpeech()
                 return
             case .parkedArbitration:
+                if LiveSpeechContinuity.isVisualVerificationQuestion(input, apps: apps),
+                   !heldInput.hasHeldInput,
+                   let gate = liveDispatchGate, !gate.isPaused {
+                    gate.pause()
+                }
                 if handleNonWebRTCParkedArbitration(utterance: input, anchor: anchor) {
                     return
                 }
@@ -2112,13 +2196,13 @@ final class Session: ObservableObject {
         if phrases.isEmpty {
             let hold=speechCommands.pending != nil
             // Never allow free-form non-instructional chat or background video dialogue
-            // to interrupt an active run or wipe queued `backlog` commands (`!voiceWork`).
+            // to interrupt an active run or wipe queued `speechQueue` commands (`!voiceWork`).
             if !hold, !voiceWork, (SpeechCommands.isConversationalSpeech(input) || (hotContext && configured && input.trimmed.count >= 2)) {
                 let chatText = SpokenPrefix.clean(input.trimmed)
                 let effective = chatText.isEmpty ? input.trimmed : chatText
                 lastUserUtterance = effective
                 voiceEvent("voice.chat", effective)
-                enqueueSpeechPhrases([effective], literal: false, anchor: anchor)
+                enqueueSpeechPhrases([effective], literal: false, anchor: anchor, route: continuityRoute)
                 return
             }
             softFreeze.recordAmbientIgnored(busy: busy)
@@ -2133,7 +2217,14 @@ final class Session: ObservableObject {
             softFreeze.clearFreezeOnCommand()
             lastUserUtterance = latest
         }
-        enqueueSpeechPhrases(phrases,literal:literal,anchor:anchor)
+        enqueueSpeechPhrases(phrases,literal:literal,anchor:anchor,route:continuityRoute)
+        // Resume a soft-frozen gate ONLY after local routing completes without cancelling or
+        // suspending this attempt (prevents stale background input racing a spoken steer/edit).
+        if localContinuityHandled && !prefs.usesWebRTCVoiceSession &&
+           attempt == startAttempt && speechCommands.pending == nil {
+            softFreeze.clearFreezeOnCommand()
+            if liveDispatchGate?.isPaused == true { liveDispatchGate?.resume() }
+        }
         if speechCommands.pending != nil && !speechCommands.protectsDictation && !speechCommands.holdsIncompleteVerbStub {
             pendingSpeechFlushTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(1100))
@@ -2141,7 +2232,7 @@ final class Session: ObservableObject {
                 if !self.speechCommands.holdsIncompleteVerbStub,
                    let flushed = self.speechCommands.flushPending(apps: self.apps, hasContext: self.voiceWork || self.steering.hasContext()) {
                     self.voiceEvent("asr.flush", "静默自动放行待处理指令")
-                    self.enqueueSpeechPhrases([flushed], literal: false)
+                    self.enqueueSpeechPhrases([flushed], literal: false, route: continuityRoute)
                 }
             }
         }
@@ -2150,7 +2241,7 @@ final class Session: ObservableObject {
         if webrtc.route?.live == true { advanceLive(); return }
         guard listening || pttDraining else {return}
         guard !busy else {return}
-        guard !backlog.isEmpty else {
+        guard !speechQueue.isEmpty else {
             if !listening && pttDraining { pttDraining=false }
             return
         }
@@ -2161,23 +2252,22 @@ final class Session: ObservableObject {
             }
         }
         selectedID=voiceAppID
-        while let phrase=backlog.first,let queued=speechTimes.first,
-              steering.missingResults(for:phrase,in:target,queuedAt:queued.wall) {
-            backlog.removeFirst()
-            speechTimes.removeFirst()
+        while let queued=speechQueue.first,
+              steering.missingResults(for:queued.text,in:target,queuedAt:queued.anchor.wall) {
+            speechQueue.removeFirst()
             spokenSearch=nil
-            voiceEvent("voice.dependency.skipped","前一条搜索没有核实，已跳过依赖结果的操作",since:queued)
+            voiceEvent("voice.dependency.skipped","前一条搜索没有核实，已跳过依赖结果的操作",since:queued.anchor)
         }
-        guard !backlog.isEmpty else {
+        guard !speechQueue.isEmpty else {
             if !listening && pttDraining { pttDraining=false }
             return
         }
         // Hold an incomplete dialog-input lead-in (e.g. "然后在对话框里面说。") briefly while listening
         // so the user's dictated prompt clause merges cleanly instead of firing an empty input task.
-        if listening, backlog.count == 1,
-           let lead = backlog.first, let leadTime = speechTimes.first,
-           SpeechSteering.incompleteDialogInputLeadIn(lead),
-           Date().timeIntervalSince(leadTime.wall) < 2.2 {
+        if listening, speechQueue.count == 1,
+           let lead = speechQueue.first,
+           SpeechSteering.incompleteDialogInputLeadIn(lead.text),
+           Date().timeIntervalSince(lead.anchor.wall) < 2.2 {
             dialogLeadHoldTask?.cancel()
             dialogLeadHoldTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(2250))
@@ -2188,15 +2278,16 @@ final class Session: ObservableObject {
         }
         dialogLeadHoldTask?.cancel()
         dialogLeadHoldTask = nil
-        let text=backlog.removeFirst()
-        let enqueued=speechTimes.removeFirst()
+        let next = speechQueue.removeFirst()
+        let text = next.text
+        let enqueued = next.anchor
         let guideCmd=handleGuideCommandIfNeeded(text)
         oneShotGuideForRun=guideCmd.oneShotGuide
         instruction=text
         currentSpeechAnchor = enqueued
         fromSpeech=true
         start()
-        if busy {measure("voice.dequeue",enqueued,"指令进入执行器，待处理 \(backlog.count) 条")}
+        if busy {measure("voice.dequeue",enqueued,"指令进入执行器，待处理 \(speechQueue.count) 条")}
         fromSpeech=false
         if !busy && !flash.isEmpty {
             if !ready || !voiceReady {
@@ -2237,8 +2328,7 @@ final class Session: ObservableObject {
         listening=false
         pttDraining=false
         cancelEarlyLaunch()
-        backlog=[]
-        speechTimes=[]
+        speechQueue=[]
         updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
         updateCapsuleVisibility(.activeScreenCapture, active: false)
         if !busy {
@@ -2248,7 +2338,19 @@ final class Session: ObservableObject {
         heard=""
     }
     private func initialApp(_ goal:String,from current:AppTarget?)->AppTarget? {
-        AppTarget.requestedStart(goal, apps: apps) ?? current
+        if goal.trimmed.hasPrefix("原目标：") {
+            let marker = "用户刚刚实时插话（最高优先级）："
+            for line in goal.split(separator: "\n") {
+                if let range = line.range(of: marker) {
+                    let latest = String(line[range.upperBound...]).trimmed
+                    if let target = AppTarget.requestedStart(latest, apps: apps) {
+                        return target
+                    }
+                }
+            }
+            return current
+        }
+        return AppTarget.requestedStart(goal, apps: apps) ?? current
     }
     func start(simulation:Bool=false) {
         let raw=simulation ? Practice.goal : (usesLiveDelegation ? instruction.trimmed : SpokenPrefix.clean(instruction.trimmed))
@@ -2396,7 +2498,7 @@ final class Session: ObservableObject {
             showResidentPointerIfNeeded()
         }
         measure("task.start",taskStart,"开始 · "+(target?.onlyLaunch(goal)==true ? "local":prefs.model),
-                details:simulation ? [:] : ["goal":String(goal.redacted.compact.prefix(300))])
+                details:simulation ? [:] : ["goal":String(goal.redacted.compact.prefix(300)), "planner_calls":"tracked"])
         // Attach only after the goal has selected its actual visual recipient.
         setPlannerStreaming(false)
         liveDispatchGate?.cancel()
@@ -2840,7 +2942,13 @@ extension Session {
         var results=[String]()
         for (index,goal) in parts.enumerated() {
             try guardCurrent(id)
-            guard step<loopMaxSteps else {throw DiveError("已到单次任务的步数上限，请检查当前结果。")}
+            guard step<loopMaxSteps else {
+                if practiceMode { throw DiveError("已到单次任务的步数上限，请检查当前结果。") }
+                measure("task.limit", .init(), "到达本次任务预算，尚未核实全部结果",
+                        details: ["limit": String(loopMaxSteps)])
+                finish(.question, "已到单次任务的步数上限。已完成 \(index) 段，后续 \(parts.count - index) 段尚未执行。")
+                return
+            }
             let stage=Timeline.Anchor()
             let allowLocalClause = !usesLiveDelegation || allowLiveLocalFastPath(goal)
             let shortcut: ShortcutRequest? = (practiceMode || guideForRun) ? nil :
@@ -3681,14 +3789,15 @@ extension Session {
         var frame:Observation
         var policy=ProgressGuard()
         var completion = CompletionTracker()
+        var checklist = GoalChecklistState(resuming: (liveJob == nil || isDualBrainStage) ? nil : liveState.current?.goalChecklist)
         var history = !practiceMode && linkArea==nil
             ? workingMemory.mergedHistory(with: steering.context(for:target?.id ?? ""), currentGoal: goal):[]
         if !practiceMode, linkArea == nil,
            let prefLine = onDemandPreferenceLine(for: goal, appName: target?.name ?? currentApp) {
             history.append(prefLine)
         }
-        if !practiceMode, linkArea == nil, let nextQueued = backlog.first {
-            history.append("【队列交棒加速】用户后续指令「\(String(nextQueued.redacted.compact.prefix(64)))」已在队列等待接棒！当前步骤一旦已进入目标应用/详情播放页或已提交搜索出现结果，请立即返回 done 交棒给下一步，严禁为等待贴片广告或视频缓冲发送多余的 wait！")
+        if !practiceMode, linkArea == nil, !speechQueue.isEmpty {
+            history.append("另有独立任务排队。核实本次要求全部满足后立即结束，不要等待无关内容。打开页面或提交搜索只代表一步，不能跳过本次尚未满足的要求。")
         }
         var latestInput=""
         var latestSubmission:String?
@@ -4124,6 +4233,25 @@ extension Session {
             return "【并行慢脑深度解法接管（须对照当前最新画面核实后执行，严禁盲用旧坐标）】总体思路：\(strategy)。建议按序推进：\(stepList)\(shortcutNote)\(askNote)\(doneNote)"
         }
 
+        func verifyChecklistCompletion(_ reflection: PostBurstReflection) -> (completed: Bool, vetoReason: String?) {
+            guard reflection.taskCompleted else { return (false, nil) }
+            let coverage = GoalReport.coverage(reflection.goalReport, against: checklist.outcomes)
+            if !checklist.outcomes.isEmpty {
+                switch coverage {
+                case .complete:
+                    return (true, nil)
+                case .absent:
+                    return (false, "已锁定 \(checklist.outcomes.count) 项要求，尚缺逐项 proofs 依据，请核实全部要求后再结束。")
+                case .missing(let note):
+                    return (false, note)
+                }
+            }
+            if case .missing(let note) = coverage {
+                return (false, note)
+            }
+            return (true, nil)
+        }
+
         func runPostBurstReflector(
             reason: String,
             doneClaim: String? = nil,
@@ -4136,10 +4264,12 @@ extension Session {
             let kvGen = sharedKV.currentGeneration
             let recentLines = history.suffix(8).joined(separator: "\n")
             let claimNote = doneClaim.map { "快脑刚声明已完成：「\(String($0.redacted.compact.prefix(240)))」" } ?? "当前阶段触发原因：\(reason)"
+            let checklistBlock = checklist.promptContext()
             let basePrompt = """
             总目标：\(effectivePlanningGoal(for: actionGoal))
             当前进度：第 \(step)/\(stepBudget) 步（硬上限 \(DynamicStepBudget.hardCeiling) 步），应用内已生效操作 \(completion.inAppEffects) 次，当前应用「\(view.name) / \(view.ax.windowTitle)」。
             \(claimNote)
+            \(checklistBlock)
             最近执行摘要：
             \(recentLines)
             请严格对照当前最新画面与总目标进行低思考质检：判断是否真正完整达成目标；若未完成、遗漏细节或陷入循环，给出精确可执行的下一步计划（可使用快捷键、平滑轨迹 stroke，或需探测/处理/核验媒体文件时提供 shell_command；如需回看更早步骤画面可填写 recall_range / recall_last_n / recall_keyword）。
@@ -4147,6 +4277,8 @@ extension Session {
             let previousTag = capsuleIntentTag
             capsuleIntentTag = "阶段质检中"
             defer { if capsuleIntentTag == "阶段质检中" { capsuleIntentTag = previousTag } }
+            measure("model.call", reflectStart, "阶段质检调用", route: prov.preferences.model,
+                    details: ["role": "review", "images": "1"])
             var reflectRes = try await client.reflectPostBurst(
                 provider: prov,
                 prompt: basePrompt,
@@ -4169,6 +4301,8 @@ extension Session {
                     \(recalled.summary)
                     以上已附带 \(recalled.frames.count) 张历史关键帧，请结合最新画面给出最终质检裁决 JSON。
                     """
+                    measure("model.call", .init(), "阶段质检回溯调用", route: prov.preferences.model,
+                            details: ["role": "review", "images": String(1 + recalled.frames.count)])
                     reflectRes = try await client.reflectPostBurst(
                         provider: prov,
                         prompt: recallPrompt,
@@ -4182,6 +4316,15 @@ extension Session {
             guard let reflection = reflectRes.reflection else {
                 measure("reflect.post_burst", reflectStart, "质检未返回结构化结论（\(reason)）", frame: view, route: prov.preferences.model)
                 return nil
+            }
+            checklist.pinIfEmpty(from: reflection.goalReport)
+            if !reflection.missingOrDefect.trimmed.isEmpty && !reflection.taskCompleted {
+                checklist.updateRemaining(reflection.missingOrDefect)
+            } else if reflection.taskCompleted && verifyChecklistCompletion(reflection).completed {
+                checklist.updateRemaining("")
+            }
+            if let request = liveJob, !isDualBrainStage, id == attempt {
+                liveState.saveChecklist(checklist, owner: request.id)
             }
             if let kvForReflect, !reflectRes.rawJSON.trimmed.isEmpty {
                 let compactSummary = "[阶段质检结论:\(reason)] completed=\(reflection.taskCompleted), progress=\(reflection.goalProgressPct)%, next=\(reflection.nextActionPlan)"
@@ -4331,6 +4474,17 @@ extension Session {
 
         while step<stepBudget {
             try guardCurrent(id)
+            // A skipped, rejected or interrupted head invalidates its whole
+            // suffix (both legacy `pendingStepActions` and `activeBatch`).
+            // Never allow a fresh step key to legitimize a stale tail.
+            var carryBatch = guide
+            defer {
+                if !carryBatch {
+                    pendingStepActions.removeAll()
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                }
+            }
             if let gate = LiveDispatchGate.current, try await gate.wait() {
                 try guardCurrent(id)
                 pendingStepActions.removeAll()
@@ -4418,6 +4572,7 @@ extension Session {
                 }
             }
             step+=1
+            let turnGeneration = LiveDispatchGate.current?.generation
             let stepKey=fence.observe(attempt:id,step:step,observedAt:frame.captured)
             phase = .thinking
             let modelStart=Timeline.Anchor()
@@ -4628,6 +4783,10 @@ extension Session {
                 let prevImageForTurn: Data? = (kvForTurn != nil && (kvForTurn?.turnCount ?? 0) > 0)
                     ? nil
                     : (practiceMode ? nil : previousStepJPEG)
+                let realtime = prov.preferences.apiProtocol.isRealtimeProtocol
+                var callDetails = ["role": "planner"]
+                if !realtime { callDetails["images"] = prevImageForTurn == nil ? "1" : "2" }
+                measure("model.call", .init(), "请求规划", route: prov.preferences.model, details: callDetails)
                 let planRes = try await client.planStreamingWithReply(
                     provider: stepProvider,
                     goal: planningGoal,
@@ -4784,14 +4943,17 @@ extension Session {
                 }
                 throw DiveError("未读取到模型配置。")
             }
+            var dispatchedFromBatch = false
             do {
                 if let liveTap {
                     a = liveTap
                     stepThoughtBox.target = proposal?.request.decision.text
                 } else if let nextBatched = activeBatch?.next(in: frame, currentGateGeneration: LiveDispatchGate.current?.generation) {
                     a = nextBatched
+                    dispatchedFromBatch = true
                 } else if !pendingStepActions.isEmpty {
                     a = pendingStepActions.removeFirst()
+                    dispatchedFromBatch = true
                 } else if let localDictation {
                     a = localDictation
                 } else if let row {
@@ -4815,8 +4977,19 @@ extension Session {
                 throw error
             }
             try guardCurrent(id)
-            let locateStage = !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
-            let locateRoute = liveTap != nil ? "live.webrtc" : !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : "AX"
+            if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                try await gate.wait()
+                try guardCurrent(id)
+                pendingStepActions.removeAll()
+                activeBatch?.invalidate()
+                activeBatch = nil
+                frame = try await observe(pid, id: id)
+                try guardCurrent(id)
+                measure("model.expired", modelStart, "插话后重新核对当前画面，未派发旧提议", frame: frame)
+                continue
+            }
+            let locateStage = dispatchedFromBatch ? "batch.next" : !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
+            let locateRoute = dispatchedFromBatch ? "batch" : liveTap != nil ? "live.webrtc" : !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : "AX"
             var modelDetails = [String: String]()
             if !practiceMode && !hasLocalTarget {
                 let thought = stepThoughtBox.text.redacted.compact
@@ -4962,6 +5135,13 @@ extension Session {
                                     details: ["expired": String(advisory.expired), "verdict": adviceTag])
                             switch advice {
                             case .complete:
+                                let fresh = try await observe(pid, id: id)
+                                try guardCurrent(id)
+                                frame = fresh
+                                guard advisory.phase.matches(fresh, version: phaseVersion) else {
+                                    measure("dualbrain.expired", advisory.start, "状态改变，舍弃旧完成建议", frame: fresh)
+                                    continue
+                                }
                                 doneRescues += 1
                                 slowBrainSettled = true
                                 lastRunAlreadySatisfied = true
@@ -5028,7 +5208,10 @@ extension Session {
                    let reflection = try await runPostBurstReflectorSafe(reason: "done_audit", doneClaim: a.desc, view: frame) {
                     try guardCurrent(id)
                     lastReflectedDoneStep = step
-                    if !reflection.taskCompleted && !reflection.shouldContinue {
+                    let check = verifyChecklistCompletion(reflection)
+                    let effectiveCompleted = check.completed
+                    let checklistVeto = check.vetoReason
+                    if !effectiveCompleted && !reflection.shouldContinue && checklistVeto == nil {
                         let reasonText = reflection.missingOrDefect.trimmed.isEmpty
                             ? "阶段质检确认任务尚未完成且存在阻塞，请核对当前状态并补充说明。"
                             : reflection.missingOrDefect.trimmed
@@ -5036,20 +5219,27 @@ extension Session {
                         finish(.question, reasonText)
                         return nil
                     }
-                    if !reflection.taskCompleted && reflection.shouldContinue {
+                    if !effectiveCompleted && (reflection.shouldContinue || checklistVeto != nil) {
                         postBurstDoneAudits += 1
                         burstStepsSinceReflect = 0
                         pendingStepActions.removeAll()
                         activeBatch?.invalidate()
                         activeBatch = nil
+                        let defectText = [checklistVeto, reflection.missingOrDefect.trimmed.isEmpty ? nil : reflection.missingOrDefect.trimmed]
+                            .compactMap { $0 }
+                            .joined(separator: "；")
+                        if !defectText.isEmpty {
+                            checklist.updateRemaining(defectText)
+                            if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
+                        }
                         var vetoNote = "【阶段质检否决提前完成（第 \(postBurstDoneAudits)/\(PostBurstPolicy.maxDoneAudits) 次）】"
-                        if !reflection.missingOrDefect.isEmpty { vetoNote += "缺失/问题：\(reflection.missingOrDefect)。" }
+                        if !defectText.isEmpty { vetoNote += "缺失/问题：\(defectText)。" }
                         if !reflection.nextActionPlan.isEmpty { vetoNote += "建议推进：\(reflection.nextActionPlan)。" }
                         if let shellCmd = reflection.shellCommand, !shellCmd.isEmpty {
                             vetoNote += "可直接调用 shell 执行核验/处理：`\(shellCmd)`。"
                         }
                         history.append(vetoNote)
-                        log("质检发现未完，继续推进", detail: reflection.missingOrDefect.isEmpty ? reflection.nextActionPlan : reflection.missingOrDefect, icon: "checkmark.seal")
+                        log("质检发现未完，继续推进", detail: defectText.isEmpty ? reflection.nextActionPlan : defectText, icon: "checkmark.seal")
                         if fixedStepCap == nil && dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand {
                             _ = dynamicBudget.tryExpand(
                                 currentStep: step,
@@ -5063,6 +5253,12 @@ extension Session {
                         completion.reobserved()
                         continue
                     }
+                } else if !guide && !isDualBrainStage && activeSiteReview == nil && confirmBeforeFollowUp == nil &&
+                          !singleClick && postBurstDoneAudits >= PostBurstPolicy.maxDoneAudits &&
+                          !checklist.outcomes.isEmpty && !checklist.remaining.isEmpty {
+                    measure("goal.unverified", .init(), "多次质检仍未证实全部要求，转交用户确认", frame: frame, details: details)
+                    finish(.question, "已多次核对仍未证实全部要求：\(checklist.remaining)")
+                    return nil
                 }
             }
             if a.kind == .done {
@@ -5092,6 +5288,18 @@ extension Session {
                 if singleClick {finish(.question,"还没有定位到可点击的目标，未点击。");return nil}
                 if practiceMode && (practice.sent != "明天下午三点见" || practice.count != 1) {
                     throw DiveError("模型提前结束了练习，消息未正确送达。")
+                }
+                // A voice turn can begin and end during a site, director, or reflector check.
+                // A stale terminal claim cannot seal a newer observation.
+                if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                    try await gate.wait()
+                    try guardCurrent(id)
+                    pendingStepActions.removeAll()
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
                 }
                 if !practiceMode {try DesktopCapture.ensure(frame)}
                 if !practiceMode, a.completion == .verified {
@@ -5615,15 +5823,28 @@ extension Session {
                 history.append("第\(step)步：执行本地命令 `\(String(shellCommand.redacted.compact.prefix(120)))` → exit=\(effectiveExit)\(shellRes.timedOut ? "（超时）" : "")（\(shellRes.durationMs)ms）。输出：\n\(outPreview)")
                 burstStepsSinceReflect += 1
                 if let err = shellStagnationErr {
-                    if midTaskSoftRescues < 2,
+                    if !isDualBrainStage && midTaskSoftRescues < 2,
                        let reflection = try await runPostBurstReflectorSafe(reason: "shell_stagnation_rescue", view: frame) {
                         try guardCurrent(id)
                         midTaskSoftRescues += 1
                         burstStepsSinceReflect = 0
                         policy.resetForModelEscalation()
-                        if reflection.taskCompleted && !reflection.shouldContinue {
+                        let check = verifyChecklistCompletion(reflection)
+                        if check.completed && !reflection.shouldContinue {
+                            if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                                try await gate.wait()
+                                try guardCurrent(id)
+                                frame = try await observe(pid, id: id)
+                                try guardCurrent(id)
+                                continue
+                            }
                             try DesktopCapture.ensure(frame)
                             return reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence
+                        }
+                        if let veto = check.vetoReason {
+                            checklist.updateRemaining(veto)
+                            if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
+                            history.append("【逐项清单未满足】\(veto)")
                         }
                         if !reflection.nextActionPlan.isEmpty {
                             history.append("【命令连败破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)")
@@ -6056,7 +6277,6 @@ extension Session {
                 let executor=makeExecutor()
                 let gateGeneration = LiveDispatchGate.current?.generation
                 dispatchStart = .init()
-                if a.isVisualTap { clickTiming = ClickTiming(start: dispatchStart.ticks) }
                 let yieldsEscape = a.kind == .key && (a.keys?.contains("ESC") == true)
                 var escRestored = false
                 if yieldsEscape {
@@ -6083,9 +6303,9 @@ extension Session {
                         throw TargetMoved.beforeDispatch
                     }
                     dispatchStart = .init()
-                    if a.isVisualTap { clickTiming = ClickTiming(start: dispatchStart.ticks) }
                     let observed=frame,started=dispatchStart
                     let isSingleLeftTap = [.click, .clickElement].contains(a.kind) && (a.count ?? 1) == 1 && (a.button == nil || a.button?.lowercased() == "left")
+                    if isSingleLeftTap { clickTiming = ClickTiming(start: dispatchStart.ticks) }
                     let allowVisual = isSingleLeftTap && !review && !strictForRun
                     let isLinkOrInputTarget = ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item?.role ?? "") ||
                         ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit?.role ?? "")
@@ -6224,9 +6444,6 @@ extension Session {
             if let text=a.text {latestInput=text}
             if sending && !latestInput.trimmed.isEmpty {latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"}
             let previous=frame
-            if !practiceMode && a.effect {
-                previousStepJPEG = previous.picture.jpeg
-            }
             let verifyStart=Timeline.Anchor()
             phase = .observing
             let postFeedback = try await ActionFeedback.collect(
@@ -6234,13 +6451,17 @@ extension Session {
                 action: a,
                 settleMS: prefs.settle,
                 practice: practiceMode,
-                anchorMS: a.isVisualTap ? clickPacing.takeLastMouseUpMS() : nil
+                clickTiming: clickTiming
             ) { [weak self] in
                 guard let self else { throw CancellationError() }
                 return try await self.observe(pid, id: id)
             }
             try guardCurrent(id)
             frame = postFeedback.frame
+            if !practiceMode && a.effect {
+                previousStepJPEG = VisualComparison.needed(after: a, evidence: postFeedback.evidence,
+                                                          requested: comparisonPending) ? previous.picture.jpeg : nil
+            }
             if !practiceMode, frame.pid > 0, frame.pid != pid {
                 pid = frame.pid
                 desktop.invalidateShareableCache()
@@ -6279,7 +6500,7 @@ extension Session {
             }
             var reflectedThisStep = false
             if let stagnationErr = hitStagnationError {
-                if !practiceMode && !guide && !singleClick && midTaskSoftRescues < 2,
+                if !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && midTaskSoftRescues < 2,
                    let reflection = try await runPostBurstReflectorSafe(reason: "stagnation_rescue", view: frame) {
                     try guardCurrent(id)
                     reflectedThisStep = true
@@ -6290,9 +6511,22 @@ extension Session {
                     activeBatch?.invalidate()
                     activeBatch = nil
                     pendingStepActions.removeAll()
-                    if reflection.taskCompleted && !reflection.shouldContinue {
+                    let check = verifyChecklistCompletion(reflection)
+                    if check.completed && !reflection.shouldContinue {
+                        if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                            try await gate.wait()
+                            try guardCurrent(id)
+                            frame = try await observe(pid, id: id)
+                            try guardCurrent(id)
+                            continue
+                        }
                         try DesktopCapture.ensure(frame)
                         return reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence
+                    }
+                    if let veto = check.vetoReason {
+                        checklist.updateRemaining(veto)
+                        if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
+                        history.append("【逐项清单未满足】\(veto)")
                     }
                     if !reflection.nextActionPlan.isEmpty {
                         history.append("【停滞破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)")
@@ -6310,7 +6544,7 @@ extension Session {
                 activeBatch?.invalidate()
                 activeBatch = nil
             }
-            if !reflectedThisStep && !practiceMode && !guide && !singleClick && liveTap == nil && hitStagnationError == nil &&
+            if !reflectedThisStep && !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && hitStagnationError == nil &&
                PostBurstPolicy.shouldReflectMidTask(
                    cycleLength: cycleLen,
                    ineffective: policy.ineffective,
@@ -6327,9 +6561,22 @@ extension Session {
                 activeBatch?.invalidate()
                 activeBatch = nil
                 if cycleLen > 0 { cycleDetector.reset() }
-                if reflection.taskCompleted && !reflection.shouldContinue {
+                let check = verifyChecklistCompletion(reflection)
+                if check.completed && !reflection.shouldContinue {
+                    if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                        try await gate.wait()
+                        try guardCurrent(id)
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        continue
+                    }
                     try DesktopCapture.ensure(frame)
                     return reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence
+                }
+                if let veto = check.vetoReason {
+                    checklist.updateRemaining(veto)
+                    if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
+                    history.append("【逐项清单未满足】\(veto)")
                 }
                 if !reflection.nextActionPlan.isEmpty {
                     history.append("【阶段质检校准】\(reflection.nextActionPlan)")
@@ -6342,20 +6589,21 @@ extension Session {
                         currentStep: step,
                         verifiedProgressInBurst: verifiedProgressInBurst || reflection.progressMade,
                         cycleDetected: cycleLen > 0,
-                        reflectorApproved: reflection.needMoreSteps || reflection.progressMade
+                        reflectorApproved: reflection.needMoreSteps || reflection.progressMade || check.vetoReason != nil
                     ) {
                         verifiedProgressInBurst = false
                         measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
                     }
                 }
-            } else if !reflectedThisStep && fixedStepCap == nil && !practiceMode && !guide &&
+            } else if !reflectedThisStep && fixedStepCap == nil && !practiceMode && !guide && !isDualBrainStage &&
                       dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand &&
                       verifiedProgressInBurst && cycleLen == 0 && dynamicBudget.currentBudget < DynamicStepBudget.hardCeiling {
                 let approved: Bool
                 if let reflection = try await runPostBurstReflectorSafe(reason: "budget_expand", view: frame) {
                     try guardCurrent(id)
                     burstStepsSinceReflect = 0
-                    approved = !reflection.taskCompleted && (reflection.progressMade || reflection.needMoreSteps || reflection.shouldContinue)
+                    let check = verifyChecklistCompletion(reflection)
+                    approved = !check.completed && (reflection.progressMade || reflection.needMoreSteps || reflection.shouldContinue || check.vetoReason != nil)
                 } else {
                     approved = true
                 }
@@ -6436,8 +6684,19 @@ extension Session {
                 log(a.desc, detail: "\(previous.name) · 已写入焦点编辑框", icon: a.symbol, ms: elapsed)
                 return "已向当前输入框写入指定内容。"
             }
-            if !changed {
-                pendingStepActions.removeAll()
+            if let next = pendingStepActions.first {
+                carryBatch = LiveDispatchGate.current?.generation == turnGeneration &&
+                    CompletionTracker.canContinueBatch(next, after: a, before: previous,
+                        feedback: postFeedback, reviewed: review, submitted: sending || isItemDelete)
+                if !carryBatch {
+                    measure("batch.expired", .init(), "前一步未核实或目标已改变，用新画面重新规划", frame: frame)
+                }
+            } else if activeBatch?.isEmpty == false {
+                carryBatch = LiveDispatchGate.current?.generation == turnGeneration &&
+                    changed && policy.ineffective == 0 && !review && !(sending || isItemDelete)
+                if !carryBatch {
+                    measure("batch.expired", .init(), "前一步未核实或目标已改变，用新画面重新规划", frame: frame)
+                }
             }
             if !changed, !practiceMode, !strictForRun,
                a.kind == .key, a.keys == ["CMD", "["],
@@ -6529,7 +6788,18 @@ extension Session {
                 }
             }
         }
-        throw DiveError("已到单次任务的步数上限，请检查当前结果。")
+        try guardCurrent(id)
+        if practiceMode || isDualBrainStage { throw DiveError("已到单次任务的步数上限，请检查当前结果。") }
+        let note = !checklist.remaining.isEmpty
+            ? checklist.remaining
+            : (!activeMilestonePlan.trimmed.isEmpty ? activeMilestonePlan.trimmed : (liveState.current?.remaining ?? ""))
+        if let request = liveJob, !note.isEmpty {
+            liveState.progress(note, owner: request.id)
+        }
+        measure("task.limit", .init(), "到达本次任务预算，尚未核实全部结果",
+                details: ["limit": String(stepBudget)])
+        finish(.question, "已执行到第 \(step) 步，尚未核实全部结果。" + (note.isEmpty ? "" : "待核实「\(String(note.redacted.compact.prefix(240)))」。"))
+        return nil
     }
 }
 

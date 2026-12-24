@@ -957,6 +957,45 @@ struct PostBurstReflection: Equatable, Sendable {
     let recallRange: ClosedRange<Int>?
     let recallLastN: Int?
     let recallKeyword: String?
+    let outcomes: [String]?
+    let proofs: [String]?
+    let goalReport: GoalReport?
+
+    init(
+        taskCompleted: Bool,
+        shouldContinue: Bool,
+        progressMade: Bool,
+        goalProgressPct: Int,
+        verifiedEvidence: String,
+        missingOrDefect: String,
+        nextActionPlan: String,
+        preferShortcuts: Bool,
+        needMoreSteps: Bool,
+        shellCommand: String?,
+        recallRange: ClosedRange<Int>?,
+        recallLastN: Int?,
+        recallKeyword: String?,
+        outcomes: [String]? = nil,
+        proofs: [String]? = nil,
+        goalReport: GoalReport? = nil
+    ) {
+        self.taskCompleted = taskCompleted
+        self.shouldContinue = shouldContinue
+        self.progressMade = progressMade
+        self.goalProgressPct = goalProgressPct
+        self.verifiedEvidence = verifiedEvidence
+        self.missingOrDefect = missingOrDefect
+        self.nextActionPlan = nextActionPlan
+        self.preferShortcuts = preferShortcuts
+        self.needMoreSteps = needMoreSteps
+        self.shellCommand = shellCommand
+        self.recallRange = recallRange
+        self.recallLastN = recallLastN
+        self.recallKeyword = recallKeyword
+        self.outcomes = outcomes
+        self.proofs = proofs
+        self.goalReport = goalReport
+    }
 
     private static let reflectionMarkerKeys: Set<String> = [
         "taskCompleted", "task_completed",
@@ -1005,6 +1044,15 @@ struct PostBurstReflection: Equatable, Sendable {
             return clean.isEmpty ? nil : clean
         }
 
+        let report: GoalReport? = {
+            if let direct = GoalReport.read(raw) { return direct }
+            if let data = try? JSONSerialization.data(withJSONObject: obj),
+               let encoded = String(data: data, encoding: .utf8) {
+                return GoalReport.read(encoded)
+            }
+            return nil
+        }()
+
         return PostBurstReflection(
             taskCompleted: taskCompleted,
             shouldContinue: shouldContinue,
@@ -1018,7 +1066,10 @@ struct PostBurstReflection: Equatable, Sendable {
             shellCommand: shellCommand,
             recallRange: recallRange,
             recallLastN: recallLastN,
-            recallKeyword: recallKeyword
+            recallKeyword: recallKeyword,
+            outcomes: report?.outcomes,
+            proofs: report?.proofs,
+            goalReport: report
         )
     }
 

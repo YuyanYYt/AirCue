@@ -1283,7 +1283,13 @@ struct AirCueApp {
         }
 
         if args.contains("--status") {
+            #if AIRCUE_ISOLATED
+            print("Isolated profile:", LocalFiles.defaultDirectory.path)
+            let exists = FileManager.default.fileExists(atPath: LocalFiles.defaultDirectory.path)
+            let p = (exists ? try? LocalFiles().read() : nil) ?? Preferences()
+            #else
             let p = (try? LocalFiles().read()) ?? Preferences()
+            #endif
             let active = p.activeProvider
             let visionKeyOK = Vault.configured(p.activeEndpoint)
             let asrKeyOK = p.speechRoute == .system || Vault.speechConfigured(p.speechService)

@@ -128,22 +128,10 @@ final class ClickPacing: @unchecked Sendable {
         try await waitIfNeeded()
     }
 
-    private var lastMouseUpMS: Int?
-
-    func takeLastMouseUpMS() -> Int? {
-        lock.withLock {
-            let value = lastMouseUpMS
-            lastMouseUpMS = nil
-            return value
-        }
-    }
-
     /// Start both release timers at mouse-up. Keep the cursor over the target
     /// for web views to dispatch the click, even when pacing is disabled.
     func afterMouseUp(final: Bool) async throws {
         if final {
-            let nowMS = Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
-            lock.withLock { lastMouseUpMS = nowMS }
             markCompleted(.click)
         }
         try await Task.sleep(for: .milliseconds(85))
@@ -158,7 +146,6 @@ final class ClickPacing: @unchecked Sendable {
     func cancel() {
         let pending = lock.withLock { () -> Task<Void, Never>? in
             nextAllowed = nil
-            lastMouseUpMS = nil
             let t = sleepTask
             sleepTask = nil
             return t
@@ -481,14 +468,28 @@ final class ClickTiming {
         case wait, focus, hit, beforeMove, hover, beforeDown, pressed, settle
     }
     private var previous: UInt64
+    private var previousPhase: Phase?
+    private var releaseWaitMS = 0
     private(set) var milliseconds = [String:Double]()
 
     init(start: UInt64 = DispatchTime.now().uptimeNanoseconds) { previous = start }
 
     func mark(_ phase: Phase, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard now >= previous else { return }
-        milliseconds[phase.rawValue, default: 0] += Double(now - previous) / 1_000_000
+        let elapsed = now - previous
+        milliseconds[phase.rawValue, default: 0] += Double(elapsed) / 1_000_000
+        // Only a posted mouse-up followed by a completed dwell earns time.
+        // AXPress, AXFocus and interrupted gestures never finish this pair.
+        releaseWaitMS = previousPhase == .pressed && phase == .settle ? Int(elapsed / 1_000_000) : 0
         previous = now
+        previousPhase = phase
+    }
+
+    func takeReleaseWaitMS(for action: Action) -> Int {
+        defer { releaseWaitMS = 0 }
+        guard action.kind == .click || action.kind == .clickElement,
+              (action.count ?? 1) == 1, (action.button ?? "left").lowercased() == "left" else { return 0 }
+        return releaseWaitMS
     }
 }
 

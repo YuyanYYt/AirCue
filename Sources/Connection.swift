@@ -973,8 +973,7 @@ enum Vault {
     }
 
     private static var fileURL: URL {
-        let base = customDir ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/AirCue", isDirectory: true)
+        let base = customDir ?? LocalFiles.defaultDirectory
         return base.appendingPathComponent("credentials.json")
     }
 
@@ -1638,12 +1637,16 @@ struct ReplyStream {
     private var callID: String?
     private var itemID: String?
     private(set) var ended = false
+    var committedText: Bool {
+        ended && name.isEmpty && arguments.isEmpty && callID == nil && itemID == nil && !text.trimmed.isEmpty
+    }
     private var size = 0
     private var spokenFilter = SpokenDeltaFilter()
     private var emittedEarlyClick = false
     private var inThinkBlock = false
     private var thinkTagBuffer = ""
     private var sawResponsesReasoningDelta = false
+    private var sawOutputTextDelta = false
 
     var rawAssistantReply: String {
         let args = arguments.trimmed
@@ -1696,6 +1699,9 @@ struct ReplyStream {
             return
         }
         if let output = root["output"] as? [[String: Any]] {
+            // A provider may return a poll snapshot with a syntactically complete
+            // action before the response is committed. Never accumulate its body.
+            if let status = root["status"] as? String, status == "in_progress" || status == "queued" { return }
             try addResponsesObject(output, status: root["status"] as? String)
             return
         }
@@ -1845,17 +1851,33 @@ struct ReplyStream {
         if let args {
             if appendArgs { arguments += args }
             else if arguments.isEmpty { arguments = args }
+            else if !args.isEmpty && arguments != args {
+                // Key order or formatting may differ, but the proposal and
+                // the committed result must describe the same JSON object.
+                func normalized(_ source: String) throws -> Data {
+                    guard !Self.hasDuplicateTopLevelKeys(source),
+                          let value = try? JSONSerialization.jsonObject(with: Data(source.utf8)) as? [String: Any] else {
+                        throw ModelFormatError(description: "流式动作与提交的参数冲突，未执行。")
+                    }
+                    return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
+                }
+                guard try normalized(arguments) == normalized(args) else {
+                    throw ModelFormatError(description: "流式动作与提交的参数冲突，未执行。")
+                }
+            }
         }
     }
 
     private mutating func addResponsesEvent(_ type: String, root: [String: Any]) throws {
         switch type {
         case "response.output_text.delta":
-            if let delta = root["delta"] as? String {
+            if let delta = root["delta"] as? String, !delta.isEmpty {
+                sawOutputTextDelta = true
                 appendContentChunk(delta)
             }
         case "response.output_text.done":
-            if text.isEmpty && !inThinkBlock && thinkTagBuffer.isEmpty, let full = root["text"] as? String {
+            if !sawOutputTextDelta && text.isEmpty && !inThinkBlock && thinkTagBuffer.isEmpty, let full = root["text"] as? String {
+                sawOutputTextDelta = true
                 appendContentChunk(full)
             }
         case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
@@ -1884,10 +1906,14 @@ struct ReplyStream {
             try recordCall(itemID: root["item_id"] as? String, callID: root["call_id"] as? String,
                            fnName: root["name"] as? String, args: root["arguments"] as? String, appendArgs: false)
         case "response.completed":
-            if let resp = root["response"] as? [String: Any], let output = resp["output"] as? [[String: Any]],
-               text.isEmpty && arguments.isEmpty {
-                try addResponsesObject(output, status: resp["status"] as? String)
-                return
+            if let resp = root["response"] as? [String: Any] {
+                if let status = resp["status"] as? String, status != "completed" {
+                    throw ModelFormatError(description: "最终响应未完成，未执行。")
+                }
+                if let output = resp["output"] as? [[String: Any]] {
+                    try addResponsesObject(output, status: resp["status"] as? String)
+                    return
+                }
             }
             finishReason = "stop"
             finishThinkStream()
@@ -1926,11 +1952,16 @@ struct ReplyStream {
     }
 
     private mutating func addResponsesObject(_ output: [[String: Any]], status: String?) throws {
-        if let status, status != "completed" && status != "in_progress" {
+        if let status, status != "completed" {
             throw DiveError("模型输出状态异常（\(status)），已阻止执行。")
         }
         var callCount = 0
+        var finalText: String?
         for item in output {
+            if let itemStatus = item["status"] as? String, itemStatus != "completed",
+               ["function_call", "message"].contains(item["type"] as? String ?? "") {
+                throw ModelFormatError(description: "模型输出项未完成，未执行。")
+            }
             switch item["type"] as? String {
             case "function_call":
                 callCount += 1
@@ -1941,7 +1972,7 @@ struct ReplyStream {
                 if let contents = item["content"] as? [[String: Any]] {
                     for block in contents where block["type"] as? String == "output_text" {
                         if let t = block["text"] as? String {
-                            appendContentChunk(t)
+                            finalText = (finalText ?? "") + t
                         }
                     }
                 }
@@ -1951,8 +1982,21 @@ struct ReplyStream {
                 break
             }
         }
-        finishReason = status ?? "completed"
+        // The final snapshot may repeat the stream. Never double its text
+        // or accept stale deltas contradicted by the committed message.
         finishThinkStream()
+        if let finalText {
+            if !sawOutputTextDelta && text.isEmpty {
+                appendContentChunk(finalText)
+                finishThinkStream()
+            } else {
+                let cleanFinal = SharedVisionKVSession.stripThinkingBlocks(finalText).trimmed
+                if text.trimmed != cleanFinal {
+                    throw ModelFormatError(description: "流式文本与最终结果冲突，未执行。")
+                }
+            }
+        }
+        finishReason = status ?? "completed"
         spokenFilter.finish()
         ended = true
     }
@@ -2546,7 +2590,7 @@ struct ReplyStream {
         return (cleanIntent, cleanThought, label)
     }
 
-    private static func stripCodeFence(_ raw: String) -> String {
+    static func stripCodeFence(_ raw: String) -> String {
         guard raw.hasPrefix("```") else { return raw }
         var lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         if lines.first?.hasPrefix("```") == true { lines.removeFirst() }
@@ -2914,11 +2958,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let contract = """
         【纯质检输出协议 · 严禁调用 operate 工具】
         本轮为阶段质量核验与重规划模式，严禁调用任何工具（包括 operate）。请直接输出且仅输出一个合法 JSON 对象（不要 Markdown 代码块外的多余说明）：
-        {"task_completed":false,"should_continue":true,"progress_made":true,"goal_progress_pct":0,"verified_evidence":"基于最新画面可见的已达成证据","missing_or_defect":"仍缺失的步骤或当前问题","next_action_plan":"下一步精确可执行方案（含快捷键/坐标/步骤）","prefer_shortcuts":false,"need_more_steps":false,"shell_command":null,"recall_range":null,"recall_last_n":null,"recall_keyword":null}
+        {"task_completed":false,"should_continue":true,"progress_made":true,"goal_progress_pct":0,"verified_evidence":"基于最新画面可见的已达成证据","missing_or_defect":"","next_action_plan":"下一步精确可执行方案（含快捷键/坐标/步骤）","prefer_shortcuts":false,"need_more_steps":false,"outcomes":["用户要求的第1项最终结果"],"proofs":[],"shell_command":null,"recall_range":null,"recall_last_n":null,"recall_keyword":null}
         规则：
-        1) 仅当最新画面明确证明用户总目标已完整达成时才设 task_completed=true、should_continue=false；
+        1) 仅当最新画面明确证明用户总目标已完整达成时才设 task_completed=true、should_continue=false，且 missing_or_defect 必须为空字符串 ""；
         2) 若因外部权限/登录/缺失素材等必须向用户提问而无法继续，设 task_completed=false、should_continue=false 并在 missing_or_defect 写清原因；
-        3) 其余未完成情况设 task_completed=false、should_continue=true，在 next_action_plan 给出具体可执行步骤；如需探测/核验/处理媒体或文件可填 shell_command；如需回看早期截图可填 recall_range([起始步,结束步]) / recall_last_n / recall_keyword。
+        3) 其余未完成情况设 task_completed=false、should_continue=true，在 next_action_plan 给出具体可执行步骤；如需探测/核验/处理媒体或文件可填 shell_command；如需回看早期截图可填 recall_range([起始步,结束步]) / recall_last_n / recall_keyword；
+        4) 首次质检请在 outcomes 数组中按原顺序列出用户要求的各项最终结果（每项一句，不可写操作步骤或网页指令）；若提示中已给出锁定要求清单，须严格保持原顺序与原文不变。未完成时 proofs 填空数组 [] 或 null；当 task_completed=true 时，必须在 proofs 数组中按相同顺序逐项填写最新画面上可直接证实的具体依据（未证实项填空字符串，严禁复述目标文本或多项共用同一证据）。
         """
         if clean.hasPrefix("[MODE: POST_BURST_REFLECT]") {
             return clean.contains("\"task_completed\"") ? clean : "\(clean)\n\n\(contract)"
@@ -3224,7 +3269,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             attachChatThinking(rescuePreset, to: &body)
             if payload.useTools {
                 body["tools"] = [Self.chatTool(guideMode: payload.guideMode, withElements: payload.toolWithElements, siteEvidence: payload.siteEvidence)]
-                if !isReflection && rescuePreset.capabilities.forcedToolChoiceSupported {
+                if isReflection {
+                    body["tool_choice"] = "none"
+                } else if rescuePreset.capabilities.forcedToolChoiceSupported {
                     body["tool_choice"] = ["type": "function", "function": ["name": "operate"]]
                 } else {
                     body["tool_choice"] = "auto"
@@ -3248,7 +3295,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             attachResponsesThinking(rescuePreset, to: &body)
             if payload.useTools {
                 body["tools"] = [Self.responsesTool(guideMode: payload.guideMode, withElements: payload.toolWithElements, siteEvidence: payload.siteEvidence)]
-                if !isReflection && rescuePreset.capabilities.forcedToolChoiceSupported {
+                if isReflection {
+                    body["tool_choice"] = "none"
+                } else if rescuePreset.capabilities.forcedToolChoiceSupported {
                     body["tool_choice"] = ["type": "function", "name": "operate"] as [String: Any]
                 } else {
                     body["tool_choice"] = "auto"
@@ -3336,7 +3385,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         provider: Provider,
         systemPrompt: String,
         userPrompt: String,
-        image: Data?
+        image: Data?,
+        timeout: TimeInterval = 35,
+        requireFinal: Bool = false
     ) async throws -> String {
         let preset = provider.preferences.activeProvider
         let apiBase = (try? Endpoint.httpAPIBase(preset.baseURL)) ?? preset.baseURL
@@ -3375,7 +3426,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 35
+        request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !provider.token.isEmpty {
             request.setValue("Bearer \(provider.token)", forHTTPHeaderField: "Authorization")
@@ -3406,6 +3457,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 if reply.ended { break }
             }
         }
+        if requireFinal && !reply.committedText { throw DiveError("未取得完整的只读核验响应。") }
         return reply.text
     }
 

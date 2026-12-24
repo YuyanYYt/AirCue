@@ -24,6 +24,7 @@ struct LiveTaskState: Sendable {
         var wasAlreadySatisfied = false
         var disputed = false
         var pendingStep: Int?
+        var goalChecklist = GoalChecklistState()
         var stoppedAt: Date?
 
         func expired(at now: Date, ttl: TimeInterval = ConversationWorkingMemory.sessionIdleTTL) -> Bool {
@@ -123,6 +124,8 @@ struct LiveTaskState: Sendable {
                              inAppEffectCount: carryEffects ? (request.resumeFrom?.inAppEffectCount ?? 0) : 0,
                              wasComplex: complex || inheritedComplex,
                              disputed: Self.isDisputedContinuation(request),
+                             goalChecklist: request.decision.kind == .resume && request.resumeFrom?.phase.resumable == true
+                                ? (request.resumeFrom?.goalChecklist ?? GoalChecklistState()) : GoalChecklistState(),
                              detail: request.decision.detail ?? request.resumeFrom?.detail,
                              scope: request.decision.scope ?? request.resumeFrom?.scope,
                              site: request.decision.site ?? request.resumeFrom?.site,
@@ -166,6 +169,12 @@ struct LiveTaskState: Sendable {
         current = item
     }
 
+    mutating func saveChecklist(_ checklist: GoalChecklistState, owner: UUID) {
+        guard current?.id == owner, current?.phase == .running else { return }
+        current?.goalChecklist = checklist
+        if !checklist.remaining.isEmpty { current?.remaining = checklist.remaining }
+    }
+
     mutating func progress(_ remaining: String, owner: UUID) {
         guard current?.id == owner, current?.phase == .running else { return }
         current?.remaining = String(remaining.redacted.compact.prefix(400))
@@ -204,6 +213,7 @@ struct LiveTaskState: Sendable {
         item.wasAlreadySatisfied = wasAlreadySatisfied
         item.stoppedAt = now
         item.result = String(result.redacted.compact.prefix(300))
+        if item.phase == .completed || item.phase == .cancelled { item.goalChecklist = GoalChecklistState() }
         if item.phase == .completed { item.remaining = "" }
         current = item
         if suspended?.id == item.id { suspended = nil }
@@ -327,6 +337,27 @@ struct CompletionTracker {
     /// Keep the rest of a batched action prefix for the normal fast path.
     static func pending(after actions: [Action]) -> [Action] {
         Array(actions.dropFirst().prefix { $0.kind != .done && $0.kind != .ask })
+    }
+
+    /// A queued action is still a proposal. Only carry it across a confirmed
+    /// compatible transition. The next turn must still run every input guard.
+    static func canContinueBatch(_ next: Action, after action: Action, before: Observation,
+                                 feedback: ActionFeedback, reviewed: Bool, submitted: Bool) -> Bool {
+        let frame = feedback.frame
+        guard !reviewed, !submitted, feedback.changed, !frame.ax.secure,
+              action.kind != .shell, action.kind != .stroke,
+              before.sameWindow(frame), before.pid == frame.pid,
+              before.ax.windowTitle == frame.ax.windowTitle,
+              before.limitedSharing == frame.limitedSharing else { return false }
+        if next.kind == .text, [.click, .clickElement].contains(action.kind) {
+            return (feedback.evidence == .focus || feedback.evidence == .focusReady) &&
+                ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(frame.ax.focusedRole)
+        }
+        // New controls or a new viewport invalidate old coordinates and AX IDs.
+        if [.content, .viewport, .controls].contains(feedback.evidence), next.point != nil || next.id != nil {
+            return false
+        }
+        return before.matches(frame, for: next, afterReview: false)
     }
 
     private(set) var effects = 0

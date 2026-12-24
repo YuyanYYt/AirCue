@@ -264,7 +264,8 @@ struct AppTarget: Identifiable, Hashable, Sendable {
     }
     static func blocked(_ bundle:String) -> Bool {
         let s=bundle.lowercased()
-        return s.isEmpty || s == Bundle.main.bundleIdentifier?.lowercased() || s=="com.aircue.mac" || s=="com.cptdive.mac"
+        return s.isEmpty || s == Bundle.main.bundleIdentifier?.lowercased() ||
+            s == "com.aircue.mac" || s.hasPrefix("com.aircue.mac.") || s == "com.cptdive.mac"
     }
     // Some embedded processes register as regular apps with the same
     // localized display name. Resolve them only through a real enclosing

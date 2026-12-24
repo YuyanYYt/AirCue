@@ -201,7 +201,8 @@ enum LiveLongHorizonTests {
         try await testActiveShellController()
         try testArchivePolicyBudgetAndDriftMonitor()
         try await testModelClientThinkRescueKVStabilityAndReflect()
-        print("PASS ULB + MiniSkydive Long-Horizon Engine (Shell PGID, Stroke α=0.5, SharedKV, Think Rescue, PostBurstReflector, Archive, ActionBatch, VAD)")
+        try testCodexCherryPickHardening()
+        print("PASS ULB + MiniSkydive Long-Horizon Engine + Codex Cherry-Pick Hardening")
     }
 
     private static func testLazyPictureAndRedCrosshair() throws {
@@ -727,5 +728,124 @@ enum LiveLongHorizonTests {
                   reqs[1].bodyJSON["max_tokens"] as? Int == 600 &&
                   reqs[3].bodyJSON["max_tokens"] as? Int == 4096,
                   "token budgets enforced (4096 thinking / 600 rescue / 4096 reflect)")
+    }
+
+    @MainActor
+    private static func testCodexCherryPickHardening() throws {
+        // 1. ReplyStream Responses API hardening (poll snapshot, args consistency, non-doubling, inline <think> compat)
+        var pollStream = ReplyStream()
+        try pollStream.add(Data(#"{"status":"in_progress","output":[{"type":"function_call","id":"i1","call_id":"c1","name":"operate","arguments":"{\"kind\":\"click\",\"x\":10,\"y\":20}"}]}"#.utf8))
+        try check(!pollStream.ended && !pollStream.hasVisibleActionOrText, "in_progress poll snapshot is ignored")
+        try pollStream.add(Data(#"{"status":"completed","output":[{"type":"function_call","status":"completed","id":"i1","call_id":"c1","name":"operate","arguments":"{\"kind\":\"click\",\"x\":10,\"y\":20}"}]}"#.utf8))
+        try check(pollStream.ended, "completed snapshot commits cleanly")
+
+        var reorderStream = ReplyStream()
+        try reorderStream.add(Data(#"{"type":"response.function_call_arguments.delta","item_id":"i1","call_id":"c1","name":"operate","delta":"{\"kind\":\"click\",\"x\":100,\"y\":200}"}"#.utf8))
+        try reorderStream.add(Data(#"{"type":"response.function_call_arguments.done","item_id":"i1","call_id":"c1","name":"operate","arguments":"{\"y\":200,\"x\":100,\"kind\":\"click\"}"}"#.utf8))
+        try reorderStream.add(Data(#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","status":"completed","id":"i1","call_id":"c1","name":"operate","arguments":"{\"x\":100,\"kind\":\"click\",\"y\":200}"}]}}"#.utf8))
+        try check(reorderStream.ended, "key-reordered equivalent args pass consistency check")
+
+        var conflictStream = ReplyStream()
+        try conflictStream.add(Data(#"{"type":"response.function_call_arguments.delta","item_id":"i1","call_id":"c1","name":"operate","delta":"{\"kind\":\"click\",\"x\":100,\"y\":200}"}"#.utf8))
+        try rejects("conflicting final tool arguments") {
+            try conflictStream.add(Data(#"{"type":"response.function_call_arguments.done","item_id":"i1","call_id":"c1","name":"operate","arguments":"{\"kind\":\"click\",\"x\":999,\"y\":200}"}"#.utf8))
+        }
+
+        var thinkTextStream = ReplyStream()
+        try thinkTextStream.add(Data(#"{"type":"response.output_text.delta","delta":"<think>analyzing</think>{\"ok\":true}"}"#.utf8))
+        try thinkTextStream.add(Data(#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"<think>analyzing</think>{\"ok\":true}"}]}]}}"#.utf8))
+        try check(thinkTextStream.committedText && thinkTextStream.text == #"{"ok":true}"# && thinkTextStream.reasoningText == "analyzing",
+                  "inline <think> in Responses output_text delta does not false-conflict with response.completed")
+
+        var textConflictStream = ReplyStream()
+        try textConflictStream.add(Data(#"{"type":"response.output_text.delta","delta":"hello"}"#.utf8))
+        try rejects("contradictory final output_text") {
+            try textConflictStream.add(Data(#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"tampered"}]}]}}"#.utf8))
+        }
+
+        var incompleteItemStream = ReplyStream()
+        try rejects("incomplete output item in response.completed") {
+            try incompleteItemStream.add(Data(#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"in_progress","content":[{"type":"output_text","text":"partial"}]}]}}"#.utf8))
+        }
+
+        var emptyDeltaKeepalive = ReplyStream()
+        try emptyDeltaKeepalive.add(Data(#"{"type":"response.output_text.delta","delta":""}"#.utf8))
+        try emptyDeltaKeepalive.add(Data(#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","status":"completed","content":[{"type":"output_text","text":"{\"ok\":true}"}]}]}}"#.utf8))
+        try check(emptyDeltaKeepalive.committedText && emptyDeltaKeepalive.text == #"{"ok":true}"#,
+                  "empty output_text.delta keepalive does not false-conflict with response.completed")
+
+        // 2. GoalReport: <think> + code fence stripping + mid-task proofs:[] + Chinese "无" sentinel + pinned outcomes
+        let midTaskEmptyProofs = GoalReport.read(#"{"task_completed":false,"missing_or_defect":"还差导出","outcomes":["裁剪片头","导出视频"],"proofs":[]}"#)
+        try check(midTaskEmptyProofs != nil && midTaskEmptyProofs?.malformed == false &&
+                  midTaskEmptyProofs?.outcomes == ["裁剪片头", "导出视频"] && midTaskEmptyProofs?.proofs == nil,
+                  "mid-task reflection with proofs:[] pins outcomes instead of marking malformed")
+        let completedWithWuSentinel = GoalReport.read(#"{"task_completed":true,"missing_or_defect":"无缺失。","outcomes":["裁剪片头","导出视频"],"proofs":["时间轴已剪去片头","桌面可见 out.mp4"]}"#)
+        try check(completedWithWuSentinel != nil && completedWithWuSentinel?.remaining.isEmpty == true &&
+                  GoalReport.coverage(completedWithWuSentinel, against: ["裁剪片头", "导出视频"]) == .complete,
+                  "Chinese sentinel missing_or_defect ('无缺失。') does not falsely veto complete proofs")
+        let emptyBothArrays = GoalReport.read(#"{"task_completed":true,"missing_or_defect":"无","outcomes":[],"proofs":[]}"#)
+        try check(emptyBothArrays == nil, "empty outcomes:[] + proofs:[] returns nil instead of malformed")
+        try check(AppTarget.blocked("com.aircue.mac.dev") && AppTarget.blocked("com.aircue.mac"),
+                  "isolated AirCue Dev bundle ID is mutually blocked")
+        let mergedPrompt = "原目标：在星册里搜索春天\n用户刚刚实时插话（最高优先级）：打开云画画一朵花\n请结合最新画面一次性判断"
+        try check(CommandPlan.steps(mergedPrompt, apps: []) == [mergedPrompt],
+                  "CommandPlan.steps preserves multi-line ULB preemptive-replan meta-prompt intact")
+
+        let fencedReport = GoalReport.read("<think>verify</think>\n```json\n{\"outcomes\":[\"表格\",\"图例\"],\"proofs\":[\"四列可见\",\"下方蓝色图例\"],\"remaining\":\"\"}\n```")
+        try check(fencedReport != nil && fencedReport?.malformed == false &&
+                  GoalReport.coverage(fencedReport, against: ["表格", "图例"]) == .complete,
+                  "GoalReport strips <think> and code fences and accepts complete proofs")
+        let missingProof = GoalReport.read(#"{"outcomes":["表格","图例"],"proofs":["四列可见",""],"remaining":""}"#)
+        try check({ if case .missing(let msg) = GoalReport.coverage(missingProof, against: ["表格", "图例"]) { return msg.contains("图例") }; return false }(),
+                  "GoalReport rejects empty proof for pinned outcome")
+        let tautologyProof = GoalReport.read(#"{"outcomes":["表格","图例"],"proofs":["表格","下方蓝色图例"],"remaining":""}"#)
+        try check({ if case .missing(let msg) = GoalReport.coverage(tautologyProof, against: ["表格", "图例"]) { return msg.contains("表格") }; return false }(),
+                  "GoalReport rejects tautological proof matching outcome text")
+        let sharedProof = GoalReport.read(#"{"outcomes":["表格","图例"],"proofs":["页面已打开","页面已打开"],"remaining":""}"#)
+        try check({ if case .missing(let msg) = GoalReport.coverage(sharedProof, against: ["表格", "图例"]) { return msg.contains("相同") }; return false }(),
+                  "GoalReport rejects duplicated proof reused across outcomes")
+        let droppedOutcome = GoalReport.read(#"{"outcomes":["表格"],"proofs":["四列可见"],"remaining":""}"#)
+        try check({ if case .missing(let msg) = GoalReport.coverage(droppedOutcome, against: ["表格", "图例"]) { return msg.contains("更换或遗漏") }; return false }(),
+                  "GoalReport rejects dropped or reordered pinned outcomes")
+
+        var checklist = GoalChecklistState()
+        checklist.pinIfEmpty(from: fencedReport)
+        checklist.pinIfEmpty(from: droppedOutcome)
+        try check(checklist.outcomes == ["表格", "图例"], "GoalChecklistState pins first valid outcomes immutably")
+
+        let reflWithChecklist = PostBurstReflection.parse(#"<think>audit</think>```json{"task_completed":true,"should_continue":false,"progress_made":true,"goal_progress_pct":100,"verified_evidence":"ok","missing_or_defect":"","next_action_plan":"","outcomes":["表格","图例"],"proofs":["四列可见",""]}```"#)
+        try check(reflWithChecklist?.taskCompleted == true &&
+                  reflWithChecklist?.outcomes == ["表格", "图例"] &&
+                  { if case .missing = GoalReport.coverage(reflWithChecklist?.goalReport, against: checklist.outcomes) { return true }; return false }(),
+                  "PostBurstReflection extracts GoalReport so incomplete proofs veto premature task_completed")
+
+        // 3. VisualComparison.needed omits redundant previousImage on strong structural evidence, preserves on drag/stroke/weak
+        let click = Action(kind: .click, x: 500, y: 500)
+        let drag = Action(kind: .drag, from: UnitPoint(100, 100), to: UnitPoint(300, 300))
+        let stroke = Action(kind: .stroke, points: [UnitPoint(100, 100), UnitPoint(200, 200)])
+        try check(!VisualComparison.needed(after: click, evidence: .title, requested: false) &&
+                  !VisualComparison.needed(after: click, evidence: .controls, requested: false) &&
+                  VisualComparison.needed(after: click, evidence: .unchanged, requested: false) &&
+                  VisualComparison.needed(after: click, evidence: .title, requested: true) &&
+                  VisualComparison.needed(after: drag, evidence: .content, requested: false) &&
+                  VisualComparison.needed(after: stroke, evidence: .content, requested: false),
+                  "VisualComparison.needed drops previous frame on clear transitions and preserves on drag/stroke/weak/requested")
+
+        // 4. CompletionTracker.canContinueBatch safety gates
+        let before = try Practice().render()
+        let focused = try Practice(focused: true).render()
+        let boxClick = Action(kind: .click, x: 500, y: 810)
+        let focusFeedback = ActionFeedback.compare(before: before, after: focused, action: boxClick)
+        let missFeedback = ActionFeedback.compare(before: before, after: focused, action: click)
+        let textAct = Action(kind: .text, text: "hello")
+        let shellAct = Action(kind: .shell, command: "echo ok")
+        try check(focusFeedback.evidence == .focus &&
+                  CompletionTracker.canContinueBatch(textAct, after: boxClick, before: before, feedback: focusFeedback, reviewed: false, submitted: false),
+                  "canContinueBatch allows text after confirmed focus click")
+        try check(!CompletionTracker.canContinueBatch(textAct, after: click, before: before, feedback: missFeedback, reviewed: false, submitted: false) &&
+                  !CompletionTracker.canContinueBatch(textAct, after: boxClick, before: before, feedback: focusFeedback, reviewed: true, submitted: false) &&
+                  !CompletionTracker.canContinueBatch(textAct, after: boxClick, before: before, feedback: focusFeedback, reviewed: false, submitted: true) &&
+                  !CompletionTracker.canContinueBatch(textAct, after: shellAct, before: before, feedback: focusFeedback, reviewed: false, submitted: false),
+                  "canContinueBatch blocks after blank-space click, review, submission, or shell action")
     }
 }

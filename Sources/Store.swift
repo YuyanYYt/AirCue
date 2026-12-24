@@ -70,12 +70,23 @@ struct Trace: Identifiable, Equatable {
 }
 
 struct LocalFiles {
+    static var defaultDirectory: URL {
+        #if AIRCUE_ISOLATED
+        let profile = "AirCue Dev"
+        #else
+        let profile = "AirCue"
+        #endif
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+            .appendingPathComponent(profile, isDirectory: true)
+    }
+
     let dir: URL
     private let usesDefaultDirectory: Bool
     init(directory: URL?=nil) throws {
         let fm=FileManager.default
         usesDefaultDirectory = (directory == nil)
-        dir=directory ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AirCue",isDirectory:true)
+        dir = directory ?? Self.defaultDirectory
         try fm.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:dir.path)
     }
