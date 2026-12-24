@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.3.0-007AFF?style=flat-square" alt="Release v0.3.0" />
+    <img src="https://img.shields.io/badge/Release-v0.3.1-007AFF?style=flat-square" alt="Release v0.3.1" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Skydive%20Parity-~85%25-34C759?style=flat-square" alt="Skydive Parity ~85%" />
@@ -66,7 +66,7 @@ Unlike closed, vendor-locked desktop agents, AirCue provides a **fully pluggable
 
 ## Capability Milestone: ~85% Skydive Parity
 
-As of **`v0.3.0`**, AirCue has reached **~85% functional parity with Skydive** across real-time voice interaction, autonomous reasoning, parallel Fast/Slow Dual-Brain execution, and local safety enforcement—with **zero single-app hardcoding** (no hardcoded app coordinates or site-specific hacks; routing relies on verified macOS metadata and multimodal model reasoning).
+As of **`v0.3.1`**, AirCue has reached **~85% functional parity with Skydive** across real-time voice interaction, autonomous reasoning, parallel Fast/Slow Dual-Brain execution, and local safety enforcement—with **zero single-app hardcoding** (no hardcoded app coordinates or site-specific hacks; routing relies on verified macOS metadata and multimodal model reasoning).
 
 | Capability Area | Status | Details |
 | --- | :---: | --- |
@@ -114,7 +114,7 @@ The measurements below come directly from real Apple Silicon (`macOS 14+`) deskt
 ### 3. Localization Accuracy & Automated Regression Suites
 
 - **Live Synthetic Static-Scene Localization Hit Rate**: **`94.4%` (`17 / 18`, 6 layouts × 3 rounds)**
-- **Automated Regression Suite Pass Rate**: **`100%`** (Rust safety kernel `12/12` + Swift Core & Skydive Parity suites + `12` `--live` specialized checks + Python telemetry unit tests `4/4`)
+- **Automated Regression Suite Pass Rate**: **`100%`** (Rust safety kernel `13/13` + Swift Core & Skydive Parity suites + `12` `--live` specialized checks + Python telemetry unit tests `4/4`)
 
 > Note: Cloud model RTT depends on your chosen provider and network conditions. Model names above reflect real benchmark runs only—AirCue is vendor-agnostic and works with any compatible endpoint you configure.
 
@@ -126,11 +126,11 @@ The measurements below come directly from real Apple Silicon (`macOS 14+`) deskt
 
 Download the latest release from [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) (**macOS 14.0 Sonoma or newer**, **Apple Silicon `arm64`**):
 
-- **Recommended**: `AirCue-v0.3.0-macos-arm64.dmg` — open the disk image and drag `AirCue.app` into `Applications`.
-- **Portable Archive**: `AirCue-v0.3.0-macos-arm64.zip` — unzip and move `AirCue.app` into `/Applications`.
+- **Recommended**: `AirCue-v0.3.1-macos-arm64.dmg` — open the disk image and drag `AirCue.app` into `Applications`.
+- **Portable Archive**: `AirCue-v0.3.1-macos-arm64.zip` — unzip and move `AirCue.app` into `/Applications`.
 - Verify download integrity with the accompanying `SHA256SUMS.txt`.
 
-> **First launch** · v0.3.0 is locally signed and has no Apple notarization. If macOS cannot verify the developer, check the source and checksum first. If you trust the app, follow [Apple’s instructions](https://support.apple.com/en-us/102445) to choose **Open Anyway** in **System Settings → Privacy & Security**. Stop and investigate if macOS reports damage or malware.
+> **First launch** · v0.3.1 is locally signed and has no Apple notarization. If macOS cannot verify the developer, check the source and checksum first. If you trust the app, follow [Apple’s instructions](https://support.apple.com/en-us/102445) to choose **Open Anyway** in **System Settings → Privacy & Security**. Stop and investigate if macOS reports damage or malware.
 
 ### Step 2: Grant macOS Permissions
 
@@ -187,7 +187,7 @@ Click **空白导入 (New Blank Profile)** to create a profile (or **复制 (Dup
 1. Select **ASR + 视觉（语音转文字）**.
 2. Open **语音识别 (Speech Recognition)** and choose one of three routes:
    - **系统听写 (macOS Dictation)** uses Mandarin Chinese (`zh-CN`) in AirCue. No speech API key is required. For other languages, check language support on a compatible WebSocket or WebRTC service and verify with a live test.
-   - **HTTP**: Enter an OpenAI-compatible `/audio/transcriptions` base URL, model ID and API key. v0.3.0 requests Chinese transcription (`language=zh`).
+   - **HTTP**: Enter an OpenAI-compatible `/audio/transcriptions` base URL, model ID and API key. v0.3.1 requests Chinese transcription (`language=zh`).
    - **WebSocket**: Enter the HTTPS API base URL under **服务地址**, plus the model ID and key. Use **直连地址** for a custom `wss://` URL or leave it blank for automatic discovery. Fill in **转写模型** if a separate transcription model is required.
      - *Volcengine Ark Plan Bidirectional Streaming ASR*: Paste `https://ark.cn-beijing.volces.com/api/plan/v3` or `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async` into **语音识别 → WebSocket**, then enter your own Ark Plan API key—AirCue automatically configures the bidirectional protocol without querying `/models`.
 3. Open **视觉模型 (Vision Model)**, pick `Chat` / `Responses` / `WebSocket`, and enter any vision-capable model endpoint, API key, and model ID (plus optional fallback model).

@@ -34,7 +34,7 @@ Check what you can do on this Mac. Complete the steps you can perform directly. 
 ```
 
 5. Check for success and match the printed version to the selected tag. Copy `unpacked/AirCue.app` to `/Applications`. Let the user handle any administrator prompt. Open the installed copy. Check for the AirCue icon in the menu bar at the top of the screen. There is no Dock icon.
-6. v0.3.0 is locally signed without Apple notarization. A checksum only confirms that the file matches the release manifest. If macOS cannot verify the developer, explain the risk. A user who trusts the source can follow [Apple’s instructions](https://support.apple.com/en-us/102445) to choose **System Settings → Privacy & Security → Open Anyway**. Stop if macOS reports damage or malware. Keep Gatekeeper, quarantine and device management protections in place.
+6. v0.3.1 is locally signed without Apple notarization. A checksum only confirms that the file matches the release manifest. If macOS cannot verify the developer, explain the risk. A user who trusts the source can follow [Apple’s instructions](https://support.apple.com/en-us/102445) to choose **System Settings → Privacy & Security → Open Anyway**. Stop if macOS reports damage or malware. Keep Gatekeeper, quarantine and device management protections in place.
 
 ### 2. Choose a setup
 
@@ -43,7 +43,7 @@ Ask “What language will you speak? Do you already use a model provider?” Use
 | User’s needs | Select in 模型方案 (Model Profiles) | Check before proceeding |
 | --- | --- | --- |
 | Streaming speech or a language other than Mandarin | **ASR + 视觉 → 语音识别 → WebSocket** and a separate vision model | Confirm streaming transcription events and language support. WebRTC may also work. Verify recognition with a live test. |
-| Chinese HTTP transcription | **ASR + 视觉 → 语音识别 → HTTP** and a separate vision model | Requires a compatible `/audio/transcriptions` API. v0.3.0 sends `language=zh`. |
+| Chinese HTTP transcription | **ASR + 视觉 → 语音识别 → HTTP** and a separate vision model | Requires a compatible `/audio/transcriptions` API. v0.3.1 sends `language=zh`. |
 | Mandarin with a single vision API | **ASR + 视觉 → 语音识别 → 系统听写**, return via **方案**, then open **视觉模型** | AirCue uses `zh-CN` for macOS dictation. Speech needs no separate key. Vision still requires an image-capable API. |
 | Live conversation and interruption during actions | **WebRTC → 实时模型**, then **视觉模型 → 共用实时模型** (shared) or **独立视觉模型** (separate) | Confirm SDP negotiation and live transcription. For a shared model check real-time image input and vision WebSocket support. Pair voice-only services with a separate vision model. |
 

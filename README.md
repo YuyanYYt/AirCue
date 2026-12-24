@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.3.0-007AFF?style=flat-square" alt="Release v0.3.0" />
+    <img src="https://img.shields.io/badge/Release-v0.3.1-007AFF?style=flat-square" alt="Release v0.3.1" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Skydive%20Parity-~85%25-34C759?style=flat-square" alt="Skydive Parity ~85%" />
@@ -64,7 +64,7 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 ## 功能完成度：达到 Skydive ~85% 水平
 
-截至 **`v0.3.0`**，AirCue 在桌面实时语音交互、自主决策、快慢双脑协同与本地安全执行层面的综合能力，已达到 **Skydive 约 85% 的功能完成度**，且全程坚持**零单应用硬编码**（不写死特定软件坐标或站点规则，靠系统元数据与多模态模型自主思考）。
+截至 **`v0.3.1`**，AirCue 在桌面实时语音交互、自主决策、快慢双脑协同与本地安全执行层面的综合能力，已达到 **Skydive 约 85% 的功能完成度**，且全程坚持**零单应用硬编码**（不写死特定软件坐标或站点规则，靠系统元数据与多模态模型自主思考）。
 
 | 能力维度 | 当前状态 | 说明 |
 | --- | :---: | --- |
@@ -112,7 +112,7 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 ### 3. 精准度与自动化回归验证
 
 - **Live 合成静态场景纯定位命中率**：**`94.4%`（17 / 18，6 布局 × 3 轮）**
-- **全套自动化测试通过率**：**`100%`**（Rust 安全内核 `12/12` + Swift 核心与 Skydive 一致性全套件 + `12` 项 `--live` 实时专项检查 + Python 指标单测 `4/4`）
+- **全套自动化测试通过率**：**`100%`**（Rust 安全内核 `13/13` + Swift 核心与 Skydive 一致性全套件 + `12` 项 `--live` 实时专项检查 + Python 指标单测 `4/4`）
 
 > 注：云端模型单步耗时受所选服务商与网络状况影响；以上模型型号仅为实测参考，AirCue 不绑定任何特定厂商或模型，可在设置中自由替换。
 
@@ -124,11 +124,11 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 前往 [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) 下载最新版本（仅支持 **macOS 14.0 Sonoma 及以上**、**Apple Silicon `arm64`**）：
 
-- **推荐**：下载 `AirCue-v0.3.0-macos-arm64.dmg`，双击打开后将 `AirCue.app` 拖入 `Applications` 文件夹。
-- **便携压缩包**：下载 `AirCue-v0.3.0-macos-arm64.zip`，解压后将 `AirCue.app` 移入 `/Applications`。
+- **推荐**：下载 `AirCue-v0.3.1-macos-arm64.dmg`，双击打开后将 `AirCue.app` 拖入 `Applications` 文件夹。
+- **便携压缩包**：下载 `AirCue-v0.3.1-macos-arm64.zip`，解压后将 `AirCue.app` 移入 `/Applications`。
 - 可使用同页提供的 `SHA256SUMS.txt` 校验安装包完整性。
 
-> **首次打开**　v0.3.0 使用本地签名，未经 Apple 公证。若提示无法验证开发者，请先核对来源和校验值。确认信任后，可按 [Apple 的操作说明](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。若提示已损坏或将损害电脑，请停止并检查下载文件。
+> **首次打开**　v0.3.1 使用本地签名，未经 Apple 公证。若提示无法验证开发者，请先核对来源和校验值。确认信任后，可按 [Apple 的操作说明](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。若提示已损坏或将损害电脑，请停止并检查下载文件。
 
 ### 第二步：开启 macOS 系统权限
 
@@ -185,7 +185,7 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 1. 选择模式 **ASR + 视觉（语音转文字）**。
 2. 进入 **语音识别**，顶部三选一：
    - **系统听写**：使用 macOS 原生中文识别，**无需填写地址和密钥**。
-   - **HTTP**：填写兼容 `/audio/transcriptions` 的服务地址、模型 ID 与密钥。v0.3.0 按停顿分段转写，请求指定中文（`language=zh`）。
+   - **HTTP**：填写兼容 `/audio/transcriptions` 的服务地址、模型 ID 与密钥。v0.3.1 按停顿分段转写，请求指定中文（`language=zh`）。
    - **WebSocket**：在 **服务地址** 填 HTTPS API 根地址，填写模型 ID 和密钥。自定义 `wss://` 地址填在 **直连地址**，能自动推导时留空。需要单独的转写模型时再填 **转写模型**。
      - *豆包方舟 Plan 双向流式识别*：在 **语音识别 → WebSocket** 的服务地址粘贴 `https://ark.cn-beijing.volces.com/api/plan/v3` 或 `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async`，填入你自己的套餐密钥即可自动匹配双向流式协议与固定模型，无需手动查询 `/models`。
 3. 进入 **视觉模型**，选择 `Chat` / `Responses` / `WebSocket`，填写任意支持图片输入的视觉模型服务地址、密钥与模型 ID（可选填 **备用模型**）。
