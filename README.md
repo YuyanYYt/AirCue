@@ -25,6 +25,7 @@
 </p>
 
 <p align="center">
+  <a href="#让-ai-帮你安装">AI 辅助安装</a> ·
   <a href="#功能完成度达到-skydive-85-水平">能力定位</a> ·
   <a href="#实测性能数据">实测数据</a> ·
   <a href="#快速安装与权限配置">快速安装</a> ·
@@ -35,6 +36,23 @@
 </p>
 
 ---
+
+## 让 AI 帮你安装
+
+适用于搭载 **Apple 芯片**、运行 **macOS 14 或更高版本**的 Mac。复制下面整段话，发给能操作你电脑的 AI 助手。没有 API Key 也可以先安装。**密钥只在 AirCue 里输入，不要发到聊天中。**
+
+```text
+请在这台 Mac 上帮我安装 AirCue，配好语音和视觉 API，并带我试用一次。
+请先阅读安装指南
+https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
+检查兼容性和已有安装，保留原有配置。需要下载时，请校验官方最新版安装包。
+问我用哪家模型服务、说什么语言。没有 API 时，带我了解开通方式和费用。
+帮我选模型、填写服务地址和模型 ID。由我在本机授权和输入密钥，不要索取密钥。
+联网测试前，说明会发送什么并征得我同意。
+最后分别告诉我安装、权限、API 调用和语音看屏测试的结果。
+```
+
+[查看 AI 安装指南](docs/INSTALL_AGENT.md) · [自己下载安装包](https://github.com/YuyanYYt/AirCue/releases/latest) · [手动配置模型](#模型配置方式说明)
 
 ## 简介
 
@@ -110,13 +128,7 @@
 - **便携压缩包**：下载 `AirCue-v0.3.0-macos-arm64.zip`，解压后将 `AirCue.app` 移入 `/Applications`。
 - 可使用同页提供的 `SHA256SUMS.txt` 校验安装包完整性。
 
-> **首次启动提示（未公证本地签名）**：
-> 本公开安装包使用本地签名，未附带 Apple Developer ID 公证。从浏览器下载后首次启动如系统提示「无法验证开发者」或「已损坏」，请在终端执行一次以下命令移除浏览器下载隔离属性即可正常打开：
->
-> ```bash
-> xattr -cr /Applications/AirCue.app
-> open /Applications/AirCue.app
-> ```
+> **首次打开**　v0.3.0 使用本地签名，未经 Apple 公证。若提示无法验证开发者，请先核对来源和校验值。确认信任后，可按 [Apple 的操作说明](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。若提示已损坏或将损害电脑，请停止并检查下载文件。
 
 ### 第二步：开启 macOS 系统权限
 
@@ -151,7 +163,7 @@
 
 1. 在 **模型方案** 中填写 **方案名称**，点击模式卡片选择 **WebRTC（实时音视频）**。
 2. 点击 **实时模型**：
-   - 打开开关 **允许实时模型看画面**（开启后连接时会自动协商并进入 Live 模式）。
+   - 核对 **允许实时模型看画面** 开关。新方案可能默认开启，请确认是否愿意向此服务发送画面。开启后连接时会自动协商 Live 模式。
    - 填写 **服务地址**（HTTPS API 根路径，例如 `https://your-provider.example.com/compatible-mode/v1`）、**API 密钥** 与支持实时音视频的模型 ID（也可点 **获取** 从 `/models` 列表检索）。
    - 可选的信令地址留空即可自动推导。
 3. 点击 **视觉模型**：
@@ -173,8 +185,8 @@
 1. 选择模式 **ASR + 视觉（语音转文字）**。
 2. 进入 **语音识别**，顶部三选一：
    - **系统听写**：使用 macOS 原生中文识别，**无需填写地址和密钥**。
-   - **HTTP**：填写兼容 `/audio/transcriptions` 的服务地址、模型 ID 与密钥，语音按停顿分段转写。
-   - **WebSocket**：填写支持流式转写事件的服务地址与密钥（如需要额外指定转写模型，可在 **转写模型** 栏填写）。
+   - **HTTP**：填写兼容 `/audio/transcriptions` 的服务地址、模型 ID 与密钥。v0.3.0 按停顿分段转写，请求指定中文（`language=zh`）。
+   - **WebSocket**：在 **服务地址** 填 HTTPS API 根地址，填写模型 ID 和密钥。自定义 `wss://` 地址填在 **直连地址**，能自动推导时留空。需要单独的转写模型时再填 **转写模型**。
      - *豆包方舟 Plan 双向流式识别*：在 **语音识别 → WebSocket** 的服务地址粘贴 `https://ark.cn-beijing.volces.com/api/plan/v3` 或 `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async`，填入你自己的套餐密钥即可自动匹配双向流式协议与固定模型，无需手动查询 `/models`。
 3. 进入 **视觉模型**，选择 `Chat` / `Responses` / `WebSocket`，填写任意支持图片输入的视觉模型服务地址、密钥与模型 ID（可选填 **备用模型**）。
 4. 点击 **保存并启用**。
@@ -189,18 +201,13 @@
 
 ### 命令行配置与状态检查（可选）
 
-你也可以在终端检查权限/模型就绪状态，或通过标准输入把密钥直接写入本机 `0600` 凭据文件（不会在命令行历史中暴露，也不会打印明文）：
+用下面的命令检查主模型、密钥配置标记和部分权限。系统听写的语音识别权限请在「系统权限」中核对。实际连接需要[另做一次测试](docs/INSTALL_AGENT.md#验证结果)。
 
 ```bash
-# 查看当前方案、密钥配置状态与 macOS 权限（不输出任何明文密钥）
 /Applications/AirCue.app/Contents/MacOS/AirCue --status
-
-# 通过 stdin 保存视觉服务地址与 API Key 到本机凭据文件
-printf '%s\n%s\n' "https://your-provider.example.com/v1" "<YOUR_API_KEY>" \
-  | /Applications/AirCue.app/Contents/MacOS/AirCue --configure-stdin
 ```
 
-> 提示：`--configure-stdin` 首次添加新服务地址时默认创建 `Chat` 协议配置且模型 ID 为空，写入密钥后仍请在菜单栏 **模型方案** 中确认协议并填写或获取模型 ID。
+> 建议在「模型方案」的「API 密钥」栏输入密钥。高级用户可通过受保护的标准输入向 `--configure-stdin` 依次传入两行（服务地址、密钥），不要把密钥写进命令行或聊天。此命令可能切换当前接口并覆盖同地址密钥。新地址默认使用 `Chat`，模型 ID 为空，仍需在界面确认协议、选择模型并保存。
 
 ### 常用快捷键
 

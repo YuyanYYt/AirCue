@@ -25,6 +25,7 @@
 </p>
 
 <p align="center">
+  <a href="#install-with-an-ai-agent">AI-assisted install</a> ·
   <a href="#capability-milestone-85-skydive-parity">Capabilities (~85%)</a> ·
   <a href="#real-world-benchmarks">Benchmarks</a> ·
   <a href="#quick-install--permissions">Install</a> ·
@@ -35,6 +36,25 @@
 </p>
 
 ---
+
+## Install with an AI agent
+
+On an **Apple silicon Mac running macOS 14 or later**, paste this request into an AI assistant that can operate your Mac. You can install the app before you have an API key. **Enter your API key in AirCue and keep it out of chat.**
+
+```text
+Please install AirCue on this Mac, set up speech and vision, and help me try it.
+Read the project guide first.
+https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.en.md
+Check compatibility and existing installs. Preserve my profiles. Download and
+verify the latest official release from YuyanYYt/AirCue if needed.
+Ask which provider and spoken language I use. If I have no API access yet,
+explain how to get it and what it may cost. Pick compatible models and fill in
+the service URLs and model IDs. Let me approve permissions and enter keys locally.
+Never ask me to share keys. Explain what will be sent and get my OK before testing.
+Report installation, permissions, API connectivity and the voice-to-screen test separately.
+```
+
+[Read the agent guide](docs/INSTALL_AGENT.en.md) · [Download manually](https://github.com/YuyanYYt/AirCue/releases/latest) · [Configure models](#model-configuration-guide)
 
 ## Overview
 
@@ -110,13 +130,7 @@ Download the latest release from [GitHub Releases](https://github.com/YuyanYYt/A
 - **Portable Archive**: `AirCue-v0.3.0-macos-arm64.zip` — unzip and move `AirCue.app` into `/Applications`.
 - Verify download integrity with the accompanying `SHA256SUMS.txt`.
 
-> **First-Launch Note (Local Code Signature, Unnotarized)**:
-> Public releases are signed locally without Apple Developer ID notarization. If macOS Gatekeeper warns that the developer cannot be verified on first launch, clear the browser quarantine attribute once in Terminal:
->
-> ```bash
-> xattr -cr /Applications/AirCue.app
-> open /Applications/AirCue.app
-> ```
+> **First launch** · v0.3.0 is locally signed and has no Apple notarization. If macOS cannot verify the developer, check the source and checksum first. If you trust the app, follow [Apple’s instructions](https://support.apple.com/en-us/102445) to choose **Open Anyway** in **System Settings → Privacy & Security**. Stop and investigate if macOS reports damage or malware.
 
 ### Step 2: Grant macOS Permissions
 
@@ -151,7 +165,7 @@ Click **空白导入 (New Blank Profile)** to create a profile (or **复制 (Dup
 
 1. In **模型方案 (Model Profiles)**, name your profile and select **WebRTC（实时音视频）**.
 2. Open **实时模型 (Realtime Model)**:
-   - Toggle on **允许实时模型看画面 (Allow realtime model to view screen)** to enable Live mode automatically upon capability check.
+   - Check **允许实时模型看画面 (Allow realtime model to view screen)**. This may be on by default. Leave it on only if you want to send screen images to this provider for Live mode.
    - Enter your provider's HTTPS API base URL (**服务地址**), **API Key**, and a multimodal realtime model ID (or click **获取 (Fetch)** to query `/models`).
    - Leave the optional SDP signaling URL blank to auto-derive.
 3. Open **视觉模型 (Vision Model)**:
@@ -172,9 +186,9 @@ Click **空白导入 (New Blank Profile)** to create a profile (or **复制 (Dup
 
 1. Select **ASR + 视觉（语音转文字）**.
 2. Open **语音识别 (Speech Recognition)** and choose one of three routes:
-   - **系统听写 (macOS Dictation)**: Zero setup, no API key required.
-   - **HTTP**: Enter an OpenAI-compatible `/audio/transcriptions` base URL, model ID, and API key.
-   - **WebSocket**: Enter a streaming transcription endpoint and API key (plus optional **转写模型** if your provider separates session and transcription models).
+   - **系统听写 (macOS Dictation)** uses Mandarin Chinese (`zh-CN`) in AirCue. No speech API key is required. For other languages, check language support on a compatible WebSocket or WebRTC service and verify with a live test.
+   - **HTTP**: Enter an OpenAI-compatible `/audio/transcriptions` base URL, model ID and API key. v0.3.0 requests Chinese transcription (`language=zh`).
+   - **WebSocket**: Enter the HTTPS API base URL under **服务地址**, plus the model ID and key. Use **直连地址** for a custom `wss://` URL or leave it blank for automatic discovery. Fill in **转写模型** if a separate transcription model is required.
      - *Volcengine Ark Plan Bidirectional Streaming ASR*: Paste `https://ark.cn-beijing.volces.com/api/plan/v3` or `wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async` into **语音识别 → WebSocket**, then enter your own Ark Plan API key—AirCue automatically configures the bidirectional protocol without querying `/models`.
 3. Open **视觉模型 (Vision Model)**, pick `Chat` / `Responses` / `WebSocket`, and enter any vision-capable model endpoint, API key, and model ID (plus optional fallback model).
 4. Click **保存并启用 (Save & Enable)**.
@@ -187,20 +201,15 @@ Click **空白导入 (New Blank Profile)** to create a profile (or **复制 (Dup
 
 ---
 
-### Headless CLI Setup & Status Check (Optional)
+### Check local settings from Terminal (optional)
 
-You can inspect readiness and permissions or write an API key into the local `0600` credentials file via `stdin` (no secret is echoed or logged):
+Check the primary model, credential flags and selected permissions. Check Speech Recognition separately in **系统权限** for system dictation. [Test connectivity](docs/INSTALL_AGENT.en.md#verify-the-setup) after saving.
 
 ```bash
-# Inspect active profile, local credential readiness & macOS permissions (never prints keys)
 /Applications/AirCue.app/Contents/MacOS/AirCue --status
-
-# Save a vision endpoint and API key via stdin into the local 0600 credentials file
-printf '%s\n%s\n' "https://your-provider.example.com/v1" "<YOUR_API_KEY>" \
-  | /Applications/AirCue.app/Contents/MacOS/AirCue --configure-stdin
 ```
 
-> Tip: When `--configure-stdin` adds a brand-new endpoint, it defaults to the `Chat` protocol with an empty model ID—open **模型方案 (Model Profiles)** afterward to confirm the protocol and select or fetch your model ID.
+> Use the **API 密钥** field in AirCue. Advanced users can supply two lines (service URL, then key) to `--configure-stdin` via protected standard input. Keep secrets out of shell commands and chat. This command can switch the active endpoint and replace a shared key. New endpoints default to `Chat` with an empty model ID. Confirm the protocol, select a model and save in **模型方案**.
 
 ### Keyboard Shortcuts
 
