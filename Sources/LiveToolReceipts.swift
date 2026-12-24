@@ -92,11 +92,13 @@ import Foundation
                         tags: tags(request), confirmed: confirmed))
     }
 
-    func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
+    func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int,
+                     effects: Int? = nil, inAppEffects: Int? = nil) {
         guard let i = jobs.firstIndex(where: {
             $0.id == request.id && $0.epoch == request.epoch && $0.callID == request.callID
         }), jobs[i].result == nil,
-              let result = request.receipt(state: state, outcome: outcome, steps: steps, background: true)
+              let result = request.receipt(state: state, outcome: outcome, steps: steps, background: true,
+                                           effects: effects, inAppEffects: inAppEffects)
         else { return }
         jobs[i].result = result
         var fields = jobs[i].tags

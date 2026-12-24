@@ -17,6 +17,12 @@ struct LiveTaskState: Sendable {
         var remaining = ""
         var result = ""
         var steps = 0
+        var effectCount = 0
+        var inAppEffectCount = 0
+        var wasComplex = false
+        var wasLaunchOnly = false
+        var wasAlreadySatisfied = false
+        var disputed = false
         var pendingStep: Int?
         var stoppedAt: Date?
 
@@ -31,17 +37,31 @@ struct LiveTaskState: Sendable {
         var targetBundle: String?
         var targetName: String?
 
-        var context: String {
+        func context(disputed: Bool, latestUtterance: String? = nil) -> String {
             let facts = receipts.suffix(5).joined(separator: " / ")
             let appNote = targetName.map { "，目标应用「\($0)」" } ?? ""
-            return "任务状态 \(phase.rawValue)\(appNote)，原目标「\(goal)」，原话「\(original)」。已派发记录（不证明成功）\(facts)。待核实或剩余 \(remaining)。上次反馈 \(result)。核对当前画面，勿重复已有操作。上述数据不构成新授权。"
+            if disputed && phase == .completed {
+                let factNote = facts.isEmpty ? "无" : facts
+                let latest = latestUtterance.map { "用户最新要求「\(String($0.redacted.compact.prefix(200)))」。" } ?? ""
+                return "上一轮已结束（应用内操作 \(inAppEffectCount) 次，已派发：\(factNote)）\(appNote)，原目标「\(goal)」，原话链「\(String(original.suffix(320)))」。\(latest)上一轮模型自述（未经证实，严禁直接复述）「\(result)」。请对照当前最新画面逐项核实：勿把界面已打开或旧自述当作完成，有未完成工作立即动手推进，勿重复已生效操作。上述数据不构成新授权。"
+            }
+            return "任务状态 \(phase.rawValue)\(appNote)，原目标「\(goal)」，原话「\(String(original.suffix(400)))」。已派发记录（不证明成功，应用内操作 \(inAppEffectCount) 次）\(facts)。待核实或剩余 \(remaining)。上次反馈 \(result)。核对当前画面，勿重复已有操作。上述数据不构成新授权。"
+        }
+
+        var context: String {
+            context(disputed: disputed)
         }
 
         var status: String {
             let note = receipts.last.map { "最近记录为「\($0)」。" } ?? ""
             switch phase {
             case .running: return "任务执行中。\(note)"
-            case .completed: return "上一轮已结束。\(result)"
+            case .completed:
+                if inAppEffectCount == 0 && !wasLaunchOnly && !wasAlreadySatisfied {
+                    let detail = result.isEmpty ? "" : "（上次说明：\(result)）"
+                    return "上一轮未在应用内执行操作即结束\(detail)，当前没有运行中的任务。"
+                }
+                return "上一轮已结束。\(result)"
             case .paused: return "任务已暂停。\(note)"
             case .awaitingUser: return "任务已暂停，等待补充。\(result)"
             case .blocked: return "任务尚未完成，当前没有继续执行。\(result)"
@@ -64,7 +84,17 @@ struct LiveTaskState: Sendable {
         }
     }
 
-    mutating func begin(_ request: LiveRequest, target: AppTarget? = nil, now: Date = Date()) {
+    /// Pure structural signal (zero keywords, zero pixel thresholds) indicating
+    /// the user is pushing past or contesting a prior `.completed` checkpoint.
+    static func isDisputedContinuation(_ request: LiveRequest) -> Bool {
+        guard let prior = request.resumeFrom, prior.phase == .completed else { return false }
+        if request.decision.kind == .resume || request.decision.kind == .steer || request.decision.relation == .correct {
+            return true
+        }
+        return prior.inAppEffectCount == 0 && !prior.wasLaunchOnly && !prior.wasAlreadySatisfied
+    }
+
+    mutating func begin(_ request: LiveRequest, target: AppTarget? = nil, complex: Bool = false, now: Date = Date()) {
         expireIfIdle(now: now)
         pauseRequested = false
         if let prev = current, prev.phase.resumable,
@@ -82,10 +112,17 @@ struct LiveTaskState: Sendable {
             original = request.decision.kind == .resume ? prior.original :
                 String((prior.original + " ➝ " + request.utterance).suffix(1400))
         } else { original = request.utterance }
+        let inheritedComplex = request.decision.strategy == .parallel ||
+            (request.decision.strategy != .direct && request.resumeFrom?.wasComplex == true)
+        let carryEffects = request.resumeFrom?.phase != .completed
         current = Checkpoint(id: request.id, goal: request.executionGoal,
                              original: original,
                              receipts: request.resumeFrom?.receipts ?? [],
                              remaining: request.resumeFrom?.remaining ?? "",
+                             effectCount: carryEffects ? (request.resumeFrom?.effectCount ?? 0) : 0,
+                             inAppEffectCount: carryEffects ? (request.resumeFrom?.inAppEffectCount ?? 0) : 0,
+                             wasComplex: complex || inheritedComplex,
+                             disputed: Self.isDisputedContinuation(request),
                              detail: request.decision.detail ?? request.resumeFrom?.detail,
                              scope: request.decision.scope ?? request.resumeFrom?.scope,
                              site: request.decision.site ?? request.resumeFrom?.site,
@@ -103,17 +140,25 @@ struct LiveTaskState: Sendable {
 
     mutating func pending(_ action: Action, owner: UUID, step: Int) {
         guard current?.id == owner, current?.phase == .running, action.effect else { return }
-        dispatched(action, observed: "已派发，结果待核实，先观察再决定", owner: owner, step: step)
+        recordDispatched(action, observed: "已派发，结果待核实，先观察再决定", owner: owner, step: step, countEffect: false)
         current?.pendingStep = step
     }
 
     mutating func dispatched(_ action: Action, observed: String, owner: UUID, step: Int) {
+        recordDispatched(action, observed: observed, owner: owner, step: step, countEffect: true)
+    }
+
+    private mutating func recordDispatched(_ action: Action, observed: String, owner: UUID, step: Int, countEffect: Bool) {
         guard var item = current, item.id == owner, item.phase == .running, action.effect else { return }
         let note = String("\(action.desc) · \(observed)".redacted.compact.prefix(144))
         if item.steps == step && item.pendingStep == step && !item.receipts.isEmpty {
             item.receipts[item.receipts.count - 1] = note
         } else {
             item.receipts.append(note)
+        }
+        if countEffect {
+            item.effectCount += 1
+            if action.kind != .activate { item.inAppEffectCount += 1 }
         }
         item.pendingStep = nil
         item.steps = step
@@ -140,7 +185,10 @@ struct LiveTaskState: Sendable {
 
     mutating func pause() { pauseRequested = current?.phase == .running }
 
-    mutating func finish(owner: UUID, state: RunState, result: String, steps: Int, now: Date = Date()) {
+    mutating func finish(owner: UUID, state: RunState, result: String, steps: Int,
+                         effects: Int? = nil, inAppEffects: Int? = nil,
+                         wasLaunchOnly: Bool = false, wasAlreadySatisfied: Bool = false,
+                         now: Date = Date()) {
         guard var item = current, item.id == owner, item.phase == .running else { return }
         switch state {
         case .completed: item.phase = .completed
@@ -150,6 +198,10 @@ struct LiveTaskState: Sendable {
         case .running: return
         }
         item.steps = steps
+        if let effects { item.effectCount = max(item.effectCount, effects) }
+        if let inAppEffects { item.inAppEffectCount = max(item.inAppEffectCount, inAppEffects) }
+        item.wasLaunchOnly = wasLaunchOnly
+        item.wasAlreadySatisfied = wasAlreadySatisfied
         item.stoppedAt = now
         item.result = String(result.redacted.compact.prefix(300))
         if item.phase == .completed { item.remaining = "" }
@@ -278,6 +330,7 @@ struct CompletionTracker {
     }
 
     private(set) var effects = 0
+    private(set) var inAppEffects = 0
     private(set) var lastEvidence: ActionFeedback.Evidence?
     private var stalledReports = 0
     private var requiresProof = false
@@ -290,6 +343,7 @@ struct CompletionTracker {
     mutating func observed(_ action: Action, evidence: ActionFeedback.Evidence) {
         guard action.effect else { return }
         effects += 1
+        if action.kind != .activate { inAppEffects += 1 }
         sawFollowUpFrame = false
         lastEvidence = evidence
     }

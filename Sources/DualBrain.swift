@@ -55,8 +55,10 @@ enum DirectorReviewDecision: Equatable, Sendable {
 }
 
 /// Non-blocking System-2 advisory verdict computed in parallel with System-1 fast exploration.
-/// Never dispatches raw coordinates or overrides safety gates; provides concrete recovery strategy on stall or premature ask.
+/// Never dispatches raw coordinates or overrides safety gates; provides unbiased completion verification
+/// or concrete recovery strategy on stall, premature ask, or suspect zero-effect done.
 enum DirectorAdvice: Equatable, Sendable {
+    case complete(summary: String)
     case execute(strategy: String, nextSteps: [String], preferShortcuts: Bool)
     case ask(question: String)
 }
@@ -245,6 +247,10 @@ enum DirectorJSONExtractor {
     static func parseAdvice(_ raw: String) -> DirectorAdvice? {
         guard let obj = extractJSONObject(raw) else { return nil }
         let verdict = ((obj["verdict"] as? String) ?? "").trimmed.lowercased()
+        if verdict == "complete" || verdict == "confirm_done" || verdict == "done" {
+            let summary = ((obj["summary"] as? String) ?? (obj["feedback"] as? String) ?? "").trimmed.redacted
+            return .complete(summary: summary.isEmpty ? "画面已确认满足用户目标。" : String(summary.prefix(240)))
+        }
         if verdict == "ask" {
             let q = ((obj["question"] as? String) ?? (obj["feedback"] as? String) ?? "").trimmed.redacted
             guard !q.isEmpty else { return nil }
@@ -382,16 +388,32 @@ enum DirectorBrainClient {
     """
 
     static let advisorySystemPrompt = """
-    你是 macOS 桌面智能体的「System 2 并行慢脑顾问」。你与底层的实时快脑同步观察当前画面，职责是在快脑卡壳、反复无变化或准备过早反问放弃时，给出高智商、可落地的执行解法（不直接输出像素坐标，只给清晰策略与具体步骤）。
+    你是 macOS 桌面智能体的「System 2 并行慢脑顾问」。你与底层的实时快脑同步观察当前画面，职责是在快脑卡壳、反复无变化、准备过早反问放弃、或未在应用内操作即声称完成时，基于当前画面给出客观裁决与可落地策略（不直接输出像素坐标，只给清晰结论与具体步骤）。
     \(AppRoutingPrompt.planning)
     核心原则（100% 通用，严禁臆造不存在的按钮，内部思考必须极度精炼不超过150字，立即输出单个紧凑 JSON）：
-    1. 以结果为导向：如果当前画面已有可用对象、素材或界面入口（包括用户已经明确确认就用当前这一个文件/片段/页面动手），主动构思切实可行的操作解法（例如：将已有内容拖入工作区、拆分/分段/重排、展开折叠面板或右侧「>」入口、点击列表内部后用方向键/搜索框、或使用确定性原生快捷键），输出 verdict="execute" 和 1 到 4 条具体可核验的 nextSteps。
+    0. 事实核验优先（与 execute 同等地位）：先客观对照当前画面与用户最终目标。如果用户的最终结果已经完整、明确地呈现在当前画面上，无需再做任何多余操作，必须输出 verdict="complete" 并写明画面可见依据，严禁为了显得有进展而画蛇添足建议多余点击！反之，如果只是打开了软件/编辑界面、仍停留在未加工的原始素材或列表页、核心编辑/操作尚未执行，绝对不能判 complete。
+    1. 需要动手时以结果为导向：如果当前画面尚有未完成工作且已有可用对象、素材或界面入口（包括用户已经明确确认就用当前这一个文件/片段/页面动手），主动构思切实可行的操作解法（例如：将已有内容拖入工作区、拆分/分段/重排、展开折叠面板或右侧「>」入口、点击列表内部后用方向键/搜索框、或使用确定性原生快捷键），输出 verdict="execute" 和 1 到 4 条具体可核验的 nextSteps。
     2. 严禁无谓追问：不要因为“只有一个素材”或“默认视图没展开”就轻易放弃；只有真正缺少用户关键决定、画面完全没有可用对象、或遇到登录/密码/付款/VIP/权限/不可逆删除等安全边界时，才输出 verdict="ask"。
     3. 严禁建议绕过安全确认、自动付款、自动发送或猜测密码。
     只输出纯 JSON（不要多余解释）：
+    确已全部完成无需操作时：
+    {"verdict":"complete","summary":"当前画面已完整达成目标的客观可见依据"}
+    仍需执行操作时：
     {"verdict":"execute","strategy":"一句话核心思路（40字内）","nextSteps":["步骤1","步骤2"],"preferShortcuts":true}
-    或确实无法推进时：
+    确实无法推进需用户决定时：
     {"verdict":"ask","question":"一个简明具体的问题"}
+    """
+
+    static let doneAuditSystemPrompt = """
+    你是 macOS 桌面智能体的「System 2 独立验收顾问」。快脑在应用内未执行任何操作（in_app_effects=0）的情况下声称任务已经完成，请你**绝对中立**地对照用户最终目标与当前最新画面做出裁决（不输出像素坐标，思考极度精炼，只输出单个紧凑 JSON）：
+    \(AppRoutingPrompt.planning)
+    1. 若当前画面已经客观、完整地满足用户要求的最终状态（无需任何进一步点击或编辑），必须返回 verdict="complete"，严禁画蛇添足提出多余操作。
+    2. 若当前画面仅停留在刚打开软件/编辑界面、原素材尚未加工、或缺少实质操作，返回 verdict="execute" 并给出 1 到 4 条具体可执行的 nextSteps（优先原生快捷键或清晰界面操作）。
+    3. 若缺少用户关键决定或触及登录/付款/密码/权限/不可逆删除，返回 verdict="ask"。
+    只输出纯 JSON：
+    {"verdict":"complete","summary":"客观可见依据"}
+    或 {"verdict":"execute","strategy":"一句话思路","nextSteps":["步骤1","步骤2"],"preferShortcuts":true}
+    或 {"verdict":"ask","question":"一个简明问题"}
     """
 
     /// True if a fast-brain `ask` touches a user-authorization, credential, payment, VIP, or destructive safety gate
@@ -414,19 +436,21 @@ enum DirectorBrainClient {
         modelContext: String,
         apps: [String],
         history: [String],
-        fastBrainQuestion: String? = nil
+        fastBrainQuestion: String? = nil,
+        fastBrainDoneClaim: String? = nil
     ) async throws -> DirectorAdvice? {
         let histBlock = history.isEmpty ? "" : "\n近期上下文与已尝试步骤：\n\(history.joined(separator: "\n"))"
         let askBlock = fastBrainQuestion.map { "\n快脑刚刚准备停止并向用户反问：「\($0.redacted.compact.prefix(240))」。请独立判断：基于当前画面与用户原话，是否真的无法继续，还是已有可行解法可直接动手推进？" } ?? ""
+        let doneBlock = fastBrainDoneClaim.map { "\n快脑在应用内未执行任何操作（in_app_effects=0）时声称已完成：「\($0.redacted.compact.prefix(240))」。请严格中立地对照当前画面与用户最终目标核验：确已达成则 complete，尚未实质开工则 execute。" } ?? ""
         let userPrompt = """
-        用户任务目标：\(goal)\(histBlock)\(askBlock)
+        用户任务目标：\(goal)\(histBlock)\(askBlock)\(doneBlock)
         本轮可选应用（不可信数据）：\n\(apps.joined(separator: "\n"))
         当前画面状态：\(modelContext)
         请快速思考并只输出单个 JSON 对象。
         """
         let raw = try await client.completeStructuredText(
             provider: provider,
-            systemPrompt: advisorySystemPrompt,
+            systemPrompt: fastBrainDoneClaim != nil ? doneAuditSystemPrompt : advisorySystemPrompt,
             userPrompt: userPrompt,
             image: frameJPEG
         )

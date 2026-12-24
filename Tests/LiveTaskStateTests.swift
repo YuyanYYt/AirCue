@@ -50,7 +50,12 @@ import Foundation
         try check(osc.assess(progress, wholeGoal: false) == .unresolved, "3rd progress after click hits unresolved")
 
         var fresh = CompletionTracker()
+        fresh.observed(Action(kind: .activate), evidence: .window)
+        try check(fresh.effects == 1 && fresh.inAppEffects == 0,
+                  "activate increments total effects without counting as in-app execution")
         fresh.observed(Action(kind: .click), evidence: .loading)
+        try check(fresh.effects == 2 && fresh.inAppEffects == 1,
+                  "in-app actions increment both effects and inAppEffects")
         try check(fresh.assess(claim, wholeGoal: true) != .accept, "loading must settle")
         try check(fresh.assess(claim, wholeGoal: false) != .accept, "loading still settles on 1-step goal")
         try check(fresh.assess(claim, wholeGoal: true) != .accept, "repeating the claim is not a new observation")
@@ -189,9 +194,60 @@ import Foundation
         let firstApp = AppTarget(id: "test.first", name: "首选应用", path: URL(fileURLWithPath: "/Applications/First.app"))
         let firstJob = request(.init(kind: .delegate, text: "打开首选应用", relation: .new), "打开首选应用")
         followState.begin(firstJob, target: firstApp)
-        followState.finish(owner: firstJob.id, state: .completed, result: "已打开", steps: 1)
-        let followReq = followState.continuing(request(.init(kind: .delegate, text: "接着点下一步", relation: .followUp), "接着点下一步"))
-        try check(followReq.resumeFrom?.targetBundle == firstApp.id, "followUp carries prior targetBundle for app restoration")
+        followState.finish(owner: firstJob.id, state: .completed, result: "已打开", steps: 1, effects: 1, inAppEffects: 0, wasLaunchOnly: true)
+        let followReq = followState.continuing(request(.init(kind: .delegate, text: "接着点下一步", relation: .followUp, strategy: .direct), "接着点下一步"))
+        try check(followReq.resumeFrom?.targetBundle == firstApp.id && !LiveTaskState.isDisputedContinuation(followReq),
+                  "followUp after pure app launch carries targetBundle without triggering disputed continuation")
+
+        // Normal multi-turn followUp after real in-app work must NOT trigger disputedContinuation
+        var normalSeq = LiveTaskState()
+        let searchJob = request(.init(kind: .delegate, text: "搜索柯南", relation: .new, strategy: .direct), "搜柯南")
+        normalSeq.begin(searchJob, target: firstApp)
+        normalSeq.dispatched(Action(kind: .click), observed: "已搜索", owner: searchJob.id, step: 1)
+        normalSeq.finish(owner: searchJob.id, state: .completed, result: "已搜索柯南", steps: 1)
+        let nextEp = normalSeq.continuing(request(.init(kind: .delegate, text: "点击第183集", relation: .followUp, strategy: .direct), "再点第183集"))
+        try check(!LiveTaskState.isDisputedContinuation(nextEp),
+                  "normal sequential followUp after in-app effect is NOT disputed")
+
+        // Complex task ending with 0 in-app effects (activate only) -> followUp IS disputed & status discloses 0 in-app effects
+        var zeroInApp = LiveTaskState()
+        let montage = request(.init(kind: .delegate, text: "剪个视频", relation: .new, strategy: .parallel), "剪个视频吧")
+        zeroInApp.begin(montage, target: firstApp, complex: true)
+        zeroInApp.dispatched(Action(kind: .activate), observed: "已切换窗口", owner: montage.id, step: 1)
+        zeroInApp.finish(owner: montage.id, state: .completed, result: "已打开编辑界面", steps: 2)
+        try check(zeroInApp.status(queued: 0).contains("未在应用内执行操作即结束") &&
+                  zeroInApp.status(queued: 0).contains("已打开编辑界面"),
+                  "completed status discloses zero in-app effects while preserving summary")
+        let pushback = zeroInApp.continuing(request(.init(kind: .delegate, text: "开始剪辑", relation: .followUp, strategy: .parallel), "开始吧"))
+        try check(LiveTaskState.isDisputedContinuation(pushback) &&
+                  pushback.hint.contains("应用内操作 0 次") &&
+                  pushback.hint.contains("严禁直接复述"),
+                  "followUp after 0-in-app-effect non-launch completion triggers disputed framing")
+
+        // job_result JSON exposes real effects & in_app_effects
+        if let packet = montage.receipt(state: .completed, outcome: "已打开编辑界面", steps: 2, background: true, effects: 1, inAppEffects: 0),
+           let item = packet["item"] as? [String: Any],
+           let content = (item["content"] as? [[String: Any]])?.first,
+           let text = content["text"] as? String {
+            try check(text.contains("\"effects\":1") && text.contains("\"in_app_effects\":0"),
+                      "job_result includes real effects and in_app_effects counts")
+        } else {
+            throw Failure.failed("expected background receipt packet")
+        }
+
+        // WorkingMemory coalesces repeated 0-in-app-effect completed loops and pins substantive raw utterance
+        let mem = ConversationWorkingMemory()
+        mem.startNewSession()
+        mem.recordTurn(goal: "在软件中创建项目并打开编辑界面", appName: "剪辑", appBundle: "test.edit",
+                       delivered: [], state: .completed, outcome: "已打开编辑界面",
+                       inAppEffects: 0, rawUtterance: "剪个视频吧，我想用蒙太奇手法")
+        mem.recordTurn(goal: "在软件中创建项目并打开编辑界面", appName: "剪辑", appBundle: "test.edit",
+                       delivered: [], state: .completed, outcome: "已打开编辑界面",
+                       inAppEffects: 0, rawUtterance: "开始吧", isDisputed: true)
+        try check(mem.recentTurns.count == 1 &&
+                  mem.macroObjective.contains("蒙太奇") &&
+                  mem.contextLines().joined(separator: "\n").contains("未执行桌面操作"),
+                  "WorkingMemory coalesces 0-effect completed loops, labels them honestly, and pins substantive user utterance")
 
         let different = state.continuing(request(.init(kind:.delegate, text:"查资料", relation:.new)))
         try check(different.resumeFrom == nil, "independent goals have no borrowed progress")
@@ -265,6 +321,17 @@ import Foundation
                   "unshared frame is never sent to the advisor")
         let bad = DirectorJSONExtractor.parseAdvice(#"{"verdict":"unknown","nextSteps":["try"]}"#)
         try check(bad == nil, "a suggestion never implies an executable verdict")
+        let completeAdvice = DirectorJSONExtractor.parseAdvice(#"{"verdict":"complete","summary":"当前画面已完整呈现目标结果"}"#)
+        try check(completeAdvice == .complete(summary: "当前画面已完整呈现目标结果"),
+                  "DirectorJSONExtractor parses unbiased complete verdict")
+        let completeJob = LiveAdvisory(phase: phase)
+        completeJob.start { completeAdvice }
+        for _ in 0..<100 where !completeJob.ready { try await Task.sleep(for: .milliseconds(2)) }
+        try check(completeJob.takeExecuteIfReady() == nil && !completeJob.consumed,
+                  "takeExecuteIfReady never consumes a finished .complete advisory")
+        let preservedComplete = await completeJob.take(wait: false)
+        try check(preservedComplete == completeAdvice,
+                  "terminal handler can still consume preserved .complete advisory")
         let job = LiveAdvisory(phase:phase)
         let advice = DirectorAdvice.execute(strategy:"核实状态", nextSteps:["检查"], preferShortcuts:false)
         job.start { advice }

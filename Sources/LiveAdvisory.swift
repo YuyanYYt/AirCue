@@ -79,6 +79,15 @@ struct AdvisoryPhase {
         }
     }
 
+    /// Non-blocking pickup reserved strictly for actionable `.execute` guidance so
+    /// a finished `.complete` or `.ask` verdict stays intact for its terminal handler.
+    func takeExecuteIfReady() -> DirectorAdvice? {
+        guard !Task.isCancelled, ready, !consumed, waiter == nil,
+              case .execute = value else { return nil }
+        consumed = true
+        return value
+    }
+
     /// On a stall, pick up only advice already available. Wait only when the
     /// executor has no next action and otherwise would stop to ask the user.
     func take(wait: Bool) async -> DirectorAdvice? {

@@ -71,15 +71,31 @@ struct Trace: Identifiable, Equatable {
 
 struct LocalFiles {
     let dir: URL
+    private let usesDefaultDirectory: Bool
     init(directory: URL?=nil) throws {
         let fm=FileManager.default
+        usesDefaultDirectory = (directory == nil)
         dir=directory ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AirCue",isDirectory:true)
         try fm.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:dir.path)
     }
     var settingsURL: URL { dir.appendingPathComponent("preferences.json") }
+    private static func isSymlink(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
     func read() throws -> Preferences {
-        guard FileManager.default.fileExists(atPath:settingsURL.path) else { return Preferences() }
+        if usesDefaultDirectory,
+           !FileManager.default.fileExists(atPath:settingsURL.path),
+           !Self.isSymlink(settingsURL),
+           let seed = Bundle.main.url(forResource: "SeedPreferences", withExtension: "json"),
+           !Self.isSymlink(seed),
+           let data = try? Data(contentsOf: seed),
+           let seeded = try? JSONDecoder().decode(Preferences.self, from: data).validated() {
+            try? save(seeded)
+            return seeded
+        }
+        guard !Self.isSymlink(settingsURL), FileManager.default.fileExists(atPath:settingsURL.path) else { return Preferences() }
         return try JSONDecoder().decode(Preferences.self,from:Data(contentsOf:settingsURL)).validated()
     }
     func save(_ prefs:Preferences) throws {

@@ -787,15 +787,18 @@ final class SkydiveRealtimeCoordinator {
         liveReceipts.flushJobSummaries(ifIdle: idle, turn: liveRouter.epoch, via: peer.sendEvent)
     }
 
-    func complete(_ request: LiveRequest, state: RunState, outcome: String, steps: Int) {
+    func complete(_ request: LiveRequest, state: RunState, outcome: String, steps: Int,
+                  effects: Int? = nil, inAppEffects: Int? = nil) {
         guard let peer, isConnected, route?.live == true else { return }
         defer { flushJobSummariesIfIdle() }
         guard let latest = awaitingReceipt[request.id] else {
-            liveReceipts.stageResult(request, state: state, outcome: outcome, steps: steps)
+            liveReceipts.stageResult(request, state: state, outcome: outcome, steps: steps,
+                                     effects: effects, inAppEffects: inAppEffects)
             return
         }
         guard latest.sameCall(as: request),
-              let item = latest.receipt(state: state, outcome: outcome, steps: steps) else { return }
+              let item = latest.receipt(state: state, outcome: outcome, steps: steps,
+                                        effects: effects, inAppEffects: inAppEffects) else { return }
         awaitingReceipt[request.id] = nil
         do {
             // Append context only. No response.create, extra inference or

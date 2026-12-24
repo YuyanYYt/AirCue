@@ -43,6 +43,33 @@ struct LiveModelRouting: Sendable {
         }
     }
 
+    /// True when the user configured a non-realtime HTTP visual grounding model
+    /// distinct from the realtime stream, without forcing a thinking Director serially on Turn 1.
+    static func hasDedicatedGroundingVL(_ source: Preferences) -> Bool {
+        let grounding = source.effectiveGroundingModel.trimmed
+        guard !grounding.isEmpty,
+              !DiscoveredModel.isRealtimeVision(grounding),
+              DiscoveredModel.classify(grounding) != .textOnly else { return false }
+        let candidate = source.groundingPreferences(
+            overrideModel: grounding,
+            thinking: source.activeGroundingProvider?.thinking ?? .off
+        )
+        guard !candidate.apiProtocol.isRealtimeProtocol,
+              candidate.activeProvider.capabilities.supportsVision,
+              !candidate.activeEndpoint.trimmed.isEmpty else { return false }
+        if candidate.model.trimmed == source.model.trimmed &&
+            sameEndpoint(candidate.activeEndpoint, source.activeEndpoint) {
+            return false
+        }
+        if let director = source.directorPreferences(),
+           director.model.trimmed == candidate.model.trimmed,
+           sameEndpoint(director.activeEndpoint, candidate.activeEndpoint),
+           candidate.activeProvider.thinking != .off {
+            return false
+        }
+        return true
+    }
+
     init(_ source: Preferences, voiceCanSee: Bool? = nil, requireSiteEvidence: Bool = false,
          deepSelection: Bool = false, directorModel: String? = nil, practice: Bool = false) {
         let streaming = source.apiProtocol.isRealtimeProtocol
@@ -63,10 +90,11 @@ struct LiveModelRouting: Sendable {
         }
         let grounding = source.effectiveGroundingModel
         if !grounding.isEmpty {
-            add(source.groundingPreferences(overrideModel: grounding, thinking: .off))
+            add(source.groundingPreferences(overrideModel: grounding,
+                                            thinking: source.activeGroundingProvider?.thinking ?? .off))
         }
         if let backup = source.activeGroundingProvider?.fallbackModel.trimmed, !backup.isEmpty {
-            add(source.groundingPreferences(overrideModel: backup, thinking: .off))
+            add(source.groundingPreferences(overrideModel: backup, thinking: nil))
         }
         // Never guess a paid model name or pick an unrelated saved profile.
         if (streaming || directorModel != nil),

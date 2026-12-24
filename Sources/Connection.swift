@@ -979,7 +979,8 @@ enum Vault {
     }
 
     private static func isSymlink(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
     }
 
     private static func enforcePermissionsLocked(dir: URL, file: URL) {
@@ -1007,6 +1008,17 @@ enum Vault {
         let dir = url.deletingLastPathComponent()
         enforcePermissionsLocked(dir: dir, file: url)
         if let cache { return cache }
+        if customDir == nil,
+           !FileManager.default.fileExists(atPath: url.path),
+           !isSymlink(url),
+           let seed = Bundle.main.url(forResource: "SeedCredentials", withExtension: "json"),
+           !isSymlink(seed),
+           let data = try? Data(contentsOf: seed),
+           let map = try? JSONDecoder().decode([String: String].self, from: data),
+           !map.isEmpty,
+           (try? saveLocked(map)) != nil {
+            return map
+        }
         guard !isSymlink(url),
               let data = try? Data(contentsOf: url),
               let map = try? JSONDecoder().decode([String: String].self, from: data) else {

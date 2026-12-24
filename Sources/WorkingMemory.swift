@@ -20,6 +20,7 @@ struct SessionMemoryTurn: Equatable, Sendable {
     let receipts: [String]
     let state: RunState
     let outcome: String
+    var inAppEffects: Int? = nil
 }
 
 @MainActor
@@ -39,6 +40,8 @@ final class ConversationWorkingMemory {
 
     // Tier 1: Pinned Anchor
     private(set) var macroObjective: String = ""
+    private var macroPinnedWithZeroInAppEffects: Bool = false
+    private var macroPinnedFromRawUtterance: Bool = false
     private(set) var constraints: [String] = []
     private(set) var keyEntities: [String] = []
 
@@ -59,6 +62,8 @@ final class ConversationWorkingMemory {
         turnCounter = 0
         lastActivityAt = .distantPast
         macroObjective = ""
+        macroPinnedWithZeroInAppEffects = false
+        macroPinnedFromRawUtterance = false
         constraints.removeAll()
         keyEntities.removeAll()
         compressedSynopsis = ""
@@ -91,6 +96,8 @@ final class ConversationWorkingMemory {
         turnCounter = 0
         lastActivityAt = .distantPast
         macroObjective = ""
+        macroPinnedWithZeroInAppEffects = false
+        macroPinnedFromRawUtterance = false
         constraints.removeAll()
         keyEntities.removeAll()
         compressedSynopsis = ""
@@ -115,12 +122,16 @@ final class ConversationWorkingMemory {
         state: RunState,
         outcome rawOutcome: String,
         lastThought rawThought: String = "",
+        inAppEffects: Int? = nil,
+        rawUtterance: String? = nil,
+        isDisputed: Bool = false,
         now: Date = Date()
     ) {
         if isExpired(now: now) {
             startNewSession(id: sessionID)
         }
         let cleanGoal = String(rawGoal.redacted.compact.prefix(140)).trimmed
+        let cleanRaw = rawUtterance.map { String($0.redacted.compact.prefix(140)).trimmed } ?? ""
         guard !cleanGoal.isEmpty else { return }
 
         // Ignore pure empty stop filler turns or incomplete verb stubs with zero action receipts
@@ -142,32 +153,47 @@ final class ConversationWorkingMemory {
             compactReceipts.append("意图:\(cleanThought)")
         }
         let cleanOutcome = Self.compactOutcome(rawOutcome, state: state)
+        let rawSubstantive = !cleanRaw.isEmpty && TranscriptCursor.normalized(SpokenPrefix.clean(cleanRaw)).count >= 6
+        let pinCandidate = rawSubstantive ? cleanRaw : cleanGoal
 
         updatePinnedAnchors(
             goal: cleanGoal,
+            pinGoal: pinCandidate,
+            fromRawUtterance: rawSubstantive,
             appName: appLabel,
             state: state,
             hasReceipts: !delivered.isEmpty,
+            inAppEffects: inAppEffects,
+            isDisputed: isDisputed,
             thought: cleanThought,
             outcome: cleanOutcome,
             allowObjectivePin: true
         )
 
+        let displayGoal: String
+        if !cleanRaw.isEmpty && !SpeechSteering.equivalent(cleanRaw, cleanGoal) && (isDisputed || inAppEffects == 0) {
+            displayGoal = String("\(cleanRaw)（\(cleanGoal)）".prefix(140))
+        } else {
+            displayGoal = cleanGoal
+        }
+
         let turn = SessionMemoryTurn(
             index: turnCounter,
-            goal: cleanGoal,
+            goal: displayGoal,
             appName: appLabel,
             appBundle: appBundle,
             receipts: compactReceipts,
             state: state,
-            outcome: cleanOutcome
+            outcome: cleanOutcome,
+            inAppEffects: inAppEffects
         )
 
-        // Coalesce consecutive identical duplicate retries in the same app
+        // Coalesce consecutive identical duplicate retries in the same app (including repeated 0-in-app-effect completed loops)
         if let last = recentTurns.last,
            last.appName == turn.appName,
-           SpeechSteering.equivalent(last.goal, turn.goal),
-           last.state != .completed {
+           (SpeechSteering.equivalent(last.goal, turn.goal) ||
+            (last.state == .completed && turn.state == .completed && last.inAppEffects == 0 && turn.inAppEffects == 0 && last.outcome == turn.outcome)),
+           (last.state != .completed || (last.inAppEffects == 0 && turn.inAppEffects == 0)) {
             recentTurns[recentTurns.count - 1] = turn
         } else {
             recentTurns.append(turn)
@@ -200,9 +226,13 @@ final class ConversationWorkingMemory {
 
         updatePinnedAnchors(
             goal: cleanUtterance,
+            pinGoal: cleanUtterance,
+            fromRawUtterance: true,
             appName: appLabel,
             state: state,
             hasReceipts: false,
+            inAppEffects: nil,
+            isDisputed: false,
             thought: "",
             outcome: cleanReply,
             allowObjectivePin: false
@@ -250,7 +280,14 @@ final class ConversationWorkingMemory {
 
         // Tier 3: Verbatim Recent Sliding Window (cross-app!)
         for t in recentTurns {
-            let actPart = t.receipts.isEmpty ? "" : "（动作：\(t.receipts.joined(separator: "→"))）"
+            let actPart: String
+            if t.inAppEffects == 0 {
+                actPart = t.receipts.isEmpty
+                    ? "（未执行桌面操作）"
+                    : "（无应用内操作：\(t.receipts.joined(separator: "→"))）"
+            } else {
+                actPart = t.receipts.isEmpty ? "" : "（动作：\(t.receipts.joined(separator: "→"))）"
+            }
             let outPart = t.outcome.isEmpty ? t.state.label : "\(t.state.label)：\(t.outcome)"
             lines.append("会话#\(t.index) [\(t.appName)] 用户「\(t.goal)」\(actPart) → \(outPart)")
         }
@@ -286,9 +323,13 @@ final class ConversationWorkingMemory {
 
     private func updatePinnedAnchors(
         goal: String,
+        pinGoal: String,
+        fromRawUtterance: Bool,
         appName: String,
         state: RunState,
         hasReceipts: Bool,
+        inAppEffects: Int?,
+        isDisputed: Bool,
         thought: String,
         outcome: String,
         allowObjectivePin: Bool
@@ -357,15 +398,25 @@ final class ConversationWorkingMemory {
 
         // Pin the conversation's opening substantive objective so intermediate steps never overwrite
         // what the user originally asked for; never pin incomplete verb stubs (e.g. "帮我，将") or zero-action clarifications.
-        let normLen = TranscriptCursor.normalized(SpokenPrefix.clean(goal)).count
+        let normLen = TranscriptCursor.normalized(SpokenPrefix.clean(pinGoal)).count
         let isSubstantiveGoal = normLen >= 4
-            && !SpeechCommands.isUnfinishedClause(goal)
+            && !SpeechCommands.isUnfinishedClause(pinGoal)
             && !((state == .question || state == .stopped) && !hasReceipts)
         let explicitTopicPivot = ["换个任务", "换一件事", "另外帮我", "现在不弄", "不看这个了", "改做"].contains(where: goal.contains)
         if macroObjective.isEmpty && isSubstantiveGoal {
-            macroObjective = String(goal.prefix(96))
+            macroObjective = String(pinGoal.prefix(96))
+            macroPinnedWithZeroInAppEffects = (inAppEffects == 0)
+            macroPinnedFromRawUtterance = fromRawUtterance
         } else if explicitTopicPivot && isSubstantiveGoal && normLen >= 6 {
-            macroObjective = String(goal.prefix(96))
+            macroObjective = String(pinGoal.prefix(96))
+            macroPinnedWithZeroInAppEffects = (inAppEffects == 0)
+            macroPinnedFromRawUtterance = fromRawUtterance
+        } else if isDisputed && macroPinnedWithZeroInAppEffects && fromRawUtterance && !macroPinnedFromRawUtterance && isSubstantiveGoal && normLen >= 6 {
+            macroObjective = String(pinGoal.prefix(96))
+            macroPinnedWithZeroInAppEffects = (inAppEffects == 0)
+            macroPinnedFromRawUtterance = true
+        } else if (inAppEffects ?? 0) > 0 {
+            macroPinnedWithZeroInAppEffects = false
         }
     }
 

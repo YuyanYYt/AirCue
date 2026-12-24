@@ -86,6 +86,25 @@ import Foundation
         }
         only.providers[0].apiProtocol = .responses
         try check(LiveModelRouting(only).reason == .http && !LiveModelRouting.canWarm(only), "pure HTTP remains unchanged")
+        try check(LiveModelRouting.hasDedicatedGroundingVL(profile),
+                  "same-endpoint HTTP grounding tier counts as dedicated grounding VL")
+        var noGrounding = profile
+        noGrounding.providers[0].groundingProviderID = nil
+        noGrounding.providers[0].fallbackModel = ""
+        try check(!LiveModelRouting.hasDedicatedGroundingVL(noGrounding),
+                  "realtime-only profile has no dedicated grounding VL")
+        var slowDirectorOnly = profile
+        slowDirectorOnly.providers[1].thinking = .high
+        slowDirectorOnly.providers[1].fallbackModel = ""
+        slowDirectorOnly.directorProviderID = "detail"
+        slowDirectorOnly.directorModel = "locator"
+        try check(!LiveModelRouting.hasDedicatedGroundingVL(slowDirectorOnly),
+                  "thinking director alone does not qualify as fast Turn-1 grounding VL")
+        var thinkingBackup = profile
+        thinkingBackup.providers[1].thinking = .medium
+        let thinkingRoute = LiveModelRouting(thinkingBackup, voiceCanSee: true)
+        try check(thinkingRoute.stages.count == 3 && thinkingRoute.stages[2].activeProvider.thinking == .medium,
+                  "backup escalation tier respects grounding preset thinking config")
         try check(!LiveModelRouting.transportInterrupted(URLError(.cancelled)) &&
                   !LiveModelRouting.transportInterrupted(URLError(.serverCertificateUntrusted)) &&
                   LiveModelRouting.transportInterrupted(URLError(.networkConnectionLost)), "only transport interruptions can retry")
