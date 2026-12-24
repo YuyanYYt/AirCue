@@ -161,6 +161,8 @@ import Carbon
     private let resolve: () -> Result<Surface, SurfaceIssue>
     private let receivesPoint: (Surface, CGPoint) -> Bool
     private let focusClear: FocusCheck
+    enum Mode { case webrtc, prefetchOnly }
+    private var mode: Mode = .webrtc
     private var revision: UInt64 = 0
     private var evidence: Evidence?
     private var evidenceExpiry: Task<Void, Never>?
@@ -225,6 +227,16 @@ import Carbon
     func start(prefs: Preferences) {
         stop()
         guard prefs.usesWebRTCVoiceSession, prefs.allowsWebRTCScreen else { return }
+        mode = .webrtc
+        settings = DesktopCapture.visualSettings(prefs)
+    }
+
+    /// Starts transport-agnostic read-only frame prefetching for WS/HTTP ASR sessions.
+    /// Captures and pre-encodes lazy JPEG in background during speech/silence without
+    /// requiring a WebRTC video track (`onFrame`).
+    func startPrefetch(prefs: Preferences) {
+        stop()
+        mode = .prefetchOnly
         settings = DesktopCapture.visualSettings(prefs)
     }
 
@@ -306,16 +318,17 @@ import Carbon
             nextCapture = start + .milliseconds(180)
             beginSampling()
             defer { endSampling() }
+            let isPrefetchOnly = mode == .prefetchOnly
             let result: (Observation, CGImage)
             do {
-                result = try await Self.prepare(capture, event.surface, settings.limit, settings.quality, focusClear)
+                result = try await Self.prepare(capture, event.surface, settings.limit, settings.quality, focusClear, buildPreview: !isPrefetchOnly)
             } catch {
                 guard !Task.isCancelled else { return }
                 guard requestRevision == revision else { continue }
                 discardEvidence()
                 previous = nil
                 let issue = error as? SurfaceIssue ?? .capture
-                onMetric?("live.frame", anchor, "\(reason) · \(issue.rawValue)")
+                onMetric?(isPrefetchOnly ? "prefetch.frame" : "live.frame", anchor, "\(reason) · \(issue.rawValue)")
                 continue
             }
             guard !Task.isCancelled else { return }
@@ -326,11 +339,12 @@ import Carbon
                   (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else {
                 discardEvidence()
                 previous = nil
-                onMetric?("live.frame", anchor, "\(reason) · 窗口已改变或画面已过期")
+                onMetric?(isPrefetchOnly ? "prefetch.frame" : "live.frame", anchor, "\(reason) · 窗口已改变或画面已过期")
                 continue
             }
             if event.reason != .result {
-                let until = start + .milliseconds(300)
+                let cacheMs = isPrefetchOnly ? 650 : 300
+                let until = start + .milliseconds(cacheMs)
                 if until > .now {
                     cached = (event.surface, frame, until)
                     expiry = Task { [weak self] in
@@ -338,6 +352,18 @@ import Carbon
                         if !Task.isCancelled { self?.cached = nil }
                     }
                 }
+            }
+            if isPrefetchOnly {
+                openingSurface = nil
+                previous = (event.surface, frame.picture.sample)
+                // Warm lazy JPEG encoding off the MainActor so the model request pays 0ms JPEG cost.
+                Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                if event.includesSpeechStart {
+                    keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
+                                  supplement: nil, scan: ClickAlignment(frame: frame), expires: start + .seconds(5)))
+                }
+                onMetric?("prefetch.frame", anchor, "\(reason) · \(frame.picture.image.width)×\(frame.picture.image.height)")
+                continue
             }
             // Always submit a fresh first frame for a new utterance. A prior
             // turn's preview cannot authorize an identical-looking new one.
@@ -420,11 +446,24 @@ import Carbon
                         supplement: nil, scan: ClickAlignment(frame:frame), expires: .now + .seconds(5))
     }
 
-    func takeFreshFrame(for pid: pid_t) -> Observation? {
+    /// Non-consuming peek for reading dynamic AX hotwords without discarding the prefetched frame.
+    func peekFreshFrame(for pid: pid_t, maxAge: TimeInterval = 0.65) -> Observation? {
         guard let cached else { return nil }
+        guard (pid == 0 || pid == cached.surface.pid), currentSurface() == cached.surface, .now < cached.until,
+              !cached.frame.ax.secure, !IsSecureEventInputEnabled(),
+              (0...maxAge).contains(-cached.frame.captured.timeIntervalSinceNow) else { return nil }
+        return cached.frame
+    }
+
+    func takeFreshFrame(for pid: pid_t, maxAge: TimeInterval = 0.3) -> Observation? {
+        guard let cached else { return nil }
+        guard (pid == 0 || pid == cached.surface.pid), currentSurface() == cached.surface, .now < cached.until,
+              !cached.frame.ax.secure, !IsSecureEventInputEnabled(),
+              (0...maxAge).contains(-cached.frame.captured.timeIntervalSinceNow) else {
+            discardCache()
+            return nil
+        }
         discardCache()
-        guard pid == cached.surface.pid, currentSurface() == cached.surface, .now < cached.until,
-              (0...0.3).contains(-cached.frame.captured.timeIntervalSinceNow) else { return nil }
         return cached.frame
     }
 
@@ -500,7 +539,7 @@ import Carbon
     }
 
     private nonisolated static func prepare(_ capture: Capture, _ surface: Surface, _ limit: Int, _ quality: Double,
-                                            _ focusClear: FocusCheck)
+                                            _ focusClear: FocusCheck, buildPreview: Bool = true)
         async throws -> (Observation, CGImage) {
         try Task.checkCancellation()
         let frame = try await capture(surface.pid, limit, quality)
@@ -511,14 +550,20 @@ import Carbon
         guard frame.hasStructure else { throw SurfaceIssue.blank }
         guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { throw SurfaceIssue.expired }
         let image = frame.picture.image
-        let size = DesktopCapture.dimensions(CGRect(x: 0, y: 0, width: image.width, height: image.height),
-                                             limit: min(1280, max(image.width, image.height)))
-        guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw SurfaceIssue.encode }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
-        guard let preview = context.makeImage() else { throw SurfaceIssue.encode }
+        let preview: CGImage
+        if buildPreview {
+            let size = DesktopCapture.dimensions(CGRect(x: 0, y: 0, width: image.width, height: image.height),
+                                                 limit: min(1280, max(image.width, image.height)))
+            guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw SurfaceIssue.encode }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
+            guard let scaled = context.makeImage() else { throw SurfaceIssue.encode }
+            preview = scaled
+        } else {
+            preview = image
+        }
         guard await focusClear(surface.pid) else { throw SurfaceIssue.focus }
         try Task.checkCancellation()
         return (frame, preview)

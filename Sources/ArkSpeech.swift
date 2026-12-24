@@ -16,6 +16,8 @@ struct SpeechPacket: Sendable {
     // Some streaming providers expose an estimated begin_time instead of
     // a stable sentence number. Only estimated times may drift on revision.
     var sentenceIDIsTimestamp=false
+    // Optional server-side VAD activity transition (e.g. OpenAI/DashScope Realtime WS).
+    var speechActivity: Bool? = nil
 }
 
 /// The Plan speech host has a different protocol and a separate, fixed origin.
@@ -96,7 +98,7 @@ final class ArkSpeech: @unchecked Sendable {
         let meta:[String:Any]=["user":["uid":"AirCue"],
             "audio":["format":"pcm","codec":"raw","rate":16000,"bits":16,"channel":1],
             "request":["model_name":Self.modelName,"enable_itn":true,"enable_punc":true,"show_utterances":true,
-                       "enable_nonstream":true,"end_window_size":520,"result_type":"full"]]
+                       "enable_nonstream":true,"end_window_size":320,"result_type":"full"]]
         socket.resume()
         try await socket.send(.data(Self.packet(0x10,data:try JSONSerialization.data(withJSONObject:meta))))
     }

@@ -28,6 +28,12 @@ fn left() -> String {
 fn duration() -> u16 {
     300
 }
+fn stroke_duration() -> u16 {
+    450
+}
+fn default_true() -> bool {
+    true
+}
 fn wait_ms() -> u16 {
     400
 }
@@ -87,6 +93,17 @@ pub(crate) enum Action {
         #[serde(default = "duration")]
         duration_ms: u16,
     },
+    Stroke {
+        points: Vec<Point>,
+        #[serde(default = "stroke_duration")]
+        duration_ms: u16,
+        #[serde(default = "left")]
+        button: String,
+        #[serde(default = "default_true")]
+        smooth: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_end_ms: Option<u16>,
+    },
     Scroll {
         x: u16,
         y: u16,
@@ -125,7 +142,15 @@ pub(crate) enum Action {
         #[serde(default = "wait_ms")]
         ms: u16,
     },
+    Shell {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_s: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
     Done {
+        #[serde(default)]
         summary: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completion: Option<String>,
@@ -162,6 +187,17 @@ pub(crate) fn clean(s: &str, max: usize) -> bool {
         && !s
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+pub(crate) fn clean_shell(s: &str, max: usize) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= max
+        && !s.chars().any(|c| c == '\u{0}' || is_bidi_control(c))
 }
 fn contains_any(s: &str, words: &[&str]) -> bool {
     words.iter().any(|w| s.contains(w))
@@ -461,6 +497,25 @@ impl Action {
                 to,
                 duration_ms,
             } => from.valid() && to.valid() && *duration_ms <= 5000,
+            Stroke {
+                points,
+                duration_ms,
+                button,
+                smooth: _,
+                hold_end_ms,
+            } => {
+                *button = button.trim().to_ascii_lowercase();
+                let arc_len: u32 = points
+                    .windows(2)
+                    .map(|w| w[0].x.abs_diff(w[1].x) as u32 + w[0].y.abs_diff(w[1].y) as u32)
+                    .sum();
+                (2..=64).contains(&points.len())
+                    && points.iter().all(Point::valid)
+                    && (60..=8000).contains(duration_ms)
+                    && matches!(button.as_str(), "left" | "right" | "middle")
+                    && arc_len > 0
+                    && hold_end_ms.is_none_or(|ms| ms <= 1000)
+            }
             Scroll { x, y, dx, dy } => {
                 *x <= 1000
                     && *y <= 1000
@@ -501,14 +556,34 @@ impl Action {
                     })
             }
             Wait { ms } => *ms <= 10000,
+            Shell {
+                command,
+                timeout_s,
+                cwd,
+            } => {
+                clean_shell(command, 8192)
+                    && timeout_s.is_none_or(|s| (1..=120).contains(&s))
+                    && cwd
+                        .as_deref()
+                        .is_none_or(|dir| clean(dir, 1024) && !dir.contains(".."))
+            }
             Done { summary, completion, evidence, remaining } => {
                 for s in [evidence.as_mut(), remaining.as_mut()].into_iter().flatten() {
                     if s.trim().is_empty() {
                         *s = String::new();
                     }
                 }
-                clean(summary, 4096) && !secret(summary)
-                    && matches!(completion.as_deref(), None | Some("verified" | "progress" | "replan" | "unverified"))
+                let is_ambient = completion.as_deref() == Some("ambient_ignored");
+                let summary_ok = if is_ambient {
+                    summary.trim().is_empty() || (clean(summary, 500) && !secret(summary))
+                } else {
+                    clean(summary, 4096) && !secret(summary)
+                };
+                summary_ok
+                    && matches!(
+                        completion.as_deref(),
+                        None | Some("verified" | "progress" | "replan" | "unverified" | "ambient_ignored")
+                    )
                     && [evidence.as_deref(), remaining.as_deref()].into_iter().flatten()
                         .all(|s| s.is_empty() || (clean(s, 600) && !secret(s)))
             }
@@ -671,6 +746,401 @@ fn is_dangerous_shell(text: &str) -> bool {
     )
 }
 
+fn is_catastrophic_rm_target(raw_target: &str) -> bool {
+    let mut t = raw_target.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    // Collapse consecutive slashes
+    let mut collapsed = String::with_capacity(t.len());
+    let mut prev_slash = false;
+    for c in t.chars() {
+        if c == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(c);
+            prev_slash = false;
+        }
+    }
+    t = collapsed;
+
+    // Home-relative targets: ~, ~/, ~/*, ~/., ~/Library, ~user, $HOME, ${HOME}, $HOME/*, etc.
+    if t.starts_with('~') && !t.contains('/') {
+        return true; // `~` or `~username`
+    }
+    for home_prefix in ["~", "$home", "${home}"] {
+        if t == home_prefix {
+            return true;
+        }
+        if let Some(rest) = t.strip_prefix(&format!("{home_prefix}/")) {
+            let trimmed = rest.trim_end_matches('/');
+            if trimmed.is_empty() || trimmed == "*" || trimmed == "." {
+                return true;
+            }
+            let mut stack: Vec<&str> = Vec::new();
+            for part in trimmed.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        stack.pop();
+                    }
+                    other => stack.push(other),
+                }
+            }
+            if stack.is_empty()
+                || (stack.len() == 1 && (stack[0] == "*" || stack[0] == "library"))
+            {
+                return true;
+            }
+            return false;
+        }
+    }
+    if let Some(rest) = t.strip_prefix('~') {
+        if let Some((_, after_slash)) = rest.split_once('/') {
+            let trimmed = after_slash.trim_end_matches('/');
+            if trimmed.is_empty() || trimmed == "*" || trimmed == "." {
+                return true;
+            }
+        }
+    }
+
+    if !t.starts_with('/') {
+        // Block bare relative wipe patterns: `.`, `./`, `*`, `./*`, `..`, `../*`, or leading `..`
+        let trimmed = t.trim_end_matches('/');
+        if matches!(trimmed, "." | "*" | "./*" | ".." | "../*") {
+            return true;
+        }
+        let mut stack: Vec<&str> = Vec::new();
+        for part in trimmed.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if stack.is_empty() {
+                        return true;
+                    }
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        return stack.is_empty() || (stack.len() == 1 && stack[0] == "*");
+    }
+
+    // Resolve `.` and `..` segments on absolute paths
+    let mut parts: Vec<&str> = Vec::new();
+    for part in t.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    // Strip trailing wildcard `*` so `/*`, `/System/*`, `/Users/alice/*`, `/Volumes/Disk/*` match their parent
+    if parts.last().copied() == Some("*") {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return true; // `/` or `/*`
+    }
+    match parts[0] {
+        "system" => true,
+        "applications" | "library" | "etc" | "private" | "usr" | "bin" | "sbin" | "var" => {
+            parts.len() == 1
+        }
+        "volumes" => parts.len() <= 2, // `/Volumes`, `/Volumes/*`, `/Volumes/<Disk>`, `/Volumes/<Disk>/*`
+        "users" => {
+            parts.len() <= 2 || (parts.len() == 3 && parts[2] == "library")
+        }
+        _ => false,
+    }
+}
+
+fn is_catastrophic_chmod_root(raw_target: &str) -> bool {
+    let t = raw_target.trim();
+    if !t.starts_with('/') {
+        return false;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in t.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.last().copied() == Some("*") {
+        parts.pop();
+    }
+    parts.is_empty()
+}
+
+fn strip_shell_quotes_and_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if !matches!(c, '"' | '\'' | '\\') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn split_shell_segments(s: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        let is_delim = match c {
+            ';' | '|' | '&' | '\n' | '\r' | '`' => true,
+            '(' => !prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_'),
+            ')' => true,
+            _ => false,
+        };
+        if is_delim {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                segments.push(trimmed.to_owned());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+        prev = Some(c);
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_owned());
+    }
+    segments
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !lhs.is_empty()
+        && lhs
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && lhs
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+fn is_catastrophic_shell(cmd: &str) -> Option<&'static str> {
+    is_catastrophic_shell_with_cwd(cmd, None)
+}
+
+fn is_catastrophic_shell_with_cwd(cmd: &str, cwd: Option<&str>) -> Option<&'static str> {
+    let sanitized: String = cmd.chars().filter(|c| !is_evasion_char(*c)).collect();
+    let no_ws: String = sanitized.chars().filter(|c| !c.is_whitespace()).collect();
+    if no_ws.contains(":(){") {
+        return Some("已拦截高危 Fork 炸弹命令。");
+    }
+
+    let unquoted = strip_shell_quotes_and_escapes(&sanitized);
+    let collapsed = unquoted
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    // 3. AirCue credentials and local keychain / private key isolation
+    if contains_any(
+        &collapsed,
+        &[
+            "application support/aircue",
+            "credentials.json",
+            "seedcredentials",
+            ".env.aircue-signing",
+            "library/keychains",
+            "security find-generic-password",
+            "security find-internet-password",
+            "security dump-keychain",
+            "security export",
+            "security find-key",
+            "security delete-keychain",
+            ".ssh/id_",
+            ".aws/credentials",
+        ],
+    ) || (collapsed.contains("aircue") && collapsed.contains("cred"))
+    {
+        return Some("已拦截访问凭据、密钥或钥匙串的高危命令。");
+    }
+
+    for seg in split_shell_segments(&unquoted) {
+        let raw_tokens: Vec<String> = seg
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let mut idx = 0;
+        while idx < raw_tokens.len() {
+            let tok = raw_tokens[idx].as_str();
+            if is_env_assignment(tok) {
+                idx += 1;
+                continue;
+            }
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            if matches!(
+                base,
+                "sudo" | "env" | "command" | "builtin" | "exec" | "nohup" | "time" | "nice"
+                    | "xargs" | "sh" | "bash" | "zsh" | "eval"
+            ) {
+                idx += 1;
+                while idx < raw_tokens.len()
+                    && raw_tokens[idx].starts_with('-')
+                    && raw_tokens[idx] != "-"
+                {
+                    let flag = raw_tokens[idx].as_str();
+                    idx += 1;
+                    if flag == "--" {
+                        break;
+                    }
+                    // Skip single option argument for flags like `sudo -u root` / `nice -n 5` / `env -C dir`
+                    if matches!(base, "sudo" | "nice" | "env")
+                        && matches!(flag, "-u" | "-g" | "-n" | "-c")
+                        && idx < raw_tokens.len()
+                    {
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        if idx >= raw_tokens.len() {
+            continue;
+        }
+        let tokens = &raw_tokens[idx..];
+        let cmd_name = tokens[0].rsplit('/').next().unwrap_or(tokens[0].as_str());
+        let args = &tokens[1..];
+
+        // 1. Recursive rm on root / home / system / external volumes / top-level user directories
+        if cmd_name == "rm" {
+            let mut has_recursive = false;
+            let mut after_double_dash = false;
+            let mut targets: Vec<&str> = Vec::new();
+            for arg in args {
+                if !after_double_dash && arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && arg.starts_with("--") {
+                    if arg == "--recursive" {
+                        has_recursive = true;
+                    }
+                } else if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+                    if arg[1..].chars().any(|c| c == 'r') {
+                        has_recursive = true;
+                    }
+                } else {
+                    targets.push(arg.as_str());
+                }
+            }
+            if has_recursive
+                && targets.iter().any(|t| {
+                    if is_catastrophic_rm_target(t) {
+                        return true;
+                    }
+                    if !t.starts_with('/') && !t.starts_with('~') && !t.starts_with('$') {
+                        if let Some(base_dir) = cwd {
+                            let joined = format!("{}/{}", base_dir.trim_end_matches('/'), t);
+                            return is_catastrophic_rm_target(&joined);
+                        }
+                    }
+                    false
+                })
+            {
+                return Some("已拦截针对系统目录、根目录、外置卷或家目录的递归删除命令。");
+            }
+        }
+
+        // 2. Disk formatting / partition wipe / raw device write / power control / root chmod 777
+        if cmd_name == "mkfs"
+            || cmd_name.starts_with("mkfs.")
+            || cmd_name.starts_with("newfs_")
+        {
+            return Some("已拦截磁盘格式化命令。");
+        }
+        if cmd_name == "diskutil" {
+            let mut saw_apfs = false;
+            for arg in args {
+                if arg.starts_with("erase") || arg == "partitiondisk" {
+                    return Some("已拦截高危磁盘抹掉或分区命令。");
+                }
+                if saw_apfs && arg.starts_with("delete") {
+                    return Some("已拦截高危 APFS 卷删除命令。");
+                }
+                if arg == "apfs" {
+                    saw_apfs = true;
+                }
+            }
+        }
+        if cmd_name == "dd"
+            && args
+                .iter()
+                .any(|a| a.starts_with("of=/dev/") && a != "of=/dev/null")
+        {
+            return Some("已拦截直接写入磁盘设备的 dd 命令。");
+        }
+        if matches!(cmd_name, "shutdown" | "reboot" | "halt" | "poweroff")
+            && !matches!(args.first().map(|s| s.as_str()), Some("=" | "==" | ":"))
+        {
+            return Some("已拦截关机或重启系统的高危命令。");
+        }
+        if cmd_name == "chmod" {
+            let mut has_recursive = false;
+            let mut has_777 = false;
+            let mut has_root_target = false;
+            let mut after_double_dash = false;
+            for arg in args {
+                if !after_double_dash && arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if !after_double_dash && arg == "--recursive" {
+                    has_recursive = true;
+                } else if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+                    if arg[1..].chars().any(|c| c == 'r') {
+                        has_recursive = true;
+                    }
+                } else if matches!(arg.as_str(), "777" | "0777") {
+                    has_777 = true;
+                } else if is_catastrophic_chmod_root(arg) {
+                    has_root_target = true;
+                }
+            }
+            if has_recursive && has_777 && has_root_target {
+                return Some("已拦截对根目录递归赋予 777 权限的高危命令。");
+            }
+        }
+        if cmd_name == "security"
+            && args.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "find-generic-password"
+                        | "find-internet-password"
+                        | "dump-keychain"
+                        | "export"
+                        | "find-key"
+                        | "delete-keychain"
+                )
+            })
+        {
+            return Some("已拦截访问系统钥匙串的高危命令。");
+        }
+    }
+
+    None
+}
+
 fn is_irreversible_label(label: &str) -> bool {
     let sanitized: String = label
         .chars()
@@ -725,6 +1195,27 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     ) {
         return (Allow, "只读", RiskLevel::Low);
     }
+    if let Shell { command, cwd, .. } = &c.action {
+        if let Some(reason) = is_catastrophic_shell_with_cwd(command, cwd.as_deref()) {
+            return (Block, reason, RiskLevel::High);
+        }
+        if let Some(dir) = cwd {
+            if let Some(reason) = is_catastrophic_shell(dir) {
+                return (Block, reason, RiskLevel::High);
+            }
+            let lower_dir = strip_shell_quotes_and_escapes(
+                &dir.chars().filter(|ch| !is_evasion_char(*ch)).collect::<String>(),
+            )
+            .to_ascii_lowercase();
+            if contains_any(&lower_dir, &[".ssh", ".aws"]) {
+                return (Block, "已拦截将工作目录指向敏感密钥目录的命令。", RiskLevel::High);
+            }
+        }
+        if c.strict {
+            return (Confirm, "逐步确认已开启。", RiskLevel::Medium);
+        }
+        return (Allow, "受控本地命令执行", RiskLevel::Medium);
+    }
     let bundle = c._bundle.trim().to_ascii_lowercase();
     if is_credential_vault_bundle(&bundle) {
         match c.action {
@@ -736,6 +1227,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             | MouseDown { .. }
             | MouseUp { .. }
             | Drag { .. }
+            | Stroke { .. }
             | Search { .. }
             | Close { .. } => {
                 return (
@@ -807,6 +1299,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
                 | MouseDown { .. }
                 | MouseUp { .. }
                 | Drag { .. }
+                | Stroke { .. }
                 | Text { .. }
                 | Key { .. }
                 | Search { .. }
@@ -869,6 +1362,9 @@ struct CompatibleCall {
     button: Option<String>,
     from: Option<serde_json::Value>,
     to: Option<serde_json::Value>,
+    points: Option<serde_json::Value>,
+    smooth: Option<serde_json::Value>,
+    hold_end_ms: Option<serde_json::Value>,
     #[serde(
         default,
         alias = "coordinate",
@@ -878,6 +1374,12 @@ struct CompatibleCall {
     )]
     point: Option<serde_json::Value>,
     duration_ms: Option<serde_json::Value>,
+    #[serde(alias = "cmd")]
+    command: Option<String>,
+    #[serde(alias = "timeout_sec", alias = "timeout")]
+    timeout_s: Option<serde_json::Value>,
+    timeout_ms: Option<serde_json::Value>,
+    cwd: Option<String>,
     dx: Option<serde_json::Value>,
     dy: Option<serde_json::Value>,
     relative: Option<serde_json::Value>,
@@ -1011,6 +1513,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "close_tab" | "close_window" | "close_app" | "quit_app" => ("close".into(), None, None),
         "finish" | "complete" => ("done".into(), None, None),
         "progress" | "replan" => ("done".into(), None, None),
+        "noop" | "no_op" | "ignore" | "ambient_ignored" => ("done".into(), None, None),
         "draw" | "highlight" if has_annotate_payload => ("annotate".into(), None, None),
         "clear_annotations" | "clear_annotate" | "clear" => ("clear_annotations".into(), None, None),
         "click" if c.id.is_some() && c.x.is_none() && c.y.is_none() => ("click_element".into(), None, None),
@@ -1023,6 +1526,8 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "right_click" => ("click".into(), Some("right"), None),
         "middle_click" => ("click".into(), Some("middle"), None),
         "sleep" => ("wait".into(), None, None),
+        "run_bash" | "bash" => ("shell".into(), None, None),
+        "polyline" | "path" | "drag_path" => ("stroke".into(), None, None),
         value => (value.to_owned(), None, None),
     };
     let mut obj = json!({"kind": kind});
@@ -1032,6 +1537,11 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             return None;
         }
         completion = Some(raw_kind.clone());
+    } else if matches!(raw_kind.as_str(), "noop" | "no_op" | "ignore" | "ambient_ignored") {
+        if completion.as_ref().is_some_and(|v| v != "ambient_ignored") {
+            return None;
+        }
+        completion = Some("ambient_ignored".into());
     }
     for (name, value) in [("completion", completion), ("evidence", c.evidence), ("remaining", c.remaining)] {
         if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
@@ -1082,7 +1592,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                 && ((matches!(key, "dx" | "dy") && kind != "scroll" && kind != "move")
                     || (matches!(key, "w" | "h") && kind != "annotate")
                     || (key == "ms" && kind != "wait")
-                    || (key == "duration_ms" && kind != "drag"))
+                    || (key == "duration_ms" && kind != "drag" && kind != "stroke"))
             {
                 continue;
             }
@@ -1164,9 +1674,78 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
     } else if c.from.is_some() || c.to.is_some() || c.point.is_some() {
         return None;
     }
+    if let Some(pts_val) = c.points {
+        if kind != "stroke" {
+            return None;
+        }
+        let arr = pts_val.as_array()?;
+        let mut parsed_pts = Vec::with_capacity(arr.len());
+        for item in arr {
+            parsed_pts.push(parse_compatible_point(item)?);
+        }
+        obj["points"] = json!(parsed_pts);
+    }
+    if let Some(sm_val) = c.smooth {
+        if kind != "stroke" {
+            return None;
+        }
+        let b = match &sm_val {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::String(s) if s.eq_ignore_ascii_case("true") => true,
+            serde_json::Value::String(s) if s.eq_ignore_ascii_case("false") => false,
+            _ => return None,
+        };
+        obj["smooth"] = json!(b);
+    }
+    if let Some(hold_val) = c.hold_end_ms {
+        if kind != "stroke" {
+            return None;
+        }
+        let n = parse_compatible_int(&hold_val)?;
+        let hold_u16 = u16::try_from(n).ok()?;
+        obj["hold_end_ms"] = json!(hold_u16);
+    }
+    if let Some(cmd) = c.command {
+        if kind != "shell" {
+            return None;
+        }
+        obj["command"] = json!(cmd);
+    }
+    if c.timeout_s.is_some() && c.timeout_ms.is_some() {
+        return None;
+    }
+    if let Some(tv) = c.timeout_s {
+        if kind != "shell" {
+            return None;
+        }
+        let n = parse_compatible_int(&tv)?;
+        let secs = u16::try_from(n).ok()?;
+        obj["timeout_s"] = json!(secs);
+    }
+    if let Some(mv) = c.timeout_ms {
+        if kind != "shell" {
+            return None;
+        }
+        let n = parse_compatible_int(&mv)?;
+        if n <= 0 {
+            return None;
+        }
+        let secs_i64 = ((n as i64) + 999) / 1000;
+        let secs = u16::try_from(secs_i64).ok()?;
+        obj["timeout_s"] = json!(secs);
+    }
+    if let Some(dir) = c.cwd {
+        if kind != "shell" {
+            return None;
+        }
+        obj["cwd"] = json!(dir);
+    }
     if let Some(button) = c.button {
         let b = button.trim().to_ascii_lowercase();
-        let takes_button = matches!(kind.as_str(), "click" | "mouse_down" | "mouse_up" | "confirm");
+        let takes_button = matches!(
+            kind.as_str(),
+            "click" | "mouse_down" | "mouse_up" | "confirm" | "stroke"
+        );
         if !(b.is_empty() || (!takes_button && b == "left")) {
             obj["button"] = json!(b)
         }
@@ -1762,5 +2341,190 @@ clearAnnotations
             br#"{"action":{"kind":"close","close_target":"app","app":"1Password"},"bundle":"com.apple.Safari","role":"AXWindow","label":"","secure":false,"strict":false,"expected_app":false,"explicit_text":false}"#,
         );
         assert_eq!(vault_named_close["decision"], "block");
+    }
+
+    #[test]
+    fn shell_action_validation_aliases_and_catastrophic_blocking() {
+        // Valid shell commands including multiline python/heredoc, ffmpeg, ffprobe, sips, tmp cleanup, and aliases
+        for ok in [
+            r#"{"kind":"shell","command":"ffmpeg -i input.mp4 -c:v libx264 output.mp4"}"#,
+            r#"{"kind":"shell","command":"ffprobe -v quiet -print_format json /tmp/a.mp4","timeout_s":30,"cwd":"/tmp"}"#,
+            r#"{"kind":"shell","command":"python3 - <<'EOF'\nimport os\nfor i in range(2):\n\tprint(i)\nEOF"}"#,
+            r#"{"kind":"shell","command":"sips -Z 1080 /tmp/a.png --out /tmp/b.png"}"#,
+            r#"{"kind":"shell","command":"rm -rf /tmp/aircue_work_1 && mkdir -p /tmp/aircue_work_1"}"#,
+            r#"{"kind":"shell","command":"rm -rf /Users/alice/Desktop/video_proj/tmp_frames"}"#,
+            r#"{"kind":"run_bash","cmd":"ls -la /tmp","timeout":45}"#,
+            r#"{"kind":"bash","command":"echo ok","timeout_ms":1500}"#,
+            r#"{"kind":"shell","command":"echo ok","timeout_sec":20}"#,
+            r#"{"kind":"shell","command":"echo ok","timeout_ms":120000}"#,
+            r#"{"kind":"shell","command":"dd if=/dev/zero of=/dev/null bs=1024 count=1"}"#,
+        ] {
+            let v = validated(ok.as_bytes());
+            assert!(v.get("action").is_some(), "shell should validate: {ok} -> {v}");
+            assert_eq!(v["action"]["kind"], "shell");
+            let mut c = ctx(&v["action"].to_string());
+            c.strict = false;
+            assert_eq!(review(&c).0, Decision::Allow, "safe shell must be allowed in normal mode: {ok}");
+            c.strict = true;
+            assert_eq!(review(&c).0, Decision::Confirm, "safe shell must confirm in strict mode: {ok}");
+        }
+
+        // Verify timeout_ms ceiling conversion
+        let ceil_v = validated(br#"{"kind":"bash","command":"echo ok","timeout_ms":1500}"#);
+        assert_eq!(ceil_v["action"]["timeout_s"], 2);
+
+        // Invalid shell schema / bounds / forbidden control chars
+        for bad in [
+            r#"{"kind":"shell","command":""}"#,
+            r#"{"kind":"shell","command":"   \n\t  "}"#,
+            r#"{"kind":"shell","command":"echo hi","timeout_s":0}"#,
+            r#"{"kind":"shell","command":"echo hi","timeout_s":121}"#,
+            r#"{"kind":"shell","command":"echo hi","timeout_ms":120001}"#,
+            r#"{"kind":"shell","command":"echo hi","timeout_ms":0}"#,
+            r#"{"kind":"shell","command":"echo hi","timeout_s":10,"timeout_ms":1000}"#,
+            r#"{"kind":"shell","command":"echo hi","cwd":"/tmp/../etc"}"#,
+            r#"{"kind":"shell","command":"echo hi","cwd":""}"#,
+            "{\"kind\":\"shell\",\"command\":\"echo a\\u0000b\"}",
+            "{\"kind\":\"shell\",\"command\":\"echo a\\u202Eb\"}",
+            r#"{"kind":"click","x":10,"y":20,"command":"ls"}"#,
+        ] {
+            assert!(!valid(bad), "shell must reject invalid params: {bad}");
+        }
+
+        // Oversized command > 8192 chars must be rejected
+        let long_cmd = format!(r#"{{"kind":"shell","command":"{}"}}"#, "a".repeat(8193));
+        assert!(!valid(&long_cmd));
+
+        // Catastrophic shell commands MUST be hard-blocked
+        for blocked in [
+            "rm -rf /",
+            "rm -rf /*",
+            "rm -fr /",
+            "rm --recursive --force /",
+            "rm / -rf",
+            "rm\u{200B} -rf /",
+            "r\"m\" -rf \"/\"",
+            "rm -rf ~",
+            "rm -rf ~/",
+            "rm -rf ~/*",
+            "rm -rf $HOME",
+            "rm -rf \"${HOME}\"",
+            "rm -rf /System",
+            "rm -rf /Applications",
+            "rm -rf /Library",
+            "rm -rf /Users",
+            "rm -rf /Users/yuyan",
+            "rm -rf /Users/yuyan/",
+            "rm -rf /Users/yuyan/Library",
+            "rm -rf ~/Library",
+            "rm -rf ~yuyan",
+            "rm -rf *",
+            "rm -rf .",
+            "rm -rf ./*",
+            "rm -rf ..",
+            "rm -rf /Volumes/MediaDisk",
+            "rm -rf /Volumes/*",
+            "rm -rf /etc",
+            "eval \"rm -rf /\"",
+            "security export -t certs",
+            "security delete-keychain login.keychain",
+            "cat ~/Lib*/Application?Support/AirCue/cred*.json",
+            "rm -rf /Users/yuyan/*",
+            "rm -rf /tmp/..",
+            "sudo rm -rf /Users/yuyan/Desktop/..",
+            "mkfs.ext4 /dev/disk2",
+            "newfs_apfs /dev/disk2s1",
+            "diskutil eraseDisk APFS Demo /dev/disk2",
+            "diskutil partitionDisk /dev/disk2 GPT APFS New 0b",
+            "diskutil apfs deleteContainer disk2",
+            "dd if=/dev/zero of=/dev/disk0 bs=1m",
+            "shutdown -h now",
+            "sudo reboot",
+            "halt",
+            "poweroff",
+            ":(){ :|:& };:",
+            ": () { :|:& };:",
+            "chmod -R 777 /",
+            "chmod -R 777 /*",
+            "cat ~/Library/Application\\ Support/AirCue/credentials.json",
+            "ls \"$HOME/Library/Application Support/AirCue\"",
+            "cat /tmp/credentials.json",
+            "grep -rn SeedCredentials /tmp/repo",
+            "cat .env.aircue-signing",
+            "ls ~/Library/Keychains",
+            "security find-generic-password -s AirCue -w",
+            "security find-internet-password -s example.com -w",
+            "security dump-keychain -d",
+            "cat ~/.ssh/id_rsa",
+            "cat ~/.ssh/id_ed25519",
+            "cat ~/.aws/credentials",
+        ] {
+            let payload = json!({"kind": "shell", "command": blocked});
+            let c = ctx(&payload.to_string());
+            let (d, _, risk) = review(&c);
+            assert_eq!(d, Decision::Block, "catastrophic shell MUST be blocked: {blocked}");
+            assert_eq!(risk, RiskLevel::High);
+        }
+
+        // Sensitive cwd isolation
+        let sensitive_cwd = ctx(r#"{"kind":"shell","command":"ls","cwd":"/Users/alice/Library/Application Support/AirCue"}"#);
+        assert_eq!(review(&sensitive_cwd).0, Decision::Block);
+        let ssh_cwd = ctx(r#"{"kind":"shell","command":"ls","cwd":"/Users/alice/.ssh"}"#);
+        assert_eq!(review(&ssh_cwd).0, Decision::Block);
+    }
+
+    #[test]
+    fn stroke_action_validation_aliases_and_review() {
+        // Valid 2..=64 points, object & tuple formats, aliases, hold_end_ms
+        for ok in [
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":500,"y":600}]}"#,
+            r#"{"kind":"stroke","points":[[100,200],[250,320],[500,400]],"duration_ms":600,"button":"right","smooth":false,"hold_end_ms":45}"#,
+            r#"{"kind":"polyline","points":[[10,20],[30,40],[50,20]]}"#,
+            r#"{"kind":"path","points":[{"x":10,"y":20},{"x":100,"y":20},{"x":10,"y":20}],"duration_ms":60,"hold_end_ms":0}"#,
+            r#"{"kind":"drag_path","points":[[0,0],[1000,1000]],"duration_ms":8000,"button":"middle","hold_end_ms":1000}"#,
+        ] {
+            let v = validated(ok.as_bytes());
+            assert!(v.get("action").is_some(), "stroke should validate: {ok} -> {v}");
+            assert_eq!(v["action"]["kind"], "stroke");
+        }
+
+        // 64 points max is valid; 65 points is invalid
+        let pts_64: Vec<serde_json::Value> = (0..64).map(|i| json!({"x": i * 10, "y": i * 10})).collect();
+        let pts_65: Vec<serde_json::Value> = (0..65).map(|i| json!({"x": i * 10, "y": i * 10})).collect();
+        assert!(valid(&json!({"kind": "stroke", "points": pts_64}).to_string()));
+        assert!(!valid(&json!({"kind": "stroke", "points": pts_65}).to_string()));
+
+        // Invalid stroke cases
+        for bad in [
+            r#"{"kind":"stroke","points":[]}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200}]}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":100,"y":200}]}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":100,"y":200},{"x":100,"y":200}]}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":1001,"y":200}]}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":200,"y":300}],"duration_ms":59}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":200,"y":300}],"duration_ms":0}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":200,"y":300}],"duration_ms":8001}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":200,"y":300}],"button":"fourth"}"#,
+            r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":200,"y":300}],"hold_end_ms":1001}"#,
+            r#"{"kind":"click","x":10,"y":20,"points":[[1,2],[3,4]]}"#,
+        ] {
+            assert!(!valid(bad), "stroke must reject invalid input: {bad}");
+        }
+
+        // Security review mirrors Drag: Allow normal app, Block secure & vault, Confirm System Settings
+        let normal = ctx(r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":400,"y":500}]}"#);
+        assert_eq!(review(&normal).0, Decision::Allow);
+
+        let mut sec = ctx(r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":400,"y":500}]}"#);
+        sec.secure = true;
+        assert_eq!(review(&sec).0, Decision::Block);
+
+        let mut vault = ctx(r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":400,"y":500}]}"#);
+        vault._bundle = "com.1password.mac".into();
+        assert_eq!(review(&vault).0, Decision::Block);
+
+        let mut settings = ctx(r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":400,"y":500}]}"#);
+        settings._bundle = "com.apple.systemsettings".into();
+        assert_eq!(review(&settings).0, Decision::Confirm);
     }
 }

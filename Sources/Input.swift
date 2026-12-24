@@ -128,10 +128,24 @@ final class ClickPacing: @unchecked Sendable {
         try await waitIfNeeded()
     }
 
+    private var lastMouseUpMS: Int?
+
+    func takeLastMouseUpMS() -> Int? {
+        lock.withLock {
+            let value = lastMouseUpMS
+            lastMouseUpMS = nil
+            return value
+        }
+    }
+
     /// Start both release timers at mouse-up. Keep the cursor over the target
     /// for web views to dispatch the click, even when pacing is disabled.
     func afterMouseUp(final: Bool) async throws {
-        if final { markCompleted(.click) }
+        if final {
+            let nowMS = Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+            lock.withLock { lastMouseUpMS = nowMS }
+            markCompleted(.click)
+        }
         try await Task.sleep(for: .milliseconds(85))
         if final {
             try await waitIfNeeded()
@@ -144,6 +158,7 @@ final class ClickPacing: @unchecked Sendable {
     func cancel() {
         let pending = lock.withLock { () -> Task<Void, Never>? in
             nextAllowed = nil
+            lastMouseUpMS = nil
             let t = sleepTask
             sleepTask = nil
             return t
@@ -751,6 +766,189 @@ struct InputExecutor {
         DesktopText.chunks(text)
     }
 
+    /// Pure Barry–Goldman centripetal Catmull-Rom (alpha = 0.5) spline sampler.
+    /// - 2 points degenerate to a cubic smoothstep straight line.
+    /// - `smooth == false` performs polyline linear sampling through every control point.
+    /// - Clamps total sample count to `16...200` for any path with >= 2 points.
+    static func sampleStrokePoints(_ controlPoints: [CGPoint], smooth: Bool) -> [CGPoint] {
+        guard controlPoints.count >= 2 else { return controlPoints }
+        var cleaned = [CGPoint]()
+        cleaned.reserveCapacity(controlPoints.count)
+        for pt in controlPoints {
+            if let last = cleaned.last, hypot(pt.x - last.x, pt.y - last.y) < 1e-4 {
+                continue
+            }
+            cleaned.append(pt)
+        }
+        if let last = controlPoints.last, let prev = cleaned.last,
+           hypot(last.x - prev.x, last.y - prev.y) >= 1e-4 {
+            cleaned.append(last)
+        }
+        guard cleaned.count >= 2 else {
+            return Array(repeating: controlPoints[0], count: 16)
+        }
+
+        let segCount = cleaned.count - 1
+        var segLengths = [CGFloat]()
+        segLengths.reserveCapacity(segCount)
+        var totalLength: CGFloat = 0
+        for i in 0..<segCount {
+            let d = hypot(cleaned[i + 1].x - cleaned[i].x, cleaned[i + 1].y - cleaned[i].y)
+            segLengths.append(d)
+            totalLength += d
+        }
+        guard totalLength > 1e-6 else {
+            return Array(repeating: cleaned[0], count: 16)
+        }
+
+        let desiredSamples = max(16, min(200, max(Int((totalLength / 6.0).rounded()) + 1, segCount * 4 + 1)))
+
+        if cleaned.count == 2 {
+            let a = cleaned[0], b = cleaned[1]
+            var out = [CGPoint]()
+            out.reserveCapacity(desiredSamples)
+            let denom = CGFloat(desiredSamples - 1)
+            for k in 0..<desiredSamples {
+                let t = CGFloat(k) / denom
+                let u = t * t * (3 - 2 * t)
+                out.append(CGPoint(x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u))
+            }
+            return out
+        }
+
+        let totalSteps = desiredSamples - 1
+
+        func distributeSteps() -> [Int]? {
+            guard totalSteps >= segCount else { return nil }
+            var counts = [Int](repeating: 1, count: segCount)
+            let extra = totalSteps - segCount
+            if extra == 0 { return counts }
+            var remainders = [(idx: Int, frac: CGFloat)]()
+            remainders.reserveCapacity(segCount)
+            var assigned = 0
+            for i in 0..<segCount {
+                let exact = CGFloat(extra) * (segLengths[i] / totalLength)
+                let base = Int(floor(exact))
+                counts[i] += base
+                assigned += base
+                remainders.append((i, exact - CGFloat(base)))
+            }
+            let leftover = extra - assigned
+            if leftover > 0 {
+                remainders.sort { $0.frac > $1.frac }
+                for k in 0..<leftover {
+                    counts[remainders[k].idx] += 1
+                }
+            }
+            return counts
+        }
+
+        func evalCentripetalSegment(p0: CGPoint, p1: CGPoint, p2: CGPoint, p3: CGPoint, fraction: CGFloat) -> CGPoint {
+            func knotDelta(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+                max(1e-3, sqrt(hypot(b.x - a.x, b.y - a.y)))
+            }
+            let t0: CGFloat = 0
+            let t1 = t0 + knotDelta(p0, p1)
+            let t2 = t1 + knotDelta(p1, p2)
+            let t3 = t2 + knotDelta(p2, p3)
+            let t = t1 + max(0, min(1, fraction)) * (t2 - t1)
+
+            func lerp(_ a: CGPoint, _ b: CGPoint, ta: CGFloat, tb: CGFloat) -> CGPoint {
+                let w = (t - ta) / max(1e-6, tb - ta)
+                return CGPoint(x: a.x + (b.x - a.x) * w, y: a.y + (b.y - a.y) * w)
+            }
+            let a1 = lerp(p0, p1, ta: t0, tb: t1)
+            let a2 = lerp(p1, p2, ta: t1, tb: t2)
+            let a3 = lerp(p2, p3, ta: t2, tb: t3)
+            let b1 = lerp(a1, a2, ta: t0, tb: t2)
+            let b2 = lerp(a2, a3, ta: t1, tb: t3)
+            return lerp(b1, b2, ta: t1, tb: t2)
+        }
+
+        func phantomStart() -> CGPoint {
+            CGPoint(x: 2 * cleaned[0].x - cleaned[1].x, y: 2 * cleaned[0].y - cleaned[1].y)
+        }
+        func phantomEnd() -> CGPoint {
+            let n = cleaned.count
+            return CGPoint(x: 2 * cleaned[n - 1].x - cleaned[n - 2].x, y: 2 * cleaned[n - 1].y - cleaned[n - 2].y)
+        }
+
+        if let stepCounts = distributeSteps() {
+            var out = [CGPoint]()
+            out.reserveCapacity(desiredSamples)
+            out.append(cleaned[0])
+            for i in 0..<segCount {
+                let p1 = cleaned[i]
+                let p2 = cleaned[i + 1]
+                let steps = stepCounts[i]
+                if !smooth {
+                    for j in 1...steps {
+                        let frac = CGFloat(j) / CGFloat(steps)
+                        out.append(CGPoint(x: p1.x + (p2.x - p1.x) * frac, y: p1.y + (p2.y - p1.y) * frac))
+                    }
+                } else {
+                    let p0 = i > 0 ? cleaned[i - 1] : phantomStart()
+                    let p3 = i + 2 < cleaned.count ? cleaned[i + 2] : phantomEnd()
+                    for j in 1...steps {
+                        if j == steps {
+                            out.append(p2)
+                        } else {
+                            let frac = CGFloat(j) / CGFloat(steps)
+                            out.append(evalCentripetalSegment(p0: p0, p1: p1, p2: p2, p3: p3, fraction: frac))
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        var cumulative = [CGFloat](repeating: 0, count: cleaned.count)
+        for i in 0..<segCount { cumulative[i + 1] = cumulative[i] + segLengths[i] }
+        var out = [CGPoint]()
+        out.reserveCapacity(desiredSamples)
+        var segIdx = 0
+        for k in 0..<desiredSamples {
+            if k == 0 { out.append(cleaned[0]); continue }
+            if k == desiredSamples - 1 { out.append(cleaned[cleaned.count - 1]); continue }
+            let targetDist = totalLength * CGFloat(k) / CGFloat(totalSteps)
+            while segIdx + 1 < segCount && cumulative[segIdx + 1] < targetDist { segIdx += 1 }
+            let segLen = max(1e-6, segLengths[segIdx])
+            let frac = max(0, min(1, (targetDist - cumulative[segIdx]) / segLen))
+            let p1 = cleaned[segIdx], p2 = cleaned[segIdx + 1]
+            if !smooth {
+                out.append(CGPoint(x: p1.x + (p2.x - p1.x) * frac, y: p1.y + (p2.y - p1.y) * frac))
+            } else {
+                let p0 = segIdx > 0 ? cleaned[segIdx - 1] : phantomStart()
+                let p3 = segIdx + 2 < cleaned.count ? cleaned[segIdx + 2] : phantomEnd()
+                out.append(evalCentripetalSegment(p0: p0, p1: p1, p2: p2, p3: p3, fraction: frac))
+            }
+        }
+        return out
+    }
+
+    private func ensureDragTargetAlive(pid: pid_t) throws {
+        guard !IsSecureEventInputEnabled() else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        if virtualInput.isLiveHardware && pid > 0 {
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+                throw DiveError("目标应用已退出，已中止拖动。")
+            }
+        }
+    }
+
+    private func holdDrag(milliseconds: Int, since dragGeneration: UInt64?) async throws {
+        guard milliseconds > 0 else { return }
+        let until = ContinuousClock.now + .milliseconds(milliseconds)
+        repeat {
+            try LiveDispatchGate.checkDrag(since: dragGeneration)
+            let remaining = ContinuousClock.now.duration(to: until)
+            if remaining <= .zero { break }
+            try await Task.sleep(for: min(remaining, .milliseconds(12)))
+        } while ContinuousClock.now < until
+        try LiveDispatchGate.checkDrag(since: dragGeneration)
+    }
+
     func moveSystem(_ p: CGPoint, frame: Observation) throws {
         guard !isolated else { return }
         try LiveDispatchGate.checkCommit()
@@ -823,14 +1021,19 @@ struct InputExecutor {
         if durationMs > 0 {
             if let onGlide {
                 try await onGlide(start, target, durationMs) { p in
-                    if let frame { try DesktopCapture.ensure(frame, point: p) }
+                    let clamped = DisplayGeometry.clampQuartzPoint(p, to: bounds)
+                    if activeButton == nil, let frame {
+                        try DesktopCapture.ensure(frame, point: clamped)
+                    } else if let frame {
+                        try ensureDragTargetAlive(pid: frame.pid)
+                    }
                     if !isolated || activeButton != nil {
                         try checkMotion()
-                        let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
+                        let (ev, payload) = mouseEvent(moveType, clamped, button: moveBtn, buttonNumber: moveBtnNum)
                         try post(ev, payload: payload)
                     }
-                    if activeButton != nil { heldState.updateMouseLocation(p) }
-                    moveIndicator?(p)
+                    if activeButton != nil { heldState.updateMouseLocation(clamped) }
+                    moveIndicator?(clamped)
                 }
                 if activeButton != nil { heldState.updateMouseLocation(target) }
                 if let moveIndicator { await moveIndicator(target) }
@@ -839,8 +1042,12 @@ struct InputExecutor {
                 let route = CursorRoute(start: start, end: target)
                 for i in 1...steps {
                     try Task.checkCancellation()
-                    let p = route.point(at: Double(i) / Double(steps))
-                    if let frame { try DesktopCapture.ensure(frame, point: p) }
+                    let p = DisplayGeometry.clampQuartzPoint(route.point(at: Double(i) / Double(steps)), to: bounds)
+                    if activeButton == nil, let frame {
+                        try DesktopCapture.ensure(frame, point: p)
+                    } else if let frame {
+                        try ensureDragTargetAlive(pid: frame.pid)
+                    }
                     if !isolated || activeButton != nil {
                         try checkMotion()
                         let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
@@ -852,14 +1059,19 @@ struct InputExecutor {
                 }
             }
         } else {
-            if let frame { try DesktopCapture.ensure(frame, point: target) }
+            let clampedTarget = DisplayGeometry.clampQuartzPoint(target, to: bounds)
+            if activeButton == nil, let frame {
+                try DesktopCapture.ensure(frame, point: clampedTarget)
+            } else if let frame {
+                try ensureDragTargetAlive(pid: frame.pid)
+            }
             if !isolated || activeButton != nil {
                 try checkMotion()
-                let (ev, payload) = mouseEvent(moveType, target, button: moveBtn, buttonNumber: moveBtnNum)
+                let (ev, payload) = mouseEvent(moveType, clampedTarget, button: moveBtn, buttonNumber: moveBtnNum)
                 try post(ev, payload: payload)
             }
-            if activeButton != nil { heldState.updateMouseLocation(target) }
-            if let moveIndicator { await moveIndicator(target) }
+            if activeButton != nil { heldState.updateMouseLocation(clampedTarget) }
+            if let moveIndicator { await moveIndicator(clampedTarget) }
         }
         try await pacing.waitQuietPeriod(.pointer)
     }
@@ -1235,10 +1447,11 @@ struct InputExecutor {
             return "已滚动"
 
         case .drag:
-            guard let from = point, let to = a.to?.global(in: frame.bounds),
-                  DesktopCapture.unobstructed(point: to, frame: frame) else {
+            guard let from = point, let rawTo = a.to?.global(in: frame.bounds),
+                  DesktopCapture.unobstructed(point: rawTo, frame: frame) else {
                 throw DiveError("拖动终点不可用。")
             }
+            let to = DisplayGeometry.clampQuartzPoint(rawTo, to: frame.bounds)
             let ms = max(60, a.duration_ms ?? 300)
             let n = max(3, ms / 14)
             var last = from
@@ -1263,11 +1476,14 @@ struct InputExecutor {
             defer { if dragging { releaseDrag() } }
             for i in 1...n {
                 try await Task.sleep(for: .milliseconds(ms / n))
-                let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
-                let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
-                try DesktopCapture.ensure(frame, point: p)
-                let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
                 try LiveDispatchGate.checkDrag(since: dragGeneration)
+                try ensureDragTargetAlive(pid: frame.pid)
+                let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
+                let p = DisplayGeometry.clampQuartzPoint(
+                    CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y)),
+                    to: frame.bounds
+                )
+                let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
                 try post(dragEv, payload: dragPayload)
                 heldState.updateMouseLocation(p)
                 last = p
@@ -1277,6 +1493,73 @@ struct InputExecutor {
             dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已拖动"
+
+        case .stroke:
+            guard let rawUnits = a.points, rawUnits.count >= 2 else {
+                throw DiveError("路径拖动坐标点不足。")
+            }
+            guard !frame.limitedSharing else {
+                throw DiveError("此窗口没有可共享画面，未派发路径拖动。")
+            }
+            let controlPoints = rawUnits.map {
+                DisplayGeometry.clampQuartzPoint($0.global(in: frame.bounds), to: frame.bounds)
+            }
+            let samples = Self.sampleStrokePoints(controlPoints, smooth: a.smooth ?? true)
+                .map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
+            guard let startPt = samples.first, let endPt = samples.last, samples.count >= 2 else {
+                throw DiveError("路径拖动采样失败。")
+            }
+            guard DesktopCapture.unobstructed(point: endPt, frame: frame) else {
+                throw DiveError("路径拖动终点不可用。")
+            }
+            let spec = Self.mouseTypes(for: a.button)
+            let ms = max(60, min(8000, a.duration_ms ?? 450))
+            let holdEndMs = max(0, min(1000, a.hold_end_ms ?? 45))
+            var last = startPt
+            try await LiveDispatchGate.beforeInput(frame, at: startPt, since: inputGeneration)
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: last) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, startPt)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(18))
+            try ready(frame, at: startPt)
+            let (downEv, downPayload) = mouseEvent(spec.down, startPt, button: spec.button, buttonNumber: spec.number, count: 1)
+            try await LiveDispatchGate.beforeInput(frame, at: startPt, since: inputGeneration)
+            try post(downEv, payload: downPayload)
+            let press = heldState.recordMouseDown(spec.button, at: startPt)
+            let dragGeneration = LiveDispatchGate.current?.generation
+            func releaseStroke() {
+                guard heldState.takePress(spec.button, owner: press) else { return }
+                let (upEv, upPayload) = mouseEvent(spec.up, last, button: spec.button, buttonNumber: spec.number, count: 1)
+                _ = try? post(upEv, payload: upPayload)
+            }
+            var dragging = true
+            defer { if dragging { releaseStroke() } }
+            // Dwell briefly after mouseDown to wake drag state machines in video/design editors.
+            try await holdDrag(milliseconds: 26, since: dragGeneration)
+            let stepCount = samples.count - 1
+            let loopStart = ContinuousClock.now
+            for (idx, rawP) in samples.dropFirst().enumerated() {
+                let targetInstant = loopStart + .microseconds(Int64(ms) * 1000 * Int64(idx + 1) / Int64(stepCount))
+                let remaining = ContinuousClock.now.duration(to: targetInstant)
+                if remaining > .zero {
+                    try await Task.sleep(for: remaining)
+                }
+                try LiveDispatchGate.checkDrag(since: dragGeneration)
+                try ensureDragTargetAlive(pid: frame.pid)
+                let p = DisplayGeometry.clampQuartzPoint(rawP, to: frame.bounds)
+                let (dragEv, dragPayload) = mouseEvent(spec.drag, p, button: spec.button, buttonNumber: spec.number, count: 1)
+                try post(dragEv, payload: dragPayload)
+                heldState.updateMouseLocation(p)
+                last = p
+                if let moveIndicator { await moveIndicator(p) }
+            }
+            // Hold at the final point so timeline magnetic snap / highlight settles before mouseUp.
+            try await holdDrag(milliseconds: holdEndMs, since: dragGeneration)
+            releaseStroke()
+            dragging = false
+            try await pacing.waitQuietPeriod(.click)
+            return "已完成路径拖动"
 
         case .key:
             let events = try shortcutEvents(a.keys ?? [])
@@ -1526,11 +1809,14 @@ struct InputExecutor {
             defer { if dragging { releaseDrag() } }
             for i in 1...n {
                 try await Task.sleep(for: .milliseconds(ms / n))
-                try Task.checkCancellation()
-                let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
-                let p = CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y))
-                let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
                 try LiveDispatchGate.checkDrag(since: dragGeneration)
+                try ensureDragTargetAlive(pid: pid)
+                let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
+                let p = DisplayGeometry.clampQuartzPoint(
+                    CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y)),
+                    to: displayBounds
+                )
+                let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
                 try post(dragEv, payload: dragPayload)
                 heldState.updateMouseLocation(p)
                 last = p
@@ -1540,6 +1826,63 @@ struct InputExecutor {
             dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已完成拖动"
+
+        case .stroke:
+            guard let rawUnits = a.points, rawUnits.count >= 2 else {
+                throw DiveError("路径拖动坐标点不足。")
+            }
+            let controlPoints = rawUnits.map {
+                DisplayGeometry.clampQuartzPoint($0.global(in: displayBounds), to: displayBounds)
+            }
+            let samples = Self.sampleStrokePoints(controlPoints, smooth: a.smooth ?? true)
+                .map { DisplayGeometry.clampQuartzPoint($0, to: displayBounds) }
+            guard let startPt = samples.first, samples.count >= 2 else {
+                throw DiveError("路径拖动采样失败。")
+            }
+            let spec = Self.mouseTypes(for: a.button)
+            let ms = max(60, min(8000, a.duration_ms ?? 450))
+            let holdEndMs = max(0, min(1000, a.hold_end_ms ?? 45))
+            var last = startPt
+            let saved = CGEvent(source: nil)?.location
+            defer { restore(saved, after: last) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, startPt)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(16))
+            let (downEv, downPayload) = mouseEvent(spec.down, startPt, button: spec.button, buttonNumber: spec.number, count: 1)
+            try await LiveDispatchGate.beforeInput()
+            try post(downEv, payload: downPayload)
+            let press = heldState.recordMouseDown(spec.button, at: startPt)
+            let dragGeneration = LiveDispatchGate.current?.generation
+            func releaseStroke() {
+                guard heldState.takePress(spec.button, owner: press) else { return }
+                let (upEv, upPayload) = mouseEvent(spec.up, last, button: spec.button, buttonNumber: spec.number, count: 1)
+                _ = try? post(upEv, payload: upPayload)
+            }
+            var dragging = true
+            defer { if dragging { releaseStroke() } }
+            try await holdDrag(milliseconds: 26, since: dragGeneration)
+            let stepCount = samples.count - 1
+            let loopStart = ContinuousClock.now
+            for (idx, rawP) in samples.dropFirst().enumerated() {
+                let targetInstant = loopStart + .microseconds(Int64(ms) * 1000 * Int64(idx + 1) / Int64(stepCount))
+                let remaining = ContinuousClock.now.duration(to: targetInstant)
+                if remaining > .zero {
+                    try await Task.sleep(for: remaining)
+                }
+                try LiveDispatchGate.checkDrag(since: dragGeneration)
+                try ensureDragTargetAlive(pid: pid)
+                let p = DisplayGeometry.clampQuartzPoint(rawP, to: displayBounds)
+                let (dragEv, dragPayload) = mouseEvent(spec.drag, p, button: spec.button, buttonNumber: spec.number, count: 1)
+                try post(dragEv, payload: dragPayload)
+                heldState.updateMouseLocation(p)
+                last = p
+                if let moveIndicator { await moveIndicator(p) }
+            }
+            try await holdDrag(milliseconds: holdEndMs, since: dragGeneration)
+            releaseStroke()
+            dragging = false
+            try await pacing.waitQuietPeriod(.click)
+            return "已完成路径拖动"
 
         case .key:
             let events = try shortcutEvents(a.keys ?? [])

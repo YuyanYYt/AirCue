@@ -158,7 +158,7 @@ struct UnitPoint: Codable, Equatable, Sendable {
 }
 
 enum Kind: String, Codable, Sendable, CaseIterable {
-    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, scroll, inspect, key, text, search, activate, close, wait, done, ask, annotate, clearAnnotations = "clear_annotations"
+    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, scroll, inspect, key, text, search, activate, close, wait, done, ask, annotate, clearAnnotations = "clear_annotations", shell, stroke
 }
 
 enum CloseTarget: String, Codable, Equatable, Sendable, CaseIterable {
@@ -267,6 +267,7 @@ enum DecodedCommand: Equatable, Sendable {
 
 enum CompletionClaim: String, Codable, Sendable {
     case verified, progress, replan, unverified
+    case ambientIgnored = "ambient_ignored"
 }
 
 struct Action: Codable, Equatable, Sendable {
@@ -304,10 +305,19 @@ struct Action: Codable, Equatable, Sendable {
     var relative: Bool?
     var speed: Double?
     var color: String?
+    var command: String?
+    var timeout_s: Int?
+    var cwd: String?
+    var points: [UnitPoint]?
+    var smooth: Bool?
+    var hold_end_ms: Int?
     var point: UnitPoint? {
         if kind == .move, relative == true { return nil }
         if let x, let y { return UnitPoint(x,y) }
-        return from
+        return from ?? points?.first
+    }
+    var endPoint: UnitPoint? {
+        to ?? points?.last
     }
     var isVisualTap:Bool {
         kind == .click && id==nil && point != nil && (count ?? 1)==1 &&
@@ -331,6 +341,12 @@ struct Action: Codable, Equatable, Sendable {
         case .mouseDown: return "按下鼠标 (\(x ?? 0), \(y ?? 0))"
         case .mouseUp: return "松开鼠标 (\(x ?? 0), \(y ?? 0))"
         case .drag: return "拖动到 (\(to?.x ?? 0), \(to?.y ?? 0))"
+        case .stroke:
+            let count = points?.count ?? 0
+            if let last = points?.last {
+                return "路径拖动 \(count) 点至 (\(last.x), \(last.y))"
+            }
+            return "路径拖动 \(count) 点"
         case .scroll: return "滚动页面 (\(dx ?? 0), \(dy ?? 0))"
         case .inspect: return "检查位置 (\(x ?? 0), \(y ?? 0))"
         case .key: return "按下 " + (keys ?? []).joined(separator: " + ")
@@ -345,6 +361,9 @@ struct Action: Codable, Equatable, Sendable {
         case .ask: return question ?? "等待补充"
         case .annotate: return "标注" + ((label?.isEmpty == false) ? "「\(label ?? "")」" : " (\(x ?? 0), \(y ?? 0))")
         case .clearAnnotations: return "清除标注"
+        case .shell:
+            let preview = String((command ?? "").redacted.compact.prefix(64))
+            return preview.isEmpty ? "执行本地命令" : "执行命令：\(preview)"
         }
     }
     var symbol: String {
@@ -352,7 +371,7 @@ struct Action: Codable, Equatable, Sendable {
         case .click, .clickElement, .confirm, .mouseDown, .mouseUp: return "cursorarrow.click"
         case .move: return "cursorarrow.motionlines"
         case .release: return "hand.raised"
-        case .drag: return "hand.draw"
+        case .drag, .stroke: return "hand.draw"
         case .scroll: return "scroll"
         case .inspect: return "viewfinder"
         case .key: return "keyboard"
@@ -361,6 +380,7 @@ struct Action: Codable, Equatable, Sendable {
         case .activate: return "macwindow.on.rectangle"
         case .close: return "xmark.circle"
         case .wait: return "hourglass"
+        case .shell: return "terminal"
         case .done: return "checkmark.circle"
         case .ask: return "questionmark.bubble"
         case .annotate: return "rectangle.dashed"
@@ -397,6 +417,9 @@ struct Action: Codable, Equatable, Sendable {
     func evidence(in frame: Observation) -> String {
         if let id, let label = frame.ax.items.first(where: { $0.id == id })?.label, !label.isEmpty {
             return "\(desc)「\(label)」"
+        }
+        if kind == .shell, let command {
+            return "执行命令「\(String(command.redacted.compact.prefix(160)))」"
         }
         if let text { return "输入「\(String(text.redacted.prefix(240)))」" }
         return desc
@@ -474,18 +497,52 @@ extension CGRect {
 
 struct Picture: @unchecked Sendable {
     let image: CGImage
-    let jpeg: Data
     let sample: [UInt8]
+    private let quality: Double
+    private let encoding = Encoding()
+
+    /// Local gestures, OCR and ActionFeedback polling only use pixels/luma.
+    /// Lazily encode and cache JPEG only when a model actually needs the frame.
+    private final class Encoding: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Data?
+
+        var cached: Data? { lock.withLock { value } }
+        func data(_ encode: () throws -> Data) throws -> Data {
+            try lock.withLock {
+                if let value { return value }
+                let data = try encode()
+                value = data
+                return data
+            }
+        }
+    }
+
+    var cachedJPEG: Data? { encoding.cached }
+    func encodedJPEG() throws -> Data {
+        try encoding.data { try encodeJPEG() }
+    }
+    var jpeg: Data {
+        (try? encodedJPEG()) ?? Data()
+    }
+    func warmJPEG() {
+        _ = try? encodedJPEG()
+    }
+
     init(_ image: CGImage, quality: Double = 0.72) throws {
         self.image = image
+        self.quality = quality
+        sample = try Self.luma(image, width: 320, height: 200)
+    }
+
+    private func encodeJPEG() throws -> Data {
         let data = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw DiveError("无法启动图像编码器。")
         }
         CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         guard CGImageDestinationFinalize(writer) else { throw DiveError("画面编码失败。") }
-        jpeg = data as Data
-        sample = try Self.luma(image, width: 320, height: 200)
+        return data as Data
     }
     static func luma(_ cg: CGImage, width: Int, height: Int) throws -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: width * height)
@@ -626,6 +683,12 @@ struct Observation: Sendable {
         } else if action.kind == .key || action.kind == .text || action.id != nil {
             guard pid==next.pid else {return .window}
         }
+        if action.kind == .drag || action.kind == .stroke {
+            // Allow drag/stroke destinations across dynamic preview canvases as long as
+            // the target window itself has not changed.
+            if afterReview, Core.change(picture.sample, next.picture.sample) >= 0.009 { return .review }
+            return nil
+        }
         if action.kind == .key || action.kind == .text {
             guard ax.focusedRole == next.ax.focusedRole else {return .focus}
             switch (ax.focusedFrame,next.ax.focusedFrame) {
@@ -676,19 +739,41 @@ struct TargetRefreshBudget {
     private(set) var misses=0
     mutating func retry()->Bool {
         misses+=1
-        return misses<3
+        return misses<5
     }
     mutating func dispatched(_ action:Action) {
         if action.effect {misses=0}
     }
+    mutating func reset() {
+        misses=0
+    }
 }
 
 struct ProgressGuard {
+    private static let repeatableEditChords: Set<String> = [
+        "LEFT", "RIGHT", "UP", "DOWN", "SPACE",
+        "CMD+B", "CMD+Z", "CMD+SHIFT+Z", "CMD+=", "CMD+-"
+    ]
+    private static func isRepeatableEditShortcut(_ action: Action) -> Bool {
+        guard action.kind == .key, let keys = action.keys, !keys.isEmpty else { return false }
+        var normalized = keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+        if normalized.count >= 2 {
+            let modCount = normalized.count - 1
+            let isMod: (String) -> Bool = { ["CMD", "CTRL", "ALT", "SHIFT"].contains($0) }
+            if normalized[..<modCount].allSatisfy(isMod) && !isMod(normalized[modCount]) {
+                let order: [String: Int] = ["CMD": 0, "CTRL": 1, "ALT": 2, "SHIFT": 3]
+                let sortedMods = normalized[..<modCount].sorted { (order[$0] ?? 4) < (order[$1] ?? 4) }
+                normalized = Array(sortedMods) + [normalized[modCount]]
+            }
+        }
+        return repeatableEditChords.contains(normalized.joined(separator: "+"))
+    }
     private var previous: Action?
     private var previousPID: pid_t?
     private var same = 0
     private(set) var ineffective = 0
     private var lastPoint: CGPoint?
+    private var lastEndPoint: CGPoint?
     private var stagnantClick:(pid:pid_t,window:CGWindowID,point:CGPoint)?
     mutating func resetForModelEscalation() {
         // A new planner gets a fresh budget. The last ineffective click still
@@ -703,45 +788,82 @@ struct ProgressGuard {
     }
     mutating func before(_ action: Action, in frame: Observation) throws {
         let p = try action.target(in: frame)
+        let endP = action.endPoint?.global(in: frame.bounds)
         let near = p.flatMap { new in lastPoint.map { old in hypot(old.x-new.x,old.y-new.y) < 8 } } ?? false
+        let nearEnd = endP.flatMap { new in lastEndPoint.map { old in hypot(old.x-new.x,old.y-new.y) < 8 } } ?? false
         let click = [Kind.click,.clickElement]
         let repeatClick = near && click.contains(action.kind) && previous.map { click.contains($0.kind) } == true
-        if previousPID == frame.pid && (action == previous || repeatClick) { same += 1 } else { same = 1 }
-        let repeatLimit = action.kind == .scroll ? 10 : 4
+        let repeatDrag: Bool = {
+            if action.kind == .drag && previous?.kind == .drag {
+                return near && nearEnd
+            }
+            if action.kind == .stroke, previous?.kind == .stroke,
+               let curPts = action.points, let prevPts = previous?.points,
+               curPts.count == prevPts.count, !curPts.isEmpty {
+                return zip(curPts, prevPts).allSatisfy { aPt, bPt in
+                    let ga = aPt.global(in: frame.bounds)
+                    let gb = bPt.global(in: frame.bounds)
+                    return hypot(ga.x - gb.x, ga.y - gb.y) < 8
+                }
+            }
+            return false
+        }()
+        if previousPID == frame.pid && (action == previous || repeatClick || repeatDrag) { same += 1 } else { same = 1 }
+        let repeatLimit = (action.kind == .scroll || Self.isRepeatableEditShortcut(action)) ? 10 : 4
         let isItemDelete = DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole)
         if same >= repeatLimit || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true || isItemDelete)) {
             throw DiveError(isItemDelete ? "检测到重复删除操作，已停下，避免连续误删。" : "检测到重复操作，已停下，避免重复输入或发送。")
         }
         previous=action
         lastPoint=p
+        lastEndPoint=endP
         previousPID=frame.pid
     }
-    mutating func observed(_ old: Observation, _ next: Observation, action: Action) throws -> Bool {
-        var changed = old.pid != next.pid || old.windowID != next.windowID ||
-            old.ax.focusedRole != next.ax.focusedRole || old.ax.focusedFrame != next.ax.focusedFrame ||
-            old.ax.windowTitle != next.ax.windowTitle
-        if !changed,old.limitedSharing || next.limitedSharing {
-            changed=old.ax.items.map(\.label) != next.ax.items.map(\.label)
-        } else if !changed,let target=try? action.target(in:old), [.click,.clickElement,.scroll].contains(action.kind) {
-            let p=old.picture.patch(target,in:old.bounds)
-            let n=next.picture.patch(target,in:next.bounds)
-            let total=Core.change(old.picture.sample,next.picture.sample)
-            changed = !Picture.samePatch(p,n,strict:false) || (total<0.055 && total>0.00012) ||
-                old.ax.items.map(\.label) != next.ax.items.map(\.label)
-        } else if !changed {
-            changed=Core.change(old.picture.sample,next.picture.sample)>0.00012
+    @discardableResult
+    mutating func recordShell(exitCode: Int) throws -> Bool {
+        let succeeded = (exitCode == 0)
+        stagnantClick = nil
+        if succeeded {
+            ineffective = 0
+        } else {
+            ineffective += 1
+            if ineffective >= 5 {
+                throw DiveError("连续多次命令执行失败，已暂停。请检查命令或环境。")
+            }
+        }
+        return succeeded
+    }
+    mutating func observed(_ old: Observation, _ next: Observation, action: Action, shellExitCode: Int? = nil) throws -> Bool {
+        var changed: Bool
+        if action.kind == .shell, let shellExitCode {
+            changed = (shellExitCode == 0)
+        } else {
+            changed = old.pid != next.pid || old.windowID != next.windowID ||
+                old.ax.focusedRole != next.ax.focusedRole || old.ax.focusedFrame != next.ax.focusedFrame ||
+                old.ax.windowTitle != next.ax.windowTitle
+            if !changed,old.limitedSharing || next.limitedSharing {
+                changed=old.ax.items.map(\.label) != next.ax.items.map(\.label)
+            } else if !changed,let target=try? action.target(in:old), [.click,.clickElement,.scroll].contains(action.kind) {
+                let p=old.picture.patch(target,in:old.bounds)
+                let n=next.picture.patch(target,in:next.bounds)
+                let total=Core.change(old.picture.sample,next.picture.sample)
+                changed = !Picture.samePatch(p,n,strict:false) || (total<0.055 && total>0.00012) ||
+                    old.ax.items.map(\.label) != next.ax.items.map(\.label)
+            } else if !changed {
+                changed=Core.change(old.picture.sample,next.picture.sample)>0.00012
+            }
         }
         if action.effect {
             stagnantClick=nil
             if !changed, [.click,.clickElement].contains(action.kind),let point=try? action.target(in:old) {
                 stagnantClick=(old.pid,old.windowID,point)
             }
-            if action.kind == .scroll && changed {
+            if (action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) && changed {
                 same = 0
             }
             ineffective = changed ? 0 : ineffective + 1
-            let stagnantLimit = action.kind == .scroll ? 4 : 3
-            if ineffective >= stagnantLimit { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
+            let stagnantLimit = [.scroll, .drag, .stroke, .key, .shell].contains(action.kind) ? 5 : 3
+            if ineffective >= stagnantLimit { throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。") }
         } else if action.kind == .wait || action.kind == .inspect {
             if changed {
                 same = 0
@@ -753,18 +875,18 @@ struct ProgressGuard {
         }
         return changed
     }
-    mutating func accept(_ feedback: ActionFeedback, before old: Observation, action: Action) throws -> Bool {
-        let changed = feedback.changed
+    mutating func accept(_ feedback: ActionFeedback, before old: Observation, action: Action, shellExitCode: Int? = nil) throws -> Bool {
+        let changed: Bool = (action.kind == .shell && shellExitCode != nil) ? (shellExitCode == 0) : feedback.changed
         if action.effect {
             stagnantClick = nil
             if !changed, [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 stagnantClick = (old.pid, old.windowID, point)
             }
-            if action.kind == .scroll && changed {
+            if (action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) && changed {
                 same = 0
             }
             ineffective = changed ? 0 : ineffective + 1
-            let stagnantLimit = [.scroll, .click, .clickElement].contains(action.kind) ? 5 : 3
+            let stagnantLimit = [.scroll, .click, .clickElement, .drag, .stroke, .key, .shell].contains(action.kind) ? 5 : 3
             if ineffective >= stagnantLimit {
                 throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。")
             }

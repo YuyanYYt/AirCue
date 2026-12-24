@@ -42,8 +42,13 @@ struct ActionFeedback: Sendable {
     private let kind: Kind
     private let editingKey: Bool
 
-    private static func isEditorEditingKey(_ action: Action) -> Bool {
-        guard action.kind == .key, let keys = action.keys else { return false }
+    private static let editableRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
+    ]
+
+    private static func isEditorEditingKey(_ action: Action, in frame: Observation) -> Bool {
+        guard editableRoles.contains(frame.ax.focusedRole),
+              action.kind == .key, let keys = action.keys else { return false }
         return keys == ["BACKSPACE"] || keys == ["FORWARD_DELETE"] ||
             keys == ["CMD", "A"] || keys == ["CMD", "X"] || keys == ["CMD", "BACKSPACE"]
     }
@@ -92,11 +97,18 @@ struct ActionFeedback: Sendable {
         action: Action,
         settleMS: Int,
         practice: Bool,
+        anchorMS: Int? = nil,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
         observe: () async throws -> Observation
     ) async throws -> Self {
-        let start = nowMS()
+        let currentNow = nowMS()
+        let start: Int
+        if let anchorMS, anchorMS <= currentNow, currentNow - anchorMS <= 1000 {
+            start = anchorMS
+        } else {
+            start = currentNow
+        }
         let nominal = min(1200, max(100, settleMS))
         let single = practice || !action.effect || action.kind == .mouseDown || action.kind == .mouseUp
         let canNavigate = [.activate, .click, .clickElement].contains(action.kind) ||
@@ -111,6 +123,7 @@ struct ActionFeedback: Sendable {
         }
         var due = single ? 0 : min(first, max(first, nominal / 2))
         let region = Region(action, in: before)
+        let editingKey = isEditorEditingKey(action, in: before)
         var prior: Self?
         var samples = 0
         while true {
@@ -121,13 +134,13 @@ struct ActionFeedback: Sendable {
             let frame = try await observe()
             try Task.checkCancellation()
             samples += 1
-            let result = compare(before: before, after: frame, kind: action.kind, editingKey: isEditorEditingKey(action), region: region, samples: samples, practice: practice)
+            let result = compare(before: before, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: samples, practice: practice)
             if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
                 return result
             }
 
             if result.changed, let prior, prior.evidence == result.evidence {
-                let movement = compare(before: prior.frame, after: frame, kind: action.kind, editingKey: isEditorEditingKey(action), region: region, samples: 1, practice: practice)
+                let movement = compare(before: prior.frame, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: 1, practice: practice)
                 if !movement.changed { return result }
             }
 
@@ -145,7 +158,7 @@ struct ActionFeedback: Sendable {
     }
 
     static func compare(before: Observation, after: Observation, action: Action, practice: Bool = false) -> Self {
-        compare(before: before, after: after, kind: action.kind, editingKey: isEditorEditingKey(action), region: Region(action, in: before), samples: 1, practice: practice)
+        compare(before: before, after: after, kind: action.kind, editingKey: isEditorEditingKey(action, in: before), region: Region(action, in: before), samples: 1, practice: practice)
     }
 
     private static func compare(before: Observation, after: Observation, kind: Kind, editingKey: Bool, region: Region, samples: Int, practice: Bool = false) -> Self {
@@ -184,6 +197,9 @@ struct ActionFeedback: Sendable {
             return result(.unchanged)
         }
         if region.differs(before, after, total: total, editingKey: editingKey) { return result(region.evidence) }
+        if (kind == .drag || kind == .stroke), total > 0.0012 {
+            return result(.screen)
+        }
         if !practice, editor {
             return result(.focusReady)
         }
@@ -209,12 +225,46 @@ struct ActionFeedback: Sendable {
     private enum Region {
         case point(CGPoint)
         case area(CGRect, Evidence)
+        case workspace(CGRect)
         case screen
 
         init(_ action: Action, in frame: Observation) {
-            if (action.kind == .text || ActionFeedback.isEditorEditingKey(action)),
+            if action.kind == .drag || action.kind == .stroke {
+                let anchors: [CGPoint]
+                if action.kind == .stroke {
+                    anchors = (action.points ?? []).map { $0.global(in: frame.bounds) }
+                } else {
+                    anchors = [
+                        action.from?.global(in: frame.bounds),
+                        action.to?.global(in: frame.bounds)
+                    ].compactMap { $0 }
+                }
+                if !anchors.isEmpty {
+                    let minX = anchors.map(\.x).min() ?? frame.bounds.minX
+                    let maxX = anchors.map(\.x).max() ?? frame.bounds.maxX
+                    let minY = anchors.map(\.y).min() ?? frame.bounds.minY
+                    let maxY = anchors.map(\.y).max() ?? frame.bounds.maxY
+                    let expanded = CGRect(
+                        x: minX - 80,
+                        y: minY - 80,
+                        width: (maxX - minX) + 160,
+                        height: (maxY - minY) + 160
+                    ).intersection(frame.bounds)
+                    if !expanded.isNull && !expanded.isEmpty {
+                        self = .area(expanded, .target)
+                        return
+                    }
+                }
+                self = .screen
+                return
+            }
+            if (action.kind == .text || ActionFeedback.isEditorEditingKey(action, in: frame)),
                let field = frame.ax.focusedFrame, field.intersects(frame.bounds) {
                 self = .area(field, .editor)
+            } else if action.kind == .key && !ActionFeedback.editableRoles.contains(frame.ax.focusedRole) {
+                let win = frame.effectiveWindowBounds.intersection(frame.bounds)
+                let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
+                self = .workspace(scope)
             } else if let point = try? action.target(in: frame) {
                 if action.kind == .scroll {
                     let window = frame.viewport(at: point)
@@ -234,7 +284,7 @@ struct ActionFeedback: Sendable {
             switch self {
             case .point: return .target
             case .area(_, let type): return type
-            case .screen: return .screen
+            case .workspace, .screen: return .screen
             }
         }
 
@@ -246,7 +296,7 @@ struct ActionFeedback: Sendable {
             switch self {
             case .point(let pt):
                 return expanded.contains(pt)
-            case .area(let rect, _):
+            case .area(let rect, _), .workspace(let rect):
                 return expanded.intersects(rect)
             case .screen:
                 return true
@@ -268,6 +318,8 @@ struct ActionFeedback: Sendable {
                     guard item.frame.insetBy(dx: -64, dy: -80).contains(point) else { continue }
                     label = nil
                 case .area(let area, _) where !item.frame.intersects(area):
+                    continue
+                case .workspace(let area) where !item.frame.intersects(area):
                     continue
                 default:
                     break
@@ -335,6 +387,29 @@ struct ActionFeedback: Sendable {
                 guard let a = sample(before), let b = sample(after) else { return false }
                 let editorThreshold = editingKey ? 0.016 : 0.001
                 return Core.change(a, b) > (type == .editor ? editorThreshold : 0.003)
+            case .workspace(let rect):
+                if rect.close(to: before.bounds, tolerance: 2) {
+                    return total > 0.00012
+                }
+                func sampleWorkspace(_ frame: Observation) -> [UInt8]? {
+                    let image = frame.picture.image
+                    let box = rect.intersection(frame.bounds)
+                    guard !box.isEmpty else { return nil }
+                    let scaleX = CGFloat(image.width) / frame.bounds.width
+                    let scaleY = CGFloat(image.height) / frame.bounds.height
+                    let pixels = CGRect(
+                        x: (box.minX - frame.bounds.minX) * scaleX,
+                        y: (box.minY - frame.bounds.minY) * scaleY,
+                        width: box.width * scaleX,
+                        height: box.height * scaleY
+                    )
+                    guard let crop = image.cropping(to: pixels.integral) else { return nil }
+                    return try? Picture.luma(crop, width: 320, height: 200)
+                }
+                if let a = sampleWorkspace(before), let b = sampleWorkspace(after) {
+                    return Core.change(a, b) > 0.00012
+                }
+                return total > 0.0012
             case .screen:
                 return total > 0.00012
             }

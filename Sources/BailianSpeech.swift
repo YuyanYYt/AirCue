@@ -151,7 +151,7 @@ final class BailianSpeech: SpeechTransport, @unchecked Sendable {
         var payload:[String:Any]=["input":[String:String]()]
         if !finish {
             var parameters:[String:Any]=["format":"pcm","sample_rate":16000,
-                "max_sentence_silence":500,"language_hints":["zh"],"heartbeat":true]
+                "max_sentence_silence":320,"language_hints":["zh"],"heartbeat":true]
             if model == .qwen {parameters["vad_model"]="near_meeting_16k"}
             payload["task_group"]="audio"
             payload["task"]="asr"

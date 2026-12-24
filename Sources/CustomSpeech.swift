@@ -404,7 +404,7 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
                 "type": "server_vad",
                 "threshold": 0.4,
                 "prefix_padding_ms": 180,
-                "silence_duration_ms": 360
+                "silence_duration_ms": 300
             ]
         ]
         let event: [String: Any] = [
@@ -453,11 +453,16 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
                 let msg = ((obj["error"] as? [String: Any])?["message"] as? String) ?? "自定义实时语音返回错误。"
                 throw DiveError(msg.redacted)
             case "input_audio_buffer.speech_started":
-                lock.withLock {
+                let sid = lock.withLock { () -> Int in
                     currentTranscript = ""
                     sentenceCounter += 1
                     activeSentenceID = sentenceCounter
+                    return activeSentenceID
                 }
+                return SpeechPacket(text: "", parts: [], last: false, sentenceID: sid, sentenceEnded: false, speechActivity: true)
+            case "input_audio_buffer.speech_stopped":
+                let sid = lock.withLock { activeSentenceID }
+                return SpeechPacket(text: "", parts: [], last: false, sentenceID: sid, sentenceEnded: false, speechActivity: false)
             case "conversation.item.input_audio_transcription.delta":
                 let delta = (obj["delta"] as? String) ?? (obj["stash"] as? String) ?? ""
                 guard !delta.isEmpty else { continue }

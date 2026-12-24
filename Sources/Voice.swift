@@ -264,6 +264,32 @@ struct TranscriptCursor {
         }
         return nil
     }
+    struct Clause: Equatable, Sendable {
+        let text: String
+        let continuation: Bool
+    }
+
+    private var sentenceHasEmittedClause = false
+
+    /// Multi-clause wrapper around `update(_:settled:)` preserving `continuation` semantics
+    /// (true when a subsequent clause arrives within the same acoustic sentence).
+    mutating func clauses(_ event: SpeechPacket, settled: Bool = false) -> [Clause] {
+        let priorSentence = currentSentence
+        let lines = update(event, settled: settled)
+        if event.sentenceID != nil && priorSentence != event.sentenceID && priorSentence != nil {
+            sentenceHasEmittedClause = false
+        }
+        var out = [Clause]()
+        for line in lines {
+            out.append(Clause(text: line, continuation: sentenceHasEmittedClause))
+            sentenceHasEmittedClause = true
+        }
+        if settled || event.last || event.sentenceEnded {
+            sentenceHasEmittedClause = false
+        }
+        return out
+    }
+
     mutating func update(_ event:SpeechPacket,settled:Bool=false)->[String] {
         livePartial=nil
         guard begin(event) else {return []}
@@ -448,7 +474,10 @@ final class VoiceInput:ObservableObject {
     var onFailure:((String)->Void)?
     var onPartial:((String)->Void)?
     var onUncommittedPartial:((String)->Void)?
+    var onSpeechActivity:((Bool, UInt64)->Void)?
+    var onSilencePrefetch:((UInt64)->Void)?
     var onTiming:((String,Date,String)->Void)?
+    private let localVAD = LocalAcousticVAD()
     var hasMicAccess:Bool { AVCaptureDevice.authorizationStatus(for:.audio) == .authorized }
     var hasSpeechAccess:Bool { SFSpeechRecognizer.authorizationStatus() == .authorized }
     private var engine:AVAudioEngine?
@@ -475,6 +504,32 @@ final class VoiceInput:ObservableObject {
     private var reconnectAttempts=0
     var isFinishing:Bool {finishing != nil}
     private var lastAudio=Date()
+    var dynamicHotwords: [String] = []
+
+    /// Extracts up to `limit` clean, deduplicated screen terms from foreground AX controls
+    /// and window title (0ms cloud latency, zero app hardcoding) for ASR hotwords & VLM homophone repair.
+    nonisolated static func extractScreenHotwords(from frame: Observation, limit: Int = 30) -> [String] {
+        var seen = Set<String>()
+        var terms = [String]()
+        func consider(_ raw: String) {
+            let trimmed = raw.trimmed
+            guard trimmed.count >= 2, trimmed.count <= 24 else { return }
+            guard trimmed == trimmed.redacted else { return }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { return }
+            terms.append(trimmed)
+        }
+        consider(frame.name)
+        for chunk in frame.ax.windowTitle.split(whereSeparator: { " -—|·•/\\()[]（）【】".contains($0) }) {
+            consider(String(chunk))
+            if terms.count >= limit { return terms }
+        }
+        for item in frame.ax.items where !item.windowControl && !item.isProtectedInput {
+            consider(item.label)
+            if terms.count >= limit { break }
+        }
+        return terms
+    }
 
     init() {
         let gate = echoGate
@@ -579,7 +634,13 @@ final class VoiceInput:ObservableObject {
                 req.requiresOnDeviceRecognition=recognizer.supportsOnDeviceRecognition
                 req.shouldReportPartialResults=true
                 req.addsPunctuation=true
-                req.contextualStrings=["浏览器","点击","发送","切换到","关闭窗口","搜索","打开","输入"]
+                let baseHotwords = ["浏览器","点击","发送","切换到","关闭窗口","搜索","打开","输入"]
+                var combinedHotwords = baseHotwords
+                for word in dynamicHotwords where !combinedHotwords.contains(word) {
+                    combinedHotwords.append(word)
+                    if combinedHotwords.count >= 40 { break }
+                }
+                req.contextualStrings = combinedHotwords
                 recognition=recognizer.recognitionTask(with:req){[weak self] value,error in
                     let text=value?.bestTranscription.formattedString
                     let final=value?.isFinal ?? false
@@ -601,6 +662,9 @@ final class VoiceInput:ObservableObject {
                 }
             }
             let gate = self.echoGate
+            let vad = self.localVAD
+            vad.reset()
+            let sampleRate = format.sampleRate
             let process: @Sendable (AVAudioPCMBuffer)->Void = { [weak self] buffer in
                 if gate.shouldSuppressMicInput {
                     return
@@ -619,23 +683,38 @@ final class VoiceInput:ObservableObject {
                 var sum:Float=0
                 for i in stride(from:0,to:n,by:4) {sum += samples[i]*samples[i]}
                 let value=min(1,Double(sqrt(sum/Float(max(n/4,1))))*10)
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let vadEvent = vad.process(samples: samples, count: n, sampleRate: sampleRate, uptimeNs: nowNs)
                 Task { @MainActor [weak self] in
                     guard let self,self.generation==current,self.isRecording else {return}
                     self.level=value
                     if value>0.055 {self.lastAudio=Date()}
+                    switch vadEvent {
+                    case .none:
+                        break
+                    case .speechStarted(let ticks):
+                        self.onSpeechActivity?(true, ticks)
+                    case .silencePrefetch(let ticks):
+                        self.onSilencePrefetch?(ticks)
+                    case .speechEnded(let ticks):
+                        self.onSpeechActivity?(false, ticks)
+                    }
                 }
             }
             let capture=Date()
+            // Keep passive tap without `setVoiceProcessingEnabled(true)` to preserve Bluetooth A2DP fidelity.
+            // 1024 frames @ 48 kHz ≈ 21.3ms latency per audio block.
+            let lowLatencyFrames = AVAudioFrameCount(max(512, min(1024, Int((format.sampleRate / 48.0).rounded()))))
             #if compiler(>=6.4)
             if #available(macOS 27,*) {
-                try input.installAudioTap(onBus:0,bufferSize:AVAudioFrameCount(format.sampleRate/10),format:format) { buffer,_ in
+                try input.installAudioTap(onBus:0,bufferSize:lowLatencyFrames,format:format) { buffer,_ in
                     process(AVAudioPCMBuffer(copying:buffer))
                 }
             } else {
-                input.installTap(onBus:0,bufferSize:4096,format:format) {buf,_ in process(buf)}
+                input.installTap(onBus:0,bufferSize:lowLatencyFrames,format:format) {buf,_ in process(buf)}
             }
             #else
-            input.installTap(onBus:0,bufferSize:4096,format:format) {buf,_ in process(buf)}
+            input.installTap(onBus:0,bufferSize:lowLatencyFrames,format:format) {buf,_ in process(buf)}
             #endif
             tap=true
             engine.prepare()
@@ -658,15 +737,16 @@ final class VoiceInput:ObservableObject {
         } catch {fail(error.localizedDescription.redacted)}
     }
     // The socket drains PCM independently of UI redraws, AX IPC and file I/O.
+    // 1280 bytes @ 16 kHz PCM16 = 40ms chunks (down from 100ms) for snappy WS ASR & barge-in.
     nonisolated static func sendFrames(_ frames:AsyncStream<Data>,via transport:any SpeechTransport) async throws {
         var data=Data()
         for await chunk in frames {
             try Task.checkCancellation()
             data.append(chunk)
-            while data.count>=3200 {
+            while data.count>=1280 {
                 try Task.checkCancellation()
-                let part=Data(data.prefix(3200))
-                data.removeFirst(3200)
+                let part=Data(data.prefix(1280))
+                data.removeFirst(1280)
                 try await transport.push(part,last:false)
             }
         }
@@ -739,7 +819,11 @@ final class VoiceInput:ObservableObject {
         }
     }
     private func consume(_ packet:SpeechPacket,settled:Bool=false,session:UUID) {
-        guard session==generation,!packet.text.isEmpty || !packet.parts.isEmpty else {return}
+        guard session==generation else {return}
+        if let active = packet.speechActivity {
+            onSpeechActivity?(active, DispatchTime.now().uptimeNanoseconds)
+        }
+        guard !packet.text.isEmpty || !packet.parts.isEmpty else {return}
         if !didHear {
             didHear=true
             reconnectAttempts=0

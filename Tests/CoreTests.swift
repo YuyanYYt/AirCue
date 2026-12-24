@@ -46,6 +46,7 @@ actor Stub:ActionPlanner {
             try await LiveSiteTests.run()
             try await LiveSceneTests.run()
             try await LiveModelRoutingTests.run()
+            try await LiveLongHorizonTests.run()
             try WebScopeTests.run()
             return
         }
@@ -615,10 +616,12 @@ actor Stub:ActionPlanner {
         var budget=TargetRefreshBudget()
         try check(budget.retry(),"transient movement")
         budget.dispatched(locate)
-        try check(budget.retry() && budget.retry(),"movement separated by input must not abort a session")
+        try check(budget.retry() && budget.retry() && budget.retry() && budget.retry(),"movement separated by input allows up to 4 retries before 5th consecutive miss stops")
         budget.dispatched(Action(kind:.wait,ms:90))
         budget.dispatched(Action(kind:.inspect,x:10,y:10))
-        try check(!budget.retry(),"three consecutive misses stop, even with a wait or inspect")
+        try check(!budget.retry(),"five consecutive misses stop, even with a wait or inspect")
+        budget.reset()
+        try check(budget.misses==0 && budget.retry(),"explicit reset restores refresh budget")
         budget.dispatched(enter)
         try check(budget.misses==0,"a delivered key starts a fresh observation sequence")
         let cardPoint=try locate.target(in:light)!
@@ -708,6 +711,7 @@ actor Stub:ActionPlanner {
         try await testGate2Regressions(base:base,key:key)
         try testRealtimeVideoStreaming(base:base)
         try await testRealtimeSocketFramingAndReconnect()
+        try await LiveLongHorizonTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
     }
@@ -756,7 +760,7 @@ private extension CoreTests {
         let respJsonBody = try JSONSerialization.jsonObject(with: respJsonReq.httpBody!) as! [String: Any]
         try check(respJsonReq.url?.absoluteString == "https://api.openai.com/v1/responses", "responses endpoint")
         try check((respJsonBody["instructions"] as? String)?.contains("macOS 操作员") == true, "responses instructions")
-        try check((respJsonBody["max_output_tokens"] as? Int) == 2048, "responses max_output_tokens when thinking enabled")
+        try check((respJsonBody["max_output_tokens"] as? Int) == 4096, "responses max_output_tokens when thinking enabled")
         try check(((respJsonBody["text"] as? [String: Any])?["format"] as? [String: String])?["type"] == "json_object", "responses json_object")
         try check((respJsonBody["reasoning"] as? [String: String])?["effort"] == "medium", "responses reasoning effort")
         let inputArr = respJsonBody["input"] as! [[String: Any]]

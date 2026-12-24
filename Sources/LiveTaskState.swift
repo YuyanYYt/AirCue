@@ -333,6 +333,7 @@ struct CompletionTracker {
     private(set) var inAppEffects = 0
     private(set) var lastEvidence: ActionFeedback.Evidence?
     private var stalledReports = 0
+    private var verifiedSinceLastStall = 0
     private var requiresProof = false
     private var sawFollowUpFrame = false
 
@@ -346,6 +347,12 @@ struct CompletionTracker {
         if action.kind != .activate { inAppEffects += 1 }
         sawFollowUpFrame = false
         lastEvidence = evidence
+        if !Self.inconclusive(evidence) {
+            verifiedSinceLastStall += 1
+            if verifiedSinceLastStall >= 3 {
+                stalledReports = 0
+            }
+        }
     }
 
     private static func inconclusive(_ evidence: ActionFeedback.Evidence) -> Bool {
@@ -364,6 +371,7 @@ struct CompletionTracker {
             inconclusive && !sawFollowUpFrame
         if !incomplete && (!requireClaim || explicitProof) && !needsSettleFrame { return .accept }
         requiresProof = true
+        verifiedSinceLastStall = 0
         stalledReports += 1
         guard stalledReports <= 2 else { return .unresolved }
         let reason = incomplete ? "仍有未完成事项" : "证据不足以确认整体目标"

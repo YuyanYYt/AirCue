@@ -594,11 +594,42 @@ struct DesktopCapture: Sendable {
             }
         }
     }
+    private final class ShareableCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entry: (content: SCShareableContent, expires: ContinuousClock.Instant)?
+
+        func get() -> SCShareableContent? {
+            lock.withLock {
+                guard let entry, ContinuousClock.now < entry.expires else {
+                    self.entry = nil
+                    return nil
+                }
+                return entry.content
+            }
+        }
+
+        func set(_ content: SCShareableContent, ttlMs: Int = 400) {
+            lock.withLock {
+                entry = (content, ContinuousClock.now + .milliseconds(ttlMs))
+            }
+        }
+
+        func invalidate() {
+            lock.withLock { entry = nil }
+        }
+    }
+
+    private let shareableCache = ShareableCache()
+
     func markActionCompleted() {
         frameSlot.invalidateCachedFrame()
     }
     func invalidateSlot() {
         frameSlot.invalidate()
+        shareableCache.invalidate()
+    }
+    func invalidateShareableCache() {
+        shareableCache.invalidate()
     }
     func setAmbientFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
         frameSlot.setFrameObserver(handler)
@@ -663,10 +694,18 @@ struct DesktopCapture: Sendable {
         } else {
             frontWin = effectivePID > 0 ? Self.window(for:effectivePID) : nil
         }
-        var available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
-        for delayMs in [120, 240] where available.displays.isEmpty {
-            try await Task.sleep(for: .milliseconds(delayMs))
+        var available: SCShareableContent
+        if !ownMenu, let cached = shareableCache.get(), !cached.displays.isEmpty {
+            available = cached
+        } else {
             available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
+            for delayMs in [120, 240] where available.displays.isEmpty {
+                try await Task.sleep(for: .milliseconds(delayMs))
+                available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
+            }
+            if !ownMenu && !available.displays.isEmpty {
+                shareableCache.set(available, ttlMs: 400)
+            }
         }
         let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
         let display = available.displays.first(where: { $0.frame.contains(refPoint) })
@@ -723,6 +762,60 @@ struct DesktopCapture: Sendable {
         try Self.ensure(frame)
         return frame
     }
+    /// Lightweight, read-only pixel luma probe for thinking-phase drift monitoring.
+    /// NEVER invalidates `frameSlot`, NEVER walks the AX tree, skips capture when secure input is active,
+    /// and excludes AirCue's own windows so floating capsule animations never cause false drift.
+    func sampleLumaOnly(pid: pid_t, limit: Int = 640) async -> (sample: [UInt8], image: CGImage, bundle: String, windowTitle: String)? {
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+            return nil
+        }
+        let ownPID = getpid()
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let effectivePID: pid_t = (pid > 0 && pid != ownPID)
+            ? pid
+            : ((frontApp?.processIdentifier != ownPID ? frontApp?.processIdentifier : nil) ?? 0)
+        if effectivePID > 0 && inspector.focusProtection(pid: effectivePID) == .protected {
+            return nil
+        }
+        let frontWin = effectivePID > 0 ? Self.window(for: effectivePID) : nil
+        let bundle = (effectivePID > 0 ? NSRunningApplication(processIdentifier: effectivePID)?.bundleIdentifier : nil)
+            ?? frontApp?.bundleIdentifier ?? ""
+        guard !AppTarget.blocked(bundle) else { return nil }
+
+        let available: SCShareableContent
+        if let cached = shareableCache.get(), !cached.displays.isEmpty {
+            available = cached
+        } else if let fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                  !fetched.displays.isEmpty {
+            shareableCache.set(fetched, ttlMs: 400)
+            available = fetched
+        } else {
+            return nil
+        }
+        let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
+        guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
+            ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? available.displays.first else { return nil }
+        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+        let size = Self.dimensions(display.frame, limit: limit)
+        guard let (cg, _, limited) = try? await WindowFrames.captureDesktop(
+            display: display,
+            available: available,
+            excludedWindows: excluded,
+            onlyWindow: nil,
+            size: size,
+            validate: {
+                try Task.checkCancellation()
+                guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+                    throw WindowTransition.changing
+                }
+            }
+        ), !limited, !IsSecureEventInputEnabled() else { return nil }
+        guard let luma = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
+        let title = (effectivePID > 0 ? NSRunningApplication(processIdentifier: effectivePID)?.localizedName : nil) ?? frontApp?.localizedName ?? ""
+        return (luma, cg, bundle, title)
+    }
+
     private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }
     func hit(_ point:CGPoint,in frame:Observation) async -> AXItem? {
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
