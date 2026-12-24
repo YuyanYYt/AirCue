@@ -238,40 +238,109 @@ struct CloseCommand: Equatable {
     let named: Bool
 
     static func parse(_ text: String, apps: [AppTarget], current: AppTarget?) -> Self? {
-        let p = AppTarget.launchText(text)
+        guard !DestructiveGuard.isBatchDestructive(text) else { return nil }
+        let collapsed = DestructiveGuard.collapseStutteredVerbs(text)
+        let p = AppTarget.launchText(collapsed)
         guard !p.explicit else { return nil }
         var clean = p.rest
-        if let tail = clean.last, "吧啊呀".contains(tail) {
+        while let tail = clean.last, "。！？!，,；;吧啊呀".contains(tail) {
             clean.removeLast()
             clean = clean.trimmed
         }
-        let verbs = ["关闭","关掉","关了","关上","关一下","退出一下","退出"]
+        let quitVerbs = ["彻底关闭", "退出一下", "退出"]
+        let closeVerbs = ["关闭", "关掉", "关了", "关上", "关一下"]
+        let verbs = quitVerbs + closeVerbs
         var name: String
+        var usedQuitVerb = false
         if let verb = verbs.first(where: clean.hasPrefix) {
+            usedQuitVerb = quitVerbs.contains(verb)
             name = String(clean.dropFirst(verb.count)).trimmed
             if name.hasPrefix("一下") { name = String(name.dropFirst(2)).trimmed }
         } else if clean.hasPrefix("把") {
             if clean.hasSuffix("了") { clean.removeLast(); clean = clean.trimmed }
             guard let verb = (verbs + ["关"]).first(where: clean.hasSuffix) else { return nil }
+            usedQuitVerb = quitVerbs.contains(verb)
             name = String(clean.dropFirst().dropLast(verb.count)).trimmed
         } else {
             return nil
         }
-        if ["这个页面","当前页面","当前的页面","这个网页","当前网页","本页","本页面","本网页","这页","这一页"].contains(name) {
+        while let tail = name.last, "。！？!，,；;吧啊呀".contains(tail) {
+            name.removeLast()
+            name = name.trimmed
+        }
+        let pageAliases = ["这个页面","当前页面","当前的页面","这个网页","当前网页","本页","本页面","本网页","这页","这一页"]
+        if pageAliases.contains(name) {
             guard let current, current.webCapable else { return nil }
             return .init(intent: .closeTab, target: current, named: false)
         }
-        let ending = ["标签页","选项卡","标签","窗口","应用程序","应用","软件"].first(where: name.hasSuffix)
-        var intent: MenuIntent = .quit
-        if let ending {
-            if ["标签页","选项卡","标签"].contains(ending) { intent = .closeTab }
-            if ending == "窗口" { intent = .closeWindow }
-            name = String(name.dropLast(ending.count)).trimmed
-            for tail in ["的当前","当前的","当前","这个","这一个","的"] where name.hasSuffix(tail) {
-                name = String(name.dropLast(tail.count)).trimmed
+        let tabEndings = ["标签页","选项卡","标签"]
+        let pageEndings = ["页面","网页"]
+        let windowEndings = ["窗口"]
+        let genericAppEndings = ["应用程序","应用","软件","app"]
+        let roleAppEndings = ["客户端","浏览器","播放器"]
+        let determiners = ["的当前","当前的","当前","这个","这一个","我的","的"]
+        var sawTabEnding = false
+        var sawPageEnding = false
+        var sawWindowEnding = false
+        var sawAppEnding = false
+        var sawBrowserRoleEnding = false
+        var sawNonBrowserRoleEnding = false
+        var strippedAnyEnding = false
+        for _ in 0..<6 {
+            var progressed = false
+            if let ending = tabEndings.first(where: { name.hasSuffix($0) }) {
+                sawTabEnding = true
+                strippedAnyEnding = true
+                name = String(name.dropLast(ending.count)).trimmed
+                progressed = true
+            } else if let ending = pageEndings.first(where: { name.hasSuffix($0) }) {
+                sawTabEnding = true
+                sawPageEnding = true
+                strippedAnyEnding = true
+                name = String(name.dropLast(ending.count)).trimmed
+                progressed = true
+            } else if let ending = windowEndings.first(where: { name.hasSuffix($0) }) {
+                sawWindowEnding = true
+                strippedAnyEnding = true
+                name = String(name.dropLast(ending.count)).trimmed
+                progressed = true
+            } else if let ending = genericAppEndings.first(where: { name.hasSuffix($0) }) {
+                sawAppEnding = true
+                strippedAnyEnding = true
+                name = String(name.dropLast(ending.count)).trimmed
+                progressed = true
+            } else if apps.filter({ $0.matches(name) }).count != 1,
+                      let ending = roleAppEndings.first(where: { name.hasSuffix($0) && name.count > $0.count }) {
+                sawAppEnding = true
+                if ending == "浏览器" { sawBrowserRoleEnding = true } else { sawNonBrowserRoleEnding = true }
+                strippedAnyEnding = true
+                name = String(name.dropLast(ending.count)).trimmed
+                progressed = true
             }
+            for tail in determiners where name.hasSuffix(tail) {
+                name = String(name.dropLast(tail.count)).trimmed
+                progressed = true
+            }
+            if !progressed { break }
         }
-        if name.isEmpty, ending != nil, let current {
+        // Conservative 4/4 semantic boundary:
+        // - Explicit tab/page suffix -> .closeTab
+        // - Explicit quit verb ("退出/彻底关闭") without window/tab suffix -> .quit
+        // - Explicit window suffix OR generic "关闭 <App>" / "关闭这个软件" -> .closeWindow
+        let intent: MenuIntent
+        if sawTabEnding {
+            intent = .closeTab
+        } else if usedQuitVerb && !sawWindowEnding {
+            intent = .quit
+        } else if sawWindowEnding || sawAppEnding || !usedQuitVerb {
+            intent = .closeWindow
+        } else {
+            intent = .quit
+        }
+        if name.isEmpty, strippedAnyEnding, let current {
+            if sawPageEnding && !current.webCapable { return nil }
+            if sawBrowserRoleEnding && !current.webCapable { return nil }
+            if sawNonBrowserRoleEnding { return nil }
             return .init(intent: intent, target: current, named: false)
         }
         guard !name.isEmpty else { return nil }
@@ -282,6 +351,7 @@ struct CloseCommand: Equatable {
             matches = apps.filter { $0.matches(addressed) }
         }
         guard matches.count == 1, let app = matches.first else { return nil }
+        if sawPageEnding && !app.webCapable { return nil }
         return .init(intent: intent, target: app, named: true)
     }
 }

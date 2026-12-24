@@ -115,6 +115,12 @@ pub(crate) enum Action {
     Activate {
         app: String,
     },
+    Close {
+        #[serde(alias = "target")]
+        close_target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+    },
     Wait {
         #[serde(default = "wait_ms")]
         ms: u16,
@@ -477,6 +483,23 @@ impl Action {
                     && !app.contains(['/', ':', '\\', ';', '|', '\u{0}'])
                     && !app.contains("..")
             }
+            Close { close_target, app } => {
+                *close_target = close_target.trim().to_ascii_lowercase();
+                if let Some(name) = app.as_mut() {
+                    let trimmed = name.trim().to_owned();
+                    if trimmed.is_empty() {
+                        *app = None;
+                    } else {
+                        *name = trimmed;
+                    }
+                }
+                matches!(close_target.as_str(), "tab" | "window" | "app")
+                    && app.as_deref().is_none_or(|name| {
+                        clean(name, 90)
+                            && !name.contains(['/', ':', '\\', ';', '|', '\u{0}'])
+                            && !name.contains("..")
+                    })
+            }
             Wait { ms } => *ms <= 10000,
             Done { summary, completion, evidence, remaining } => {
                 for s in [evidence.as_mut(), remaining.as_mut()].into_iter().flatten() {
@@ -713,7 +736,8 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             | MouseDown { .. }
             | MouseUp { .. }
             | Drag { .. }
-            | Search { .. } => {
+            | Search { .. }
+            | Close { .. } => {
                 return (
                     Block,
                     "已拦截对凭据与密码管理工具的自动操作。",
@@ -730,7 +754,12 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             _ => {}
         }
     }
-    if let Activate { app } = &c.action {
+    let vault_app_name = match &c.action {
+        Activate { app } => Some((app.as_str(), false)),
+        Close { app: Some(app), .. } => Some((app.as_str(), true)),
+        _ => None,
+    };
+    if let Some((app, is_close)) = vault_app_name {
         let lower_app = app.trim().to_lowercase();
         if contains_any(
             &lower_app,
@@ -744,11 +773,19 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
                 "keepassxc",
             ],
         ) {
-            return (
-                Confirm,
-                "即将切换到安全或凭据管理应用，请确认。",
-                RiskLevel::High,
-            );
+            return if is_close {
+                (
+                    Block,
+                    "已拦截对凭据与密码管理工具的自动关闭操作。",
+                    RiskLevel::High,
+                )
+            } else {
+                (
+                    Confirm,
+                    "即将切换到安全或凭据管理应用，请确认。",
+                    RiskLevel::High,
+                )
+            };
         }
     }
     if is_terminal_bundle(&bundle) {
@@ -851,6 +888,7 @@ struct CompatibleCall {
     scope: Option<String>,
     site: Option<String>,
     app: Option<String>,
+    close_target: Option<String>,
     ms: Option<serde_json::Value>,
     summary: Option<String>,
     completion: Option<String>,
@@ -970,6 +1008,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "type_text" | "input_text" | "type" => ("text".into(), None, None),
         "press" | "press_key" | "hotkey" => ("key".into(), None, None),
         "activate_app" | "open_app" | "switch_app" | "open" => ("activate".into(), None, None),
+        "close_tab" | "close_window" | "close_app" | "quit_app" => ("close".into(), None, None),
         "finish" | "complete" => ("done".into(), None, None),
         "progress" | "replan" => ("done".into(), None, None),
         "draw" | "highlight" if has_annotate_payload => ("annotate".into(), None, None),
@@ -992,7 +1031,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         if completion.as_ref().is_some_and(|v| v != &raw_kind) {
             return None;
         }
-        completion = Some(raw_kind);
+        completion = Some(raw_kind.clone());
     }
     for (name, value) in [("completion", completion), ("evidence", c.evidence), ("remaining", c.remaining)] {
         if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
@@ -1131,6 +1170,25 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         if !(b.is_empty() || (!takes_button && b == "left")) {
             obj["button"] = json!(b)
         }
+    }
+    if kind == "close" {
+        let inferred_target = match raw_kind.as_str() {
+            "close_tab" => Some("tab".to_owned()),
+            "close_window" => Some("window".to_owned()),
+            "close_app" | "quit_app" => Some("app".to_owned()),
+            _ => None,
+        };
+        let explicit_target = c
+            .close_target
+            .as_deref()
+            .or(c.target.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(t) = explicit_target.or(inferred_target) {
+            obj["close_target"] = json!(t);
+        }
+    } else if c.close_target.is_some() {
+        return None;
     }
     let _ = (
         &c.reason,
@@ -1671,5 +1729,38 @@ clearAnnotations
             assert_eq!(res["commands"][0]["type"], "drawing");
             assert!(res["commands"][0]["label"].as_str().is_some(), "label dropped for {guide_json}");
         }
+    }
+
+    #[test]
+    fn controlled_close_validates_while_raw_close_chords_stay_blocked() {
+        for raw in [
+            r#"{"kind":"close","close_target":"tab"}"#,
+            r#"{"kind":"close","close_target":"window","app":"音乐"}"#,
+            r#"{"kind":"close","close_target":"app","app":"Music"}"#,
+            r#"{"kind":"close_window","app":"音乐"}"#,
+            r#"{"kind":"close_tab"}"#,
+        ] {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_some(), "close should validate: {raw} -> {v}");
+            assert_eq!(v["action"]["kind"], "close");
+        }
+        for bad in [
+            r#"{"kind":"close","close_target":"all"}"#,
+            r#"{"kind":"close","close_target":"window","app":"../etc/passwd"}"#,
+            r#"{"kind":"key","keys":["CMD","W"]}"#,
+            r#"{"kind":"key","keys":["CMD","SHIFT","W"]}"#,
+            r#"{"kind":"key","keys":["CMD","Q"]}"#,
+        ] {
+            let v = validated(bad.as_bytes());
+            assert!(v.get("action").is_none(), "must reject: {bad} -> {v}");
+        }
+        let vault_bundle_close = reviewed(
+            br#"{"action":{"kind":"close","close_target":"window"},"bundle":"com.1password.1password","role":"AXWindow","label":"","secure":false,"strict":false,"expected_app":true,"explicit_text":false}"#,
+        );
+        assert_eq!(vault_bundle_close["decision"], "block");
+        let vault_named_close = reviewed(
+            br#"{"action":{"kind":"close","close_target":"app","app":"1Password"},"bundle":"com.apple.Safari","role":"AXWindow","label":"","secure":false,"strict":false,"expected_app":false,"explicit_text":false}"#,
+        );
+        assert_eq!(vault_named_close["decision"], "block");
     }
 }

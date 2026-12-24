@@ -23,7 +23,7 @@ import Foundation
         guard tools.count == 1, let parameters = tools.first?["parameters"] as? Event,
               let fields = parameters["properties"] as? Event, let kind = fields["kind"] as? Event,
               let names = kind["enum"] as? [String] else { throw Failure.failed("missing perform_action schema") }
-        try check(Set(names) == ["scroll","drag","key","text","search","activate"] &&
+        try check(Set(names) == ["scroll","drag","key","text","search","activate","close"] &&
                   Set(parameters["required"] as? [String] ?? []) == ["goal","kind"] &&
                   parameters["additionalProperties"] as? Bool == false, "only scoped direct actions are advertised")
         try check(advertised(true, .liveTools).isEmpty && advertised(false, .liveJSON).isEmpty &&
@@ -40,7 +40,8 @@ import Foundation
             (#"{"goal":"逐字录入","kind":"text","text":"一 二  三","app":null}"#, Action(kind:.text, text:"一 二  三")),
             (#"{"goal":"访问档案站","kind":"search","text":"archive.example","scope":"navigate"}"#,
              Action(kind:.search, text:"archive.example", scope:.navigate)),
-            (#"{"goal":"切换到便签","kind":"activate","app":"便签"}"#, Action(kind:.activate, app:"便签"))
+            (#"{"goal":"切换到便签","kind":"activate","app":"便签"}"#, Action(kind:.activate, app:"便签")),
+            (#"{"goal":"关闭当前窗口","kind":"close","close_target":"window","app":"音乐"}"#, Action(kind:.close, app:"音乐", close_target:"window"))
         ]
         for (raw, expected) in valid {
             guard let decision = LiveDecision.decode(raw, function:tool) else {
@@ -80,7 +81,11 @@ import Foundation
             #"{"goal":"A","kind":"search","text":"民歌","scope":"unknown"}"#,
             #"{"goal":"A","kind":"activate","app":"file:///tmp/example"}"#,
             #"{"goal":"A","kind":"mouse_down","x":12,"y":34}"#,
-            #"{"goal":"A","kind":"click_element","id":3}"#
+            #"{"goal":"A","kind":"click_element","id":3}"#,
+            #"{"goal":"A","kind":"close","close_target":"all"}"#,
+            #"{"goal":"A","kind":"close"}"#,
+            #"{"goal":"A","kind":"key","keys":["CMD","W"]}"#,
+            #"{"goal":"A","kind":"key","keys":["CMD","Q"]}"#
         ]
         for (index, raw) in invalid.enumerated() {
             try check(LiveDecision.decode(raw, function:tool) == nil, "invalid operation \(index) accepted")

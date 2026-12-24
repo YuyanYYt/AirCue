@@ -158,7 +158,19 @@ struct UnitPoint: Codable, Equatable, Sendable {
 }
 
 enum Kind: String, Codable, Sendable, CaseIterable {
-    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, scroll, inspect, key, text, search, activate, wait, done, ask, annotate, clearAnnotations = "clear_annotations"
+    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, scroll, inspect, key, text, search, activate, close, wait, done, ask, annotate, clearAnnotations = "clear_annotations"
+}
+
+enum CloseTarget: String, Codable, Equatable, Sendable, CaseIterable {
+    case tab, window, app
+    var menuIntent: MenuIntent {
+        switch self {
+        case .tab: return .closeTab
+        case .window: return .closeWindow
+        case .app: return .quit
+        }
+    }
+    var title: String { menuIntent.description }
 }
 
 enum RiskLevel: String, Codable, Sendable {
@@ -276,7 +288,11 @@ struct Action: Codable, Equatable, Sendable {
     var keys: [String]?
     var text: String?
     var app: String?
+    var close_target: String?
     var scope: ModelSearchScope?
+    var closeTarget: CloseTarget? {
+        kind == .close ? close_target.flatMap { CloseTarget(rawValue: $0.trimmed.lowercased()) } : nil
+    }
     var site: String?
     var ms: Int?
     var summary: String?
@@ -321,6 +337,9 @@ struct Action: Codable, Equatable, Sendable {
         case .text: return "输入文字 · \((text ?? "").count) 字"
         case .search: return scope?.title ?? "应用内搜索"
         case .activate: return "切换到 " + (app ?? "")
+        case .close:
+            let base = closeTarget?.title ?? "关闭窗口"
+            return (app?.trimmed.isEmpty == false) ? "\(base)（\(app ?? "")）" : base
         case .wait: return "等待 \(ms ?? 0) 毫秒"
         case .done: return summary ?? "已完成"
         case .ask: return question ?? "等待补充"
@@ -340,6 +359,7 @@ struct Action: Codable, Equatable, Sendable {
         case .text: return "text.cursor"
         case .search: return "magnifyingglass"
         case .activate: return "macwindow.on.rectangle"
+        case .close: return "xmark.circle"
         case .wait: return "hourglass"
         case .done: return "checkmark.circle"
         case .ask: return "questionmark.bubble"
@@ -688,8 +708,9 @@ struct ProgressGuard {
         let repeatClick = near && click.contains(action.kind) && previous.map { click.contains($0.kind) } == true
         if previousPID == frame.pid && (action == previous || repeatClick) { same += 1 } else { same = 1 }
         let repeatLimit = action.kind == .scroll ? 10 : 4
-        if same >= repeatLimit || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true)) {
-            throw DiveError("检测到重复操作，已停下，避免重复输入或发送。")
+        let isItemDelete = DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole)
+        if same >= repeatLimit || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true || isItemDelete)) {
+            throw DiveError(isItemDelete ? "检测到重复删除操作，已停下，避免连续误删。" : "检测到重复操作，已停下，避免重复输入或发送。")
         }
         previous=action
         lastPoint=p
@@ -715,6 +736,9 @@ struct ProgressGuard {
             if !changed, [.click,.clickElement].contains(action.kind),let point=try? action.target(in:old) {
                 stagnantClick=(old.pid,old.windowID,point)
             }
+            if action.kind == .scroll && changed {
+                same = 0
+            }
             ineffective = changed ? 0 : ineffective + 1
             let stagnantLimit = action.kind == .scroll ? 4 : 3
             if ineffective >= stagnantLimit { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
@@ -735,6 +759,9 @@ struct ProgressGuard {
             stagnantClick = nil
             if !changed, [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 stagnantClick = (old.pid, old.windowID, point)
+            }
+            if action.kind == .scroll && changed {
+                same = 0
             }
             ineffective = changed ? 0 : ineffective + 1
             let stagnantLimit = [.scroll, .click, .clickElement].contains(action.kind) ? 5 : 3

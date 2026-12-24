@@ -165,6 +165,9 @@ final class Session: ObservableObject {
     private var liveQueue = LiveTaskQueue()
     private var liveJob: LiveRequest?
     private var liveState = LiveTaskState()
+    private var destructiveGuard = DestructiveGuard()
+    private var currentSpeechAnchor: Timeline.Anchor?
+    private var runSpeechStartedTicks: UInt64 = 0
     private var lastRunEffects = 0
     private var lastRunInAppEffects = 0
     private var lastRunWasLaunchOnly = false
@@ -467,6 +470,42 @@ final class Session: ObservableObject {
             request.utterance.trimmed == goal.trimmed && !AppTarget.hasAmbiguousRoutingMarker(goal)
     }
 
+    /// Resolves a deterministic local `ShortcutRequest` from the user's own utterance in Live mode
+    /// without breaking when Live paraphrases `decision.text` or sets `relation: .followUp`.
+    private func resolveLiveShortcut() -> ShortcutRequest? {
+        guard let request = liveJob,
+              !liveClickGoal, request.decision.kind != .resume, !request.decision.needsIntentReview,
+              request.decision.scope == nil, request.decision.query == nil,
+              !AppTarget.hasAmbiguousRoutingMarker(request.utterance),
+              CommandPlan.steps(request.utterance, apps: apps).count == 1 else { return nil }
+        return ShortcutRequest.parse(request.utterance)
+    }
+
+    /// Resolves a controlled local `CloseCommand` authorized by the user's own spoken utterance
+    /// in Live mode (including `followUp` impatient retries and recovering when Live proposed a
+    /// restricted raw `CMD+W`/`CMD+Q` chord), while deferring in-page popups/modals and
+    /// conflicting app targets to the visual model.
+    private func resolveLiveCloseCommand(front: AppTarget?) -> CloseCommand? {
+        guard let request = liveJob,
+              !liveClickGoal, request.decision.kind != .resume,
+              (!request.decision.needsIntentReview || request.decision.proposedCloseChord != nil),
+              !AppTarget.hasAmbiguousRoutingMarker(request.utterance),
+              !DestructiveGuard.isBatchDestructive(request.utterance),
+              CommandPlan.steps(request.utterance, apps: apps).count == 1 else { return nil }
+        guard let close = CloseCommand.parse(request.utterance, apps: apps, current: front) else { return nil }
+        if !request.decision.needsIntentReview {
+            let modelGoal = request.decision.text.trimmed
+            let popupMarkers = ["弹窗", "弹框", "广告", "遮罩", "浮层", "对话框", "提示框", "模态"]
+            if popupMarkers.contains(where: modelGoal.contains) && !request.utterance.contains("窗口") && !request.utterance.contains("标签") {
+                return nil
+            }
+            if let modelApp = AppTarget.explicitlyRequested(modelGoal, apps: apps), modelApp.id != close.target.id {
+                return nil
+            }
+        }
+        return close
+    }
+
     private func liveFrontApp() -> AppTarget? {
         guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
         if front.processIdentifier == getpid(), let surface = liveSampler.currentSurface(),
@@ -552,6 +591,7 @@ final class Session: ObservableObject {
 
     func clearWorkingMemory() {
         workingMemory.clearSession()
+        destructiveGuard.reset()
         if !busy { liveState = LiveTaskState() }
         showBanner("已清空本次对话记忆")
     }
@@ -568,7 +608,8 @@ final class Session: ObservableObject {
         var parts = [String]()
         if !work.isEmpty { parts.append("本轮上下文：\(work)") }
         if !pref.isEmpty { parts.append("按需偏好：\(pref)") }
-        return String(parts.joined(separator: "；").prefix(640))
+        if let recentClose = destructiveGuard.summaryForModel() { parts.append(recentClose) }
+        return String(parts.joined(separator: "；").prefix(760))
     }
 
     private func onDemandPreferenceLine(for query: String, appName: String) -> String? {
@@ -846,8 +887,8 @@ final class Session: ObservableObject {
         webrtc.onLivePartial = { [weak self] text in
             self?.partialSpeech(text)
         }
-        webrtc.onUtterance = { [weak self] text, _ in
-            self?.receivedSpeech(text)
+        webrtc.onUtterance = { [weak self] text, anchor in
+            self?.receivedSpeech(text, anchor: anchor)
         }
         webrtc.onHeard = { [weak self] text in
             guard let self else { return }
@@ -1618,7 +1659,7 @@ final class Session: ObservableObject {
         voiceEvent(replacing ? "voice.steer":"voice.stop_cmd",
                    (replacing ? "改口，取消尚未派发的动作":(partial ? "听到口头暂停":"已停止本轮操作"))+" · 第 \(steering.revision) 次调整，保持聆听",since:start)
     }
-    private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool) {
+    private func enqueueSpeechPhrases(_ phrases:[String],literal:Bool,anchor:Timeline.Anchor?=nil) {
         for (i,rawPhrase) in phrases.enumerated() {
             let phrase = literal ? rawPhrase : SpokenEdit.resolvingInline(rawPhrase, target: currentTarget, apps: apps)
             var request=phrase
@@ -1727,6 +1768,13 @@ final class Session: ObservableObject {
                     lastUserUtterance = request
                 }
             }
+            if !reconsider && !literal && !DestructiveGuard.hasExplicitRepeatOrBatch(phrase) {
+                if CloseCommand.parse(phrase, apps: apps, current: currentTarget) != nil,
+                   let tail = backlog.last, SpeechSteering.equivalent(phrase, tail) {
+                    voiceEvent("voice.dedup", "同句重复关闭指令已折叠为单次")
+                    continue
+                }
+            }
             if reconsider {
                 let decision=steering.classify(phrase,active:busy ? activeGoal:nil,queued:backlog.last,
                     target:currentTarget,apps:apps,dictating:literal)
@@ -1745,11 +1793,11 @@ final class Session: ObservableObject {
             }
             guard backlog.count<12 else {stop("待处理指令过多，已暂停。");return}
             backlog.append(request)
-            speechTimes.append(.init())
+            speechTimes.append(anchor ?? .init())
         }
         advanceSpeech()
     }
-    private func receivedSpeech(_ text:String) {
+    private func receivedSpeech(_ text:String,anchor:Timeline.Anchor?=nil) {
         guard listening,!text.trimmed.isEmpty,text==text.redacted,text.count<=4000 else {return}
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
@@ -1780,7 +1828,7 @@ final class Session: ObservableObject {
                 let effective = chatText.isEmpty ? input.trimmed : chatText
                 lastUserUtterance = effective
                 voiceEvent("voice.chat", effective)
-                enqueueSpeechPhrases([effective], literal: false)
+                enqueueSpeechPhrases([effective], literal: false, anchor: anchor)
                 return
             }
             voiceEvent(hold ? "asr.hold":"asr.ignored",hold ? "等待下一段补全指令":"未识别到操作意图")
@@ -1790,7 +1838,7 @@ final class Session: ObservableObject {
         } else if let latest = phrases.last {
             lastUserUtterance = latest
         }
-        enqueueSpeechPhrases(phrases,literal:literal)
+        enqueueSpeechPhrases(phrases,literal:literal,anchor:anchor)
         if speechCommands.pending != nil && !speechCommands.protectsDictation && !speechCommands.holdsIncompleteVerbStub {
             pendingSpeechFlushTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(1100))
@@ -1850,6 +1898,7 @@ final class Session: ObservableObject {
         let guideCmd=handleGuideCommandIfNeeded(text)
         oneShotGuideForRun=guideCmd.oneShotGuide
         instruction=text
+        currentSpeechAnchor = enqueued
         fromSpeech=true
         start()
         if busy {measure("voice.dequeue",enqueued,"指令进入执行器，待处理 \(backlog.count) 条")}
@@ -1934,7 +1983,8 @@ final class Session: ObservableObject {
                 return
             }
         }
-        let localShortcut = (liveFastOK && !simulation && !prefs.strict) ? ShortcutRequest.parse(goal) : nil
+        let localShortcut: ShortcutRequest? = (simulation || prefs.strict) ? nil :
+            (usesLiveDelegation ? resolveLiveShortcut() : (liveFastOK ? ShortcutRequest.parse(goal) : nil))
         guard configured || (!simulation && (WindowFrames.localCheck(goal) || localShortcut != nil)) else {page = .settings;flash="请先保存模型连接。";onMain?();return}
         if simulation {
             page = .practice
@@ -1958,7 +2008,7 @@ final class Session: ObservableObject {
         }
         let chosen: AppTarget?
         if usesLiveDelegation {
-            let closeTarget = (liveFastOK && !prefs.strict) ? CloseCommand.parse(goal, apps: apps, current: liveFront)?.target : nil
+            let closeTarget = !prefs.strict ? resolveLiveCloseCommand(front: liveFront)?.target : nil
             let resumedTarget = (liveJob?.decision.kind == .resume || liveJob?.decision.relation == .followUp)
                 ? liveJob?.resumeFrom?.targetBundle.flatMap { bid in apps.first(where: { $0.id == bid }) }
                 : nil
@@ -1979,6 +2029,8 @@ final class Session: ObservableObject {
         currentVoice=fromSpeech ? voiceSession.uuidString:nil
         steering.begin()
         taskStart = .init()
+        runSpeechStartedTicks = liveJob?.anchor.ticks ?? currentSpeechAnchor?.ticks ?? taskStart.ticks
+        currentSpeechAnchor = nil
         let name=simulation ? "练习会话" : (target?.name ?? "桌面")
         currentTarget=target
         let userSelectedApp = selectedWhileActive
@@ -2466,9 +2518,11 @@ extension Session {
             guard step<loopMaxSteps else {throw DiveError("已到单次任务的步数上限，请检查当前结果。")}
             let stage=Timeline.Anchor()
             let allowLocalClause = !usesLiveDelegation || allowLiveLocalFastPath(goal)
-            let shortcut = (!allowLocalClause || practiceMode || guideForRun) ? nil : ShortcutRequest.parse(goal)
+            let shortcut: ShortcutRequest? = (practiceMode || guideForRun) ? nil :
+                (usesLiveDelegation ? resolveLiveShortcut() : (allowLocalClause ? ShortcutRequest.parse(goal) : nil))
             let closeBase = usesLiveDelegation ? liveFrontApp() : (currentTarget ?? target)
-            let close = (!allowLocalClause || practiceMode || strictForRun || guideForRun || shortcut != nil) ? nil : CloseCommand.parse(goal, apps: apps, current: closeBase)
+            let close: CloseCommand? = (practiceMode || strictForRun || guideForRun || shortcut != nil) ? nil :
+                (usesLiveDelegation ? resolveLiveCloseCommand(front: closeBase) : (allowLocalClause ? CloseCommand.parse(goal, apps: apps, current: closeBase) : nil))
             var shortcutApp: AppTarget?
             if case let .spotlightOpen(name) = shortcut {
                 shortcutApp = try catalog.resolve(name)
@@ -2494,7 +2548,7 @@ extension Session {
                 guard let completed=try await performShortcut(shortcut,target:app,id:id) else {return}
                 result=completed
             } else if let close {
-                result=try await closeRequested(close,id:id)
+                result=try await closeRequested(close,id:id,utterance:liveOriginalUtterance ?? goal,speechStartedTicks:runSpeechStartedTicks,voiceEpoch:liveJob?.epoch)
             } else {
                 guard let completed=try await performGoal(goal,id:id,target:app,guideForRun:guideForRun) else {return}
                 result=completed
@@ -2593,7 +2647,7 @@ extension Session {
                 let openTabs = await desktop.inspector.tabCount(pid, in: frame.effectiveWindowBounds) ?? 0
                 if backBinding == .disabled, openTabs >= 2 {
                     measure("nav.back.closetab", start, "当前新标签页无后退历史，自动关闭新开标签页幂等回归原页面", frame: frame, route: "idempotent.closeTab")
-                    return try await closeRequested(CloseCommand(intent: .closeTab, target: browserApp, named: false), id: id)
+                    return try await closeRequested(CloseCommand(intent: .closeTab, target: browserApp, named: false), id: id, bypassCausalGuard: true)
                 }
             }
             let plan=try await request.resolveKeys(in:frame,inspector:desktop.inspector)
@@ -2630,21 +2684,107 @@ extension Session {
                 let openTabs = await desktop.inspector.tabCount(pid, in: afterBack.effectiveWindowBounds) ?? 0
                 if noNavigation && openTabs >= 2 {
                     measure("nav.back.closetab", start, "后退未发生跳转（新开标签页），自动关闭当前标签页幂等回到原页", frame: afterBack, route: "idempotent.closeTab")
-                    return try await closeRequested(CloseCommand(intent: .closeTab, target: browserApp, named: false), id: id)
+                    return try await closeRequested(CloseCommand(intent: .closeTab, target: browserApp, named: false), id: id, bypassCausalGuard: true)
                 }
             }
             return "已向 \(frame.name) 发送 \(chordLabel)（\(plan.description)）。"
         }
     }
 
-    private func closeRequested(_ command:CloseCommand,id:UUID) async throws -> String {
+    private func closeRequested(
+        _ command: CloseCommand,
+        id: UUID,
+        utterance: String = "",
+        speechStartedTicks: UInt64? = nil,
+        voiceEpoch: Int? = nil,
+        bypassCausalGuard: Bool = false
+    ) async throws -> String {
         let start=Timeline.Anchor()
         let target=command.target,intent=command.intent
+        let effectiveUtterance = utterance.trimmed.isEmpty ? activeGoal : utterance
+        let effectiveSpeechTicks = speechStartedTicks ?? runSpeechStartedTicks
         let workspace=NSWorkspace.shared
         let matches=workspace.runningApplications.filter{$0.bundleIdentifier==target.id && !$0.isTerminated}
         guard matches.count==1,let running=matches.first else {throw DiveError("未找到唯一运行中的目标应用。")}
         try await LiveDispatchGate.beforeInput()
         try guardCurrent(id)
+        let pid=running.processIdentifier
+        let ax=desktop.inspector
+        // Avoid stealing foreground focus for a named windowless app on `.closeWindow`.
+        if intent == .closeWindow, command.named, DesktopCapture.window(for: pid) == nil {
+            lastRunAlreadySatisfied = true
+            return "「\(target.name)」当前没有打开的窗口；如需彻底退出整个应用，请明确说「退出 \(target.name)」。"
+        }
+        // Allow `.quit` on a running windowless app via controlled `running.terminate()`.
+        if intent == .quit, DesktopCapture.window(for: pid) == nil {
+            let windowlessSnap = DestructiveSnapshot(
+                pid: pid,
+                bundleID: target.id,
+                windowID: 0,
+                tabCount: nil,
+                title: "",
+                appName: target.name
+            )
+            if !bypassCausalGuard {
+                switch destructiveGuard.evaluateClose(
+                    intent: intent,
+                    currentTarget: windowlessSnap,
+                    named: command.named,
+                    utterance: effectiveUtterance,
+                    voiceEpoch: voiceEpoch,
+                    speechStartedTicks: effectiveSpeechTicks
+                ) {
+                case .allow:
+                    break
+                case .blockDuplicateTurn(let msg), .blockCausalCascade(let msg):
+                    lastRunAlreadySatisfied = true
+                    measure("input.close.idempotent", start, msg, route: "guard.causal")
+                    log("幂等拦截重复关闭", detail: target.name, icon: "shield.checkmark")
+                    return msg
+                }
+            }
+            try await LiveDispatchGate.beforeInput()
+            try guardCurrent(id)
+            try LiveDispatchGate.checkCommit()
+            phase = .executing
+            step += 1
+            let route = "NSRunningApplication.terminate"
+            _ = running.terminate()
+            desktop.markActionCompleted()
+            lastRunEffects += 1
+            lastRunInAppEffects += 1
+            if let live = liveJob {
+                liveState.dispatched(Action(kind: .close, app: target.name, close_target: "app"), observed: "已请求退出应用", owner: live.id, step: step)
+            }
+            measure("input.close", start, "已请求退出无窗口应用", route: route)
+            let check = Timeline.Anchor()
+            for delay in [100, 180, 320, 480, 760, 960] {
+                try await Task.sleep(for: .milliseconds(delay))
+                try guardCurrent(id)
+                let ended = running.isTerminated || !workspace.runningApplications.contains { $0.processIdentifier == pid }
+                if ended {
+                    destructiveGuard.recordClose(
+                        intent: intent,
+                        before: windowlessSnap,
+                        verified: true,
+                        voiceEpoch: voiceEpoch,
+                        speechStartedTicks: effectiveSpeechTicks
+                    )
+                    measure("verify.close", check, "已核实退出应用", route: route)
+                    log("已退出应用", detail: target.name, icon: "xmark.circle")
+                    return "已退出应用（\(target.name)）。"
+                }
+            }
+            destructiveGuard.recordClose(
+                intent: intent,
+                before: windowlessSnap,
+                verified: false,
+                voiceEpoch: voiceEpoch,
+                speechStartedTicks: effectiveSpeechTicks
+            )
+            measure("verify.close.failed", check, "未证实退出应用", route: route)
+            throw DiveError("已请求退出应用，请查看是否有待处理的对话框。")
+        }
         if workspace.frontmostApplication?.processIdentifier != running.processIdentifier {
             guard command.named || workspace.frontmostApplication?.processIdentifier==getpid() else {
                 throw DiveError("前台应用已变，未关闭其他窗口。")
@@ -2656,13 +2796,50 @@ extension Session {
                 try await Task.sleep(for:.milliseconds(45))
             }
         }
-        let pid=running.processIdentifier
+        guard workspace.frontmostApplication?.processIdentifier == pid else {
+            throw DiveError("前台应用已变，未执行\(intent.description)。")
+        }
+        guard let initialWin = DesktopCapture.window(for: pid) else {
+            if intent == .closeWindow {
+                lastRunAlreadySatisfied = true
+                return "「\(target.name)」当前没有打开的窗口；如需彻底退出整个应用，请明确说「退出 \(target.name)」。"
+            }
+            throw DiveError("目标应用没有可核对的前台窗口。")
+        }
+        let initialTabs = intent == .closeTab ? await ax.tabCount(pid, in: initialWin.bounds) : nil
+        let initialTitle = (await ax.frontTitle(pid, in: initialWin.bounds)) ?? ""
+        let initialSnapshot = DestructiveSnapshot(
+            pid: pid,
+            bundleID: target.id,
+            windowID: initialWin.id,
+            tabCount: initialTabs,
+            title: initialTitle,
+            appName: target.name
+        )
+        if !bypassCausalGuard {
+            switch destructiveGuard.evaluateClose(
+                intent: intent,
+                currentTarget: initialSnapshot,
+                named: command.named,
+                utterance: effectiveUtterance,
+                voiceEpoch: voiceEpoch,
+                speechStartedTicks: effectiveSpeechTicks
+            ) {
+            case .allow:
+                break
+            case .blockDuplicateTurn(let msg), .blockCausalCascade(let msg):
+                lastRunAlreadySatisfied = true
+                measure("input.close.idempotent", start, msg, route: "guard.causal")
+                log("幂等拦截重复关闭", detail: target.name, icon: "shield.checkmark")
+                return msg
+            }
+        }
         phase = .executing
         step+=1
-        let ax=desktop.inspector
-        var win = DesktopCapture.window(for:pid)
-        var tabs: Int?
-        var title: String?
+        var win: DesktopCapture.Window? = initialWin
+        var tabs: Int? = initialTabs
+        var title: String? = initialTitle.isEmpty ? nil : initialTitle
+        var dispatchSnapshot = initialSnapshot
         var route = ""
         for retry in 0..<3 {
             try await LiveDispatchGate.beforeInput()
@@ -2671,7 +2848,15 @@ extension Session {
             else {throw DiveError("目标应用没有可核对的前台窗口。")}
             win = activeWin
             tabs = intent == .closeTab ? await ax.tabCount(pid,in:activeWin.bounds) : nil
-            title = intent == .closeTab && tabs == nil ? await ax.frontTitle(pid,in:activeWin.bounds) : nil
+            title = await ax.frontTitle(pid,in:activeWin.bounds)
+            dispatchSnapshot = DestructiveSnapshot(
+                pid: pid,
+                bundleID: target.id,
+                windowID: activeWin.id,
+                tabCount: tabs,
+                title: title ?? "",
+                appName: target.name
+            )
             let binding = await ax.menuBinding(pid:pid,for:intent)
             try guardCurrent(id)
             do {
@@ -2702,7 +2887,7 @@ extension Session {
         lastRunEffects += 1
         lastRunInAppEffects += 1
         if let live = liveJob {
-            liveState.dispatched(Action(kind: .key, keys: [route]), observed: "已请求" + intent.description, owner: live.id, step: step)
+            liveState.dispatched(Action(kind: .close, app: target.name, close_target: intent == .closeTab ? "tab" : (intent == .quit ? "app" : "window")), observed: "已请求" + intent.description, owner: live.id, step: step)
         }
         measure("input.close",start,"已请求"+intent.description,route:route)
         let check=Timeline.Anchor()
@@ -2713,19 +2898,40 @@ extension Session {
             let gone=ended || !DesktopCapture.visible(win.id,pid:pid)
             var ok=intent == .quit ? ended:gone
             if !ok,intent == .closeTab,let tabs,let count=await ax.tabCount(pid,in:win.bounds) {ok=count<tabs}
-            if !ok,let title,DesktopCapture.window(for:pid)?.id==win.id,
+            if !ok,intent == .closeTab,tabs == nil,let title,!title.isEmpty,DesktopCapture.window(for:pid)?.id==win.id,
                let after=await ax.frontTitle(pid,in:win.bounds),title != after {
                 try guardCurrent(id)
+                destructiveGuard.recordClose(
+                    intent: intent,
+                    before: dispatchSnapshot,
+                    verified: true,
+                    voiceEpoch: voiceEpoch,
+                    speechStartedTicks: effectiveSpeechTicks
+                )
                 measure("verify.close.title",check,"关闭标签快捷键已派发，当前页标题已变化",route:route)
                 return "已使用关闭标签页快捷键，页面标题已变化。"
             }
             try guardCurrent(id)
             if ok {
+                destructiveGuard.recordClose(
+                    intent: intent,
+                    before: dispatchSnapshot,
+                    verified: true,
+                    voiceEpoch: voiceEpoch,
+                    speechStartedTicks: effectiveSpeechTicks
+                )
                 measure("verify.close",check,"已核实"+intent.description,route:route)
                 log("已"+intent.description,detail:target.name,icon:"xmark.circle")
                 return "已\(intent.description)（\(target.name)）。"
             }
         }
+        destructiveGuard.recordClose(
+            intent: intent,
+            before: dispatchSnapshot,
+            verified: false,
+            voiceEpoch: voiceEpoch,
+            speechStartedTicks: effectiveSpeechTicks
+        )
         measure("verify.close.failed",check,"未证实"+intent.description,route:route)
         throw DiveError("已请求\(intent.description)，请查看是否有待处理的对话框。")
     }
@@ -3086,24 +3292,15 @@ extension Session {
             if response.decision.kind == .cancel {
                 return LiveReviewStep(frame:fresh, result:.cancel("已停止，控制权已交还给你。"), pendingRequest:response)
             }
-            guard webrtc.canContinue(response), source.matches(fresh) else {
-                return LiveReviewStep(frame:fresh, result:.fallback, pendingRequest:response)
-            }
-            let decision = LiveClickReview.interpret(response.decision,
+            // Read-only terminal decisions (.finish / .ask) dispatch zero OS input.
+            // Evaluate them BEFORE checking `webrtc.canContinue(response)` so a new user utterance
+            // arriving milliseconds later never forces an already-finished turn into a 4.7s background handoff.
+            let preDecision = LiveClickReview.interpret(response.decision,
                 loading: !waited && feedback.evidence == .loading, waited: waited)
-            switch decision {
-            case .observe:
-                current = response
-                waited = true
-                try await Task.sleep(for:.milliseconds(min(max(prefs.settle, 100), 350)))
-                frame = try await observe(fresh.pid, id:id)
-                guard frame.pid == fresh.pid, frame.windowID == fresh.windowID else {
-                    return LiveReviewStep(frame:frame, result:.ask("窗口已变化，请确认当前页面。"), pendingRequest:response)
-                }
-            case .click, .perform:
-                return LiveReviewStep(frame:fresh, result:decision,
-                    proposal: LiveTapProposal(request:response, source:source))
-            case .finish:
+            if case .ask = preDecision {
+                return LiveReviewStep(frame:fresh, result:preDecision)
+            }
+            if case .finish = preDecision {
                 let finishEvidence: ActionFeedback.Evidence
                 if waited {
                     let overall = ActionFeedback.compare(before: previous, after: fresh, action: action).evidence
@@ -3116,15 +3313,29 @@ extension Session {
                 } else {
                     finishEvidence = feedback.evidence
                 }
-                guard source.stillShowsResult(in: fresh),
-                      LiveClickReview.canFinish(response.decision, evidence: finishEvidence,
-                                                refreshed: waited, multiStep: step > 1) else {
-                    return LiveReviewStep(frame:fresh, result:.fallback, pendingRequest:response)
+                if source.stillShowsResult(in: fresh),
+                   LiveClickReview.canFinish(response.decision, evidence: finishEvidence,
+                                             refreshed: waited, multiStep: step > 1) {
+                    return LiveReviewStep(frame:fresh, result:preDecision)
                 }
-                return LiveReviewStep(frame:fresh, result:decision)
-            case .ask:
-                return LiveReviewStep(frame:fresh, result:decision)
-            case .pause, .cancel, .fallback:
+                return LiveReviewStep(frame:fresh, result:.fallback, pendingRequest:response)
+            }
+            guard webrtc.canContinue(response), source.matches(fresh) else {
+                return LiveReviewStep(frame:fresh, result:.fallback, pendingRequest:response)
+            }
+            switch preDecision {
+            case .observe:
+                current = response
+                waited = true
+                try await Task.sleep(for:.milliseconds(min(max(prefs.settle, 100), 350)))
+                frame = try await observe(fresh.pid, id:id)
+                guard frame.pid == fresh.pid, frame.windowID == fresh.windowID else {
+                    return LiveReviewStep(frame:frame, result:.ask("窗口已变化，请确认当前页面。"), pendingRequest:response)
+                }
+            case .click, .perform:
+                return LiveReviewStep(frame:fresh, result:preDecision,
+                    proposal: LiveTapProposal(request:response, source:source))
+            case .finish, .ask, .pause, .cancel, .fallback:
                 return LiveReviewStep(frame:fresh, result:.fallback, pendingRequest:response)
             }
         }
@@ -3421,8 +3632,15 @@ extension Session {
         let explicitParallel = !practiceMode && !strictForRun && !guideForRun && !prefs.guideMode &&
             linkArea == nil && (liveJob != nil ? isExplicitParallelStrategy() : DualBrainRouter.requiresDirectorPlan(goal, apps: apps))
         let useDeepSelection = !practiceMode && !strictForRun && !guideForRun && !prefs.guideMode &&
-            linkArea == nil && (disputedContinuation || explicitParallel) &&
+            linkArea == nil && (disputedContinuation || explicitParallel || modelRequestsDetail) &&
             LiveModelRouting.hasDedicatedGroundingVL(visualPrefs)
+        if !practiceMode, let recentCloseNote = destructiveGuard.summaryForModel() {
+            history.append(recentCloseNote)
+        }
+        if liveJob?.decision.proposedCloseChord != nil {
+            history.append("系统禁止通过 key 发送 CMD+W/CMD+Q；如需关闭标签页/窗口/退出应用请调用 {\"kind\":\"close\",\"close_target\":\"tab|window|app\"}，关闭网页内弹窗请用 click 点弹窗关闭图标或按 ESC。")
+        }
+        var itemDeletesCompleted = 0
         let routing = LiveModelRouting(visualPrefs,
             voiceCanSee: webRTCVoice ? (webrtc.route?.live == true) : nil,
             requireSiteEvidence: siteReview != nil,
@@ -3797,7 +4015,7 @@ extension Session {
             // Pick up ready `.execute` advice at 0ms without consuming `.complete` or `.ask`.
             if !hasLocalTarget, let dirPrefs = shadowDirectorPrefs,
                activeSiteReview == nil, confirmBeforeFollowUp == nil,
-               (isComplexTask || disputedContinuation || episode != nil || modelRequestsDetail || step >= 2 || needsSelfCorrection),
+               (isComplexTask || disputedContinuation || episode != nil || modelRequestsDetail || step >= 3 || needsSelfCorrection || consecutiveDeadScrolls >= 1),
                (activeProvider?.preferences.model != dirPrefs.model || shadowAdvisory != nil),
                let advice = consult(on: frame, appsLines: offeredApps.plannerLines),
                (isComplexTask || disputedContinuation || needsSelfCorrection || consecutiveDeadScrolls >= 1),
@@ -3991,7 +4209,7 @@ extension Session {
                                 invalid ? "上次返回格式不明确，未执行，重新规划。" : "实时连接中断，未执行，转交备用视觉模型。",
                                 frame:frame, route:activeProvider?.preferences.model)
                         if invalid {
-                            context = history + ["上次返回格式不正确，尚未执行。仅返回一个动作，只填所需字段，不混用坐标和控件编号。"]
+                            context = history + ["上次返回格式不正确，尚未执行。仅返回一个动作，只填所需字段，不混用坐标和控件编号；禁止通过 key 发送 CMD+W/CMD+Q（关闭标签/窗口/应用请改用 {\"kind\":\"close\",\"close_target\":\"tab|window|app\"}，关页内弹窗请用 click 或 ESC）。"]
                         }
                     }
                 }
@@ -4576,7 +4794,9 @@ extension Session {
             if sending && latestSubmission == submissionScope {
                 throw DiveError("相同内容已有一次提交操作，请手动查看结果，未再次提交。")
             }
-            let review = local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm)
+            let isItemDelete = DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: reviewLabel)
+            let forceDeleteConfirm = isItemDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
+            let review = forceDeleteConfirm || (local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm))
             let description=a.evidence(in:frame)
             if review {
                 if let point,!practiceMode {onHighlight?(point)}
@@ -4587,16 +4807,87 @@ extension Session {
                     detail += "\n上次输入「\(latestInput)」"
                 }
                 if a.kind == .activate {detail += "\n将把该应用的前台窗口交给当前模型。"}
-                let card=ReviewCard(title:sending ? (practiceMode ? "确认模拟发送" : "确认提交操作") : "确认下一步",
-                            detail:detail,reason:local.reason,app:frame.name+"  "+frame.ax.windowTitle,action:a,
+                let reviewReason = forceDeleteConfirm ? "本轮已执行一次删除操作，为防止连续误删，请确认是否继续删除。" : local.reason
+                let reviewRisk: RiskLevel = forceDeleteConfirm ? .high : local.effectiveRisk
+                let card=ReviewCard(title:sending ? (practiceMode ? "确认模拟发送" : "确认提交操作") : (forceDeleteConfirm ? "确认再次删除" : "确认下一步"),
+                            detail:detail,reason:reviewReason,app:frame.name+"  "+frame.ax.windowTitle,action:a,
                             point:point.map{UnitPoint($0,in:frame.bounds)},picture:frame.picture.image,
-                            localOnly:practiceMode,risk:local.effectiveRisk)
+                            localOnly:practiceMode,risk:reviewRisk)
                 let asked=Timeline.Anchor()
                 let ok=await approval(card)
                 try guardCurrent(id)
                 measure("confirm",asked,ok ? "用户允许":"取消",frame:frame,target:point)
                 guard ok else {finish(.stopped,"已取消，未执行待确认的动作。",keepListening:listening);return nil}
                 log("已确认本次操作",icon:"checkmark.shield")
+            }
+            if a.kind == .close {
+                guard !practiceMode else { throw DiveError("演练时不能关闭真实窗口。") }
+                if liveTap != nil, let proposal, !webrtc.canContinue(proposal.request) {
+                    finish(.stopped, "语音轮次已改变，未执行关闭。", keepListening: listening)
+                    return nil
+                }
+                let closeTargetKind = a.closeTarget ?? .window
+                let requestedApp = a.app?.trimmed ?? ""
+                let resolvedTarget: AppTarget?
+                if !requestedApp.isEmpty {
+                    if let verified = try? offeredApps.resolve(requestedApp, in: catalog.all) {
+                        resolvedTarget = verified
+                    } else if let direct = try? catalog.resolve(requestedApp), !AppTarget.blocked(direct.id),
+                              (direct.id == frame.bundle || direct.mentioned(in: authorizationSource)) {
+                        resolvedTarget = direct
+                    } else {
+                        throw DiveError("未找到允许关闭的目标应用「\(requestedApp)」。")
+                    }
+                } else {
+                    resolvedTarget = apps.first(where: { $0.id == frame.bundle }) ?? currentTarget ?? liveFrontApp()
+                }
+                guard let resolvedTarget, !AppTarget.blocked(resolvedTarget.id) else {
+                    throw DiveError("未识别到允许关闭的目标应用。")
+                }
+                if resolvedTarget.id != frame.bundle && !resolvedTarget.mentioned(in: authorizationSource) {
+                    throw DiveError("未在原话中确认关闭「\(resolvedTarget.name)」，已拦截跨应用关闭。")
+                }
+                var intent = closeTargetKind.menuIntent
+                if intent == .quit {
+                    let lowerAuth = authorizationSource.lowercased()
+                    let explicitQuitWords = ["退出", "彻底关闭", "彻底关掉", "关闭整个", "关掉整个", "quit", "exit"]
+                    if !explicitQuitWords.contains(where: lowerAuth.contains) {
+                        intent = .closeWindow
+                    }
+                }
+                try fence.consume(for: stepKey, action: a)
+                let isNamed = !requestedApp.isEmpty
+                let summary = try await closeRequested(
+                    CloseCommand(intent: intent, target: resolvedTarget, named: isNamed),
+                    id: id,
+                    utterance: authorizationSource,
+                    speechStartedTicks: runSpeechStartedTicks,
+                    voiceEpoch: liveJob?.epoch
+                )
+                fence.finish(for: stepKey)
+                let isSingleCloseGoal = liveTap != nil || (
+                    !DestructiveGuard.isBatchDestructive(authorizationSource) &&
+                    CommandPlan.steps(authorizationSource, apps: apps).count <= 1 &&
+                    CloseCommand.parse(authorizationSource, apps: apps, current: resolvedTarget) != nil
+                )
+                if isSingleCloseGoal {
+                    return summary
+                }
+                completion.observed(a, evidence: .window)
+                lastRunEffects = completion.effects
+                lastRunInAppEffects = completion.inAppEffects
+                history.append("已执行：\(summary)。请根据最新画面继续完成剩余目标。")
+                if let nextFront = NSWorkspace.shared.frontmostApplication, nextFront.processIdentifier != getpid() {
+                    pid = nextFront.processIdentifier
+                    if let matched = apps.first(where: { $0.id == nextFront.bundleIdentifier }) {
+                        currentTarget = matched
+                        currentApp = matched.name
+                    }
+                    if let nextFrame = try? await observe(pid, id: id) {
+                        frame = nextFrame
+                    }
+                }
+                continue
             }
             phase = .checking
             let plannedFrame=frame
@@ -4968,7 +5259,8 @@ extension Session {
                 if let request = liveJob { liveState.setTarget(destination, owner: request.id) }
                 try await requestControls(pid,id:id)
                 feedback="已切换到 \(destination.name)"
-                if singleClick && proposal?.request.decision.kind != .perform {
+                let pureLaunchDone = destination.onlyLaunch(authorizationSource) && DesktopCapture.window(for: pid) != nil
+                if (singleClick && proposal?.request.decision.kind != .perform) || pureLaunchDone {
                     fence.finish(for:stepKey)
                     completion.observed(a, evidence: .window)
                     lastRunEffects = completion.effects
@@ -5183,6 +5475,37 @@ extension Session {
                 case .returnNil: return nil
                 case .continueLoop: continue
                 }
+            }
+            if isItemDelete {
+                // Count on dispatch regardless of `changed` so slow-refreshing apps (.unchanged)
+                // cannot bypass the single-turn delete confirmation lock on retry.
+                itemDeletesCompleted += 1
+                if changed {
+                    history.append("已执行一次删除操作；除非用户明确要求批量或多次删除，切勿继续重复删除其他条目。")
+                } else {
+                    history.append("删除动作已派发但画面暂未变化，禁止自动重试重复删除，请核实当前状态或 ask 用户。")
+                }
+            }
+            if !practiceMode, [.click, .clickElement].contains(a.kind),
+               previous.windowID != 0, !DesktopCapture.visible(previous.windowID, pid: previous.pid),
+               !DestructiveGuard.isBatchDestructive(authorizationSource),
+               let prevApp = apps.first(where: { $0.id == previous.bundle }),
+               let closeIntent = CloseCommand.parse(authorizationSource, apps: apps, current: prevApp)?.intent {
+                destructiveGuard.recordClose(
+                    intent: closeIntent,
+                    before: DestructiveSnapshot(
+                        pid: previous.pid,
+                        bundleID: previous.bundle,
+                        windowID: previous.windowID,
+                        tabCount: nil,
+                        title: previous.ax.windowTitle,
+                        appName: previous.name
+                    ),
+                    verified: true,
+                    voiceEpoch: liveJob?.epoch,
+                    speechStartedTicks: runSpeechStartedTicks
+                )
+                return "已\(closeIntent.description)（\(previous.name)）。"
             }
             if localDictation != nil, changed {
                 log(a.desc, detail: "\(previous.name) · 已写入焦点编辑框", icon: a.symbol, ms: elapsed)

@@ -160,6 +160,7 @@ struct LiveTapRecord {
         switch nextAction.kind {
         case .text: return prev.text == nextAction.text
         case .activate: return prev.app?.lowercased() == nextAction.app?.lowercased()
+        case .close: return prev.close_target == nextAction.close_target && prev.app?.lowercased() == nextAction.app?.lowercased()
         case .search: return prev.scope == nextAction.scope && prev.text == nextAction.text
         case .drag: return prev.from == nextAction.from && prev.to == nextAction.to
         case .key: return prev.keys == ["RETURN"] && nextAction.keys == ["RETURN"]

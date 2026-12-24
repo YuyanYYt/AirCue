@@ -103,7 +103,7 @@ struct ActionFeedback: Sendable {
             action.keys?.contains("RETURN") == true
         let first: Int
         switch action.kind {
-        case .activate: first = 0
+        case .activate, .close: first = 0
         case .key, .text: first = 25
         case .scroll: first = 65
         case .click, .clickElement: first = 165

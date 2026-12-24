@@ -313,10 +313,103 @@ actor Stub:ActionPlanner {
         let spokenPlan=CommandPlan.steps("首先，帮我打开浏览器，搜索林俊杰，点击第一个，然后关闭浏览器。\n再帮我打开我的苹果音乐，搜索孙燕姿的《绿光》。",apps:[browser,music])
         try check(spokenPlan.count==3 && AppTarget.requestedStart(spokenPlan[0],apps:[browser,music])==browser && CloseCommand.parse(spokenPlan[1],apps:[browser,music],current:music)?.target==browser,"prelude and ordered close")
         try check(CommandPlan.steps("搜索春天，然后退出示例",apps:[video])==["搜索春天","退出示例"],"exit follows search")
-        for (phrase,scope) in [("退出示例",MenuIntent.quit),("关掉示例",.quit),("关掉示例的窗口",.closeWindow),("关闭示例的当前标签页",.closeTab)] {
+        for (phrase,scope) in [("退出示例",MenuIntent.quit),("关掉示例",.closeWindow),("关掉示例的窗口",.closeWindow),("关闭示例的当前标签页",.closeTab)] {
             let command=CloseCommand.parse(phrase,apps:[video],current:browser)
             try check(command?.intent==scope && command?.target==video && command?.named==true,"named close \(phrase)")
         }
+        try check(CloseCommand.parse("帮我关闭苹果音乐应用窗口。",apps:[music],current:browser)?.intent == .closeWindow &&
+                  CloseCommand.parse("帮我关闭苹果音乐应用窗口。",apps:[music],current:browser)?.target == music,"compound app+window suffix with trailing punctuation")
+        try check(CloseCommand.parse("关闭关闭这个窗口",apps:[video],current:video)?.intent == .closeWindow &&
+                  CloseCommand.parse("关闭，关闭这个窗口",apps:[video],current:video)?.intent == .closeWindow,"stuttered close window collapses to single CloseCommand")
+        try check(CloseCommand.parse("关掉关掉这个页面",apps:[browser],current:browser)?.intent == .closeTab,"stuttered close tab collapses to single CloseCommand")
+        try check(CloseCommand.parse("关闭这个软件。",apps:[music],current:music)?.intent == .closeWindow &&
+                  CloseCommand.parse("关闭这个软件。",apps:[music],current:music)?.named == false,"generic close app software defaults to closeWindow")
+        try check(CommandPlan.steps("关闭这个窗口，关闭这个窗口",apps:[video]) == ["关闭这个窗口"],"adjacent non-progressive duplicate close collapses to 1 step")
+        try check(CommandPlan.steps("关闭这个窗口，再关闭这个窗口",apps:[video]).count == 2,"explicit progressive close stays 2 steps")
+        try check(CommandPlan.steps("关闭苹果音乐，再关闭浏览器",apps:[music,browser]).count == 2,"multi-app progressive close stays 2 steps")
+        try check(CloseCommand.parse("关闭这个浏览器",apps:[music,browser],current:music) == nil,"role mismatch browser suffix must not close non-browser foreground app")
+        try check(CloseCommand.parse("关闭这个播放器",apps:[music,browser],current:browser) == nil,"role mismatch player suffix must not close browser foreground app")
+        try check(CloseCommand.parse("关闭苹果音乐的网页",apps:[music,browser],current:browser) == nil,"page suffix rejected on non-browser named target")
+        try check(music.onlyLaunch("我想打开我的苹果音乐应用") && !AppTarget.launchText("我想看名侦探柯南").explicit,"courtesy launch prefix and compound suffixes")
+        let wechat = AppTarget(id: "com.tencent.xinWeChat", name: "微信", path: URL(fileURLWithPath: "/Applications/WeChat.app"))
+        try check(!wechat.onlyLaunch("打开微信聊天"),"non-app noun must not collapse into onlyLaunch")
+
+        // Controlled semantic close action, sanitizer preservation & restricted raw chord detection
+        let parsedClose = try Core.parse(#"{"kind":"close","close_target":"window","app":"苹果音乐"}"#)
+        try check(parsedClose.kind == .close && parsedClose.closeTarget == .window && parsedClose.app == "苹果音乐","Core.parse controlled close")
+        let sanitizedClose = ReplyStream.sanitizeOperateArguments(#"{"kind":"close","close_target":"window","app":"苹果音乐","x":0,"count":1,"thought":"关闭音乐"}"#)
+        let reparsedClose = try Core.parse(sanitizedClose)
+        try check(reparsedClose.kind == .close && reparsedClose.closeTarget == .window && reparsedClose.app == "苹果音乐","sanitizeOperateArguments preserves close_target and app")
+        let liveClose = LiveOperation.decode(["goal":"关闭苹果音乐窗口","kind":"close","close_target":"window","app":"苹果音乐"])
+        try check(liveClose?.kind == .perform && liveClose?.operation?.kind == .close && liveClose?.operation?.closeTarget == .window,"LiveOperation.decode close")
+        try check(LiveOperation.proposedCloseChord(#"{"kind":"key","keys":["CMD","Q"],"goal":"关闭"}"#) == .quit &&
+                  LiveOperation.proposedCloseChord(#"{"kind":"key","keys":["CMD","W"],"goal":"关闭"}"#) == .closeWindow &&
+                  LiveOperation.proposedCloseChord(#"{"kind":"key","keys":["CMD","C"],"goal":"复制"}"#) == nil,"LiveOperation.proposedCloseChord")
+
+        // Causal DestructiveGuard: 4-scenario matrix + multi-app + empty-title tab guard
+        var dGuard = DestructiveGuard()
+        let snapA = DestructiveSnapshot(pid: 101, bundleID: browser.id, windowID: 5001, tabCount: 3, title: "页面A", appName: "浏览器")
+        let snapB = DestructiveSnapshot(pid: 101, bundleID: browser.id, windowID: 5001, tabCount: 2, title: "页面B", appName: "浏览器")
+        let snapEmpty = DestructiveSnapshot(pid: 101, bundleID: browser.id, windowID: 5001, tabCount: nil, title: "", appName: "浏览器")
+        let winA = DestructiveSnapshot(pid: 202, bundleID: music.id, windowID: 6001, tabCount: nil, title: "音乐1", appName: "苹果音乐")
+        let winB = DestructiveSnapshot(pid: 202, bundleID: music.id, windowID: 6002, tabCount: nil, title: "音乐2", appName: "苹果音乐")
+        // Scenario 1: prior attempt failed (unverified) OR target A still open -> 0ms allow retry!
+        dGuard.recordClose(intent: .closeTab, before: snapA, verified: false, voiceEpoch: 1, speechStartedTicks: 1_000_000_000, completedTicks: 2_000_000_000)
+        try check(dGuard.evaluateClose(intent: .closeWindow, currentTarget: snapA, named: false, utterance: "关闭这个软件", voiceEpoch: 2, speechStartedTicks: 2_100_000_000) == .allow,"failed prior close allows immediate impatient retry")
+        dGuard.recordClose(intent: .closeTab, before: snapA, verified: true, voiceEpoch: 2, speechStartedTicks: 2_100_000_000, completedTicks: 3_000_000_000)
+        try check(dGuard.evaluateClose(intent: .closeWindow, currentTarget: snapA, named: false, utterance: "关闭这个软件", voiceEpoch: 3, speechStartedTicks: 3_100_000_000) == .allow,"still-alive identical target allows immediate retry")
+        // Scenario 2: duplicate within same speech turn -> hard block!
+        if case .blockDuplicateTurn = dGuard.evaluateClose(intent: .closeTab, currentTarget: snapB, named: false, utterance: "关闭这个页面", voiceEpoch: 2, speechStartedTicks: 3_200_000_000) {
+        } else { throw DiveError("expected blockDuplicateTurn on same voiceEpoch") }
+        // Multi-app progressive close in same voiceEpoch -> allowed!
+        try check(dGuard.evaluateClose(intent: .closeWindow, currentTarget: winA, named: true, utterance: "关闭浏览器，再关闭苹果音乐", voiceEpoch: 2, speechStartedTicks: 3_200_000_000) == .allow,"explicit progressive different-app close allowed in same turn")
+        // Scenario 3: causal race (spoke before seeing B, <= 800ms after A closed) -> block cascade to B!
+        if case .blockCausalCascade = dGuard.evaluateClose(intent: .closeTab, currentTarget: snapB, named: false, utterance: "关闭这个软件", voiceEpoch: 3, speechStartedTicks: 3_500_000_000) {
+        } else { throw DiveError("expected blockCausalCascade within 800ms reaction window") }
+        // Empty-title tabs with unknown tabCount must NOT bypass cascade protection via "" == ""
+        dGuard.recordClose(intent: .closeTab, before: snapEmpty, verified: true, voiceEpoch: 10, speechStartedTicks: 6_000_000_000, completedTicks: 6_200_000_000)
+        if case .blockCausalCascade = dGuard.evaluateClose(intent: .closeTab, currentTarget: snapEmpty, named: false, utterance: "关闭这个页面", voiceEpoch: 11, speechStartedTicks: 6_500_000_000) {
+        } else { throw DiveError("expected cascade block on empty-title tabs without tabCount") }
+        // Scenario 4: spoke AFTER seeing B (> 800ms after A closed) -> allow naturally without magic words!
+        dGuard.recordClose(intent: .closeTab, before: snapA, verified: true, voiceEpoch: 2, speechStartedTicks: 2_100_000_000, completedTicks: 3_000_000_000)
+        try check(dGuard.evaluateClose(intent: .closeTab, currentTarget: snapB, named: false, utterance: "关闭这个页面", voiceEpoch: 4, speechStartedTicks: 4_100_000_000) == .allow,"seeing new page B then saying close naturally allowed")
+        // Explicit progression allowed even within 800ms
+        try check(dGuard.evaluateClose(intent: .closeTab, currentTarget: snapB, named: false, utterance: "再关一个", voiceEpoch: 5, speechStartedTicks: 3_400_000_000) == .allow,"explicit progression allowed")
+        // Window cascade protection
+        dGuard.recordClose(intent: .closeWindow, before: winA, verified: true, voiceEpoch: 6, speechStartedTicks: 5_000_000_000, completedTicks: 5_200_000_000)
+        if case .blockCausalCascade = dGuard.evaluateClose(intent: .closeWindow, currentTarget: winB, named: true, utterance: "关闭苹果音乐", voiceEpoch: 7, speechStartedTicks: 5_600_000_000) {
+        } else { throw DiveError("expected window cascade block to winB within 800ms") }
+        try check(dGuard.summaryForModel()?.contains("最近关闭回执") == true,"structured close receipt for model")
+
+        // Item-level delete classification (never harms editable/web-area typing; still guards delete-button clicks)
+        let cmdDel = Action(kind: .key, keys: ["CMD", "BACKSPACE"])
+        let bareDel = Action(kind: .key, keys: ["BACKSPACE"])
+        let delClick = Action(kind: .click, x: 500, y: 500)
+        try check(DestructiveGuard.isItemDeleteAction(cmdDel, focusedRole: "AXOutline") &&
+                  DestructiveGuard.isItemDeleteAction(bareDel, focusedRole: "AXTable") &&
+                  !DestructiveGuard.isItemDeleteAction(bareDel, focusedRole: "AXWebArea") &&
+                  !DestructiveGuard.isItemDeleteAction(bareDel, focusedRole: "AXGroup") &&
+                  !DestructiveGuard.isItemDeleteAction(bareDel, focusedRole: "AXTextField") &&
+                  !DestructiveGuard.isItemDeleteAction(cmdDel, focusedRole: "AXSearchField") &&
+                  DestructiveGuard.isItemDeleteAction(delClick, focusedRole: "AXSearchField", targetLabel: "删除"),"item delete guard protects non-text items and delete clicks without harming web/text editing")
+
+        // ProgressGuard: effective scrolling resets same counter; non-input delete caps at 1 repeat
+        var scrollGuard = ProgressGuard()
+        let dummyCtx = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        dummyCtx.setFillColor(CGColor(gray: 0.2, alpha: 1)); dummyCtx.fill(CGRect(x: 0, y: 0, width: 320, height: 200))
+        let dummyPic = try Picture(dummyCtx.makeImage()!)
+        let dummyBounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let obs1 = Observation(pid: 99, bundle: browser.id, name: "浏览器", windowID: 1, bounds: dummyBounds, ax: AXContext(windowTitle: "T1", windowFrame: dummyBounds, items: [], focusedRole: "AXWebArea", secure: false, focusedFrame: nil), picture: dummyPic, captured: Date())
+        let obs2 = Observation(pid: 99, bundle: browser.id, name: "浏览器", windowID: 1, bounds: dummyBounds, ax: AXContext(windowTitle: "T2", windowFrame: dummyBounds, items: [], focusedRole: "AXWebArea", secure: false, focusedFrame: nil), picture: dummyPic, captured: Date())
+        let scrollAct = Action(kind: .scroll, x: 500, y: 500, dx: 0, dy: -400)
+        for _ in 0..<12 {
+            try scrollGuard.before(scrollAct, in: obs1)
+            _ = try scrollGuard.observed(obs1, obs2, action: scrollAct)
+        }
+        var delGuard = ProgressGuard()
+        let tableObs = Observation(pid: 99, bundle: music.id, name: "音乐", windowID: 2, bounds: dummyBounds, ax: AXContext(windowTitle: "曲库", windowFrame: dummyBounds, items: [], focusedRole: "AXTable", secure: false, focusedFrame: nil), picture: dummyPic, captured: Date())
+        try delGuard.before(cmdDel, in: tableObs)
+        try rejects("second non-input CMD+BACKSPACE blocked by ProgressGuard") { try delGuard.before(cmdDel, in: tableObs) }
         try check(CloseCommand.parse("关闭当前窗口",apps:[video],current:video)?.intent == .closeWindow,"current window")
         try check(CloseCommand.parse("关闭这个标签页",apps:[video],current:video)?.intent == .closeTab,"current tab")
         for refused in ["不要关闭示例","关闭所有窗口","输入“关闭示例”","关闭","搜索关闭示例","退出登录"] {

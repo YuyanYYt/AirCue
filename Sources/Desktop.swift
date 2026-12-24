@@ -100,7 +100,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         }
         for _ in 0..<5 {
             if !remove(["接下来","然后","接着","现在","再","麻烦你","麻烦","请你","请","please ",
-                        "你来","你","能不能","能否","试着","尝试一下","尝试","试试","帮我","给我","替我","让他","让它"]) {break}
+                        "我想","我要","你来","你","能不能","能否","试着","尝试一下","尝试","试试","帮我","给我","替我","让他","让它"]) {break}
         }
         let explicit=remove(["打开一下","切换到","切换至","启动","打开","切到","进入","open ","switch to "])
         if explicit { _=remove(["我的","一下","一个","那个","这个"]) } else { _=remove(["去","在","使用","用","那个","这个"]) }
@@ -109,12 +109,14 @@ struct AppTarget: Identifiable, Hashable, Sendable {
     func onlyLaunch(_ goal:String) -> Bool {
         let (s,explicit)=Self.launchText(goal)
         guard explicit else {return false}
-        let suffixes=["","吧","一下","应用","应用程序","软件","这个应用","客户端","桌面版","播放器","浏览器","视频","app"," app"]
-        for suffix in suffixes where s.hasSuffix(suffix) {
-            let candidate = String(s.dropLast(suffix.count)).trimmed
+        var candidate = s
+        let suffixes=["吧","一下","这个应用","应用程序","客户端","桌面版","播放器","浏览器","应用","软件","视频","app"," app"]
+        for _ in 0..<3 {
             if !candidate.isEmpty && matches(candidate) { return true }
+            guard let suffix = suffixes.first(where: { candidate.hasSuffix($0) && candidate.count > $0.count }) else { break }
+            candidate = String(candidate.dropLast(suffix.count)).trimmed
         }
-        return false
+        return !candidate.isEmpty && matches(candidate)
     }
     static func requestedStart(_ goal:String, apps:[Self])->Self? {
         let s=launchText(goal).rest

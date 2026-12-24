@@ -414,12 +414,15 @@ import Foundation
             if unique, (recoverable || badPerform), !active.invalidStream, !active.failed,
                name.isEmpty || name == LiveDecision.Kind.delegate.rawValue ||
                name == LiveDecision.Kind.steer.rawValue || name == LiveDecision.Kind.perform.rawValue {
-                let note = timedOut ? "答复超时，使用完整原话重新判断"
+                let closeChord = (name == LiveDecision.Kind.perform.rawValue) ? LiveOperation.proposedCloseChord(raw) : nil
+                let note = closeChord != nil ? "模型提议了受限关闭快捷键，转交本机核验原话后受控处理"
+                    : (timedOut ? "答复超时，使用完整原话重新判断"
                     : (plainProseReply ? "实时模型返回纯文本未调工具，使用完整原话重新判断"
                        : (name == LiveDecision.Kind.perform.rawValue ? "perform_action 参数不完整，使用完整原话重新判断"
-                          : "工具参数缺失，使用完整原话重新判断"))
+                          : "工具参数缺失，使用完整原话重新判断")))
                 onMetric?("live.recover", elapsed, note)
-                let review = LiveDecision(kind:.delegate, text:transcript, needsIntentReview:true)
+                var review = LiveDecision(kind:.delegate, text:transcript, needsIntentReview:true)
+                review.proposedCloseChord = closeChord
                 onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:review,
                                        callID:callID, anchor:active.start))
                 return

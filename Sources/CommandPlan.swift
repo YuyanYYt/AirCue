@@ -72,7 +72,8 @@ enum CommandPlan {
     }
 
     static func steps(_ goal: String, apps: [AppTarget]) -> [String] {
-        let text = SpokenPrefix.clean(goal).trimmingCharacters(in: trim)
+        let collapsedGoal = DestructiveGuard.collapseStutteredVerbs(goal)
+        let text = SpokenPrefix.clean(collapsedGoal).trimmingCharacters(in: trim)
         guard !text.isEmpty, !["输入", "写入", "写下", "转发", "发给", "发消息", "发送", "回复", "粘贴", "复制", "记录", "内容是", "告诉", "原样", "不要", "不用", "别再", "如果", "除非"]
             .contains(where: text.contains) else { return [goal] }
         // A spoken restart without a search term, followed by a ranked click.
@@ -86,14 +87,16 @@ enum CommandPlan {
         if let browser = BrowserTask.initialApp(text, from: nil, apps: apps), browser.webCapable,
            let site = BrowserTask.parse(text, in: browser), site.open, site.destination != nil { return [text] }
         // Scan candidate boundaries once, keeping everything inside quotes intact.
-        var pieces = [String]()
+        var pieces = [(text: String, progressive: Bool)]()
         var start = text.startIndex
+        var nextProgressive = false
         let boundaries = scanBoundaries(in: text)
         guard !boundaries.isEmpty, boundaries.count <= 12 else { return [text] }
         for range in boundaries {
             guard range.lowerBound > start else { continue }
             let head = String(text[start..<range.lowerBound]).trimmingCharacters(in: trim)
             let tail = String(text[range.upperBound...]).trimmingCharacters(in: trim)
+            let separator = String(text[range])
             guard !AppTarget.launchText(head).rest.isEmpty, !tail.isEmpty,
                   !["搜索", "搜", "叫", "是", "为", "名字", "标题", "查找", "的"].contains(where: head.hasSuffix),
                   SearchSyntax.balanced(head) else { continue }
@@ -103,16 +106,32 @@ enum CommandPlan {
             let explicit = AppTarget.launchText(tail).explicit && AppTarget.requestedStart(tail, apps: apps) != nil
             let close = ["关闭", "关掉", "关上", "退出"].contains(where: AppTarget.launchText(tail).rest.hasPrefix)
             if !explicit && !close { continue }
-            if !SpokenPrefix.clean(head).isEmpty { pieces.append(head) }
+            if !SpokenPrefix.clean(head).isEmpty { pieces.append((head, nextProgressive)) }
+            nextProgressive = ["再", "又", "接着", "接下来", "然后"].contains(where: separator.contains)
             start = range.upperBound
         }
         if pieces.isEmpty { return [text] }
-        pieces.append(String(text[start...]).trimmingCharacters(in: trim))
-        for piece in pieces {
-            let parsed = AppTarget.launchText(piece)
+        pieces.append((String(text[start...]).trimmingCharacters(in: trim), nextProgressive))
+        for item in pieces {
+            let parsed = AppTarget.launchText(item.text)
             if !parsed.explicit, ["关闭", "关掉", "关上", "退出"].contains(where: parsed.rest.hasPrefix),
-               CloseCommand.parse(piece, apps: apps, current: apps.first) == nil { return [goal] }
+               CloseCommand.parse(item.text, apps: apps, current: apps.first) == nil { return [goal] }
         }
-        return pieces
+        // Collapse adjacent non-progressive duplicate destructive clauses (e.g. "关闭这个窗口，关闭这个窗口")
+        // into a single clause while preserving explicit progressive ("再关闭") or multi-app closes.
+        var deduped = [String]()
+        for item in pieces {
+            if let prev = deduped.last,
+               !item.progressive,
+               !DestructiveGuard.hasExplicitRepeatOrBatch(item.text),
+               let prevClose = CloseCommand.parse(prev, apps: apps, current: apps.first),
+               let curClose = CloseCommand.parse(item.text, apps: apps, current: apps.first),
+               prevClose.intent == curClose.intent,
+               prevClose.target.id == curClose.target.id {
+                continue
+            }
+            deduped.append(item.text)
+        }
+        return deduped
     }
 }

@@ -1160,6 +1160,9 @@ final class SkydiveRealtimeCoordinator {
                 self.onTrace?("切换应用", target.name, "macwindow", start.ms)
                 outputJSON = #"{"ok":true,"detail":"已切换到 \#(Self.escapeJSON(target.name))"}"#
 
+            case .close:
+                outputJSON = #"{"ok":false,"error":"关闭窗口、标签页或退出应用请由主执行器受控完成。"}"#
+
             case .wait:
                 let ms = max(100, min(action.ms ?? 500, 5000))
                 try await Task.sleep(for: .milliseconds(ms))

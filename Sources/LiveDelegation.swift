@@ -35,8 +35,9 @@ struct LiveDecision: Equatable, Sendable {
     var evidence: String?
     var remaining: String?
     var isDirect: Bool { kind == .click || kind == .perform }
-    // Internal marker only. The tool schema cannot request a recovery.
+    // Internal markers only. The tool schema cannot request recovery or bypass local close guards.
     var needsIntentReview = false
+    var proposedCloseChord: MenuIntent?
 
     var proposedTap: Action? {
         guard kind == .click, let point else { return nil }
@@ -121,9 +122,11 @@ struct LiveDecision: Equatable, Sendable {
         ? "需要操作时用 delegate_task 提交目标，不直接操作。"
         : """
         • 单击可推进时用 locate_click，适用于按钮、文字、图标、卡片、海报或展开箭头。目标已经达成不要重复操作。
-        • 其他清晰单步用 perform_action。滚动给内容区域内的点。按用户要看的方向选择滚轮符号，往上翻、看前文用正 dy，往下翻、看后文用负 dy，单位为像素。拖动两端均须可见。快捷键只给一个明确组合，输入仅限已聚焦的可编辑区域。搜索必须有明确范围和实际输入。只切换已安装且匹配目标的应用。动作可能涉及提交、确认、身份验证或权限时交给后台核实。
+        • 关闭浏览器标签页、应用窗口或退出软件时，**必须**用 perform_action(kind="close", close_target="tab|window|app", app?)，由本机走原生快捷键与窗口核验；**严禁**用 locate_click 点窗口左上角小红叉，也不要通过 key 发送 CMD+W/CMD+Q。「关闭这个页面/网页/标签页」用 tab；「关闭这个窗口/关闭某软件或应用」默认用 window；仅用户明确说「退出/彻底关闭某应用」才用 app。若是网页或应用**内部**的广告弹窗、登录浮层或对话框，则用 locate_click 点弹窗关闭图标或按 ESC，绝不用 close 误关整个页面或窗口。
+        • 理解口吃、催促重说与连续关闭：同一句里的口吃叠词（如「关闭关闭这个窗口」「删掉删掉这个」）只代表**一次**操作，绝不重复派发；若用户重复说「关闭这个软件/页面」，先看当前画面与最近关闭回执——若原目标仍在屏幕上未关闭，立即调用 close（用户从页面改口为软件时可切为 window）；若原目标刚刚已关闭、画面刚露出新页面且用户显然是在催促上一句，切勿误关新页面，改用 answer_user 如实说明已关闭；若用户看到新页面后明确要求关闭眼前的它，则正常 close。
+        • 其他清晰单步用 perform_action。滚动给内容区域内的点，往上翻用正 dy、往下翻用负 dy（像素）。拖动两端均须可见。快捷键只给一个明确组合，输入仅限已聚焦的可编辑区域。搜索必须有明确范围和实际输入。只切换已安装且匹配目标的应用。动作可能涉及提交、确认、身份验证、批量删除或权限时交给后台核实。
         • 根据文字、图标、相邻元素和选中状态定位。坐标以整张画面的左上角为 (0,0)、右下角为 (1000,1000)，落点取可点击区域内部中心。禁止猜测不可见坐标。
-        • 本步画面未到、黑屏、无法可靠定位、涉及复杂规划、密集定位、连续多步或需要核实网站、涉及发送、付款、删除、身份验证或授权时用 delegate_task。若缺少的是用户决定，用 ask_user。
+        • 本步画面未到、黑屏、无法可靠定位、涉及复杂规划、密集定位、连续多步或需要核实网站、涉及发送、付款、批量删除、身份验证或授权时用 delegate_task。若缺少的是用户决定，用 ask_user。
         • 收到 status=observed 的工具结果，结合新画面和原始目标重新做决定。回执只证明操作经过，画面变化也不代表成功。已达成才调用 finish_task，用 text 总结、evidence 给出可见的完整结果证据，尚有剩余工作不能报完成。尚有下一步时只选择新画面中不同且明确的目标。仍在加载可用一次 observe_again。看不清、无法确认或上一步未生效就委派，保留已执行步骤，禁止重试同一动作。
         """
         return """

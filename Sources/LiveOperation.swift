@@ -4,7 +4,7 @@ import Foundation
 /// launching apps, raw down/up events, approval flags, batches or AX IDs.
 /// All accepted actions go through the same executor as the visual planner.
 enum LiveOperation {
-    static let kinds: [Kind] = [.scroll, .drag, .key, .text, .search, .activate]
+    static let kinds: [Kind] = [.scroll, .drag, .key, .text, .search, .activate, .close]
 
     static func tool() -> [String: Any] {
         let coordinate: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
@@ -19,13 +19,15 @@ enum LiveOperation {
             "text": ["type": "string", "description": "输入原文或实际检索词、已知网址"],
             "scope": ["type": "string", "enum": ModelSearchScope.allCases.map(\.rawValue)],
             "site": ["type": "string", "description": "仅 page 可选，用户指明的站点"],
-            "app": ["type": "string", "description": "仅 activate，已安装应用的名称或标识"]
+            "app": ["type": "string", "description": "仅 activate 或 close 可选，已安装应用的名称或标识"],
+            "close_target": ["type": "string", "enum": CloseTarget.allCases.map(\.rawValue),
+                             "description": "仅 close 必填：tab=当前标签页，window=当前窗口（默认），app=明确要求彻底退出应用"]
         ]
         let parameters: [String: Any] = ["type": "object", "properties": fields,
             "required": ["kind", "goal"], "additionalProperties": false]
         return [
             "type": "function", "name": LiveDecision.Kind.perform.rawValue,
-            "description": "根据当前画面提议一个动作。scroll 给 x,y,dx,dy（向上 dy>0，向下 dy<0）；drag 从 x,y 到 to_x,to_y；key 给 keys；text 给 text；search 给 scope 和 text；activate 给 app。只填该动作字段。",
+            "description": "根据当前画面提议一个动作。scroll 给 x,y,dx,dy（向上 dy>0，向下 dy<0）；drag 从 x,y 到 to_x,to_y；key 给 keys（禁止 CMD+W/Q）；text 给 text；search 给 scope 和 text；activate 给 app；close 给 close_target（tab/window/app）及可选 app。只填该动作字段。",
             "parameters": parameters
         ]
     }
@@ -61,6 +63,17 @@ enum LiveOperation {
             }
         case .activate:
             allowed = ["kind","app"]
+        case .close:
+            allowed = ["kind","close_target","app"]
+            guard let rawTarget = fields["close_target"] as? String else { return nil }
+            let target = rawTarget.trimmed.lowercased()
+            guard CloseTarget(rawValue: target) != nil else { return nil }
+            fields["close_target"] = target
+            if let rawApp = fields["app"] as? String {
+                let cleanApp = rawApp.trimmed
+                if cleanApp.isEmpty { fields.removeValue(forKey: "app") }
+                else { fields["app"] = cleanApp }
+            }
         default: return nil
         }
         guard Set(fields.keys).isSubset(of: allowed) else { return nil }
@@ -85,5 +98,33 @@ enum LiveOperation {
               action.site == action.site?.redacted else { return nil }
         return .init(kind:.perform, text:goal, site:action.site, query:kind == .search ? action.text : nil,
                      scope:action.scope, operation:action)
+    }
+
+    /// Detects when a model attempted a restricted raw close/quit chord (CMD+W / CMD+SHIFT+W / CMD+Q)
+    /// so the local router can cleanly redirect verified user close utterances to `closeRequested`
+    /// without wasting retries on opaque format errors.
+    static func proposedCloseChord(_ raw: String) -> MenuIntent? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              (object["kind"] as? String)?.trimmed.lowercased() == "key" else { return nil }
+        let rawKeys: [String]
+        if let arr = object["keys"] as? [String] {
+            rawKeys = arr
+        } else if let str = object["keys"] as? String {
+            rawKeys = str.split(separator: "+").map(String.init)
+        } else {
+            return nil
+        }
+        let norm = rawKeys.map { token -> String in
+            switch token.trimmed.uppercased() {
+            case "COMMAND", "⌘": return "CMD"
+            case "⇧": return "SHIFT"
+            default: return token.trimmed.uppercased()
+            }
+        }
+        let set = Set(norm)
+        if set == ["CMD", "Q"] && norm.count == 2 { return .quit }
+        if set == ["CMD", "W"] && norm.count == 2 { return .closeWindow }
+        if set == ["CMD", "SHIFT", "W"] && norm.count == 3 { return .closeWindow }
+        return nil
     }
 }

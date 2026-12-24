@@ -104,10 +104,17 @@ struct SpeechSteering {
                 return String(s)
             }
             var body=String(s).trimmingCharacters(in:trim)
+            body = DestructiveGuard.collapseStutteredVerbs(body)
             if let verb=["搜索一下","搜一下","搜一搜","搜索","搜"].first(where:body.hasPrefix) {
                 body="搜索"+String(body.dropFirst(verb.count)).trimmed
             }
-            if ["搜索","点击","打开","关闭","播放","选择","切换"].contains(where:body.hasPrefix) {
+            if let verb=["关掉","关了","关上","关一下"].first(where:body.hasPrefix) {
+                body="关闭"+String(body.dropFirst(verb.count)).trimmed
+            }
+            if let verb=["删掉","删了","删一下"].first(where:body.hasPrefix) {
+                body="删除"+String(body.dropFirst(verb.count)).trimmed
+            }
+            if ["搜索","点击","打开","关闭","删除","播放","选择","切换"].contains(where:body.hasPrefix) {
                 for suffix in ["吧","一下"] where body.hasSuffix(suffix) && body.count>suffix.count+2 {
                     body=String(body.dropLast(suffix.count)).trimmed
                 }
@@ -133,7 +140,11 @@ struct SpeechSteering {
         let retry=phrase.hasPrefix("再") || phrase.hasPrefix("继续") || phrase.hasPrefix("重新")
         if !dictating,!retry,ScrollRequest.parse(phrase)==nil,MediaIntent.parse(phrase)==nil {
             if [active,queued].compactMap({$0}).contains(where:{Self.equivalent(phrase,$0)}) {return .duplicate}
+            // Exempt CloseCommand from blind 4.5s post-completion TTL: DestructiveGuard arbitrates
+            // close retries via physical target liveness and causal speech timing (800ms) so an
+            // impatient repeat when the target failed to close is never blocked.
             if current==nil,let last,last.state == .completed,now.timeIntervalSince(last.ended)<4.5,
+               CloseCommand.parse(phrase, apps: apps, current: target) == nil,
                Self.equivalent(phrase,last.goal) {return .duplicate}
         }
         guard let current else {return .queue}
@@ -176,7 +187,7 @@ struct SpeechSteering {
                 let sequentialStarters = [
                     "点击","点开","点一下","选择","选第","播放","点播","我想看","我要看","我需要看","看第",
                     "搜索","搜一下","查找","找","在","向下","往下","向上","往上","新建",
-                    "拖动","拖到","拖进","移动","移到","放到","打开","关闭","删除","复制","粘贴","保存"
+                    "拖动","拖到","拖进","移动","移到","放到","打开","复制","粘贴","保存"
                 ]
                 if sequentialStarters.contains(where: cleanNext.hasPrefix) || Self.usesResults(phrase) {
                     return .queue
