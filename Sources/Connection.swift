@@ -847,7 +847,7 @@ enum Endpoint {
     }
 
     /// Resolves an OpenAI-compatible HTTP API base URL, auto-appending `/v1` when given a bare origin
-    /// (e.g. `https://openapi.junliai.org` -> `https://openapi.junliai.org/v1`).
+    /// (e.g. `https://api.relay.example.org` -> `https://api.relay.example.org/v1`).
     static func httpAPIBase(_ raw: String) throws -> String {
         let normalized = try normalize(raw)
         guard var c = URLComponents(string: normalized) else { return normalized }

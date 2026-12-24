@@ -4,3 +4,9 @@ dist/
 *.env
 .env*
 *.log
+__pycache__/
+*.pyc
+SeedPreferences.json
+SeedCredentials.json
+**/SeedPreferences.json
+**/SeedCredentials.json

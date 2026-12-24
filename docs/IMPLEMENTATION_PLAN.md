@@ -1,7 +1,7 @@
 # AirCue (`com.aircue.mac`) Phased Implementation Plan
 
-> **Workspace**: `/Users/yuyan/工作/AirCue` (Bundle ID: `com.aircue.mac`)  
-> **Strict Isolation**: Never read, modify, or probe `/Users/yuyan/工作/CptDive` or `com.cptdive.mac` Keychain. Never write raw API keys or credentials into any source file, doc, test, or log.
+> **Workspace**: `<WORKSPACE_ROOT>/AirCue` (Bundle ID: `com.aircue.mac`)  
+> **Strict Isolation**: Never read, modify, or probe `<WORKSPACE_ROOT>/CptDive` or `com.cptdive.mac` Keychain. Never write raw API keys or credentials into any source file, doc, test, or log.
 
 ---
 
@@ -15,7 +15,7 @@
 - **Test Squad**:
   - `Tests/CoreTests.swift`: Update lines 57–82 and 360–365 to test `ProviderPreset`, `APIProtocol` (`.chat`/`.responses`), `ThinkingMode`, and `SpeechSource`.
   - Ensure `Preferences.init(from:)` lives in `extension Preferences` (or keep explicit `init() {}`) so `Preferences()` remains callable everywhere.
-- **Gate**: `cd /Users/yuyan/工作/AirCue && Scripts/test-core.sh` compiles and passes; `./build.sh` succeeds.
+- **Gate**: `cd <WORKSPACE_ROOT>/AirCue && Scripts/test-core.sh` compiles and passes; `./build.sh` succeeds.
 
 ---
 
@@ -95,9 +95,9 @@
 - **Test Squad**:
   - Expand `Tests/CoreTests.swift`, `Tests/SteeringTests.swift`, `Tests/SpeechCommandsTests.swift`, and `Scripts/test-core.sh` to verify all P0–P3 & R3 contracts offline using mocks/fixtures.
 - **Squad 2**:
-  - Write concise, accurate `/Users/yuyan/工作/AirCue/README.md` covering architecture, build/signing, provider/model/speech setup, Guide Mode, shortcuts, and privacy/isolation.
+  - Write concise, accurate `README.md` covering architecture, build/signing, provider/model/speech setup, Guide Mode, shortcuts, and privacy/isolation.
 - **Final Verification**:
-  1. `cd /Users/yuyan/工作/AirCue && Scripts/test-core.sh` (0 failures).
+  1. `cd <WORKSPACE_ROOT>/AirCue && Scripts/test-core.sh` (0 failures).
   2. `./build.sh && codesign --verify --strict --verbose=2 dist/AirCue.app`.
   3. `dist/AirCue.app/Contents/MacOS/AirCue --status`.
   4. Configure AirCue's isolated Keychain (`com.aircue.mac.connection`) via `--configure-stdin`, inspect `/models` on the configured endpoint to select optimal primary/fallback vision models & ASR, and run live locate/app self-tests (pausing immediately to request user TCC authorization if Accessibility / Screen Recording / Microphone are not yet granted).

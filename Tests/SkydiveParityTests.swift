@@ -1347,12 +1347,12 @@ private extension SkydiveParityTests {
         defer { Vault.setDirectoryForTesting(nil) }
 
         try Vault.put("sk-bailian-rtc-key", for: "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        try Vault.put("sk-openai-gpt6-key", for: "https://openapi.junliai.org")
-        try check(Vault.configured("https://openapi.junliai.org") &&
-                  Vault.configured("https://openapi.junliai.org/v1") &&
-                  (try Vault.key(for: "https://openapi.junliai.org/v1")) == "sk-openai-gpt6-key",
+        try Vault.put("sk-openai-gpt6-key", for: "https://api.relay.example.org")
+        try check(Vault.configured("https://api.relay.example.org") &&
+                  Vault.configured("https://api.relay.example.org/v1") &&
+                  (try Vault.key(for: "https://api.relay.example.org/v1")) == "sk-openai-gpt6-key",
                   "Vault seamlessly resolves bare-domain and /v1 sibling credentials")
-        try check(try Endpoint.httpAPIBase("https://openapi.junliai.org") == "https://openapi.junliai.org/v1" &&
+        try check(try Endpoint.httpAPIBase("https://api.relay.example.org") == "https://api.relay.example.org/v1" &&
                   (try Endpoint.httpAPIBase("https://dashscope.aliyuncs.com/compatible-mode/v1")) == "https://dashscope.aliyuncs.com/compatible-mode/v1",
                   "Endpoint.httpAPIBase appends /v1 only on bare host origins")
 
@@ -1372,7 +1372,7 @@ private extension SkydiveParityTests {
         let gpt6Grounding = ProviderPreset(
             id: "openai-gpt6-grounding",
             name: "OpenAI GPT-6",
-            baseURL: "https://openapi.junliai.org",
+            baseURL: "https://api.relay.example.org",
             apiProtocol: .chat,
             model: "gpt-6-luna",
             fallbackModel: "gpt-6.2-sol",
@@ -1397,8 +1397,8 @@ private extension SkydiveParityTests {
                   "Cross-provider grounding resolves GPT-6 Luna with OpenAI endpoint & independent API key")
 
         let req = try ModelClient().request(provider: groundingProvider, input: "测试", image: Data([0xFF, 0xD8, 0xFF]), previousImage: Data([0xFF, 0xD8, 0xFF]))
-        try check(req.url?.absoluteString == "https://openapi.junliai.org/v1/chat/completions",
-                  "ModelClient request targets https://openapi.junliai.org/v1/chat/completions: \(String(describing: req.url))")
+        try check(req.url?.absoluteString == "https://api.relay.example.org/v1/chat/completions",
+                  "ModelClient request targets https://api.relay.example.org/v1/chat/completions: \(String(describing: req.url))")
         let reqBodyStr = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         try check(reqBodyStr.contains("上一帧画面") && reqBodyStr.contains("当前最新画面"),
                   "Dual-frame visual self-correction attaches both previousImage and current image")
@@ -1436,8 +1436,8 @@ private extension SkydiveParityTests {
     @MainActor
     static func testCustomSpeechThinkingOutputModeAndFeedbackRegressions(base: URL, key: String) async throws {
         // 1. Custom Speech channel: endpointURL bare-origin /v1 auto-append, WAV RIFF framing, JSON parse, Preferences round-trip
-        let sttURL = try OpenAITranscriptionSpeech.endpointURL(baseURL: "https://openapi.junliai.org")
-        try check(sttURL.absoluteString == "https://openapi.junliai.org/v1/audio/transcriptions",
+        let sttURL = try OpenAITranscriptionSpeech.endpointURL(baseURL: "https://api.relay.example.org")
+        try check(sttURL.absoluteString == "https://api.relay.example.org/v1/audio/transcriptions",
                   "Custom STT appends /v1/audio/transcriptions on bare host: \(sttURL)")
         let localSTTURL = try OpenAITranscriptionSpeech.endpointURL(baseURL: "http://127.0.0.1:8000/v1")
         try check(localSTTURL.absoluteString == "http://127.0.0.1:8000/v1/audio/transcriptions",
@@ -1455,14 +1455,14 @@ private extension SkydiveParityTests {
         var customPrefs = Preferences()
         customPrefs.recognition = .custom
         customPrefs.customSpeechProtocol = .openaiAudio
-        customPrefs.customSpeechEndpoint = "https://openapi.junliai.org"
+        customPrefs.customSpeechEndpoint = "https://api.relay.example.org"
         customPrefs.customSpeechModel = "gpt-4o-mini-transcribe"
         let validatedCustom = try customPrefs.validated()
         let encodedPrefs = try JSONEncoder().encode(validatedCustom)
         let decodedPrefs = try JSONDecoder().decode(Preferences.self, from: encodedPrefs)
         try check(decodedPrefs.recognition == .custom &&
                   decodedPrefs.customSpeechProtocol == .openaiAudio &&
-                  decodedPrefs.customSpeechEndpoint == "https://openapi.junliai.org" &&
+                  decodedPrefs.customSpeechEndpoint == "https://api.relay.example.org" &&
                   decodedPrefs.customSpeechModel == "gpt-4o-mini-transcribe",
                   "Custom speech Preferences serialize & round-trip cleanly")
 

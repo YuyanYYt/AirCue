@@ -16,7 +16,7 @@ CANDIDATE="$RELEASE/AirCue.app"
 CONTENTS="$CANDIDATE/Contents"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$CONTENTS/Frameworks"
 
-cargo build --manifest-path Core/Cargo.toml --release --locked
+RUSTFLAGS="--remap-path-prefix=$ROOT=/src" cargo build --manifest-path Core/Cargo.toml --release --locked
 cp Resources/AppIcon.icns "$CONTENTS/Resources/AppIcon.icns"
 cp Resources/AirCue.svg "$CONTENTS/Resources/AirCue.svg"
 cp Resources/AirCueMenuBar.svg "$CONTENTS/Resources/AirCueMenuBar.svg"

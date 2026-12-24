@@ -236,7 +236,7 @@ flowchart TD
 | `qwen3.8-omni-flash` *(对照)* | 端到端全模态 | 7/7 (100%) | — | 6.97s – 10.69s | 1107 – 2911 ms | 延迟偏高，不作桌面主循环 |
 
 > **关键发现**：
-> 1. **`qwen4-35b-a3b` 必须显式传 `enable_thinking: false`**（[thinking-auto.jsonl](file:///Users/yuyan/工作/CptDive/.build/thinking-auto.jsonl) 显示默认档偶发 202 段 reasoning chunks 耗时 5.2s 并失效，关闭后稳定 850–920ms）。
+> 1. **`qwen4-35b-a3b` 必须显式传 `enable_thinking: false`**（`thinking-auto.jsonl` 显示默认档偶发 202 段 reasoning chunks 耗时 5.2s 并失效，关闭后稳定 850–920ms）。
 > 2. **JSON 模式比 Tool Calls 快 ~600ms/步** 且在 12 个易混淆场景达成 12/12、0 格式错误；继续保持“主跑 JSON，遇 `ModelFormatError` 自动切 Tool Calls 重试一次”的双保险策略。
 > 3. **解耦架构（专用流式 ASR + 极速视觉 VLM）在当前开放 API 条件下显著快于端到端 Omni 模型**。
 
