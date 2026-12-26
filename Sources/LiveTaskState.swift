@@ -344,7 +344,7 @@ struct CompletionTracker {
     static func canContinueBatch(_ next: Action, after action: Action, before: Observation,
                                  feedback: ActionFeedback, reviewed: Bool, submitted: Bool) -> Bool {
         let frame = feedback.frame
-        guard !reviewed, !submitted, feedback.changed, !frame.ax.secure,
+        guard !reviewed, !submitted, feedback.changed, feedback.evidence != .output, !frame.ax.secure,
               action.kind != .shell, action.kind != .stroke,
               before.sameWindow(frame), before.pid == frame.pid,
               before.ax.windowTitle == frame.ax.windowTitle,
@@ -378,7 +378,7 @@ struct CompletionTracker {
         if action.kind != .activate { inAppEffects += 1 }
         sawFollowUpFrame = false
         lastEvidence = evidence
-        if !Self.inconclusive(evidence) {
+        if !Self.inconclusive(evidence) && evidence != .output {
             verifiedSinceLastStall += 1
             if verifiedSinceLastStall >= 3 {
                 stalledReports = 0
@@ -396,7 +396,7 @@ struct CompletionTracker {
         let incomplete = !pending.isEmpty || action.completion == .progress ||
             action.completion == .replan || action.completion == .unverified
         let explicitProof = action.completion == .verified && !proof.isEmpty
-        let requireClaim = wholeGoal || requiresProof || action.completion != nil
+        let requireClaim = wholeGoal || requiresProof || action.completion != nil || lastEvidence == .output
         let inconclusive = lastEvidence.map(Self.inconclusive) ?? false
         let needsSettleFrame = (wholeGoal || requiresProof || lastEvidence == .loading) &&
             inconclusive && !sawFollowUpFrame

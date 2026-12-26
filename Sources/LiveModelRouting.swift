@@ -204,7 +204,7 @@ struct LiveModelRouting: Sendable {
         switch evidence {
         case .window, .title, .controls, .content: return true
         case .viewport: return action == .scroll
-        case .target, .editor, .focus, .focusReady, .screen, .loading, .background, .unchanged: return false
+        case .target, .editor, .focus, .focusReady, .screen, .output, .loading, .background, .unchanged: return false
         }
     }
 

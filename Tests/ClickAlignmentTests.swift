@@ -93,8 +93,183 @@ enum ClickAlignmentTests {
                 return samples == 1 ? focusOnly : frame(nil, id: 10)
             })
         try check(delayed.evidence == .window && delayed.samples == 2, "wait for actual navigation after a web focus change")
+        try await remoteOutput()
         try await clickPacing(tap)
         print("PASS single-request click alignment, rejection, stale frame checks, focus and navigation feedback")
+    }
+
+    /// A control panel and its readout can be far apart on a scaled display.
+    private static func remoteOutput() async throws {
+        let display = CGRect(x: -1280, y: -80, width: 1280, height: 800)
+        let window = CGRect(x: -1200, y: 0, width: 920, height: 640)
+        let readout = CGRect(x: -700, y: 64, width: 240, height: 48)
+        let controls = (0..<4).map { n in
+            AXItem(id: n+1, role: "AXButton", label: "Option \(n)",
+                   frame: CGRect(x: -1120 + n*80, y: 496, width: 64, height: 56), canPress: true)
+        }
+        func frame(_ value: Int, output: CGRect = readout, secure: Bool = false,
+                   limited: Bool = false, expose: Bool = true) throws -> Observation {
+            guard let c = CGContext(data: nil, width: 960, height: 600, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else {
+                throw Failure.failed("readout bitmap")
+            }
+            c.scaleBy(x: 0.75, y: 0.75)
+            c.setFillColor(CGColor.white)
+            c.fill(CGRect(origin: .zero, size: display.size))
+            c.setFillColor(CGColor.black)
+            c.fill(CGRect(x: output.minX-display.minX+CGFloat(value*20), y: display.maxY-output.maxY+6,
+                          width: 12, height: 36))
+            let ax = AXContext(windowTitle: "Options", windowFrame: window, items: controls,
+                               focusedRole: "AXGroup", secure: secure, focusedFrame: nil,
+                               textRegions: expose ? [output] : [])
+            return Observation(pid: 44, bundle: "test.panel", name: "Options", windowID: 7, bounds: display,
+                               ax: ax, picture: try Picture(c.makeImage()!), captured: Date(),
+                               limitedSharing: limited, isDesktop: true, windowBounds: window)
+        }
+        func collect(_ old: Observation, _ action: Action, _ frames: [Observation],
+                     cost: Int = 120) async throws -> ActionFeedback {
+            var clock = 0, index = 0
+            return try await ActionFeedback.collect(before: old, action: action, settleMS: 180, practice: false,
+                nowMS: { clock }, sleep: { clock += $0 }, observe: {
+                    clock += cost
+                    defer { index += 1 }
+                    return frames[min(index, frames.count-1)]
+                })
+        }
+        let initial = try frame(0), first = try frame(1), second = try frame(2)
+        let tap = Action(kind: .clickElement, id: 1)
+        var policy = ProgressGuard()
+        for (i, index) in [0, 1, 0, 3, 2, 1, 3].enumerated() {
+            let pt = UnitPoint(controls[index].frame.center, in: display)
+            let action = i % 2 == 0 ? Action(kind: .clickElement, id: index+1) : Action(kind: .click, x: pt.x, y: pt.y)
+            let old = try frame(i), new = try frame(i+1)
+            let feedback = try await collect(old, action, [new])
+            try check(feedback.evidence == .output && feedback.samples == 2, "stable readout after step \(i+1)")
+            try check(try policy.accept(feedback, before: old, action: action) && policy.ineffective == 0,
+                      "persistent output clears ineffective count")
+            try check(!CompletionTracker.canContinueBatch(Action(kind: .key, keys: ["RETURN"]), after: action,
+                before: old, feedback: feedback, reviewed: false, submitted: false), "readout cannot authorize queued keys")
+        }
+        let outside = try frame(1, output: CGRect(x: -256, y: 64, width: 240, height: 48))
+        let blank = Action(kind: .click, x: 100, y: 980)
+        for (action, frames) in [(tap, [first,second]), (tap, [first,initial]),
+                                  (tap, [initial,first]), (tap, [outside]), (blank, [first]),
+                                  (tap, [try frame(1,secure: true)]), (tap, [try frame(1,limited: true)]),
+                                  (tap, [try frame(1,expose: false)])] {
+            let feedback = try await collect(initial, action, frames)
+            try check(!feedback.changed, "no credit for motion, unrelated, unconfirmed or protected changes")
+        }
+        let late = try await collect(initial, tap, [first], cost: 400)
+        try check(!late.changed && late.samples == 1, "no extra capture beyond the deadline")
+        let noise = try await collect(initial, tap, [first,second])
+        for _ in 0..<4 { _ = try policy.accept(noise, before: initial, action: tap) }
+        try rejects("background motion must still stop on step five") {
+            _ = try policy.accept(noise, before: initial, action: tap)
+        }
+        try check(LiveClickReview.canReview(.output) &&
+                  !LiveClickReview.canFinish(.init(kind:.finish, text:"done"), evidence:.output, refreshed:false, multiStep:false),
+                  "live output needs explicit proof of completion")
+
+        // Regression guards from 4-model audit:
+        // 1. Newly mounted textRegion (absent from `before`) cannot falsely credit `.output`
+        let unexposedBefore = try frame(0, expose: false)
+        let newlyMounted = try await collect(unexposedBefore, tap, [first])
+        try check(!newlyMounted.changed, "newly mounted toast/textRegion absent from before must not credit .output")
+
+        // 2. Web AXLink and generic container AXGroup cannot credit remote `.output`
+        let linkHit = AXItem(id: 90, role: "AXLink", label: "Banner", frame: controls[0].frame, canPress: true)
+        let groupHit = AXItem(id: 91, role: "AXGroup", label: "Card", frame: controls[0].frame, canPress: true)
+        for badHit in [linkHit, groupHit] {
+            var clock = 0
+            let rejected = try await ActionFeedback.collect(
+                before: initial, action: tap, settleMS: 180, practice: false, hit: badHit,
+                nowMS: { clock }, sleep: { clock += $0 }, observe: { clock += 120; return first }
+            )
+            try check(!rejected.changed, "excluded role \(badHit.role) must not credit remote .output")
+        }
+
+        // 3. Active window background animation between prior and after rejects `.output`,
+        //    while animation OUTSIDE the active floating window (desktop behind Calculator) does NOT block `.output`
+        func frameWithMotion(_ value: Int, bannerOffset: Int, outsideWindow: Bool = false, outputRect: CGRect = readout) throws -> Observation {
+            guard let c = CGContext(data: nil, width: 960, height: 600, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else {
+                throw Failure.failed("motion bitmap")
+            }
+            c.scaleBy(x: 0.75, y: 0.75)
+            c.setFillColor(CGColor.white)
+            c.fill(CGRect(origin: .zero, size: display.size))
+            c.setFillColor(CGColor.black)
+            c.fill(CGRect(x: outputRect.minX-display.minX+CGFloat(value*20), y: display.maxY-outputRect.maxY+6,
+                          width: 12, height: 36))
+            if outsideWindow {
+                // Background desktop animation strictly outside `window` (`x = -1200..-280`, so display x `1020..1240` is outside)
+                c.fill(CGRect(x: 1020, y: 200 + CGFloat(bannerOffset * 90), width: 200, height: 140))
+            } else {
+                // Unrelated animating video block inside `window` (far from both controls and readout)
+                c.fill(CGRect(x: 120 + CGFloat(bannerOffset * 40), y: 400, width: 160, height: 100))
+            }
+            let ax = AXContext(windowTitle: "Options", windowFrame: window, items: controls,
+                               focusedRole: "AXGroup", secure: false, focusedFrame: nil,
+                               textRegions: [outputRect])
+            return Observation(pid: 44, bundle: "test.panel", name: "Options", windowID: 7, bounds: display,
+                               ax: ax, picture: try Picture(c.makeImage()!), captured: Date(),
+                               limitedSharing: false, isDesktop: true, windowBounds: window)
+        }
+        let motionBefore = try frameWithMotion(0, bannerOffset: 0)
+        let motionPrior = try frameWithMotion(1, bannerOffset: 1)
+        let motionAfter = try frameWithMotion(1, bannerOffset: 2)
+        let motionRejected = try await collect(motionBefore, tap, [motionPrior, motionAfter])
+        try check(!motionRejected.changed, "active window animation between prior and after blocks .output")
+
+        let bgBefore = try frameWithMotion(0, bannerOffset: 0, outsideWindow: true)
+        let bgPrior = try frameWithMotion(1, bannerOffset: 1, outsideWindow: true)
+        let bgAfter = try frameWithMotion(1, bannerOffset: 2, outsideWindow: true)
+        let bgAccepted = try await collect(bgBefore, tap, [bgPrior, bgAfter])
+        try check(bgAccepted.evidence == .output && bgAccepted.changed,
+                  "background animation outside floating window must not block .output")
+
+        // 3b. Fit-to-text readout whose width grows horizontally on the same vertical band (e.g. SwiftUI Calculator)
+        let narrowReadout = CGRect(x: -540, y: 64, width: 80, height: 48)
+        let grownReadout = CGRect(x: -660, y: 64, width: 200, height: 48)
+        let growBefore = try frame(0, output: narrowReadout)
+        let growAfter = try frame(1, output: grownReadout)
+        let growAccepted = try await collect(growBefore, tap, [growAfter])
+        try check(growAccepted.evidence == .output && growAccepted.changed,
+                  "expanding same-band readout still qualifies for .output")
+
+        // 4. Magnetic small-control snap propagated via ClickTiming enables `.output` for slightly off-center tap
+        let offPoint = UnitPoint(CGPoint(x: controls[0].frame.maxX + 6, y: controls[0].frame.midY), in: display)
+        let offTap = Action(kind: .click, x: offPoint.x, y: offPoint.y)
+        let timing = ClickTiming(start: 0)
+        timing.recordResolvedTarget(point: controls[0].frame.center, hit: controls[0])
+        var snapClock = 0
+        let snapped = try await ActionFeedback.collect(
+            before: initial, action: offTap, settleMS: 180, practice: false, clickTiming: timing, hit: nil,
+            nowMS: { snapClock }, sleep: { snapClock += $0 }, observe: { snapClock += 120; return first }
+        )
+        try check(snapped.evidence == .output && snapped.changed,
+                  "resolved magnetic snap target in ClickTiming synchronizes .output verification")
+
+        // 5. CompletionTracker: 1-effect .output requires explicit verified evidence and cannot reset stalledReports
+        var tracker = CompletionTracker()
+        tracker.observed(tap, evidence: .output)
+        let bareDone = Action(kind: .done, summary: "done")
+        let verifiedDone = Action(kind: .done, summary: "done", completion: .verified, evidence: "readout shows 1")
+        if case .reconsider = tracker.assess(bareDone, wholeGoal: false) {
+            // expected
+        } else {
+            throw Failure.failed("1-effect .output must require explicit verified proof")
+        }
+        try check(tracker.assess(verifiedDone, wholeGoal: false) == .accept,
+                  "1-effect .output accepts done with explicit verified evidence")
+        var stallTracker = CompletionTracker()
+        _ = stallTracker.assess(bareDone, wholeGoal: true)
+        _ = stallTracker.assess(bareDone, wholeGoal: true)
+        for _ in 0..<4 { stallTracker.observed(tap, evidence: .output) }
+        try check(stallTracker.assess(bareDone, wholeGoal: true) == .unresolved,
+                  ".output ticks alone must not clear CompletionTracker stalledReports")
+
+        print("PASS seven distant output updates, animation, window boundaries and stall protection")
     }
 
     private static func clickPacing(_ tap: Action) async throws {

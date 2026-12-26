@@ -20,7 +20,7 @@ extension Observation {
 struct ActionFeedback: Sendable {
     enum Evidence: String, Sendable {
         case window, title, focus, focusReady, controls
-        case target, editor, viewport, content, screen
+        case target, editor, viewport, content, screen, output
         case loading, background, unchanged
 
         func canAdvanceImmediately(after kind: Kind) -> Bool {
@@ -67,6 +67,7 @@ struct ActionFeedback: Sendable {
         case .viewport: return "滚动区域有变化"
         case .content: return "正文列表已更新"
         case .screen: return "画面内容有变化"
+        case .output: return "当前窗口的文本区域已稳定更新"
         case .loading: return "画面仍在加载切换"
         case .background: return "背景区域动态变化，操作目标区暂未变"
         case .unchanged: return "暂未检测到变化"
@@ -98,6 +99,7 @@ struct ActionFeedback: Sendable {
         settleMS: Int,
         practice: Bool,
         clickTiming: ClickTiming? = nil,
+        hit: AXItem? = nil,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
         observe: () async throws -> Observation
@@ -132,6 +134,18 @@ struct ActionFeedback: Sendable {
             try Task.checkCancellation()
             samples += 1
             let result = compare(before: before, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: samples, practice: practice)
+            // Reuse the normally scheduled probes. A lone distant change cannot
+            // distinguish a control's output from an unrelated animation.
+            if let prior, case .point(let rawPoint) = region,
+               (result.evidence == .background || result.evidence == .unchanged),
+               (prior.evidence == .background || prior.evidence == .unchanged),
+               action.kind == .click || action.kind == .clickElement,
+               stableOutput(before: before, prior: prior.frame, after: frame,
+                            at: clickTiming?.resolvedClickPoint ?? rawPoint,
+                            hit: clickTiming?.resolvedClickHit ?? hit) {
+                return Self(frame: frame, evidence: .output, samples: samples, change: result.change,
+                            kind: action.kind, editingKey: editingKey)
+            }
             if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
                 return result
             }
@@ -204,6 +218,81 @@ struct ActionFeedback: Sendable {
             return result(.focusReady)
         }
         return result(total > 0.00012 ? .background : .unchanged)
+    }
+
+    /// A pressed control can update a separate readout. Only compare pre-existing static
+    /// text regions present across before/prior/after snapshots of the same static window.
+    private static func stableOutput(before: Observation, prior: Observation, after: Observation,
+                                     at point: CGPoint, hit: AXItem?) -> Bool {
+        let window = before.effectiveWindowBounds.intersection(before.bounds)
+        guard !before.ax.textRegions.isEmpty, !after.ax.textRegions.isEmpty, window.contains(point),
+              !before.ax.secure, !before.limitedSharing,
+              [prior, after].allSatisfy({ frame in
+                  !frame.ax.secure && !frame.limitedSharing && before.pid == frame.pid &&
+                  before.windowID == frame.windowID && before.bundle == frame.bundle &&
+                  before.bounds.close(to: frame.bounds, tolerance: 0.5) &&
+                  before.effectiveWindowBounds.close(to: frame.effectiveWindowBounds, tolerance: 0.5)
+              }) else { return false }
+        let excludedControlRoles: Set<String> = ["AXLink", "AXGroup", "AXScrollArea", "AXWebArea"]
+        func pressed(_ item: AXItem) -> Bool {
+            item.canPress && !item.windowControl && !item.isProtectedInput &&
+                !excludedControlRoles.contains(item.role) && item.frame.contains(point)
+        }
+        guard hit.map(pressed) ?? before.ax.items.contains(where: pressed) else { return false }
+
+        // Picture.sample uses display-relative coordinates even on secondary displays.
+        let w = 320, h = 200
+        let old = before.picture.sample, first = prior.picture.sample, last = after.picture.sample
+        guard old.count == w * h, first.count == old.count, last.count == old.count else { return false }
+        let sx = CGFloat(w) / before.bounds.width, sy = CGFloat(h) / before.bounds.height
+        // Reject when the active window itself is still actively animating between prior and after
+        // (e.g., playing video while an unrelated 1 Hz clock ticks), without being disrupted by
+        // background windows animating behind a floating window (e.g., Calculator).
+        let wx0 = max(0, Int((window.minX - before.bounds.minX) * sx))
+        let wx1 = min(w, Int(ceil((window.maxX - before.bounds.minX) * sx)))
+        let wy0 = max(0, Int((window.minY - before.bounds.minY) * sy))
+        let wy1 = min(h, Int(ceil((window.maxY - before.bounds.minY) * sy)))
+        let windowPixels = (wx1 - wx0) * (wy1 - wy0)
+        guard windowPixels > 0 else { return false }
+        var windowMoving = 0
+        for y in wy0..<wy1 {
+            for i in (y*w+wx0)..<(y*w+wx1) {
+                if abs(Int(first[i]) - Int(last[i])) > 20 {
+                    windowMoving += 1
+                }
+            }
+        }
+        guard Double(windowMoving) / Double(windowPixels) <= 0.0012 else { return false }
+
+        func sameReadoutBand(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+            lhs.close(to: rhs) || (lhs.intersects(rhs) && abs(lhs.midY - rhs.midY) <= 8 && abs(lhs.height - rhs.height) <= 8)
+        }
+        for rect in after.ax.textRegions {
+            guard !rect.isEmpty, window.contains(rect), !rect.contains(point),
+                  rect.width * rect.height <= window.width * window.height / 4,
+                  before.ax.textRegions.contains(where: { sameReadoutBand($0, rect) }),
+                  prior.ax.textRegions.contains(where: { $0.close(to: rect) }) else { continue }
+            let x0 = max(0, Int((rect.minX - before.bounds.minX) * sx))
+            let x1 = min(w, Int(ceil((rect.maxX - before.bounds.minX) * sx)))
+            let y0 = max(0, Int((rect.minY - before.bounds.minY) * sy))
+            let y1 = min(h, Int(ceil((rect.maxY - before.bounds.minY) * sy)))
+            guard x1 > x0, y1 > y0 else { continue }
+            var settled = 0, moving = 0
+            for y in y0..<y1 {
+                for i in (y*w+x0)..<(y*w+x1) {
+                    if abs(Int(first[i]) - Int(last[i])) > 20 {
+                        moving += 1
+                    } else if abs(Int(old[i]) - Int(last[i])) > 20 && abs(Int(old[i]) - Int(first[i])) > 20 {
+                        settled += 1
+                    }
+                }
+            }
+            // Require persistent strokes, not noise, a flash or ongoing motion.
+            if settled >= 4 && settled >= moving * 5 && settled * 2 < (x1-x0) * (y1-y0) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func contentChanged(_ before: Observation, _ after: Observation) -> Bool {

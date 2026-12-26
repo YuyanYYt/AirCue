@@ -34,6 +34,7 @@ struct ActionBatch: Sendable {
     private var awaitingFeedback: Bool
     private var lastFeedbackEvidence: ActionFeedback.Evidence?
     private var lastFeedbackChanged = true
+    private var lastDispatchedKind: Kind?
 
     var isEmpty: Bool { remaining.isEmpty }
 
@@ -100,6 +101,9 @@ struct ActionBatch: Sendable {
     /// Circuit Breaker 1 & 2 (feedback + focus): record result of the just-dispatched action.
     mutating func observed(_ feedback: ActionFeedback, action: Action) {
         awaitingFeedback = false
+        lastDispatchedKind = action.kind
+        // A distant output is progress, but does not authorize queued key presses.
+        if feedback.evidence == .output { invalidate(); return }
         lastFeedbackEvidence = feedback.evidence
         lastFeedbackChanged = feedback.changed
         if !feedback.changed && feedback.evidence != .focusReady {
@@ -145,7 +149,16 @@ struct ActionBatch: Sendable {
         // Circuit Breaker 4: Text entry requires verified focus inside a non-secure editable field.
         if candidate.kind == .text {
             let focusedEditable = Self.editableRoles.contains(frame.ax.focusedRole)
-            let focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady || focusedEditable
+            let focusConfirmed: Bool
+            switch lastDispatchedKind {
+            case .click, .clickElement:
+                focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
+            case .key:
+                focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
+                    lastFeedbackEvidence == .focusReady || lastFeedbackChanged
+            default:
+                focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
+            }
             guard focusedEditable && focusConfirmed else {
                 invalidate()
                 return nil

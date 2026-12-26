@@ -4409,6 +4409,10 @@ extension Session {
             }
             if isClick && singleClick {
                 // The user's requested limit applies to both models.
+                if changed && postFeedback.evidence == .output {
+                    finish(.question, "已单击一次，检测到窗口其他文本变化，请核对是否已生效。")
+                    return .returnNil
+                }
                 guard changed, LiveClickReview.canReview(postFeedback.evidence, for: a.kind) else {
                     finish(.question, "已单击一次，暂时无法核实结果，没有再次操作。")
                     return .returnNil
@@ -5920,6 +5924,9 @@ extension Session {
                                 try guardCurrent(id)
                                 if AXItem.sameHit(hit,newHit),
                                    (a.id == nil || frame.ax.items.contains(where:{$0.id == a.id})) {
+                                    if hit?.canPress != true, newHit?.canPress == true {
+                                        hit = newHit
+                                    }
                                     if hit != nil {
                                         lightVerified=true
                                     } else if let slotFrame=try? await observe(pid,id:id),
@@ -6011,34 +6018,35 @@ extension Session {
                         continue
                     }
                     a=rebound
-                    if let point {
-                        let newHit=await desktop.hit(point,in:check)
+                    let reboundPoint = (try? a.target(in: check)) ?? point
+                    if let reboundPoint {
+                        let newHit=await desktop.hit(reboundPoint,in:check)
                         try guardCurrent(id)
                         if !AXItem.sameHit(hit,newHit) {
                             let cause="rebind "+AXItem.comparison(hit,newHit)
                             var proven=false
                             let checkPoint: (Observation, Observation) -> Bool = { lhs, rhs in
-                                ordinal ? lhs.stableLinkPoint(point, comparedTo: rhs) : lhs.stableControlPoint(point, comparedTo: rhs)
+                                ordinal ? lhs.stableLinkPoint(reboundPoint, comparedTo: rhs) : lhs.stableControlPoint(reboundPoint, comparedTo: rhs)
                             }
                             let hydratedEditable = (newHit?.isEditableInput == true || hit?.isEditableInput == true) && frame.sameWindow(check)
-                            if visual,AXItem.controlHydrated(hit,newHit,at:point),
+                            if visual,AXItem.controlHydrated(hit,newHit,at:reboundPoint),
                                (hydratedEditable || checkPoint(frame,check)) {
                                 let third=try await observe(pid,id:id)
-                                let finalHit=await desktop.hit(point,in:third)
+                                let finalHit=await desktop.hit(reboundPoint,in:third)
                                 try guardCurrent(id)
                                 let editableStable = hydratedEditable &&
                                     ((finalHit?.isEditableInput == true && (newHit == nil || finalHit!.frame.close(to: newHit!.frame, tolerance: 6))) ||
-                                     AXItem.controlHydrated(newHit, finalHit, at: point))
+                                     AXItem.controlHydrated(newHit, finalHit, at: reboundPoint))
                                 if (editableStable || (checkPoint(frame,third) && checkPoint(check,third))),
                                    (editableStable || AXItem.sameHit(newHit,finalHit) || AXItem.sameHit(hit,finalHit)) {
                                     hit=finalHit ?? newHit ?? hit
                                     check=third
                                     proven=true
-                                    measure("target.recheck",mark,hydratedEditable ? "输入框已懒加载就绪，直接点击聚焦" : "三帧落点一致，按可见位置操作",frame:check,target:point,route:(hydratedEditable ? "hydrated.input " : "pixel ")+cause)
+                                    measure("target.recheck",mark,hydratedEditable ? "输入框已懒加载就绪，直接点击聚焦" : "三帧落点一致，按可见位置操作",frame:check,target:reboundPoint,route:(hydratedEditable ? "hydrated.input " : "pixel ")+cause)
                                 }
                             }
                             if !proven {
-                                measure("target.refresh",mark,"目标控件变动，重新观察，尚未点击",frame:check,target:point,route:cause)
+                                measure("target.refresh",mark,"目标控件变动，重新观察，尚未点击",frame:check,target:reboundPoint,route:cause)
                                 activeBatch?.invalidate()
                                 activeBatch = nil
                                 pendingStepActions.removeAll()
@@ -6048,6 +6056,8 @@ extension Session {
                                 history.append("控件变化，刚才的点击尚未派发。请按新画面重新点击目标控件。")
                                 continue
                             }
+                        } else if hit?.canPress != true, newHit?.canPress == true {
+                            hit = newHit
                         }
                     }
                     frame=check
@@ -6451,7 +6461,8 @@ extension Session {
                 action: a,
                 settleMS: prefs.settle,
                 practice: practiceMode,
-                clickTiming: clickTiming
+                clickTiming: clickTiming,
+                hit: hit
             ) { [weak self] in
                 guard let self else { throw CancellationError() }
                 return try await self.observe(pid, id: id)
@@ -6753,7 +6764,11 @@ extension Session {
             }
             if singleClick && [.click,.clickElement].contains(a.kind) {
                 if linkArea != nil {return "已点击一次，等待核对网页。"}
-                if changed {return "已点击一次，检测到界面或焦点变化。"}
+                if changed && postFeedback.evidence != .output {return "已点击一次，检测到界面或焦点变化。"}
+                if postFeedback.evidence == .output {
+                    finish(.question,"已点击一次，检测到窗口其他文本变化，请核对是否已生效。")
+                    return nil
+                }
                 finish(.question,"已点击一次，未检测到明显变化。")
                 return nil
             }

@@ -438,6 +438,28 @@ enum LiveLongHorizonTests {
         b4.observed(focusFeedback, action: clickAct)
         try check(b4.next(in: frameUnfocused, currentGateGeneration: 7, secureEventInput: false) == nil, "Breaker 4: unfocused text entry aborts batch")
 
+        // Breaker 4b (tautology regression): click returning non-focus evidence (e.g. .controls)
+        // must abort queued text entry even when an editable field was already focused before clicking
+        let frameWithExtraControl = Observation(
+            pid: 500, bundle: "com.test.App", name: "App", windowID: 42,
+            bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+            ax: AXContext(
+                windowTitle: "Main",
+                windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                items: [editor, AXItem(id: 2, role: "AXButton", label: "Popup", frame: CGRect(x: 20, y: 20, width: 40, height: 24), canPress: true)],
+                focusedRole: "AXTextField",
+                secure: false,
+                focusedFrame: editor.frame
+            ),
+            picture: pic, captured: Date()
+        )
+        let nonFocusFeedback = ActionFeedback.compare(before: frameEditable, after: frameWithExtraControl, action: clickAct)
+        try check(nonFocusFeedback.evidence == .controls, "setup produces .controls evidence")
+        var b4Tautology = ActionBatch(actions: [clickAct, typeAct], in: frameEditable, gateGeneration: 7)!
+        b4Tautology.observed(nonFocusFeedback, action: clickAct)
+        try check(b4Tautology.next(in: frameWithExtraControl, currentGateGeneration: 7, secureEventInput: false) == nil,
+                  "Breaker 4b: click with non-focus evidence must not type into pre-existing focused editor")
+
         // Dynamic screen hotword extraction
         let hotwords = VoiceInput.extractScreenHotwords(from: frameEditable, limit: 10)
         try check(hotwords.contains("搜索框") && hotwords.contains("Main"), "extractScreenHotwords collects AX labels & title")

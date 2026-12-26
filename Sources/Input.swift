@@ -471,8 +471,15 @@ final class ClickTiming {
     private var previousPhase: Phase?
     private var releaseWaitMS = 0
     private(set) var milliseconds = [String:Double]()
+    private(set) var resolvedClickPoint: CGPoint?
+    private(set) var resolvedClickHit: AXItem?
 
     init(start: UInt64 = DispatchTime.now().uptimeNanoseconds) { previous = start }
+
+    func recordResolvedTarget(point: CGPoint, hit: AXItem?) {
+        resolvedClickPoint = point
+        resolvedClickHit = hit
+    }
 
     func mark(_ phase: Phase, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard now >= previous else { return }
@@ -1273,6 +1280,10 @@ struct InputExecutor {
                     if preferAX { fresh = best.0 }
                 }
             }
+            clickTiming?.recordResolvedTarget(
+                point: clickPoint,
+                hit: snappedSmallControl ?? fresh ?? addressed ?? hit
+            )
             try await LiveDispatchGate.beforeInput(frame, at:clickPoint, since:inputGeneration)
             if preferAX, (a.count ?? 1) == 1, buttonName == "left", let item = fresh ?? addressed ?? snappedSmallControl {
                 let isRowContainer = addressed.map { ["AXRow", "AXCell"].contains($0.role) } == true

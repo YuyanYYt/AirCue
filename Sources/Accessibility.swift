@@ -122,6 +122,8 @@ struct AXContext: Sendable {
     var scrollAreas: [CGRect] = []
     /// Safe non-content boolean for non-secure editable inputs (read via kAXNumberOfCharactersAttribute only).
     var focusedIsEmpty: Bool? = nil
+    /// Local verification only. Store geometry, never text or AX values.
+    var textRegions: [CGRect] = []
 }
 
 /// AX reads are synchronous IPC. Run these methods off the main thread.
@@ -172,6 +174,7 @@ final class AXInspector: Sendable {
         let visible = windowFrame.intersection(bounds)
         var result = [AXItem]()
         var scrollAreas = [CGRect]()
+        var textRegions = [CGRect]()
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var next = 0
         var visited = Set<AXUIElement>()
@@ -182,6 +185,12 @@ final class AXInspector: Sendable {
             guard visited.insert(current).inserted,
                   let node = depth == 0 ? root : readNode(current), !node.secure, !node.hidden else { continue }
             if let frame = node.frame, !visible.intersects(frame) { continue }
+            // Preserve the existing traversal budget and numbering of actionable elements.
+            // Collect static text readouts only (exclude editable inputs so rotating search placeholders/carets never false-credit `.output`).
+            if textRegions.count < 24, let frame = node.frame, visible.contains(frame),
+               node.role == "AXStaticText" {
+                textRegions.append(frame)
+            }
             if ["AXScrollArea", "AXWebArea"].contains(node.role), let frame = node.frame {
                 let clipped = frame.intersection(visible)
                 if clipped.width >= 80 && clipped.height >= 80 {
@@ -227,7 +236,7 @@ final class AXInspector: Sendable {
         }()
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
-                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty)
+                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty, textRegions: textRegions)
     }
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {

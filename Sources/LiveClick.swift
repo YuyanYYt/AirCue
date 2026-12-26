@@ -252,7 +252,7 @@ enum LiveClickReview {
     static func canReview(_ evidence: ActionFeedback.Evidence) -> Bool {
         switch evidence {
         case .unchanged, .background, .focus, .focusReady, .window: return false
-        case .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+        case .title, .controls, .target, .editor, .viewport, .content, .screen, .output, .loading: return true
         }
     }
 
@@ -261,17 +261,17 @@ enum LiveClickReview {
         case .activate:
             switch evidence {
             case .unchanged, .background, .focus, .focusReady: return false
-            case .window, .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+            case .window, .title, .controls, .target, .editor, .viewport, .content, .screen, .output, .loading: return true
             }
         case .key, .text, .search:
             switch evidence {
             case .unchanged, .background: return false
-            case .focus, .focusReady, .window, .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+            case .focus, .focusReady, .window, .title, .controls, .target, .editor, .viewport, .content, .screen, .output, .loading: return true
             }
         case .scroll, .drag:
             switch evidence {
             case .unchanged, .background, .focus, .focusReady, .window: return false
-            case .title, .controls, .target, .editor, .viewport, .content, .screen, .loading: return true
+            case .title, .controls, .target, .editor, .viewport, .content, .screen, .output, .loading: return true
             }
         default:
             return canReview(evidence)
@@ -282,7 +282,7 @@ enum LiveClickReview {
                           refreshed: Bool, multiStep: Bool) -> Bool {
         guard decision.kind == .finish, decision.remaining?.trimmed.isEmpty != false else { return false }
         guard ![.unchanged, .focus, .focusReady, .background, .loading].contains(evidence) else { return false }
-        return !(multiStep || refreshed) || decision.evidence?.trimmed.isEmpty == false
+        return !(multiStep || refreshed || evidence == .output) || decision.evidence?.trimmed.isEmpty == false
     }
 
     enum Result: Equatable {
