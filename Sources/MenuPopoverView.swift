@@ -48,6 +48,7 @@ enum WorkbenchSection: String, CaseIterable, Identifiable {
 struct MenuPopoverView: View {
     @ObservedObject var state: Session
     @ObservedObject var modelConfigVM: ModelConfigViewModel
+    var openDashboard: () -> Void = {}
 
     private var statusLabel: String {
         if state.busy { return "执行中" }
@@ -127,23 +128,43 @@ struct MenuPopoverView: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        Button {
-                            state.toggleComposer?()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "command")
-                                    .font(.system(size: 10, weight: .medium))
-                                Text("指令条")
-                                    .font(.system(size: 10.5, weight: .medium))
+                        HStack(spacing: 5) {
+                            Button {
+                                openDashboard()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "macwindow")
+                                        .font(.system(size: 10, weight: .medium))
+                                    Text("配置中心")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                }
+                                .foregroundStyle(Color.menuLink)
+                                .padding(.horizontal, 7.5)
+                                .frame(height: 23)
+                                .background(Color.lightSea, in: Capsule())
+                                .overlay(Capsule().stroke(Color.menuLink.opacity(0.28), lineWidth: 0.7))
                             }
-                            .foregroundStyle(Color.quiet)
-                            .padding(.horizontal, 7.5)
-                            .frame(height: 23)
-                            .background(Color.tile, in: Capsule())
-                            .overlay(Capsule().stroke(Color.rule, lineWidth: 0.7))
+                            .buttonStyle(.plain)
+                            .help("打开独立配置中心与使用引导窗口")
+
+                            Button {
+                                state.toggleComposer?()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "command")
+                                        .font(.system(size: 10, weight: .medium))
+                                    Text("指令条")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                }
+                                .foregroundStyle(Color.quiet)
+                                .padding(.horizontal, 7.5)
+                                .frame(height: 23)
+                                .background(Color.tile, in: Capsule())
+                                .overlay(Capsule().stroke(Color.rule, lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
+                            .help("呼出悬浮桌面指令条 (\(state.keys.showLabel))")
                         }
-                        .buttonStyle(.plain)
-                        .help("呼出悬浮桌面指令条 (\(state.keys.showLabel))")
                     }
                 }
                 .padding(.horizontal, 15)

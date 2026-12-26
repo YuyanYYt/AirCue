@@ -218,6 +218,8 @@ final class DisplayLinkCursor: NSObject {
 final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     var state: Session!
     private let modelConfig = ModelConfigViewModel()
+    private var setup: SetupCoordinator!
+    private var dashboard: DashboardWindowController!
     private var popover: NSPopover!
     private var hud: Panel!
     private var launcher: Panel!
@@ -262,13 +264,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
         state = Session()
         modelConfig.loadIfNeeded(from: state)
+        setup = SetupCoordinator(state: state)
+        dashboard = DashboardWindowController(state: state, modelConfig: modelConfig, setup: setup)
 
         popover = NSPopover()
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
         popover.contentSize = NSSize(width: 400, height: 504)
-        let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state, modelConfigVM: modelConfig))
+        let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state, modelConfigVM: modelConfig) { [weak self] in
+            self?.openDashboard()
+        })
         popoverHost.sizingOptions = []
         popover.contentViewController = popoverHost
 
@@ -521,6 +527,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(350))
                 await self?.runVoiceGoalTest(goalText)
+            }
+        } else if setup.shouldAutoOpenDashboardOnLaunch {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard let self else { return }
+                self.dashboard.show(
+                    section: .quickstart,
+                    onboardingStep: self.setup.onboardingStep
+                )
             }
         }
     }
@@ -785,21 +800,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     @objc private func listen() { state.startVoice(global: true) }
-    @objc private func openModelConfig() {
-        modelConfig.channelTab = .overview
-        state.page = .settings
-        openMain()
+    private func showDashboard(_ section: DashboardSection) {
+        popover.performClose(nil)
+        closeLauncher(restoreFocus: false)
+        dashboard.show(section: section)
     }
+    @objc private func openDashboard() { showDashboard(.overview) }
+    @objc private func openModelConfig() { showDashboard(.plans) }
     @objc private func switchProfile(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String, !modelConfig.hasChanges else { return }
         modelConfig.switchProfile(name, in: state)
         if modelConfig.feedback?.isPositive == false { openModelConfig() }
     }
 
-    @objc private func openPermissionGuide() {
-        state.page = .access
-        openMain()
-    }
+    @objc private func openPermissionGuide() { showDashboard(.permissions) }
 
     private func buildQuickMenu() -> NSMenu {
         let menu = NSMenu()
@@ -808,6 +822,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             item.target = self
             menu.addItem(item)
         }
+        add("打开配置中心…", #selector(openDashboard))
+        menu.addItem(.separator())
         add("开始/停止语音", #selector(listen))
         add("模型方案…", #selector(openModelConfig))
         if !state.prefs.otherProfiles.isEmpty {
@@ -847,6 +863,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         let bar = NSMenu()
         let root = bar.addItem(withTitle: "AirCue", action: nil, keyEquivalent: "")
         let app = NSMenu(title: "AirCue")
+        let dashItem = NSMenuItem(title: "打开配置中心…", action: #selector(openDashboard), keyEquivalent: ",")
+        dashItem.target = self
+        app.addItem(dashItem)
+        app.addItem(.separator())
         app.addItem(withTitle: "退出 AirCue", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         root.submenu = app
         let edit = NSMenu(title: "编辑")
@@ -860,6 +880,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
         bar.addItem(withTitle: "编辑", action: nil, keyEquivalent: "").submenu = edit
+        let winMenu = NSMenu(title: "窗口")
+        winMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        bar.addItem(withTitle: "窗口", action: nil, keyEquivalent: "").submenu = winMenu
         NSApp.mainMenu = bar
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1021,8 +1045,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             state.permissions()
 
             let quickMenuTitles = buildQuickMenu().items.map(\.title).filter { !$0.isEmpty }
-            try checkTest(quickMenuTitles == ["开始/停止语音", "模型方案…"] + (state.prefs.otherProfiles.isEmpty ? [] : ["切换方案"]) + ["权限引导", "退出 AirCue"],
+            try checkTest(quickMenuTitles == ["打开配置中心…", "开始/停止语音", "模型方案…"] + (state.prefs.otherProfiles.isEmpty ? [] : ["切换方案"]) + ["权限引导", "退出 AirCue"],
                           "Unexpected quick menu items: \(quickMenuTitles)")
+
+            dashboard.show(section: .overview)
+            try? await Task.sleep(for: .milliseconds(160))
+            try checkTest(dashboard.isVisible, "Dashboard window did not open")
+            for section in DashboardSection.allCases {
+                setup.selectedSection = section
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            dashboard.close()
+            try? await Task.sleep(for: .milliseconds(100))
+            try checkTest(!dashboard.isVisible, "Dashboard window did not close cleanly")
 
             openMain()
             try? await Task.sleep(for: .milliseconds(200))
@@ -1199,6 +1234,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         modelConfig.form.activeProvider.model = "vision-large"
         render("11_separate_vision", tab: .brain)
         render("12_separate_vision_light", tab: .brain)
+
+        let previewSetup = SetupCoordinator(state: state)
+        let dashSize = NSSize(width: 1060, height: 700)
+        func renderDash(_ name: String, section: DashboardSection, step: OnboardingStep = .permissions) {
+            previewSetup.selectedSection = section
+            previewSetup.onboardingStep = step
+            let view = DashboardRootView(state: state, modelConfigVM: modelConfig, setup: previewSetup)
+            snapshot(view, size: dashSize, name: name + ".png")
+        }
+        renderDash("13_dashboard_overview_light", section: .overview)
+        renderDash("14_dashboard_overview_dark", section: .overview)
+        renderDash("15_dashboard_quickstart_models_light", section: .quickstart, step: .models)
+        renderDash("16_dashboard_quickstart_verify_dark", section: .quickstart, step: .verification)
+        renderDash("17_dashboard_permissions_light", section: .permissions)
 
         logTest("UI-PREVIEWS SAVED: \(dir.path)")
         NSApp.terminate(nil)

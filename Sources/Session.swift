@@ -191,6 +191,7 @@ final class Session: ObservableObject {
     private let virtualInput = VirtualInput()
     private let ephemeral: Bool
     private var files:LocalFiles?
+    var configurationDirectory: URL? { ephemeral ? nil : files?.dir }
     private var store:RunStore?
     private var task:Task<Void,Never>?
     private var webrtcConnectTask:Task<Void,Never>?
@@ -1285,7 +1286,7 @@ final class Session: ObservableObject {
         p.pace=mode
         do {try save(p,key:"")} catch {flash=error.localizedDescription}
     }
-    func test(_ p:Preferences,key:String) {
+    func test(_ p:Preferences,key:String, completion: ((Result<Void, Error>) -> Void)? = nil) {
         guard !testing,!busy else {return}
         testing=true
         notice="正在用模拟窗口检查定位…"
@@ -1314,9 +1315,11 @@ final class Session: ObservableObject {
                     notice="定位成功 · \(modeTag)\(p.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
                     warmUpRealtimeIfNeeded()
                 }
+                completion?(.success(()))
             } catch {
                 await client.resetSession()
                 notice=error.localizedDescription.redacted
+                completion?(.failure(error))
             }
         }
     }
