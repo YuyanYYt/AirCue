@@ -714,6 +714,7 @@ actor Stub:ActionPlanner {
         try testRealtimeVideoStreaming(base:base)
         try await testRealtimeSocketFramingAndReconnect()
         try await LiveLongHorizonTests.run()
+        try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
     }

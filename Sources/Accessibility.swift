@@ -112,6 +112,95 @@ struct AXItem: Identifiable, Equatable, Sendable {
     }
 }
 
+/// In-memory comparison of labels already filtered by readNode. Never fetch AXValue here.
+struct AXReadout: Sendable {
+    let role: String
+    let frame: CGRect
+    let digest: Int
+    let isTimerLike: Bool
+
+    init(role: String, frame: CGRect, text: String) {
+        self.role = role
+        self.frame = frame
+        self.digest = text.hashValue
+        self.isTimerLike = Self.looksLikeTimer(text)
+    }
+
+    /// Rejects live clocks and media playback timers (e.g. "01:23", "12:34:56", "01:23 / 04:56",
+    /// "-03:12", "12:34 PM", "45s") while preserving normal numeric readouts and expressions.
+    static func looksLikeTimer(_ raw: String) -> Bool {
+        var s = raw.trimmed.replacingOccurrences(of: "：", with: ":")
+        guard !s.isEmpty, s.count <= 32 else { return false }
+        let lower = s.lowercased()
+        for prefix in ["上午", "下午", "am", "pm"] {
+            if lower.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count)).trimmed
+                break
+            }
+        }
+        for suffix in ["上午", "下午", "am", "pm"] {
+            if s.lowercased().hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count)).trimmed
+                break
+            }
+        }
+        if s.contains("/") {
+            let halves = s.split(separator: "/").map { String($0).trimmed }
+            if halves.count == 2 && isSingleClockOrDuration(halves[0]) && isSingleClockOrDuration(halves[1]) {
+                return true
+            }
+        }
+        return isSingleClockOrDuration(s)
+    }
+
+    private static func isSingleClockOrDuration(_ raw: String) -> Bool {
+        var s = raw.trimmed
+        guard !s.isEmpty else { return false }
+        if s.hasPrefix("-") || s.hasPrefix("−") {
+            s = String(s.dropFirst()).trimmed
+        }
+        // Colon-separated time: MM:SS, H:MM:SS, HH:MM, optional .d fractional seconds
+        if s.contains(":") {
+            let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2 || parts.count == 3 else { return false }
+            guard let first = parts.first, (1...2).contains(first.count), first.allSatisfy(\.isASCII), first.allSatisfy(\.isNumber) else {
+                return false
+            }
+            for mid in parts.dropFirst().dropLast() {
+                guard mid.count == 2, mid.allSatisfy(\.isASCII), mid.allSatisfy(\.isNumber) else { return false }
+            }
+            if let last = parts.last {
+                let secParts = last.split(separator: ".", omittingEmptySubsequences: false)
+                guard secParts.count == 1 || secParts.count == 2 else { return false }
+                let sec = secParts[0]
+                guard sec.count == 2, sec.allSatisfy(\.isASCII), sec.allSatisfy(\.isNumber) else { return false }
+                if secParts.count == 2 {
+                    let frac = secParts[1]
+                    guard (1...3).contains(frac.count), frac.allSatisfy(\.isASCII), frac.allSatisfy(\.isNumber) else { return false }
+                }
+                return true
+            }
+        }
+        // Short unit duration like "45s", "45秒", "01m 23s"
+        let compact = s.lowercased().filter { !$0.isWhitespace }
+        if compact.hasSuffix("s") || compact.hasSuffix("秒") {
+            let body = String(compact.dropLast())
+            if !body.isEmpty && (1...3).contains(body.count) && body.allSatisfy(\.isASCII) && body.allSatisfy(\.isNumber) {
+                return true
+            }
+            if let mIdx = body.firstIndex(of: "m") {
+                let mins = body[..<mIdx], secs = body[body.index(after: mIdx)...]
+                if (1...2).contains(mins.count) && (1...2).contains(secs.count) &&
+                    mins.allSatisfy(\.isASCII) && mins.allSatisfy(\.isNumber) &&
+                    secs.allSatisfy(\.isASCII) && secs.allSatisfy(\.isNumber) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
 struct AXContext: Sendable {
     let windowTitle: String
     let windowFrame: CGRect?
@@ -122,6 +211,8 @@ struct AXContext: Sendable {
     var scrollAreas: [CGRect] = []
     /// Safe non-content boolean for non-secure editable inputs (read via kAXNumberOfCharactersAttribute only).
     var focusedIsEmpty: Bool? = nil
+    /// Local-only fingerprints of non-editable labels in the focused window.
+    var readouts: [AXReadout] = []
 }
 
 /// AX reads are synchronous IPC. Run these methods off the main thread.
@@ -172,6 +263,7 @@ final class AXInspector: Sendable {
         let visible = windowFrame.intersection(bounds)
         var result = [AXItem]()
         var scrollAreas = [CGRect]()
+        var readouts = [AXReadout]()
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var next = 0
         var visited = Set<AXUIElement>()
@@ -187,6 +279,10 @@ final class AXInspector: Sendable {
                 if clipped.width >= 80 && clipped.height >= 80 {
                     scrollAreas.append(clipped)
                 }
+            }
+            if readouts.count < 32, node.role == "AXStaticText" || node.role == "AXValueIndicator",
+               !node.label.isEmpty, let frame = node.frame, visible.contains(frame) {
+                readouts.append(AXReadout(role: node.role, frame: frame, text: node.label))
             }
             if node.enabled, Self.controls.contains(node.role), let frame = node.frame,
                visible.contains(frame), DispatchTime.now() < deadline,
@@ -227,7 +323,7 @@ final class AXInspector: Sendable {
         }()
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
-                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty)
+                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty, readouts: readouts)
     }
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {

@@ -65,7 +65,7 @@ struct ActionFeedback: Sendable {
         case .target: return "操作位置的画面有变化"
         case .editor: return "输入区域有变化"
         case .viewport: return "滚动区域有变化"
-        case .content: return "正文列表已更新"
+        case .content: return "窗口内容已更新"
         case .screen: return "画面内容有变化"
         case .loading: return "画面仍在加载切换"
         case .background: return "背景区域动态变化，操作目标区暂未变"
@@ -131,7 +131,16 @@ struct ActionFeedback: Sendable {
             let frame = try await observe()
             try Task.checkCancellation()
             samples += 1
-            let result = compare(before: before, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: samples, practice: practice)
+            var result = compare(before: before, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: samples, practice: practice)
+            // Only upgrade inconclusive clicks. Keep ordinary local feedback, loading
+            // and window transitions on their original paths.
+            if !single, [.click, .clickElement].contains(action.kind),
+               result.evidence == .background || result.evidence == .unchanged,
+               let prior, prior.evidence == .background || prior.evidence == .unchanged,
+               let evidence = settledClick(before: before, mid: prior.frame, after: frame, action: action) {
+                result = Self(frame: frame, evidence: evidence, samples: samples, change: result.change,
+                              kind: action.kind, editingKey: editingKey)
+            }
             if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
                 return result
             }
@@ -220,6 +229,198 @@ struct ActionFeedback: Sendable {
         guard min(old.count, new.count) >= 2 else { return false }
         let changed = size - old.intersection(new).count
         return changed >= 2 && changed * 2 >= size
+    }
+
+    /// A remote change must remain stable across two existing post-click samples.
+    /// A desktop image with no window geometry cannot localize unrelated changes.
+    private static func settledClick(before: Observation, mid: Observation, after: Observation, action: Action) -> Evidence? {
+        let scope = before.effectiveWindowBounds.intersection(before.bounds)
+        guard !scope.isEmpty, let point = try? action.target(in: before), scope.contains(point) else { return nil }
+        for frame in [before, mid, after] {
+            guard !frame.ax.secure, frame.pid == before.pid, frame.bundle == before.bundle,
+                  frame.windowID == before.windowID, frame.bounds.close(to: before.bounds),
+                  !frame.isDesktop || frame.windowBounds != nil || frame.ax.windowFrame != nil,
+                  frame.effectiveWindowBounds.close(to: before.effectiveWindowBounds, tolerance: 2)
+            else { return nil }
+        }
+
+        // AX traversal is time-bounded. New or missing nodes alone do not prove progress.
+        // Match a stable edge so that a right-aligned number can grow to the left.
+        for item in after.ax.readouts where !item.isTimerLike && scope.contains(item.frame) {
+            func matches(_ other: AXReadout) -> Bool {
+                other.role == item.role && abs(other.frame.midY - item.frame.midY) <= 3 &&
+                    abs(other.frame.height - item.frame.height) <= 4 &&
+                    (abs(other.frame.minX - item.frame.minX) <= 3 || abs(other.frame.maxX - item.frame.maxX) <= 3)
+            }
+            guard mid.ax.readouts.contains(where: { matches($0) && $0.digest == item.digest }) else { continue }
+            let old = before.ax.readouts.filter(matches)
+            if old.count == 1, !old[0].isTimerLike, old[0].digest != item.digest { return .content }
+        }
+
+        let roles: Set<String> = ["AXButton", "AXRadioButton", "AXCheckBox", "AXSwitch", "AXTab", "AXPopUpButton", "AXMenuButton"]
+        for item in after.ax.items where !item.windowControl && roles.contains(item.role) &&
+            !item.label.isEmpty && scope.contains(item.frame) {
+            func matches(_ other: AXItem) -> Bool {
+                !other.windowControl && other.role == item.role && other.frame.close(to: item.frame, tolerance: 2)
+            }
+            if let old = before.ax.items.first(where: matches), !old.label.isEmpty, old.label != item.label,
+               !AXReadout.looksLikeTimer(old.label), !AXReadout.looksLikeTimer(item.label),
+               mid.ax.items.contains(where: { matches($0) && $0.label == item.label }) {
+                return .controls
+            }
+        }
+        guard !before.limitedSharing, !mid.limitedSharing, !after.limitedSharing,
+              scope.width >= 60, scope.height >= 60 else { return nil }
+        return settledWindowChange(before: before, mid: mid, after: after, scope: scope, clickPoint: point) ? .content : nil
+    }
+
+    private static func settledWindowChange(before: Observation, mid: Observation, after: Observation,
+                                            scope: CGRect, clickPoint: CGPoint) -> Bool {
+        let gridW = 160, gridH = 120, tileSize = 8
+        let cols = gridW / tileSize // 20
+        let rows = gridH / tileSize // 15
+        let tileCount = cols * rows // 300
+
+        func windowGrid(_ frame: Observation) -> [UInt8]? {
+            let image = frame.picture.image
+            let scaleX = CGFloat(image.width) / frame.bounds.width
+            let scaleY = CGFloat(image.height) / frame.bounds.height
+            let pixels = CGRect(
+                x: (scope.minX - frame.bounds.minX) * scaleX,
+                y: (scope.minY - frame.bounds.minY) * scaleY,
+                width: scope.width * scaleX,
+                height: scope.height * scaleY
+            ).integral
+            guard pixels.width >= 16, pixels.height >= 16,
+                  let crop = image.cropping(to: pixels) else { return nil }
+            return try? Picture.luma(crop, width: gridW, height: gridH)
+        }
+
+        guard let g0 = windowGrid(before), let g1 = windowGrid(mid), let g2 = windowGrid(after),
+              g0.count == gridW * gridH, g1.count == g0.count, g2.count == g0.count else { return false }
+
+        let timerRects: [CGRect] = (before.ax.readouts + mid.ax.readouts + after.ax.readouts)
+            .filter(\.isTimerLike)
+            .map { $0.frame.insetBy(dx: -4, dy: -4) }
+        let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
+        let unrelatedFocusedEditor: CGRect? = {
+            guard inputRoles.contains(before.ax.focusedRole),
+                  before.ax.focusedRole == after.ax.focusedRole,
+                  before.ax.focusedIsEmpty == after.ax.focusedIsEmpty,
+                  let f0 = before.ax.focusedFrame, let f2 = after.ax.focusedFrame,
+                  f0.close(to: f2, tolerance: 2) else { return nil }
+            if f0.insetBy(dx: -24, dy: -24).contains(clickPoint) { return nil }
+            return f0
+        }()
+
+        struct TileMetrics {
+            let sharp: Int
+            let meanDiff: Double
+            let contrastA: Int
+            let contrastB: Int
+            var maxContrast: Int { max(contrastA, contrastB) }
+        }
+
+        func metrics(_ a: [UInt8], _ b: [UInt8], col: Int, row: Int, pixelThreshold: Int) -> TileMetrics {
+            let x0 = col * tileSize
+            let y0 = row * tileSize
+            var sharp = 0, diffSum = 0
+            var minA = 255, maxA = 0, minB = 255, maxB = 0
+            for y in y0..<(y0 + tileSize) {
+                let rowStart = y * gridW + x0
+                for x in 0..<tileSize {
+                    let va = Int(a[rowStart + x])
+                    let vb = Int(b[rowStart + x])
+                    let d = abs(vb - va)
+                    if d >= pixelThreshold { sharp += 1 }
+                    diffSum += d
+                    if va < minA { minA = va }
+                    if va > maxA { maxA = va }
+                    if vb < minB { minB = vb }
+                    if vb > maxB { maxB = vb }
+                }
+            }
+            return TileMetrics(
+                sharp: sharp,
+                meanDiff: Double(diffSum) / Double(tileSize * tileSize * 255),
+                contrastA: maxA - minA,
+                contrastB: maxB - minB
+            )
+        }
+
+        func tileRect(col: Int, row: Int) -> CGRect {
+            let w = scope.width / CGFloat(cols)
+            let h = scope.height / CGFloat(rows)
+            return CGRect(x: scope.minX + CGFloat(col) * w, y: scope.minY + CGFloat(row) * h, width: w, height: h)
+        }
+
+        var moving12 = [Bool](repeating: false, count: tileCount)
+        var settledMetrics = [TileMetrics?](repeating: nil, count: tileCount)
+        var backgroundMovingCount = 0
+        var totalChangedTiles = 0
+
+        for row in 0..<rows {
+            for col in 0..<cols {
+                let idx = row * cols + col
+                let m01 = metrics(g0, g1, col: col, row: row, pixelThreshold: 22)
+                let m02 = metrics(g0, g2, col: col, row: row, pixelThreshold: 22)
+                let m12 = metrics(g1, g2, col: col, row: row, pixelThreshold: 16)
+
+                let rect = tileRect(col: col, row: row)
+                let nearClick = abs(rect.midX - clickPoint.x) <= 48 && abs(rect.midY - clickPoint.y) <= 48
+
+                let isMoving = m12.sharp >= 2 || m12.meanDiff >= 0.012
+                moving12[idx] = isMoving
+                if isMoving && !nearClick {
+                    backgroundMovingCount += 1
+                }
+
+                if m02.sharp >= 4 && m02.meanDiff >= 0.022 {
+                    totalChangedTiles += 1
+                }
+
+                let c01 = m01.sharp >= 4 && m01.meanDiff >= 0.022 && m01.maxContrast >= 28
+                let c02 = m02.sharp >= 4 && m02.meanDiff >= 0.022 && m02.maxContrast >= 28
+                if !nearClick && c01 && c02 && !isMoving && m12.meanDiff <= 0.008 {
+                    if timerRects.contains(where: { $0.intersects(rect) }) {
+                        continue
+                    }
+                    if let editor = unrelatedFocusedEditor, editor.intersects(rect) {
+                        continue
+                    }
+                    settledMetrics[idx] = m02
+                }
+            }
+        }
+
+        // Ongoing animation/video or broad redraw (>35% of window) disqualifies unanchored visual fallback.
+        guard backgroundMovingCount < 3, totalChangedTiles >= 1, totalChangedTiles * 100 <= tileCount * 35 else { return false }
+
+        var settledCount = 0
+        var strongSingleTile = false
+        for row in 0..<rows {
+            for col in 0..<cols {
+                let idx = row * cols + col
+                guard let m = settledMetrics[idx] else { continue }
+                var adjacentMotion = false
+                for dy in -1...1 where (0..<rows).contains(row + dy) {
+                    for dx in -1...1 where (0..<cols).contains(col + dx) {
+                        if moving12[(row + dy) * cols + (col + dx)] {
+                            adjacentMotion = true
+                        }
+                    }
+                }
+                if adjacentMotion { continue }
+                settledCount += 1
+                if m.sharp >= 6 && m.meanDiff >= 0.032 && m.maxContrast >= 48 {
+                    strongSingleTile = true
+                }
+            }
+        }
+
+        // Require structured settled UI tiles to represent the majority of changed area (rejects flat brightness flashes).
+        guard settledCount >= 1, settledCount * 2 >= totalChangedTiles else { return false }
+        return settledCount >= 2 || strongSingleTile
     }
 
     private enum Region {
