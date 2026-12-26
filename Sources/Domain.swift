@@ -621,7 +621,8 @@ struct Observation: Sendable {
     func withoutElementNumbers()->Self {
         let unnumbered=AXContext(windowTitle:ax.windowTitle,windowFrame:ax.windowFrame,items:[],
             focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame,
-            scrollAreas:ax.scrollAreas,focusedIsEmpty:ax.focusedIsEmpty,textRegions:ax.textRegions)
+            scrollAreas:ax.scrollAreas,focusedIsEmpty:ax.focusedIsEmpty,
+            textRegions:ax.textRegions,readouts:ax.readouts)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
                     isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds)
