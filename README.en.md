@@ -182,10 +182,13 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.en.md
 Check compatibility and existing installs. Preserve my profiles. Download and
 verify the latest official release from YuyanYYt/AirCue if needed.
 Ask which provider and spoken language I use. If I have no API access yet,
-explain how to get it and what it may cost. Pick compatible models and fill in
-the service URLs and model IDs. Let me approve permissions and enter keys locally.
-Never ask me to share keys. Explain what will be sent and get my OK before testing.
-Report installation, permissions, API connectivity and the voice-to-screen test separately.
+explain how to get it and what it may cost. Pick compatible models, fill in
+the service URLs and model IDs, and set the matching coordinate space
+(0..1000 or native image pixels)—re-calibrating if the live highlight is off.
+Let me approve permissions and enter keys locally. Never ask me to share keys.
+Explain what will be sent and get my OK before testing.
+Report installation, permissions, API connectivity, coordinate calibration and
+the voice-to-screen test separately.
 ```
 
 ### Required Permissions
