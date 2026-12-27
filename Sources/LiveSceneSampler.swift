@@ -35,7 +35,7 @@ import Carbon
         fileprivate let supplement: Observation?
         // Start local recognition while the user is speaking or the model
         // is reviewing the result. Never wait on it in the click path.
-        fileprivate let scan: ClickAlignment
+        fileprivate let scan: ClickAlignment?
         fileprivate let expires: ContinuousClock.Instant
 
         fileprivate var current: Bool {
@@ -57,11 +57,11 @@ import Carbon
         }
 
         func supports(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem? = nil) -> Bool {
-            LiveControlEvidence.supports(label, at: point, in: frame, hit: hit, lines: scan.lines)
+            LiveControlEvidence.supports(label, at: point, in: frame, hit: hit, lines: scan?.lines)
         }
 
         func controlBounds(_ label: String, at point: CGPoint, in frame: Observation, hit: AXItem?) -> CGRect? {
-            LiveControlEvidence.controlBounds(label, at:point, in:frame, hit:hit, lines:scan.lines)
+            LiveControlEvidence.controlBounds(label, at:point, in:frame, hit:hit, lines:scan?.lines)
         }
 
         func permits(_ action: Action, in frame: Observation) -> Bool {
@@ -73,7 +73,8 @@ import Carbon
             guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { return "frame_expired" }
             guard !source.ax.secure, !source.limitedSharing else { return "protected_control" }
             guard LiveOperation.kinds.contains(action.kind), matches(frame) else { return "window_or_frame_changed" }
-            if action.kind != .drag {
+            let coordinateFree: [Kind] = [.key, .text, .activate, .close]
+            if action.kind != .drag && !coordinateFree.contains(action.kind) {
                 guard stillShowsResult(in: frame) else {
                     return "scene_changed"
                 }
@@ -163,6 +164,8 @@ import Carbon
     private let focusClear: FocusCheck
     enum Mode { case webrtc, prefetchOnly }
     private var mode: Mode = .webrtc
+    private var directClicksEnabled = true
+    var suppressSpeechCapture = false
     private var revision: UInt64 = 0
     private var evidence: Evidence?
     private var evidenceExpiry: Task<Void, Never>?
@@ -174,6 +177,7 @@ import Carbon
     private var worker: Task<Void, Never>?
     private var nextCapture = ContinuousClock.now
     private var previous: (surface: Surface, sample: [UInt8])?
+    private var lastFrameSubmittedAt: ContinuousClock.Instant?
     private var cached: (surface: Surface, frame: Observation, until: ContinuousClock.Instant)?
     private var expiry: Task<Void, Never>?
 
@@ -225,8 +229,13 @@ import Carbon
     }
 
     func start(prefs: Preferences) {
+        start(prefs: prefs, allowDirectClicks: !LiveModelRouting.hasDedicatedGroundingVL(prefs))
+    }
+
+    func start(prefs: Preferences, allowDirectClicks: Bool) {
         stop()
         guard prefs.usesWebRTCVoiceSession, prefs.allowsWebRTCScreen else { return }
+        directClicksEnabled = allowDirectClicks
         mode = .webrtc
         settings = DesktopCapture.visualSettings(prefs)
     }
@@ -242,6 +251,7 @@ import Carbon
 
     func stop() {
         settings = nil
+        directClicksEnabled = true
         speechOpen = false
         deltaRetry = nil
         reset()
@@ -256,11 +266,17 @@ import Carbon
         openingSurface = nil
         nextCapture = .now
         previous = nil
+        lastFrameSubmittedAt = nil
         discardCache()
     }
 
     func request(_ reason: Reason) {
         guard settings != nil else { return }
+        if !directClicksEnabled && suppressSpeechCapture && (reason == .speech || reason == .speechEnd) {
+            speechOpen = false
+            deltaRetry = nil
+            return
+        }
         if reason == .speech || reason == .speechEnd {
             speechOpen = reason == .speech
             deltaRetry = nil
@@ -365,28 +381,38 @@ import Carbon
                 onMetric?("prefetch.frame", anchor, "\(reason) · \(frame.picture.image.width)×\(frame.picture.image.height)")
                 continue
             }
-            // Always submit a fresh first frame for a new utterance. A prior
-            // turn's preview cannot authorize an identical-looking new one.
+            // Always submit a fresh first frame for a new utterance when direct clicks are enabled.
+            // In non-click dual-channel modes, skip redundant speech-start pushes within 2.5s on the
+            // same surface and skip forced duplicate speech-end refreshes, while still retaining
+            // lightweight AX/focus evidence without running OCR ClickAlignment.
             let duplicate = event.reason != .speech && previous?.surface == event.surface &&
                 Core.change(previous?.sample ?? [], frame.picture.sample) < 0.002
-            // Refresh the last frame of speech even on a static page. A
-            // single initial RTP frame can be missed while the encoder starts.
-            let submitted = !duplicate || event.reason == .speechEnd
+            let recentSpeechDuplicate = !directClicksEnabled && event.reason == .speech &&
+                previous?.surface == event.surface &&
+                (lastFrameSubmittedAt.map { $0.duration(to: start) < .milliseconds(2500) } ?? false)
+            let submitted = directClicksEnabled
+                ? (!duplicate || event.reason == .speechEnd)
+                : (!duplicate && !recentSpeechDuplicate)
             openingSurface = nil
             let accepted = !submitted || onFrame?(preview) == true
             guard !Task.isCancelled else { return }
             guard requestRevision == revision else { continue }
             guard accepted else {
                 previous = nil
+                lastFrameSubmittedAt = nil
                 discardEvidence()
                 discardCache()
                 onMetric?("live.frame", anchor, "\(reason) · 未能提交画面")
                 continue
             }
-            if submitted { previous = (event.surface, frame.picture.sample) }
+            if submitted {
+                previous = (event.surface, frame.picture.sample)
+                lastFrameSubmittedAt = start
+            }
+            let scan: ClickAlignment? = directClicksEnabled ? ClickAlignment(frame: frame) : nil
             if event.includesSpeechStart {
                 keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
-                              supplement: nil, scan: ClickAlignment(frame: frame), expires: start + .seconds(5)))
+                              supplement: nil, scan: scan, expires: start + .seconds(5)))
             } else if event.reason == .speechEnd, let first = evidence {
                 guard first.surface == event.surface, first.source.bundle == frame.bundle,
                       first.expires > .now else {
@@ -397,7 +423,7 @@ import Carbon
                 keep(Evidence(surface: event.surface, owner: self, revision: revision, source: first.source,
                               supplement: duplicate ? nil : frame, scan: first.scan, expires: first.expires))
             }
-            let message = !submitted ? "画面无明显变化" : "\(preview.width)×\(preview.height)"
+            let message = !submitted ? (recentSpeechDuplicate ? "复用近期画面" : "画面无明显变化") : "\(preview.width)×\(preview.height)"
             onMetric?("live.frame", anchor, "\(reason) · \(message)")
         }
         if !Task.isCancelled { worker = nil }
@@ -440,10 +466,12 @@ import Carbon
               currentSurface() == surface, (0...0.7).contains(-frame.captured.timeIntervalSinceNow),
               onFrame?(preview) == true, !Task.isCancelled, token == revision else { return nil }
         previous = (surface, frame.picture.sample)
+        lastFrameSubmittedAt = .now
         onMetric?("live.frame", start, "feedback · \(preview.width)×\(preview.height)")
         guard token == revision else { return nil }
         return Evidence(surface: surface, owner: self, revision: token, source: frame,
-                        supplement: nil, scan: ClickAlignment(frame:frame), expires: .now + .seconds(5))
+                        supplement: nil, scan: directClicksEnabled ? ClickAlignment(frame: frame) : nil,
+                        expires: .now + .seconds(5))
     }
 
     /// Non-consuming peek for reading dynamic AX hotwords without discarding the prefetched frame.

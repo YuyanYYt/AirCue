@@ -382,8 +382,20 @@ enum ShortcutRequest: Equatable, Sendable {
             return .menu(.save, exact: nil)
         case "刷新","刷新一下","刷新页面","刷新当前页面","重新加载","重新载入","reload","refresh":
             return .menu(.refresh, exact: nil)
-        case "敲回车","按回车","按下回车","回车一下":
+        case "敲回车","按回车","按下回车","回车一下","回车","按enter","按回车键":
             return .chord(["RETURN"])
+        case "按esc","esc","退出键":
+            return .chord(["ESC"])
+        case "按tab","下一格","下一个输入框":
+            return .chord(["TAB"])
+        case "上一格","上一个输入框":
+            return .chord(["SHIFT", "TAB"])
+        case "下一个标签页","后一个标签页":
+            return .chord(["CTRL", "TAB"])
+        case "上一个标签页","前一个标签页":
+            return .chord(["CTRL", "SHIFT", "TAB"])
+        case "进入全屏","退出全屏":
+            return .chord(["CMD", "CTRL", "F"])
         case "敲空格","按空格","按下空格":
             return .chord(["SPACE"])
         case "强制刷新":

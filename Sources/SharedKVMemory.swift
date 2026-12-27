@@ -25,6 +25,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
         let speakWhileExecuting: Bool
         let withElements: Bool
         let siteEvidence: Bool
+        let coordinateSpace: ProviderCapabilities.CoordinateSpace
 
         init(
             endpoint: String,
@@ -34,7 +35,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
             useToolCalls: Bool,
             speakWhileExecuting: Bool,
             withElements: Bool,
-            siteEvidence: Bool = false
+            siteEvidence: Bool = false,
+            coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000
         ) {
             self.endpoint = endpoint
             self.model = model
@@ -44,6 +46,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             self.speakWhileExecuting = speakWhileExecuting
             self.withElements = withElements
             self.siteEvidence = siteEvidence
+            self.coordinateSpace = coordinateSpace
         }
     }
 

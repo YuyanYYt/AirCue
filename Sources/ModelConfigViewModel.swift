@@ -176,6 +176,7 @@ final class ModelConfigViewModel: ObservableObject {
             // guide mode or changed other preferences while the editor was open.
             var next = state.prefs
             ModelProfile(form).apply(to: &next)
+            next.realtimeVoiceTransport = form.realtimeVoiceTransport
             next.otherProfiles = form.otherProfiles
             next = try next.validatedModelSetup()
             let ground = next.apiProtocol.isRealtimeProtocol ? next.activeGroundingProvider : nil

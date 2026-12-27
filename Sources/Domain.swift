@@ -715,12 +715,31 @@ struct Observation: Sendable {
         return nil
     }
     var modelContext: String {
+        modelContext(coordinateSpace: .norm1000)
+    }
+
+    func modelContext(coordinateSpace: ProviderCapabilities.CoordinateSpace) -> String {
+        let pw = picture.image.width
+        let ph = picture.image.height
+        let usePixels = coordinateSpace == .imagePixels && pw > 0 && ph > 0
         // Keep original IDs. A window's close button is not result number one.
         let items=ax.items.filter{!$0.windowControl}.map { item -> String in
             let p=UnitPoint(item.frame.center, in:bounds)
+            if usePixels {
+                let px = Int((Double(p.x) / 1000.0 * Double(pw)).rounded())
+                let py = Int((Double(p.y) / 1000.0 * Double(ph)).rounded())
+                return "#\(item.id) \(item.role) \(item.label) @\(px),\(py)"
+            }
             return "#\(item.id) \(item.role) \(item.label) @\(p.x),\(p.y)"
         }
-        let scopePrefix = isDesktop ? "全桌面画面（0..1000 对应整块显示器），当前前台应用 \(name)" : "应用 \(name)"
+        let scopePrefix: String
+        if usePixels {
+            scopePrefix = isDesktop
+                ? "全桌面画面（\(pw)x\(ph) 像素坐标，x: 0..\(pw), y: 0..\(ph)），当前前台应用 \(name)"
+                : "应用 \(name)（\(pw)x\(ph) 像素坐标，x: 0..\(pw), y: 0..\(ph)）"
+        } else {
+            scopePrefix = isDesktop ? "全桌面画面（0..1000 对应整块显示器），当前前台应用 \(name)" : "应用 \(name)"
+        }
         let focusDescription: String = {
             guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(ax.focusedRole) else {
                 return ax.focusedRole

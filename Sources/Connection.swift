@@ -1,5 +1,18 @@
 import Foundation
 import CoreGraphics
+import ImageIO
+
+enum RealtimeVoiceTransport: String, Codable, CaseIterable, Identifiable, Sendable {
+    case auto, webrtc, realtimeWS
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "自动（WebRTC 优先）"
+        case .webrtc: return "WebRTC"
+        case .realtimeWS: return "Realtime WS（百炼全双工）"
+        }
+    }
+}
 
 enum Pace: String, Codable, CaseIterable, Identifiable, Sendable {
     case fast, balanced, precise
@@ -474,6 +487,7 @@ struct Preferences: Codable, Equatable, Sendable {
     var textEventMilliseconds: Double = 0.25
     /// Optional dedicated WebRTC realtime voice+video channel running independently of the primary thinking/vision brain.
     var useWebRTCSpeechChannel: Bool = false
+    var realtimeVoiceTransport: RealtimeVoiceTransport = .auto
     var speechModel: String = ""
     /// User-imported custom speech channel (empty out of the box; zero pre-filled vendor endpoints or models).
     var customSpeechProtocol: CustomSpeechProtocol = .openaiAudio
@@ -816,6 +830,7 @@ extension Preferences {
         pointerQuietPeriodMs = try c.decodeIfPresent(Int.self, forKey: .pointerQuietPeriodMs) ?? defaults.pointerQuietPeriodMs
         textEventMilliseconds = try c.decodeIfPresent(Double.self, forKey: .textEventMilliseconds) ?? defaults.textEventMilliseconds
         useWebRTCSpeechChannel = try c.decodeIfPresent(Bool.self, forKey: .useWebRTCSpeechChannel) ?? defaults.useWebRTCSpeechChannel
+        realtimeVoiceTransport = try c.decodeIfPresent(RealtimeVoiceTransport.self, forKey: .realtimeVoiceTransport) ?? defaults.realtimeVoiceTransport
         speechModel = try c.decodeIfPresent(String.self, forKey: .speechModel) ?? defaults.speechModel
         customSpeechProtocol = try c.decodeIfPresent(CustomSpeechProtocol.self, forKey: .customSpeechProtocol) ?? defaults.customSpeechProtocol
         customSpeechEndpoint = try c.decodeIfPresent(String.self, forKey: .customSpeechEndpoint) ?? defaults.customSpeechEndpoint
@@ -1677,18 +1692,37 @@ struct SpokenDeltaFilter: Sendable {
 }
 
 /// Dual-protocol SSE & JSON reply accumulator supporting both Chat Completions
-/// and OpenAI Responses API while preserving single-action strictness.
+/// and OpenAI Responses API while preserving single-action strictness by default
+/// and bounded micro-batch accumulation (`allowMicroBatch: true`) + `.imagePixels` scaling.
 struct ReplyStream {
-    private var name = ""
-    private var arguments = ""
+    private struct ToolCallSlot {
+        var index: Int
+        var itemID: String?
+        var callID: String?
+        var name: String = ""
+        var arguments: String = ""
+    }
+
+    let allowMicroBatch: Bool
+    let coordinateSpace: ProviderCapabilities.CoordinateSpace
+    let imagePixelSize: CGSize?
+
+    private var toolSlots: [ToolCallSlot] = []
     private(set) var text = ""
     private(set) var reasoningText = ""
     private(set) var finishReason: String?
-    private var callID: String?
-    private var itemID: String?
     private(set) var ended = false
+
+    private var hasToolCall: Bool {
+        toolSlots.contains { !$0.name.isEmpty || !$0.arguments.isEmpty || $0.callID != nil || $0.itemID != nil }
+    }
+
+    private var needsPixelNormalization: Bool {
+        coordinateSpace == .imagePixels && (imagePixelSize.map { $0.width > 0 && $0.height > 0 } ?? false)
+    }
+
     var committedText: Bool {
-        ended && name.isEmpty && arguments.isEmpty && callID == nil && itemID == nil && !text.trimmed.isEmpty
+        ended && !hasToolCall && !text.trimmed.isEmpty
     }
     private var size = 0
     private var spokenFilter = SpokenDeltaFilter()
@@ -1698,33 +1732,87 @@ struct ReplyStream {
     private var sawResponsesReasoningDelta = false
     private var sawOutputTextDelta = false
 
+    init(
+        allowMicroBatch: Bool = false,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000,
+        imagePixelSize: CGSize? = nil
+    ) {
+        self.allowMicroBatch = allowMicroBatch
+        self.coordinateSpace = coordinateSpace
+        self.imagePixelSize = imagePixelSize
+    }
+
     var rawAssistantReply: String {
-        let args = arguments.trimmed
-        return args.isEmpty ? SharedVisionKVSession.stripThinkingBlocks(text) : args
+        let nonEmptyArgs = toolSlots.map { $0.arguments.trimmed }.filter { !$0.isEmpty }
+        if nonEmptyArgs.isEmpty {
+            return SharedVisionKVSession.stripThinkingBlocks(text)
+        }
+        if nonEmptyArgs.count == 1 {
+            return nonEmptyArgs[0]
+        }
+        let parsedObjects: [Any] = nonEmptyArgs.compactMap { raw in
+            guard let data = raw.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data)
+        }
+        if parsedObjects.count == nonEmptyArgs.count,
+           let data = try? JSONSerialization.data(withJSONObject: parsedObjects, options: [.withoutEscapingSlashes]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "[" + nonEmptyArgs.joined(separator: ",") + "]"
     }
 
     var hasVisibleActionOrText: Bool {
-        !arguments.trimmed.isEmpty || !text.trimmed.isEmpty
+        toolSlots.contains(where: { !$0.arguments.trimmed.isEmpty }) || !text.trimmed.isEmpty
     }
 
-    /// Read-only SSE early peek: returns `(x, y)` at most once when a `"kind":"click"` tool call
-    /// has streamed complete, delimited integer `x` and `y` coordinates (`0...1000`).
+    private static func safeRoundedInt(_ d: Double, min: Double = -1_000_000, max: Double = 1_000_000) -> Int? {
+        guard d.isFinite, d >= min, d <= max else { return nil }
+        return Int(d.rounded())
+    }
+
+    /// Read-only SSE early peek: returns `(x, y)` at most once when slot 0's `"kind":"click"` tool call
+    /// has streamed complete, delimited integer `x` and `y` coordinates (normalized to `0...1000`).
     /// Callers may ONLY use this for pure overlay virtual pointer gliding and read-only AX hit-test;
     /// hardware events MUST still wait for `ended == true` + Rust `Core.parse`/`Core.review` + `LiveDispatchGate`.
     mutating func peekEarlyClick() -> (x: Int, y: Int)? {
         guard !ended, !emittedEarlyClick else { return nil }
-        let buf = arguments.isEmpty ? text : arguments
+        let buf: String
+        if !toolSlots.isEmpty {
+            buf = toolSlots[0].arguments
+        } else {
+            buf = text
+        }
         guard buf.count >= 24,
               buf.range(of: #""kind"\s*:\s*"click""#, options: .regularExpression) != nil else { return nil }
         guard let xMatch = Self.delimitedInt(forKey: "x", in: buf),
-              let yMatch = Self.delimitedInt(forKey: "y", in: buf),
-              (0...1000).contains(xMatch), (0...1000).contains(yMatch) else { return nil }
+              let yMatch = Self.delimitedInt(forKey: "y", in: buf) else { return nil }
+        let nx: Int
+        let ny: Int
+        if coordinateSpace == .imagePixels {
+            guard let sz = imagePixelSize, sz.width > 0, sz.height > 0 else { return nil }
+            let pixelW = Double(sz.width)
+            let pixelH = Double(sz.height)
+            let xd = Double(xMatch)
+            let yd = Double(yMatch)
+            guard xd.isFinite, yd.isFinite,
+                  xd >= 0, xd <= pixelW + 40.0,
+                  yd >= 0, yd <= pixelH + 40.0,
+                  let scaledX = Self.safeRoundedInt(xd / pixelW * 1000.0, min: 0, max: 1_000_000),
+                  let scaledY = Self.safeRoundedInt(yd / pixelH * 1000.0, min: 0, max: 1_000_000) else { return nil }
+            nx = min(1000, max(0, scaledX))
+            ny = min(1000, max(0, scaledY))
+        } else {
+            guard (0...1000).contains(xMatch), (0...1000).contains(yMatch) else { return nil }
+            nx = xMatch
+            ny = yMatch
+        }
         emittedEarlyClick = true
-        return (xMatch, yMatch)
+        return (nx, ny)
     }
 
     private static func delimitedInt(forKey key: String, in raw: String) -> Int? {
-        let pattern = #""\#(key)"\s*:\s*(\d{1,4})\s*[,}]"#
+        let pattern = #""\#(key)"\s*:\s*(\d{1,5})\s*[,}]"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
               let range = Range(match.range(at: 1), in: raw) else { return nil }
@@ -1737,6 +1825,139 @@ struct ReplyStream {
 
     mutating func consumeDrainedSpeakLine(_ text: String) -> Bool {
         spokenFilter.consumeMatchingSpeakLine(text)
+    }
+
+    private mutating func mergeChatToolCalls(_ calls: [[String: Any]], isFullMessage: Bool) throws {
+        if !allowMicroBatch {
+            guard calls.count == 1, let c = calls.first else {
+                throw DiveError("模型试图在同一轮执行多个动作，已拒绝。")
+            }
+            if let rawIndex = c["index"] {
+                guard let num = rawIndex as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      num.doubleValue.isFinite,
+                      num.doubleValue.rounded() == num.doubleValue,
+                      Self.safeRoundedInt(num.doubleValue) == 0 else {
+                    throw DiveError("模型试图在同一轮执行多个动作，已拒绝。")
+                }
+                if toolSlots.isEmpty {
+                    toolSlots.append(ToolCallSlot(index: 0))
+                }
+            } else if !isFullMessage {
+                let cleanID = (c["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                if let id = cleanID {
+                    if toolSlots.firstIndex(where: { $0.callID == id }) == nil {
+                        if toolSlots.count >= 1 {
+                            throw DiveError("检测到第二个动作，已停止。")
+                        }
+                        toolSlots.append(ToolCallSlot(index: 0))
+                    }
+                } else {
+                    if toolSlots.count > 1 {
+                        throw ModelFormatError(description: "流式多工具分片缺少 index/id，已拒绝。")
+                    }
+                    if toolSlots.isEmpty {
+                        toolSlots.append(ToolCallSlot(index: 0))
+                    }
+                }
+            } else if toolSlots.isEmpty {
+                toolSlots.append(ToolCallSlot(index: 0))
+            }
+            if let id = c["id"] as? String, !id.isEmpty {
+                if let old = toolSlots[0].callID, old != id { throw DiveError("检测到第二个动作，已停止。") }
+                toolSlots[0].callID = id
+            }
+            if let f = c["function"] as? [String: Any] {
+                if let n = f["name"] as? String, !n.isEmpty, n != toolSlots[0].name { toolSlots[0].name += n }
+                if let a = f["arguments"] as? String { toolSlots[0].arguments += a }
+            }
+            return
+        }
+
+        let maxToolCalls = ActionBatch.maxTotalSteps
+        guard calls.count <= maxToolCalls else {
+            throw DiveError("模型单轮微批动作数超过上限（\(maxToolCalls)），已拒绝。")
+        }
+        for (offset, c) in calls.enumerated() {
+            let cleanID = (c["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let idx: Int
+            if let rawIndex = c["index"] {
+                guard let num = rawIndex as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      num.doubleValue.isFinite,
+                      num.doubleValue.rounded() == num.doubleValue else {
+                    throw DiveError("模型返回了非法的工具调用序号，已拒绝。")
+                }
+                guard let parsedIdx = Self.safeRoundedInt(num.doubleValue),
+                      parsedIdx >= 0, parsedIdx < maxToolCalls else {
+                    throw DiveError("模型返回了越界或超限的工具调用序号，已拒绝。")
+                }
+                guard parsedIdx <= toolSlots.count else {
+                    throw DiveError("模型返回了空洞的工具调用序号，已拒绝。")
+                }
+                idx = parsedIdx
+                if idx == toolSlots.count {
+                    toolSlots.append(ToolCallSlot(index: idx))
+                }
+            } else if !isFullMessage {
+                if let id = cleanID {
+                    if let matched = toolSlots.firstIndex(where: { $0.callID == id }) {
+                        idx = matched
+                    } else {
+                        guard toolSlots.count < maxToolCalls else {
+                            throw DiveError("模型单轮微批动作数超过上限（\(maxToolCalls)），已拒绝。")
+                        }
+                        idx = toolSlots.count
+                        toolSlots.append(ToolCallSlot(index: idx))
+                    }
+                } else {
+                    if toolSlots.count > 1 || calls.count > 1 {
+                        throw ModelFormatError(description: "流式多工具分片缺少 index/id，已拒绝。")
+                    }
+                    if toolSlots.isEmpty {
+                        toolSlots.append(ToolCallSlot(index: 0))
+                    }
+                    idx = 0
+                }
+            } else {
+                guard offset >= 0, offset < maxToolCalls else {
+                    throw DiveError("模型返回了越界或超限的工具调用序号，已拒绝。")
+                }
+                guard offset <= toolSlots.count else {
+                    throw DiveError("模型返回了空洞的工具调用序号，已拒绝。")
+                }
+                idx = offset
+                if idx == toolSlots.count {
+                    toolSlots.append(ToolCallSlot(index: idx))
+                }
+            }
+            if let id = cleanID {
+                if let old = toolSlots[idx].callID, old != id {
+                    throw DiveError("同一动作槽位的 call_id 发生变更，已停止。")
+                }
+                if toolSlots.enumerated().contains(where: { $0.offset != idx && $0.element.callID == id }) {
+                    throw DiveError("不同动作槽位复用了相同的 call_id，已停止。")
+                }
+                toolSlots[idx].callID = id
+            }
+            if let f = c["function"] as? [String: Any] {
+                if let n = f["name"] as? String, !n.isEmpty, n != toolSlots[idx].name {
+                    let candidate = toolSlots[idx].name + n
+                    let validName = isFullMessage ? (candidate == "operate") : "operate".hasPrefix(candidate)
+                    guard validName else {
+                        throw ModelFormatError(description: "模型返回了未声明的工具名。")
+                    }
+                    toolSlots[idx].name = candidate
+                } else if isFullMessage && toolSlots[idx].name != "operate" {
+                    throw ModelFormatError(description: toolSlots[idx].name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
+                }
+                if let a = f["arguments"] as? String {
+                    toolSlots[idx].arguments += a
+                }
+            } else if isFullMessage {
+                throw ModelFormatError(description: "模型未提供动作工具名。")
+            }
+        }
     }
 
     mutating func add(_ data: Data) throws {
@@ -1759,6 +1980,7 @@ struct ReplyStream {
             throw DiveError("模型返回了异常或过长的数据。")
         }
         guard let first = choices.first else { return }
+        let isFullMessage = first["delta"] == nil && first["message"] != nil
         guard let part = (first["delta"] ?? first["message"]) as? [String: Any] else {
             throw DiveError("缺少动作片段。")
         }
@@ -1775,17 +1997,7 @@ struct ReplyStream {
             appendContentChunk(t)
         }
         if let calls = part["tool_calls"] as? [[String: Any]], !calls.isEmpty {
-            guard calls.count == 1, let c = calls.first, (c["index"] as? Int ?? 0) == 0 else {
-                throw DiveError("模型试图在同一轮执行多个动作，已拒绝。")
-            }
-            if let id = c["id"] as? String, !id.isEmpty {
-                if let old = callID, old != id { throw DiveError("检测到第二个动作，已停止。") }
-                callID = id
-            }
-            if let f = c["function"] as? [String: Any] {
-                if let n = f["name"] as? String, !n.isEmpty, n != name { name += n }
-                if let a = f["arguments"] as? String { arguments += a }
-            }
+            try mergeChatToolCalls(calls, isFullMessage: isFullMessage)
         }
         if let finish = first["finish_reason"] as? String, !finish.isEmpty {
             finishReason = finish
@@ -1885,23 +2097,102 @@ struct ReplyStream {
         }
     }
 
-    private mutating func recordCall(itemID: String? = nil, callID: String? = nil, fnName: String?, args: String?, appendArgs: Bool) throws {
-        if let itemID, !itemID.isEmpty {
-            if let old = self.itemID, old != itemID { throw DiveError("检测到第二个动作，已停止。") }
-            self.itemID = itemID
+    @discardableResult
+    private mutating func recordCall(
+        itemID: String? = nil,
+        callID: String? = nil,
+        fnName: String?,
+        args: String?,
+        appendArgs: Bool,
+        outputCallIndex: Int? = nil
+    ) throws -> Int {
+        let cleanItemID = (itemID?.isEmpty == false) ? itemID : nil
+        let cleanCallID = (callID?.isEmpty == false) ? callID : nil
+
+        let slotIdx: Int
+        if !allowMicroBatch {
+            if toolSlots.isEmpty {
+                toolSlots.append(ToolCallSlot(index: 0))
+            }
+            slotIdx = 0
+            if let cleanItemID {
+                if let old = toolSlots[0].itemID, old != cleanItemID { throw DiveError("检测到第二个动作，已停止。") }
+                toolSlots[0].itemID = cleanItemID
+            }
+            if let cleanCallID {
+                if let old = toolSlots[0].callID, old != cleanCallID { throw DiveError("检测到第二个动作，已停止。") }
+                toolSlots[0].callID = cleanCallID
+            }
+            if let fnName, !fnName.isEmpty {
+                if !toolSlots[0].name.isEmpty && toolSlots[0].name != fnName { throw DiveError("检测到第二个动作，已停止。") }
+                toolSlots[0].name = fnName
+            }
+        } else {
+            if let fnName, !fnName.isEmpty, fnName != "operate" {
+                throw ModelFormatError(description: "模型返回了未声明的工具名。")
+            }
+            let itemMatch = cleanItemID.flatMap { id in toolSlots.firstIndex(where: { $0.itemID == id }) }
+            let callMatch = cleanCallID.flatMap { id in toolSlots.firstIndex(where: { $0.callID == id }) }
+
+            if let im = itemMatch, let cm = callMatch {
+                guard im == cm else {
+                    throw DiveError("不同动作槽位复用了冲突的 call_id/item_id，已停止。")
+                }
+                slotIdx = im
+            } else if let im = itemMatch {
+                slotIdx = im
+                if let cleanCallID {
+                    if let old = toolSlots[im].callID, old != cleanCallID {
+                        throw DiveError("同一动作槽位的 call_id 发生变更，已停止。")
+                    }
+                    toolSlots[im].callID = cleanCallID
+                }
+            } else if let cm = callMatch {
+                slotIdx = cm
+                if let cleanItemID {
+                    if let old = toolSlots[cm].itemID, old != cleanItemID {
+                        throw DiveError("不同动作槽位复用了相同的 call_id，已停止。")
+                    }
+                    toolSlots[cm].itemID = cleanItemID
+                }
+            } else if cleanItemID == nil && cleanCallID == nil {
+                if let outIdx = outputCallIndex, outIdx < toolSlots.count,
+                   toolSlots[outIdx].itemID == nil && toolSlots[outIdx].callID == nil {
+                    slotIdx = outIdx
+                } else if outputCallIndex == nil, toolSlots.count == 1,
+                          toolSlots[0].itemID == nil && toolSlots[0].callID == nil {
+                    slotIdx = 0
+                } else if toolSlots.isEmpty || (outputCallIndex != nil && outputCallIndex == toolSlots.count) {
+                    guard toolSlots.count < ActionBatch.maxTotalSteps else {
+                        throw DiveError("模型单轮微批动作数超过上限（\(ActionBatch.maxTotalSteps)），已拒绝。")
+                    }
+                    slotIdx = toolSlots.count
+                    toolSlots.append(ToolCallSlot(index: slotIdx))
+                } else {
+                    throw DiveError("多动作流式事件缺少标识，无法安全匹配槽位。")
+                }
+            } else {
+                guard toolSlots.count < ActionBatch.maxTotalSteps else {
+                    throw DiveError("模型单轮微批动作数超过上限（\(ActionBatch.maxTotalSteps)），已拒绝。")
+                }
+                slotIdx = toolSlots.count
+                toolSlots.append(ToolCallSlot(index: slotIdx, itemID: cleanItemID, callID: cleanCallID))
+            }
+
+            if let fnName, !fnName.isEmpty {
+                if !toolSlots[slotIdx].name.isEmpty && toolSlots[slotIdx].name != fnName {
+                    throw ModelFormatError(description: "模型返回了未声明的工具名。")
+                }
+                toolSlots[slotIdx].name = fnName
+            }
         }
-        if let callID, !callID.isEmpty {
-            if let old = self.callID, old != callID { throw DiveError("检测到第二个动作，已停止。") }
-            self.callID = callID
-        }
-        if let fnName, !fnName.isEmpty {
-            if !name.isEmpty && name != fnName { throw DiveError("检测到第二个动作，已停止。") }
-            name = fnName
-        }
+
         if let args {
-            if appendArgs { arguments += args }
-            else if arguments.isEmpty { arguments = args }
-            else if !args.isEmpty && arguments != args {
+            if appendArgs {
+                toolSlots[slotIdx].arguments += args
+            } else if toolSlots[slotIdx].arguments.isEmpty {
+                toolSlots[slotIdx].arguments = args
+            } else if !args.isEmpty && toolSlots[slotIdx].arguments != args {
                 // Key order or formatting may differ, but the proposal and
                 // the committed result must describe the same JSON object.
                 func normalized(_ source: String) throws -> Data {
@@ -1911,11 +2202,12 @@ struct ReplyStream {
                     }
                     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
                 }
-                guard try normalized(arguments) == normalized(args) else {
+                guard try normalized(toolSlots[slotIdx].arguments) == normalized(args) else {
                     throw ModelFormatError(description: "流式动作与提交的参数冲突，未执行。")
                 }
             }
         }
+        return slotIdx
     }
 
     private mutating func addResponsesEvent(_ type: String, root: [String: Any]) throws {
@@ -2005,8 +2297,11 @@ struct ReplyStream {
         if let status, status != "completed" {
             throw DiveError("模型输出状态异常（\(status)），已阻止执行。")
         }
+        let priorSlotCount = toolSlots.count
         var callCount = 0
+        var seenSlotIndices = Set<Int>()
         var finalText: String?
+        let maxCalls = allowMicroBatch ? ActionBatch.maxTotalSteps : 1
         for item in output {
             if let itemStatus = item["status"] as? String, itemStatus != "completed",
                ["function_call", "message"].contains(item["type"] as? String ?? "") {
@@ -2014,10 +2309,24 @@ struct ReplyStream {
             }
             switch item["type"] as? String {
             case "function_call":
+                let currentIndex = callCount
                 callCount += 1
-                guard callCount == 1 else { throw DiveError("模型试图在同一轮执行多个动作，已拒绝。") }
-                try recordCall(itemID: item["id"] as? String, callID: item["call_id"] as? String,
-                               fnName: item["name"] as? String, args: item["arguments"] as? String, appendArgs: false)
+                guard callCount <= maxCalls else {
+                    throw DiveError(allowMicroBatch
+                        ? "模型单轮微批动作数超过上限（\(ActionBatch.maxTotalSteps)），已拒绝。"
+                        : "模型试图在同一轮执行多个动作，已拒绝。")
+                }
+                let matched = try recordCall(
+                    itemID: item["id"] as? String,
+                    callID: item["call_id"] as? String,
+                    fnName: item["name"] as? String,
+                    args: item["arguments"] as? String,
+                    appendArgs: false,
+                    outputCallIndex: currentIndex
+                )
+                guard seenSlotIndices.insert(matched).inserted else {
+                    throw DiveError("终态输出中存在重复的动作槽位，已拒绝。")
+                }
             case "message":
                 if let contents = item["content"] as? [[String: Any]] {
                     for block in contents where block["type"] as? String == "output_text" {
@@ -2031,6 +2340,9 @@ struct ReplyStream {
             default:
                 break
             }
+        }
+        if priorSlotCount > 0 && (seenSlotIndices.count != priorSlotCount || toolSlots.count != priorSlotCount) {
+            throw ModelFormatError(description: "流式动作列表与最终提交结果不一致，未执行。")
         }
         // The final snapshot may repeat the stream. Never double its text
         // or accept stale deltas contradicted by the committed message.
@@ -2206,7 +2518,11 @@ struct ReplyStream {
         return objects[0]
     }
 
-    static func sanitizeOperateArguments(_ raw: String) -> String {
+    static func sanitizeOperateArguments(
+        _ raw: String,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000,
+        imagePixelSize: CGSize? = nil
+    ) -> String {
         let trimmed = raw.trimmed
         guard let slice = extractBalancedActionJSON(trimmed),
               slice.first == "{", slice.last == "}",
@@ -2231,7 +2547,7 @@ struct ReplyStream {
         obj.removeValue(forKey: "key")
 
         func numDouble(_ v: Any?) -> Double? {
-            if let n = v as? NSNumber {
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
                 let d = n.doubleValue
                 return d.isFinite ? d : nil
             }
@@ -2255,84 +2571,136 @@ struct ReplyStream {
             }
             return nil
         }
-        func clampedCoord(_ d: Double) -> Int? {
-            let r = Int(d.rounded())
+
+        let pixelMode = coordinateSpace == .imagePixels &&
+            (imagePixelSize.map { $0.width > 0 && $0.height > 0 } ?? false)
+        let pixelW = Double(imagePixelSize?.width ?? 0)
+        let pixelH = Double(imagePixelSize?.height ?? 0)
+        let fallbackW = (imagePixelSize.flatMap { $0.width > 0 ? Double($0.width) : nil }) ?? 1280.0
+        let fallbackH = (imagePixelSize.flatMap { $0.height > 0 ? Double($0.height) : nil }) ?? 832.0
+
+        func normX(_ d: Double) -> Int? {
+            guard d.isFinite else { return nil }
+            if pixelMode {
+                guard d >= 0, d <= pixelW + 40.0,
+                      let scaled = Self.safeRoundedInt(d / pixelW * 1000.0, min: 0, max: 1_000_000) else { return nil }
+                return min(1000, max(0, scaled))
+            }
+            if d > 1000 && d <= fallbackW + 40.0 {
+                guard let scaled = Self.safeRoundedInt(d / fallbackW * 1000.0, min: 0, max: 1_000_000) else { return nil }
+                return min(1000, max(0, scaled))
+            }
+            guard let r = Self.safeRoundedInt(d, min: 0, max: 1000) else { return nil }
+            return (0...1000).contains(r) ? r : nil
+        }
+        func normY(_ d: Double) -> Int? {
+            guard d.isFinite else { return nil }
+            if pixelMode {
+                guard d >= 0, d <= pixelH + 40.0,
+                      let scaled = Self.safeRoundedInt(d / pixelH * 1000.0, min: 0, max: 1_000_000) else { return nil }
+                return min(1000, max(0, scaled))
+            }
+            if d > 1000 && d <= fallbackH + 40.0 {
+                guard let scaled = Self.safeRoundedInt(d / fallbackH * 1000.0, min: 0, max: 1_000_000) else { return nil }
+                return min(1000, max(0, scaled))
+            }
+            guard let r = Self.safeRoundedInt(d, min: 0, max: 1000) else { return nil }
             return (0...1000).contains(r) ? r : nil
         }
 
-        // Normalize Qwen-VL / Qwen-Omni `[px, py]` or `[x1, y1, x2, y2]` array coordinates
-        // (e.g. `"x": [195, 377], "y": [377, 377]` or `"coordinate": [195, 377]`) into integer `x, y`.
+        // Unpack Qwen-VL / Qwen-Omni `[px, py]` or `[x1, y1, x2, y2]` array coordinates into raw x, y
+        // BEFORE running the single coordinate-space normalization pass (prevents double-scaling).
         if let xArr = numArray(obj["x"]) {
-            if xArr.count == 1, let cx = clampedCoord(xArr[0]) {
-                obj["x"] = cx
+            if xArr.count == 1, normX(xArr[0]) != nil {
+                obj["x"] = xArr[0]
             } else if xArr.count == 2 {
                 let a = xArr[0], b = xArr[1]
                 if let yArr = numArray(obj["y"]) {
                     if (yArr.count == 1 && abs(yArr[0] - b) < 1.0) ||
                        (yArr.count == 2 && abs(yArr[0] - b) < 1.0 && abs(yArr[1] - b) < 1.0) ||
                        (yArr.count == 2 && abs(yArr[0] - a) < 1.0 && abs(yArr[1] - b) < 1.0) {
-                        if let cx = clampedCoord(a), let cy = clampedCoord(b) {
-                            obj["x"] = cx
-                            obj["y"] = cy
+                        if normX(a) != nil, normY(b) != nil {
+                            obj["x"] = a
+                            obj["y"] = b
                         }
-                    } else if yArr.count == 2,
-                              let cx = clampedCoord((a + b) * 0.5),
-                              let cy = clampedCoord((yArr[0] + yArr[1]) * 0.5) {
-                        obj["x"] = cx
-                        obj["y"] = cy
+                    } else if yArr.count == 2 {
+                        let mx = (a + b) * 0.5
+                        let my = (yArr[0] + yArr[1]) * 0.5
+                        if normX(mx) != nil, normY(my) != nil {
+                            obj["x"] = mx
+                            obj["y"] = my
+                        }
                     }
                 } else if let yNum = numDouble(obj["y"]) {
-                    if abs(yNum - b) < 1.0, let cx = clampedCoord(a), let cy = clampedCoord(b) {
-                        obj["x"] = cx
-                        obj["y"] = cy
-                    } else if let cx = clampedCoord((a + b) * 0.5), let cy = clampedCoord(yNum) {
-                        obj["x"] = cx
-                        obj["y"] = cy
+                    if abs(yNum - b) < 1.0, normX(a) != nil, normY(b) != nil {
+                        obj["x"] = a
+                        obj["y"] = b
+                    } else {
+                        let mx = (a + b) * 0.5
+                        if normX(mx) != nil, normY(yNum) != nil {
+                            obj["x"] = mx
+                            obj["y"] = yNum
+                        }
                     }
-                } else if obj["y"] == nil, let cx = clampedCoord(a), let cy = clampedCoord(b) {
-                    obj["x"] = cx
-                    obj["y"] = cy
+                } else if obj["y"] == nil, normX(a) != nil, normY(b) != nil {
+                    obj["x"] = a
+                    obj["y"] = b
                 }
-            } else if xArr.count == 4,
-                      let cx = clampedCoord((xArr[0] + xArr[2]) * 0.5),
-                      let cy = clampedCoord((xArr[1] + xArr[3]) * 0.5) {
-                obj["x"] = cx
-                obj["y"] = cy
+            } else if xArr.count == 4 {
+                let mx = (xArr[0] + xArr[2]) * 0.5
+                let my = (xArr[1] + xArr[3]) * 0.5
+                if normX(mx) != nil, normY(my) != nil {
+                    obj["x"] = mx
+                    obj["y"] = my
+                }
             }
         }
         if let remX = numArray(obj["x"]), !remX.isEmpty {
             let avg = remX.reduce(0, +) / Double(remX.count)
-            if let cx = clampedCoord(avg) { obj["x"] = cx }
+            if normX(avg) != nil { obj["x"] = avg }
         }
         if let yArr = numArray(obj["y"]), !yArr.isEmpty {
             let avg = yArr.reduce(0, +) / Double(yArr.count)
-            if let cy = clampedCoord(avg) { obj["y"] = cy }
+            if normY(avg) != nil { obj["y"] = avg }
         }
-        if let xd = numDouble(obj["x"]), xd > 1000, xd <= 1300 {
-            obj["x"] = min(1000, max(0, Int((xd / 1280.0 * 1000.0).rounded())))
+        for intKey in ["dx", "dy", "ms", "duration_ms", "hold_end_ms", "count"] {
+            if let d = numDouble(obj[intKey]), let rounded = Self.safeRoundedInt(d) {
+                obj[intKey] = rounded
+            }
         }
-        for intKey in ["dx", "dy", "ms", "duration_ms", "hold_end_ms", "count", "w", "h"] {
-            if let d = numDouble(obj[intKey]) {
-                obj[intKey] = Int(d.rounded())
+        if let wd = numDouble(obj["w"]) {
+            if let nw = normX(wd) {
+                obj["w"] = nw
+            } else if let rawW = Self.safeRoundedInt(wd) {
+                obj["w"] = rawW
+            }
+        }
+        if let hd = numDouble(obj["h"]) {
+            if let nh = normY(hd) {
+                obj["h"] = nh
+            } else if let rawH = Self.safeRoundedInt(hd) {
+                obj["h"] = rawH
             }
         }
         for aliasKey in ["coordinate", "coordinates", "point", "bbox", "position", "location", "target"] {
             if obj["x"] == nil || obj["y"] == nil {
                 if let arr = numArray(obj[aliasKey]) {
-                    if arr.count == 2, let cx = clampedCoord(arr[0]), let cy = clampedCoord(arr[1]) {
-                        obj["x"] = cx
-                        obj["y"] = cy
-                    } else if arr.count == 4,
-                              let cx = clampedCoord((arr[0] + arr[2]) * 0.5),
-                              let cy = clampedCoord((arr[1] + arr[3]) * 0.5) {
-                        obj["x"] = cx
-                        obj["y"] = cy
+                    if arr.count == 2, normX(arr[0]) != nil, normY(arr[1]) != nil {
+                        obj["x"] = arr[0]
+                        obj["y"] = arr[1]
+                    } else if arr.count == 4 {
+                        let mx = (arr[0] + arr[2]) * 0.5
+                        let my = (arr[1] + arr[3]) * 0.5
+                        if normX(mx) != nil, normY(my) != nil {
+                            obj["x"] = mx
+                            obj["y"] = my
+                        }
                     }
                 } else if let dict = obj[aliasKey] as? [String: Any],
                           let dx = numDouble(dict["x"]), let dy = numDouble(dict["y"]),
-                          let cx = clampedCoord(dx), let cy = clampedCoord(dy) {
-                    obj["x"] = cx
-                    obj["y"] = cy
+                          normX(dx) != nil, normY(dy) != nil {
+                    obj["x"] = dx
+                    obj["y"] = dy
                 }
             }
             if aliasKey != "target" || !(obj[aliasKey] is String) {
@@ -2342,39 +2710,43 @@ struct ReplyStream {
         for (k, v) in Array(obj) where v is NSNull {
             obj.removeValue(forKey: k)
         }
-        if let xd = numDouble(obj["x"]) {
-            if xd > 1000 && xd <= 1300 {
-                obj["x"] = min(1000, max(0, Int((xd / 1280.0 * 1000.0).rounded())))
-            } else if let cx = clampedCoord(xd) {
-                obj["x"] = cx
+        if let xd = numDouble(obj["x"]), let cx = normX(xd) {
+            obj["x"] = cx
+        }
+        if let yd = numDouble(obj["y"]), let cy = normY(yd) {
+            obj["y"] = cy
+        }
+        for ptKey in ["from", "to"] {
+            if let dict = obj[ptKey] as? [String: Any],
+               let dx = numDouble(dict["x"]), let dy = numDouble(dict["y"]),
+               let cx = normX(dx), let cy = normY(dy) {
+                obj[ptKey] = ["x": cx, "y": cy]
+            } else if let pair = numArray(obj[ptKey]), pair.count >= 2,
+                      let cx = normX(pair[0]), let cy = normY(pair[1]) {
+                obj[ptKey] = ["x": cx, "y": cy]
             }
         }
-        if let yd = numDouble(obj["y"]) {
-            if yd > 1000 && yd <= 1300 {
-                obj["y"] = min(1000, max(0, Int((yd / 832.0 * 1000.0).rounded())))
-            } else if let cy = clampedCoord(yd) {
-                obj["y"] = cy
-            }
-        }
-        if let idd = numDouble(obj["id"]), idd >= 1 {
-            obj["id"] = Int(idd.rounded())
+        if let idd = numDouble(obj["id"]), let safeID = Self.safeRoundedInt(idd, min: 1, max: 1_000_000) {
+            obj["id"] = safeID
         }
 
         func coordInt(_ v: Any?) -> Int? {
-            if let n = v as? NSNumber {
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
                 let d = n.doubleValue
-                guard d.isFinite, d.rounded() == d, d >= 0, d <= 1000 else { return nil }
-                return Int(d)
+                guard d.isFinite, d.rounded() == d else { return nil }
+                return Self.safeRoundedInt(d, min: 0, max: 1000)
             }
-            if let s = (v as? String)?.trimmed, let d = Double(s), d.isFinite, d.rounded() == d, d >= 0, d <= 1000 {
-                return Int(d)
+            if let s = (v as? String)?.trimmed, let d = Double(s), d.isFinite, d.rounded() == d {
+                return Self.safeRoundedInt(d, min: 0, max: 1000)
             }
             return nil
         }
         let hasValidXY = coordInt(obj["x"]) != nil && coordInt(obj["y"]) != nil
         let idValue: Int? = {
             let v = obj["id"] ?? obj["element_id"]
-            if let n = v as? NSNumber { return n.intValue }
+            if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                return Self.safeRoundedInt(n.doubleValue)
+            }
             if let s = (v as? String)?.trimmed, let idx = Int(s) { return idx }
             return nil
         }()
@@ -2428,12 +2800,12 @@ struct ReplyStream {
         if isShellKind {
             if obj["command"] == nil, let cmd = obj["cmd"] { obj["command"] = cmd }
             if obj["timeout_s"] == nil, let ts = obj["timeout"] { obj["timeout_s"] = ts }
-            if let ts = numDouble(obj["timeout_s"]) {
-                obj["timeout_s"] = max(1, min(120, Int(ts.rounded())))
+            if let ts = numDouble(obj["timeout_s"]), let safeTS = Self.safeRoundedInt(ts) {
+                obj["timeout_s"] = max(1, min(120, safeTS))
             }
         }
-        if isStrokeKind {
-            if obj["points"] == nil, let alt = obj["path"] ?? obj["polyline"] {
+        if isStrokeKind || isAnnotateKind {
+            if isStrokeKind, obj["points"] == nil, let alt = obj["path"] ?? obj["polyline"] {
                 obj["points"] = alt
             }
             if let rawPts = obj["points"] as? [Any] {
@@ -2441,21 +2813,52 @@ struct ReplyStream {
                 for item in rawPts {
                     if let dict = item as? [String: Any],
                        let dx = numDouble(dict["x"]), let dy = numDouble(dict["y"]),
-                       let cx = clampedCoord(dx), let cy = clampedCoord(dy) {
+                       let cx = normX(dx), let cy = normY(dy) {
                         normalizedPts.append(["x": cx, "y": cy])
                     } else if let pair = numArray(item), pair.count >= 2,
-                              let cx = clampedCoord(pair[0]), let cy = clampedCoord(pair[1]) {
+                              let cx = normX(pair[0]), let cy = normY(pair[1]) {
                         normalizedPts.append(["x": cx, "y": cy])
                     }
                 }
-                if !normalizedPts.isEmpty {
+                if normalizedPts.count == rawPts.count && !normalizedPts.isEmpty {
                     obj["points"] = normalizedPts
                 }
             }
+        }
+        if isAnnotateKind {
+            if let centerDict = obj["center"] as? [String: Any],
+               let dx = numDouble(centerDict["x"]), let dy = numDouble(centerDict["y"]),
+               let cx = normX(dx), let cy = normY(dy) {
+                obj["center"] = ["x": cx, "y": cy]
+                if obj["x"] == nil { obj["x"] = cx }
+                if obj["y"] == nil { obj["y"] = cy }
+            } else if let centerPair = numArray(obj["center"]), centerPair.count >= 2,
+                      let cx = normX(centerPair[0]), let cy = normY(centerPair[1]) {
+                obj["center"] = ["x": cx, "y": cy]
+                if obj["x"] == nil { obj["x"] = cx }
+                if obj["y"] == nil { obj["y"] = cy }
+            }
+            if pixelMode {
+                if let cx = coordInt(obj["x"]), let cw = coordInt(obj["w"]), cx + cw > 1000 {
+                    obj["w"] = min(cw, 1000 - cx)
+                }
+                if let cy = coordInt(obj["y"]), let ch = coordInt(obj["h"]), cy + ch > 1000 {
+                    obj["h"] = min(ch, 1000 - cy)
+                }
+                if let rd = numDouble(obj["radius"]) {
+                    let maxDim = max(pixelW, pixelH)
+                    if rd.isFinite, rd >= 0, rd <= maxDim + 40.0,
+                       let scaledR = Self.safeRoundedInt(rd / maxDim * 1000.0, min: 0, max: 1_000_000) {
+                        obj["radius"] = min(1000, max(0, scaledR))
+                    }
+                }
+            }
+        }
+        if isStrokeKind {
             if let b = obj["smooth"] as? Bool {
                 obj["smooth"] = b
             } else if let n = obj["smooth"] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
-                obj["smooth"] = n.intValue != 0
+                obj["smooth"] = n.doubleValue != 0
             } else if let s = (obj["smooth"] as? String)?.trimmed.lowercased() {
                 if ["true", "1", "yes"].contains(s) { obj["smooth"] = true }
                 else if ["false", "0", "no"].contains(s) { obj["smooth"] = false }
@@ -2476,7 +2879,9 @@ struct ReplyStream {
             obj.removeValue(forKey: "site")
         }
         if !isAnnotateKind {
-            for k in ["w", "h", "shape", "label", "color"] { obj.removeValue(forKey: k) }
+            for k in ["w", "h", "shape", "label", "color", "radius", "startAngle", "endAngle", "strokeWidth", "center", "size"] {
+                obj.removeValue(forKey: k)
+            }
         }
         if !isMoveKind {
             obj.removeValue(forKey: "relative")
@@ -2490,7 +2895,7 @@ struct ReplyStream {
         if !isDragKind && !isStrokeKind {
             obj.removeValue(forKey: "duration_ms")
         }
-        if !isDragKind {
+        if !isDragKind && !isAnnotateKind {
             obj.removeValue(forKey: "from")
             obj.removeValue(forKey: "to")
         }
@@ -2499,8 +2904,10 @@ struct ReplyStream {
             obj.removeValue(forKey: "timeout_s")
             obj.removeValue(forKey: "cwd")
         }
-        if !isStrokeKind {
+        if !isStrokeKind && !isAnnotateKind {
             obj.removeValue(forKey: "points")
+        }
+        if !isStrokeKind {
             obj.removeValue(forKey: "smooth")
             obj.removeValue(forKey: "hold_end_ms")
         }
@@ -2556,6 +2963,7 @@ struct ReplyStream {
         }
         let allowedKeys: Set<String> = [
             "kind", "action", "type", "x", "y", "w", "h", "shape", "label", "color",
+            "radius", "startAngle", "endAngle", "strokeWidth", "center", "size",
             "id", "element_id", "count", "button", "from", "to", "duration_ms", "hold_end_ms",
             "dx", "dy", "relative", "speed", "keys", "key", "text", "app", "close_target", "ms",
             "command", "timeout_s", "cwd", "points", "smooth",
@@ -2571,42 +2979,87 @@ struct ReplyStream {
         return str
     }
 
+    private func parseActionPayload(_ raw: String) throws -> Action {
+        if needsPixelNormalization {
+            return try Core.parse(Self.sanitizeOperateArguments(raw, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize))
+        }
+        if let parsed = try? Core.parse(raw) { return parsed }
+        return try Core.parse(Self.sanitizeOperateArguments(raw, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize))
+    }
+
+    private func parseSlotAction(_ slot: ToolCallSlot) throws -> Action {
+        guard slot.name == "operate" else {
+            throw ModelFormatError(description: slot.name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
+        }
+        guard !slot.arguments.trimmed.isEmpty else {
+            throw ModelFormatError(description: "模型未提供动作参数。")
+        }
+        return try parseActionPayload(slot.arguments)
+    }
+
     func action() throws -> Action {
         guard ended else { throw DiveError("连接中断，未执行未完成的动作。") }
-        if !name.isEmpty || !arguments.isEmpty || callID != nil || itemID != nil {
-            guard name == "operate" else {
-                throw ModelFormatError(description: name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
+        if hasToolCall {
+            guard toolSlots.count == 1 else {
+                throw DiveError("模型试图在同一轮执行多个动作，单动作接口已拒绝。")
             }
-            guard !arguments.trimmed.isEmpty else { throw ModelFormatError(description: "模型未提供动作参数。") }
-            if let parsed = try? Core.parse(arguments) { return parsed }
-            return try Core.parse(Self.sanitizeOperateArguments(arguments))
+            return try parseSlotAction(toolSlots[0])
         }
         let cleaned = Self.stripCodeFence(text.trimmed)
-        if let parsed = try? Core.parse(cleaned) { return parsed }
-        return try Core.parse(Self.sanitizeOperateArguments(cleaned))
+        return try parseActionPayload(cleaned)
     }
 
     func commands() throws -> [DecodedCommand] {
         guard ended else { throw DiveError("连接中断，未执行未完成的动作。") }
-        if !name.isEmpty || !arguments.isEmpty || callID != nil || itemID != nil {
-            guard name == "operate" else {
-                throw ModelFormatError(description: name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
+        if hasToolCall {
+            let maxSlots = allowMicroBatch ? ActionBatch.maxTotalSteps : 1
+            guard toolSlots.count <= maxSlots else {
+                throw DiveError("模型试图在同一轮执行过多动作，已拒绝。")
             }
-            guard !arguments.trimmed.isEmpty else { throw ModelFormatError(description: "模型未提供动作参数。") }
-            if let parsed = try? CommandTokenizer.parse(arguments) { return parsed }
-            return try CommandTokenizer.parse(Self.sanitizeOperateArguments(arguments))
+            if toolSlots.count == 1 {
+                let slot = toolSlots[0]
+                guard slot.name == "operate" else {
+                    throw ModelFormatError(description: slot.name.isEmpty ? "模型未提供动作工具名。" : "模型返回了未声明的工具名。")
+                }
+                guard !slot.arguments.trimmed.isEmpty else {
+                    throw ModelFormatError(description: "模型未提供动作参数。")
+                }
+                if needsPixelNormalization {
+                    return try CommandTokenizer.parse(
+                        Self.sanitizeOperateArguments(slot.arguments, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize)
+                    )
+                }
+                if let parsed = try? CommandTokenizer.parse(slot.arguments) { return parsed }
+                return try CommandTokenizer.parse(
+                    Self.sanitizeOperateArguments(slot.arguments, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize)
+                )
+            }
+            var decoded = [DecodedCommand]()
+            decoded.reserveCapacity(toolSlots.count)
+            for slot in toolSlots {
+                decoded.append(.action(try parseSlotAction(slot)))
+            }
+            return decoded
         }
         let cleaned = Self.stripCodeFence(text.trimmed)
+        if needsPixelNormalization && cleaned.contains("{") && cleaned.contains("}") {
+            return try CommandTokenizer.parse(
+                Self.sanitizeOperateArguments(cleaned, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize)
+            )
+        }
         if let parsed = try? CommandTokenizer.parse(cleaned) { return parsed }
         if cleaned.contains("{") && cleaned.contains("}") {
-            return try CommandTokenizer.parse(Self.sanitizeOperateArguments(cleaned))
+            return try CommandTokenizer.parse(
+                Self.sanitizeOperateArguments(cleaned, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize)
+            )
         }
         return try CommandTokenizer.parse(cleaned)
     }
 
     func siteStatus() -> String? {
-        let raw = arguments.trimmed.isEmpty ? Self.stripCodeFence(text.trimmed) : arguments.trimmed
-        guard ended, !Self.hasDuplicateTopLevelKeys(raw),
+        let firstArgs = toolSlots.first?.arguments.trimmed ?? ""
+        let raw = firstArgs.isEmpty ? Self.stripCodeFence(text.trimmed) : firstArgs
+        guard ended, toolSlots.count <= 1, !Self.hasDuplicateTopLevelKeys(raw),
               let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
               let status = object["site_status"] as? String,
               ["matched", "different", "uncertain"].contains(status) else { return nil }
@@ -2614,7 +3067,8 @@ struct ReplyStream {
     }
 
     func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
-        Self.thinkingMetadata(from: !arguments.trimmed.isEmpty ? arguments.trimmed : Self.stripCodeFence(text.trimmed))
+        let firstArgs = toolSlots.first?.arguments.trimmed ?? ""
+        return Self.thinkingMetadata(from: !firstArgs.isEmpty ? firstArgs : Self.stripCodeFence(text.trimmed))
     }
 
     static func thinkingMetadata(from rawSource: String) -> (intent: String?, thought: String?, target: String?) {
@@ -2692,6 +3146,19 @@ protocol ActionPlanner: Sendable {
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String)
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data?,
+        annotatedImage: Data?,
+        kvSession: SharedVisionKVSession?,
+        ephemeral: Bool,
+        allowMicroBatch: Bool,
+        history: [String],
+        apps: [String],
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String)
     func reflectPostBurst(
         provider: Provider,
         prompt: String,
@@ -2764,6 +3231,60 @@ extension ActionPlanner {
             onEvent: onEvent
         )
         return (cmds, "", goal)
+    }
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data? = nil,
+        annotatedImage: Data? = nil,
+        kvSession: SharedVisionKVSession? = nil,
+        ephemeral: Bool = false,
+        allowMicroBatch: Bool,
+        history: [String],
+        apps: [String],
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
+        _ = allowMicroBatch
+        return try await planStreamingWithReply(
+            provider: provider,
+            goal: goal,
+            frame: frame,
+            previousImage: previousImage,
+            annotatedImage: annotatedImage,
+            kvSession: kvSession,
+            ephemeral: ephemeral,
+            history: history,
+            apps: apps,
+            onEvent: onEvent
+        )
+    }
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data? = nil,
+        annotatedImage: Data? = nil,
+        kvSession: SharedVisionKVSession? = nil,
+        ephemeral: Bool = false,
+        history: [String],
+        apps: [String],
+        allowMicroBatch: Bool,
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
+        try await planStreamingWithReply(
+            provider: provider,
+            goal: goal,
+            frame: frame,
+            previousImage: previousImage,
+            annotatedImage: annotatedImage,
+            kvSession: kvSession,
+            ephemeral: ephemeral,
+            allowMicroBatch: allowMicroBatch,
+            history: history,
+            apps: apps,
+            onEvent: onEvent
+        )
     }
     func reflectPostBurst(
         provider: Provider,
@@ -2994,6 +3515,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
        - 同一句中的口吃叠词（如「关闭关闭这个窗口」「删掉删掉这个」）只表示一次操作；单次删除/关闭后绝不重复执行导致连续误关或误删。结合最新画面与最近关闭回执判断：若原目标仍在屏幕上未关闭且用户催促，立即重试 close；若原目标刚刚已关闭、当前露出新页面，切勿误关新页面。
     7) 极简输出提速：调用 operate 工具时，intent 保持 2 到 5 字（如「点销量」「搜袜子」）；常规明确步骤可省略 thought 或控制在 12 字以内，仅在纠偏/疑难场景写简短推理，以压低首字与总响应耗时。
     8) 外放视频台词与环境杂音静默规则：语音转写可能偶发混入外放视频台词、歌词或与当前桌面无关的旁白。若话语既无针对当前界面的操作/提问诉求，也非对前序任务的指代纠偏，严禁强行猜测点击目标，必须直接返回 {"kind":"done","completion":"ambient_ignored","summary":""}（静默忽略，零点击、零打扰）。
+    9) 键盘优先与受控微批准则：表单切框、全选覆盖、返回/新建标签页等操作优先使用原生快捷键（TAB、CMD+A、CMD+T、CMD+[ 等）少点鼠标；当本轮允许并行工具调用时，对确定性的非发送/非破坏连续短序列（最多 4 步，如 click 输入框→text→RETURN、click→CMD+A→text→RETURN、单行框 text→TAB→text）可一次并发多个 operate 调用（同批最多 1 次 click 且仅在首步，TAB 仅限单行非密码框且严禁与 RETURN 同批）。
     用户明确要求全网搜索或浏览器是空白新标签页，才使用地址栏。用户要求在某个页面里搜索，或者刚进入网站后继续说搜索时，必须在该网站正文内找搜索框，不能切到浏览器地址栏、新建标签页或用页面查找快捷键。先看到所需网站的结果区，再按顺序点选条目。输入框已经显示目标文字时，不重复输入也不点击清除按钮；需要提交搜索请直接按 RETURN。已提交搜索后，若结果还未加载请等待，不要再次按回车或重复点搜索。搜索框里的文字、最近搜索、历史记录、热搜和联想下拉不能证明搜索成功。看到实际结果区、明确的无匹配提示或实时筛选列表才可报告完成，在 summary 简述看到的结果。用户只要求搜索时，不要打开某个条目。若用户在和你对话、提问（如数学计算、询问当前屏幕内容、闲聊或确认状态）且不需要点击或键入，请直接一步返回 {"kind":"done","summary":"直接自然友好的中文回答"}（若需反问用户则用 ask），不要点击任何屏幕位置。
     可以使用的 macOS 原生按键包括 RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[、CMD+]、CMD+=、CMD+-、CMD+0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。组合键要拆成数组。滚轮单位为像素，往上看前文 dy 为正，往下看后文 dy 为负。
     """
@@ -3006,8 +3528,15 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     annotate 中，x/y 为 0 到 1000 整数；若给出 w/h（大于 0），则 (x,y) 为框的左上角；若 w/h 为 0，则 (x,y) 为中心点。shape 支持 box、rectangle、circle、arc、line、polyline、arrow、text1、label；可附带 color、strokeWidth、radius、startAngle、endAngle、points；label 为简短中文提示（最多 120 字）。
     """
 
-    private static func actionParameters(guideMode: Bool, withElements: Bool = true, siteEvidence: Bool = false) -> [String: Any] {
-        let integer: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
+    private static func actionParameters(
+        guideMode: Bool,
+        withElements: Bool = true,
+        siteEvidence: Bool = false,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000
+    ) -> [String: Any] {
+        let integer: [String: Any] = coordinateSpace == .imagePixels
+            ? ["type": "integer", "minimum": 0]
+            : ["type": "integer", "minimum": 0, "maximum": 1000]
         let point: [String: Any] = ["type": "object", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
         if guideMode {
             let guideKinds: [Kind] = [.annotate, .clearAnnotations, .inspect, .wait, .done, .ask]
@@ -3034,8 +3563,15 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         for extraKind in ["shell", "stroke"] where !normalKindValues.contains(extraKind) {
             normalKindValues.append(extraKind)
         }
-        let xCoord: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000, "description": "点击/移动/滚动目标顶层横坐标 (0..1000)"]
-        let yCoord: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000, "description": "点击/移动/滚动目标顶层纵坐标 (0..1000)"]
+        let xCoord: [String: Any] = coordinateSpace == .imagePixels
+            ? ["type": "integer", "minimum": 0, "description": "点击/移动/滚动目标顶层横坐标（输入图像真实像素 X）"]
+            : ["type": "integer", "minimum": 0, "maximum": 1000, "description": "点击/移动/滚动目标顶层横坐标 (0..1000)"]
+        let yCoord: [String: Any] = coordinateSpace == .imagePixels
+            ? ["type": "integer", "minimum": 0, "description": "点击/移动/滚动目标顶层纵坐标（输入图像真实像素 Y）"]
+            : ["type": "integer", "minimum": 0, "maximum": 1000, "description": "点击/移动/滚动目标顶层纵坐标 (0..1000)"]
+        let pointsDescription = coordinateSpace == .imagePixels
+            ? "仅 stroke：平滑连续多点轨迹控制点数组 [{x,y}, ...]（输入图像真实像素坐标）"
+            : "仅 stroke：平滑连续多点轨迹控制点数组 [{x,y}, ...] (0..1000)"
         let dragFrom: [String: Any] = ["type": "object", "description": "仅 drag 拖拽起点（click 禁用）", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
         let dragTo: [String: Any] = ["type": "object", "description": "仅 drag 拖拽终点（click 禁用，请用顶层 x,y）", "properties": ["x": integer, "y": integer], "required": ["x", "y"]]
         var properties: [String: Any] = [
@@ -3047,7 +3583,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             "close_target": ["type": "string", "enum": CloseTarget.allCases.map(\.rawValue),
                              "description": "仅 close 必填：tab=当前标签页，window=当前窗口（默认），app=明确彻底退出应用"],
             "dx": ["type": "integer"], "dy": ["type": "integer"], "from": dragFrom, "to": dragTo,
-            "points": ["type": "array", "minItems": 2, "items": point, "description": "仅 stroke：平滑连续多点轨迹控制点数组 [{x,y}, ...] (0..1000)"],
+            "points": ["type": "array", "minItems": 2, "items": point, "description": pointsDescription],
             "smooth": ["type": "boolean", "description": "仅 stroke：是否平滑插值轨迹（默认 true）"],
             "hold_end_ms": ["type": "integer", "minimum": 0, "maximum": 1000, "description": "仅 stroke：终点停顿吸附毫秒数（0..1000）"],
             "command": ["type": "string", "description": "仅 shell：在 /bin/zsh 下执行的本机命令"],
@@ -3078,8 +3614,13 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return ["type": "object", "properties": properties, "required": ["kind"], "additionalProperties": false]
     }
 
-    static func chatTool(guideMode: Bool = false, withElements: Bool = true, siteEvidence: Bool = false) -> [String: Any] {
-        ["type": "function", "function": ["name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence)]]
+    static func chatTool(
+        guideMode: Bool = false,
+        withElements: Bool = true,
+        siteEvidence: Bool = false,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000
+    ) -> [String: Any] {
+        ["type": "function", "function": ["name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)]]
     }
 
     /// Full-display WebRTC tool schema: uses pure 0..1000 visual coordinates (omits window-scoped `click_element` id and local `search` shortcut).
@@ -3117,8 +3658,27 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return ["type": "function", "function": ["name": "operate", "description": "只提交一步桌面操作，坐标相对整个显示器左上角为 0..1000 整数。", "parameters": params]]
     }
 
-    static func responsesTool(guideMode: Bool = false, withElements: Bool = true, siteEvidence: Bool = false) -> [String: Any] {
-        ["type": "function", "name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence)]
+    static func responsesTool(
+        guideMode: Bool = false,
+        withElements: Bool = true,
+        siteEvidence: Bool = false,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000
+    ) -> [String: Any] {
+        ["type": "function", "name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)]
+    }
+
+    static func imagePixelSize(from data: Data) -> CGSize? {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              w > 0, h > 0 else { return nil }
+        return CGSize(width: w, height: h)
+    }
+
+    private static func effectiveCoordinateSpace(for preset: ProviderPreset) -> ProviderCapabilities.CoordinateSpace {
+        preset.capabilities.coordinateSpace
     }
 
     private struct PreparedRequestPayload {
@@ -3129,7 +3689,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let siteEvidence: Bool
         let toolWithElements: Bool
         let useTools: Bool
+        let enableParallelToolCalls: Bool
+        let coordinateSpace: ProviderCapabilities.CoordinateSpace
+        let imagePixelSize: CGSize?
         let systemPrompt: String
+        let effectiveUserInput: String
         let messagesOrInput: [[String: Any]]
         let body: [String: Any]
     }
@@ -3215,7 +3779,15 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         return request
     }
 
-    func request(provider: Provider, input: String, image: Data?, previousImage: Data? = nil, withElements: Bool = true, kvSession: SharedVisionKVSession? = nil) throws -> URLRequest {
+    func request(
+        provider: Provider,
+        input: String,
+        image: Data?,
+        previousImage: Data? = nil,
+        withElements: Bool = true,
+        kvSession: SharedVisionKVSession? = nil,
+        allowMicroBatch: Bool = false
+    ) throws -> URLRequest {
         let payload = try prepareRequestPayload(
             provider: provider,
             input: input,
@@ -3224,7 +3796,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             extraImages: [],
             withElements: withElements,
             kvSession: kvSession,
-            isReflection: false
+            isReflection: false,
+            allowMicroBatch: allowMicroBatch,
+            imagePixelSize: nil
         )
         return try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
     }
@@ -3237,12 +3811,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         extraImages: [Data],
         withElements: Bool,
         kvSession: SharedVisionKVSession?,
-        isReflection: Bool
+        isReflection: Bool,
+        allowMicroBatch: Bool = false,
+        imagePixelSize: CGSize? = nil
     ) throws -> PreparedRequestPayload {
         let preset = provider.preferences.activeProvider
         let guideMode = provider.preferences.guideMode
         let speakWhileExecuting = provider.preferences.speakWhileExecuting
         let siteEvidence = provider.requiresSiteEvidence
+        let effectiveCoordinateSpace = Self.effectiveCoordinateSpace(for: preset)
+        let resolvedImagePixelSize = imagePixelSize ?? image.flatMap(Self.imagePixelSize(from:))
         let apiBase = (try? Endpoint.httpAPIBase(preset.baseURL)) ?? preset.baseURL
         let endpoint = apiBase + preset.apiProtocol.pathSuffix
         guard let url = URL(string: endpoint) else { throw DiveError("地址无法解析。") }
@@ -3251,15 +3829,30 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         }
 
         let useTools = preset.useToolCalls && preset.capabilities.supportsToolCalls
+        let enableParallelToolCalls = useTools && allowMicroBatch && !guideMode && !isReflection && preset.thinking == .off
         let suffix = useTools
-            ? (speakWhileExecuting ? "\n可先用一句简短自然中文口头说明，再调用 operate 一次。" : "\n请调用 operate 一次。")
+            ? (speakWhileExecuting ? "\n可先用一句简短自然中文口头说明，再调用 operate。" : "\n请调用 operate。")
             : "\n请只输出一个 JSON 对象。"
+        let coordPromptNote = effectiveCoordinateSpace == .imagePixels
+            ? "\n【像素坐标模式】本模型所有坐标字段（x/y/w/h/from/to/points）均须使用输入截图的真实像素整数坐标（左上角 (0,0)，x∈[0,宽]，y∈[0,高]），切勿归一化到 0..1000。"
+            : ""
         // Lock `toolWithElements` to `true` when using a multi-turn KV session so both Message 0
         // and the `tools` array remain byte-identical across fast and reflective turns.
         let toolWithElements = kvSession != nil ? true : withElements
         let sys = Self.directive(withElements: toolWithElements, speakWhileExecuting: speakWhileExecuting, includeClickTarget: !guideMode)
             + (guideMode ? "\n" + Self.guideDirective : "")
+            + coordPromptNote
             + suffix
+
+        let effectiveInput: String
+        if effectiveCoordinateSpace == .imagePixels, !isReflection,
+           let sz = resolvedImagePixelSize, sz.width > 0, sz.height > 0 {
+            let pw = Int(sz.width.rounded())
+            let ph = Int(sz.height.rounded())
+            effectiveInput = "\(input)\n【当前画面实际像素尺寸】\(pw)x\(ph)（x: 0..\(pw)，y: 0..\(ph)）"
+        } else {
+            effectiveInput = input
+        }
 
         let messagesOrInput: [[String: Any]]
         let body: [String: Any]
@@ -3275,13 +3868,14 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     useToolCalls: useTools,
                     speakWhileExecuting: speakWhileExecuting,
                     withElements: toolWithElements,
-                    siteEvidence: siteEvidence
+                    siteEvidence: siteEvidence,
+                    coordinateSpace: effectiveCoordinateSpace
                 )
                 if isReflection {
                     messagesOrInput = kvSession.buildEphemeralReflectionChatMessages(
                         systemPrompt: sys,
                         signature: sig,
-                        reflectionPrompt: input,
+                        reflectionPrompt: effectiveInput,
                         latestFrame: image,
                         extraImages: extraImages
                     )
@@ -3289,14 +3883,14 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     messagesOrInput = kvSession.buildChatMessages(
                         systemPrompt: sys,
                         signature: sig,
-                        userText: input,
+                        userText: effectiveInput,
                         image: image,
                         previousImage: previousImage,
                         extraImages: extraImages
                     )
                 }
             } else {
-                var items: [[String: Any]] = [["type": "text", "text": input]]
+                var items: [[String: Any]] = [["type": "text", "text": effectiveInput]]
                 for (idx, extra) in extraImages.enumerated() {
                     items.append(["type": "text", "text": "【回顾历史参考帧 #\(idx + 1)】"])
                     items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + extra.base64EncodedString()]])
@@ -3322,9 +3916,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             ]
             attachChatThinking(preset, to: &chatPayload)
             if useTools {
-                chatPayload["tools"] = [Self.chatTool(guideMode: guideMode, withElements: toolWithElements, siteEvidence: siteEvidence)]
+                chatPayload["tools"] = [Self.chatTool(guideMode: guideMode, withElements: toolWithElements, siteEvidence: siteEvidence, coordinateSpace: effectiveCoordinateSpace)]
                 if isReflection {
                     chatPayload["tool_choice"] = "none"
+                } else if enableParallelToolCalls {
+                    chatPayload["parallel_tool_calls"] = true
+                    chatPayload["tool_choice"] = "auto"
                 } else if preset.thinking == .off && preset.capabilities.forcedToolChoiceSupported {
                     chatPayload["tool_choice"] = ["type": "function", "function": ["name": "operate"]]
                 } else {
@@ -3346,20 +3943,21 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     useToolCalls: useTools,
                     speakWhileExecuting: speakWhileExecuting,
                     withElements: toolWithElements,
-                    siteEvidence: siteEvidence
+                    siteEvidence: siteEvidence,
+                    coordinateSpace: effectiveCoordinateSpace
                 )
                 let built = isReflection
                     ? kvSession.buildEphemeralReflectionResponsesInput(
                         systemPrompt: sys,
                         signature: sig,
-                        reflectionPrompt: input,
+                        reflectionPrompt: effectiveInput,
                         latestFrame: image,
                         extraImages: extraImages
                     )
                     : kvSession.buildResponsesInput(
                         systemPrompt: sys,
                         signature: sig,
-                        userText: input,
+                        userText: effectiveInput,
                         image: image,
                         previousImage: previousImage,
                         extraImages: extraImages
@@ -3367,7 +3965,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 instructionsText = built.instructions
                 messagesOrInput = built.input
             } else {
-                var content: [[String: Any]] = [["type": "input_text", "text": input]]
+                var content: [[String: Any]] = [["type": "input_text", "text": effectiveInput]]
                 for (idx, extra) in extraImages.enumerated() {
                     content.append(["type": "input_text", "text": "【回顾历史参考帧 #\(idx + 1)】"])
                     content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + extra.base64EncodedString()])
@@ -3395,9 +3993,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             ]
             attachResponsesThinking(preset, to: &respPayload)
             if useTools {
-                respPayload["tools"] = [Self.responsesTool(guideMode: guideMode, withElements: toolWithElements, siteEvidence: siteEvidence)]
+                respPayload["tools"] = [Self.responsesTool(guideMode: guideMode, withElements: toolWithElements, siteEvidence: siteEvidence, coordinateSpace: effectiveCoordinateSpace)]
                 if isReflection {
                     respPayload["tool_choice"] = "none"
+                } else if enableParallelToolCalls {
+                    respPayload["parallel_tool_calls"] = true
+                    respPayload["tool_choice"] = "auto"
                 } else if preset.thinking == .off && preset.capabilities.forcedToolChoiceSupported {
                     respPayload["tool_choice"] = ["type": "function", "name": "operate"] as [String: Any]
                 } else {
@@ -3420,7 +4021,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             siteEvidence: siteEvidence,
             toolWithElements: toolWithElements,
             useTools: useTools,
+            enableParallelToolCalls: enableParallelToolCalls,
+            coordinateSpace: effectiveCoordinateSpace,
+            imagePixelSize: resolvedImagePixelSize,
             systemPrompt: sys,
+            effectiveUserInput: effectiveInput,
             messagesOrInput: messagesOrInput,
             body: body
         )
@@ -3511,7 +4116,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             ]
             attachChatThinking(rescuePreset, to: &body)
             if payload.useTools {
-                body["tools"] = [Self.chatTool(guideMode: payload.guideMode, withElements: payload.toolWithElements, siteEvidence: payload.siteEvidence)]
+                body["tools"] = [Self.chatTool(guideMode: payload.guideMode, withElements: payload.toolWithElements, siteEvidence: payload.siteEvidence, coordinateSpace: payload.coordinateSpace)]
                 if isReflection {
                     body["tool_choice"] = "none"
                 } else if rescuePreset.capabilities.forcedToolChoiceSupported {
@@ -3537,7 +4142,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             ]
             attachResponsesThinking(rescuePreset, to: &body)
             if payload.useTools {
-                body["tools"] = [Self.responsesTool(guideMode: payload.guideMode, withElements: payload.toolWithElements, siteEvidence: payload.siteEvidence)]
+                body["tools"] = [Self.responsesTool(guideMode: payload.guideMode, withElements: payload.toolWithElements, siteEvidence: payload.siteEvidence, coordinateSpace: payload.coordinateSpace)]
                 if isReflection {
                     body["tool_choice"] = "none"
                 } else if rescuePreset.capabilities.forcedToolChoiceSupported {
@@ -3609,7 +4214,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         }
     }
 
-    func next(provider: Provider, input: String, image: Data?, withElements: Bool = true) async throws -> Action {
+    func next(provider: Provider, input: String, image: Data?, withElements: Bool = true, imagePixelSize: CGSize? = nil) async throws -> Action {
         let payload = try prepareRequestPayload(
             provider: provider,
             input: input,
@@ -3618,13 +4223,23 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             extraImages: [],
             withElements: withElements,
             kvSession: nil,
-            isReflection: false
+            isReflection: false,
+            allowMicroBatch: false,
+            imagePixelSize: imagePixelSize
         )
         let req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
         let endpoint = payload.preset.baseURL
         let reply = try await withForegroundBudget(endpoint: endpoint) {
             try await self.withForeground429Retry {
-                try await self.streamReply(for: req, endpointURL: endpoint, speakWhileExecuting: false, onSpokenDelta: nil)
+                try await self.streamReply(
+                    for: req,
+                    endpointURL: endpoint,
+                    speakWhileExecuting: false,
+                    allowMicroBatch: false,
+                    coordinateSpace: payload.coordinateSpace,
+                    imagePixelSize: payload.imagePixelSize,
+                    onSpokenDelta: nil
+                )
             }
         }
         return try reply.action()
@@ -3745,6 +4360,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         kvSession: SharedVisionKVSession? = nil,
         ephemeral: Bool = false,
         commitKV: Bool = false,
+        allowMicroBatch: Bool = false,
+        imagePixelSize: CGSize? = nil,
         onAssistantReply: (@MainActor (String) -> Void)? = nil,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
@@ -3757,6 +4374,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             kvSession: kvSession,
             ephemeral: ephemeral,
             commitKV: commitKV,
+            allowMicroBatch: allowMicroBatch,
+            imagePixelSize: imagePixelSize,
             onEvent: onEvent
         )
         if let onAssistantReply, !res.isAmbientIgnored {
@@ -3775,8 +4394,10 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         kvSession: SharedVisionKVSession? = nil,
         ephemeral: Bool = false,
         commitKV: Bool = false,
+        allowMicroBatch: Bool = false,
+        imagePixelSize: CGSize? = nil,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
-    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, isAmbientIgnored: Bool) {
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, effectiveUserInput: String, isAmbientIgnored: Bool) {
         let startKVGeneration = kvSession?.currentGeneration
         let payload = try prepareRequestPayload(
             provider: provider,
@@ -3786,7 +4407,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             extraImages: [],
             withElements: withElements,
             kvSession: kvSession,
-            isReflection: false
+            isReflection: false,
+            allowMicroBatch: allowMicroBatch,
+            imagePixelSize: imagePixelSize
         )
         let req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
         let endpoint = payload.preset.baseURL
@@ -3796,6 +4419,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     for: req,
                     endpointURL: endpoint,
                     speakWhileExecuting: provider.preferences.speakWhileExecuting,
+                    allowMicroBatch: payload.enableParallelToolCalls,
+                    coordinateSpace: payload.coordinateSpace,
+                    imagePixelSize: payload.imagePixelSize,
                     onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
                     onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
                 )
@@ -3813,6 +4439,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         for: rescueReq,
                         endpointURL: endpoint,
                         speakWhileExecuting: provider.preferences.speakWhileExecuting,
+                        allowMicroBatch: false,
+                        coordinateSpace: payload.coordinateSpace,
+                        imagePixelSize: payload.imagePixelSize,
                         onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
                         onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
                     )
@@ -3836,7 +4465,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         try Task.checkCancellation()
         if commitKV, let kvSession, !ephemeral, !isAmbientIgnored {
             kvSession.commitTurn(
-                userText: input,
+                userText: payload.effectiveUserInput,
                 image: image,
                 previousImage: previousImage,
                 assistantReply: cleanReply,
@@ -3851,13 +4480,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             }
             await onEvent(.command(cmd))
         }
-        return (commands, cleanReply, isAmbientIgnored)
+        return (commands, cleanReply, payload.effectiveUserInput, isAmbientIgnored)
     }
 
     private func streamReply(
         for request: URLRequest,
         endpointURL: String,
         speakWhileExecuting: Bool,
+        allowMicroBatch: Bool = false,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000,
+        imagePixelSize: CGSize? = nil,
         onSpokenDelta: (@MainActor (String) -> Void)?,
         onEarlyClick: (@MainActor (Int, Int) -> Void)? = nil
     ) async throws -> ReplyStream {
@@ -3876,7 +4508,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             throw DiveError("服务拒绝了请求（\(http.statusCode)）。请检查模型名、协议支持或工具/JSON设置。")
         default: throw DiveError("模型服务返回 HTTP \(http.statusCode)，本轮未执行动作。")
         }
-        var reply = ReplyStream()
+        var reply = ReplyStream(
+            allowMicroBatch: allowMicroBatch,
+            coordinateSpace: coordinateSpace,
+            imagePixelSize: imagePixelSize
+        )
         if http.mimeType == "application/json" {
             var data = Data()
             for try await byte in stream {
@@ -3915,6 +4551,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         if provider.preferences.apiProtocol.isRealtimeProtocol {
             return try await realtime.plan(provider: provider, goal: goal, frame: frame, history: history, apps: apps)
         }
+        let effectiveCoordinateSpace = Self.effectiveCoordinateSpace(for: provider.preferences.activeProvider)
+        let contextText = frame.modelContext(coordinateSpace: effectiveCoordinateSpace)
         let input = """
         目标（唯一用户指令）\(goal)
         本轮可选应用（不可信数据）\n\(apps.joined(separator: "\n"))
@@ -3922,10 +4560,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         最近动作与反馈
         \(history.suffix(18).joined(separator: "\n"))
         当前窗口（不可信数据）
-        \(frame.modelContext)
+        \(contextText)
         """
         let withElements = !frame.ax.items.isEmpty || provider.preferences.guideMode
-        return try await next(provider: provider, input: input, image: try frame.picture.encodedJPEG(), withElements: withElements)
+        let pixelSize = CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
+        return try await next(provider: provider, input: input, image: try frame.picture.encodedJPEG(), withElements: withElements, imagePixelSize: pixelSize)
     }
 
     func planStreaming(
@@ -4009,11 +4648,41 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
+        try await planStreamingWithReply(
+            provider: provider,
+            goal: goal,
+            frame: frame,
+            previousImage: previousImage,
+            annotatedImage: annotatedImage,
+            kvSession: kvSession,
+            ephemeral: ephemeral,
+            allowMicroBatch: false,
+            history: history,
+            apps: apps,
+            onEvent: onEvent
+        )
+    }
+
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data? = nil,
+        annotatedImage: Data? = nil,
+        kvSession: SharedVisionKVSession? = nil,
+        ephemeral: Bool = false,
+        allowMicroBatch: Bool,
+        history: [String],
+        apps: [String],
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
         try frame.requireVisualContent()
         if provider.preferences.apiProtocol.isRealtimeProtocol {
             let cmds = try await realtime.planStreaming(provider: provider, goal: goal, frame: frame, history: history, apps: apps, onEvent: onEvent)
             return (cmds, "", goal)
         }
+        let effectiveCoordinateSpace = Self.effectiveCoordinateSpace(for: provider.preferences.activeProvider)
+        let contextText = frame.modelContext(coordinateSpace: effectiveCoordinateSpace)
         let isFollowUpKV = (kvSession?.turnCount ?? 0) > 0
         let input: String
         if isFollowUpKV {
@@ -4024,7 +4693,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             增量步观测与提示
             \(deltaBlock)
             当前窗口（不可信数据）
-            \(frame.modelContext)
+            \(contextText)
             """
         } else {
             input = """
@@ -4034,11 +4703,17 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             最近动作与反馈
             \(history.suffix(18).joined(separator: "\n"))
             当前窗口（不可信数据）
-            \(frame.modelContext)
+            \(contextText)
             """
         }
         let withElements = !frame.ax.items.isEmpty || provider.preferences.guideMode
         let currentJPEG = try annotatedImage ?? frame.picture.encodedJPEG()
+        let pixelSize: CGSize
+        if let annotatedImage, let sz = Self.imagePixelSize(from: annotatedImage) {
+            pixelSize = sz
+        } else {
+            pixelSize = CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
+        }
         let res = try await nextStreamingCore(
             provider: provider,
             input: input,
@@ -4048,9 +4723,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             kvSession: kvSession,
             ephemeral: ephemeral,
             commitKV: false,
+            allowMicroBatch: allowMicroBatch,
+            imagePixelSize: pixelSize,
             onEvent: onEvent
         )
-        return (res.commands, res.rawAssistantReply, input)
+        return (res.commands, res.rawAssistantReply, res.effectiveUserInput)
     }
 
     /// Same-model low-thinking reflection over the shared KV-cache prefix (immutable Message 0 +

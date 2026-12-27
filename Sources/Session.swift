@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import SwiftUI
 import AVFoundation
 import Speech
@@ -378,7 +379,7 @@ final class Session: ObservableObject {
             guard let self else { return }
             self.webRTCStatusText = route?.title
             if route?.live == true, self.listening, self.prefs.allowsWebRTCScreen {
-                self.liveSampler.start(prefs: self.prefs)
+                self.liveSampler.start(prefs: self.prefs, allowDirectClicks: self.webrtc.activeDirectPolicy.allowsClicks)
             } else {
                 self.liveSampler.stop()
             }
@@ -401,6 +402,7 @@ final class Session: ObservableObject {
                 self.activeBatch?.invalidate()
                 self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
             }
+            self.liveSampler.suppressSpeechCapture = self.busy
             self.liveSampler.request(.speech)
         }
         webrtc.onLiveSpeechEnd = { [weak self] in
@@ -412,6 +414,7 @@ final class Session: ObservableObject {
                 hasHeldInput: self.heldInput.hasHeldInput,
                 protectsDictation: self.speechCommands.protectsDictation
             )
+            self.liveSampler.suppressSpeechCapture = self.busy
             self.liveSampler.request(.speechEnd)
         }
         webrtc.onLivePrepare = { [weak self] in
@@ -520,16 +523,19 @@ final class Session: ObservableObject {
 
     private func allowLiveLocalFastPath(_ goal: String) -> Bool {
         guard let request = liveJob else { return true }
+        let raw = request.utterance.trimmed
+        let check = raw.isEmpty ? goal : raw
         return !liveClickGoal && request.resumeFrom == nil && !request.decision.needsIntentReview &&
             request.decision.scope == nil && request.decision.query == nil &&
-            request.utterance.trimmed == goal.trimmed && !AppTarget.hasAmbiguousRoutingMarker(goal)
+            !AppTarget.hasAmbiguousRoutingMarker(check) &&
+            CommandPlan.steps(check, apps: apps).count == 1
     }
 
     /// Resolves a deterministic local `ShortcutRequest` from the user's own utterance in Live mode
     /// without breaking when Live paraphrases `decision.text` or sets `relation: .followUp`.
     private func resolveLiveShortcut() -> ShortcutRequest? {
         guard let request = liveJob,
-              !liveClickGoal, request.decision.kind != .resume, !request.decision.needsIntentReview,
+              request.decision.kind != .click, request.decision.kind != .resume, !request.decision.needsIntentReview,
               request.decision.scope == nil, request.decision.query == nil,
               !AppTarget.hasAmbiguousRoutingMarker(request.utterance),
               CommandPlan.steps(request.utterance, apps: apps).count == 1 else { return nil }
@@ -711,7 +717,9 @@ final class Session: ObservableObject {
         guard listening, webrtc.route?.live == true else { return }
         liveState.expireIfIdle()
         var request = liveState.continuing(incoming)
-        lastUserUtterance = request.utterance
+        if request.decision.kind != .ignore {
+            lastUserUtterance = request.utterance
+        }
         if request.decision.kind == .pause || request.decision.relation == .takeover {
             let active = busy
             liveState.pause()
@@ -778,6 +786,17 @@ final class Session: ObservableObject {
         }
         switch request.decision.kind {
         case .pause: return
+        case .ignore:
+            cancelEarlyLaunch()
+            webrtc.complete(request, state: .completed, outcome: "已静默忽略", steps: 0)
+            if !webrtc.awaitingLiveDecision {
+                softFreeze.clearFreezeOnCommand()
+                if liveDispatchGate?.isPaused == true {
+                    liveDispatchGate?.resume()
+                    voiceEvent("live.gate.resume", "环境杂音或维持现状，恢复后台任务")
+                }
+            }
+            return
         case .answer, .ask, .status:
             cancelEarlyLaunch()
             var replyText = request.reply(in: liveState, queued: liveQueue.count)
@@ -850,27 +869,46 @@ final class Session: ObservableObject {
                 longTermMemories = longTermMemory.items
             }
             let replaces = request.decision.kind == .steer || request.decision.relation == .correct
-            let hasActiveWork = busy || pending != nil || !liveQueue.isEmpty || earlyLaunchState != nil
-            if busy, request.decision.isDirect {
+            let hasBusyWork = busy || pending != nil || !liveQueue.isEmpty
+            let hasActiveWork = hasBusyWork || earlyLaunchState != nil
+            var queuedRequest = request
+            var effectiveReplacing = replaces
+            if hasBusyWork, request.decision.isDirect {
+                // Single-Writer Iron Rule: never queue or inject direct GUI/key actions while
+                // Channel 2 owns active work; fold into steer/delegate via takeOver so receipts stay valid.
                 guard webrtc.ownsLiveTurn(request) else {
                     webrtc.complete(request, state: .stopped, outcome: "语音轮次已改变，已取消旧落点", steps: 0)
                     return
                 }
+                let goal = request.utterance.trimmed.isEmpty ? request.decision.text : request.utterance
+                effectiveReplacing = replaces || BusyInterruptionRouter.isUrgentSteerIntent(goal)
+                guard effectiveReplacing || liveQueue.count < 12 else {
+                    webrtc.complete(request, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
+                    showBanner("还有多条任务等待处理，请稍后再试")
+                    return
+                }
+                if effectiveReplacing {
+                    liveDispatchGate?.cancel()
+                    interruptSpeech(replacing: true)
+                }
+                queuedRequest = webrtc.takeOver(request, goal: goal)
             } else if replaces && hasActiveWork {
                 liveDispatchGate?.cancel()
                 interruptSpeech(replacing: true)
             } else if request.decision.kind == .delegate {
                 purgeQueuedLiveClicks()
             }
-            guard liveQueue.enqueue(request, replacing: replaces) else {
-                webrtc.complete(request, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
+            guard liveQueue.enqueue(queuedRequest, replacing: effectiveReplacing) else {
+                webrtc.complete(queuedRequest, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
                 showBanner("还有多条任务等待处理，请稍后再试")
                 return
             }
-            webrtc.acceptQueued(request)
-            timeline.record("live.queued", since: .init(), run: request.id.uuidString, step: step, app: "",
+            if queuedRequest.decision.kind == request.decision.kind {
+                webrtc.acceptQueued(queuedRequest)
+            }
+            timeline.record("live.queued", since: .init(), run: queuedRequest.id.uuidString, step: step, app: "",
                             effect: "已入队", mode: "voice", voiceRun: voiceSession.uuidString,
-                            details: webrtc.liveReceipts.tags(request))
+                            details: webrtc.liveReceipts.tags(queuedRequest))
             advanceLive()
         }
     }
@@ -3003,6 +3041,29 @@ extension Session {
         finish(.completed,results.joined(separator:"\n"))
     }
 
+    private func dispatchMenuShortcut(_ keys: [String], pid: pid_t, window: DesktopCapture.Window) async throws {
+        let yieldsEscape = keys.contains("ESC")
+        var escRestored = false
+        if yieldsEscape {
+            escapeStopYielded = true
+            syncEscapeStop()
+        }
+        defer {
+            if yieldsEscape && !escRestored {
+                escapeStopYielded = false
+                syncEscapeStop()
+            }
+        }
+        try await makeExecutor().menuShortcut(keys, pid: pid, window: window)
+        desktop.markActionCompleted()
+        if yieldsEscape {
+            try? await Task.sleep(for: .milliseconds(45))
+            escapeStopYielded = false
+            escRestored = true
+            syncEscapeStop()
+        }
+    }
+
     private func performShortcut(_ request:ShortcutRequest,target:AppTarget?,id:UUID) async throws -> String? {
         let start=Timeline.Anchor()
         step+=1
@@ -3066,6 +3127,70 @@ extension Session {
             return "已派发一次 Command + 空格。"
 
         case .menu, .chord:
+            // Fast-path pure local `.chord` shortcuts (<50ms, no full screenshot) while enforcing `Core.review`.
+            if case .chord(let fastKeys) = request, !strictForRun, !practiceMode {
+                try await LiveDispatchGate.beforeInput()
+                try guardCurrent(id)
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.processIdentifier != getpid() {
+                    let fastPID = front.processIdentifier
+                    let fastBundle = front.bundleIdentifier ?? ""
+                    let fastName = front.localizedName ?? fastBundle
+                    if (target == nil || target?.id == fastBundle),
+                       !AppTarget.blocked(fastBundle), !IsSecureEventInputEnabled(),
+                       desktop.inspector.focusProtection(pid: fastPID) == .clear,
+                       let win = DesktopCapture.window(for: fastPID) {
+                        if fastKeys != ["CMD", "SPACE"],
+                           let assigned = SymbolicHotKeys.currentAssignment(for: fastKeys),
+                           assigned == .enabled {
+                            throw DiveError("组合键 \(fastKeys.joined(separator: "+")) 已被系统全局快捷键占用，未向应用派发。")
+                        }
+                        let gateGeneration = LiveDispatchGate.current?.generation
+                        let axSnap = await Task.detached(priority: .userInitiated) { [inspector = desktop.inspector] in
+                            inspector.snapshot(pid: fastPID, bounds: win.bounds)
+                        }.value
+                        try guardCurrent(id)
+                        if LiveDispatchGate.current?.generation == gateGeneration, !axSnap.secure {
+                            let review = try Core.review(LocalReview(
+                                action: Action(kind: .key, keys: fastKeys),
+                                bundle: fastBundle,
+                                role: axSnap.focusedRole,
+                                label: "",
+                                secure: axSnap.secure || IsSecureEventInputEnabled(),
+                                strict: strictForRun,
+                                expected_app: true,
+                                explicit_text: true,
+                                unverified_terminal: true
+                            ))
+                            if review.decision == .block {
+                                throw DiveError(review.reason)
+                            }
+                            if review.decision == .allow {
+                                try await LiveDispatchGate.beforeInput(since: gateGeneration)
+                                try guardCurrent(id)
+                                if LiveDispatchGate.current?.generation == gateGeneration,
+                                   LiveDispatchGate.mayCommit,
+                                   NSWorkspace.shared.frontmostApplication?.processIdentifier == fastPID,
+                                   !IsSecureEventInputEnabled(),
+                                   DesktopCapture.window(for: fastPID)?.id == win.id {
+                                    phase = .executing
+                                    try await dispatchMenuShortcut(fastKeys, pid: fastPID, window: win)
+                                    try guardCurrent(id)
+                                    let chordLabel = fastKeys.joined(separator: "+")
+                                    lastRunEffects += 1
+                                    lastRunInAppEffects += 1
+                                    if let live = liveJob {
+                                        liveState.dispatched(Action(kind: .key, keys: fastKeys), observed: "已派发 \(chordLabel)", owner: live.id, step: step)
+                                    }
+                                    measure("input.key", start, "已派发 \(chordLabel)", route: "fast.\(chordLabel)")
+                                    log("快捷键 \(chordLabel)", detail: fastName, icon: "command")
+                                    return "已向 \(fastName) 发送 \(chordLabel)。"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             phase = .opening
             let pid: pid_t
             if let target {
@@ -3095,21 +3220,36 @@ extension Session {
             }
             let plan=try await request.resolveKeys(in:frame,inspector:desktop.inspector)
             try guardCurrent(id)
-            if strictForRun {
-                let action=Action(kind:.key,keys:plan.keys)
+            let shortcutAction = Action(kind: .key, keys: plan.keys)
+            let shortcutReview = try Core.review(LocalReview(
+                action: shortcutAction,
+                bundle: frame.bundle,
+                role: frame.ax.focusedRole,
+                label: plan.description,
+                secure: frame.ax.secure || IsSecureEventInputEnabled(),
+                strict: strictForRun,
+                expected_app: true,
+                explicit_text: true,
+                unverified_terminal: true
+            ))
+            if shortcutReview.decision == .block {
+                throw DiveError(shortcutReview.reason)
+            }
+            let needsApproval = strictForRun || (shortcutReview.decision == .confirm && (prefs.highRiskConfirm || shortcutReview.effectiveRisk == .high))
+            if needsApproval {
                 let card=ReviewCard(title:"确认快捷键",detail:plan.keys.joined(separator:" + "),
-                                    reason:"向「\(frame.name)」发送「\(plan.description)」。",app:frame.name,
-                                    action:action,point:nil,picture:frame.picture.image,localOnly:false)
+                                    reason:strictForRun ? "向「\(frame.name)」发送「\(plan.description)」。" : shortcutReview.reason,app:frame.name,
+                                    action:shortcutAction,point:nil,picture:frame.picture.image,localOnly:false,risk:shortcutReview.effectiveRisk)
                 let ok=await approval(card)
                 try guardCurrent(id)
                 guard ok else {finish(.stopped,"已取消，未派发快捷键。",keepListening:listening);return nil}
             }
+            try await LiveDispatchGate.beforeInput()
             try DesktopCapture.ensure(frame)
             phase = .executing
-            try await makeExecutor().menuShortcut(
-                plan.keys,pid:pid,window:.init(id:frame.windowID,bounds:frame.bounds)
+            try await dispatchMenuShortcut(
+                plan.keys, pid: pid, window: .init(id: frame.windowID, bounds: frame.bounds)
             )
-            desktop.markActionCompleted()
             try guardCurrent(id)
             let chordLabel=plan.keys.joined(separator:"+")
             lastRunEffects += 1
@@ -3758,7 +3898,7 @@ extension Session {
                 }
                 if source.stillShowsResult(in: fresh),
                    LiveClickReview.canFinish(response.decision, evidence: finishEvidence,
-                                             refreshed: waited, multiStep: step > 1) {
+                                             refreshed: waited, multiStep: step > 1, action: action) {
                     return LiveReviewStep(frame:fresh, result:preDecision)
                 }
                 return LiveReviewStep(frame:fresh, result:.fallback, pendingRequest:response)
@@ -3821,10 +3961,11 @@ extension Session {
         if liveFirst, let request = liveJob, webrtc.canContinue(request), let source = liveSampler.takeEvidence() {
             pendingLive = LiveTapProposal(request: request, source: source)
         }
+        let localCommandSource = usesLiveDelegation ? (liveOriginalUtterance ?? goal) : goal
         let allowLocal = !usesLiveDelegation || allowLiveLocalFastPath(goal)
         var singleClick = !practiceMode && (linkArea != nil ||
             (usesLiveDelegation
-                ? (liveJob?.decision.kind != .perform && (((liveFirst && liveJob?.decision.kind == .click) && ClickRequest.isSingle(goal)) || (allowLocal && ClickRequest.namedTarget(goal) != nil && (liveJob?.decision.detail ?? liveJob?.resumeFrom?.detail) == nil)))
+                ? (liveJob?.decision.kind != .perform && (((liveFirst && liveJob?.decision.kind == .click) && ClickRequest.isSingle(localCommandSource)) || (allowLocal && ClickRequest.namedTarget(localCommandSource) != nil && (liveJob?.decision.detail ?? liveJob?.resumeFrom?.detail) == nil)))
                 : ClickRequest.isSingle(goal)))
         var site:BrowserSurface?
         var siteEntered=false
@@ -3842,10 +3983,10 @@ extension Session {
                 ?? liveJob.flatMap { SearchSequence.episodeLabel($0.decision.text) })
             : nil
         if episode != nil {singleClick=false}
-        var playFirst = allowLocal && episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(goal)
-        let media = (allowLocal && !practiceMode && !strictForRun && !guide) ? MediaIntent.parse(goal) : nil
-        var playOnce = playFirst || media != nil || (allowLocal && !practiceMode && !strictForRun && !guide && MediaIntent.oneResult(goal))
-        var ordinal = allowLocal && !practiceMode && !guide && ClickRequest.ordinal(goal)
+        var playFirst = allowLocal && episode==nil && !practiceMode && !strictForRun && !guide && PlaybackIntent.isFirst(localCommandSource)
+        let media = (allowLocal && !practiceMode && !strictForRun && !guide) ? MediaIntent.parse(localCommandSource) : nil
+        var playOnce = playFirst || media != nil || (allowLocal && !practiceMode && !strictForRun && !guide && MediaIntent.oneResult(localCommandSource))
+        var ordinal = allowLocal && !practiceMode && !guide && ClickRequest.ordinal(localCommandSource)
         var resultQuery:String?
         var playbackIssued=false
         func submittedQuery(_ query:String, in current:Observation) async throws {
@@ -3994,7 +4135,7 @@ extension Session {
             }
             history.append("只操作一次当前媒体的\(media.verb)按钮，若已处于请求的状态直接 done。不要在输入框中按空格。")
         }
-        if allowLocal,!practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(goal) {
+        if allowLocal,!practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(localCommandSource) {
             return try await scrollOnce(scroll,frame:frame,id:id)
         }
         // Let the model select the native app and query. The local path only
@@ -4444,6 +4585,34 @@ extension Session {
                 measure("live.delivered", verifyStart, "已按要求单击一次，未再派发操作", frame: frame)
                 return .returnText("已单击一次，检测到界面变化。")
             }
+            if !isClick && webrtc.activeDirectPolicy == .keyboardSafe {
+                let singleStepGoal = CommandPlan.steps(authorizationSource, apps: apps).count == 1 && episode == nil
+                let keyEvidence: Set<ActionFeedback.Evidence> = [
+                    .focus, .focusReady, .title, .controls, .editor, .viewport, .window, .content
+                ]
+                let nonKeyEvidence: Set<ActionFeedback.Evidence> = [
+                    .window, .title, .controls, .editor, .content, .viewport
+                ]
+                let canOneShot: Bool
+                if !singleStepGoal {
+                    canOneShot = false
+                } else if a.kind == .activate {
+                    let onlyLaunch = apps.first(where: { $0.id == frame.bundle })?.onlyLaunch(authorizationSource) == true
+                    canOneShot = onlyLaunch && changed && nonKeyEvidence.contains(postFeedback.evidence)
+                } else if a.kind == .key {
+                    let isSilentSafe = a.keys.map(LiveOperation.isSilentSafeKey) == true
+                    canOneShot = keyEvidence.contains(postFeedback.evidence) || isSilentSafe
+                } else {
+                    canOneShot = changed && nonKeyEvidence.contains(postFeedback.evidence)
+                }
+                if canOneShot {
+                    measure("live.oneshot", verifyStart, "双通道安全非坐标动作一跳完成", frame: frame)
+                    return .returnText("已完成 \(a.desc)。")
+                }
+                measure("live.fallback", verifyStart, "非坐标动作未确认完成，转交视觉模型核实", frame: frame)
+                handOffToPlanner(closing: proposal.request, reason: "已派发一次但仍需核实完整目标，转交后台视觉模型核实")
+                return .continueLoop
+            }
             if LiveClickReview.canReview(postFeedback.evidence, for: a.kind) {
                 let next = try await reviewLiveClick(proposal.request, after: postFeedback, before: previous, action: a, id: id)
                 try guardCurrent(id)
@@ -4532,12 +4701,25 @@ extension Session {
             var liveTap: Action?
             if liveFirst, step == 0 || proposal != nil {
                 let start = Timeline.Anchor()
-                let reason: String
+                var reason: String
                 if let proposal {
                     if site != nil || guide || strictForRun { reason = "scope" }
                     else if !webrtc.canContinue(proposal.request) { reason = "turn_changed" }
                     else { (liveTap, reason) = proposal.evaluate(in:frame, after:priorLiveTap) }
                 } else { reason = "missing_evidence" }
+                if let tap = liveTap, proposal?.request.decision.kind == .perform,
+                   webrtc.activeDirectPolicy == .keyboardSafe, tap.kind == .key, let keys = tap.keys {
+                    if !LiveOperation.isKeyAllowedInKeyboardSafe(keys) {
+                        liveTap = nil; reason = "blocked_key_chord"
+                    } else if LiveOperation.isSubmitReturnKey(keys),
+                              frame.ax.focusedRole != "AXSearchField",
+                              !LiveOperation.utteranceExplicitlyRequestsReturn(authorizationSource) {
+                        liveTap = nil; reason = "return_requires_explicit_intent"
+                    } else if LiveOperation.normalizedChord(keys) == "BACKSPACE",
+                              frame.ax.focusedIsEmpty == true {
+                        liveTap = nil; reason = "empty_placeholder_backspace"
+                    }
+                }
                 var details = (proposal?.request ?? liveJob).map { webrtc.liveReceipts.tags($0) } ?? [:]
                 details["reason"] = reason
                 measure(liveTap == nil ? "live.fallback" : "live.target", start,
@@ -4550,10 +4732,10 @@ extension Session {
             let playRow = activeSiteReview==nil && !guide && confirmBeforeFollowUp==nil && playFirst && !playbackIssued && SearchEvidence.isResultReport(frame.ax.windowTitle)
                 ? PlaybackIntent.first(in:frame.ax.items,query:resultQuery):nil
             let localDictation = (allowLocal && liveTap == nil && activeSiteReview==nil && !guide && confirmBeforeFollowUp==nil && step==0 && !strictForRun && !practiceMode)
-                ? LocalActionPlanner.dictation(goal, in: frame) : nil
+                ? LocalActionPlanner.dictation(localCommandSource, in: frame) : nil
             let allowDirectNamed = allowLocal && liveTap == nil && !guide && confirmBeforeFollowUp==nil && singleClick && !ordinal && !strictForRun && !practiceMode && localDictation == nil
             let named = allowDirectNamed
-                ? (ClickRequest.namedButton(goal,in:frame.ax.items,bounds:frame.bounds) ?? LocalActionPlanner.namedControl(goal, in: frame))
+                ? (ClickRequest.namedButton(localCommandSource,in:frame.ax.items,bounds:frame.bounds) ?? LocalActionPlanner.namedControl(localCommandSource, in: frame))
                 : nil
             // A text match alone cannot prove an element is interactive. For custom
             // surfaces let the planner choose the control and use OCR only for geometry.
@@ -4814,6 +4996,9 @@ extension Session {
                 var callDetails = ["role": "planner"]
                 if !realtime { callDetails["images"] = prevImageForTurn == nil ? "1" : "2" }
                 measure("model.call", .init(), "请求规划", route: prov.preferences.model, details: callDetails)
+                let allowMicroBatch = !practiceMode && !guide && !strictForRun &&
+                    activeSiteReview == nil && confirmBeforeFollowUp == nil &&
+                    !realtime && prov.preferences.effectiveToolCalls && prov.preferences.effectiveThinking == .off
                 let planRes = try await client.planStreamingWithReply(
                     provider: stepProvider,
                     goal: planningGoal,
@@ -4822,6 +5007,7 @@ extension Session {
                     annotatedImage: annotatedJPEG,
                     kvSession: kvForTurn,
                     ephemeral: false,
+                    allowMicroBatch: allowMicroBatch,
                     history: context,
                     apps: practiceMode ? ["练习会话"] : offeredApps.plannerLines
                 ) { [weak self] event in
@@ -5659,7 +5845,7 @@ extension Session {
             let reviewLabel = (liveTap != nil && proposal?.request.decision.kind == .click)
                 ? [label, proposal?.request.decision.text ?? ""].joined(separator: " ")
                 : label
-            let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && unverifiedTypedCommand
+            let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && (latestInput.isEmpty || unverifiedTypedCommand)
             let context=LocalReview(action:a,bundle:frame.bundle,role:role,label:reviewLabel,secure:frame.ax.secure,
                         strict:strictForRun,expected_app:destination?.mentioned(in:authorizationSource) ?? false,
                         explicit_text:a.text.map{authorizationSource.contains($0)} ?? false,

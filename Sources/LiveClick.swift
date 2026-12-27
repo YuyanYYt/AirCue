@@ -279,9 +279,15 @@ enum LiveClickReview {
     }
 
     static func canFinish(_ decision: LiveDecision, evidence: ActionFeedback.Evidence,
-                          refreshed: Bool, multiStep: Bool) -> Bool {
+                          refreshed: Bool, multiStep: Bool, action: Action? = nil) -> Bool {
         guard decision.kind == .finish, decision.remaining?.trimmed.isEmpty != false else { return false }
-        guard ![.unchanged, .focus, .focusReady, .background, .loading].contains(evidence) else { return false }
+        let focusShortcuts: Set<String> = ["TAB", "SHIFT+TAB", "CMD+L", "CMD+F"]
+        let allowsFocusCompletion = action?.kind == .key &&
+            (action?.keys.flatMap(LiveOperation.normalizedChord).map { focusShortcuts.contains($0) } ?? false)
+        let blocked: [ActionFeedback.Evidence] = allowsFocusCompletion
+            ? [.unchanged, .background, .loading]
+            : [.unchanged, .focus, .focusReady, .background, .loading]
+        guard !blocked.contains(evidence) else { return false }
         return !(multiStep || refreshed || evidence == .output) || decision.evidence?.trimmed.isEmpty == false
     }
 
@@ -297,7 +303,7 @@ enum LiveClickReview {
         case .observe: return waited ? .fallback : .observe
         case .click: return loading || decision.proposedTap == nil ? .fallback : .click
         case .perform: return loading || decision.operation == nil ? .fallback : .perform
-        case .delegate, .steer, .cancel, .resume, .pause, .status: return .fallback
+        case .delegate, .steer, .cancel, .resume, .pause, .status, .ignore: return .fallback
         }
     }
 }

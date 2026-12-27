@@ -6,28 +6,82 @@ import Foundation
 enum LiveOperation {
     static let kinds: [Kind] = [.scroll, .drag, .key, .text, .search, .activate, .close]
 
-    static func tool() -> [String: Any] {
+    static let ch1BlockedKeyChords: Set<String> = [
+        "CMD+W", "CMD+SHIFT+W", "CMD+Q", "CMD+BACKSPACE",
+        "CMD+SHIFT+D", "CMD+SHIFT+RETURN", "CMD+RETURN", "CTRL+RETURN"
+    ]
+
+    private static let oneShotSafeNavOrEditKeys: Set<String> = [
+        "ESC", "TAB", "SHIFT+TAB", "UP", "DOWN", "LEFT", "RIGHT",
+        "HOME", "END", "PAGEUP", "PAGEDOWN", "SPACE",
+        "CMD+A", "CMD+C", "CMD+F", "CMD+L", "CMD+N", "CMD+T", "CMD+R",
+        "CMD+Z", "CMD+SHIFT+Z", "CMD+SHIFT+T", "CMD+SHIFT+R",
+        "CMD+[", "CMD+]", "CMD+=", "CMD+-", "CMD+0", "CMD+S"
+    ]
+
+    static func tool(allowedKinds: [Kind] = LiveOperation.kinds) -> [String: Any] {
+        let exposedKinds = allowedKinds.filter { kinds.contains($0) }
+        let exposedSet = Set(exposedKinds)
+        let hasScroll = exposedSet.contains(.scroll)
+        let hasDrag = exposedSet.contains(.drag)
+        let hasSearch = exposedSet.contains(.search)
         let coordinate: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
-        let fields: [String: Any] = [
+        var fields: [String: Any] = [
             "goal": ["type": "string", "description": "用户的完整目标和限制"],
-            "kind": ["type": "string", "enum": kinds.map(\.rawValue)],
-            "x": coordinate, "y": coordinate, "to_x": coordinate, "to_y": coordinate,
-            "dx": ["type": "integer", "minimum": -2400, "maximum": 2400],
-            "dy": ["type": "integer", "minimum": -2400, "maximum": 2400, "description": "滚轮像素。向上看前文用正值，向下看后文用负值"],
-            "duration_ms": ["type": "integer", "minimum": 60, "maximum": 5000],
-            "keys": ["type": "array", "items": ["type": "string"]],
-            "text": ["type": "string", "description": "输入原文或实际检索词、已知网址"],
-            "scope": ["type": "string", "enum": ModelSearchScope.allCases.map(\.rawValue)],
-            "site": ["type": "string", "description": "仅 page 可选，用户指明的站点"],
-            "app": ["type": "string", "description": "仅 activate 或 close 可选，已安装应用的名称或标识"],
-            "close_target": ["type": "string", "enum": CloseTarget.allCases.map(\.rawValue),
-                             "description": "仅 close 必填：tab=当前标签页，window=当前窗口（默认），app=明确要求彻底退出应用"]
+            "kind": ["type": "string", "enum": exposedKinds.map(\.rawValue)]
         ]
+        if hasScroll || hasDrag {
+            fields["x"] = coordinate
+            fields["y"] = coordinate
+        }
+        if hasScroll {
+            fields["dx"] = ["type": "integer", "minimum": -2400, "maximum": 2400]
+            fields["dy"] = ["type": "integer", "minimum": -2400, "maximum": 2400, "description": "滚轮像素。向上看前文用正值，向下看后文用负值"]
+        }
+        if hasDrag {
+            fields["to_x"] = coordinate
+            fields["to_y"] = coordinate
+            fields["duration_ms"] = ["type": "integer", "minimum": 60, "maximum": 5000]
+        }
+        if exposedSet.contains(.key) {
+            fields["keys"] = ["type": "array", "items": ["type": "string"]]
+        }
+        if exposedSet.contains(.text) || hasSearch {
+            fields["text"] = ["type": "string", "description": "输入原文或实际检索词、已知网址"]
+        }
+        if hasSearch {
+            fields["scope"] = ["type": "string", "enum": ModelSearchScope.allCases.map(\.rawValue)]
+            fields["site"] = ["type": "string", "description": "仅 page 可选，用户指明的站点"]
+        }
+        if exposedSet.contains(.activate) || exposedSet.contains(.close) {
+            fields["app"] = ["type": "string", "description": "仅 activate 或 close 可选，已安装应用的名称或标识"]
+        }
+        if exposedSet.contains(.close) {
+            fields["close_target"] = [
+                "type": "string", "enum": CloseTarget.allCases.map(\.rawValue),
+                "description": "仅 close 必填：tab=当前标签页，window=当前窗口（默认），app=明确要求彻底退出应用"
+            ]
+        }
+        var hints = [String]()
+        for kind in exposedKinds {
+            switch kind {
+            case .scroll: hints.append("scroll 给 x,y,dx,dy（向上 dy>0，向下 dy<0）")
+            case .drag: hints.append("drag 从 x,y 到 to_x,to_y")
+            case .key: hints.append("key 给 keys（禁止 CMD+W/Q）")
+            case .text: hints.append("text 给 text")
+            case .search: hints.append("search 给 scope 和 text")
+            case .activate: hints.append("activate 给 app")
+            case .close: hints.append("close 给 close_target（tab/window/app）及可选 app")
+            default: break
+            }
+        }
+        let header = (hasScroll || hasDrag) ? "根据当前画面提议一个动作。" : "根据当前画面提议一个无坐标动作。"
+        let detail = hints.isEmpty ? "" : hints.joined(separator: "；") + "。"
         let parameters: [String: Any] = ["type": "object", "properties": fields,
             "required": ["kind", "goal"], "additionalProperties": false]
         return [
             "type": "function", "name": LiveDecision.Kind.perform.rawValue,
-            "description": "根据当前画面提议一个动作。scroll 给 x,y,dx,dy（向上 dy>0，向下 dy<0）；drag 从 x,y 到 to_x,to_y；key 给 keys（禁止 CMD+W/Q）；text 给 text；search 给 scope 和 text；activate 给 app；close 给 close_target（tab/window/app）及可选 app。只填该动作字段。",
+            "description": "\(header)\(detail)只填该动作字段。",
             "parameters": parameters
         ]
     }
@@ -126,5 +180,105 @@ enum LiveOperation {
         if set == ["CMD", "W"] && norm.count == 2 { return .closeWindow }
         if set == ["CMD", "SHIFT", "W"] && norm.count == 3 { return .closeWindow }
         return nil
+    }
+
+    static func normalizedChord(_ keys: [String]) -> String? {
+        guard (1...3).contains(keys.count) else { return nil }
+        if keys.count == 1 && keys[0].contains("+") { return nil }
+        var normalized = keys.map { raw -> String in
+            let token = raw.trimmed.uppercased()
+            switch token {
+            case "COMMAND", "⌘": return "CMD"
+            case "ENTER", "↩": return "RETURN"
+            case "ESCAPE", "⎋": return "ESC"
+            case "OPTION", "⌥": return "ALT"
+            case "CONTROL", "⌃": return "CTRL"
+            case "⇧": return "SHIFT"
+            case "DELETE", "⌫": return "BACKSPACE"
+            case "FORWARDDELETE", "⌦": return "FORWARD_DELETE"
+            case "COMMA": return ","
+            case "PERIOD", "DOT": return "."
+            case "SLASH": return "/"
+            case "PLUS", "EQUAL", "EQUALS": return "="
+            case "MINUS", "HYPHEN": return "-"
+            case "LEFTBRACKET": return "["
+            case "RIGHTBRACKET": return "]"
+            case "SEMICOLON": return ";"
+            case "QUOTE", "APOSTROPHE": return "'"
+            case "BACKSLASH": return "\\"
+            case "BACKTICK", "GRAVE": return "`"
+            case "PAGE_UP": return "PAGEUP"
+            case "PAGE_DOWN": return "PAGEDOWN"
+            default: return token
+            }
+        }
+        guard !normalized.contains(where: \.isEmpty) else { return nil }
+        let modifiers: Set<String> = ["CMD", "CTRL", "ALT", "SHIFT"]
+        if normalized.count >= 2 {
+            let modSlice = normalized.dropLast()
+            guard modSlice.allSatisfy({ modifiers.contains($0) }),
+                  !modifiers.contains(normalized.last!) else { return nil }
+            let order: [String: Int] = ["CMD": 0, "CTRL": 1, "ALT": 2, "SHIFT": 3]
+            let sortedMods = modSlice.sorted { (order[$0] ?? 4) < (order[$1] ?? 4) }
+            guard Set(sortedMods).count == sortedMods.count else { return nil }
+            normalized = sortedMods + [normalized.last!]
+        } else if modifiers.contains(normalized[0]) {
+            return nil
+        }
+        return normalized.joined(separator: "+")
+    }
+
+    static func isKeyAllowedInKeyboardSafe(_ keys: [String]) -> Bool {
+        guard let chord = normalizedChord(keys) else { return false }
+        return !ch1BlockedKeyChords.contains(chord)
+    }
+
+    static func isSubmitReturnKey(_ keys: [String]) -> Bool {
+        normalizedChord(keys) == "RETURN"
+    }
+
+    private static let silentSafeKeys: Set<String> = ["CMD+C", "CMD+S"]
+
+    static func isSilentSafeKey(_ keys: [String]) -> Bool {
+        guard let chord = normalizedChord(keys) else { return false }
+        return silentSafeKeys.contains(chord)
+    }
+
+    static func utteranceExplicitlyRequestsReturn(_ raw: String) -> Bool {
+        let text = raw.trimmed.lowercased().replacingOccurrences(of: "’", with: "'")
+        guard !text.isEmpty else { return false }
+        let zhNegations = [
+            "别", "不要", "停", "不按", "不发", "不回", "不提",
+            "不用按", "不用发", "不用回", "不用提",
+            "不能", "不可", "不确定", "还没", "未", "暂不", "先不", "勿"
+        ]
+        guard !zhNegations.contains(where: { text.contains($0) }) else { return false }
+        let enNegations = ["don't", "dont", "not", "never", "no", "stop", "wait"]
+        guard !enNegations.contains(where: { containsASCIIWord(text, word: $0) }) else { return false }
+        let zhIntents = ["回车", "确认", "提交", "发送", "搜一下", "搜一搜"]
+        if zhIntents.contains(where: { text.contains($0) }) { return true }
+        return containsASCIIWord(text, word: "enter") || containsASCIIWord(text, word: "return")
+    }
+
+    static func isOneShotSafeNavigationOrEditKey(_ keys: [String]) -> Bool {
+        guard let chord = normalizedChord(keys) else { return false }
+        return oneShotSafeNavOrEditKeys.contains(chord)
+    }
+
+    private static func containsASCIIWord(_ text: String, word: String) -> Bool {
+        var searchStart = text.startIndex
+        while let range = text.range(of: word, range: searchStart..<text.endIndex) {
+            let beforeOK = range.lowerBound == text.startIndex ||
+                !isASCIIAlphaNum(text[text.index(before: range.lowerBound)])
+            let afterOK = range.upperBound == text.endIndex ||
+                !isASCIIAlphaNum(text[range.upperBound])
+            if beforeOK && afterOK { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func isASCIIAlphaNum(_ ch: Character) -> Bool {
+        ch.isASCII && (ch.isLetter || ch.isNumber)
     }
 }

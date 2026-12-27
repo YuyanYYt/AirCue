@@ -10,6 +10,7 @@ struct ModelProfile: Codable, Equatable, Sendable, Identifiable {
     let bailianSpeechEndpoint: String
     let useWebRTCSpeechChannel: Bool
     let allowWebRTCScreen: Bool?
+    let realtimeVoiceTransport: RealtimeVoiceTransport
     let speechModel: String
     let customSpeechProtocol: CustomSpeechProtocol
     let customSpeechEndpoint: String
@@ -32,6 +33,7 @@ struct ModelProfile: Codable, Equatable, Sendable, Identifiable {
         bailianSpeechEndpoint = p.bailianSpeechEndpoint
         useWebRTCSpeechChannel = p.useWebRTCSpeechChannel
         allowWebRTCScreen = p.usesWebRTCVoiceSession ? p.allowWebRTCScreen : nil
+        realtimeVoiceTransport = p.realtimeVoiceTransport
         speechModel = p.speechModel
         customSpeechProtocol = p.customSpeechProtocol
         customSpeechEndpoint = p.customSpeechEndpoint
@@ -63,7 +65,31 @@ struct ModelProfile: Codable, Equatable, Sendable, Identifiable {
         p.directorModel = directorModel
         p.directorThinking = directorThinking
         p.speakWhileExecuting = speakWhileExecuting
+        p.realtimeVoiceTransport = realtimeVoiceTransport
         p.allowWebRTCScreen = p.usesWebRTCVoiceSession ? allowWebRTCScreen : nil
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        providers = try c.decode([ProviderPreset].self, forKey: .providers)
+        activeProviderID = try c.decode(String.self, forKey: .activeProviderID)
+        recognition = try c.decode(SpeechSource.self, forKey: .recognition)
+        bailianSpeechEndpoint = try c.decode(String.self, forKey: .bailianSpeechEndpoint)
+        useWebRTCSpeechChannel = try c.decode(Bool.self, forKey: .useWebRTCSpeechChannel)
+        allowWebRTCScreen = try c.decodeIfPresent(Bool.self, forKey: .allowWebRTCScreen)
+        realtimeVoiceTransport = try c.decodeIfPresent(RealtimeVoiceTransport.self, forKey: .realtimeVoiceTransport) ?? .auto
+        speechModel = try c.decode(String.self, forKey: .speechModel)
+        customSpeechProtocol = try c.decode(CustomSpeechProtocol.self, forKey: .customSpeechProtocol)
+        customSpeechEndpoint = try c.decode(String.self, forKey: .customSpeechEndpoint)
+        customSpeechModel = try c.decode(String.self, forKey: .customSpeechModel)
+        customSpeechRealtimeURL = try c.decode(String.self, forKey: .customSpeechRealtimeURL)
+        customTranscriptionModel = try c.decode(String.self, forKey: .customTranscriptionModel)
+        dualBrainEnabled = try c.decode(Bool.self, forKey: .dualBrainEnabled)
+        directorProviderID = try c.decodeIfPresent(String.self, forKey: .directorProviderID)
+        directorModel = try c.decode(String.self, forKey: .directorModel)
+        directorThinking = try c.decode(ThinkingMode.self, forKey: .directorThinking)
+        speakWhileExecuting = try c.decode(Bool.self, forKey: .speakWhileExecuting)
     }
 }
 
@@ -147,6 +173,7 @@ extension Preferences {
             next.allowWebRTCScreen = usesWebRTCVoiceSession ? false : nil
         } else {
             ModelProfile(Preferences()).apply(to: &next)
+            next.realtimeVoiceTransport = .auto
         }
         let base = copy ? String(profileTitle.prefix(32)) + " 副本" : "新方案"
         var name = base

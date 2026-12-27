@@ -11,6 +11,7 @@ struct ModelConfigView: View {
 
     private var form: Preferences { viewModel.form }
     private var rtc: Bool { form.usesWebRTCVoiceSession }
+    private var usesRealtimeWS: Bool { rtc && form.realtimeVoiceTransport == .realtimeWS }
     private var blocked: Bool { state.busy || state.listening || state.testing }
     private var webRTCStatus: String? {
         guard rtc, let status = state.webRTCStatusText else { return nil }
@@ -183,7 +184,7 @@ struct ModelConfigView: View {
         }
         Card(0, padding: 0) {
             detailRow(.speech, icon: "waveform", title: rtc ? "实时模型" : "语音识别",
-                      value: form.speechTitle, badge: form.speechRoute.title)
+                      value: form.speechTitle, badge: usesRealtimeWS ? "Realtime WS" : form.speechRoute.title)
             Divider().padding(.leading, 48)
             detailRow(.brain, icon: "viewfinder", title: "视觉模型",
                       value: form.visionTitle, badge: visionBadge)
@@ -262,7 +263,12 @@ struct ModelConfigView: View {
         if rtc {
             Card(9, padding: 12) {
                 HStack {
-                    SectionTitleBadge(icon: "waveform", title: viewModel.linked ? "WebRTC · 共用实时模型" : "WebRTC · 独立语音")
+                    SectionTitleBadge(
+                        icon: "waveform",
+                        title: usesRealtimeWS
+                            ? (viewModel.linked ? "Realtime WS · 共用实时模型" : "Realtime WS · 独立语音")
+                            : (viewModel.linked ? "WebRTC · 共用实时模型" : "WebRTC · 独立语音")
+                    )
                     Spacer(minLength: 1)
                     let saved = form.providers.filter { $0.apiProtocol == .webrtc }
                     if saved.count > (viewModel.linked ? 1 : 0) {
@@ -284,6 +290,22 @@ struct ModelConfigView: View {
                 hint(sharingHint)
                 if let webRTCStatus { hint(webRTCStatus) }
                 Divider()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("全双工传输方式")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.quiet)
+                    Picker("全双工传输方式", selection: $viewModel.form.realtimeVoiceTransport) {
+                        Text("自动（WebRTC 优先）").tag(RealtimeVoiceTransport.auto)
+                        Text("WebRTC").tag(RealtimeVoiceTransport.webrtc)
+                        Text("Realtime WS（百炼全双工）").tag(RealtimeVoiceTransport.realtimeWS)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .accessibilityLabel("全双工传输方式")
+                    hint("若 WebRTC 出现静默卡顿可切 Realtime WS")
+                }
+                Divider()
                 if viewModel.linked {
                     serviceFields(.primary)
                     if Vault.hasDedicatedSpeechKey(form.activeEndpoint) || !viewModel.speechKeyInput.isEmpty {
@@ -292,7 +314,9 @@ struct ModelConfigView: View {
                 } else {
                     serviceFields(.speech)
                 }
-                hint("需要支持 SDP 协商和实时转写事件。信令地址留空时自动推导。")
+                hint(usesRealtimeWS
+                     ? "通过百炼 Realtime WebSocket 直连全双工语音与事件画面；地址留空时自动推导。"
+                     : "需要支持 SDP 协商和实时转写事件。信令地址留空时自动推导。")
             }
             Button("选择视觉模型与连接方式", systemImage: "viewfinder") { viewModel.channelTab = .brain }
                 .buttonStyle(Soft(emphasis: true))
@@ -444,7 +468,7 @@ struct ModelConfigView: View {
             set: { viewModel.editAddress($0, for: slot) }
         )
         let live = speech ? form.speechRoute != .http : slot == .primary && form.apiProtocol.isRealtimeProtocol
-        let sdp = rtc && (speech || viewModel.linked)
+        let sdp = rtc && !usesRealtimeWS && (speech || viewModel.linked)
         let model = speech ? $viewModel.form.customSpeechModel : (
             slot == .grounding ? $viewModel.form.activeProvider.fallbackModel : providerText(.primary, \.model))
         labeledField("服务地址") {
