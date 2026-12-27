@@ -28,6 +28,7 @@ struct ActionBatch: Sendable {
     private let bundle: String
     private let pid: pid_t
     private let windowID: CGWindowID
+    private let windowTitle: String
     private let windowBounds: CGRect
     private let controls: [AXItem]
     private let startGateGeneration: UInt64?
@@ -47,6 +48,7 @@ struct ActionBatch: Sendable {
         self.bundle = frame.bundle
         self.pid = frame.pid
         self.windowID = frame.windowID
+        self.windowTitle = frame.ax.windowTitle
         self.windowBounds = frame.effectiveWindowBounds
         self.controls = frame.ax.items
         self.startGateGeneration = gateGeneration
@@ -132,6 +134,7 @@ struct ActionBatch: Sendable {
         guard frame.bundle == bundle,
               frame.pid == pid,
               frame.windowID == windowID,
+              frame.ax.windowTitle == windowTitle,
               frame.effectiveWindowBounds.close(to: windowBounds, tolerance: 2) else {
             invalidate()
             return nil

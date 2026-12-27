@@ -371,6 +371,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
     private var sessionCreatedWaiters = [CheckedContinuation<Bool, Never>]()
     private var sessionUpdateWaiter: CheckedContinuation<Void, Error>?
     private var closed = false
+    private var _lastInboundEventAt: Date?
     private(set) var sessionID: String = ""
     private(set) var lastOfferSDP: String = ""
     private(set) var lastAnswerSDP: String = ""
@@ -381,6 +382,21 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
     var onVideoTransmissionChanged: (@MainActor (Bool) -> Void)? {
         get { capturer.onVideoTransmissionChanged }
         set { capturer.onVideoTransmissionChanged = newValue }
+    }
+
+    var lastInboundEventAt: Date? {
+        lock.withLock { _lastInboundEventAt }
+    }
+
+    func isInboundStalled(maxIdleSeconds: TimeInterval = 45, now: Date = Date()) -> Bool {
+        lock.withLock {
+            guard !closed, let last = _lastInboundEventAt else { return false }
+            return now.timeIntervalSince(last) >= maxIdleSeconds
+        }
+    }
+
+    func recordInboundEventForTesting(at date: Date = Date()) {
+        lock.withLock { _lastInboundEventAt = date }
     }
 
     var isHealthy: Bool {
@@ -538,6 +554,9 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         let opened = await waitForDataChannelOpen(timeoutMs: 8000)
         guard opened else {
             throw DiveError("Timed out waiting for WebRTC data channel open.")
+        }
+        lock.withLock {
+            if _lastInboundEventAt == nil { _lastInboundEventAt = Date() }
         }
     }
 
@@ -750,7 +769,10 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
 
     private func finishDCOpenWaiters(_ opened: Bool) {
         let waiters = lock.withLock { () -> [CheckedContinuation<Bool, Never>] in
-            if opened { dcOpen = true }
+            if opened {
+                dcOpen = true
+                if _lastInboundEventAt == nil { _lastInboundEventAt = Date() }
+            }
             let w = dcOpenWaiters
             dcOpenWaiters.removeAll()
             return w
@@ -809,6 +831,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
 
     func dataChannel(_ dataChannel: LKRTCDataChannel, didReceiveMessageWith buffer: LKRTCDataBuffer) {
         guard let obj = try? JSONSerialization.jsonObject(with: buffer.data) as? [String: Any] else { return }
+        lock.withLock { _lastInboundEventAt = Date() }
         let type = obj["type"] as? String ?? ""
         if type == "session.created" {
             if let sess = obj["session"] as? [String: Any] {

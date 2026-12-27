@@ -50,6 +50,7 @@ actor Stub:ActionPlanner {
             try await LiveSceneTests.run()
             try await LiveModelRoutingTests.run()
             try await LiveLongHorizonTests.run()
+            try await LiveWave1Tests.run()
             try WebScopeTests.run()
             return
         }
@@ -716,6 +717,7 @@ actor Stub:ActionPlanner {
         try await testRealtimeSocketFramingAndReconnect()
         try await LivePointerRouteTests.run()
         try await LiveLongHorizonTests.run()
+        try await LiveWave1Tests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")

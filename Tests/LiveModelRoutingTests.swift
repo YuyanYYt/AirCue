@@ -94,6 +94,7 @@ import Foundation
         try check(!LiveModelRouting.hasDedicatedGroundingVL(noGrounding),
                   "realtime-only profile has no dedicated grounding VL")
         var slowDirectorOnly = profile
+        slowDirectorOnly.dualBrainEnabled = true
         slowDirectorOnly.providers[1].thinking = .high
         slowDirectorOnly.providers[1].fallbackModel = ""
         slowDirectorOnly.directorProviderID = "detail"

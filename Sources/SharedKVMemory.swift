@@ -232,7 +232,10 @@ final class SharedVisionKVSession: @unchecked Sendable {
     }
 
     /// Commits a completed `(user, assistant)` exchange onto the append-only tail, applying block
-    /// hysteresis compaction only when image/turn thresholds are exceeded.
+    /// hysteresis compaction only when turn thresholds are exceeded.
+    /// Defaults to Option A (`commitImages == false`): committed past turns stay pure immutable text
+    /// deltas so server-side KV-cache prefixes stay 100% intact across 18 turns while live images are
+    /// sent strictly on the ephemeral tail probe.
     /// Atomically drops stale commits when `expectedGeneration != nil && expectedGeneration != generation`.
     @discardableResult
     func commitTurn(
@@ -241,7 +244,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         previousImage: Data?,
         assistantReply: String,
         stepTag: String = "",
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        commitImages: Bool = false
     ) -> Bool {
         lock.withLock {
             if let expectedGeneration, expectedGeneration != generation {
@@ -252,11 +256,14 @@ final class SharedVisionKVSession: @unchecked Sendable {
             }
             let now = Date()
             let cleanReply = Self.stripThinkingBlocks(assistantReply)
+            let committedImageURL = commitImages
+                ? image.map { "data:image/jpeg;base64," + $0.base64EncodedString() }
+                : nil
             turns.append(Turn(
                 role: .user,
                 text: userText,
-                imageDataURL: image.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
-                previousImageDataURL: previousImage.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+                imageDataURL: committedImageURL,
+                previousImageDataURL: nil,
                 stepTag: stepTag,
                 timestamp: now
             ))
@@ -492,36 +499,105 @@ enum PointerMarkerAnnotation {
     }
 }
 
-// MARK: - Fast-Burst Repeating Cycle Detector (MiniSkydive `_detect_cycle`)
+// MARK: - Fast-Burst Repeating Cycle Detector (Progress- & Reversion-Aware)
 
-/// Detects 1-step, 2-step, or 3-step repeating action loops during fast bursts so the session
-/// can immediately inject a cycle-breaking reflection hint or trigger same-model low-thinking review.
+/// Detects 1-step, 2-step, or 3-step stuck repeating action loops during fast bursts while
+/// exempting legitimate productive repeats (e.g. Calculator digit clicks `"1" -> "11"`, steppers,
+/// or scrolling where `ActionFeedback` confirms real state progress).
 struct FastBurstCycleDetector: Sendable {
-    private var signatures: [String] = []
+    private struct Entry: Sendable {
+        let sig: String
+        let progressed: Bool
+        let windowKey: String
+        let axDigest: Int
+    }
+
+    private var entries: [Entry] = []
     private let maxHistory = 8
+    static let productivePeriod1Ceiling = 5
 
     mutating func reset() {
-        signatures.removeAll()
+        entries.removeAll()
+    }
+
+    /// Computes a timer-filtered structural digest of an `AXContext` so 1-Hz clocks/playback timers
+    /// never mask real state-reversion oscillations (e.g. open dialog -> close dialog).
+    static func axDigest(of ax: AXContext) -> Int {
+        var hasher = Hasher()
+        hasher.combine(ax.windowTitle)
+        hasher.combine(ax.focusedRole)
+        for item in ax.items.prefix(48) {
+            let clean = item.label.trimmed
+            guard !clean.isEmpty, !AXReadout.looksLikeTimer(clean) else { continue }
+            hasher.combine(item.role)
+            hasher.combine(clean)
+        }
+        return hasher.finalize()
+    }
+
+    static func windowKey(of frame: Observation) -> String {
+        let fx = frame.ax.focusedFrame.map { "\(Int($0.origin.x.rounded()))x\(Int($0.origin.y.rounded()))" } ?? "-"
+        return "\(frame.pid)|\(frame.windowID)|\(frame.ax.windowTitle)|\(frame.ax.focusedRole)|\(fx)"
     }
 
     /// Records a dispatched action signature and returns the detected repeating cycle length (`1`, `2`, or `3`), or `0`.
-    mutating func record(_ action: Action) -> Int {
+    /// Default `progressed = false` preserves strict 2-repeat detection when callers omit feedback context.
+    mutating func record(
+        _ action: Action,
+        progressed: Bool = false,
+        windowKey: String = "",
+        axDigest: Int = 0
+    ) -> Int {
         guard action.effect else { return 0 }
         let sig = Self.signature(of: action)
-        signatures.append(sig)
-        if signatures.count > maxHistory {
-            signatures.removeFirst(signatures.count - maxHistory)
+        entries.append(Entry(sig: sig, progressed: progressed, windowKey: windowKey, axDigest: axDigest))
+        if entries.count > maxHistory {
+            entries.removeFirst(entries.count - maxHistory)
         }
         return detectCycleLength()
     }
 
     func detectCycleLength() -> Int {
-        let n = signatures.count
-        for period in 1...3 {
+        let n = entries.count
+        guard n >= 2 else { return 0 }
+
+        // Period 1: repeated identical action.
+        if entries[n - 1].sig == entries[n - 2].sig {
+            // Rule 1A: 2 consecutive non-progressing repeats -> immediate cycle.
+            if !entries[n - 1].progressed && !entries[n - 2].progressed {
+                return 1
+            }
+            // Rule 1B: 3 consecutive identical actions that strictly revert UI state after an intermediate state change (e.g. toggle Play/Pause/Play).
+            if n >= 3,
+               entries[n - 1].sig == entries[n - 3].sig,
+               !entries[n - 1].windowKey.isEmpty,
+               entries[n - 1].windowKey == entries[n - 3].windowKey,
+               entries[n - 1].axDigest == entries[n - 3].axDigest,
+               (entries[n - 1].windowKey != entries[n - 2].windowKey || entries[n - 1].axDigest != entries[n - 2].axDigest) {
+                return 1
+            }
+            // Rule 1C: runaway ceiling (allows up to 4 productive repeats like "10000" or 4 scrolls).
+            var sameRun = 1
+            for idx in stride(from: n - 2, through: 0, by: -1) {
+                if entries[idx].sig == entries[n - 1].sig { sameRun += 1 } else { break }
+            }
+            if sameRun >= Self.productivePeriod1Ceiling {
+                return 1
+            }
+        }
+
+        // Period 2..3: alternating oscillations (e.g. open->close->open->close or click->TAB->click->TAB).
+        for period in 2...3 {
             guard n >= period * 2 else { continue }
-            let recent = signatures[(n - period)..<n]
-            let prior = signatures[(n - period * 2)..<(n - period)]
-            if recent.elementsEqual(prior) {
+            let recent = entries[(n - period)..<n].map(\.sig)
+            let prior = entries[(n - period * 2)..<(n - period)].map(\.sig)
+            guard recent == prior, Set(recent).count > 1 else { continue }
+            // Exempt only when BOTH recent & prior period ends progressed AND real AX state advanced (no reversion).
+            let hasStateContext = !entries[n - 1].windowKey.isEmpty && !entries[n - 1 - period].windowKey.isEmpty
+            let reverted = hasStateContext &&
+                entries[n - 1].windowKey == entries[n - 1 - period].windowKey &&
+                entries[n - 1].axDigest == entries[n - 1 - period].axDigest
+            if !entries[n - 1].progressed || !entries[n - 1 - period].progressed || reverted || !hasStateContext {
                 return period
             }
         }
@@ -534,6 +610,11 @@ struct FastBurstCycleDetector: Sendable {
             // Bucket coordinates to 20-unit bins (2% of screen) so tiny 5-unit jitter still catches loops.
             let bx = (Int(action.x ?? 0) / 20) * 20
             let by = (Int(action.y ?? 0) / 20) * 20
+            if action.kind == .click {
+                let btn = (action.button ?? "left").lowercased()
+                let cnt = max(1, action.count ?? 1)
+                return "click:\(btn):\(cnt)@\(bx),\(by)"
+            }
             let dy = action.kind == .scroll ? ":\((action.dy ?? 0) >= 0 ? "up" : "dn")" : ""
             return "\(action.kind.rawValue)@\(bx),\(by)\(dy)"
         case .clickElement:

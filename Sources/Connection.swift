@@ -104,6 +104,9 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
             }
         }
     }
+    enum CoordinateSpace: String, Codable, CaseIterable, Sendable {
+        case norm1000, imagePixels
+    }
     var supportsToolCalls: Bool = true
     var forcedToolChoiceSupported: Bool = true
     var supportsThinking: Bool = true
@@ -111,6 +114,9 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
     var supportsVision: Bool = true
     var supportsTextActionDSL: Bool = true
     var audioOutputSupported: Bool = true
+    var fixedTemperature: Double? = nil
+    var supportsThinkingDisable: Bool = true
+    var coordinateSpace: CoordinateSpace = .norm1000
 
     init(
         supportsToolCalls: Bool = true,
@@ -119,7 +125,10 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
         thinkingParameterStyle: ThinkingStyle = .reasoningEffort,
         supportsVision: Bool = true,
         supportsTextActionDSL: Bool = true,
-        audioOutputSupported: Bool = true
+        audioOutputSupported: Bool = true,
+        fixedTemperature: Double? = nil,
+        supportsThinkingDisable: Bool = true,
+        coordinateSpace: CoordinateSpace = .norm1000
     ) {
         self.supportsToolCalls = supportsToolCalls
         self.forcedToolChoiceSupported = forcedToolChoiceSupported
@@ -128,6 +137,9 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
         self.supportsVision = supportsVision
         self.supportsTextActionDSL = supportsTextActionDSL
         self.audioOutputSupported = audioOutputSupported
+        self.fixedTemperature = fixedTemperature
+        self.supportsThinkingDisable = supportsThinkingDisable
+        self.coordinateSpace = coordinateSpace
     }
 
     init(from decoder: Decoder) throws {
@@ -140,6 +152,9 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
         supportsVision = try c.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? d.supportsVision
         supportsTextActionDSL = try c.decodeIfPresent(Bool.self, forKey: .supportsTextActionDSL) ?? d.supportsTextActionDSL
         audioOutputSupported = try c.decodeIfPresent(Bool.self, forKey: .audioOutputSupported) ?? d.audioOutputSupported
+        fixedTemperature = try c.decodeIfPresent(Double.self, forKey: .fixedTemperature) ?? d.fixedTemperature
+        supportsThinkingDisable = try c.decodeIfPresent(Bool.self, forKey: .supportsThinkingDisable) ?? d.supportsThinkingDisable
+        coordinateSpace = try c.decodeIfPresent(CoordinateSpace.self, forKey: .coordinateSpace) ?? d.coordinateSpace
     }
 
     static func inferredThinkingStyle(baseURL: String, model: String = "", id: String = "") -> ThinkingStyle {
@@ -155,18 +170,33 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
         return .reasoningEffort
     }
 
+    static func inferredFixedTemperature(model: String) -> Double? {
+        let m = model.trimmed.lowercased()
+        return m.contains("kimi-k3") ? 0.6 : nil
+    }
+
+    static func inferredSupportsThinkingDisable(model: String) -> Bool {
+        let m = model.trimmed.lowercased()
+        return !m.contains("minimax-m4")
+    }
+
+    static func inferredCoordinateSpace(model: String) -> CoordinateSpace {
+        _ = model
+        return .norm1000
+    }
+
+    mutating func applyInferredDefaults(baseURL: String, model: String, id: String = "") {
+        thinkingParameterStyle = Self.inferredThinkingStyle(baseURL: baseURL, model: model, id: id)
+        fixedTemperature = Self.inferredFixedTemperature(model: model)
+        supportsThinkingDisable = Self.inferredSupportsThinkingDisable(model: model)
+        coordinateSpace = Self.inferredCoordinateSpace(model: model)
+    }
+
     static func defaults(for proto: APIProtocol, id: String = "", baseURL: String = "", model: String = "") -> ProviderCapabilities {
         _ = proto
-        let style = inferredThinkingStyle(baseURL: baseURL, model: model, id: id)
-        return ProviderCapabilities(
-            supportsToolCalls: true,
-            forcedToolChoiceSupported: true,
-            supportsThinking: true,
-            thinkingParameterStyle: style,
-            supportsVision: true,
-            supportsTextActionDSL: true,
-            audioOutputSupported: true
-        )
+        var caps = ProviderCapabilities()
+        caps.applyInferredDefaults(baseURL: baseURL, model: model, id: id)
+        return caps
     }
 }
 
@@ -452,7 +482,7 @@ struct Preferences: Codable, Equatable, Sendable {
     var customSpeechRealtimeURL: String = ""
     var customTranscriptionModel: String = ""
     /// Universal System 2 (Director Slow Brain) + System 1 (Full-Duplex Fast Operator) task coordination.
-    var dualBrainEnabled: Bool = true
+    var dualBrainEnabled: Bool = false
     var directorProviderID: String? = nil
     var directorModel: String = ""
     var directorThinking: ThinkingMode = .high
@@ -568,6 +598,13 @@ struct Preferences: Codable, Equatable, Sendable {
         return activeGroundingProvider?.model.trimmed ?? ""
     }
 
+    static func prefersChatCompletions(_ baseURL: String) -> Bool {
+        let lowerURL = baseURL.lowercased()
+        return lowerURL.contains("aliyuncs.com") || lowerURL.contains("volces.com") ||
+            lowerURL.contains("openrouter.ai") || lowerURL.contains("compatible-mode") ||
+            Endpoint.isLocal(baseURL)
+    }
+
     func groundingPreferences(overrideModel: String, thinking: ThinkingMode? = nil) -> Preferences {
         let cleanOverride = overrideModel.trimmed
         if let target = activeGroundingProvider {
@@ -581,15 +618,13 @@ struct Preferences: Codable, Equatable, Sendable {
                 if !preset.apiProtocol.isRealtimeProtocol { preset.apiProtocol = .webrtc }
                 preset.useToolCalls = true
             } else if preset.apiProtocol.isRealtimeProtocol {
-                let lowerURL = preset.baseURL.lowercased()
-                let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
-                    lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
-                preset.apiProtocol = prefersChat ? .chat : .responses
+                preset.apiProtocol = Self.prefersChatCompletions(preset.baseURL) ? .chat : .responses
                 preset.useToolCalls = true
             } else {
                 // Respect user's explicit Tool vs JSON choice on the grounding provider!
             }
             if let thinking { preset.thinking = thinking }
+            preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: preset.model, id: preset.id)
             copy.activeProvider = preset
             return copy
         }
@@ -604,12 +639,10 @@ struct Preferences: Codable, Equatable, Sendable {
             if !preset.apiProtocol.isRealtimeProtocol { preset.apiProtocol = .webrtc }
             preset.useToolCalls = true
         } else if preset.apiProtocol.isRealtimeProtocol {
-            let lowerURL = preset.baseURL.lowercased()
-            let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
-                lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
-            preset.apiProtocol = prefersChat ? .chat : .responses
+            preset.apiProtocol = Self.prefersChatCompletions(preset.baseURL) ? .chat : .responses
         }
         if let thinking { preset.thinking = thinking }
+        preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: preset.model, id: preset.id)
         copy.activeProvider = preset
         return copy
     }
@@ -633,15 +666,10 @@ struct Preferences: Codable, Equatable, Sendable {
             var preset = target
             preset.model = chosenModel
             if preset.apiProtocol.isRealtimeProtocol {
-                let lowerURL = preset.baseURL.lowercased()
-                let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
-                    lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
-                preset.apiProtocol = prefersChat ? .chat : .responses
+                preset.apiProtocol = Self.prefersChatCompletions(preset.baseURL) ? .chat : .responses
             }
             preset.thinking = directorThinking
-            preset.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
-                baseURL: preset.baseURL, model: chosenModel, id: preset.id
-            )
+            preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: chosenModel, id: preset.id)
             copy.activeProvider = preset
             return copy
         }
@@ -662,15 +690,10 @@ struct Preferences: Codable, Equatable, Sendable {
             var preset = basePreset
             preset.model = m
             if preset.apiProtocol.isRealtimeProtocol {
-                let lowerURL = preset.baseURL.lowercased()
-                let prefersChat = lowerURL.contains("aliyuncs.com") || lowerURL.contains("openrouter.ai") ||
-                    lowerURL.contains("compatible-mode") || Endpoint.isLocal(preset.baseURL)
-                preset.apiProtocol = prefersChat ? .chat : .responses
+                preset.apiProtocol = Self.prefersChatCompletions(preset.baseURL) ? .chat : .responses
             }
             preset.thinking = directorThinking
-            preset.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
-                baseURL: preset.baseURL, model: m, id: preset.id
-            )
+            preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: m, id: preset.id)
             copy.activeProvider = preset
             return copy
         }
@@ -1264,6 +1287,32 @@ enum ModelCapabilityFilter: String, CaseIterable, Identifiable, Sendable {
 
 /// Live OpenAI-compatible GET /models fetcher with multimodal classification.
 enum ModelCatalogClient {
+    enum CatalogError: LocalizedError, Equatable, Sendable {
+        case authRejected(status: Int, volcesPlan: Bool)
+
+        var errorDescription: String? {
+            switch self {
+            case .authRejected(let status, true):
+                return "该 Volces Plan 接口不支持 /models 列表鉴权（\(status)），可直接选择下方常用模型或手动填写模型 ID。"
+            case .authRejected(let status, false):
+                return "鉴权失败（\(status)），请检查 API 密钥。"
+            }
+        }
+    }
+
+    static func isVolcesPlanURL(_ rawURL: String) -> Bool {
+        let l = rawURL.trimmed.lowercased()
+        return l.contains("volces.com") && l.contains("/plan")
+    }
+
+    static let volcesPlanQuickPickModels: [DiscoveredModel] = [
+        "doubao-seed-2.1-lite",
+        "doubao-seed-2.0-pro",
+        "doubao-seed-2.0-lite",
+        "kimi-k2.5",
+        "glm-4.7"
+    ].map { DiscoveredModel(id: $0, capability: DiscoveredModel.classify($0)) }
+
     static func fetch(baseURL: String, token: String) async throws -> [DiscoveredModel] {
         try await fetch(baseURL: baseURL, key: token)
     }
@@ -1291,7 +1340,8 @@ enum ModelCatalogClient {
         guard let http = response as? HTTPURLResponse else { throw DiveError("模型列表接口无有效响应。") }
         switch http.statusCode {
         case 200..<300: break
-        case 401, 403: throw DiveError("鉴权失败（\(http.statusCode)），请检查 API 密钥。")
+        case 401, 403:
+            throw CatalogError.authRejected(status: http.statusCode, volcesPlan: isVolcesPlanURL(baseURL))
         case 404: throw DiveError("该接口未提供 /models 列表（404），请手动填写模型名。")
         default: throw DiveError("获取模型列表失败（HTTP \(http.statusCode)）。")
         }
@@ -2735,11 +2785,142 @@ extension ActionPlanner {
     func pushAmbientFrame(_ image: CGImage) async {}
 }
 
+struct RateLimitError: LocalizedError, Equatable, Sendable {
+    let endpoint: String
+    let retryAfterSeconds: TimeInterval?
+
+    init(endpoint: String, retryAfterSeconds: TimeInterval? = nil) {
+        self.endpoint = endpoint
+        self.retryAfterSeconds = retryAfterSeconds
+    }
+
+    var errorDescription: String? {
+        "服务限流或额度不足，请稍后重试。"
+    }
+}
+
+enum RequestPriority: Sendable {
+    case foreground
+    case background
+}
+
+private actor RequestBudgetGate {
+    private static func key(_ ep: String) -> String {
+        (try? Endpoint.normalize(ep)) ?? ep.trimmed.lowercased()
+    }
+
+    private var foregroundByEndpoint: [String: Int] = [:]
+    private var totalForeground: Int = 0
+    private var lastForegroundEnded: [String: ContinuousClock.Instant] = [:]
+    private var lastAnyForegroundEnded: ContinuousClock.Instant?
+    private var rateLimitedUntil: [String: ContinuousClock.Instant] = [:]
+    private var backgroundCancels: [UUID: (endpoint: String, globalQuiet: Bool, cancel: @Sendable () -> Void)] = [:]
+
+    private let quietWindow: Duration = .milliseconds(1500)
+    private let rateLimitCooldown: Duration = .seconds(120)
+
+    func beginForeground(endpoint: String) {
+        let ep = Self.key(endpoint)
+        totalForeground += 1
+        foregroundByEndpoint[ep, default: 0] += 1
+        for entry in backgroundCancels.values where entry.endpoint == ep || entry.globalQuiet {
+            entry.cancel()
+        }
+    }
+
+    func endForeground(endpoint: String) {
+        let ep = Self.key(endpoint)
+        totalForeground = max(0, totalForeground - 1)
+        let remaining = max(0, (foregroundByEndpoint[ep] ?? 0) - 1)
+        if remaining == 0 {
+            foregroundByEndpoint.removeValue(forKey: ep)
+        } else {
+            foregroundByEndpoint[ep] = remaining
+        }
+        let now = ContinuousClock.now
+        lastForegroundEnded[ep] = now
+        lastAnyForegroundEnded = now
+    }
+
+    func recordRateLimit(endpoint: String) {
+        let ep = Self.key(endpoint)
+        rateLimitedUntil[ep] = ContinuousClock.now + rateLimitCooldown
+        for entry in backgroundCancels.values where entry.endpoint == ep {
+            entry.cancel()
+        }
+    }
+
+    private func quietRemaining(for ep: String, globalQuiet: Bool) -> Duration {
+        let now = ContinuousClock.now
+        var remaining: Duration = .zero
+        if let ended = lastForegroundEnded[ep] {
+            let elapsed = now - ended
+            if elapsed < quietWindow {
+                remaining = max(remaining, quietWindow - elapsed)
+            }
+        }
+        if globalQuiet, let anyEnded = lastAnyForegroundEnded {
+            let elapsed = now - anyEnded
+            if elapsed < quietWindow {
+                remaining = max(remaining, quietWindow - elapsed)
+            }
+        }
+        return remaining
+    }
+
+    func runBackground<T: Sendable>(
+        endpoint: String,
+        globalQuiet: Bool,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let ep = Self.key(endpoint)
+        try Task.checkCancellation()
+        if let until = rateLimitedUntil[ep], until > .now {
+            throw RateLimitError(endpoint: endpoint)
+        }
+        if foregroundByEndpoint[ep, default: 0] > 0 || (globalQuiet && totalForeground > 0) {
+            throw CancellationError()
+        }
+        let waitDuration = quietRemaining(for: ep, globalQuiet: globalQuiet)
+        if waitDuration > .zero {
+            let sleepToken = UUID()
+            let sleeper = Task { try await Task.sleep(for: min(waitDuration, quietWindow)) }
+            backgroundCancels[sleepToken] = (ep, globalQuiet, { sleeper.cancel() })
+            defer { backgroundCancels.removeValue(forKey: sleepToken) }
+            try await withTaskCancellationHandler {
+                try await sleeper.value
+            } onCancel: {
+                sleeper.cancel()
+            }
+            try Task.checkCancellation()
+            if let until = rateLimitedUntil[ep], until > .now {
+                throw RateLimitError(endpoint: endpoint)
+            }
+            if foregroundByEndpoint[ep, default: 0] > 0 || (globalQuiet && totalForeground > 0) {
+                throw CancellationError()
+            }
+        }
+        let token = UUID()
+        let inner = Task { try await operation() }
+        backgroundCancels[token] = (ep, globalQuiet, { inner.cancel() })
+        defer { backgroundCancels.removeValue(forKey: token) }
+        return try await withTaskCancellationHandler {
+            try await inner.value
+        } onCancel: {
+            inner.cancel()
+        }
+    }
+}
+
 final class ModelClient: ActionPlanner, @unchecked Sendable {
     private let session: URLSession
     private let realtime = RealtimeVideoPlanner()
+    private let budgetGate = RequestBudgetGate()
     private let warmLock = NSLock()
     private var lastHTTPWarm: [String: ContinuousClock.Instant] = [:]
+    private var blockedHTTPWarmUntil: [String: ContinuousClock.Instant] = [:]
+    private var idleKeepAliveEnabled = true
+    private var pendingKeepAliveTask: Task<Void, Never>?
 
     var onVideoTransmissionChanged: (@MainActor (Bool) -> Void)? {
         get { realtime.onVideoTransmissionChanged }
@@ -3136,8 +3317,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "model": preset.model,
                 "messages": messagesOrInput,
                 "stream": true,
-                "temperature": 0.0,
-                "max_tokens": (isReflection || preset.thinking != .off) ? 4096 : 1024
+                "temperature": Self.effectiveTemperature(for: preset, fallback: 0.0),
+                "max_tokens": preset.thinking != .off ? 4096 : 1024
             ]
             attachChatThinking(preset, to: &chatPayload)
             if useTools {
@@ -3209,8 +3390,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "instructions": instructionsText,
                 "input": messagesOrInput,
                 "stream": true,
-                "temperature": 0.0,
-                "max_output_tokens": (isReflection || preset.thinking != .off) ? 4096 : 1024
+                "temperature": Self.effectiveTemperature(for: preset, fallback: 0.0),
+                "max_output_tokens": preset.thinking != .off ? 4096 : 1024
             ]
             attachResponsesThinking(preset, to: &respPayload)
             if useTools {
@@ -3245,6 +3426,68 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         )
     }
 
+    private static func effectiveTemperature(for preset: ProviderPreset, fallback: Double) -> Double {
+        preset.capabilities.fixedTemperature ?? fallback
+    }
+
+    private static func parseRetryAfter(_ http: HTTPURLResponse) -> TimeInterval? {
+        guard let raw = http.value(forHTTPHeaderField: "Retry-After")?.trimmed, !raw.isEmpty else {
+            return nil
+        }
+        if let secs = TimeInterval(raw), secs.isFinite, secs >= 0 {
+            return secs
+        }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        for format in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy"] {
+            fmt.dateFormat = format
+            if let date = fmt.date(from: raw) {
+                return max(0, date.timeIntervalSinceNow)
+            }
+        }
+        return nil
+    }
+
+    private func withForegroundBudget<T>(endpoint: String, _ operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        await budgetGate.beginForeground(endpoint: endpoint)
+        do {
+            let result = try await operation()
+            await budgetGate.endForeground(endpoint: endpoint)
+            return result
+        } catch {
+            await budgetGate.endForeground(endpoint: endpoint)
+            throw error
+        }
+    }
+
+    private func withForeground429Retry<T>(allowRetry: Bool = true, _ operation: () async throws -> T) async throws -> T {
+        var remainingBudget: TimeInterval = 4.0
+        let maxRetries = allowRetry ? 2 : 0
+        var attempt = 0
+        while true {
+            do {
+                return try await operation()
+            } catch let err as RateLimitError {
+                guard attempt < maxRetries else { throw err }
+                try Task.checkCancellation()
+                let defaultBackoff: TimeInterval = (attempt == 0) ? 1.2 : 2.2
+                let requested = max(0, err.retryAfterSeconds ?? defaultBackoff)
+                if requested > 0 && remainingBudget <= 0 {
+                    throw err
+                }
+                let delay = min(remainingBudget, requested)
+                remainingBudget = max(0, remainingBudget - delay)
+                attempt += 1
+                if delay > 0 {
+                    try await Task.sleep(for: .milliseconds(Int((delay * 1000).rounded())))
+                }
+                try Task.checkCancellation()
+            }
+        }
+    }
+
     private func buildThinkRescueRequest(
         from payload: PreparedRequestPayload,
         reasoningText: String,
@@ -3263,7 +3506,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "model": rescuePreset.model,
                 "messages": rescueMessages,
                 "stream": true,
-                "temperature": 0.0,
+                "temperature": Self.effectiveTemperature(for: rescuePreset, fallback: 0.0),
                 "max_tokens": 600
             ]
             attachChatThinking(rescuePreset, to: &body)
@@ -3289,7 +3532,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "instructions": payload.systemPrompt,
                 "input": rescueInput,
                 "stream": true,
-                "temperature": 0.0,
+                "temperature": Self.effectiveTemperature(for: rescuePreset, fallback: 0.0),
                 "max_output_tokens": 600
             ]
             attachResponsesThinking(rescuePreset, to: &body)
@@ -3319,6 +3562,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         case .providerDefault:
             break
         case .off:
+            guard preset.capabilities.supportsThinkingDisable else { break }
             switch style {
             case .thinkingObject: body["thinking"] = ["type": "disabled"]
             case .enableThinking: body["enable_thinking"] = false
@@ -3348,6 +3592,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         case .providerDefault:
             break
         case .off:
+            guard preset.capabilities.supportsThinkingDisable else { break }
             switch style {
             case .thinkingObject: body["thinking"] = ["type": "disabled"]
             case .enableThinking: body["reasoning"] = ["effort": "none"]
@@ -3376,7 +3621,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             isReflection: false
         )
         let req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
-        let reply = try await streamReply(for: req, speakWhileExecuting: false, onSpokenDelta: nil)
+        let endpoint = payload.preset.baseURL
+        let reply = try await withForegroundBudget(endpoint: endpoint) {
+            try await self.withForeground429Retry {
+                try await self.streamReply(for: req, endpointURL: endpoint, speakWhileExecuting: false, onSpokenDelta: nil)
+            }
+        }
         return try reply.action()
     }
 
@@ -3387,7 +3637,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         userPrompt: String,
         image: Data?,
         timeout: TimeInterval = 35,
-        requireFinal: Bool = false
+        requireFinal: Bool = false,
+        priority: RequestPriority = .background,
+        globalQuiet: Bool = true
     ) async throws -> String {
         let preset = provider.preferences.activeProvider
         let apiBase = (try? Endpoint.httpAPIBase(preset.baseURL)) ?? preset.baseURL
@@ -3405,7 +3657,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "model": preset.model,
                 "messages": [["role": "system", "content": systemPrompt], ["role": "user", "content": items]],
                 "stream": true,
-                "temperature": 0.1,
+                "temperature": Self.effectiveTemperature(for: preset, fallback: 0.1),
                 "max_tokens": preset.thinking == .off ? 1200 : 4096
             ]
             attachChatThinking(preset, to: &body)
@@ -3419,7 +3671,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "instructions": systemPrompt,
                 "input": [["role": "user", "content": content]],
                 "stream": true,
-                "temperature": 0.1,
+                "temperature": Self.effectiveTemperature(for: preset, fallback: 0.1),
                 "max_output_tokens": preset.thinking == .off ? 1200 : 4096
             ]
             attachResponsesThinking(preset, to: &body)
@@ -3432,33 +3684,56 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             request.setValue("Bearer \(provider.token)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        try Task.checkCancellation()
-        let (stream, response) = try await session.bytes(for: request)
-        defer { stream.task.cancel() }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw DiveError("决策大脑请求未通过（HTTP \(code)）。")
-        }
-        var reply = ReplyStream()
-        if http.mimeType == "application/json" {
-            var data = Data()
-            for try await byte in stream {
-                guard data.count < 384_000 else { break }
-                data.append(byte)
+        let frozenRequest = request
+        let endpointKey = preset.baseURL
+
+        @Sendable func executeOnce() async throws -> String {
+            try Task.checkCancellation()
+            let (stream, response) = try await session.bytes(for: frozenRequest)
+            defer { stream.task.cancel() }
+            if let http = response as? HTTPURLResponse, http.statusCode == 429 {
+                let retryAfter = Self.parseRetryAfter(http)
+                await budgetGate.recordRateLimit(endpoint: endpointKey)
+                throw RateLimitError(endpoint: endpointKey, retryAfterSeconds: retryAfter)
             }
-            try reply.add(data)
-        } else {
-            for try await line in stream.lines {
-                try Task.checkCancellation()
-                guard line.hasPrefix("data:") else { continue }
-                let item = String(line.dropFirst(5)).trimmed
-                if item == "[DONE]" { break }
-                try reply.add(Data(item.utf8))
-                if reply.ended { break }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                throw DiveError("决策大脑请求未通过（HTTP \(code)）。")
+            }
+            var reply = ReplyStream()
+            if http.mimeType == "application/json" {
+                var data = Data()
+                for try await byte in stream {
+                    guard data.count < 384_000 else { break }
+                    data.append(byte)
+                }
+                try reply.add(data)
+            } else {
+                for try await line in stream.lines {
+                    try Task.checkCancellation()
+                    guard line.hasPrefix("data:") else { continue }
+                    let item = String(line.dropFirst(5)).trimmed
+                    if item == "[DONE]" { break }
+                    try reply.add(Data(item.utf8))
+                    if reply.ended { break }
+                }
+            }
+            if requireFinal && !reply.committedText { throw DiveError("未取得完整的只读核验响应。") }
+            return reply.text
+        }
+
+        switch priority {
+        case .foreground:
+            return try await withForegroundBudget(endpoint: endpointKey) {
+                try await self.withForeground429Retry {
+                    try await executeOnce()
+                }
+            }
+        case .background:
+            return try await budgetGate.runBackground(endpoint: endpointKey, globalQuiet: globalQuiet) {
+                try await executeOnce()
             }
         }
-        if requireFinal && !reply.committedText { throw DiveError("未取得完整的只读核验响应。") }
-        return reply.text
     }
 
     func nextStreaming(
@@ -3514,26 +3789,36 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             isReflection: false
         )
         let req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
-        var reply = try await streamReply(
-            for: req,
-            speakWhileExecuting: provider.preferences.speakWhileExecuting,
-            onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
-            onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
-        )
-        let needsThinkRescue = !reply.reasoningText.trimmed.isEmpty &&
-            (reply.finishReason == "length" || !reply.hasVisibleActionOrText)
-        if needsThinkRescue {
-            let rescueReq = try buildThinkRescueRequest(
-                from: payload,
-                reasoningText: reply.reasoningText,
-                isReflection: false
-            )
-            reply = try await streamReply(
-                for: rescueReq,
-                speakWhileExecuting: provider.preferences.speakWhileExecuting,
-                onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
-                onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
-            )
+        let endpoint = payload.preset.baseURL
+        var reply = try await withForegroundBudget(endpoint: endpoint) {
+            var initial = try await self.withForeground429Retry {
+                try await self.streamReply(
+                    for: req,
+                    endpointURL: endpoint,
+                    speakWhileExecuting: provider.preferences.speakWhileExecuting,
+                    onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
+                    onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
+                )
+            }
+            let needsThinkRescue = !initial.reasoningText.trimmed.isEmpty &&
+                (initial.finishReason == "length" || !initial.hasVisibleActionOrText)
+            if needsThinkRescue {
+                let rescueReq = try self.buildThinkRescueRequest(
+                    from: payload,
+                    reasoningText: initial.reasoningText,
+                    isReflection: false
+                )
+                initial = try await self.withForeground429Retry {
+                    try await self.streamReply(
+                        for: rescueReq,
+                        endpointURL: endpoint,
+                        speakWhileExecuting: provider.preferences.speakWhileExecuting,
+                        onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
+                        onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
+                    )
+                }
+            }
+            return initial
         }
         if provider.requiresSiteEvidence, let status = reply.siteStatus() {
             await onEvent(.siteStatus(status))
@@ -3571,6 +3856,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
 
     private func streamReply(
         for request: URLRequest,
+        endpointURL: String,
         speakWhileExecuting: Bool,
         onSpokenDelta: (@MainActor (String) -> Void)?,
         onEarlyClick: (@MainActor (Int, Int) -> Void)? = nil
@@ -3582,7 +3868,10 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         switch http.statusCode {
         case 200..<300: break
         case 401, 403: throw DiveError("密钥无效或没有该模型权限（\(http.statusCode)）。")
-        case 429: throw DiveError("服务限流或额度不足，请稍后重试。")
+        case 429:
+            let retryAfter = Self.parseRetryAfter(http)
+            await budgetGate.recordRateLimit(endpoint: endpointURL)
+            throw RateLimitError(endpoint: endpointURL, retryAfterSeconds: retryAfter)
         case 400, 404, 422:
             throw DiveError("服务拒绝了请求（\(http.statusCode)）。请检查模型名、协议支持或工具/JSON设置。")
         default: throw DiveError("模型服务返回 HTTP \(http.statusCode)，本轮未执行动作。")
@@ -3667,7 +3956,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         guard !clean.isEmpty else { return [] }
         // Keep everything from the latest execution/shell/reflection/retry anchor through all trailing guidance hints,
         // including up to 1 immediately preceding step line when an ActionBatch ran back-to-back.
-        let stepMarkers = ["第", "【阶段质检", "【停滞破局", "【质检建议", "【点击后视觉自检", "执行前", "控件", "上次", "已执行", "已提交"]
+        let stepMarkers = ["第", "【阶段质检", "【停滞破局", "【质检建议", "【点击后视觉自检", "【无效落点禁区】", "执行前", "控件", "上次", "已执行", "已提交"]
         if let anchor = clean.lastIndex(where: { line in stepMarkers.contains { line.hasPrefix($0) } }) {
             let priorStep = (anchor > 0 && clean[anchor - 1].hasPrefix("第")) ? (anchor - 1) : anchor
             return Array(clean[priorStep...])
@@ -3783,8 +4072,10 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             }
             reflectPrefs = reflectPrefs.groundingPreferences(overrideModel: gm)
         }
-        let supportsThinking = DiscoveredModel.thinkingSupport(for: reflectPrefs.activeProvider).supported
-        reflectPrefs.activeProvider.thinking = supportsThinking ? .low : .off
+        if reflectPrefs.activeProvider.thinking != .off {
+            let supportsThinking = DiscoveredModel.thinkingSupport(for: reflectPrefs.activeProvider).supported
+            reflectPrefs.activeProvider.thinking = supportsThinking ? .low : .off
+        }
 
         let sameEndpoint = reflectPrefs.activeEndpoint == provider.preferences.activeEndpoint
         let reflectProvider = try Provider(reflectPrefs, token: sameEndpoint ? provider.token : nil)
@@ -3802,18 +4093,36 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             kvSession: kvSession,
             isReflection: true
         )
-        let req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
-        var reply = try await streamReply(for: req, speakWhileExecuting: false, onSpokenDelta: nil)
-
-        let needsThinkRescue = !reply.reasoningText.trimmed.isEmpty &&
-            (reply.finishReason == "length" || !reply.hasVisibleActionOrText)
-        if needsThinkRescue {
-            let rescueReq = try buildThinkRescueRequest(
-                from: payload,
-                reasoningText: reply.reasoningText,
-                isReflection: true
+        var req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
+        let allowThinkRescue = reflectPrefs.activeProvider.thinking != .off
+        if !allowThinkRescue {
+            req.timeoutInterval = 8
+        }
+        let endpoint = reflectProvider.preferences.activeEndpoint
+        let reply = try await withForegroundBudget(endpoint: endpoint) {
+            var current = try await self.streamReply(
+                for: req,
+                endpointURL: endpoint,
+                speakWhileExecuting: false,
+                onSpokenDelta: nil
             )
-            reply = try await streamReply(for: rescueReq, speakWhileExecuting: false, onSpokenDelta: nil)
+            let needsThinkRescue = allowThinkRescue &&
+                !current.reasoningText.trimmed.isEmpty &&
+                (current.finishReason == "length" || !current.hasVisibleActionOrText)
+            if needsThinkRescue {
+                let rescueReq = try self.buildThinkRescueRequest(
+                    from: payload,
+                    reasoningText: current.reasoningText,
+                    isReflection: true
+                )
+                current = try await self.streamReply(
+                    for: rescueReq,
+                    endpointURL: endpoint,
+                    speakWhileExecuting: false,
+                    onSpokenDelta: nil
+                )
+            }
+            return current
         }
 
         let candidate = !reply.text.trimmed.isEmpty ? reply.text : reply.rawAssistantReply
@@ -3847,7 +4156,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     ["role": "user", "content": items]
                 ],
                 "stream": false,
-                "temperature": 0.0,
+                "temperature": Self.effectiveTemperature(for: preset, fallback: 0.0),
                 "max_tokens": 240,
                 "response_format": ["type": "json_object"]
             ]
@@ -3862,7 +4171,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "instructions": ParkedArbiterDecision.systemPrompt,
                 "input": [["role": "user", "content": items]],
                 "stream": false,
-                "temperature": 0.0,
+                "temperature": Self.effectiveTemperature(for: preset, fallback: 0.0),
                 "max_output_tokens": 240,
                 "text": ["format": ["type": "json_object"]]
             ]
@@ -3876,15 +4185,38 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             req.setValue("Bearer \(fastProvider.token)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
-        try Task.checkCancellation()
-        let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw DiveError("实时插话仲裁返回 HTTP \(code)。")
+        let endpointKey = preset.baseURL
+        return try await withForegroundBudget(endpoint: endpointKey) {
+            try await self.withForeground429Retry {
+                try Task.checkCancellation()
+                let (data, response) = try await self.session.data(for: req)
+                if let http = response as? HTTPURLResponse, http.statusCode == 429 {
+                    let retryAfter = Self.parseRetryAfter(http)
+                    await self.budgetGate.recordRateLimit(endpoint: endpointKey)
+                    throw RateLimitError(endpoint: endpointKey, retryAfterSeconds: retryAfter)
+                }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    throw DiveError("实时插话仲裁返回 HTTP \(code)。")
+                }
+                var reply = ReplyStream()
+                try reply.add(data)
+                return reply.text
+            }
         }
-        var reply = ReplyStream()
-        try reply.add(data)
-        return reply.text
+    }
+
+    func setIdleKeepAlive(_ enabled: Bool) {
+        _ = warmLock.withLock { () -> Task<Void, Never> in
+            idleKeepAliveEnabled = enabled
+            let prev = pendingKeepAliveTask
+            let next = Task { [realtime] in
+                _ = await prev?.value
+                await realtime.setIdleKeepAliveEnabled(enabled)
+            }
+            pendingKeepAliveTask = next
+            return next
+        }
     }
 
     func resetSession() async {
@@ -3892,6 +4224,10 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     }
 
     func discardConnections() async {
+        warmLock.withLock {
+            blockedHTTPWarmUntil.removeAll()
+            lastHTTPWarm.removeAll()
+        }
         await realtime.resetSession(discardStandby: true)
     }
 
@@ -3900,17 +4236,24 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     }
 
     func warmUp(provider: Provider) async {
+        let (keepAlive, pendingTask) = warmLock.withLock { (idleKeepAliveEnabled, pendingKeepAliveTask) }
+        guard keepAlive else { return }
+        await pendingTask?.value
+        guard warmLock.withLock({ idleKeepAliveEnabled }) else { return }
         if provider.preferences.apiProtocol.isRealtimeProtocol {
             await realtime.warmUp(provider: provider)
             return
         }
         // Lightweight HTTP/2 + TLS keep-alive pool warm-up (zero tokens, zero API quota).
         guard let apiBase = try? Endpoint.httpAPIBase(provider.preferences.activeEndpoint),
+              !apiBase.lowercased().contains("/plan"),
               let url = URL(string: apiBase + "/models") else { return }
         let key = url.absoluteString
         let shouldProbe = warmLock.withLock { () -> Bool in
-            if let last = lastHTTPWarm[key], ContinuousClock.now < last + .seconds(25) { return false }
-            lastHTTPWarm[key] = ContinuousClock.now
+            let now = ContinuousClock.now
+            if let blockedUntil = blockedHTTPWarmUntil[key], now < blockedUntil { return false }
+            if let last = lastHTTPWarm[key], now < last + .seconds(25) { return false }
+            lastHTTPWarm[key] = now
             return true
         }
         guard shouldProbe else { return }
@@ -3920,7 +4263,13 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         if !provider.token.isEmpty {
             req.setValue("Bearer \(provider.token)", forHTTPHeaderField: "Authorization")
         }
-        _ = try? await session.data(for: req)
+        if let (_, response) = try? await session.data(for: req),
+           let http = response as? HTTPURLResponse,
+           (400..<500).contains(http.statusCode) {
+            warmLock.withLock {
+                blockedHTTPWarmUntil[key] = ContinuousClock.now + .seconds(600)
+            }
+        }
     }
 
     func pushAmbientFrame(_ image: CGImage) async {

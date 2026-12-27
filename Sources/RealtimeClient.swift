@@ -625,18 +625,25 @@ actor RealtimeVideoPlanner {
         }
     }
 
-    private struct Handshake {
+    private final class Handshake: @unchecked Sendable {
         let id = UUID()
         let signature: Signature
         let task: Task<LiveSession, Error>
+        var claimed = false
+
+        init(signature: Signature, task: Task<LiveSession, Error>) {
+            self.signature = signature
+            self.task = task
+        }
     }
 
     /// DashScope Omni Realtime requires audio in the buffer before appending an image frame.
     /// Pre-encoded 166ms silent 16kHz PCM16 chunk satisfies the frame boundary with zero per-step allocation.
     private static let silentPCM16Base64 = Data(count: 16000 * 2 / 6).base64EncodedString()
-    private static let warmTTLSeconds: TimeInterval = 45
     private static let maxTurnsPerSocket = 12
+    static let maxUnusedRenewals = 3
 
+    private let warmTTLSeconds: TimeInterval
     private var active: LiveSession?
     private var warm: LiveSession?
     private let openSocket: OpenSocket
@@ -646,9 +653,27 @@ actor RealtimeVideoPlanner {
     private var ambient: Task<Void,Error>?
     private var inFlightTurn = false
     private var generation: UInt64 = 0
+    private var unusedRenewalCount = 0
+    private var idleKeepAliveEnabled = true
     private var videoTransmitting = false
     private let callbackLock = NSLock()
     nonisolated(unsafe) private var _onVideoTransmissionChanged: (@MainActor (Bool) -> Void)?
+
+    var unusedRenewalCountForTesting: Int { unusedRenewalCount }
+    var hasPendingRenewalForTesting: Bool { renewal != nil }
+
+    func setIdleKeepAliveEnabled(_ enabled: Bool) {
+        idleKeepAliveEnabled = enabled
+        if !enabled {
+            renewal?.cancel()
+            renewal = nil
+            warming?.task.cancel()
+            warming = nil
+            warm?.socket.close()
+            warm = nil
+            unusedRenewalCount = 0
+        }
+    }
 
     nonisolated var onVideoTransmissionChanged: (@MainActor (Bool) -> Void)? {
         get { callbackLock.withLock { _onVideoTransmissionChanged } }
@@ -659,8 +684,9 @@ actor RealtimeVideoPlanner {
         try BailianRealtimeSocket(endpoint: provider.preferences.activeEndpoint, key: provider.token,
                                   model: provider.preferences.model,
                                   realtimeURLOverride: provider.preferences.visionSocketOverride)
-    }) {
+    }, warmTTLSeconds: TimeInterval = 45) {
         self.openSocket = openSocket
+        self.warmTTLSeconds = warmTTLSeconds
     }
 
     deinit {
@@ -744,14 +770,29 @@ actor RealtimeVideoPlanner {
     }
 
     func warmUp(provider: Provider) async {
-        guard !Task.isCancelled, LiveModelRouting.canWarm(provider.preferences) else { return }
+        guard !Task.isCancelled, idleKeepAliveEnabled, LiveModelRouting.canWarm(provider.preferences) else { return }
+        unusedRenewalCount = 0
+        await performWarmUp(provider: provider, fromRenewal: false)
+    }
+
+    private func warmUpFromRenewal(provider: Provider) async {
+        guard !Task.isCancelled, idleKeepAliveEnabled,
+              unusedRenewalCount < Self.maxUnusedRenewals,
+              LiveModelRouting.canWarm(provider.preferences) else { return }
+        await performWarmUp(provider: provider, fromRenewal: true)
+    }
+
+    private func performWarmUp(provider: Provider, fromRenewal: Bool) async {
+        guard !Task.isCancelled, idleKeepAliveEnabled, LiveModelRouting.canWarm(provider.preferences) else { return }
         let sig = Signature(provider)
-        if let existing = warm, existing.signature == sig,
-           Date().timeIntervalSince(existing.createdAt) < Self.warmTTLSeconds - 8 {
+        let reuseWindow = warmTTLSeconds <= 1 ? warmTTLSeconds : warmTTLSeconds - 8
+        if !fromRenewal, let existing = warm, existing.signature == sig,
+           Date().timeIntervalSince(existing.createdAt) < reuseWindow {
             return
         }
         guard warming?.signature != sig, acquiring?.signature != sig else { return }
         renewal?.cancel()
+        renewal = nil
         warming?.task.cancel()
         if let old = warm, old.signature != sig {
             old.socket.close()
@@ -762,25 +803,46 @@ actor RealtimeVideoPlanner {
         do {
             let fresh = try await opening.task.value
             // A task may have claimed this exact in-progress handshake.
-            guard warming?.id == opening.id else { return }
+            guard warming?.id == opening.id else {
+                if !opening.claimed { fresh.socket.close() }
+                return
+            }
             warming = nil
+            guard idleKeepAliveEnabled else {
+                fresh.socket.close()
+                return
+            }
             warm?.socket.close()
             warm = fresh
+            if fromRenewal { unusedRenewalCount += 1 }
             // Retain the old ready connection throughout the next handshake.
             // No frames, utterances or tool calls are sent on standby.
-            scheduleRenewal(provider, after:Self.warmTTLSeconds - 8)
+            if unusedRenewalCount < Self.maxUnusedRenewals {
+                let renewalDelay = warmTTLSeconds <= 1 ? max(0.01, warmTTLSeconds) : max(0.01, warmTTLSeconds - 8)
+                scheduleRenewal(provider, after: renewalDelay)
+            } else {
+                renewal = nil
+            }
         } catch {
             guard warming?.id == opening.id else { return }
             warming = nil
-            if LiveModelRouting.transportInterrupted(error) { scheduleRenewal(provider, after:15) }
+            if fromRenewal { unusedRenewalCount += 1 }
+            if LiveModelRouting.transportInterrupted(error), idleKeepAliveEnabled,
+               unusedRenewalCount < Self.maxUnusedRenewals {
+                let retryDelay = warmTTLSeconds <= 1 ? max(0.01, warmTTLSeconds) : 15
+                scheduleRenewal(provider, after: retryDelay)
+            } else {
+                renewal = nil
+            }
         }
     }
 
     private func scheduleRenewal(_ provider: Provider, after seconds: Double) {
+        renewal?.cancel()
         renewal = Task { [weak self] in
             do { try await Task.sleep(for:.seconds(seconds)) } catch { return }
             guard !Task.isCancelled else { return }
-            await self?.warmUp(provider:provider)
+            await self?.warmUpFromRenewal(provider:provider)
         }
     }
 
@@ -792,6 +854,7 @@ actor RealtimeVideoPlanner {
             warming = nil
             warm?.socket.close()
             warm = nil
+            unusedRenewalCount = 0
         }
         generation &+= 1
         acquiring?.task.cancel()
@@ -861,9 +924,10 @@ actor RealtimeVideoPlanner {
         }
         if let standby = warm, standby.signature == sig {
             warm = nil
-            if Date().timeIntervalSince(standby.createdAt) < Self.warmTTLSeconds {
+            if Date().timeIntervalSince(standby.createdAt) < warmTTLSeconds {
                 renewal?.cancel()
                 renewal = nil
+                unusedRenewalCount = 0
                 standby.lastGoal = goal
                 active = standby
                 return standby
@@ -872,8 +936,10 @@ actor RealtimeVideoPlanner {
         }
         let pending: Handshake
         if let shared = warming, shared.signature == sig {
+            shared.claimed = true
             pending = shared
             warming = nil
+            unusedRenewalCount = 0
         } else {
             pending = handshake(for:provider)
         }

@@ -46,6 +46,7 @@ final class ModelConfigViewModel: ObservableObject {
     @Published private(set) var fetchingModels = false
     @Published var catalogStatus = ""
     @Published var discoveredModels: [DiscoveredModel] = []
+    @Published var quickPickModels: [DiscoveredModel] = []
     @Published var modelQuery = ""
     @Published var capabilityFilter: ModelCapabilityFilter = .all
     private var fetchTask: Task<Void, Never>?
@@ -415,8 +416,7 @@ final class ModelConfigViewModel: ObservableObject {
                     provider.visionWebSocketURL = nil
                 }
                 provider.baseURL = address
-                provider.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
-                    baseURL: address, model: provider.model, id: provider.id)
+                provider.capabilities.applyInferredDefaults(baseURL: address, model: provider.model, id: provider.id)
             }
         }
     }
@@ -434,9 +434,32 @@ final class ModelConfigViewModel: ObservableObject {
     func setDiscoveredAsMainModel(_ item: DiscoveredModel) {
         updateProvider(.primary) { preset in
             preset.model = item.id
-            preset.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
-                baseURL: preset.baseURL, model: item.id, id: preset.id)
+            preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: item.id, id: preset.id)
         }
+    }
+
+    func applyQuickPickModel(_ item: DiscoveredModel, for slot: ModelSlot) {
+        switch slot {
+        case .primary:
+            setDiscoveredAsMainModel(item)
+        case .grounding:
+            form.activeProvider.fallbackModel = item.id
+            if form.activeGroundingProvider != nil {
+                updateProvider(.grounding) { preset in
+                    preset.model = item.id
+                    preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: item.id, id: preset.id)
+                }
+            }
+        case .speech:
+            form.customSpeechModel = item.id
+        }
+    }
+
+    func reusePrimaryKeyForSpeech(endpoint: String, in state: Session) {
+        state.clearSpeechKey(for: endpoint)
+        speechKeyInput = ""
+        keyRefreshToken += 1
+        feedback = Feedback(text: "已清除独立语音密钥，将复用同地址主密钥", isPositive: true)
     }
 
     func setDiscoveredAsFallbackModel(_ item: DiscoveredModel) {
@@ -463,6 +486,7 @@ final class ModelConfigViewModel: ObservableObject {
         fetchingModels = false
         catalogStatus = ""
         discoveredModels = []
+        quickPickModels = []
         modelQuery = ""
         capabilityFilter = .all
     }
@@ -491,11 +515,19 @@ final class ModelConfigViewModel: ObservableObject {
                 guard !Task.isCancelled, let self, self.catalogSlot == slot else { return }
                 self.discoveredModels = models
                 self.catalogStatus = models.isEmpty ? "服务未返回模型，可手动填写 ID。" : "共 \(models.count) 个模型"
+                self.fetchingModels = false
+            } catch let error as ModelCatalogClient.CatalogError {
+                guard !Task.isCancelled, let self, self.catalogSlot == slot else { return }
+                self.catalogStatus = error.localizedDescription.redacted
+                if case .authRejected(_, volcesPlan: true) = error {
+                    self.quickPickModels = ModelCatalogClient.volcesPlanQuickPickModels
+                }
+                self.fetchingModels = false
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.catalogStatus = error.localizedDescription.redacted
+                guard !Task.isCancelled, let self, self.catalogSlot == slot else { return }
+                self.catalogStatus = error.localizedDescription.redacted
+                self.fetchingModels = false
             }
-            self?.fetchingModels = false
         }
     }
 }

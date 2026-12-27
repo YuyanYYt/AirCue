@@ -270,7 +270,7 @@ final class Session: ObservableObject {
             tasks=try store?.listTasks() ?? []
             longTermMemory.reload(from: store)
             longTermMemories = longTermMemory.items
-            if !ephemeral {VisualSearch.prepare();checkConnections();warmUpRealtimeIfNeeded()}
+            if !ephemeral {VisualSearch.prepare();checkConnections();(client as? ModelClient)?.setIdleKeepAlive(false)}
         } catch { flash=error.localizedDescription }
         if !ephemeral {
             if let app=NSWorkspace.shared.frontmostApplication, let bundle=app.bundleIdentifier, !AppTarget.blocked(bundle) {
@@ -849,16 +849,13 @@ final class Session: ObservableObject {
                 longTermMemory.observeUserUtterance(request.utterance, enabled: prefs.longTermMemoryEnabled, store: store)
                 longTermMemories = longTermMemory.items
             }
-            let replaces = request.decision.kind == .steer || request.decision.relation == .correct ||
-                request.decision.relation == .followUp
+            let replaces = request.decision.kind == .steer || request.decision.relation == .correct
             let hasActiveWork = busy || pending != nil || !liveQueue.isEmpty || earlyLaunchState != nil
             if busy, request.decision.isDirect {
                 guard webrtc.ownsLiveTurn(request) else {
                     webrtc.complete(request, state: .stopped, outcome: "语音轮次已改变，已取消旧落点", steps: 0)
                     return
                 }
-                liveDispatchGate?.cancel()
-                interruptSpeech(replacing: true)
             } else if replaces && hasActiveWork {
                 liveDispatchGate?.cancel()
                 interruptSpeech(replacing: true)
@@ -1041,6 +1038,7 @@ final class Session: ObservableObject {
             self.releaseAllHeldInput()
             if !self.busy {
                 self.phase = .idle
+                (self.client as? ModelClient)?.setIdleKeepAlive(false)
             }
             self.syncEscapeStop()
             self.updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
@@ -1087,21 +1085,22 @@ final class Session: ObservableObject {
     private var visualWarmTask: Task<Void, Never>?
     private var plannerReset: Task<Void, Never>?
     private func warmUpRealtimeIfNeeded() {
-        guard !ephemeral, configured, !busy else { return }
-        if prefs.usesWebRTCVoiceSession && !listening && Vault.speechConfigured(prefs.effectiveWebRTCEndpoint) {
-            let liveApps = AppInventory(apps, running: runningIDs).compactSummaryLines
-            webrtc.warmReserve(prefs: prefs, apps: liveApps, store: store, memorySummary: liveMemorySummary())
+        guard listening || busy else {
+            (client as? ModelClient)?.setIdleKeepAlive(false)
+            return
         }
+        guard !ephemeral, configured else { return }
         warmVisualPlanner()
     }
     private func warmVisualPlanner() {
-        guard !ephemeral, configured, LiveModelRouting.canWarm(prefs) else { return }
+        guard !ephemeral, configured, listening || busy, LiveModelRouting.canWarm(prefs) else { return }
+        (client as? ModelClient)?.setIdleKeepAlive(true)
         let snapshot = prefs
         let resolve = resolveProvider
         visualWarmTask?.cancel()
         visualWarmTask = Task { [weak self] in
             let provider = await Task.detached(priority: .userInitiated) { try? resolve(snapshot) }.value
-            guard let provider, !Task.isCancelled, let self, self.prefs == snapshot else { return }
+            guard let provider, !Task.isCancelled, let self, self.prefs == snapshot, (self.listening || self.busy) else { return }
             await self.client.warmUp(provider: provider)
         }
     }
@@ -1623,6 +1622,7 @@ final class Session: ObservableObject {
             let currentPrefs = prefs
             let runGuide = prefs.guideMode
             // The WebRTC speech handshake and the visual WS handshake are independent.
+            (client as? ModelClient)?.setIdleKeepAlive(true)
             warmVisualPlanner()
             let sessionID = voiceSession
             let liveMem = liveMemorySummary()
@@ -1676,6 +1676,7 @@ final class Session: ObservableObject {
         if voice.isRecording {
             liveSampler.startPrefetch(prefs: prefs)
             canUseLivePrefetch = true
+            (client as? ModelClient)?.setIdleKeepAlive(true)
             warmVisualPlanner()
             timeline.record("voice.start",since:opening,run:voiceSession.uuidString,step:0,app:"",effect:prefs.recognition.label,mode:"voice")
             if !busy {phase = .idle;practiceMode=false;currentApp=apps.first(where:{$0.id==voiceAppID})?.name ?? "";activeGoal=""}
@@ -1878,7 +1879,7 @@ final class Session: ObservableObject {
         activeBatch?.invalidate()
         activeBatch = nil
         softFreeze.clearFreezeOnCommand()
-        shellController.cancel(attempt: attempt)
+        if !preserveQueue || replacing { shellController.cancel(attempt: attempt) }
         desktop.invalidateShareableCache()
         if replacing {
             sharedKV.recordLosslessInterrupt(note: note ?? "用户实时改口，停止未派发动作并保留已生效上下文")
@@ -2181,6 +2182,8 @@ final class Session: ObservableObject {
                 if handleNonWebRTCParkedArbitration(utterance: input, anchor: anchor) {
                     return
                 }
+            case .nonUrgentWhilePlanning:
+                break
             }
         }
         if !literal {
@@ -2324,7 +2327,13 @@ final class Session: ObservableObject {
         webrtcConnectTask=nil
         voice.cancel()
         // finish() owns the task's terminal status, including Escape stops.
-        webrtc.stopImmediately()
+        webrtc.stopImmediately(preserveReservation: false)
+        visualWarmTask?.cancel()
+        visualWarmTask = nil
+        (client as? ModelClient)?.setIdleKeepAlive(false)
+        let planner = client
+        let prevReset = plannerReset
+        plannerReset = Task { await prevReset?.value; await (planner as? ModelClient)?.discardConnections() }
         listening=false
         pttDraining=false
         cancelEarlyLaunch()
@@ -2504,6 +2513,7 @@ final class Session: ObservableObject {
         liveDispatchGate?.cancel()
         let gate = (!simulation && (usesLiveDelegation || listening)) ? LiveDispatchGate() : nil
         liveDispatchGate = gate
+        if !simulation { (client as? ModelClient)?.setIdleKeepAlive(true) }
         task=Task { [weak self] in
             guard let self else {return}
             do {
@@ -2688,10 +2698,10 @@ final class Session: ObservableObject {
             await previousReset?.value
             await planner.resetSession()
         }
-        warmVisualPlanner()
-        if !ephemeral && prefs.usesWebRTCVoiceSession && configured && !listening {
-            let liveApps = AppInventory(apps, running: runningIDs).compactSummaryLines
-            webrtc.warmReserve(prefs: prefs, apps: liveApps, store: store, memorySummary: liveMemorySummary())
+        if listening || busy {
+            warmVisualPlanner()
+        } else {
+            (client as? ModelClient)?.setIdleKeepAlive(false)
         }
         if !practiceMode {
             if show {onHUD?()} else {onCloseHUD?()}
@@ -4108,6 +4118,12 @@ extension Session {
         var editorActivatedInRun=false
         var pendingStepActions=[Action]()
         var previousStepJPEG: Data?
+        var pendingKVCommit: (session: SharedVisionKVSession, userText: String, assistantReply: String, expectedGen: UInt64)?
+        func commitPendingKV(stepTag: String) {
+            guard let p = pendingKVCommit else { return }
+            pendingKVCommit = nil
+            p.session.commitTurn(userText: p.userText, image: nil, previousImage: nil, assistantReply: p.assistantReply, stepTag: stepTag, expectedGeneration: p.expectedGen)
+        }
         var comparisonPending = activeDetail == .compare
         var stale=TargetRefreshBudget()
         var fence=StepFence()
@@ -4129,6 +4145,7 @@ extension Session {
         }
         var cycleDetector = FastBurstCycleDetector()
         var burstStepsSinceReflect = 0
+        var lastMidTaskReflectStep = -10
         var verifiedProgressInBurst = false
         var lastShellExitCode: Int32? = nil
         var activeMilestonePlan = ""
@@ -4224,15 +4241,6 @@ extension Session {
             return advisory
         }
 
-        func formatSlowBrainGuidance(strategy: String, nextSteps: [String], preferShortcuts: Bool,
-                                     rejectedAsk: String? = nil, rejectedDone: String? = nil) -> String {
-            let stepList = nextSteps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "；")
-            let askNote = rejectedAsk.map { "（慢脑已判定无需因「\(String($0.redacted.compact.prefix(48)))」反问停止，请直接基于当前画面动手推进）" } ?? ""
-            let doneNote = rejectedDone.map { "（慢脑核验当前画面后判定尚有核心步骤未完成，已否决「\(String($0.redacted.compact.prefix(48)))」；请对照最新画面复核并直接推进下一步，若确已全部满足可再次返回 verified done）" } ?? ""
-            let shortcutNote = preferShortcuts ? "（优先使用确定性原生快捷键）" : ""
-            return "【并行慢脑深度解法接管（须对照当前最新画面核实后执行，严禁盲用旧坐标）】总体思路：\(strategy)。建议按序推进：\(stepList)\(shortcutNote)\(askNote)\(doneNote)"
-        }
-
         func verifyChecklistCompletion(_ reflection: PostBurstReflection) -> (completed: Bool, vetoReason: String?) {
             guard reflection.taskCompleted else { return (false, nil) }
             let coverage = GoalReport.coverage(reflection.goalReport, against: checklist.outcomes)
@@ -4262,18 +4270,10 @@ extension Session {
             let reflectStart = Timeline.Anchor()
             let kvForReflect: SharedVisionKVSession? = ((siteEntered || siteReview == nil) && confirmBeforeFollowUp == nil) ? sharedKV : nil
             let kvGen = sharedKV.currentGeneration
-            let recentLines = history.suffix(8).joined(separator: "\n")
-            let claimNote = doneClaim.map { "快脑刚声明已完成：「\(String($0.redacted.compact.prefix(240)))」" } ?? "当前阶段触发原因：\(reason)"
-            let checklistBlock = checklist.promptContext()
-            let basePrompt = """
-            总目标：\(effectivePlanningGoal(for: actionGoal))
-            当前进度：第 \(step)/\(stepBudget) 步（硬上限 \(DynamicStepBudget.hardCeiling) 步），应用内已生效操作 \(completion.inAppEffects) 次，当前应用「\(view.name) / \(view.ax.windowTitle)」。
-            \(claimNote)
-            \(checklistBlock)
-            最近执行摘要：
-            \(recentLines)
-            请严格对照当前最新画面与总目标进行低思考质检：判断是否真正完整达成目标；若未完成、遗漏细节或陷入循环，给出精确可执行的下一步计划（可使用快捷键、平滑轨迹 stroke，或需探测/处理/核验媒体文件时提供 shell_command；如需回看更早步骤画面可填写 recall_range / recall_last_n / recall_keyword）。
-            """
+            let basePrompt = PostBurstReflection.buildPrompt(
+                goal: effectivePlanningGoal(for: actionGoal), step: step, stepBudget: stepBudget,
+                inAppEffects: completion.inAppEffects, appName: view.name, windowTitle: view.ax.windowTitle,
+                reason: reason, doneClaim: doneClaim, checklistContext: checklist.promptContext(), recentHistory: history)
             let previousTag = capsuleIntentTag
             capsuleIntentTag = "阶段质检中"
             defer { if capsuleIntentTag == "阶段质检中" { capsuleIntentTag = previousTag } }
@@ -4356,6 +4356,30 @@ extension Session {
                 ]
             )
             return reflection
+        }
+
+        enum MidReflectOutcome { case proceed(vetoed: Bool), continueLoop, finish(String) }
+        func applyMidTaskReflection(_ reflection: PostBurstReflection, planNote: String, turnGen: UInt64?) async throws -> MidReflectOutcome {
+            let check = verifyChecklistCompletion(reflection)
+            if check.completed && !reflection.shouldContinue {
+                if let gate = LiveDispatchGate.current, gate.generation != turnGen || gate.isPaused {
+                    try await gate.wait()
+                    try guardCurrent(id)
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    return .continueLoop
+                }
+                try DesktopCapture.ensure(frame)
+                return .finish(reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence)
+            }
+            if let veto = check.vetoReason {
+                checklist.updateRemaining(veto)
+                if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
+                history.append("【逐项清单未满足】\(veto)")
+            }
+            if !reflection.nextActionPlan.isEmpty { history.append(planNote) }
+            if let shellCmd = reflection.shellCommand, !shellCmd.isEmpty { history.append("【质检建议脚本】可直接调用 shell：`\(shellCmd)`") }
+            return .proceed(vetoed: check.vetoReason != nil)
         }
 
         func runPostBurstReflectorSafe(
@@ -4478,6 +4502,7 @@ extension Session {
 
         while step<stepBudget {
             try guardCurrent(id)
+            pendingKVCommit = nil
             // A skipped, rejected or interrupted head invalidates its whole
             // suffix (both legacy `pendingStepActions` and `activeBatch`).
             // Never allow a fresh step key to legitimize a stale tail.
@@ -4640,7 +4665,8 @@ extension Session {
             // Pick up ready `.execute` advice at 0ms without consuming `.complete` or `.ask`.
             if !hasLocalTarget, let dirPrefs = shadowDirectorPrefs,
                activeSiteReview == nil, confirmBeforeFollowUp == nil,
-               (isComplexTask || disputedContinuation || episode != nil || modelRequestsDetail || step >= 3 || needsSelfCorrection || consecutiveDeadScrolls >= 1),
+               (isComplexTask || disputedContinuation || episode != nil || modelRequestsDetail || step >= 5 || needsSelfCorrection || consecutiveDeadScrolls >= 1),
+               !LiveModelRouting.sameEndpoint(dirPrefs.activeEndpoint, activeProvider?.preferences.activeEndpoint ?? config.activeEndpoint),
                (activeProvider?.preferences.model != dirPrefs.model || shadowAdvisory != nil),
                let advice = consult(on: frame, appsLines: offeredApps.plannerLines),
                (isComplexTask || disputedContinuation || needsSelfCorrection || consecutiveDeadScrolls >= 1),
@@ -4648,7 +4674,7 @@ extension Session {
                 try guardCurrent(id)
                 if advice.phase.matches(frame, version: phaseVersion) {
                     lastThought = strategy
-                    history.append(formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps, preferShortcuts: shortcuts))
+                    history.append(DirectorBrainClient.formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps, preferShortcuts: shortcuts))
                     measure("dualbrain.advise.hit", advice.start, "采纳本阶段建议", frame: frame, route: dirPrefs.model)
                     log("采纳并行建议", detail: strategy, icon: "brain.head.profile")
                 }
@@ -4783,10 +4809,7 @@ extension Session {
                 let myPlanSeq = activePlanSequence
                 plannerInFlight = true
                 defer { plannerInFlight = false }
-                // Avoid double-sending `previousStepJPEG` when `sharedKV` already holds the prior frame in Turn k-1.
-                let prevImageForTurn: Data? = (kvForTurn != nil && (kvForTurn?.turnCount ?? 0) > 0)
-                    ? nil
-                    : (practiceMode ? nil : previousStepJPEG)
+                let prevImageForTurn: Data? = practiceMode ? nil : previousStepJPEG
                 let realtime = prov.preferences.apiProtocol.isRealtimeProtocol
                 var callDetails = ["role": "planner"]
                 if !realtime { callDetails["images"] = prevImageForTurn == nil ? "1" : "2" }
@@ -4851,15 +4874,7 @@ extension Session {
                     return false
                 }
                 if let kvForTurn, !isAmbientNoop, !planRes.rawAssistantReply.trimmed.isEmpty {
-                    let committedImage = annotatedJPEG ?? (try? planningFrame.picture.encodedJPEG())
-                    kvForTurn.commitTurn(
-                        userText: planRes.userPrompt,
-                        image: committedImage,
-                        previousImage: prevImageForTurn,
-                        assistantReply: planRes.rawAssistantReply,
-                        stepTag: "step-\(step)",
-                        expectedGeneration: kvGenBeforeTurn
-                    )
+                    pendingKVCommit = (kvForTurn, planRes.userPrompt, planRes.rawAssistantReply, kvGenBeforeTurn)
                 }
                 // Consume a requested image pair only after a successful turn
                 // on a provider that actually accepted both frames.
@@ -4891,9 +4906,8 @@ extension Session {
                 }
                 if let decision = CompletionTracker.requiredDecision(in: actions) { return decision }
                 if actions.count > 1 {
-                    if !practiceMode, !guide, !strictForRun,
-                       let batch = ActionBatch(actions: actions, in: frame, gateGeneration: LiveDispatchGate.current?.generation) {
-                        activeBatch = batch
+                    if !practiceMode, !guide, !strictForRun {
+                        activeBatch = ActionBatch(actions: actions, in: frame, gateGeneration: LiveDispatchGate.current?.generation)
                         pendingStepActions.removeAll()
                     } else {
                         pendingStepActions = CompletionTracker.pending(after: actions)
@@ -4907,6 +4921,17 @@ extension Session {
                 while let provider = activeProvider {
                     do {
                         return try await runPlan(provider, planHistory:context)
+                    } catch let rateErr as RateLimitError {
+                        try guardCurrent(id)
+                        guard retries < 2,
+                              let crossIdx = routing.stages.indices.first(where: {
+                                  $0 > modelStage && !LiveModelRouting.sameEndpoint(routing.stages[$0].activeEndpoint, provider.preferences.activeEndpoint)
+                              }) else { throw rateErr }
+                        retries += 1
+                        if provider.preferences.apiProtocol.isRealtimeProtocol { await client.resetSession() }
+                        try guardCurrent(id)
+                        try await switchPlanner(to: crossIdx, reason: "rate_limit")
+                        measure("model.retry", modelStart, "主服务限流，切换备用端点继续。", frame: frame, route: activeProvider?.preferences.model)
                     } catch {
                         try guardCurrent(id)
                         let realtime = provider.preferences.apiProtocol.isRealtimeProtocol
@@ -5158,9 +5183,10 @@ extension Session {
                                     measure("dualbrain.expired", advisory.start, "状态变化，重新评估结束声明", frame: fresh)
                                     continue
                                 }
+                                pendingKVCommit = nil
                                 pendingStepActions.removeAll()
                                 lastThought = strategy
-                                history.append(formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps,
+                                history.append(DirectorBrainClient.formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps,
                                                                        preferShortcuts: shortcuts, rejectedDone: a.desc))
                                 if activeProvider?.preferences.apiProtocol.isRealtimeProtocol == true,
                                    let next = try? routing.nextStage(from: modelStage, needsEvidence: false, blocked: true, madeProgress: false),
@@ -5181,6 +5207,7 @@ extension Session {
                         }
                     }
                     if !slowBrainSettled && !singleModelDoneVerified {
+                        pendingKVCommit = nil
                         singleModelDoneVerified = true
                         pendingStepActions.removeAll()
                         if activeProvider?.preferences.apiProtocol.isRealtimeProtocol == true,
@@ -5203,11 +5230,12 @@ extension Session {
                 if !guide && !isDualBrainStage && activeSiteReview == nil && confirmBeforeFollowUp == nil &&
                    !singleClick && step != lastReflectedDoneStep &&
                    PostBurstPolicy.shouldReflectOnDone(
-                       isComplexTask: isComplexTask || explicitParallel || episode != nil || modelRequestsDetail,
+                       isComplexTask: isComplexTask || explicitParallel || modelRequestsDetail,
                        step: step,
                        inAppEffects: completion.inAppEffects,
                        disputedContinuation: disputedContinuation,
-                       doneAudits: postBurstDoneAudits
+                       doneAudits: postBurstDoneAudits,
+                       hasUnresolvedChecklist: !checklist.outcomes.isEmpty && !checklist.remaining.trimmed.isEmpty
                    ),
                    let reflection = try await runPostBurstReflectorSafe(reason: "done_audit", doneClaim: a.desc, view: frame) {
                     try guardCurrent(id)
@@ -5216,6 +5244,7 @@ extension Session {
                     let effectiveCompleted = check.completed
                     let checklistVeto = check.vetoReason
                     if !effectiveCompleted && !reflection.shouldContinue && checklistVeto == nil {
+                        pendingKVCommit = nil
                         let reasonText = reflection.missingOrDefect.trimmed.isEmpty
                             ? "阶段质检确认任务尚未完成且存在阻塞，请核对当前状态并补充说明。"
                             : reflection.missingOrDefect.trimmed
@@ -5224,6 +5253,7 @@ extension Session {
                         return nil
                     }
                     if !effectiveCompleted && (reflection.shouldContinue || checklistVeto != nil) {
+                        pendingKVCommit = nil
                         postBurstDoneAudits += 1
                         burstStepsSinceReflect = 0
                         pendingStepActions.removeAll()
@@ -5236,13 +5266,8 @@ extension Session {
                             checklist.updateRemaining(defectText)
                             if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
                         }
-                        var vetoNote = "【阶段质检否决提前完成（第 \(postBurstDoneAudits)/\(PostBurstPolicy.maxDoneAudits) 次）】"
-                        if !defectText.isEmpty { vetoNote += "缺失/问题：\(defectText)。" }
-                        if !reflection.nextActionPlan.isEmpty { vetoNote += "建议推进：\(reflection.nextActionPlan)。" }
-                        if let shellCmd = reflection.shellCommand, !shellCmd.isEmpty {
-                            vetoNote += "可直接调用 shell 执行核验/处理：`\(shellCmd)`。"
-                        }
-                        history.append(vetoNote)
+                        history.append(PostBurstPolicy.vetoHistoryNote(doneAudits: postBurstDoneAudits, defectText: defectText,
+                                                                      nextActionPlan: reflection.nextActionPlan, shellCommand: reflection.shellCommand))
                         log("质检发现未完，继续推进", detail: defectText.isEmpty ? reflection.nextActionPlan : defectText, icon: "checkmark.seal")
                         if fixedStepCap == nil && dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand {
                             _ = dynamicBudget.tryExpand(
@@ -5260,6 +5285,7 @@ extension Session {
                 } else if !guide && !isDualBrainStage && activeSiteReview == nil && confirmBeforeFollowUp == nil &&
                           !singleClick && postBurstDoneAudits >= PostBurstPolicy.maxDoneAudits &&
                           !checklist.outcomes.isEmpty && !checklist.remaining.isEmpty {
+                    pendingKVCommit = nil
                     measure("goal.unverified", .init(), "多次质检仍未证实全部要求，转交用户确认", frame: frame, details: details)
                     finish(.question, "已多次核对仍未证实全部要求：\(checklist.remaining)")
                     return nil
@@ -5310,6 +5336,7 @@ extension Session {
                     measure("goal.verified", .init(), "模型报告达成，符合本地结束条件", frame: frame,
                             details: ["effects": String(completion.effects), "evidence": completion.lastEvidence?.rawValue ?? "initial"])
                 }
+                commitPendingKV(stepTag: "step-\(step)")
                 log("模型核对结果",detail:a.desc,icon:a.symbol,ms:elapsed)
                 return practiceMode ? "练习完成，已模拟发送一次。没有联系任何人。" : a.desc
             }
@@ -5339,13 +5366,14 @@ extension Session {
                         }
                         totalAskRescues += 1
                         lastThought = strategy
-                        history.append(formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps,
+                        history.append(DirectorBrainClient.formatSlowBrainGuidance(strategy: strategy, nextSteps: nextSteps,
                                                                preferShortcuts: shortcuts, rejectedAsk: a.desc))
                         measure("dualbrain.rescue_ask", advisory.start, "采纳可行建议，继续操作", frame: frame, route: director.model)
                         log("采纳建议继续执行", detail: strategy, icon: "brain.head.profile")
                         continue
                     }
                 }
+                commitPendingKV(stepTag: "step-\(step)")
                 log("等待补充",detail:a.desc,icon:a.symbol,ms:elapsed)
                 finish(.question,a.desc);return nil
             }
@@ -5365,6 +5393,7 @@ extension Session {
                     }
                     if duplicate {
                         let summaryLabel=item.label.trimmed.isEmpty ? a.desc : item.label.trimmed
+                        commitPendingKV(stepTag: "step-\(step)")
                         measure("input.annotate.done",modelStart,"已完成屏幕标注引导：\(summaryLabel)",frame:frame,target:try? a.target(in:frame),route:"overlay")
                         log("已完成屏幕标注引导",detail:summaryLabel,icon:"checkmark.circle",ms:elapsed)
                         return "已完成屏幕标注引导，共标注 \(annotations.count) 处位置。"
@@ -5373,6 +5402,7 @@ extension Session {
                     if annotations.count > 8 { annotations.removeFirst(annotations.count - 8) }
                     if !practiceMode { onAnnotate?(annotations,frame.bounds) }
                 }
+                commitPendingKV(stepTag: "step-\(step)")
                 measure("input.annotate",modelStart,a.desc,frame:frame,target:try? a.target(in:frame),route:"overlay")
                 log(a.desc,detail:frame.name,icon:a.symbol,ms:elapsed)
                 history.append("已在画面标注「\((a.label ?? "").redacted)」(\(a.x ?? 0), \(a.y ?? 0))。引导模式只标不点，若演示已完成请直接 done 总结，或继续标注下一步。")
@@ -5380,6 +5410,7 @@ extension Session {
             }
             if a.kind == .clearAnnotations {
                 clearAnnotations()
+                commitPendingKV(stepTag: "step-\(step)")
                 measure("input.clear_annotations",modelStart,"已清除标注",frame:frame,route:"overlay")
                 log(a.desc,detail:frame.name,icon:a.symbol,ms:elapsed)
                 history.append("已清除当前画面标注。")
@@ -5552,7 +5583,11 @@ extension Session {
                 pendingStepActions.removeAll()
                 measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
                 rejected+=1
-                guard rejected<=2 else {throw DiveError("未找到有效控件，已跳过重复点击。")}
+                if rejected > 2 {
+                    if !practiceMode { finish(.question, "多次点击该位置均未生效，请确认目标位置或提示我换一种操作方式。"); return nil }
+                    throw DiveError("未找到有效控件，已跳过重复点击。")
+                }
+                if let deadZone = policy.deadZoneSummary(for: frame) { history.append(deadZone) }
                 history.append("该位置刚才已点击过，没有可靠的生效证据。请重新核对目标，不要重复点击，未确认焦点时禁止输入。")
                 frame=try await observe(pid,id:id)
                 continue
@@ -5734,6 +5769,7 @@ extension Session {
                 )
                 desktop.invalidateShareableCache()
                 fence.finish(for: stepKey)
+                commitPendingKV(stepTag: "step-\(step)")
                 let isSingleCloseGoal = liveTap != nil || (
                     !DestructiveGuard.isBatchDestructive(authorizationSource) &&
                     CommandPlan.steps(authorizationSource, apps: apps).count <= 1 &&
@@ -5785,6 +5821,7 @@ extension Session {
                 )
                 try guardCurrent(id)
                 fence.finish(for: stepKey)
+                commitPendingKV(stepTag: "step-\(step)")
                 shellRoundsInTask += 1
                 let effectiveExit = shellRes.succeeded ? 0 : (shellRes.exitCode != 0 ? Int(shellRes.exitCode) : (shellRes.timedOut ? 124 : 137))
                 lastShellExitCode = Int32(effectiveExit)
@@ -5833,25 +5870,10 @@ extension Session {
                         midTaskSoftRescues += 1
                         burstStepsSinceReflect = 0
                         policy.resetForModelEscalation()
-                        let check = verifyChecklistCompletion(reflection)
-                        if check.completed && !reflection.shouldContinue {
-                            if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
-                                try await gate.wait()
-                                try guardCurrent(id)
-                                frame = try await observe(pid, id: id)
-                                try guardCurrent(id)
-                                continue
-                            }
-                            try DesktopCapture.ensure(frame)
-                            return reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence
-                        }
-                        if let veto = check.vetoReason {
-                            checklist.updateRemaining(veto)
-                            if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
-                            history.append("【逐项清单未满足】\(veto)")
-                        }
-                        if !reflection.nextActionPlan.isEmpty {
-                            history.append("【命令连败破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)")
+                        switch try await applyMidTaskReflection(reflection, planNote: "【命令连败破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)", turnGen: turnGeneration) {
+                        case .continueLoop: continue
+                        case .finish(let text): return text
+                        case .proceed: break
                         }
                     } else {
                         throw err
@@ -6180,6 +6202,7 @@ extension Session {
                     handOffToPlanner(closing: proposal.request, reason: "未直接写入搜索框，转交后台视觉模型定位")
                 }
                 if searchDispatched {
+                    commitPendingKV(stepTag: "step-\(step)")
                     if !practiceMode && comparisonPending {
                         previousStepJPEG = previousSearchFrame.picture.jpeg
                     } else if !practiceMode {
@@ -6272,6 +6295,7 @@ extension Session {
                 let pureLaunchDone = destination.onlyLaunch(authorizationSource) && DesktopCapture.window(for: pid) != nil
                 if (singleClick && proposal?.request.decision.kind != .perform) || pureLaunchDone {
                     fence.finish(for:stepKey)
+                    commitPendingKV(stepTag: "step-\(step)")
                     completion.observed(a, evidence: .window)
                     lastRunEffects = completion.effects
                     lastRunInAppEffects = completion.inAppEffects
@@ -6434,6 +6458,7 @@ extension Session {
             }
             try guardCurrent(id)
             fence.finish(for:stepKey)
+            commitPendingKV(stepTag: "step-\(step)")
             if let request = liveJob { liveState.pending(a, owner:request.id, step:step) }
             measure("input."+a.kind.rawValue,dispatchStart,a.kind == .inspect ? "只读检查":feedback,frame:frame,target:point,
                     from:point,to:a.to?.global(in:frame.bounds) ?? point,route:practiceMode ? "practice" :
@@ -6487,7 +6512,6 @@ extension Session {
                 episodicArchive.appendAsync(step: step, observation: frame, label: "post_action", note: "\(a.kind.rawValue) -> \(postFeedback.evidence.rawValue)", expectedGeneration: archiveGen)
             }
             activeBatch?.observed(postFeedback, action: a)
-            let cycleLen = cycleDetector.record(a)
             burstStepsSinceReflect += 1
             var changed: Bool = false
             var hitStagnationError: Error? = nil
@@ -6496,6 +6520,8 @@ extension Session {
             } catch {
                 hitStagnationError = error
             }
+            let cycleLen = cycleDetector.record(a, progressed: changed, windowKey: FastBurstCycleDetector.windowKey(of: frame),
+                                                axDigest: FastBurstCycleDetector.axDigest(of: frame.ax))
             if changed {
                 verifiedProgressInBurst = true
             }
@@ -6522,28 +6548,10 @@ extension Session {
                     activeBatch?.invalidate()
                     activeBatch = nil
                     pendingStepActions.removeAll()
-                    let check = verifyChecklistCompletion(reflection)
-                    if check.completed && !reflection.shouldContinue {
-                        if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
-                            try await gate.wait()
-                            try guardCurrent(id)
-                            frame = try await observe(pid, id: id)
-                            try guardCurrent(id)
-                            continue
-                        }
-                        try DesktopCapture.ensure(frame)
-                        return reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence
-                    }
-                    if let veto = check.vetoReason {
-                        checklist.updateRemaining(veto)
-                        if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
-                        history.append("【逐项清单未满足】\(veto)")
-                    }
-                    if !reflection.nextActionPlan.isEmpty {
-                        history.append("【停滞破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)")
-                    }
-                    if let shellCmd = reflection.shellCommand, !shellCmd.isEmpty {
-                        history.append("【质检建议脚本】可直接调用 shell：`\(shellCmd)`")
+                    switch try await applyMidTaskReflection(reflection, planNote: "【停滞破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)", turnGen: turnGeneration) {
+                    case .continueLoop: continue
+                    case .finish(let text): return text
+                    case .proceed: break
                     }
                 } else {
                     measure("verify.failed", verifyStart, stagnationErr.localizedDescription.redacted.compact, frame: frame, target: point,
@@ -6556,77 +6564,37 @@ extension Session {
                 activeBatch = nil
             }
             if !reflectedThisStep && !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && hitStagnationError == nil &&
-               PostBurstPolicy.shouldReflectMidTask(
-                   cycleLength: cycleLen,
-                   ineffective: policy.ineffective,
-                   burstSteps: burstStepsSinceReflect,
-                   lastShellExitCode: nil
-               ),
-               let reflection = try await runPostBurstReflectorSafe(
-                   reason: cycleLen > 0 ? "cycle_\(cycleLen)" : (policy.ineffective >= 2 ? "ineffective" : "burst_\(PostBurstPolicy.maxBurstSteps)"),
-                   view: frame
-               ) {
-                try guardCurrent(id)
-                reflectedThisStep = true
-                burstStepsSinceReflect = 0
-                activeBatch?.invalidate()
-                activeBatch = nil
-                if cycleLen > 0 { cycleDetector.reset() }
-                let check = verifyChecklistCompletion(reflection)
-                if check.completed && !reflection.shouldContinue {
-                    if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
-                        try await gate.wait()
-                        try guardCurrent(id)
-                        frame = try await observe(pid, id: id)
-                        try guardCurrent(id)
-                        continue
+               step - lastMidTaskReflectStep >= 3 &&
+               PostBurstPolicy.shouldReflectMidTask(cycleLength: cycleLen, ineffective: policy.ineffective, burstSteps: burstStepsSinceReflect, lastShellExitCode: nil) {
+                defer {
+                    burstStepsSinceReflect = 0; if cycleLen > 0 { cycleDetector.reset() }
+                    lastMidTaskReflectStep = step; activeBatch?.invalidate(); activeBatch = nil
+                }
+                if let reflection = try await runPostBurstReflectorSafe(reason: cycleLen > 0 ? "cycle_\(cycleLen)" : "ineffective", view: frame) {
+                    try guardCurrent(id)
+                    reflectedThisStep = true
+                    let vetoed: Bool
+                    switch try await applyMidTaskReflection(reflection, planNote: "【阶段质检校准】\(reflection.nextActionPlan)", turnGen: turnGeneration) {
+                    case .continueLoop: continue
+                    case .finish(let text): return text
+                    case .proceed(let v): vetoed = v
                     }
-                    try DesktopCapture.ensure(frame)
-                    return reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence
-                }
-                if let veto = check.vetoReason {
-                    checklist.updateRemaining(veto)
-                    if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
-                    history.append("【逐项清单未满足】\(veto)")
-                }
-                if !reflection.nextActionPlan.isEmpty {
-                    history.append("【阶段质检校准】\(reflection.nextActionPlan)")
-                }
-                if let shellCmd = reflection.shellCommand, !shellCmd.isEmpty {
-                    history.append("【质检建议脚本】可直接调用 shell：`\(shellCmd)`")
-                }
-                if fixedStepCap == nil && dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand {
-                    if dynamicBudget.tryExpand(
-                        currentStep: step,
-                        verifiedProgressInBurst: verifiedProgressInBurst || reflection.progressMade,
-                        cycleDetected: cycleLen > 0,
-                        reflectorApproved: reflection.needMoreSteps || reflection.progressMade || check.vetoReason != nil
-                    ) {
+                    if fixedStepCap == nil && dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand,
+                       dynamicBudget.tryExpand(currentStep: step, verifiedProgressInBurst: verifiedProgressInBurst || reflection.progressMade,
+                                               cycleDetected: cycleLen > 0, reflectorApproved: reflection.needMoreSteps || reflection.progressMade || vetoed) {
                         verifiedProgressInBurst = false
                         measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
                     }
                 }
             } else if !reflectedThisStep && fixedStepCap == nil && !practiceMode && !guide && !isDualBrainStage &&
                       dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand &&
-                      verifiedProgressInBurst && cycleLen == 0 && dynamicBudget.currentBudget < DynamicStepBudget.hardCeiling {
-                let approved: Bool
-                if let reflection = try await runPostBurstReflectorSafe(reason: "budget_expand", view: frame) {
-                    try guardCurrent(id)
-                    burstStepsSinceReflect = 0
-                    let check = verifyChecklistCompletion(reflection)
-                    approved = !check.completed && (reflection.progressMade || reflection.needMoreSteps || reflection.shouldContinue || check.vetoReason != nil)
-                } else {
-                    approved = true
-                }
-                if dynamicBudget.tryExpand(
-                    currentStep: step,
-                    verifiedProgressInBurst: verifiedProgressInBurst,
-                    cycleDetected: false,
-                    reflectorApproved: approved
-                ) {
-                    verifiedProgressInBurst = false
-                    measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
-                }
+                      dynamicBudget.currentBudget < DynamicStepBudget.hardCeiling &&
+                      PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: verifiedProgressInBurst, ineffective: policy.ineffective,
+                                                                cycleLength: cycleLen, driftNeedsRefocus: lastDriftNeedsRefocus,
+                                                                hasUnresolvedChecklist: !checklist.outcomes.isEmpty && !checklist.remaining.trimmed.isEmpty),
+                      dynamicBudget.tryExpand(currentStep: step, verifiedProgressInBurst: verifiedProgressInBurst, cycleDetected: false, reflectorApproved: true) {
+                verifiedProgressInBurst = false
+                measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
             }
             let majorBoundary = previous.pid != frame.pid || previous.windowID != frame.windowID ||
                 [.window, .title, .controls, .content].contains(postFeedback.evidence)

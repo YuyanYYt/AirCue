@@ -430,7 +430,7 @@ struct ModelConfigView: View {
             viewModel.updateProvider(slot) { provider in
                 provider[keyPath: path] = text
                 if path == \.model {
-                    provider.capabilities.thinkingParameterStyle = ProviderCapabilities.inferredThinkingStyle(
+                    provider.capabilities.applyInferredDefaults(
                         baseURL: provider.baseURL, model: provider.model, id: provider.id)
                 }
             }
@@ -497,18 +497,38 @@ struct ModelConfigView: View {
             (!viewModel.apiKeyInput.isEmpty && endpoint == form.activeEndpoint))
         let prompt = hasKey ? "已在本机保存，留空保留" : (Endpoint.isLocal(endpoint) ? "本地服务可留空" : (shares ? "留空复用同地址密钥" : "粘贴 API Key"))
         let key = speech ? $viewModel.speechKeyInput : (slot == .grounding ? $viewModel.groundingKeyInput : $viewModel.apiKeyInput)
-        return labeledField(label) {
-            HStack(spacing: 5) {
-                SecureField(prompt, text: key)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11.5))
-                    .accessibilityLabel(label)
-                    .help(speech ? "独立语音密钥优先，留空可复用相同地址的模型密钥" : "使用相同服务地址的方案共用密钥")
-                    .onChange(of: key.wrappedValue) { _, _ in viewModel.feedback = nil }
-                if hasKey && key.wrappedValue.isEmpty {
-                    Button("清除") { clearSlot = slot }
-                        .disabled(blocked)
+        return VStack(alignment: .leading, spacing: 5) {
+            labeledField(label) {
+                HStack(spacing: 5) {
+                    SecureField(prompt, text: key)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                        .accessibilityLabel(label)
+                        .help(speech ? "独立语音密钥优先，留空可复用相同地址的模型密钥" : "使用相同服务地址的方案共用密钥")
+                        .onChange(of: key.wrappedValue) { _, _ in viewModel.feedback = nil }
+                    if hasKey && key.wrappedValue.isEmpty {
+                        Button("清除") { clearSlot = slot }
+                            .disabled(blocked)
+                    }
                 }
+            }
+            if speech && Vault.hasDedicatedSpeechKey(endpoint) && Vault.hasSavedKey(endpoint) {
+                HStack(spacing: 6) {
+                    Label("独立语音密钥生效中", systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                        .help("当前地址同时保存了主密钥与独立语音密钥；若语音鉴权 401，可点击右侧复用主密钥。")
+                    Spacer(minLength: 4)
+                    Button("复用主密钥") {
+                        viewModel.reusePrimaryKeyForSpeech(endpoint: endpoint, in: state)
+                    }
+                    .controlSize(.small)
+                    .disabled(blocked)
+                }
+                .padding(.leading, 62)
             }
         }
     }
@@ -517,12 +537,50 @@ struct ModelConfigView: View {
         let results = ModelCatalogClient.filter(viewModel.modelQuery, capability: viewModel.capabilityFilter,
                                                 in: viewModel.discoveredModels)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(alignment: .top) {
                 Text(viewModel.fetchingModels ? "正在获取模型…" : viewModel.catalogStatus)
-                    .font(.system(size: 11)).foregroundStyle(Color.quiet).lineLimit(2)
+                    .font(.system(size: 11)).foregroundStyle(Color.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button { viewModel.resetCatalog() } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).help("收起模型列表")
+            }
+            if !viewModel.quickPickModels.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("常用模型快捷选择")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.quiet)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 6)], alignment: .leading, spacing: 6) {
+                        ForEach(viewModel.quickPickModels) { item in
+                            let selected = item.id == model.wrappedValue
+                            Button {
+                                viewModel.applyQuickPickModel(item, for: slot)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(item.id)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 2)
+                                    Text(selected ? "已选" : item.capability.badge)
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(selected ? Color.menuLink : Color.quiet)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: 25)
+                                .background(selected ? Color.lightSea : Color.pane.opacity(0.65),
+                                            in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .stroke(selected ? Color.menuLink.opacity(0.7) : Color.rule, lineWidth: 0.8)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.id)
+                        }
+                    }
+                }
             }
             if !viewModel.discoveredModels.isEmpty {
                 HStack {

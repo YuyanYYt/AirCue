@@ -1128,10 +1128,35 @@ struct PostBurstReflection: Equatable, Sendable {
         }
         return nil
     }
+
+    static func buildPrompt(
+        goal: String,
+        step: Int,
+        stepBudget: Int,
+        inAppEffects: Int,
+        appName: String,
+        windowTitle: String,
+        reason: String,
+        doneClaim: String? = nil,
+        checklistContext: String,
+        recentHistory: [String]
+    ) -> String {
+        let recentLines = recentHistory.suffix(8).joined(separator: "\n")
+        let claimNote = doneClaim.map { "快脑刚声明已完成：「\(String($0.redacted.compact.prefix(240)))」" } ?? "当前阶段触发原因：\(reason)"
+        return """
+        总目标：\(goal)
+        当前进度：第 \(step)/\(stepBudget) 步（硬上限 \(DynamicStepBudget.hardCeiling) 步），应用内已生效操作 \(inAppEffects) 次，当前应用「\(appName) / \(windowTitle)」。
+        \(claimNote)
+        \(checklistContext)
+        最近执行摘要：
+        \(recentLines)
+        请严格对照当前最新画面与总目标进行低思考质检：判断是否真正完整达成目标；若未完成、遗漏细节或陷入循环，给出精确可执行的下一步计划（可使用快捷键、平滑轨迹 stroke，或需探测/处理/核验媒体文件时提供 shell_command；如需回看更早步骤画面可填写 recall_range / recall_last_n / recall_keyword）。
+        """
+    }
 }
 
 enum PostBurstPolicy {
-    static let maxDoneAudits = 3
+    static let maxDoneAudits = 1
     static let maxBurstSteps = 10
     static let ineffectiveTrigger = 2
 
@@ -1140,13 +1165,13 @@ enum PostBurstPolicy {
         step: Int,
         inAppEffects: Int,
         disputedContinuation: Bool,
-        doneAudits: Int
+        doneAudits: Int,
+        hasUnresolvedChecklist: Bool = false
     ) -> Bool {
+        _ = step
+        _ = inAppEffects
         guard doneAudits < maxDoneAudits else { return false }
-        if !isComplexTask && step <= 2 && inAppEffects <= 1 && !disputedContinuation {
-            return false
-        }
-        return isComplexTask || step >= 3 || inAppEffects >= 2 || disputedContinuation
+        return isComplexTask || disputedContinuation || hasUnresolvedChecklist
     }
 
     static func shouldReflectMidTask(
@@ -1155,11 +1180,44 @@ enum PostBurstPolicy {
         burstSteps: Int = 0,
         lastShellExitCode: Int32? = nil
     ) -> Bool {
+        _ = burstSteps
+        _ = lastShellExitCode
         if cycleLength > 0 { return true }
         if ineffective >= ineffectiveTrigger { return true }
-        if burstSteps >= maxBurstSteps { return true }
-        if let code = lastShellExitCode, code != 0 { return true }
         return false
+    }
+
+    /// Healthy advancing runs expand `DynamicStepBudget` deterministically at 0ms without blocking
+    /// on a serial remote reflection round-trip.
+    static func shouldExpandBudgetLocally(
+        verifiedProgressInBurst: Bool,
+        ineffective: Int,
+        cycleLength: Int,
+        driftNeedsRefocus: Bool,
+        hasUnresolvedChecklist: Bool
+    ) -> Bool {
+        verifiedProgressInBurst &&
+            ineffective == 0 &&
+            cycleLength == 0 &&
+            !driftNeedsRefocus &&
+            !hasUnresolvedChecklist
+    }
+
+    static func vetoHistoryNote(
+        doneAudits: Int,
+        defectText: String,
+        nextActionPlan: String,
+        shellCommand: String?
+    ) -> String {
+        var note = "【阶段质检否决提前完成（第 \(doneAudits)/\(maxDoneAudits) 次）】"
+        let cleanDefect = defectText.trimmed
+        if !cleanDefect.isEmpty { note += "缺失/问题：\(cleanDefect)。" }
+        let cleanPlan = nextActionPlan.trimmed
+        if !cleanPlan.isEmpty { note += "建议推进：\(cleanPlan)。" }
+        if let shellCmd = shellCommand?.trimmed, !shellCmd.isEmpty {
+            note += "可直接调用 shell 执行核验/处理：`\(shellCmd)`。"
+        }
+        return note
     }
 }
 

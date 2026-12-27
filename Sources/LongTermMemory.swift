@@ -230,7 +230,9 @@ final class LongTermMemoryStore {
                 provider: provider,
                 systemPrompt: sys,
                 userPrompt: usr,
-                image: nil
+                image: nil,
+                priority: .background,
+                globalQuiet: true
             ),
             !Task.isCancelled,
             let obj = DirectorJSONExtractor.extractJSONObject(raw),

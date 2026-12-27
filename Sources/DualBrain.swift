@@ -428,6 +428,20 @@ enum DirectorBrainClient {
         return gates.contains(where: { lower.contains($0) })
     }
 
+    static func formatSlowBrainGuidance(
+        strategy: String,
+        nextSteps: [String],
+        preferShortcuts: Bool,
+        rejectedAsk: String? = nil,
+        rejectedDone: String? = nil
+    ) -> String {
+        let stepList = nextSteps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "；")
+        let askNote = rejectedAsk.map { "（慢脑已判定无需因「\(String($0.redacted.compact.prefix(48)))」反问停止，请直接基于当前画面动手推进）" } ?? ""
+        let doneNote = rejectedDone.map { "（慢脑核验当前画面后判定尚有核心步骤未完成，已否决「\(String($0.redacted.compact.prefix(48)))」；请对照最新画面复核并直接推进下一步，若确已全部满足可再次返回 verified done）" } ?? ""
+        let shortcutNote = preferShortcuts ? "（优先使用确定性原生快捷键）" : ""
+        return "【并行慢脑深度解法接管（须对照当前最新画面核实后执行，严禁盲用旧坐标）】总体思路：\(strategy)。建议按序推进：\(stepList)\(shortcutNote)\(askNote)\(doneNote)"
+    }
+
     static func advise(
         client: ModelClient,
         provider: Provider,
@@ -448,11 +462,14 @@ enum DirectorBrainClient {
         当前画面状态：\(modelContext)
         请快速思考并只输出单个 JSON 对象。
         """
+        let priority: RequestPriority = (fastBrainQuestion != nil || fastBrainDoneClaim != nil) ? .foreground : .background
         let raw = try await client.completeStructuredText(
             provider: provider,
             systemPrompt: fastBrainDoneClaim != nil ? doneAuditSystemPrompt : advisorySystemPrompt,
             userPrompt: userPrompt,
-            image: frameJPEG
+            image: frameJPEG,
+            priority: priority,
+            globalQuiet: false
         )
         return DirectorJSONExtractor.parseAdvice(raw)
     }
@@ -476,7 +493,8 @@ enum DirectorBrainClient {
             provider: provider,
             systemPrompt: planningSystemPrompt,
             userPrompt: userPrompt,
-            image: frame.picture.jpeg
+            image: frame.picture.jpeg,
+            priority: .foreground
         )
         guard let plan = DirectorJSONExtractor.parsePlan(raw) else {
             throw DiveError("决策大脑未返回有效分阶段计划。")
@@ -509,7 +527,8 @@ enum DirectorBrainClient {
             provider: provider,
             systemPrompt: reviewSystemPrompt,
             userPrompt: userPrompt,
-            image: frame.picture.jpeg
+            image: frame.picture.jpeg,
+            priority: .foreground
         )
         return DirectorJSONExtractor.parseReview(raw) ?? .advance(note: "")
     }

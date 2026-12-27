@@ -769,23 +769,87 @@ struct ProgressGuard {
         }
         return repeatableEditChords.contains(normalized.joined(separator: "+"))
     }
+    private struct StagnantSpot: Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let point: CGPoint
+        let unit: UnitPoint
+    }
+    private static let maxStagnantSpots = 6
+    private static let maxConsecutiveSameRun = 12
+    private static func hitLabel(for action: Action, in frame: Observation) -> String {
+        guard [.click, .clickElement].contains(action.kind) else { return "" }
+        if let id = action.id {
+            return frame.ax.items.first(where: { $0.id == id })?.label ?? ""
+        }
+        guard let point = try? action.target(in: frame) else { return "" }
+        let hits = frame.ax.items.filter { $0.frame.contains(point) && !$0.label.trimmed.isEmpty }
+        return hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })?.label ?? ""
+    }
+    private static func isDeleteOrSendingClick(_ action: Action, in frame: Observation) -> Bool {
+        guard [.click, .clickElement].contains(action.kind) else { return false }
+        let label = hitLabel(for: action, in: frame)
+        if DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: label) {
+            return true
+        }
+        let lower = label.trimmed.lowercased()
+        guard !lower.isEmpty, lower.count <= 40 else { return false }
+        let sendTerms = ["发送", "send", "提交", "发布", "回复", "submit", "publish"]
+        return sendTerms.contains(where: lower.contains)
+    }
     private var previous: Action?
     private var previousPID: pid_t?
     private var same = 0
+    private var consecutiveSameRun = 0
     private(set) var ineffective = 0
     private var lastPoint: CGPoint?
     private var lastEndPoint: CGPoint?
-    private var stagnantClick:(pid:pid_t,window:CGWindowID,point:CGPoint)?
+    private var stagnantClicks: [StagnantSpot] = []
     mutating func resetForModelEscalation() {
-        // A new planner gets a fresh budget. The last ineffective click still
-        // belongs to this window, regardless of which planner proposed it.
+        // A new planner gets a fresh budget. The last ineffective clicks still
+        // belong to this window, regardless of which planner proposed them.
         ineffective = 0
         same = 0
+        consecutiveSameRun = 0
     }
     func uselessRepeat(_ a:Action,in frame:Observation) -> Bool {
-        guard let old=stagnantClick,old.pid==frame.pid,old.window==frame.windowID,
-              [.click,.clickElement].contains(a.kind),let point=try? a.target(in:frame) else {return false}
-        return hypot(old.point.x-point.x,old.point.y-point.y)<15
+        guard [.click,.clickElement].contains(a.kind),
+              let point = try? a.target(in: frame) else { return false }
+        return stagnantClicks.contains {
+            $0.pid == frame.pid &&
+            $0.window == frame.windowID &&
+            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        }
+    }
+    func deadZoneSummary(for frame: Observation) -> String? {
+        let matches = stagnantClicks.filter { $0.pid == frame.pid && $0.window == frame.windowID }
+        guard !matches.isEmpty else { return nil }
+        let coords = matches.suffix(Self.maxStagnantSpots).map { "(\($0.unit.x),\($0.unit.y))" }.joined(separator: "、")
+        return "【无效落点禁区】本窗口以下坐标已验证点击无效，严禁再次点击：\(coords)"
+    }
+    private mutating func recordStagnantClick(_ point: CGPoint, in frame: Observation) {
+        let duplicate = stagnantClicks.contains {
+            $0.pid == frame.pid &&
+            $0.window == frame.windowID &&
+            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        }
+        guard !duplicate else { return }
+        stagnantClicks.append(StagnantSpot(
+            pid: frame.pid,
+            window: frame.windowID,
+            point: point,
+            unit: UnitPoint(point, in: frame.bounds)
+        ))
+        if stagnantClicks.count > Self.maxStagnantSpots {
+            stagnantClicks.removeFirst(stagnantClicks.count - Self.maxStagnantSpots)
+        }
+    }
+    private mutating func releaseStagnantClicks(near point: CGPoint, in frame: Observation) {
+        stagnantClicks.removeAll {
+            $0.pid == frame.pid &&
+            $0.window == frame.windowID &&
+            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        }
     }
     mutating func before(_ action: Action, in frame: Observation) throws {
         let p = try action.target(in: frame)
@@ -809,10 +873,18 @@ struct ProgressGuard {
             }
             return false
         }()
-        if previousPID == frame.pid && (action == previous || repeatClick || repeatDrag) { same += 1 } else { same = 1 }
+        if previousPID == frame.pid && (action == previous || repeatClick || repeatDrag) {
+            same += 1
+            consecutiveSameRun += 1
+        } else {
+            same = 1
+            consecutiveSameRun = 1
+        }
         let repeatLimit = (action.kind == .scroll || Self.isRepeatableEditShortcut(action)) ? 10 : 4
-        let isItemDelete = DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole)
-        if same >= repeatLimit || (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true || isItemDelete)) {
+        let targetLabel = Self.hitLabel(for: action, in: frame)
+        let isItemDelete = DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: targetLabel)
+        if same >= repeatLimit || consecutiveSameRun > Self.maxConsecutiveSameRun ||
+           (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true || isItemDelete)) {
             throw DiveError(isItemDelete ? "检测到重复删除操作，已停下，避免连续误删。" : "检测到重复操作，已停下，避免重复输入或发送。")
         }
         previous=action
@@ -823,7 +895,7 @@ struct ProgressGuard {
     @discardableResult
     mutating func recordShell(exitCode: Int) throws -> Bool {
         let succeeded = (exitCode == 0)
-        stagnantClick = nil
+        stagnantClicks.removeAll()
         if succeeded {
             ineffective = 0
         } else {
@@ -855,11 +927,17 @@ struct ProgressGuard {
             }
         }
         if action.effect {
-            stagnantClick=nil
-            if !changed, [.click,.clickElement].contains(action.kind),let point=try? action.target(in:old) {
-                stagnantClick=(old.pid,old.windowID,point)
+            if [.click,.clickElement].contains(action.kind), let point = try? action.target(in: old) {
+                if changed {
+                    releaseStagnantClicks(near: point, in: old)
+                } else {
+                    recordStagnantClick(point, in: old)
+                }
             }
-            if (action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) && changed {
+            let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
+                old.pid == next.pid &&
+                !Self.isDeleteOrSendingClick(action, in: old)
+            if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
                 same = 0
             }
             ineffective = changed ? 0 : ineffective + 1
@@ -879,11 +957,17 @@ struct ProgressGuard {
     mutating func accept(_ feedback: ActionFeedback, before old: Observation, action: Action, shellExitCode: Int? = nil) throws -> Bool {
         let changed: Bool = (action.kind == .shell && shellExitCode != nil) ? (shellExitCode == 0) : feedback.changed
         if action.effect {
-            stagnantClick = nil
-            if !changed, [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
-                stagnantClick = (old.pid, old.windowID, point)
+            if [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
+                if changed {
+                    releaseStagnantClicks(near: point, in: old)
+                } else {
+                    recordStagnantClick(point, in: old)
+                }
             }
-            if (action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) && changed {
+            let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
+                [.output, .content, .viewport, .editor, .title].contains(feedback.evidence) &&
+                !Self.isDeleteOrSendingClick(action, in: old)
+            if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
                 same = 0
             }
             ineffective = changed ? 0 : ineffective + 1

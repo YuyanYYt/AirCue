@@ -304,6 +304,44 @@ enum BusyInterruptionRouter {
         case hardStop
         case optimisticPreemptiveReplan(mergedGoal: String)
         case parkedArbitration
+        case nonUrgentWhilePlanning
+    }
+
+    static func isUrgentSteerIntent(_ raw: String) -> Bool {
+        let trimmed = raw.trimmed
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("?") || trimmed.contains("？") { return false }
+        let stripped = trimmed.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !stripped.isEmpty else { return false }
+        let questionSuffixes = ["吗", "呢", "么"]
+        if questionSuffixes.contains(where: { stripped.hasSuffix($0) }) || stripped.contains("吗") {
+            return false
+        }
+        let questionMarkers = [
+            "什么", "怎么", "为什么", "第几", "是不是", "有没有",
+            "能不能", "可以吗", "看到了吗", "多少", "在干嘛", "好了吗", "卡住了吗"
+        ]
+        if questionMarkers.contains(where: { stripped.contains($0) }) {
+            return false
+        }
+        let nonUrgentExclusions = [
+            "不是因为", "不是那个意思", "不是这个意思", "不是这个问题", "不是那个问题",
+            "不是这样", "不对劲", "不对吧", "不要太", "不用谢", "不用管",
+            "它自己", "真好", "太棒", "不错", "厉害", "哈哈", "哎呀"
+        ]
+        if nonUrgentExclusions.contains(where: { stripped.contains($0) }) {
+            return false
+        }
+        let urgentMarkers = [
+            "说错", "我说错", "纠正", "不对，", "不对,", "不是这个", "不是那个", "不是它",
+            "别点", "别再", "别发", "别删", "别关", "先别",
+            "不要点", "不要发", "不要关", "不要删", "不要改", "不用点", "不用搜",
+            "换", "改成", "改为", "改搜", "改点", "改用", "改第", "改一下", "改做",
+            "重新", "重来", "重做", "重搜", "跳过",
+            "点旁边", "点那个", "点右边", "点左边", "点上面", "点下面",
+            "直接开始", "现在按"
+        ]
+        return urgentMarkers.contains(where: { trimmed.contains($0) })
     }
 
     static func route(utterance: String, plannerInFlight: Bool, activeGoal: String, executedSteps: Int) -> Route {
@@ -312,6 +350,9 @@ enum BusyInterruptionRouter {
             return .hardStop
         }
         if plannerInFlight {
+            guard isUrgentSteerIntent(clean) else {
+                return .nonUrgentWhilePlanning
+            }
             let progressNote = executedSteps > 0
                 ? "（当前任务已执行 \(executedSteps) 步，切勿重复已生效动作）"
                 : ""
