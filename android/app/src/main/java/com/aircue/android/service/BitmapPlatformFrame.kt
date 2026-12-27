@@ -1,0 +1,189 @@
+package com.aircue.android.service
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import com.aircue.android.safety.CoordinateMapper
+import com.aircue.android.safety.PlatformFrame
+import com.aircue.android.safety.RedCrossSpec
+import com.aircue.android.safety.ScreenGeometry
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Android Bitmap-backed [PlatformFrame] with reference-counted, idempotent [close].
+ *
+ * Avoids allocating multi-megabyte full-frame IntArrays:
+ * - [computeDownsampledLuma] reads directly into a fixed `gridW * gridH` byte buffer (default 4KB).
+ * - [cropAndAnnotateToJpeg] resizes (14px ViT alignment), draws the optional red crosshair onto a
+ *   mutable copy, and encodes JPEG ONCE in memory before immediately recycling the scratch bitmap.
+ */
+class BitmapPlatformFrame(
+    private val bitmap: Bitmap,
+    override val geometry: ScreenGeometry,
+    override val captureNanos: Long,
+    override val generation: Long,
+    override val source: String,
+    initialRefCount: Int = 1,
+) : PlatformFrame {
+
+    override val width: Int = bitmap.width
+    override val height: Int = bitmap.height
+
+    private val refCount = AtomicInteger(initialRefCount.coerceAtLeast(1))
+    private val lock = Any()
+
+    @Volatile
+    private var recycled: Boolean = false
+
+    /** Increments reference count when sharing across concurrent readers; returns false if closed. */
+    fun retain(): Boolean {
+        while (true) {
+            val cur = refCount.get()
+            if (cur <= 0) return false
+            if (refCount.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
+    fun isClosed(): Boolean = refCount.get() <= 0 || recycled
+
+    override fun computeDownsampledLuma(gridW: Int, gridH: Int): ByteArray {
+        val safeW = gridW.coerceIn(1, 256)
+        val safeH = gridH.coerceIn(1, 256)
+        val out = ByteArray(safeW * safeH)
+        synchronized(lock) {
+            if (recycled || bitmap.isRecycled || width <= 0 || height <= 0) {
+                return out
+            }
+            var idx = 0
+            for (gy in 0 until safeH) {
+                val py = ((gy.toLong() * height) / safeH).toInt().coerceIn(0, height - 1)
+                for (gx in 0 until safeW) {
+                    val px = ((gx.toLong() * width) / safeW).toInt().coerceIn(0, width - 1)
+                    val argb = bitmap.getPixel(px, py)
+                    val r = (argb shr 16) and 0xFF
+                    val g = (argb shr 8) and 0xFF
+                    val b = argb and 0xFF
+                    // Integer ITU-R BT.601 luma approximation in [0, 255].
+                    val luma = (77 * r + 150 * g + 29 * b) shr 8
+                    out[idx++] = luma.toByte()
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Heuristic helper used alongside `WindowSnapshot.isSecureWindow` to detect `MediaProjection`
+     * silent black frames on FLAG_SECURE windows.
+     */
+    fun isEffectivelyUniformBlack(luma: ByteArray = computeDownsampledLuma()): Boolean {
+        if (luma.isEmpty()) return false
+        var nonBlack = 0
+        for (b in luma) {
+            val v = b.toInt() and 0xFF
+            if (v > 8) {
+                nonBlack++
+                if (nonBlack > luma.size / 100) return false
+            }
+        }
+        return true
+    }
+
+    override fun cropAndAnnotateToJpeg(
+        maxEdge: Int,
+        quality: Int,
+        redCross: RedCrossSpec?,
+    ): ByteArray {
+        val safeQuality = quality.coerceIn(10, 100)
+        val (targetW, targetH) = CoordinateMapper.scaledDimensions(
+            sourceWidth = width,
+            sourceHeight = height,
+            maxEdge = maxEdge.coerceAtLeast(14),
+            alignment = 14,
+        )
+        var scratch: Bitmap? = null
+        try {
+            synchronized(lock) {
+                check(!recycled && !bitmap.isRecycled) { "PlatformFrame already closed" }
+                scratch = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(scratch!!)
+                val srcRect = Rect(0, 0, width, height)
+                val dstRect = Rect(0, 0, targetW, targetH)
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                canvas.drawBitmap(bitmap, srcRect, dstRect, paint)
+            }
+            if (redCross != null) {
+                drawRedCrossOnCanvas(Canvas(scratch!!), redCross, width, height, targetW, targetH)
+            }
+            val stream = ByteArrayOutputStream(32 * 1024)
+            scratch!!.compress(Bitmap.CompressFormat.JPEG, safeQuality, stream)
+            return stream.toByteArray()
+        } finally {
+            scratch?.let {
+                if (!it.isRecycled) it.recycle()
+            }
+        }
+    }
+
+    override fun close() {
+        while (true) {
+            val cur = refCount.get()
+            if (cur <= 0) return
+            if (refCount.compareAndSet(cur, cur - 1)) {
+                if (cur == 1) {
+                    synchronized(lock) {
+                        if (!recycled) {
+                            recycled = true
+                            if (!bitmap.isRecycled) {
+                                bitmap.recycle()
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    /**
+     * Scales `redCross` from source bitmap pixel space (`[0, width) x [0, height)`) onto the
+     * resized target canvas (`targetW x targetH`). Callers MUST build `RedCrossSpec` against
+     * `frame.width x frame.height`, never against the already-downscaled `captureWidth x captureHeight`.
+     */
+    private fun drawRedCrossOnCanvas(
+        canvas: Canvas,
+        spec: RedCrossSpec,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int,
+    ) {
+        if (srcW <= 0 || srcH <= 0) return
+        val sx = dstW.toFloat() / srcW.toFloat()
+        val sy = dstH.toFloat() / srcH.toFloat()
+        val cx = (spec.xPx * sx).coerceIn(0f, (dstW - 1).toFloat())
+        val cy = (spec.yPx * sy).coerceIn(0f, (dstH - 1).toFloat())
+        val radius = (spec.radiusPx * ((sx + sy) * 0.5f)).coerceAtLeast(6f)
+        val arm = (spec.armPx * ((sx + sy) * 0.5f)).coerceAtLeast(radius + 3f)
+
+        // Outer white halo for contrast on dark backgrounds
+        val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 5f
+        }
+        val redPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 59, 48)
+            style = Paint.Style.STROKE
+            strokeWidth = 2.6f
+        }
+        for (p in arrayOf(haloPaint, redPaint)) {
+            canvas.drawCircle(cx, cy, radius, p)
+            canvas.drawLine(cx - arm, cy, cx + arm, cy, p)
+            canvas.drawLine(cx, cy - arm, cx, cy + arm, p)
+        }
+    }
+}

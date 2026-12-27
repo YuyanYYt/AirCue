@@ -1,0 +1,163 @@
+package com.aircue.android.engine
+
+import com.aircue.android.safety.Action
+import com.aircue.android.safety.WindowSnapshot
+
+/**
+ * Progress- and reversion-aware fast-burst loop detector.
+ *
+ * Port of AirCue macOS `FastBurstCycleDetector` (`SharedKVMemory.swift`):
+ * - Detects 1-step, 2-step, and 3-step stuck repeating loops.
+ * - Exempts legitimate productive repeats (e.g., typing calculator digits or scrolling 4 times)
+ *   up to [PRODUCTIVE_PERIOD_1_CEILING], while immediately catching oscillation/reversion loops.
+ */
+class FastBurstCycleDetector(
+    private val maxHistory: Int = DEFAULT_MAX_HISTORY
+) {
+    private data class Entry(
+        val sig: String,
+        val progressed: Boolean,
+        val windowKey: String,
+        val axDigest: Int
+    )
+
+    private val entries = ArrayList<Entry>()
+
+    fun reset() {
+        entries.clear()
+    }
+
+    /**
+     * Records one dispatched action and returns detected cycle length (`1`, `2`, or `3`), or `0`.
+     */
+    fun record(
+        action: Action,
+        progressed: Boolean = false,
+        windowKey: String = "",
+        axDigest: Int = 0
+    ): Int {
+        if (!hasSideEffect(action)) return 0
+        val sig = signature(action)
+        entries.add(Entry(sig, progressed, windowKey, axDigest))
+        if (entries.size > maxHistory) {
+            entries.removeAt(0)
+        }
+        return detectCycleLength()
+    }
+
+    fun detectCycleLength(): Int {
+        val n = entries.size
+        if (n < 2) return 0
+
+        // Period 1: repeated identical action
+        if (entries[n - 1].sig == entries[n - 2].sig) {
+            // Rule 1A: 2 consecutive non-progressing repeats -> immediate cycle
+            if (!entries[n - 1].progressed && !entries[n - 2].progressed) {
+                return 1
+            }
+            // Rule 1B: 3 consecutive identical actions reverting UI state (e.g., Play -> Pause -> Play)
+            if (n >= 3 &&
+                entries[n - 1].sig == entries[n - 3].sig &&
+                entries[n - 1].windowKey.isNotEmpty() &&
+                entries[n - 1].windowKey == entries[n - 3].windowKey &&
+                entries[n - 1].axDigest == entries[n - 3].axDigest &&
+                (entries[n - 1].windowKey != entries[n - 2].windowKey || entries[n - 1].axDigest != entries[n - 2].axDigest)
+            ) {
+                return 1
+            }
+            // Rule 1C: Runaway ceiling
+            var sameRun = 1
+            for (idx in n - 2 downTo 0) {
+                if (entries[idx].sig == entries[n - 1].sig) sameRun++ else break
+            }
+            if (sameRun >= PRODUCTIVE_PERIOD_1_CEILING) {
+                return 1
+            }
+        }
+
+        // Period 2..3: alternating oscillations (e.g., open -> close -> open -> close)
+        for (period in 2..3) {
+            if (n < period * 2) continue
+            val recent = entries.subList(n - period, n).map { it.sig }
+            val prior = entries.subList(n - period * 2, n - period).map { it.sig }
+            if (recent != prior || recent.toSet().size <= 1) continue
+
+            val hasStateContext = entries[n - 1].windowKey.isNotEmpty() &&
+                entries[n - 1 - period].windowKey.isNotEmpty()
+            val reverted = hasStateContext &&
+                entries[n - 1].windowKey == entries[n - 1 - period].windowKey &&
+                entries[n - 1].axDigest == entries[n - 1 - period].axDigest
+            if (!entries[n - 1].progressed || !entries[n - 1 - period].progressed || reverted || !hasStateContext) {
+                return period
+            }
+        }
+        return 0
+    }
+
+    companion object {
+        const val DEFAULT_MAX_HISTORY = 8
+        const val PRODUCTIVE_PERIOD_1_CEILING = 5
+
+        fun hasSideEffect(action: Action): Boolean = when (action) {
+            is Action.Inspect,
+            is Action.Move,
+            is Action.Wait,
+            is Action.Done,
+            is Action.Ask,
+            is Action.Annotate,
+            Action.ClearAnnotations,
+            Action.Release -> false
+            else -> true
+        }
+
+        fun windowKey(snapshot: WindowSnapshot): String {
+            val focused = snapshot.nodes.firstOrNull { it.focused }
+            val fx = focused?.bounds?.let { "${it.left}x${it.top}" } ?: "-"
+            return "${snapshot.packageName}|${snapshot.windowId}|${snapshot.title}|${focused?.className ?: ""}|$fx"
+        }
+
+        /**
+         * Timer-filtered structural digest so ticking 1 Hz clocks/playback timers do not mask
+         * genuine oscillation loops.
+         */
+        fun axDigest(snapshot: WindowSnapshot): Int {
+            var h = 17
+            h = 31 * h + snapshot.title.hashCode()
+            val limit = minOf(snapshot.nodes.size, 48)
+            for (i in 0 until limit) {
+                val n = snapshot.nodes[i]
+                val label = n.text.ifBlank { n.contentDescription }.trim()
+                if (label.isEmpty() || looksLikeTimer(label)) continue
+                h = 31 * h + n.className.hashCode()
+                h = 31 * h + label.hashCode()
+            }
+            return h
+        }
+
+        fun signature(action: Action): String = when (action) {
+            is Action.Click -> "click:${action.button.lowercase()}:${action.count}@${bin20(action.x)},${bin20(action.y)}"
+            is Action.LongPress -> "long_press@${bin20(action.x)},${bin20(action.y)}"
+            is Action.Move -> "move@${bin20(action.x)},${bin20(action.y)}"
+            is Action.Scroll -> "scroll@${bin20(action.x)},${bin20(action.y)}:${if (action.dy >= 0) "up" else "dn"}"
+            is Action.ClickElement -> "click_element#${action.id}"
+            is Action.Key -> "key:${action.keys.joinToString("+") { it.uppercase() }}"
+            is Action.GlobalAction -> "global:${action.action.name}"
+            is Action.Text -> "text:${CodePointUtil.takeCodePoints(action.text.trim(), 24)}"
+            is Action.Search -> "search:${action.scope ?: ""}:${CodePointUtil.takeCodePoints(action.text.trim(), 24)}"
+            is Action.Activate -> "activate:${action.app.trim().lowercase()}"
+            is Action.Close -> "close:${action.closeTarget}:${action.app ?: ""}"
+            is Action.Drag -> "drag:${bin20(action.from.x)},${bin20(action.from.y)}->${bin20(action.to.x)},${bin20(action.to.y)}"
+            is Action.Stroke -> {
+                val first = action.points.firstOrNull()
+                val last = action.points.lastOrNull()
+                "stroke:${action.points.size}:${first?.x ?: 0},${first?.y ?: 0}->${last?.x ?: 0},${last?.y ?: 0}"
+            }
+            else -> action::class.simpleName ?: "unknown"
+        }
+
+        private fun bin20(v: Int): Int = (v / 20) * 20
+
+        private val TIMER_PATTERN = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
+        private fun looksLikeTimer(label: String): Boolean = TIMER_PATTERN.matches(label)
+    }
+}

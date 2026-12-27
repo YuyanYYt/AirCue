@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Pure Compose app: inherit platform android:Theme.Material (no com.google.android.material XML dep) -->
+    <style name="Theme.AirCue" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/aircue_paper_light</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

@@ -1,0 +1,1880 @@
+package com.aircue.android.engine
+
+import com.aircue.android.model.ApiProtocol
+import com.aircue.android.model.ModelPromptBuilder
+import com.aircue.android.safety.Action
+import com.aircue.android.safety.ActionValidator
+import com.aircue.android.safety.CloseIdempotencyGuard
+import com.aircue.android.safety.CloseSnapshot
+import com.aircue.android.safety.CoordinateMapper
+import com.aircue.android.safety.CoordinateMode
+import com.aircue.android.safety.DestructiveGuard
+import com.aircue.android.safety.GlobalActionType
+import com.aircue.android.safety.IntRect
+import com.aircue.android.safety.PasswordManagerBlocklist
+import com.aircue.android.safety.PlatformFrame
+import com.aircue.android.safety.PromptSanitizer
+import com.aircue.android.safety.ReadBudget
+import com.aircue.android.safety.RedCrossSpec
+import com.aircue.android.safety.ReviewContext
+import com.aircue.android.safety.ReviewResult
+import com.aircue.android.safety.ReviewVerdict
+import com.aircue.android.safety.RiskPolicy
+import com.aircue.android.safety.ScreenGeometry
+import com.aircue.android.safety.TextSecurity
+import com.aircue.android.safety.ValidationResult
+import com.aircue.android.safety.WindowSnapshot
+import com.aircue.android.telemetry.CaptureSource
+import com.aircue.android.telemetry.FrameDeltaGate
+import com.aircue.android.telemetry.LatencyStage
+import com.aircue.android.telemetry.LatencyTimeline
+import com.aircue.android.telemetry.MetricsSnapshot
+import com.aircue.android.telemetry.NanoClock
+import com.aircue.android.telemetry.WallClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.Closeable
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Pure-Kotlin ports decouple `engine/` from concrete `model/` & `voice/` clients so
+ * `AirCueSession` runs 100% deterministically in pure-JVM integration tests.
+ */
+
+data class PlannedModelStep(
+    val actions: List<Action>,
+    val rawAssistantReply: String,
+    val spokeText: String? = null,
+    val finishReason: String = "stop",
+    val promptTokens: Long = 0L,
+    val completionTokens: Long = 0L,
+    val cachedPromptTokens: Long = 0L,
+    val cacheMissTokens: Long? = null,
+    val usageAvailable: Boolean = false,
+    val ttftMs: Long = 0L,
+    val isVoiceChannel: Boolean = false
+)
+
+data class ModelStepRequest(
+    val kvSnapshot: SharedVisionKVSession.KvSnapshot,
+    val geometry: ScreenGeometry,
+    val coordinateMode: CoordinateMode,
+    val isReflection: Boolean,
+    val guideMode: Boolean,
+    val hasWindowElements: Boolean
+)
+
+fun interface SessionModelPlanner {
+    suspend fun planStep(request: ModelStepRequest): PlannedModelStep
+}
+
+sealed interface SessionLocalProposal {
+    data class ActionProposal(val action: Action, val reason: String) : SessionLocalProposal
+    data class DeviceProposal(val control: DeviceControlType, val reason: String) : SessionLocalProposal
+}
+
+fun interface SessionLocalPlanner {
+    fun tryPlan(utterance: String, snapshot: WindowSnapshot?): SessionLocalProposal?
+}
+
+interface SessionVoicePort {
+    fun startListening()
+    fun stopListening()
+    fun setHardMuted(muted: Boolean, reason: String)
+    fun speakFeedback(text: String)
+    fun stopSpeaking()
+}
+
+interface SessionProfilePort {
+    fun loadUiState(): ModelConfigUiState
+    fun activeCoordinateMode(): CoordinateMode
+    fun activeModelSignature(): SharedVisionKVSession.KvSignature
+    fun isGuideModeSupported(): Boolean = true
+    fun isStrictMode(): Boolean
+    fun isControlledPasteEnabled(): Boolean
+    fun isDualBrainEnabled(): Boolean
+    fun maxImageEdge(): Int
+    fun jpegQuality(): Int
+    fun saveProfile(draft: ProfileEditDraft): ModelConfigUiState
+    fun createBlankProfile(): ModelConfigUiState
+    fun duplicateActiveProfile(): ModelConfigUiState
+    fun deleteProfile(name: String): ModelConfigUiState
+    fun switchProfile(name: String): ModelConfigUiState
+    fun toggleCoordinateMode(mode: CoordinateMode): ModelConfigUiState
+    fun addMemory(content: String): ModelConfigUiState
+    fun deleteMemory(id: String): ModelConfigUiState
+    fun clearMemories(): ModelConfigUiState
+    fun memoryPromptSummary(): String = ""
+}
+
+/**
+ * Core orchestration engine for AirCue Android.
+ *
+ * Enforces RFC-v2 invariants:
+ * - Single mutating [actionMutex] guarantees at most 1 action alters the screen at any instant.
+ * - Monotonic [sessionEpoch] & [steeringRevision] bumped synchronously BEFORE cancelling jobs.
+ * - `HARD_BLOCK` (lockscreen, `FLAG_SECURE`, `isPassword`, vaults/banks/2FA) hard-mutes audio,
+ *   purges [VoiceOnsetTimeline], cancels active runs, and can NEVER be overridden by `userConfirmed`.
+ * - `CONFIRM_OR_PAUSE` apps disable timeline caching by default and surface an amber privacy badge.
+ * - [ActionBatch] re-runs [DestructiveGuard.review] on a fresh [WindowSnapshot] before every step.
+ * - Never swallows [CancellationException].
+ */
+class AirCueSession(
+    private val captureProvider: ScreenCaptureProvider,
+    private val actionExecutor: ActionExecutor,
+    private val overlayController: OverlayController,
+    private val systemGuard: SystemGuardListener,
+    private val permissionNavigator: PermissionNavigator,
+    private val telemetry: LatencyTimeline,
+    private val modelPlanner: SessionModelPlanner,
+    private val localPlanner: SessionLocalPlanner = SessionLocalPlanner { _, _ -> null },
+    private val voicePort: SessionVoicePort? = null,
+    private val profilePort: SessionProfilePort? = null,
+    private val nanoClock: NanoClock = NanoClock.SYSTEM,
+    private val wallClock: WallClock = WallClock.SYSTEM,
+    private val workerDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val maxStepsPerRun: Int = DEFAULT_MAX_STEPS,
+    private val confirmTimeoutMs: Long = DEFAULT_CONFIRM_TIMEOUT_MS,
+    private val idleWaiter: IdleWaiter = IdleWaiter(nanoClock = { nanoClock.nowNanos() }),
+    private val customHardBlockPackages: Set<String> = emptySet(),
+    private val voiceOnsetTimeline: VoiceOnsetTimeline = VoiceOnsetTimeline(
+        nanoClock = nanoClock,
+        frameDeltaGate = telemetry.frameDeltaGate,
+        isScreenLockedProvider = { systemGuard.state.value.isScreenLocked || systemGuard.state.value.isScreenOff },
+        isSecureContextProvider = { false },
+        allowConfirmOrPauseCaching = false,
+        customHardBlockPackages = customHardBlockPackages
+    ),
+    private val sharedKv: SharedVisionKVSession = SharedVisionKVSession(),
+    private val dualBrain: DualBrainCoordinator = DualBrainCoordinator(),
+    externalScope: CoroutineScope? = null
+) : EngineUiController, Closeable {
+
+    private val ownsScope = externalScope == null
+    private val scope: CoroutineScope = externalScope ?: CoroutineScope(SupervisorJob() + workerDispatcher)
+
+    private val actionMutex = Mutex()
+    private val sessionEpoch = AtomicLong(0L)
+    private val steeringRevision = AtomicLong(0L)
+    private val isBusyOrQueued = AtomicBoolean(false)
+    private val dictationProtected = AtomicBoolean(false)
+    private val runLock = Any()
+    private var activeRunJob: Job? = null
+    private var pendingConfirmDeferred: CompletableDeferred<Boolean>? = null
+    @Volatile private var activeGoalText: String? = null
+    @Volatile private var lastNonWaitActionNanos: Long? = null
+    @Volatile private var lastObservedGeometry: ScreenGeometry? = null
+    @Volatile private var lastActionRedCross: RedCrossSpec? = null
+    @Volatile private var lastStepProgressed: Boolean = true
+    @Volatile private var previousFrameJpeg: ByteArray? = null
+    @Volatile private var pendingVoiceWindow: PendingVoiceWindow? = null
+    @Volatile private var hardMutedByPrivacy: Boolean = false
+    @Volatile private var lastRecordedKvResets: Int = 0
+    @Volatile private var lastKvSignature: SharedVisionKVSession.KvSignature? = null
+    private val closeGuard = CloseIdempotencyGuard()
+    private val cycleDetector = FastBurstCycleDetector()
+
+    private val _homeState = MutableStateFlow(HomeUiState())
+    override val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+
+    private val _permissionsState = MutableStateFlow(PermissionHealthState())
+    override val permissionsState: StateFlow<PermissionHealthState> = _permissionsState.asStateFlow()
+
+    private val _modelConfigState = MutableStateFlow(profilePort?.loadUiState() ?: ModelConfigUiState())
+    override val modelConfigState: StateFlow<ModelConfigUiState> = _modelConfigState.asStateFlow()
+
+    private val _diagnosticsState = MutableStateFlow(DiagnosticsUiState())
+    override val diagnosticsState: StateFlow<DiagnosticsUiState> = _diagnosticsState.asStateFlow()
+
+    private val _steeringPillState = MutableStateFlow(SteeringPillState())
+    override val steeringPillState: StateFlow<SteeringPillState> = _steeringPillState.asStateFlow()
+
+    private val _pendingConfirm = MutableStateFlow<SafetyConfirmCardUi?>(null)
+    override val pendingConfirm: StateFlow<SafetyConfirmCardUi?> = _pendingConfirm.asStateFlow()
+
+    val currentEpoch: Long get() = sessionEpoch.get()
+    val currentSteeringRevision: Long get() = steeringRevision.get()
+    val timelineCacheSize: Int get() = voiceOnsetTimeline.sceneCount
+    val isListening: Boolean get() = _homeState.value.isListening
+
+    private val observerJob: Job
+    private val metricsJob: Job
+
+    init {
+        observerJob = scope.launch {
+            systemGuard.state.collect { snap ->
+                handleSystemGuardUpdate(snap)
+            }
+        }
+        metricsJob = scope.launch {
+            telemetry.snapshot.collect { snap ->
+                val ui = mapMetricsToUi(snap)
+                _diagnosticsState.value = ui
+            }
+        }
+    }
+
+    override fun close() {
+        bumpEpochAndAbortLocked(SessionPhase.IDLE, "会话已关闭", keepListening = false)
+        voiceOnsetTimeline.purge()
+        sharedKv.reset()
+        observerJob.cancel()
+        metricsJob.cancel()
+        if (ownsScope) {
+            scope.cancel()
+        }
+    }
+
+    /**
+     * Synchronous partial-stop hook wired directly inside `VoiceTranscriptProcessor`'s serial lock
+     * so `sessionEpoch` advances BEFORE the next ASR packet can arrive (RFC-v2 §4.3).
+     */
+    fun handlePartialStopSync(stopPhrase: String, token: Long, onsetNanos: Long): Boolean {
+        if (dictationProtected.get()) return false
+        val stopAnchorStart = nanoClock.nowNanos()
+        val handles: AbortHandles
+        val abortEpoch: Long
+        synchronized(runLock) {
+            if (!isBusyOrQueued.get()) return false
+            handles = detachForAbortLocked()
+            abortEpoch = sessionEpoch.get()
+        }
+        handles.confirmToCancel?.complete(false)
+        handles.jobToCancel?.cancel()
+        val keepListening = _homeState.value.isListening
+        val msg = "已急停（$stopPhrase），继续聆听"
+        scope.launch {
+            performAbortSideEffects(SessionPhase.EMERGENCY_STOP, msg, keepListening, expectedEpoch = abortEpoch)
+        }
+        val stopDuration = (nanoClock.nowNanos() - stopAnchorStart).coerceAtLeast(0L)
+        telemetry.recordDurationNanos(
+            stage = LatencyStage.T3_BARGE_IN_STOP,
+            durationNanos = stopDuration,
+            outcome = "partial_stop",
+            details = mapOf("token" to token.toString(), "onset_delta_ms" to ((stopAnchorStart - onsetNanos) / 1_000_000L).toString())
+        )
+        return true
+    }
+
+    fun onVoicePartial(tail: String) {
+        val redacted = TextSecurity.redactSensitive(tail)
+        _homeState.update { it.copy(heardPartial = redacted) }
+        pushSteeringPill { it.copy(heardPartial = redacted) }
+    }
+
+    fun onVoiceSpeechActivity(active: Boolean, onsetNanos: Long) {
+        if (active) {
+            voiceOnsetTimeline.noteVoiceActivity(onsetNanos)
+            val snap = systemGuard.state.value
+            if (!snap.isScreenLocked && !snap.isScreenOff &&
+                !PasswordManagerBlocklist.shouldDisableTimelineCache(snap.activePackage, snap.activeActivity, snap.activeWindowTitle, customHardBlockPackages)
+            ) {
+                telemetry.frameDeltaGate.noteVoiceActivity(onsetNanos)
+            }
+        }
+    }
+
+    fun onVoiceMicLevel(level: Float) {
+        val clamped = level.coerceIn(0f, 1f)
+        pushSteeringPill { it.copy(micLevel = clamped) }
+    }
+
+    fun onMicPreempted(exhausted: Boolean, message: String) {
+        val safe = TextSecurity.redactSensitive(message)
+        _permissionsState.update { it.copy(micPreemptedWarning = true) }
+        pushSteeringPill { it.copy(micPreemptedWarning = true, bubbleReply = safe) }
+        if (exhausted) {
+            _homeState.update { it.copy(flashMessage = safe, isListening = false, sessionPhase = SessionPhase.IDLE) }
+        }
+    }
+
+    /**
+     * Entry point for finalized voice clauses or text instructions (steering supersedes active run).
+     */
+    fun submitUtterance(
+        rawUtterance: String,
+        onsetNanos: Long = nanoClock.nowNanos(),
+        endNanos: Long = onsetNanos,
+        isContinuation: Boolean = false
+    ) {
+        val clean = rawUtterance.trim()
+        if (clean.isEmpty()) return
+
+        val snap = systemGuard.state.value
+        val userAskedHome = isExplicitHomeEscape(clean)
+        if (snap.isScreenLocked || snap.isScreenOff) {
+            voiceOnsetTimeline.purge()
+            bumpEpochAndAbortLocked(SessionPhase.BLOCKED, "设备已锁屏，已拦截操作并清空缓存", keepListening = false)
+            telemetry.recordRiskBlock("screen_locked", "HIGH", snap.activePackage, "utterance")
+            return
+        }
+
+        // Atomically check busy state, supersede any in-flight run (even on continuation), and reserve epoch.
+        val myEpoch: Long
+        val priorHandles: AbortHandles?
+        val priorGoalToRecord: String?
+        synchronized(runLock) {
+            val hadActive = isBusyOrQueued.get() || activeRunJob?.isActive == true
+            if (hadActive) {
+                priorGoalToRecord = if (!isContinuation) activeGoalText else null
+                priorHandles = detachForAbortLocked()
+                if (!isContinuation) {
+                    steeringRevision.incrementAndGet()
+                }
+            } else {
+                priorGoalToRecord = null
+                priorHandles = null
+            }
+            myEpoch = sessionEpoch.get()
+            isBusyOrQueued.set(true)
+            activeGoalText = clean
+            pendingVoiceWindow = makePendingWindow(clean, onsetNanos, endNanos, snap)
+            dualBrain.bumpEpoch()
+            cycleDetector.reset()
+            lastStepProgressed = true
+            lastActionRedCross = null
+            previousFrameJpeg = null
+        }
+
+        if (priorHandles != null) {
+            priorHandles.confirmToCancel?.complete(false)
+            priorHandles.jobToCancel?.cancel()
+            if (!priorGoalToRecord.isNullOrEmpty()) {
+                sharedKv.recordLosslessInterrupt(
+                    note = "新指令接管：${CodePointUtil.takeCodePoints(TextSecurity.redactSensitive(clean), 100)}",
+                    expectedGeneration = sharedKv.currentGeneration,
+                    timestampNanos = nanoClock.nowNanos()
+                )
+            }
+            performAbortSideEffects(
+                nextPhase = SessionPhase.THINKING,
+                message = "已切换至新指令",
+                keepListening = _homeState.value.isListening,
+                expectedEpoch = myEpoch
+            )
+        }
+
+        val job = scope.launch {
+            try {
+                executeGoalLoop(
+                    goal = clean,
+                    runEpoch = myEpoch,
+                    speechStartedNanos = onsetNanos,
+                    userRequestedHomeEscape = userAskedHome
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (sessionEpoch.get() == myEpoch) {
+                    val safeMsg = CodePointUtil.takeCodePoints(
+                        TextSecurity.redactSensitive(t.message ?: "执行出错"),
+                        160
+                    )
+                    _homeState.update { it.copy(sessionPhase = SessionPhase.IDLE, bubbleReply = safeMsg) }
+                    pushSteeringPill { it.copy(phase = SessionPhase.IDLE, bubbleReply = safeMsg) }
+                }
+            } finally {
+                synchronized(runLock) {
+                    if (sessionEpoch.get() == myEpoch) {
+                        isBusyOrQueued.set(false)
+                        activeRunJob = null
+                    }
+                }
+            }
+        }
+        synchronized(runLock) {
+            if (sessionEpoch.get() == myEpoch) {
+                activeRunJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    /**
+     * Checks whether a newly received [PlatformFrame] is eligible for [VoiceOnsetTimeline]
+     * storage and records it (used by background frame samplers in `service/`).
+     */
+    fun onBackgroundFrame(
+        frame: PlatformFrame,
+        snapshot: WindowSnapshot?,
+        expectedGeneration: Long? = null
+    ): Boolean {
+        val guard = systemGuard.state.value
+        if (guard.isScreenLocked || guard.isScreenOff) {
+            voiceOnsetTimeline.purge()
+            return false
+        }
+        val pkg = snapshot?.packageName ?: guard.activePackage
+        val act = snapshot?.activityName ?: guard.activeActivity
+        val title = snapshot?.title ?: guard.activeWindowTitle
+        val winId = snapshot?.windowId ?: 0
+        val hasPwd = snapshot?.nodes?.any { it.isPassword } == true
+        val isSecure = snapshot?.isSecureWindow == true
+        return voiceOnsetTimeline.recordFrame(
+            frame = frame,
+            packageName = pkg,
+            activityName = act,
+            windowTitle = title,
+            windowId = winId,
+            isPassword = hasPwd,
+            isSecureWindow = isSecure,
+            expectedGeneration = expectedGeneration
+        )
+    }
+
+    val timelineGeneration: Long get() = voiceOnsetTimeline.currentGeneration
+
+    // -----------------------------------------------------------------------
+    // Core Goal Loop (L0 -> L1 -> L2 / Reflection -> Safety -> Execute -> Settle)
+    // -----------------------------------------------------------------------
+
+    private suspend fun executeGoalLoop(
+        goal: String,
+        runEpoch: Long,
+        speechStartedNanos: Long,
+        userRequestedHomeEscape: Boolean
+    ) {
+        val runId = "run-${UUID.randomUUID().toString().take(8)}"
+        ensureEpoch(runEpoch)
+        updatePhase(SessionPhase.THINKING, "正在分析指令…", expectedEpoch = runEpoch)
+
+        var ineffectiveSteps = 0
+        var lastSnapshot = captureProvider.snapshotWindow(ReadBudget())
+        var lastWindowSig = lastSnapshot?.signature ?: ""
+
+        // Step 0: L0 local fast-path (<50ms, 0 tokens). NEVER bypasses SafetyKernel!
+        val l0Proposal = localPlanner.tryPlan(goal, lastSnapshot)
+        if (l0Proposal != null) {
+            ensureEpoch(runEpoch)
+            val l0Handled = executeL0Proposal(
+                proposal = l0Proposal,
+                goal = goal,
+                snapshot = lastSnapshot,
+                runId = runId,
+                runEpoch = runEpoch,
+                speechStartedNanos = speechStartedNanos,
+                userRequestedHomeEscape = userRequestedHomeEscape
+            )
+            if (l0Handled) return
+        }
+
+        val guideMode = _homeState.value.guideMode
+        var activeBatch: ActionBatch? = null
+        var lastFrameLuma = ByteArray(0)
+
+        for (step in 1..maxStepsPerRun) {
+            ensureEpoch(runEpoch)
+
+            // 0. Pre-capture HARD_BLOCK gate (never screenshot lockscreen / FLAG_SECURE / password / vaults / payment apps).
+            val guardNow = systemGuard.state.value
+            val prePkg = lastSnapshot?.packageName?.ifBlank { guardNow.activePackage } ?: guardNow.activePackage
+            val preAct = lastSnapshot?.activityName?.ifBlank { guardNow.activeActivity } ?: guardNow.activeActivity
+            val preTitle = lastSnapshot?.title?.ifBlank { guardNow.activeWindowTitle } ?: guardNow.activeWindowTitle
+            val preHasPwd = lastSnapshot?.nodes?.any { it.isPassword } == true
+            val preIsSecure = lastSnapshot?.isSecureWindow == true
+            val prePolicy = PasswordManagerBlocklist.evaluate(prePkg, preAct, preTitle, customHardBlockPackages)
+            if (guardNow.isScreenLocked || guardNow.isScreenOff || preHasPwd || preIsSecure || prePolicy == RiskPolicy.HARD_BLOCK) {
+                voiceOnsetTimeline.purge()
+                updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "敏感页面 · 已静音并清空缓存")
+                telemetry.recordRiskBlock("pre_capture_hard_block", "HIGH", prePkg, "capture_gate")
+                if (userRequestedHomeEscape && !guardNow.isScreenLocked && !guardNow.isScreenOff) {
+                    val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
+                    finishRun(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "敏感页面已拦截", expectedEpoch = runEpoch)
+                } else {
+                    finishRun(SessionPhase.BLOCKED, "检测到锁屏/密码/敏感界面，已阻止截帧并清空时间轴", expectedEpoch = runEpoch)
+                }
+                return
+            }
+
+            // 1. If a bounded micro-batch is queued, pop ONLY after full fresh snapshot & per-step safety re-review!
+            val batchedAction = activeBatch?.let { batch ->
+                val freshSnap = captureProvider.snapshotWindow(ReadBudget()) ?: run {
+                    batch.invalidate()
+                    return@let null
+                }
+                val reviewCtx = buildReviewContext(
+                    snapshot = freshSnap,
+                    targetNode = null,
+                    utterance = goal,
+                    userRequestedHomeEscape = userRequestedHomeEscape
+                )
+                batch.next(
+                    freshSnapshot = freshSnap,
+                    currentEpoch = sessionEpoch.get(),
+                    baseReviewContext = reviewCtx,
+                    safetyReview = { act, ctx -> DestructiveGuard.review(act, ctx, customHardBlockPackages) }
+                )?.also { lastSnapshot = freshSnap }
+            }
+
+            if (batchedAction != null) {
+                val geom = captureProvider.currentGeometry() ?: lastObservedGeometry
+                if (geom != null) {
+                    val outcome = dispatchWithSafetyAndConfirm(
+                        action = batchedAction,
+                        snapshot = lastSnapshot,
+                        geometry = geom,
+                        goal = goal,
+                        runId = runId,
+                        step = step,
+                        runEpoch = runEpoch,
+                        speechStartedNanos = speechStartedNanos,
+                        userRequestedHomeEscape = userRequestedHomeEscape,
+                        alreadyApprovedInBatch = true
+                    )
+                    if (!outcome.executed) {
+                        activeBatch?.invalidate()
+                        return
+                    }
+                    // Wait for UI/IME/focus settlement between batched steps before re-snapshotting.
+                    val batchSettleAnchor = telemetry.startAnchor()
+                    val batchSettle = idleWaiter.awaitSettle(
+                        uiChangeCount = systemGuard.uiChangeCount,
+                        minInitialWaitMs = initialDwellFor(batchedAction),
+                        isCancelled = { sessionEpoch.get() != runEpoch }
+                    )
+                    telemetry.record(
+                        stage = LatencyStage.T9_IDLE_SETTLE,
+                        anchor = batchSettleAnchor,
+                        runId = runId,
+                        step = step,
+                        exitReason = batchSettle.exitReason.code
+                    )
+                    if (batchSettle.exitReason == SettleExitReason.CANCELLED) {
+                        throw CancellationException("Epoch changed during batch settle")
+                    }
+                    val afterSnap = captureProvider.snapshotWindow(ReadBudget())
+                    val moved = afterSnap != null && afterSnap.signature != lastWindowSig
+                    val focusMoved = focusChanged(lastSnapshot, afterSnap)
+                    activeBatch?.recordFeedback(
+                        batchedAction,
+                        changed = outcome.changed || batchSettle.changed || moved,
+                        focusMoved = focusMoved
+                    )
+                    lastSnapshot = afterSnap ?: lastSnapshot
+                    lastWindowSig = afterSnap?.signature ?: lastWindowSig
+                    continue
+                } else {
+                    activeBatch?.invalidate()
+                }
+            }
+
+            // 2. Capture frame (ref-counted hide) + A11y snapshot
+            val captureStart = telemetry.startAnchor()
+            val frameResult = overlayController.withHiddenForCapture(
+                includeApplicationOverlay = captureProvider.activeSource != CaptureSource.A11Y_WINDOW.wireName
+            ) {
+                captureProvider.captureFrame(expectedGeneration = voiceOnsetTimeline.currentGeneration)
+            }
+            val src = CaptureSource.fromWireName(captureProvider.activeSource)
+            telemetry.record(
+                stage = LatencyStage.T4_CAPTURE_SCREEN,
+                anchor = captureStart,
+                runId = runId,
+                step = step,
+                captureSource = src
+            )
+
+            ensureEpoch(runEpoch)
+
+            when (frameResult) {
+                CaptureResult.SecureBlocked -> {
+                    voiceOnsetTimeline.purge()
+                    updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "安全窗口（FLAG_SECURE）· 已暂停并清空缓存")
+                    telemetry.recordRiskBlock("flag_secure_capture", "HIGH", systemGuard.state.value.activePackage, "capture")
+                    // Only explicit home escape can bypass screen-content blocking.
+                    if (userRequestedHomeEscape) {
+                        val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
+                        finishRun(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "安全窗口已拦截", expectedEpoch = runEpoch)
+                    } else {
+                        finishRun(SessionPhase.BLOCKED, "当前为系统安全窗口（FLAG_SECURE），已停止自动化操作", expectedEpoch = runEpoch)
+                    }
+                    return
+                }
+                CaptureResult.RateLimited -> {
+                    val waitMs = telemetry.frameDeltaGate.recordRateLimited(nanoClock.nowNanos())
+                    val outcome = idleWaiter.awaitSettle(
+                        uiChangeCount = systemGuard.uiChangeCount,
+                        minInitialWaitMs = waitMs.toLong(),
+                        isCancelled = { sessionEpoch.get() != runEpoch }
+                    )
+                    if (outcome.exitReason == SettleExitReason.CANCELLED) throw CancellationException("Epoch changed")
+                    continue
+                }
+                is CaptureResult.Failed -> {
+                    finishRun(SessionPhase.IDLE, "屏幕采集失败：${TextSecurity.redactSensitive(frameResult.message)}", expectedEpoch = runEpoch)
+                    return
+                }
+                is CaptureResult.Success -> Unit
+            }
+
+            val windowSnapshot: WindowSnapshot?
+            val geometry: ScreenGeometry
+            val latestJpeg: ByteArray
+            val currentLuma: ByteArray
+            val redCrossForFrame: RedCrossSpec? = if (!lastStepProgressed) lastActionRedCross else null
+            val encodeAnchor = telemetry.startAnchor()
+            val frameData = frameResult.frame.use { frame ->
+                ensureEpoch(runEpoch)
+                val a11yAnchor = telemetry.startAnchor()
+                val snap = captureProvider.snapshotWindow(ReadBudget())
+                telemetry.record(
+                    stage = LatencyStage.T4_A11Y_TREE,
+                    anchor = a11yAnchor,
+                    runId = runId,
+                    step = step,
+                    app = snap?.packageName.orEmpty()
+                )
+                lastSnapshot = snap
+
+                telemetry.frameDeltaGate.recordCaptureSuccess(src, nanoClock.nowNanos())
+                val geom = frame.geometry
+                lastObservedGeometry = geom
+
+                val pkg = snap?.packageName ?: systemGuard.state.value.activePackage
+                val act = snap?.activityName ?: systemGuard.state.value.activeActivity
+                val title = snap?.title ?: systemGuard.state.value.activeWindowTitle
+                val hasPwd = snap?.nodes?.any { it.isPassword } == true
+                val isSecure = snap?.isSecureWindow == true
+                val pkgPolicy = PasswordManagerBlocklist.evaluate(pkg, act, title, customHardBlockPackages)
+
+                if (hasPwd || isSecure || pkgPolicy == RiskPolicy.HARD_BLOCK) {
+                    voiceOnsetTimeline.purge()
+                    updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "敏感页面 · 已静音并清空缓存")
+                    telemetry.recordRiskBlock("hard_block_surface", "HIGH", pkg, "frame_gate")
+                    return@use null
+                }
+                if (pkgPolicy == RiskPolicy.CONFIRM_OR_PAUSE) {
+                    updatePrivacyUi(PrivacyLevel.PRIVACY_PAUSE_AMBER, "隐私保护 · 仅实时帧")
+                } else {
+                    updatePrivacyUi(PrivacyLevel.NONE, "")
+                }
+
+                val luma = frame.computeDownsampledLuma(64, 64)
+                voiceOnsetTimeline.recordFrame(
+                    frame = frame,
+                    packageName = pkg,
+                    activityName = act,
+                    windowTitle = title,
+                    windowId = snap?.windowId ?: 0,
+                    isPassword = false,
+                    isSecureWindow = false,
+                    expectedGeneration = frame.generation,
+                    isCancelled = { sessionEpoch.get() != runEpoch }
+                )
+
+                val maxEdge = profilePort?.maxImageEdge() ?: DEFAULT_MAX_IMAGE_EDGE
+                val quality = profilePort?.jpegQuality() ?: DEFAULT_JPEG_QUALITY
+                val jpeg = frame.cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = redCrossForFrame)
+                Triple(snap, geom, luma to jpeg)
+            }
+            if (frameData == null) {
+                if (userRequestedHomeEscape) {
+                    val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
+                    finishRun(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "敏感页面已拦截", expectedEpoch = runEpoch)
+                } else {
+                    finishRun(SessionPhase.BLOCKED, "检测到密码/银行/支付敏感界面，已暂停自动化并清空时间轴", expectedEpoch = runEpoch)
+                }
+                return
+            }
+            windowSnapshot = frameData.first
+            geometry = frameData.second
+            currentLuma = frameData.third.first
+            latestJpeg = frameData.third.second
+            telemetry.record(
+                stage = LatencyStage.T5_RESIZE_ANNOTATE_ENCODE,
+                anchor = encodeAnchor,
+                runId = runId,
+                step = step,
+                captureSource = src
+            )
+
+            ensureEpoch(runEpoch)
+
+            // 3. Build SharedKV ephemeral probe (NO dynamic fields in Message 0!)
+            val temporalWindow = pendingVoiceWindow?.let { pending ->
+                voiceOnsetTimeline.buildWindow(
+                    pending = pending,
+                    currentPackage = windowSnapshot?.packageName ?: systemGuard.state.value.activePackage,
+                    currentActivity = windowSnapshot?.activityName ?: systemGuard.state.value.activeActivity,
+                    currentTitle = windowSnapshot?.title ?: systemGuard.state.value.activeWindowTitle,
+                    currentWindowId = windowSnapshot?.windowId ?: 0,
+                    currentLuma = currentLuma,
+                    lastNonWaitActionNanos = lastNonWaitActionNanos,
+                    nowNanos = nanoClock.nowNanos()
+                )
+            }
+            val coordMode = profilePort?.activeCoordinateMode() ?: CoordinateMode.NORMALIZED_1000
+            val shouldReflect = ineffectiveSteps >= 2 || cycleDetector.detectCycleLength() > 0
+            updatePhase(if (shouldReflect) SessionPhase.REFLECTING else SessionPhase.THINKING, if (shouldReflect) "反思校准中…" else "规划下一步…", expectedEpoch = runEpoch)
+
+            val probeText = buildProbeUserText(
+                goal = goal,
+                step = step,
+                windowSnapshot = windowSnapshot,
+                geometry = geometry,
+                coordinateMode = coordMode,
+                temporalHeader = temporalWindow?.promptHeader,
+                hasRedCross = redCrossForFrame != null,
+                isReflection = shouldReflect
+            )
+            val lockedWithElements = !guideMode
+            val kvSig = buildKvSignature(coordMode, guideMode, withElements = lockedWithElements)
+            lastKvSignature = kvSig
+            val apiProto = ApiProtocol.fromWireName(kvSig.apiProtocol)
+            val immutableSysPrompt = ModelPromptBuilder.buildImmutableSystemPrompt(
+                guideMode = guideMode,
+                useTools = kvSig.useToolCalls,
+                withElements = lockedWithElements,
+                speakWhileExecuting = false,
+                coordinateMode = coordMode
+            )
+            val immutableTools = if (kvSig.useToolCalls) {
+                ModelPromptBuilder.deterministicToolsString(
+                    apiProtocol = apiProto,
+                    guideMode = guideMode,
+                    withElements = lockedWithElements,
+                    siteEvidence = false,
+                    coordinateMode = coordMode
+                )
+            } else {
+                null
+            }
+            val kvSnapshot = sharedKv.buildProbeSnapshot(
+                signature = kvSig,
+                immutableSystemPrompt = immutableSysPrompt,
+                immutableToolsJson = immutableTools,
+                probe = SharedVisionKVSession.ProbeTurn(
+                    text = probeText,
+                    latestImageJpeg = latestJpeg,
+                    previousImageJpeg = if (shouldReflect) previousFrameJpeg else null,
+                    extraImages = temporalWindow?.toLabeledImages().orEmpty()
+                )
+            )
+            if (kvSnapshot.kvResetCount > lastRecordedKvResets) {
+                lastRecordedKvResets = kvSnapshot.kvResetCount
+                telemetry.recordKvReset("kv_compacted_or_reset")
+            }
+
+            // 4. Call planner (L1 fast or L2/reflection low-thinking)
+            val modelAnchor = telemetry.startAnchor()
+            val planned = modelPlanner.planStep(
+                ModelStepRequest(
+                    kvSnapshot = kvSnapshot,
+                    geometry = geometry,
+                    coordinateMode = coordMode,
+                    isReflection = shouldReflect,
+                    guideMode = guideMode,
+                    hasWindowElements = lockedWithElements
+                )
+            )
+            if (planned.ttftMs > 0L) {
+                telemetry.recordDurationNanos(LatencyStage.T6_MODEL_TTFT, planned.ttftMs * 1_000_000L, runId = runId, step = step)
+            }
+            telemetry.record(LatencyStage.T6_MODEL_TOTAL, modelAnchor, runId = runId, step = step)
+            telemetry.recordTokenUsage(
+                promptTokens = planned.promptTokens,
+                completionTokens = planned.completionTokens,
+                cachedTokens = planned.cachedPromptTokens,
+                cacheMissTokens = planned.cacheMissTokens,
+                isVoiceChannel = planned.isVoiceChannel,
+                usageAvailable = planned.usageAvailable
+            )
+
+            ensureEpoch(runEpoch)
+
+            if (planned.finishReason.equals("length", ignoreCase = true)) {
+                ineffectiveSteps++
+                continue
+            }
+
+            if (planned.actions.isEmpty()) {
+                finishRun(SessionPhase.IDLE, planned.spokeText ?: "未收到可执行动作", expectedEpoch = runEpoch)
+                return
+            }
+
+            val firstActionRaw = planned.actions.first()
+            // Ambient ignored probe MUST NOT mutate committed KV history!
+            if (firstActionRaw is Action.Done && firstActionRaw.completion == "ambient_ignored") {
+                finishRun(SessionPhase.IDLE, "", expectedEpoch = runEpoch)
+                return
+            }
+
+            // 5. Coordinate normalization + validation + safety + dispatch
+            val stepResult = dispatchWithSafetyAndConfirm(
+                action = firstActionRaw,
+                snapshot = windowSnapshot,
+                geometry = geometry,
+                goal = goal,
+                runId = runId,
+                step = step,
+                runEpoch = runEpoch,
+                speechStartedNanos = speechStartedNanos,
+                userRequestedHomeEscape = userRequestedHomeEscape,
+                alreadyApprovedInBatch = false
+            )
+
+            if (stepResult.terminalMessage != null) {
+                // Never persist raw/unredacted replies from blocked or secret-containing turns onto SharedKV.
+                if (!stepResult.skipKvCommit) {
+                    val safeReply = TextSecurity.redactSensitive(planned.rawAssistantReply)
+                    sharedKv.commitTurn(
+                        userText = probeText,
+                        assistantReply = safeReply,
+                        stepTag = "step_$step",
+                        expectedGeneration = kvSnapshot.generation,
+                        timestampNanos = nanoClock.nowNanos()
+                    )
+                }
+                finishRun(stepResult.terminalPhase ?: SessionPhase.IDLE, stepResult.terminalMessage, expectedEpoch = runEpoch)
+                return
+            }
+
+            if (!stepResult.executed) {
+                ineffectiveSteps++
+                lastStepProgressed = false
+                continue
+            }
+
+            // Commit text-only redacted turn onto SharedKV append-only tail.
+            sharedKv.commitTurn(
+                userText = probeText,
+                assistantReply = TextSecurity.redactSensitive(planned.rawAssistantReply),
+                stepTag = "step_$step",
+                expectedGeneration = kvSnapshot.generation,
+                timestampNanos = nanoClock.nowNanos()
+            )
+
+            val dispatchedAction = stepResult.normalizedAction ?: firstActionRaw
+            if (dispatchedAction !is Action.Wait && dispatchedAction !is Action.Annotate && dispatchedAction !is Action.ClearAnnotations) {
+                lastNonWaitActionNanos = nanoClock.nowNanos()
+                pendingVoiceWindow = null
+                lastActionRedCross = redCrossPointFor(dispatchedAction, geometry)
+            }
+
+            // 6. Queue remaining actions ONLY as a strict bounded ActionBatch (re-reviewed per step!).
+            if (planned.actions.size >= 2 && windowSnapshot != null) {
+                activeBatch = ActionBatch.tryCreate(planned.actions, windowSnapshot, runEpoch)
+            }
+
+            // 7. Event-driven IdleWaiter settle
+            val settleAnchor = telemetry.startAnchor()
+            val settleOutcome = idleWaiter.awaitSettle(
+                uiChangeCount = systemGuard.uiChangeCount,
+                minInitialWaitMs = initialDwellFor(dispatchedAction),
+                isCancelled = { sessionEpoch.get() != runEpoch }
+            )
+            telemetry.record(
+                stage = LatencyStage.T9_IDLE_SETTLE,
+                anchor = settleAnchor,
+                runId = runId,
+                step = step,
+                exitReason = settleOutcome.exitReason.code
+            )
+            if (settleOutcome.exitReason == SettleExitReason.CANCELLED) {
+                throw CancellationException("Epoch changed during settle")
+            }
+
+            val afterSnap = captureProvider.snapshotWindow(ReadBudget())
+            val windowChanged = afterSnap != null && afterSnap.signature != lastWindowSig
+            val progressed = stepResult.changed || settleOutcome.changed || windowChanged
+            lastStepProgressed = progressed
+            previousFrameJpeg = latestJpeg
+            if (progressed) {
+                ineffectiveSteps = 0
+            } else {
+                ineffectiveSteps++
+            }
+            if (afterSnap != null) {
+                val cycleLen = cycleDetector.record(
+                    action = dispatchedAction,
+                    progressed = progressed,
+                    windowKey = FastBurstCycleDetector.windowKey(afterSnap),
+                    axDigest = FastBurstCycleDetector.axDigest(afterSnap)
+                )
+                if (cycleLen > 0) {
+                    ineffectiveSteps = maxOf(ineffectiveSteps, 2)
+                }
+                lastWindowSig = afterSnap.signature
+            }
+            activeBatch?.recordFeedback(dispatchedAction, changed = progressed, focusMoved = focusChanged(windowSnapshot, afterSnap))
+            lastFrameLuma = currentLuma
+        }
+
+        finishRun(SessionPhase.IDLE, "已达到单次任务步数上限（$maxStepsPerRun 步），请确认当前进度。", expectedEpoch = runEpoch)
+    }
+
+    private suspend fun executeL0Proposal(
+        proposal: SessionLocalProposal,
+        goal: String,
+        snapshot: WindowSnapshot?,
+        runId: String,
+        runEpoch: Long,
+        speechStartedNanos: Long,
+        userRequestedHomeEscape: Boolean
+    ): Boolean {
+        val geom = captureProvider.currentGeometry() ?: lastObservedGeometry ?: defaultFallbackGeometry()
+        return when (proposal) {
+            is SessionLocalProposal.ActionProposal -> {
+                val res = dispatchWithSafetyAndConfirm(
+                    action = proposal.action,
+                    snapshot = snapshot,
+                    geometry = geom,
+                    goal = goal,
+                    runId = runId,
+                    step = 0,
+                    runEpoch = runEpoch,
+                    speechStartedNanos = speechStartedNanos,
+                    userRequestedHomeEscape = userRequestedHomeEscape,
+                    alreadyApprovedInBatch = false
+                )
+                if (res.executed || res.terminalMessage != null) {
+                    finishRun(res.terminalPhase ?: SessionPhase.IDLE, res.terminalMessage ?: proposal.reason, expectedEpoch = runEpoch)
+                    true
+                } else false
+            }
+            is SessionLocalProposal.DeviceProposal -> {
+                val guard = systemGuard.state.value
+                if (guard.isScreenLocked || guard.isScreenOff) return true
+                val execAnchor = telemetry.startAnchor()
+                val outcome = actionMutex.withLock {
+                    ensureEpoch(runEpoch)
+                    actionExecutor.executeDeviceControl(proposal.control)
+                }
+                telemetry.record(LatencyStage.T8_ACTION_DISPATCH, execAnchor, runId = runId, step = 0, outcome = outcome.path)
+                updateLastAction(proposal.reason, outcome)
+                finishRun(SessionPhase.IDLE, if (outcome.dispatched) proposal.reason else (outcome.errorMessage ?: "控制失败"), expectedEpoch = runEpoch)
+                true
+            }
+        }
+    }
+
+    private data class DispatchStepResult(
+        val executed: Boolean,
+        val changed: Boolean = false,
+        val normalizedAction: Action? = null,
+        val terminalPhase: SessionPhase? = null,
+        val terminalMessage: String? = null,
+        val skipKvCommit: Boolean = false
+    )
+
+    private suspend fun dispatchWithSafetyAndConfirm(
+        action: Action,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+        goal: String,
+        runId: String,
+        step: Int,
+        runEpoch: Long,
+        speechStartedNanos: Long,
+        userRequestedHomeEscape: Boolean,
+        alreadyApprovedInBatch: Boolean
+    ): DispatchStepResult {
+        val safetyAnchor = telemetry.startAnchor()
+
+        // Single-line text sanitization MUST run before ActionValidator.validate (which rejects raw \r/\n).
+        // Coordinate normalization is performed strictly once at the model/planner boundary (RFC-v2 §4.1).
+        val focusedNode = snapshot?.nodes?.firstOrNull { it.focused }
+        val isSingleLine = focusedNode != null && focusedNode.editable &&
+            !focusedNode.className.contains("MultiAutoComplete", ignoreCase = true)
+        val preSanitizedAction = if (action is Action.Text && isSingleLine) {
+            val stripped = TextSecurity.stripLineBreaksForSingleLine(action.text)
+            if (stripped.isBlank()) {
+                return DispatchStepResult(false, terminalMessage = "单行输入内容为空", skipKvCommit = true)
+            }
+            Action.Text(stripped)
+        } else {
+            action
+        }
+
+        val validated = when (val vr = ActionValidator.validate(preSanitizedAction)) {
+            is ValidationResult.Valid -> vr.action
+            is ValidationResult.Invalid -> {
+                telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "invalid")
+                return DispatchStepResult(false, terminalMessage = vr.error, skipKvCommit = true)
+            }
+        }
+
+        // Terminal pure actions
+        if (validated is Action.Done) {
+            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "done")
+            return DispatchStepResult(false, terminalPhase = SessionPhase.IDLE, terminalMessage = validated.summary.ifEmpty { "已完成" })
+        }
+        if (validated is Action.Ask) {
+            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "ask")
+            return DispatchStepResult(false, terminalPhase = SessionPhase.IDLE, terminalMessage = validated.question)
+        }
+        if (validated is Action.Release) {
+            actionExecutor.cancelActiveGestures()
+            return DispatchStepResult(true, changed = false, normalizedAction = validated)
+        }
+        if (validated is Action.Wait) {
+            val outcome = idleWaiter.awaitSettle(
+                uiChangeCount = systemGuard.uiChangeCount,
+                minInitialWaitMs = validated.ms.toLong().coerceIn(0L, 10_000L),
+                isCancelled = { sessionEpoch.get() != runEpoch }
+            )
+            if (outcome.exitReason == SettleExitReason.CANCELLED) throw CancellationException("Epoch changed")
+            return DispatchStepResult(true, changed = outcome.changed, normalizedAction = validated)
+        }
+
+        val safeAction = validated
+        val targetNode = resolveTargetNode(safeAction, snapshot, geometry)
+        var reviewCtx = buildReviewContext(
+            snapshot = snapshot,
+            targetNode = targetNode,
+            utterance = goal,
+            userRequestedHomeEscape = userRequestedHomeEscape
+        )
+        var review = DestructiveGuard.review(safeAction, reviewCtx, customHardBlockPackages)
+        telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = review.verdict.name.lowercase())
+
+        // Causal close idempotency guard (1 close/turn + 800ms reaction cascade)
+        if (safeAction is Action.Close && safeAction.closeTarget.equals("window", ignoreCase = true) && snapshot != null) {
+            val closeSnap = CloseSnapshot(snapshot.packageName, snapshot.windowId, snapshot.title)
+            when (val cd = closeGuard.evaluateClose(closeSnap, safeAction.app != null, goal, runEpoch, speechStartedNanos)) {
+                is com.aircue.android.safety.CloseGuardDecision.BlockDuplicateTurn -> {
+                    telemetry.recordRiskBlock("close_duplicate_turn", "HIGH", snapshot.packageName, "close")
+                    return DispatchStepResult(false, terminalMessage = cd.reason, skipKvCommit = true)
+                }
+                is com.aircue.android.safety.CloseGuardDecision.BlockCausalCascade -> {
+                    telemetry.recordRiskBlock("close_causal_cascade", "HIGH", snapshot.packageName, "close")
+                    return DispatchStepResult(false, terminalMessage = cd.reason, skipKvCommit = true)
+                }
+                com.aircue.android.safety.CloseGuardDecision.Allow -> Unit
+            }
+        }
+
+        if (review.verdict == ReviewVerdict.BLOCK) {
+            telemetry.recordRiskBlock(
+                ruleName = review.ruleName.ifEmpty { "safety_block" },
+                riskLevel = review.risk.name,
+                redactedApp = reviewCtx.packageName,
+                actionKind = safeAction::class.simpleName ?: "action"
+            )
+            val blockedPhase = if (review.ruleName == "hard_block_context") SessionPhase.BLOCKED else SessionPhase.IDLE
+            return DispatchStepResult(false, terminalPhase = blockedPhase, terminalMessage = review.reason, skipKvCommit = true)
+        }
+
+        // Overlay annotations are allowed ONLY after passing DestructiveGuard HARD_BLOCK checks.
+        if (safeAction is Action.Annotate) {
+            val topLeft = CoordinateMapper.toPhysicalPoint(safeAction.x, safeAction.y, geometry)
+                ?: return DispatchStepResult(false, terminalMessage = "标注坐标无效", skipKvCommit = true)
+            val bottomRight = CoordinateMapper.toPhysicalPoint(
+                (safeAction.x + safeAction.w).coerceIn(0, 1000),
+                (safeAction.y + safeAction.h).coerceIn(0, 1000),
+                geometry
+            ) ?: topLeft
+            val item = AnnotationOverlayItem(
+                shape = parseOverlayShape(safeAction.shape),
+                bounds = IntRect(topLeft.x, topLeft.y, maxOf(topLeft.x + 1, bottomRight.x), maxOf(topLeft.y + 1, bottomRight.y)),
+                label = TextSecurity.redactSensitive(safeAction.label),
+                color = safeAction.color ?: "#007AFF"
+            )
+            overlayController.showAnnotations(listOf(item), geometry)
+            _homeState.update { it.copy(activeAnnotationsCount = 1) }
+            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "annotate")
+            return DispatchStepResult(true, changed = true, normalizedAction = safeAction)
+        }
+        if (safeAction is Action.ClearAnnotations) {
+            overlayController.clearAnnotations()
+            _homeState.update { it.copy(activeAnnotationsCount = 0) }
+            return DispatchStepResult(true, changed = true, normalizedAction = safeAction)
+        }
+
+        var execSnapshot: WindowSnapshot? = snapshot
+        var execGeometry: ScreenGeometry = geometry
+        if (review.verdict == ReviewVerdict.CONFIRM) {
+            if (alreadyApprovedInBatch) {
+                return DispatchStepResult(false, terminalMessage = "微批中检测到需确认操作，已中止批执行", skipKvCommit = true)
+            }
+            val approved = awaitUserConfirmation(safeAction, review, reviewCtx, runEpoch)
+            if (!approved) {
+                telemetry.recordRiskBlock(
+                    ruleName = review.ruleName.ifEmpty { "user_denied" },
+                    riskLevel = review.risk.name,
+                    redactedApp = reviewCtx.packageName,
+                    actionKind = safeAction::class.simpleName ?: "action"
+                )
+                return DispatchStepResult(false, terminalPhase = SessionPhase.IDLE, terminalMessage = "已取消敏感操作", skipKvCommit = true)
+            }
+            // Re-verify fresh context & geometry after confirmation: userConfirmed NEVER overrides HARD_BLOCK!
+            val freshSnap = captureProvider.snapshotWindow(ReadBudget())
+            val freshGeom = captureProvider.currentGeometry() ?: geometry
+            execSnapshot = freshSnap ?: snapshot
+            execGeometry = freshGeom
+            reviewCtx = buildReviewContext(
+                snapshot = execSnapshot,
+                targetNode = resolveTargetNode(safeAction, execSnapshot, execGeometry),
+                utterance = goal,
+                userRequestedHomeEscape = userRequestedHomeEscape
+            ).copy(userConfirmed = true)
+            review = DestructiveGuard.review(safeAction, reviewCtx, customHardBlockPackages)
+            if (review.verdict != ReviewVerdict.ALLOW) {
+                telemetry.recordRiskBlock(review.ruleName.ifEmpty { "post_confirm_block" }, "HIGH", reviewCtx.packageName, safeAction::class.simpleName ?: "action")
+                return DispatchStepResult(false, terminalPhase = SessionPhase.BLOCKED, terminalMessage = review.reason, skipKvCommit = true)
+            }
+        }
+
+        // Dispatch strictly inside the single-executor Mutex.
+        updatePhase(SessionPhase.EXECUTING, "正在执行操作…", expectedEpoch = runEpoch)
+        val execAnchor = telemetry.startAnchor()
+        val outcome = actionMutex.withLock {
+            ensureEpoch(runEpoch)
+            val freshGeom = captureProvider.currentGeometry()
+            if (freshGeom != null && !freshGeom.matchesGeometry(execGeometry)) {
+                return@withLock ExecutionOutcome(false, "stale_geometry", errorMessage = "屏幕方向或尺寸已变化，已取消本次动作")
+            }
+            val pasteAllowed = (profilePort?.isControlledPasteEnabled() == true) &&
+                !reviewCtx.isPasswordField &&
+                !reviewCtx.isSecureWindow &&
+                !reviewCtx.isKeyguardLocked &&
+                !PasswordManagerBlocklist.shouldDisableTimelineCache(
+                    reviewCtx.packageName, reviewCtx.activityName, reviewCtx.windowTitle, customHardBlockPackages
+                )
+            actionExecutor.execute(
+                action = safeAction,
+                snapshot = execSnapshot,
+                geometry = execGeometry,
+                isSingleLineEditable = isSingleLine,
+                controlledPasteAllowed = pasteAllowed
+            )
+        }
+        telemetry.record(LatencyStage.T8_ACTION_DISPATCH, execAnchor, runId = runId, step = step, app = reviewCtx.packageName, outcome = outcome.path)
+
+        if (safeAction is Action.Close && safeAction.closeTarget.equals("window", ignoreCase = true) && execSnapshot != null && outcome.dispatched) {
+            closeGuard.recordClose(
+                closeTarget = "window",
+                before = CloseSnapshot(execSnapshot.packageName, execSnapshot.windowId, execSnapshot.title),
+                verified = true,
+                voiceEpoch = runEpoch,
+                speechStartedNanos = speechStartedNanos,
+                completedNanos = nanoClock.nowNanos()
+            )
+        }
+
+        updateLastAction(describeAction(safeAction), outcome)
+        val feedbackAnchor = telemetry.startAnchor()
+        val feedbackText = if (outcome.dispatched) describeAction(safeAction) else (outcome.errorMessage ?: "操作未执行")
+        pushSteeringPill { it.copy(bubbleReply = feedbackText, lastLatencyMs = outcome.latencyMs) }
+        telemetry.record(LatencyStage.T10_FEEDBACK_RENDER, feedbackAnchor, runId = runId, step = step)
+
+        return DispatchStepResult(
+            executed = outcome.dispatched,
+            changed = outcome.dispatched && !outcome.unsupported,
+            normalizedAction = safeAction,
+            terminalMessage = if (outcome.unsupported) outcome.errorMessage else null
+        )
+    }
+
+    private suspend fun dispatchHomeEscape(runId: String, step: Int, runEpoch: Long): ExecutionOutcome {
+        val geom = captureProvider.currentGeometry() ?: defaultFallbackGeometry()
+        val execAnchor = telemetry.startAnchor()
+        val outcome = actionMutex.withLock {
+            ensureEpoch(runEpoch)
+            actionExecutor.execute(Action.GlobalAction(GlobalActionType.HOME), null, geom)
+        }
+        telemetry.record(LatencyStage.T8_ACTION_DISPATCH, execAnchor, runId = runId, step = step, outcome = outcome.path)
+        return outcome
+    }
+
+    private suspend fun awaitUserConfirmation(
+        action: Action,
+        review: ReviewResult,
+        ctx: ReviewContext,
+        runEpoch: Long
+    ): Boolean {
+        val actionDetail = buildString {
+            append("目标应用：").append(TextSecurity.redactSensitive(ctx.packageName))
+            if (ctx.targetLabel.isNotBlank()) {
+                append("\n目标控件：").append(CodePointUtil.takeCodePoints(TextSecurity.redactSensitive(ctx.targetLabel), 80))
+            }
+            if (action is Action.Text) {
+                append("\n输入内容：").append(CodePointUtil.takeCodePoints(TextSecurity.redactSensitive(action.text), 80))
+            } else if (action is Action.Activate) {
+                append("\n启动对象：").append(CodePointUtil.takeCodePoints(TextSecurity.redactSensitive(action.app), 80))
+            }
+        }
+        val card = SafetyConfirmCardUi(
+            cardId = UUID.randomUUID().toString(),
+            title = "需要确认：${describeAction(action)}",
+            detail = actionDetail,
+            reason = review.reason,
+            appName = ctx.packageName,
+            riskLevel = review.risk.name,
+            actionKind = action::class.simpleName ?: "action",
+            isHardBlock = review.verdict == ReviewVerdict.BLOCK,
+            coordinateHint = when (action) {
+                is Action.Click -> "(${action.x}, ${action.y})"
+                is Action.LongPress -> "(${action.x}, ${action.y})"
+                is Action.Drag -> "(${action.from.x}, ${action.from.y})→(${action.to.x}, ${action.to.y})"
+                else -> null
+            }
+        )
+        val deferred = CompletableDeferred<Boolean>()
+        synchronized(runLock) {
+            if (sessionEpoch.get() != runEpoch) return false
+            pendingConfirmDeferred?.complete(false)
+            pendingConfirmDeferred = deferred
+        }
+        _pendingConfirm.value = card
+        // Mirror inline into SteeringPillState to survive MIUI 10021 background popup rejections!
+        pushSteeringPill { it.copy(visible = true, pendingConfirm = card) }
+        return try {
+            withTimeoutOrNull(confirmTimeoutMs) { deferred.await() } ?: false
+        } finally {
+            synchronized(runLock) {
+                if (pendingConfirmDeferred === deferred) pendingConfirmDeferred = null
+            }
+            if (_pendingConfirm.value?.cardId == card.cardId) {
+                _pendingConfirm.value = null
+            }
+            pushSteeringPill { if (it.pendingConfirm?.cardId == card.cardId) it.copy(pendingConfirm = null) else it }
+        }
+    }
+
+    private fun handleSystemGuardUpdate(snap: SystemGuardSnapshot) {
+        val zombie = snap.isAccessibilitySettingOn && !snap.isAccessibilityConnected
+        _permissionsState.update {
+            it.copy(
+                accessibilitySettingOn = snap.isAccessibilitySettingOn,
+                accessibilityConnected = snap.isAccessibilityConnected,
+                accessibilityZombie = zombie,
+                microphoneGranted = snap.microphoneGranted,
+                notificationsGranted = snap.notificationsGranted,
+                overlayGranted = snap.overlayGranted,
+                overlayUsingFallback = snap.overlayUsingFallback,
+                mediaProjectionActive = snap.isProjectionActive,
+                batteryOptimizationIgnored = snap.batteryOptimizationIgnored,
+                showRestrictedSettingsGuide = snap.showRestrictedSettingsGuide,
+                deviceBrand = snap.deviceBrand,
+                harmonyNextUnsupported = snap.harmonyNextUnsupported,
+                fgsStartFailureReason = snap.fgsStartFailureReason
+            )
+        }
+        _homeState.update { it.copy(permissions = _permissionsState.value) }
+
+        val pkgPolicy = PasswordManagerBlocklist.evaluate(
+            snap.activePackage, snap.activeActivity, snap.activeWindowTitle, customHardBlockPackages
+        )
+        val hardBlock = snap.isScreenLocked || snap.isScreenOff || pkgPolicy == RiskPolicy.HARD_BLOCK
+        if (hardBlock) {
+            voiceOnsetTimeline.purge()
+            if (!hardMutedByPrivacy) {
+                hardMutedByPrivacy = true
+                voicePort?.setHardMuted(true, if (snap.isScreenLocked || snap.isScreenOff) "screen_locked" else "sensitive_app")
+            }
+            val msg = if (snap.isScreenLocked || snap.isScreenOff) "已锁屏 · 已静音并清空缓存" else "敏感页面 · 已静音并清空缓存"
+            updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, msg)
+            if (isBusyOrQueued.get()) {
+                bumpEpochAndAbortLocked(SessionPhase.BLOCKED, msg, keepListening = _homeState.value.isListening)
+            } else if (_homeState.value.sessionPhase != SessionPhase.BLOCKED) {
+                _homeState.update { it.copy(sessionPhase = SessionPhase.BLOCKED, bubbleReply = msg) }
+                pushSteeringPill { it.copy(phase = SessionPhase.BLOCKED, bubbleReply = msg) }
+            }
+        } else {
+            if (hardMutedByPrivacy) {
+                hardMutedByPrivacy = false
+                voicePort?.setHardMuted(false, "safe_surface")
+            }
+            if (pkgPolicy == RiskPolicy.CONFIRM_OR_PAUSE) {
+                updatePrivacyUi(PrivacyLevel.PRIVACY_PAUSE_AMBER, "隐私保护 · 仅实时帧")
+            } else {
+                updatePrivacyUi(PrivacyLevel.NONE, "")
+            }
+            if (_homeState.value.sessionPhase == SessionPhase.BLOCKED) {
+                val restored = if (_homeState.value.isListening) SessionPhase.LISTENING else SessionPhase.IDLE
+                _homeState.update { it.copy(sessionPhase = restored) }
+                pushSteeringPill { it.copy(phase = restored) }
+            }
+        }
+    }
+
+    private data class AbortHandles(
+        val jobToCancel: Job?,
+        val confirmToCancel: CompletableDeferred<Boolean>?
+    )
+
+    private fun detachForAbortLocked(): AbortHandles {
+        sessionEpoch.incrementAndGet()
+        dualBrain.bumpEpoch()
+        val job = activeRunJob
+        activeRunJob = null
+        val confirm = pendingConfirmDeferred
+        pendingConfirmDeferred = null
+        isBusyOrQueued.set(false)
+        activeGoalText = null
+        return AbortHandles(job, confirm)
+    }
+
+    private fun performAbortSideEffects(
+        nextPhase: SessionPhase,
+        message: String,
+        keepListening: Boolean,
+        expectedEpoch: Long? = null
+    ) {
+        actionExecutor.cancelActiveGestures()
+        voicePort?.stopSpeaking()
+        if (!keepListening) {
+            voicePort?.stopListening()
+        }
+        val shouldApplyUi = synchronized(runLock) {
+            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) {
+                false
+            } else {
+                _pendingConfirm.value = null
+                _homeState.update {
+                    it.copy(
+                        sessionPhase = nextPhase,
+                        isListening = keepListening,
+                        bubbleReply = message,
+                        flashMessage = message
+                    )
+                }
+                true
+            }
+        }
+        if (shouldApplyUi) {
+            pushSteeringPill {
+                it.copy(
+                    phase = nextPhase,
+                    bubbleReply = message,
+                    pendingConfirm = null,
+                    visible = it.visible
+                )
+            }
+        }
+    }
+
+    private fun bumpEpochAndAbortLocked(nextPhase: SessionPhase, message: String, keepListening: Boolean) {
+        val abortEpoch: Long
+        val handles = synchronized(runLock) {
+            detachForAbortLocked().also { abortEpoch = sessionEpoch.get() }
+        }
+        handles.confirmToCancel?.complete(false)
+        handles.jobToCancel?.cancel()
+        performAbortSideEffects(nextPhase, message, keepListening, expectedEpoch = abortEpoch)
+    }
+
+    // -----------------------------------------------------------------------
+    // EngineUiController Implementation
+    // -----------------------------------------------------------------------
+
+    override fun onToggleListening() {
+        val snap = systemGuard.state.value
+        val currentlyListening = _homeState.value.isListening
+        if (currentlyListening) {
+            voicePort?.stopListening()
+            systemGuard.stopVoiceForegroundService()
+            _homeState.update { it.copy(isListening = false, sessionPhase = SessionPhase.IDLE) }
+            pushSteeringPill { it.copy(phase = SessionPhase.IDLE) }
+            return
+        }
+        if (snap.isScreenLocked || snap.isScreenOff) {
+            _homeState.update { it.copy(flashMessage = "请先解锁屏幕再开启语音监听") }
+            return
+        }
+        if (!snap.microphoneGranted) {
+            _homeState.update { it.copy(flashMessage = "请先授予麦克风权限") }
+            return
+        }
+        val fgsOk = systemGuard.startVoiceForegroundService()
+        if (!fgsOk) {
+            _homeState.update { it.copy(flashMessage = snap.fgsStartFailureReason ?: "无法启动前台语音服务，请回到前台重试") }
+            return
+        }
+        voicePort?.startListening()
+        _homeState.update { it.copy(isListening = true, sessionPhase = SessionPhase.LISTENING) }
+        pushSteeringPill { it.copy(visible = _homeState.value.overlayEnabled, phase = SessionPhase.LISTENING) }
+    }
+
+    override fun onEmergencyStop() {
+        val anchor = telemetry.startAnchor()
+        bumpEpochAndAbortLocked(SessionPhase.EMERGENCY_STOP, "已急停，所有动作已冻结", keepListening = _homeState.value.isListening)
+        telemetry.record(LatencyStage.T3_BARGE_IN_STOP, anchor, outcome = "manual_stop")
+    }
+
+    override fun onSubmitTextInstruction(text: String) {
+        submitUtterance(text)
+    }
+
+    override fun onSetGuideMode(enabled: Boolean) {
+        _homeState.update { it.copy(guideMode = enabled) }
+        pushSteeringPill { it.copy(guideMode = enabled) }
+    }
+
+    override fun onSetOverlayEnabled(enabled: Boolean) {
+        _homeState.update { it.copy(overlayEnabled = enabled) }
+        pushSteeringPill { it.copy(visible = enabled) }
+    }
+
+    override fun onClearAnnotations() {
+        overlayController.clearAnnotations()
+        _homeState.update { it.copy(activeAnnotationsCount = 0) }
+    }
+
+    private fun syncProfileState(updated: ModelConfigUiState) {
+        _modelConfigState.value = updated
+        _homeState.update {
+            it.copy(
+                profiles = updated.profiles,
+                activeProfileSummary = updated.profiles.firstOrNull { p -> p.isActive }
+            )
+        }
+    }
+
+    override fun onSwitchProfile(name: String) {
+        profilePort?.let { port ->
+            val updated = port.switchProfile(name)
+            syncProfileState(updated)
+            sharedKv.reset()
+            telemetry.recordKvReset("profile_switched")
+        }
+    }
+
+    override fun onSetPillTextInputActive(active: Boolean) {
+        dictationProtected.set(active)
+        pushSteeringPill { it.copy(isTextInputActive = active) }
+    }
+
+    override fun onDismissFlash() {
+        _homeState.update { it.copy(flashMessage = "") }
+    }
+
+    override fun onConfirmDecision(cardId: String, approved: Boolean) {
+        val current = _pendingConfirm.value ?: return
+        if (current.cardId != cardId) return
+        if (approved && current.isHardBlock) return
+        val deferred = synchronized(runLock) { pendingConfirmDeferred }
+        deferred?.complete(approved)
+    }
+
+    override fun onPermissionAction(action: PermissionAction) {
+        if (action == PermissionAction.REQUEST_MEDIA_PROJECTION) {
+            systemGuard.startProjectionRequest()
+            return
+        }
+        permissionNavigator.perform(action)
+    }
+
+    override fun onRefreshPermissions() {
+        systemGuard.refreshPermissions()
+    }
+
+    override fun onSaveProfile(draft: ProfileEditDraft) {
+        profilePort?.let {
+            syncProfileState(it.saveProfile(draft))
+            sharedKv.reset()
+            telemetry.recordKvReset("profile_saved")
+        }
+    }
+
+    override fun onCreateBlankProfile() {
+        profilePort?.let { syncProfileState(it.createBlankProfile()) }
+    }
+
+    override fun onDuplicateActiveProfile() {
+        profilePort?.let { syncProfileState(it.duplicateActiveProfile()) }
+    }
+
+    override fun onDeleteProfile(name: String) {
+        profilePort?.let { syncProfileState(it.deleteProfile(name)) }
+    }
+
+    override fun onToggleCoordinateMode(coordinateMode: String) {
+        val mode = if (coordinateMode == CoordinateMode.IMAGE_PIXELS.name) {
+            CoordinateMode.IMAGE_PIXELS
+        } else {
+            CoordinateMode.NORMALIZED_1000
+        }
+        profilePort?.let {
+            syncProfileState(it.toggleCoordinateMode(mode))
+            sharedKv.reset()
+            telemetry.recordKvReset("coordinate_mode_changed")
+        }
+    }
+
+    override fun onRunCalibrationTest() {
+        val geom = captureProvider.currentGeometry() ?: lastObservedGeometry
+        if (geom == null || !geom.isValid()) {
+            _modelConfigState.update {
+                it.copy(
+                    calibrationState = CalibrationTestState.FAILED,
+                    calibrationMessage = "当前无有效屏幕尺寸，请先连接无障碍服务或授权屏幕采集。"
+                )
+            }
+            return
+        }
+        _modelConfigState.update { it.copy(calibrationState = CalibrationTestState.RUNNING, calibrationMessage = "正在标注屏幕中心参考框…") }
+        val center = CoordinateMapper.toPhysicalPoint(500, 500, geom)
+        if (center == null) {
+            _modelConfigState.update { it.copy(calibrationState = CalibrationTestState.FAILED, calibrationMessage = "坐标映射失败") }
+            return
+        }
+        val box = IntRect(
+            left = (center.x - 60).coerceAtLeast(0),
+            top = (center.y - 60).coerceAtLeast(0),
+            right = (center.x + 60).coerceAtMost(geom.screenWidth),
+            bottom = (center.y + 60).coerceAtMost(geom.screenHeight)
+        )
+        overlayController.showAnnotations(
+            listOf(AnnotationOverlayItem(OverlayShape.BOX, box, "校准中心 (${_modelConfigState.value.coordinateMode})", "#007AFF")),
+            geom
+        )
+        _modelConfigState.update {
+            it.copy(
+                calibrationState = CalibrationTestState.PASSED,
+                calibrationMessage = "已在物理中心 (${center.x}, ${center.y}) 绘制试标框；若明显偏离请切换坐标系。"
+            )
+        }
+    }
+
+    override fun onReportCalibrationFeedback(offsetSuspected: Boolean) {
+        overlayController.clearAnnotations()
+        if (offsetSuspected) {
+            _modelConfigState.update {
+                it.copy(
+                    calibrationState = CalibrationTestState.OFFSET_SUSPECTED,
+                    calibrationMessage = "已记录偏移反馈，建议切换 0..1000 / 原图像素 模式后复测。"
+                )
+            }
+        } else {
+            _modelConfigState.update {
+                it.copy(calibrationState = CalibrationTestState.PASSED, calibrationMessage = "落点校准正常。")
+            }
+        }
+    }
+
+    override fun onAddMemory(content: String) {
+        profilePort?.let { _modelConfigState.value = it.addMemory(content) }
+    }
+
+    override fun onDeleteMemory(id: String) {
+        profilePort?.let { _modelConfigState.value = it.deleteMemory(id) }
+    }
+
+    override fun onClearMemories() {
+        profilePort?.let { _modelConfigState.value = it.clearMemories() }
+    }
+
+    override fun onCopyDiagnosticsLogs() {
+        val text = _diagnosticsState.value.recentLogs.joinToString("\n")
+        permissionNavigator.copyTextToClipboard(text)
+    }
+
+    override fun onClearDiagnosticsLogs() {
+        telemetry.resetInMemory()
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------
+
+    private fun ensureEpoch(expected: Long) {
+        if (sessionEpoch.get() != expected) {
+            throw CancellationException("Session epoch superseded ($expected != ${sessionEpoch.get()})")
+        }
+    }
+
+    private fun updatePhase(phase: SessionPhase, status: String, expectedEpoch: Long? = null) {
+        val applied = synchronized(runLock) {
+            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return@synchronized false
+            _homeState.update { it.copy(sessionPhase = phase, bubbleReply = status) }
+            true
+        }
+        if (applied) {
+            pushSteeringPill { it.copy(phase = phase, bubbleReply = status) }
+        }
+    }
+
+    private fun updatePrivacyUi(level: PrivacyLevel, badge: String) {
+        _homeState.update { it.copy(privacyLevel = level, privacyBadge = badge) }
+        pushSteeringPill { it.copy(privacyLevel = level, privacyBadge = badge) }
+    }
+
+    private fun updateLastAction(desc: String, outcome: ExecutionOutcome) {
+        val summary = LastActionSummaryUi(
+            description = desc,
+            path = outcome.path,
+            succeeded = outcome.dispatched,
+            latencyMs = outcome.latencyMs,
+            timestampMs = wallClock.nowMillis()
+        )
+        _homeState.update { it.copy(lastActionSummary = summary) }
+    }
+
+    private fun finishRun(phase: SessionPhase, message: String, expectedEpoch: Long? = null) {
+        val nextPhase = synchronized(runLock) {
+            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return@synchronized null
+            val resolved = if (phase == SessionPhase.IDLE && _homeState.value.isListening) SessionPhase.LISTENING else phase
+            _homeState.update { it.copy(sessionPhase = resolved, bubbleReply = message) }
+            resolved
+        } ?: return
+        pushSteeringPill { it.copy(phase = nextPhase, bubbleReply = message) }
+    }
+
+    private fun pushSteeringPill(transform: (SteeringPillState) -> SteeringPillState) {
+        val updated = _steeringPillState.updateAndGet(transform)
+        overlayController.updateSteeringPill(updated)
+    }
+
+    private fun makePendingWindow(utterance: String, onsetNanos: Long, endNanos: Long, snap: SystemGuardSnapshot): PendingVoiceWindow? {
+        if (_homeState.value.guideMode) return null
+        val surface = voiceOnsetTimeline.surfaceAt(onsetNanos) ?: return null
+        if (PasswordManagerBlocklist.shouldDisableTimelineCache(snap.activePackage, snap.activeActivity, snap.activeWindowTitle, customHardBlockPackages)) {
+            return null
+        }
+        return PendingVoiceWindow(
+            onsetNanos = onsetNanos,
+            endNanos = endNanos,
+            utterance = utterance,
+            createdNanos = nanoClock.nowNanos(),
+            packageName = surface.first,
+            windowId = surface.second
+        )
+    }
+
+    private fun buildReviewContext(
+        snapshot: WindowSnapshot?,
+        targetNode: com.aircue.android.safety.ScreenNode?,
+        utterance: String,
+        userRequestedHomeEscape: Boolean
+    ): ReviewContext {
+        val guard = systemGuard.state.value
+        val focused = snapshot?.nodes?.firstOrNull { it.focused }
+        return ReviewContext(
+            packageName = snapshot?.packageName ?: guard.activePackage,
+            activityName = snapshot?.activityName ?: guard.activeActivity,
+            windowTitle = snapshot?.title ?: guard.activeWindowTitle,
+            focusedClassName = focused?.className.orEmpty(),
+            targetClassName = targetNode?.className.orEmpty(),
+            targetIsEditable = targetNode?.editable ?: focused?.editable ?: false,
+            targetIsClickable = targetNode?.clickable ?: false,
+            targetLabel = targetNode?.let { it.text.ifBlank { it.contentDescription } }.orEmpty(),
+            utterance = utterance,
+            isPasswordField = focused?.isPassword == true || targetNode?.isPassword == true,
+            isSecureWindow = snapshot?.isSecureWindow == true,
+            isKeyguardLocked = guard.isScreenLocked || guard.isScreenOff,
+            strictMode = profilePort?.isStrictMode() == true,
+            guideMode = _homeState.value.guideMode,
+            userConfirmed = false,
+            userRequestedHomeEscape = userRequestedHomeEscape
+        )
+    }
+
+    private fun resolveTargetNode(
+        action: Action,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry
+    ) =
+        if (snapshot == null) null
+        else when (action) {
+            is Action.ClickElement -> snapshot.nodes.firstOrNull { it.id == action.id }
+            is Action.Click -> {
+                val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry)
+                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+            }
+            is Action.LongPress -> {
+                val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry)
+                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+            }
+            is Action.Drag -> {
+                val pt = CoordinateMapper.toPhysicalPoint(action.from.x, action.from.y, geometry)
+                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+            }
+            is Action.Stroke -> {
+                val firstPt = action.points.firstOrNull()
+                val pt = firstPt?.let { CoordinateMapper.toPhysicalPoint(it.x, it.y, geometry) }
+                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+            }
+            else -> snapshot.nodes.firstOrNull { it.focused }
+        }
+
+    private fun buildKvSignature(coordMode: CoordinateMode, guideMode: Boolean, withElements: Boolean): SharedVisionKVSession.KvSignature {
+        val base = profilePort?.activeModelSignature()
+        return base?.copy(guideMode = guideMode, withElements = withElements, coordinateMode = coordMode.name)
+            ?: SharedVisionKVSession.KvSignature(
+                endpoint = "",
+                model = "",
+                apiProtocol = "chat_completions",
+                guideMode = guideMode,
+                useToolCalls = true,
+                withElements = withElements,
+                coordinateMode = coordMode.name,
+                toolsJsonHash = IMMUTABLE_TOOLS_HASH
+            )
+    }
+
+    private fun buildProbeUserText(
+        goal: String,
+        step: Int,
+        windowSnapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+        coordinateMode: CoordinateMode,
+        temporalHeader: String?,
+        hasRedCross: Boolean,
+        isReflection: Boolean
+    ): String {
+        val sb = StringBuilder()
+        if (isReflection) {
+            sb.appendLine("【按需低思考反思】连续步骤无明显进展或出现重复循环，请仔细核对当前最新画面与历史操作，避免重复。")
+        }
+        if (hasRedCross) {
+            sb.appendLine("【落点标定】当前图片已用红十字标出上一步指针位置，若偏离目标请修正坐标。")
+        }
+        if (!temporalHeader.isNullOrBlank()) {
+            sb.appendLine(temporalHeader)
+        }
+        sb.appendLine("当前目标：${PromptSanitizer.sanitizeInline(goal, 300)}（第 $step 步）")
+        sb.appendLine("当前图片坐标系：${coordinateMode.name}，图片尺寸=${geometry.captureWidth}x${geometry.captureHeight}（动态参数，仅在末尾探针携带）。")
+        val mem = profilePort?.memoryPromptSummary().orEmpty()
+        if (mem.isNotBlank()) {
+            sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("user_preferences", mem, 500))
+        }
+        if (windowSnapshot != null) {
+            val nodesSummary = windowSnapshot.nodes.take(120).joinToString("\n") { n ->
+                val label = PromptSanitizer.sanitizeInline(n.text.ifBlank { n.contentDescription }, 60)
+                "[${n.id}] ${n.className.substringAfterLast('.')} \"$label\" (${n.bounds.left},${n.bounds.top},${n.bounds.right},${n.bounds.bottom})" +
+                    (if (n.clickable) " clickable" else "") +
+                    (if (n.editable) " editable" else "") +
+                    (if (n.focused) " focused" else "")
+            }
+            sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("screen_context", "${windowSnapshot.packageName} / ${windowSnapshot.title}\n$nodesSummary", 2000))
+        }
+        return sb.toString().trim()
+    }
+
+    private fun redCrossPointFor(action: Action, geometry: ScreenGeometry): RedCrossSpec? {
+        val (ux, uy) = when (action) {
+            is Action.Click -> action.x to action.y
+            is Action.LongPress -> action.x to action.y
+            else -> return null
+        }
+        // BitmapPlatformFrame.cropAndAnnotateToJpeg expects RedCrossSpec in original source bitmap coordinates.
+        val srcW = geometry.sourceWidth.coerceAtLeast(1)
+        val srcH = geometry.sourceHeight.coerceAtLeast(1)
+        val px = (srcW * ux.toDouble() / 1000.0).toInt().coerceIn(0, (srcW - 1).coerceAtLeast(0))
+        val py = (srcH * uy.toDouble() / 1000.0).toInt().coerceIn(0, (srcH - 1).coerceAtLeast(0))
+        return RedCrossSpec(xPx = px, yPx = py)
+    }
+
+    private fun initialDwellFor(action: Action): Long = when (action) {
+        is Action.Activate, is Action.Close -> 0L
+        is Action.Key, is Action.Text -> 25L
+        is Action.Scroll -> 65L
+        is Action.Click, is Action.ClickElement, is Action.LongPress -> 165L
+        else -> 50L
+    }
+
+    private fun focusChanged(before: WindowSnapshot?, after: WindowSnapshot?): Boolean {
+        val bf = before?.nodes?.firstOrNull { it.focused }
+        val af = after?.nodes?.firstOrNull { it.focused }
+        return bf?.bounds != af?.bounds || bf?.className != af?.className
+    }
+
+    private fun parseOverlayShape(raw: String): OverlayShape = when (raw.lowercase()) {
+        "circle" -> OverlayShape.CIRCLE
+        "arc" -> OverlayShape.ARC
+        "line" -> OverlayShape.LINE
+        "polyline" -> OverlayShape.POLYLINE
+        "arrow" -> OverlayShape.ARROW
+        "label", "text1" -> OverlayShape.LABEL
+        "rectangle" -> OverlayShape.RECTANGLE
+        else -> OverlayShape.BOX
+    }
+
+    private fun describeAction(action: Action): String = when (action) {
+        is Action.Click -> "点击 (${action.x}, ${action.y})"
+        is Action.LongPress -> "长按 (${action.x}, ${action.y})"
+        is Action.ClickElement -> "点击控件 #${action.id}"
+        is Action.Scroll -> if (action.dy < 0) "向下滚动" else "向上滚动"
+        is Action.Text -> "输入文字（${CodePointUtil.codePointCount(action.text)} 字）"
+        is Action.Search -> "搜索：${CodePointUtil.takeCodePoints(action.text, 20)}"
+        is Action.Key -> "按键 ${action.keys.joinToString("+")}"
+        is Action.GlobalAction -> "全局动作 ${action.action.name}"
+        is Action.Activate -> "打开 ${action.app}"
+        is Action.Close -> "关闭 ${action.closeTarget}"
+        is Action.Drag -> "拖动"
+        is Action.Stroke -> "滑动轨迹"
+        is Action.Wait -> "等待 ${action.ms}ms"
+        else -> action::class.simpleName ?: "操作"
+    }
+
+    private fun isExplicitHomeEscape(utterance: String): Boolean {
+        val norm = TextSecurity.normalizeForSecurity(utterance).trim()
+        return norm in setOf("返回桌面", "回到桌面", "回桌面", "home", "go home", "回到主页")
+    }
+
+    private fun mapMetricsToUi(snap: MetricsSnapshot): DiagnosticsUiState = DiagnosticsUiState(
+        stageStats = snap.stageStats.map { StageLatencyUi(it.stage.wireName, it.p50Ms.toLong(), it.p90Ms.toLong(), it.count) },
+        visualTokens = snap.visualTokens,
+        voiceTokens = snap.voiceTokens,
+        cachedTokens = snap.cachedTokens,
+        usageAvailable = snap.usageAvailable && snap.cacheHitRate != null,
+        cacheHitRate = snap.cacheHitRate ?: 0.0,
+        kvResetCount = snap.kvResetCount.toInt(),
+        frameDeltaIntervalMs = snap.frameDeltaIntervalMs.toLong(),
+        activeCaptureSource = captureProvider.activeSource,
+        lastExitReason = snap.lastExitReason,
+        droppedLogCount = snap.droppedLogCount,
+        recentLogs = snap.recentLogs,
+        recentRiskBlocks = snap.recentRiskBlocks.map {
+            RiskBlockUi(it.timestampMs, it.ruleName, it.riskLevel, it.redactedApp, it.actionKind)
+        }
+    )
+
+    private fun defaultFallbackGeometry(): ScreenGeometry = ScreenGeometry(
+        captureWidth = 1080, captureHeight = 2400,
+        sourceWidth = 1080, sourceHeight = 2400,
+        screenWidth = 1080, screenHeight = 2400,
+        contentRect = IntRect(0, 0, 1080, 2400),
+        rotation = 0, geometryEpoch = 0L
+    )
+
+    companion object {
+        const val DEFAULT_MAX_STEPS = 12
+        const val DEFAULT_CONFIRM_TIMEOUT_MS = 30_000L
+        const val DEFAULT_MAX_IMAGE_EDGE = 1280
+        const val DEFAULT_JPEG_QUALITY = 72
+
+        /**
+         * Strictly immutable Message 0 prefix (RFC-v2 SharedKV invariant).
+         * ZERO dynamic timestamps, frame counters, random IDs, or screen dimensions allowed here!
+         */
+        val IMMUTABLE_SYSTEM_PROMPT: String = ModelPromptBuilder.buildImmutableSystemPrompt(
+            guideMode = false,
+            useTools = true,
+            withElements = true,
+            speakWhileExecuting = false,
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+
+        val IMMUTABLE_TOOLS_JSON: String = ModelPromptBuilder.deterministicToolsString(
+            apiProtocol = ApiProtocol.CHAT,
+            guideMode = false,
+            withElements = true,
+            siteEvidence = false,
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+
+        private val IMMUTABLE_TOOLS_HASH: String = IMMUTABLE_TOOLS_JSON.hashCode().toString(16)
+    }
+}

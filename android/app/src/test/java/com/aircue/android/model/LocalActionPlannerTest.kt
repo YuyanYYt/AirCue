@@ -1,0 +1,152 @@
+package com.aircue.android.model
+
+import com.aircue.android.safety.Action
+import com.aircue.android.safety.GlobalActionType
+import com.aircue.android.safety.IntRect
+import com.aircue.android.safety.ScreenNode
+import com.aircue.android.safety.WindowSnapshot
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
+
+class LocalActionPlannerTest {
+
+    private fun node(
+        id: Int,
+        text: String,
+        clickable: Boolean = true,
+        editable: Boolean = false,
+        focused: Boolean = false,
+        isPassword: Boolean = false
+    ) = ScreenNode(
+        id = id,
+        className = if (editable) "android.widget.EditText" else "android.widget.Button",
+        text = text,
+        contentDescription = "",
+        viewId = "id_$id",
+        bounds = IntRect(10, 10, 200, 100),
+        clickable = clickable,
+        editable = editable,
+        scrollable = false,
+        focused = focused,
+        isPassword = isPassword
+    )
+
+    private fun snapshot(
+        pkg: String = "com.example.app",
+        sig: String = "win_1",
+        nodes: List<ScreenNode> = emptyList(),
+        isSecure: Boolean = false
+    ) = WindowSnapshot(
+        packageName = pkg,
+        activityName = ".MainActivity",
+        className = "MainActivity",
+        title = "示例",
+        windowId = 1,
+        nodes = nodes,
+        truncatedByBudget = false,
+        timestampNanos = 1000L,
+        signature = sig,
+        isSecureWindow = isSecure
+    )
+
+    @Test
+    fun matchesGlobalActionsAndDeviceControls() {
+        val planner = LocalActionPlanner()
+        val back = planner.plan("返回", null, epoch = 1)
+        assertEquals(Action.GlobalAction(GlobalActionType.BACK), (back as LocalPlanResult.ActionProposal).action)
+
+        val home = planner.plan("回到桌面", null, epoch = 1)
+        assertEquals(Action.GlobalAction(GlobalActionType.HOME), (home as LocalPlanResult.ActionProposal).action)
+
+        val vol = planner.plan("调大音量", null, epoch = 1)
+        assertEquals(DeviceControlType.VOLUME_UP, (vol as LocalPlanResult.DeviceControl).type)
+
+        val pause = planner.plan("暂停播放", null, epoch = 1)
+        assertEquals(DeviceControlType.MEDIA_PLAY_PAUSE, (pause as LocalPlanResult.DeviceControl).type)
+    }
+
+    @Test
+    fun matchesOpenAppAndRejectsCompoundOrAmbiguous() {
+        val planner = LocalActionPlanner()
+        val apps = listOf(
+            InstalledAppInfo("com.android.settings", "设置", listOf("settings")),
+            InstalledAppInfo("com.example.a", "助手"),
+            InstalledAppInfo("com.example.b", "助手")
+        )
+        val open = planner.plan("打开设置", null, epoch = 1, installedApps = apps)
+        assertEquals(Action.Activate("com.android.settings"), (open as LocalPlanResult.ActionProposal).action)
+        assertNull(planner.plan("打开助手", null, epoch = 1, installedApps = apps))
+        assertNull(planner.plan("打开设置然后点击蓝牙", null, epoch = 1, installedApps = apps))
+    }
+
+    @Test
+    fun continuationScrollExpiresAfter15sOrWindowOrEpochChange() {
+        val now = AtomicLong(1_000_000_000L)
+        val planner = LocalActionPlanner(nanoClock = { now.get() }, continuationTtlMs = 15_000L)
+        val s1 = snapshot(pkg = "com.feed", sig = "list_1")
+
+        val first = planner.plan("往下滑", s1, epoch = 10) as LocalPlanResult.ActionProposal
+        assertEquals(Action.Scroll(500, 500, 0, -LocalActionPlanner.DEFAULT_SCROLL_DELTA), first.action)
+
+        // Same window, same epoch, +10s -> allowed.
+        now.addAndGet(10_000_000_000L)
+        val second = planner.plan("再滚一下", s1, epoch = 10) as LocalPlanResult.ActionProposal
+        assertEquals(first.action, second.action)
+
+        // Different window signature -> rejected.
+        assertNull(planner.plan("再翻一页", snapshot(pkg = "com.feed", sig = "list_2"), epoch = 10))
+
+        // Re-prime and test epoch change invalidation.
+        planner.plan("往上滑", s1, epoch = 10)
+        assertNull(planner.plan("再滑一下", s1, epoch = 11))
+
+        // Re-prime and test TTL expiry (>15s).
+        planner.plan("往下滚", s1, epoch = 12)
+        now.addAndGet(16_000_000_000L)
+        assertNull(planner.plan("继续", s1, epoch = 12))
+
+        // Re-prime and test explicit resetContinuation().
+        planner.plan("往下滚", s1, epoch = 13)
+        planner.resetContinuation()
+        assertNull(planner.plan("再滚一下", s1, epoch = 13))
+    }
+
+    @Test
+    fun dictationRespectsPasswordAndSecureWindowAndQuotes() {
+        val planner = LocalActionPlanner()
+        val editableSnap = snapshot(nodes = listOf(node(1, "", clickable = true, editable = true, focused = true)))
+        val res = planner.plan("原样输入「你好世界」", editableSnap, epoch = 1)
+        assertEquals(Action.Text("你好世界"), (res as LocalPlanResult.ActionProposal).action)
+
+        val pwSnap = snapshot(nodes = listOf(node(1, "", editable = true, focused = true, isPassword = true)))
+        assertNull(planner.plan("原样输入 hello", pwSnap, epoch = 1))
+
+        val secureSnap = snapshot(nodes = listOf(node(1, "", editable = true, focused = true)), isSecure = true)
+        assertNull(planner.plan("原样输入 hello", secureSnap, epoch = 1))
+
+        // Secret literal must never be fast-pathed.
+        assertNull(planner.plan("原样输入 sk-secret1234567890", editableSnap, epoch = 1))
+    }
+
+    @Test
+    fun namedControlSupportsExactEllipsisAndCountBadgeAndRejectsAmbiguityOrOrdinals() {
+        val planner = LocalActionPlanner()
+        val snap = snapshot(
+            nodes = listOf(
+                node(1, "收件箱 (182)"),
+                node(2, "保存…"),
+                node(3, "确定"),
+                node(4, "确定")
+            )
+        )
+        assertEquals(Action.ClickElement(1), (planner.plan("点击收件箱", snap, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.ClickElement(2), (planner.plan("点保存", snap, 1) as LocalPlanResult.ActionProposal).action)
+        assertNull("ambiguous duplicate buttons must fall back to L1", planner.plan("点击确定", snap, 1))
+        assertNull("ordinal rank must fall back to L1", planner.plan("点击第一个按钮", snap, 1))
+        assertNull("section qualifier must fall back to L1", planner.plan("点击谷歌下面的收件箱", snap, 1))
+        assertTrue(planner.plan("点击不存在", snap, 1) == null)
+    }
+}

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AirCue</string>
+    <string name="a11y_service_label">AirCue 屏幕操控服务</string>
+    <string name="a11y_service_description">仅在你发起语音或文字指令时，读取当前界面控件结构并执行点击、滑动、输入与返回等操作。遇到密码框、支付及敏感页面会自动停手并清空缓存。</string>
+    <string name="a11y_service_summary">读取屏幕控件并代为执行语音指令</string>
+    <string name="notification_channel_service_name">AirCue 运行状态与急停</string>
+    <string name="notification_channel_service_desc">显示实时语音或屏幕共享运行状态，并提供一键急停操作。</string>
+    <string name="notification_channel_safety_name">AirCue 安全确认</string>
+    <string name="notification_channel_safety_desc">在后台遇到高风险操作时提醒你手动确认。</string>
+    <string name="harmonyos_next_notice">仅支持 Android 11–16 与 HarmonyOS 4.x / EMUI，不支持 HarmonyOS NEXT 5.0+。</string>
+</resources>

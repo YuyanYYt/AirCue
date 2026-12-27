@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Restrained Obsidian / Graphite / Silver + Apple Blue Palette (aligned with Design.swift) -->
+    <color name="aircue_accent_light">#FF007AFF</color>
+    <color name="aircue_accent_dark">#FF0A84FF</color>
+    <color name="aircue_link_light">#FF005BC5</color>
+    <color name="aircue_link_dark">#FF67B6FF</color>
+
+    <color name="aircue_obsidian_light">#FF18191B</color>
+    <color name="aircue_obsidian_dark">#FF0E0F12</color>
+    <color name="aircue_paper_light">#FFF4F5F7</color>
+    <color name="aircue_paper_dark">#FF131519</color>
+    <color name="aircue_pane_light">#FFE7E9EE</color>
+    <color name="aircue_pane_dark">#FF1F2228</color>
+    <color name="aircue_tile_light">#FFFFFFFF</color>
+    <color name="aircue_tile_dark">#FF22252C</color>
+    <color name="aircue_ink_light">#FF141518</color>
+    <color name="aircue_ink_dark">#FFF3F4F6</color>
+    <color name="aircue_silver_light">#FF6D727D</color>
+    <color name="aircue_silver_dark">#FF9CA3B0</color>
+
+    <!-- Status colors shared with native OverlayManager -->
+    <color name="aircue_status_listening">#FF0A84FF</color>
+    <color name="aircue_status_executing">#FF00A3BF</color>
+    <color name="aircue_status_reflecting">#FFFF9F0A</color>
+    <color name="aircue_status_stop">#FFFF3B30</color>
+    <color name="aircue_status_blocked">#FFC92A2A</color>
+    <color name="aircue_status_ok">#FF34C759</color>
+    <color name="aircue_status_amber">#FFFF9500</color>
+
+    <!-- Overlay surfaces -->
+    <color name="aircue_overlay_bg">#E618191B</color>
+    <color name="aircue_overlay_border">#33FFFFFF</color>
+    <color name="aircue_overlay_text">#FFF3F4F6</color>
+    <color name="aircue_overlay_muted">#FF9CA3B0</color>
+</resources>

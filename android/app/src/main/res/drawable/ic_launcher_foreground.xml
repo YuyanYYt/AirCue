@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+    <group
+        android:pivotX="64"
+        android:pivotY="64"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <!-- Signal arcs matching AirCueMark in Sources/Design.swift -->
+        <path
+            android:pathData="M93,69 A21,21 0 0,1 74.2,89.89"
+            android:strokeAlpha="0.58"
+            android:strokeColor="#FF0A84FF"
+            android:strokeLineCap="round"
+            android:strokeWidth="5.5" />
+        <path
+            android:pathData="M105.92,71.37 A34,34 0 0,1 80.22,101.99"
+            android:strokeAlpha="0.34"
+            android:strokeColor="#FF67B6FF"
+            android:strokeLineCap="round"
+            android:strokeWidth="5.0" />
+        <!-- Crisp white pointer -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M29,26 C29,21 34.5,18.2 39,21 L85,48 C89.5,50.6 88.8,57.4 84,59.2 L61,67.5 C58.8,68.4 57.1,70.2 56.2,72.4 L47.5,95 C45.6,99.9 38.8,100.1 36.6,95.4 L29,30 Z" />
+    </group>
+</vector>
