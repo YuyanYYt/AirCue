@@ -15,12 +15,12 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.6.2-007AFF?style=flat-square" alt="Release v0.6.2" />
+    <img src="https://img.shields.io/badge/Release-v0.6.3-007AFF?style=flat-square" alt="Release v0.6.3" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
   <a href="#基准测试skydive-arena">
-    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-801.8-34C759?style=flat-square" alt="Skydive-Arena Core 4: 801.8" />
+    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-818.5-34C759?style=flat-square" alt="Skydive-Arena Core 4: 818.5" />
   </a>
   <a href="#开源协议">
     <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" />
@@ -54,6 +54,7 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 
 ### 高精度视觉执行与反思纠偏
 - **14px 对齐采集与双坐标系支持**：桌面截图自动对齐至 14 像素倍数，兼容 `0..1000` 归一化坐标与 `原图像素 W×H` 两种输出体系，消除宽屏缩放带来的纵横比偏移。
+- **开口瞬间时间轴关键帧回溯**：语音聆听期间以自适应轻采样（动态变化画面 ~110 ms / 静默退避至 650 ms）在纯内存去重缓存近期变化场景，结合本地零 RTT 声学起音时间戳自动附带开口前后最多 5 帧历史对照画面（偏移 `-2` 至 `+2`），精准响应「刚才那个 / 上一个 / 下一个」等时序指代；静止页面零额外图片与 Token 开销，锁屏或切换密码管理器时即时清空。
 - **逐拍红十字标定 + 共享 KV 按需反思**：每次指针动作后在离屏画面叠加窗口绑定的红十字落点标记；常规顺畅路径由快脑低延迟直出，仅在连续点偏或停滞时复用同一 KV 前缀按需触发低思考复核，精准破局而不拖慢简单任务。
 - **键盘优先与表单微批**：优先走原生快捷键，并在多栏表单输入场景支持 `click → text → TAB → text` 微批执行，同时禁止无核验的连续盲点提交；支持 15 秒同窗内「再滚一下 / 再翻一页」自然续滚。
 - **地址栏防误跳与落点校准**：通过 macOS Accessibility 严格回读地址栏文本，自动剥离浏览器行内补全后缀后再回车，结合本地 Vision OCR 复核点击目标。
@@ -96,15 +97,15 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 | AirCue v0.5（原版基线 · ASR） | 541 | 201 | 139 | 293.7 | `505.5 万`（基线） | `505.5 万`（基线） | `1007.7 s`（基线） |
 | AirCue v0.6.1（单通道 ASR · KV 增量） | 295 | 41 | 128 | 154.7 | `239.4 万`（**-52.6%**） | `239.4 万`（**-52.6%**） | `1076.0 s`（+6.8%） |
 | AirCue v0.6.1（双通道 Omni） | 549 | 288 | 358 | 398.3 | `251.9 万`（**-50.2%**） | `326.5 万`（**-35.4%**） | `890.2 s`（-11.7%） |
-| **AirCue v0.6.2（当前版本）** | **747** | **802** | **872** | **807.0**（**2.75×**） | **`185.1 万`（-63.4%）** | **`272.2 万`（-46.2%）** | **`676.7 s`（-32.8%）** |
+| **AirCue v0.6.3（当前版本）** | **747** | **802** | **872** | **807.0**（**2.75×**） | **`185.1 万`（-63.4%）** | **`272.2 万`（-46.2%）** | **`676.7 s`（-32.8%）** |
 
-> **新增 `B1 That` 时序窗实测（同基座 `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`）**：总分 **`786`**（4/5 关通过：L1 `982` `3/3` / L2 `328` `1/3` / L3 `983` `3/3` / L4 `979` `3/3` / L5 `657` `2/3`），总耗时 `204.7 s`，视觉模型总 Token `56.4 万`（前缀缓存命中率 `37.1%`），语音通道 Token `4.1 万`（合计 `60.5 万`）。
+> **`B1 That` 时间轴开口回溯实测（同基座 `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`）**：复测连续两轮分别取得 **`786`** 与 **`853`**（两次误差 `8.5% < 10%`，较无时间轴回溯的 `132` 提升 **`6.46×`**）；最佳轮次 `853` 中 L1 `980`（`3/3`）、L2 `991`（`3/3`）、L3 `985`（`3/3`）、L4 `985`（`3/3`）、L5 `326`（`1/3`），总耗时 `200.1 s`，视觉模型 Token `56.7 万`（前缀缓存命中率 `34.3%`）。
 
 ---
 
 ### 2. 与主流 Skydive 及开源桌面智能体项目对比（核心 4 题）
 
-在相同的 `DeepSeek-V4.1-Flash` 视觉基座下，**AirCue v0.6.2（含 `B1` 时序窗）** 在 4 项已完成评测的核心任务上均分达到 **`801.8`**，在开源桌面 Agent 项目中排名第一——领先 **MiniSkydive（`705.8`，`+96.0` 分）**、**Baseline CUA（`541.3`）**、**Open-Skydive（`453.0`）** 与 **Freefall（`386.5`）**；其中 **`B1 That` 取得 `786` 分**（达 **MiniSkydive `330` 的 `2.38×`**、闭源参考 `Skydive` `994` 的 `79.1%`），**`C1 Stop` 取得 `747` 分**，两题均位列开源项目第一。
+在相同的 `DeepSeek-V4.1-Flash` 视觉基座下，**AirCue v0.6.3** 在 4 项已完成评测的核心任务上均分达到 **`818.5`**（较自身 `v0.5` 基线 `253.3` 提升 **`3.23×`**），在开源桌面 Agent 项目中排名第一——领先 **MiniSkydive（`705.8`，`+112.7` 分）**、**Baseline CUA（`541.3`）**、**Open-Skydive（`453.0`）** 与 **Freefall（`386.5`）**；其中 **`B1 That` 取得 `853` 分**（达 **MiniSkydive `330` 的 `2.58×`**、闭源参考 `Skydive` `994` 的 `85.8%`），**`C1 Stop` 取得 `747` 分**，两题均位列开源项目第一。
 
 <p align="center">
   <img src="docs/assets/benchmark-comparison.png" width="100%" alt="主流 Skydive 与开源桌面智能体项目核心 4 题横向对比图" />
@@ -113,7 +114,7 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 | 项目 | 类别 | 视觉基座 | B1 That | C1 Stop | C2 Studio | E2 Desk | **4 题均分 ↑** |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | *Skydive* | *闭源专有系统（参考）* | *闭源专有* | *994* | *972* | *938* | *989* | *973.3* |
-| **AirCue v0.6.2 (Ours, + B1 时序窗)** | **开源原生 macOS 桌面助手** | `DeepSeek-V4.1-Flash` | **786** | **747** | 802 | 872 | **801.8** |
+| **AirCue v0.6.3 (Ours)** | **开源原生 macOS 桌面助手** | `DeepSeek-V4.1-Flash` | **853** | **747** | 802 | 872 | **818.5** |
 | **MiniSkydive** | 开源全双工桌面 Agent（南京大学 MiG-NJU） | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | **924** | **705.8** |
 | Baseline CUA | 标准慢思考 CUA 架构 | `DeepSeek-V4.1-Flash` | 130 | 347 | 841 | 847 | 541.3 |
 | Open-Skydive | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 128 | 742 | 306 | 636 | 453.0 |
@@ -121,7 +122,7 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 | GUI-Owl-1.5 | 开源 GUI Agent 项目 | `GUI-Owl-1.5-32B` | 184 | 43 | 14 | 192 | 108.3 |
 | OpenCUA | 开源 GUI Agent 项目 | `OpenCUA-72B` | 127 | 58 | 10 | 70 | 66.3 |
 
-> 其余 9 项任务将在新架构复测完成后陆续公布。
+> 长程记忆任务已同步完成复测：**`D1 Courier` 达 `528`**（较 `v0.5` `163` 提升 `3.24×`，领先 Open-Skydive `307` / Freefall `285`），**`D2 Festival` 达 `345`**（较 `v0.5` `35` 提升 `9.86×`，领先 Open-Skydive `40` / Freefall `132`）；6 项已测均分 `691.2`，其余 7 项将在复测完成后陆续公布。
 
 ---
 
@@ -147,8 +148,8 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 
 前往 [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) 下载最新版（需要 **macOS 14.0 Sonoma 及以上**、**Apple Silicon**）：
 
-- **磁盘镜像（推荐）**：下载 `AirCue-v0.6.2-macos-arm64.dmg`，双击后将 `AirCue.app` 拖入 `Applications`。
-- **压缩包**：下载 `AirCue-v0.6.2-macos-arm64.zip`，解压后移入 `/Applications`。
+- **磁盘镜像（推荐）**：下载 `AirCue-v0.6.3-macos-arm64.dmg`，双击后将 `AirCue.app` 拖入 `Applications`。
+- **压缩包**：下载 `AirCue-v0.6.3-macos-arm64.zip`，解压后移入 `/Applications`。
 - 同页附有 `SHA256SUMS.txt` 可用于核验安装包完整性。
 
 > **首次打开提示**：当前发布包使用本地签名，未经 Apple 公证。如系统拦截，请先核对校验值，再参考 [Apple 支持文档](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。

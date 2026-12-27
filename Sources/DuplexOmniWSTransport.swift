@@ -102,14 +102,21 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     private var audioEngine: AVAudioEngine?
     private var audioTapInstalled = false
     private let pcmChunker = PCMChunker()
+    private var localOnsetTracker = LocalPCMOnsetTracker()
 
     let events: AsyncStream<[String: Any]>
     private let eventsCont: AsyncStream<[String: Any]>.Continuation
     private var _onConnectionState: (@Sendable (Bool) -> Void)?
+    private var _onLocalAcousticOnset: (@Sendable (UInt64) -> Void)?
 
     var onConnectionState: (@Sendable (Bool) -> Void)? {
         get { lock.withLock { _onConnectionState } }
         set { lock.withLock { _onConnectionState = newValue } }
+    }
+
+    var onLocalAcousticOnset: (@Sendable (UInt64) -> Void)? {
+        get { lock.withLock { _onLocalAcousticOnset } }
+        set { lock.withLock { _onLocalAcousticOnset = newValue } }
     }
 
     var micAudioLevel: Double {
@@ -391,7 +398,9 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             _micEnabled = enabled
             if !enabled {
                 _micAudioLevel = 0
+                _isSpeechOpen = false
                 pcmChunker.reset()
+                localOnsetTracker.reset(clearLastOnset: true)
             }
         }
     }
@@ -409,6 +418,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             audioTapInstalled = false
             _micAudioLevel = 0
             pcmChunker.reset()
+            localOnsetTracker.reset(clearLastOnset: true)
             return (e, t)
         }
         guard let engine else { return }
@@ -424,7 +434,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                 _micAudioLevel = 0
                 return (false, 0, false)
             }
-            return (true, socketGeneration, _isSpeechOpen)
+            return (true, socketGeneration, _isSpeechOpen || localOnsetTracker.isSpeaking)
         }
         guard activeState.send else { return }
 
@@ -433,6 +443,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             lock.withLock {
                 _micAudioLevel = 0
                 pcmChunker.reset()
+                localOnsetTracker.reset(clearLastOnset: reason == .screenLocked)
                 if reason == .screenLocked {
                     _isSpeechOpen = false
                 }
@@ -442,15 +453,19 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
 
         if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
             let n = Int(buffer.frameLength)
-            var sum: Float = 0
-            for i in stride(from: 0, to: n, by: 4) {
-                sum += samples[i] * samples[i]
-            }
-            let level = min(1.0, Double(sqrt(sum / Float(max(n / 4, 1)))) * 10.0)
-            lock.withLock {
-                if _micEnabled && !closed {
-                    _micAudioLevel = level
+            let rawRMS = LocalPCMOnsetTracker.computeRMS(samples: samples, count: n, stride: 4)
+            let level = min(1.0, rawRMS * 10.0)
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let onsetEvent: (UInt64, (@Sendable (UInt64) -> Void)?)? = lock.withLock {
+                guard _micEnabled && !closed else { return nil }
+                _micAudioLevel = level
+                if let onsetTicks = localOnsetTracker.process(rms: rawRMS, uptimeNs: nowNs) {
+                    return (onsetTicks, _onLocalAcousticOnset)
                 }
+                return nil
+            }
+            if let (onsetTicks, cb) = onsetEvent {
+                cb?(onsetTicks)
             }
         }
 
@@ -813,21 +828,25 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                 shouldNotify: Bool,
                 socket: (any RealtimePlannerSocket)?,
                 candidate: (any RealtimePlannerSocket)?,
+                signal: AsyncStream<Void>.Continuation?,
                 callback: (@Sendable (Bool) -> Void)?,
                 createdW: [CheckedContinuation<Result<Void, Error>, Never>],
                 updateW: CheckedContinuation<Void, Error>?,
                 frameW: [CheckedContinuation<Bool, Never>]
             ) in
             guard !closed, socketGeneration == generation else {
-                return (false, nil, nil, nil, [], nil, [])
+                return (false, nil, nil, nil, nil, [], nil, [])
             }
             closed = true
             connected = false
             _isRollingOver = false
+            _isSpeechOpen = false
             let sock = activeSocket
             activeSocket = nil
             let cand = rollingCandidate
             rollingCandidate = nil
+            let sig = sendSignalCont
+            sendSignalCont = nil
             inFlightImageGeneration = nil
             controlQueue.removeAll()
             mediaQueue.removeAll()
@@ -838,11 +857,14 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             let fw = Array(pendingFrameWaiters.values)
             pendingFrameWaiters.removeAll()
             let cb = _onConnectionState
-            return (true, sock, cand, cb, cw, uw, fw)
+            _onConnectionState = nil
+            _onLocalAcousticOnset = nil
+            localOnsetTracker.reset(clearLastOnset: true)
+            return (true, sock, cand, sig, cb, cw, uw, fw)
         }
         guard state.shouldNotify else { return }
         stopAudioCapture()
-        sendSignalCont?.finish()
+        state.signal?.finish()
         state.candidate?.close()
         state.socket?.close()
         for w in state.createdW { w.resume(returning: .failure(error)) }
@@ -870,7 +892,9 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             guard !closed, connected, !_isRollingOver,
                   _completedTurnCount >= maxTurns,
                   !_isSpeechOpen,
+                  !localOnsetTracker.isActiveOrPending,
                   !_isResponseInFlight,
+                  !mediaQueue.contains(where: { $0.kind == .audio }),
                   let last = _lastInboundEventAt else { return false }
             return now.timeIntervalSince(last) >= minIdleSeconds
         }
@@ -890,7 +914,9 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             guard !closed, connected, !_isRollingOver,
                   _completedTurnCount >= maxTurns,
                   !_isSpeechOpen,
+                  !localOnsetTracker.isActiveOrPending,
                   !_isResponseInFlight,
+                  !mediaQueue.contains(where: { $0.kind == .audio }),
                   let last = _lastInboundEventAt,
                   now.timeIntervalSince(last) >= minIdleSeconds else {
                 return (false, 0)
@@ -995,7 +1021,9 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                       activeSocket != nil,
                       socketGeneration == begin.originalGeneration,
                       !_isSpeechOpen,
+                      !localOnsetTracker.isActiveOrPending,
                       !_isResponseInFlight,
+                      !mediaQueue.contains(where: { $0.kind == .audio }),
                       controlQueue.isEmpty else {
                     _isRollingOver = false
                     rollingCandidate = nil
@@ -1016,6 +1044,8 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                 _lastInboundEventAt = Date()
                 inFlightImageGeneration = nil
                 mediaQueue.removeAll()
+                pcmChunker.reset()
+                localOnsetTracker.reset(clearLastOnset: true)
                 let fw = Array(pendingFrameWaiters.values)
                 pendingFrameWaiters.removeAll()
                 _isRollingOver = false
@@ -1134,6 +1164,8 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             pendingFrameWaiters.removeAll()
             let cb = _onConnectionState
             _onConnectionState = nil
+            _onLocalAcousticOnset = nil
+            localOnsetTracker.reset(clearLastOnset: true)
             return (true, wasConn, sock, cand, sTask, rTask, sig, cw, uw, fw, cb)
         }
         guard state.didClose else { return }

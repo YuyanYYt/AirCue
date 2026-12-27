@@ -4,10 +4,12 @@ import Foundation
 struct QueuedSpeech {
     var text: String
     let anchor: Timeline.Anchor
+    var voiceWindow: PendingVoiceWindow?
 
-    init(_ text: String, at anchor: Timeline.Anchor? = nil) {
+    init(_ text: String, at anchor: Timeline.Anchor? = nil, voiceWindow: PendingVoiceWindow? = nil) {
         self.text = text
         self.anchor = anchor ?? .init()
+        self.voiceWindow = voiceWindow
     }
 }
 

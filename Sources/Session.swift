@@ -230,8 +230,171 @@ final class Session: ObservableObject {
     private var voiceDownAt:Date?
     private var voiceStartedByKey=false
     private var pttDraining=false
+    private final class VoiceSamplerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: Task<Void, Never>?
+        private var activeToken: UUID?
+
+        func reserve(token: UUID) {
+            let old = lock.withLock { () -> Task<Void, Never>? in
+                let prev = task
+                task = nil
+                activeToken = token
+                return prev
+            }
+            old?.cancel()
+        }
+
+        func attach(_ next: Task<Void, Never>, for token: UUID) {
+            let accepted = lock.withLock { () -> Bool in
+                guard activeToken == token else { return false }
+                task = next
+                return true
+            }
+            if !accepted { next.cancel() }
+        }
+
+        func isActive(_ token: UUID) -> Bool {
+            lock.withLock { activeToken == token }
+        }
+
+        func cancel() {
+            let old = lock.withLock { () -> Task<Void, Never>? in
+                let prev = task
+                task = nil
+                activeToken = nil
+                return prev
+            }
+            old?.cancel()
+        }
+    }
+
     private var recentScrollMemory = RecentScrollMemory()
     private var recentScrollTarget: (bundle: String, pid: pid_t, windowID: CGWindowID)? = nil
+    private let voiceOnsetTimeline = VoiceOnsetSceneTimeline()
+    private let voiceSamplerBox = VoiceSamplerBox()
+    private var pendingVoiceWindow: PendingVoiceWindow?
+    private var liveVoiceWindows = [UUID: PendingVoiceWindow]()
+    private var lastSpeechOnset: (ticks: UInt64, isLocalPCM: Bool)?
+    private var lastNonWaitActionTicks: UInt64?
+
+    deinit {
+        voiceSamplerBox.cancel()
+        voiceOnsetTimeline.reset()
+    }
+
+    private func startVoiceSceneSampler() {
+        voiceSamplerBox.cancel()
+        guard listening, !practiceMode else { return }
+        AudioInputGuard.shared.startMonitoring()
+        let desktop = self.desktop
+        let timeline = self.voiceOnsetTimeline
+        let box = self.voiceSamplerBox
+        let token = UUID()
+        box.reserve(token: token)
+        let sampler = Task.detached(priority: .utility) {
+            while !Task.isCancelled && box.isActive(token) {
+                let iterStart = DispatchTime.now().uptimeNanoseconds
+                if AudioInputGuard.shared.isScreenLocked {
+                    timeline.reset()
+                    try? await Task.sleep(for: .milliseconds(300))
+                    continue
+                }
+                if let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                   EpisodicFrameArchive.isProtectedVaultBundle(frontBundle) {
+                    timeline.reset()
+                    try? await Task.sleep(for: .milliseconds(300))
+                    continue
+                }
+                if IsSecureEventInputEnabled() {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    continue
+                }
+                // Capture per-iteration generation so mid-session privacy resets abort only an
+                // in-flight capture and resume cleanly on the next safe iteration.
+                let probeGen = timeline.currentGeneration
+                if let probe = await desktop.sampleTimelineProbe(pid: 0, limit: 640) {
+                    guard !Task.isCancelled && box.isActive(token) else { break }
+                    _ = timeline.recordSample(
+                        pid: probe.pid,
+                        windowID: probe.windowID,
+                        bundle: probe.bundle,
+                        luma: probe.sample,
+                        image: probe.image,
+                        ticks: probe.captureTicks,
+                        expectedGeneration: probeGen,
+                        isCancelled: { Task.isCancelled || !box.isActive(token) }
+                    )
+                }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let targetMs = timeline.recommendedSampleIntervalMs(nowTicks: nowNs)
+                let elapsedMs = nowNs >= iterStart
+                    ? Int(min(UInt64(targetMs), (nowNs - iterStart) / 1_000_000))
+                    : 0
+                let sleepMs = max(35, targetMs - elapsedMs)
+                try? await Task.sleep(for: .milliseconds(sleepMs))
+            }
+        }
+        box.attach(sampler, for: token)
+    }
+
+    private func stopVoiceSceneSampler(resetTimeline: Bool = false) {
+        voiceSamplerBox.cancel()
+        if resetTimeline {
+            voiceOnsetTimeline.reset()
+            pendingVoiceWindow = nil
+            liveVoiceWindows.removeAll()
+            lastSpeechOnset = nil
+        }
+    }
+
+    private func makePendingVoiceWindow(utterance: String, anchor: Timeline.Anchor?) -> PendingVoiceWindow? {
+        let clean = utterance.trimmed
+        guard !clean.isEmpty, !practiceMode else { return nil }
+        let nowTicks = DispatchTime.now().uptimeNanoseconds
+        let endTicks = anchor?.ticks ?? nowTicks
+        let bestOnset: UInt64
+        if let local = lastSpeechOnset?.ticks,
+           local <= endTicks,
+           (endTicks - local) <= 9_000_000_000 {
+            bestOnset = local
+        } else {
+            bestOnset = min(endTicks, nowTicks)
+        }
+        lastSpeechOnset = nil
+        voiceOnsetTimeline.noteVoiceActivity(ticks: nowTicks)
+
+        let surface: (pid: pid_t, windowID: CGWindowID, bundle: String)
+        if let historical = voiceOnsetTimeline.surfaceAt(ticks: bestOnset) {
+            surface = historical
+        } else {
+            let ownPID = getpid()
+            let frontApp = NSWorkspace.shared.frontmostApplication
+            let frontPID: pid_t = (frontApp?.processIdentifier != ownPID ? frontApp?.processIdentifier : nil) ?? 0
+            let frontWinID: CGWindowID = frontPID > 0 ? (DesktopCapture.window(for: frontPID)?.id ?? 0) : 0
+            let frontBundle: String = (frontPID > 0 ? frontApp?.bundleIdentifier : nil) ?? ""
+            guard frontPID > 0, frontWinID != 0, !frontBundle.isEmpty else { return nil }
+            surface = (frontPID, frontWinID, frontBundle)
+        }
+        guard !AppTarget.blocked(surface.bundle),
+              !EpisodicFrameArchive.isProtectedVaultBundle(surface.bundle) else {
+            return nil
+        }
+        return PendingVoiceWindow(
+            onsetTicks: bestOnset,
+            endTicks: min(endTicks, nowTicks),
+            utterance: clean,
+            createdTicks: nowTicks,
+            pid: surface.pid,
+            windowID: surface.windowID,
+            bundle: surface.bundle
+        )
+    }
+
+    private func markInteractiveActionDispatched() {
+        lastNonWaitActionTicks = DispatchTime.now().uptimeNanoseconds
+        pendingVoiceWindow = nil
+    }
 
     private func clearRecentScrollMemory() {
         recentScrollMemory.clear()
@@ -435,6 +598,16 @@ final class Session: ObservableObject {
         }
         webrtc.onLiveSpeech = { [weak self] in
             guard let self, self.listening else { return }
+            let speechNow = DispatchTime.now().uptimeNanoseconds
+            // Preserve zero-RTT local WS PCM onset within 1.2s; otherwise always refresh on every new speech_started.
+            let keepFreshLocalPCM: Bool = {
+                guard let cur = self.lastSpeechOnset, cur.isLocalPCM, speechNow >= cur.ticks else { return false }
+                return (speechNow - cur.ticks) < 1_200_000_000
+            }()
+            if !keepFreshLocalPCM {
+                self.lastSpeechOnset = (speechNow, false)
+            }
+            self.voiceOnsetTimeline.noteVoiceActivity(ticks: speechNow)
             self.cancelEarlyLaunch()
             // Never violently break an active drag/stroke on unconfirmed speech onset;
             // defer soft-freeze until mouseUp finishes, otherwise pause gate immediately.
@@ -490,6 +663,7 @@ final class Session: ObservableObject {
         }
         webrtc.onLiveStop = { [weak self] in
             guard let self, self.listening else { return }
+            self.lastSpeechOnset = nil
             self.cancelEarlyLaunch()
             self.liveDispatchGate?.cancel()
             self.interruptSpeech(replacing: false, partial: true)
@@ -644,8 +818,10 @@ final class Session: ObservableObject {
 
     private func cancelQueuedLive() {
         for request in liveQueue.drain() {
+            liveVoiceWindows.removeValue(forKey: request.id)
             webrtc.complete(request, state: .stopped, outcome: "已取消，未开始执行", steps: 0)
         }
+        liveVoiceWindows.removeAll()
     }
 
     private func recordLiveDialog(_ request: LiveRequest, delivered: String? = nil) {
@@ -705,6 +881,11 @@ final class Session: ObservableObject {
         clearRecentScrollMemory()
         sharedKV.reset()
         episodicArchive.reset()
+        voiceOnsetTimeline.reset()
+        pendingVoiceWindow = nil
+        liveVoiceWindows.removeAll()
+        lastSpeechOnset = nil
+        lastNonWaitActionTicks = nil
         shellController.cancelAll()
         activeBatch?.invalidate()
         activeBatch = nil
@@ -759,6 +940,7 @@ final class Session: ObservableObject {
 
     private func purgeQueuedLiveClicks() {
         for item in liveQueue.discardDirectActions() {
+            liveVoiceWindows.removeValue(forKey: item.id)
             webrtc.complete(item, state: .stopped, outcome: "已被后续指令取代，未执行", steps: 0)
         }
     }
@@ -769,8 +951,11 @@ final class Session: ObservableObject {
         var request = liveState.continuing(incoming)
         if request.decision.kind != .ignore {
             lastUserUtterance = request.utterance
+        } else {
+            lastSpeechOnset = nil
         }
         if request.decision.kind == .pause || request.decision.relation == .takeover {
+            lastSpeechOnset = nil
             let active = busy
             liveState.pause()
             if active || !liveQueue.isEmpty { liveQueue.pause() }
@@ -785,6 +970,7 @@ final class Session: ObservableObject {
             if !busy, liveQueue.hasPaused || liveQueue.isEmpty, let resumed = liveState.resume(request) {
                 request = resumed
             } else if !busy, liveQueue.hasPaused {
+                lastSpeechOnset = nil
                 liveQueue.resume()
                 let message = liveState.status(queued: liveQueue.count)
                 webrtc.complete(request, state: .completed, outcome: message, steps: 0)
@@ -839,12 +1025,14 @@ final class Session: ObservableObject {
                     } else {
                         text = "上一轮已执行 \(completed.inAppEffectCount) 步应用内操作并结束，请告诉我接下来要做什么？"
                     }
+                    lastSpeechOnset = nil
                     webrtc.complete(request, state: .question, outcome: text, steps: 0)
                     recordLiveDialog(request, delivered: text)
                     presentConversationalBubble(text, autoFadeAfter: 4)
                     return
                 }
             } else {
+                lastSpeechOnset = nil
                 let text = liveState.status(queued: liveQueue.count)
                 webrtc.complete(request, state: .question, outcome: text, steps: 0)
                 recordLiveDialog(request, delivered: text)
@@ -885,6 +1073,7 @@ final class Session: ObservableObject {
                 lastCompletedStatusEcho = ""
             }
             result = replyText
+            lastSpeechOnset = nil
             let ask = request.decision.kind == .ask
             presentConversationalBubble(result, autoFadeAfter: ask ? 8 : 4)
             // Send wire receipt first (0ms) before local logging / SQLite writes to beat Server VAD noise races.
@@ -921,6 +1110,7 @@ final class Session: ObservableObject {
             }
         case .cancel:
             cancelEarlyLaunch()
+            lastSpeechOnset = nil
             liveState.cancel()
             liveDispatchGate?.cancel()
             interruptSpeech(replacing: false)
@@ -928,6 +1118,7 @@ final class Session: ObservableObject {
             recordLiveDialog(request)
         case .finish, .observe:
             cancelEarlyLaunch()
+            lastSpeechOnset = nil
             webrtc.complete(request, state: .question, outcome: "没有对应的操作回执", steps: 0)
             recordLiveDialog(request)
         case .click, .perform, .delegate, .steer, .resume:
@@ -951,6 +1142,7 @@ final class Session: ObservableObject {
                 let goal = request.utterance.trimmed.isEmpty ? request.decision.text : request.utterance
                 effectiveReplacing = replaces || BusyInterruptionRouter.isUrgentSteerIntent(goal)
                 guard effectiveReplacing || liveQueue.count < 12 else {
+                    lastSpeechOnset = nil
                     webrtc.complete(request, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
                     showBanner("还有多条任务等待处理，请稍后再试")
                     return
@@ -967,9 +1159,16 @@ final class Session: ObservableObject {
                 purgeQueuedLiveClicks()
             }
             guard liveQueue.enqueue(queuedRequest, replacing: effectiveReplacing) else {
+                lastSpeechOnset = nil
                 webrtc.complete(queuedRequest, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
                 showBanner("还有多条任务等待处理，请稍后再试")
                 return
+            }
+            if effectiveReplacing {
+                liveVoiceWindows.removeAll()
+            }
+            if let vw = makePendingVoiceWindow(utterance: queuedRequest.utterance, anchor: queuedRequest.anchor) {
+                liveVoiceWindows[queuedRequest.id] = vw
             }
             if queuedRequest.decision.kind == request.decision.kind {
                 webrtc.acceptQueued(queuedRequest)
@@ -984,6 +1183,7 @@ final class Session: ObservableObject {
     private func advanceLive() {
         guard listening, webrtc.route?.live == true, !liveQueue.paused, !webrtc.awaitingLiveDecision, !busy, liveJob == nil else { return }
         while let request = liveQueue.next() {
+            let attachedVoiceWindow = liveVoiceWindows.removeValue(forKey: request.id)
             if request.decision.isDirect, !webrtc.ownsLiveTurn(request) {
                 webrtc.complete(request, state:.stopped, outcome:"语音轮次已改变，已取消旧落点", steps:0)
                 continue
@@ -996,6 +1196,7 @@ final class Session: ObservableObject {
                 continue
             }
             liveJob = request
+            pendingVoiceWindow = attachedVoiceWindow
             canUseLivePrefetch = true
             instruction = request.executionGoal
             oneShotGuideForRun = guide.oneShotGuide
@@ -1011,6 +1212,7 @@ final class Session: ObservableObject {
             if liveJob != nil {
                 cancelEarlyLaunch()
                 liveJob = nil
+                pendingVoiceWindow = nil
                 canUseLivePrefetch = false
                 let message = flash.isEmpty ? "暂时无法开始操作" : flash
                 webrtc.complete(request, state: .failed, outcome: message, steps: 0)
@@ -1048,6 +1250,11 @@ final class Session: ObservableObject {
 
     private func wireWebRTC() {
         wireLiveDelegation()
+        webrtc.onLocalAcousticOnset = { [weak self] ticks in
+            guard let self, self.listening, !self.practiceMode else { return }
+            self.lastSpeechOnset = (ticks, true)
+            self.voiceOnsetTimeline.noteVoiceActivity(ticks: ticks)
+        }
         webrtc.onBargeIn = { [weak self] rev in
             guard let self, self.listening else { return }
             if self.voiceWork {
@@ -1139,6 +1346,7 @@ final class Session: ObservableObject {
                 self.interruptSpeech(replacing: false)
             }
             self.liveSampler.stop()
+            self.stopVoiceSceneSampler(resetTimeline: true)
             self.webRTCStatusText = nil
             self.listening = false
             self.releaseAllHeldInput()
@@ -1232,7 +1440,18 @@ final class Session: ObservableObject {
         appObserver=wsCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,
             object:nil,queue:.main) { [weak self] event in
                 guard let app=event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                      let id=app.bundleIdentifier, app.activationPolicy == .regular, !AppTarget.blocked(id) else {return}
+                      let id=app.bundleIdentifier else {return}
+                if EpisodicFrameArchive.isProtectedVaultBundle(id) {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.voiceOnsetTimeline.reset()
+                        self.episodicArchive.reset()
+                        self.pendingVoiceWindow = nil
+                        self.liveVoiceWindows.removeAll()
+                    }
+                    return
+                }
+                guard app.activationPolicy == .regular, !AppTarget.blocked(id) else {return}
                 Task { @MainActor [weak self] in
                     guard let self else{return}
                     self.priorID=self.catalog.primaryID(id)
@@ -1300,6 +1519,8 @@ final class Session: ObservableObject {
         activeBatch = nil
         sharedKV.reset()
         episodicArchive.reset()
+        stopVoiceSceneSampler(resetTimeline: true)
+        lastNonWaitActionTicks = nil
         releaseAllHeldInput()
         voice.stopSpeaking()
         if busy || listening { stop() }
@@ -1330,6 +1551,8 @@ final class Session: ObservableObject {
         activeBatch = nil
         sharedKV.reset()
         episodicArchive.reset()
+        stopVoiceSceneSampler(resetTimeline: true)
+        lastNonWaitActionTicks = nil
         workingMemory.clearSession()
         clearRecentScrollMemory()
         liveState = LiveTaskState()
@@ -1599,6 +1822,8 @@ final class Session: ObservableObject {
     private func endListeningAfterPTT() {
         if !backlog.isEmpty || busy || pending != nil {
             pttDraining=true
+            liveSampler.stop()
+            stopVoiceSceneSampler(resetTimeline: false)
             voice.cancel()
             listening=false
             heard=""
@@ -1619,6 +1844,8 @@ final class Session: ObservableObject {
             onMain?()
             return
         }
+        pendingVoiceWindow = nil
+        lastSpeechOnset = nil
         let keepWebRTC = listening && prefs.usesWebRTCVoiceSession && webrtc.isConnected
         let guideCmd=handleGuideCommandIfNeeded(trimmed)
         if guideCmd.handled { return }
@@ -1715,6 +1942,7 @@ final class Session: ObservableObject {
             liveState.expireIfIdle()
             trace = []
             listening = true
+            startVoiceSceneSampler()
             timeline.record("voice.start", since: .init(), run: voiceSession.uuidString, step: 0,
                             app: voiceAppID, effect: prefs.effectiveWebRTCModel, mode: "voice")
             practiceMode = false
@@ -1739,10 +1967,16 @@ final class Session: ObservableObject {
                 do {
                     try await self.webrtc.startSession(prefs: currentPrefs, catalog: self.catalog, store: self.store, guideMode: runGuide, memorySummary: liveMem)
                 } catch is CancellationError {
+                    if self.voiceSession == sessionID {
+                        self.listening = false
+                        self.stopVoiceSceneSampler(resetTimeline: true)
+                        self.syncEscapeStop()
+                    }
                     return
                 } catch {
                     guard !Task.isCancelled, self.voiceSession == sessionID else { return }
                     self.listening = false
+                    self.stopVoiceSceneSampler(resetTimeline: true)
                     self.phase = .finished(.failed)
                     self.result = error.localizedDescription.redacted
                     self.flash = error.localizedDescription.redacted
@@ -1782,6 +2016,7 @@ final class Session: ObservableObject {
         voice.begin(prefs)
         if voice.isRecording {
             liveSampler.startPrefetch(prefs: prefs)
+            startVoiceSceneSampler()
             canUseLivePrefetch = true
             (client as? ModelClient)?.setIdleKeepAlive(true)
             warmVisualPlanner()
@@ -1830,6 +2065,15 @@ final class Session: ObservableObject {
     }
     private func handleAcousticSpeechActivity(active: Bool, ticks: UInt64) {
         guard listening, !prefs.usesWebRTCVoiceSession, !practiceMode else { return }
+        if active {
+            // Preserve zero-RTT local acoustic onset against remote cloud VAD arriving 300-600ms later.
+            if lastSpeechOnset == nil ||
+               ticks < lastSpeechOnset!.ticks ||
+               (ticks - lastSpeechOnset!.ticks) > 1_500_000_000 {
+                lastSpeechOnset = (ticks, true)
+            }
+            voiceOnsetTimeline.noteVoiceActivity(ticks: ticks)
+        }
         let decision = softFreeze.handleSpeechActivity(
             active: active,
             ticks: ticks,
@@ -1913,9 +2157,11 @@ final class Session: ObservableObject {
                 self.voiceEvent("ulb.arbiter", "插话仲裁：\(decision.kind.rawValue)")
                 switch decision.kind {
                 case .ignoreResume:
+                    self.lastSpeechOnset = nil
                     self.softFreeze.recordAmbientIgnored(busy: true)
                     self.liveDispatchGate?.resume()
                 case .answerAndResume:
+                    self.lastSpeechOnset = nil
                     self.softFreeze.clearFreezeOnCommand()
                     if !decision.reply.isEmpty {
                         self.presentConversationalBubble(decision.reply, autoFadeAfter: 5.0)
@@ -1925,7 +2171,8 @@ final class Session: ObservableObject {
                     self.softFreeze.clearFreezeOnCommand()
                     if let nextGoal = decision.newGoal, !nextGoal.isEmpty {
                         if self.speechQueue.count < 12 {
-                            self.speechQueue.append(QueuedSpeech(nextGoal, at: anchor))
+                            let vw = self.makePendingVoiceWindow(utterance: utterance, anchor: anchor)
+                            self.speechQueue.append(QueuedSpeech(nextGoal, at: anchor, voiceWindow: vw))
                         } else {
                             self.showBanner("队列已满，新指令未加入")
                             self.voiceEvent("voice.queue.full", "保留当前任务及待执行指令")
@@ -1939,14 +2186,16 @@ final class Session: ObservableObject {
                     let revised = decision.newGoal ?? utterance
                     let previousQueue = self.speechQueue
                     let previousTarget = self.currentTarget
+                    let vw = self.makePendingVoiceWindow(utterance: utterance, anchor: anchor)
                     self.interruptSpeech(replacing: true, note: "用户插话改口：\(utterance)")
                     let retained = LiveSpeechContinuity.independentTail(
                         previousQueue, after: revised, target: previousTarget, apps: self.apps
                     )
-                    self.speechQueue = [QueuedSpeech(revised, at: anchor)] + Array(retained.prefix(11))
+                    self.speechQueue = [QueuedSpeech(revised, at: anchor, voiceWindow: vw)] + Array(retained.prefix(11))
                     self.lastUserUtterance = revised
                     self.advanceSpeech()
                 case .pause, .cancel:
+                    self.lastSpeechOnset = nil
                     self.softFreeze.clearFreezeOnCommand()
                     self.activeBatch?.invalidate()
                     self.interruptSpeech(replacing: false)
@@ -1994,7 +2243,8 @@ final class Session: ObservableObject {
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         if replacing || preserveQueue { purgeQueuedLiveClicks() }
-        else { cancelQueuedLive() }
+        else { cancelQueuedLive(); liveVoiceWindows.removeAll(); lastSpeechOnset = nil }
+        pendingVoiceWindow = nil
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
         dialogLeadHoldTask?.cancel()
@@ -2035,11 +2285,13 @@ final class Session: ObservableObject {
             return false
         }
         let merged = SpeechSteering.mergeDialogInput(leadIn: lead, content: content)
+        let vw = makePendingVoiceWindow(utterance: merged, anchor: anchor)
         if speechQueue.isEmpty {
             interruptSpeech(replacing: true)
-            speechQueue.append(QueuedSpeech(merged, at: anchor))
+            speechQueue.append(QueuedSpeech(merged, at: anchor, voiceWindow: vw))
         } else {
             speechQueue[speechQueue.count - 1].text = merged
+            if let vw { speechQueue[speechQueue.count - 1].voiceWindow = vw }
             dialogLeadHoldTask?.cancel()
             dialogLeadHoldTask = nil
         }
@@ -2051,6 +2303,17 @@ final class Session: ObservableObject {
                                       route:LiveSpeechContinuity.Route = .normal) {
         let localASR = !prefs.usesWebRTCVoiceSession
         var retained = [QueuedSpeech]()
+        var pendingOnsetForBatch: PendingVoiceWindow? = nil
+        var onsetAttempted = false
+        func consumeBatchVoiceWindow(for utterance: String) -> PendingVoiceWindow? {
+            if !onsetAttempted {
+                onsetAttempted = true
+                pendingOnsetForBatch = makePendingVoiceWindow(utterance: utterance, anchor: anchor)
+            }
+            let out = pendingOnsetForBatch
+            pendingOnsetForBatch = nil
+            return out
+        }
         for (i,rawPhrase) in phrases.enumerated() {
             let phrase = literal ? rawPhrase : SpokenEdit.resolvingInline(rawPhrase, target: currentTarget, apps: apps)
             var request=phrase
@@ -2087,8 +2350,9 @@ final class Session: ObservableObject {
                 if sameTask || localASR, busy, !activeGoal.isEmpty,
                    let revisedActive = edit.applying(to: activeGoal, target: currentTarget, apps: apps) {
                     let preservedTail = speechQueue
+                    let vw = consumeBatchVoiceWindow(for: revisedActive)
                     interruptSpeech(replacing: true)
-                    speechQueue = [QueuedSpeech(revisedActive, at: anchor)] + Array(preservedTail.prefix(11))
+                    speechQueue = [QueuedSpeech(revisedActive, at: anchor, voiceWindow: vw)] + Array(preservedTail.prefix(11))
                     lastUserUtterance = revisedActive
                     advanceSpeech()
                     continue
@@ -2097,7 +2361,7 @@ final class Session: ObservableObject {
                    Date().timeIntervalSince(previous.ended) < 45,
                    previous.app == currentTarget?.id,
                    let revisedPrev = edit.applying(to: previous.goal, target: currentTarget, apps: apps) {
-                    speechQueue.append(QueuedSpeech(revisedPrev, at: anchor))
+                    speechQueue.append(QueuedSpeech(revisedPrev, at: anchor, voiceWindow: consumeBatchVoiceWindow(for: revisedPrev)))
                     lastUserUtterance = revisedPrev
                     continue
                 }
@@ -2112,13 +2376,17 @@ final class Session: ObservableObject {
                 } else if let lastQueued = speechQueue.last?.text,
                           let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: lastQueued, continuation: phrase) {
                     speechQueue[speechQueue.count - 1].text = merged
+                    if let vw = consumeBatchVoiceWindow(for: merged) {
+                        speechQueue[speechQueue.count - 1].voiceWindow = vw
+                    }
                     lastUserUtterance = merged
                     voiceEvent("voice.clause.merge", "已拼合待执行分句宾语与谓语 → \(merged)")
                     continue
                 } else if busy, speechQueue.isEmpty, steering.delivered.isEmpty,
                           let merged = SpeechSteering.mergeDanglingPredicateIfNeeded(previous: activeGoal, continuation: phrase) {
+                    let vw = consumeBatchVoiceWindow(for: merged)
                     interruptSpeech(replacing: true)
-                    speechQueue.append(QueuedSpeech(merged, at: anchor))
+                    speechQueue.append(QueuedSpeech(merged, at: anchor, voiceWindow: vw))
                     lastUserUtterance = merged
                     voiceEvent("voice.clause.merge", "已将运行中的未完宾语分句与后续谓语合并 → \(merged)")
                     continue
@@ -2169,7 +2437,7 @@ final class Session: ObservableObject {
                     // Keep the total queue strictly bounded at 12 slots (replacement + retained tail).
                     if localASR && retained.count + (phrases.count - i) > 12 {
                         let combined = ([updated] + phrases.dropFirst(i + 1)).joined(separator: "，")
-                        speechQueue.append(QueuedSpeech(combined, at: anchor))
+                        speechQueue.append(QueuedSpeech(combined, at: anchor, voiceWindow: consumeBatchVoiceWindow(for: combined)))
                         speechQueue.append(contentsOf: retained.prefix(max(0, 12 - speechQueue.count)))
                         advanceSpeech()
                         return
@@ -2185,7 +2453,7 @@ final class Session: ObservableObject {
                 break
             }
             guard speechQueue.count<12 else {stop("待处理指令过多，已暂停。");return}
-            speechQueue.append(QueuedSpeech(request, at: anchor))
+            speechQueue.append(QueuedSpeech(request, at: anchor, voiceWindow: consumeBatchVoiceWindow(for: request)))
         }
         // The replacement may consist of an app launch and a second ASR clause.
         // Both must precede the independent requests retained from the previous goal.
@@ -2216,7 +2484,7 @@ final class Session: ObservableObject {
         let literal=speechCommands.protectsDictation
         if !literal,let stop=SpeechBargeIn.splitStop(text) {
             if voiceWork || speechCommands.pending != nil {interruptSpeech(replacing:false)}
-            guard !stop.remainder.isEmpty else {return}
+            guard !stop.remainder.isEmpty else { lastSpeechOnset = nil; return }
             input=stop.remainder
         }
         // Attach the original payload before command parsing or busy routing can split it at an app
@@ -2233,6 +2501,7 @@ final class Session: ObservableObject {
             if continuityRoute == .aside {
                 // Keep pure progress/status asides out of the action queue. Show the actual
                 // running state without changing the goal, dismissing a review card, or degrading VAD.
+                lastSpeechOnset = nil
                 lastUserUtterance = input
                 let progress = step > 0 ? "第 \(step) 步 · " : ""
                 let queued = speechQueue.isEmpty ? "" : " · 另有 \(speechQueue.count) 条待执行"
@@ -2263,6 +2532,7 @@ final class Session: ObservableObject {
             )
             switch route {
             case .hardStop:
+                lastSpeechOnset = nil
                 interruptSpeech(replacing: false)
                 return
             case .optimisticPreemptiveReplan(let mergedGoal):
@@ -2271,11 +2541,12 @@ final class Session: ObservableObject {
                 activeBatch = nil
                 let previousQueue = speechQueue
                 let previousTarget = currentTarget
+                let vw = makePendingVoiceWindow(utterance: input, anchor: anchor)
                 interruptSpeech(replacing: true, note: "规划在飞期间收到用户插话，取消旧规划并合并：\(input)")
                 let retained = LiveSpeechContinuity.independentTail(
                     previousQueue, after: input, target: previousTarget, apps: apps
                 )
-                speechQueue = [QueuedSpeech(mergedGoal, at: anchor)] + Array(retained.prefix(11))
+                speechQueue = [QueuedSpeech(mergedGoal, at: anchor, voiceWindow: vw)] + Array(retained.prefix(11))
                 lastUserUtterance = input
                 voiceEvent("ulb.preempt", "规划在飞乐观抢占，合并新插话直出")
                 advanceSpeech()
@@ -2296,6 +2567,7 @@ final class Session: ObservableObject {
         if !literal {
             let guideCmd=handleGuideCommandIfNeeded(input)
             if guideCmd.handled {
+                lastSpeechOnset = nil
                 voiceEvent("voice.guide",input)
                 return
             }
@@ -2319,6 +2591,7 @@ final class Session: ObservableObject {
             if liveDispatchGate?.isPaused == true {
                 liveDispatchGate?.resume()
             }
+            if !hold { lastSpeechOnset = nil }
             voiceEvent(hold ? "asr.hold":"asr.ignored",hold ? "等待下一段补全指令":"未识别到操作意图")
             if !hold && !busy && input.trimmed.count >= 2 {
                 showBanner("未识别为指令，可继续直接对话")
@@ -2352,7 +2625,10 @@ final class Session: ObservableObject {
         guard listening || pttDraining else {return}
         guard !busy else {return}
         guard !speechQueue.isEmpty else {
-            if !listening && pttDraining { pttDraining=false }
+            if !listening && pttDraining {
+                pttDraining=false
+                endListening()
+            }
             return
         }
         if !selectedWhileActive, Date().timeIntervalSince(finishedAt) >= 1.2 {
@@ -2369,7 +2645,10 @@ final class Session: ObservableObject {
             voiceEvent("voice.dependency.skipped","前一条搜索没有核实，已跳过依赖结果的操作",since:queued.anchor)
         }
         guard !speechQueue.isEmpty else {
-            if !listening && pttDraining { pttDraining=false }
+            if !listening && pttDraining {
+                pttDraining=false
+                endListening()
+            }
             return
         }
         // Hold an incomplete dialog-input lead-in (e.g. "然后在对话框里面说。") briefly while listening
@@ -2395,21 +2674,30 @@ final class Session: ObservableObject {
         oneShotGuideForRun=guideCmd.oneShotGuide
         instruction=text
         currentSpeechAnchor = enqueued
+        pendingVoiceWindow = next.voiceWindow
         fromSpeech=true
         start()
         if busy {measure("voice.dequeue",enqueued,"指令进入执行器，待处理 \(speechQueue.count) 条")}
         fromSpeech=false
-        if !busy && !flash.isEmpty {
-            if !ready || !voiceReady {
+        if !busy {
+            pendingVoiceWindow = nil
+            if !flash.isEmpty {
+                if !ready || !voiceReady || (!listening && pttDraining) {
+                    pttDraining = false
+                    endListening()
+                    onCloseHUD?()
+                } else {
+                    showBanner(flash)
+                }
+            } else if !listening && pttDraining {
+                pttDraining = false
                 endListening()
-                onCloseHUD?()
-            } else {
-                showBanner(flash)
             }
         }
     }
     private func endListening(preserveSteering:Bool=false) {
         liveSampler.stop()
+        stopVoiceSceneSampler(resetTimeline: true)
         noiseCheckTask?.cancel()
         noiseCheckTask = nil
         parkedArbitrationTask?.cancel()
@@ -2545,6 +2833,9 @@ final class Session: ObservableObject {
         let id=UUID()
         attempt=id
         currentVoice=fromSpeech ? voiceSession.uuidString:nil
+        if simulation || (!fromSpeech && !usesLiveDelegation) {
+            pendingVoiceWindow = nil
+        }
         steering.begin()
         taskStart = .init()
         let acousticStartTicks = softFreeze.consumeSpeechStartTicks()
@@ -2661,6 +2952,8 @@ final class Session: ObservableObject {
     func stop(_ why:String="已停止，控制权已交还给你。",show:Bool=true) {
         pttDraining=false
         clearRecentScrollMemory()
+        stopVoiceSceneSampler(resetTimeline: true)
+        lastNonWaitActionTicks = nil
         shellController.cancelAll()
         noiseCheckTask?.cancel()
         noiseCheckTask=nil
@@ -2711,6 +3004,7 @@ final class Session: ObservableObject {
         activeBatch?.invalidate()
         activeBatch = nil
         plannerInFlight = false
+        pendingVoiceWindow = nil
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         finishLive(state, message)
@@ -2882,6 +3176,7 @@ final class Session: ObservableObject {
             }
         }
         do {
+            var obsCaptureTicks = DispatchTime.now().uptimeNanoseconds
             let f=try await DesktopCapture.stable(foreground:{
                 true
             },onRetry:{ reason,delay in
@@ -2890,10 +3185,14 @@ final class Session: ObservableObject {
                 try self.guardCurrent(id)
                 self.updateCapsuleVisibility(.plannerCapture, active: true)
                 defer { self.updateCapsuleVisibility(.plannerCapture, active: false) }
+                obsCaptureTicks = DispatchTime.now().uptimeNanoseconds
                 let (limit, quality) = DesktopCapture.visualSettings(self.prefs)
                 return try await self.desktop.observe(pid:pid,limit:limit,quality:quality)
             })
             try guardCurrent(id)
+            if !practiceMode && (listening || currentVoice != nil) && !f.isIsolatedUnderlay {
+                voiceOnsetTimeline.recordAsync(observation: f, ticks: obsCaptureTicks)
+            }
             let pixels=f.limitedSharing ? "未共享画面":"\(f.picture.image.width)×\(f.picture.image.height)"
             measure("capture",anchor,"已读取窗口 · \(f.captureRoute) · \(pixels) · \(f.contentControls) 个内容控件",frame:f)
             return f
@@ -3126,6 +3425,7 @@ extension Session {
         }
         try await makeExecutor().menuShortcut(keys, pid: pid, window: window)
         desktop.markActionCompleted()
+        markInteractiveActionDispatched()
         clearRecentScrollMemory()
         if yieldsEscape {
             try? await Task.sleep(for: .milliseconds(45))
@@ -3155,6 +3455,7 @@ extension Session {
             let launched=try await MacSpotlight.open(resolved,catalog:catalog,isolated:prefs.privatePointer)
             try guardCurrent(id)
             desktop.markActionCompleted()
+            markInteractiveActionDispatched()
             clearRecentScrollMemory()
             lastRunEffects += 1
             if lastRunInAppEffects == 0 { lastRunWasLaunchOnly = true }
@@ -3189,6 +3490,7 @@ extension Session {
             let events=try makeExecutor().shortcutEvents(["CMD","SPACE"])
             try makeExecutor().postEvents(events)
             desktop.markActionCompleted()
+            markInteractiveActionDispatched()
             clearRecentScrollMemory()
             lastRunEffects += 1
             lastRunInAppEffects += 1
@@ -3407,6 +3709,7 @@ extension Session {
             let route = "NSRunningApplication.terminate"
             _ = running.terminate()
             desktop.markActionCompleted()
+            markInteractiveActionDispatched()
             clearRecentScrollMemory()
             lastRunEffects += 1
             lastRunInAppEffects += 1
@@ -3541,6 +3844,7 @@ extension Session {
         }
         guard let win else { throw DiveError("目标应用没有可核对的前台窗口。") }
         try guardCurrent(id)
+        markInteractiveActionDispatched()
         clearRecentScrollMemory()
         lastRunEffects += 1
         lastRunInAppEffects += 1
@@ -3612,6 +3916,7 @@ extension Session {
         let anchor=Timeline.Anchor()
         _=try await executor.perform(action,frame:frame,hit:nil)
         desktop.markActionCompleted()
+        markInteractiveActionDispatched()
         rememberRecentScroll(request, in: frame)
         lastRunEffects += 1
         lastRunInAppEffects += 1
@@ -3658,6 +3963,7 @@ extension Session {
                     desktop.markActionCompleted()
                     try guardCurrent(id)
                     if result == .notDispatched {throw DiveError("播放控件不接受按下操作。")}
+                    markInteractiveActionDispatched()
                     clearRecentScrollMemory()
                     lastRunEffects += 1
                     lastRunInAppEffects += 1
@@ -4120,6 +4426,7 @@ extension Session {
                 step += 1
                 lastRunEffects = 1
                 lastRunWasLaunchOnly = true
+                markInteractiveActionDispatched()
                 return "已打开 \(explicitApp.name)。"
             }
         } else if usesLiveDelegation {
@@ -4147,6 +4454,7 @@ extension Session {
                 step += 1
                 lastRunEffects = 1
                 lastRunWasLaunchOnly = true
+                markInteractiveActionDispatched()
                 return "已打开 \(target.name)。"
             }
         }
@@ -4258,6 +4566,7 @@ extension Session {
                         frame = search.frame
                         if search.typed || search.submitted {
                             clearRecentScrollMemory()
+                            markInteractiveActionDispatched()
                             let outcome = ActionFeedback.compare(before: priorSearch, after: frame, action: searchAction)
                             completion.observed(searchAction, evidence: outcome.evidence)
                             lastRunEffects = completion.effects
@@ -5131,8 +5440,32 @@ extension Session {
                 defer { plannerInFlight = false }
                 let prevImageForTurn: Data? = practiceMode ? nil : previousStepJPEG
                 let realtime = prov.preferences.apiProtocol.isRealtimeProtocol
+                var temporalImages: [Data] = []
+                var temporalLabels: [String] = []
+                if !practiceMode && !realtime && activeSiteReview == nil && confirmBeforeFollowUp == nil,
+                   let pendingWin = pendingVoiceWindow {
+                    let nowTicks = DispatchTime.now().uptimeNanoseconds
+                    if pendingWin.isExpired(nowTicks: nowTicks) {
+                        pendingVoiceWindow = nil
+                    } else if let tw = voiceOnsetTimeline.buildWindow(
+                        for: pendingWin,
+                        currentFrame: planningFrame,
+                        lastNonWaitActionTicks: lastNonWaitActionTicks,
+                        nowTicks: nowTicks
+                    ) {
+                        context.append(tw.promptHeader)
+                        temporalImages = tw.images
+                        temporalLabels = tw.labels
+                    }
+                }
                 var callDetails = ["role": "planner"]
-                if !realtime { callDetails["images"] = prevImageForTurn == nil ? "1" : "2" }
+                if !realtime {
+                    let totalImages = 1 + (prevImageForTurn == nil ? 0 : 1) + temporalImages.count
+                    callDetails["images"] = "\(totalImages)"
+                    if !temporalImages.isEmpty {
+                        callDetails["temporal_frames"] = "\(temporalImages.count)"
+                    }
+                }
                 measure("model.call", .init(), "请求规划", route: prov.preferences.model, details: callDetails)
                 let allowMicroBatch = !practiceMode && !guide && !strictForRun &&
                     activeSiteReview == nil && confirmBeforeFollowUp == nil &&
@@ -5143,6 +5476,8 @@ extension Session {
                     frame: planningFrame,
                     previousImage: prevImageForTurn,
                     annotatedImage: annotatedJPEG,
+                    extraImages: temporalImages,
+                    extraImageLabels: temporalLabels,
                     kvSession: kvForTurn,
                     ephemeral: false,
                     allowMicroBatch: allowMicroBatch,
@@ -5885,7 +6220,10 @@ extension Session {
                         }
                         history.append(contentsOf:outcome.notes)
                         stale.dispatched(a)
-            driftExemptions = 0
+                        driftExemptions = 0
+                        if ![.wait, .inspect, .done, .ask].contains(a.kind) {
+                            markInteractiveActionDispatched()
+                        }
                         rejected=0
                         if outcome.typed {latestInput=query.query;pendingQuery=nil}
                         if outcome.submitted {
@@ -6178,6 +6516,7 @@ extension Session {
                 )
                 try guardCurrent(id)
                 clearRecentScrollMemory()
+                markInteractiveActionDispatched()
                 fence.finish(for: stepKey)
                 commitPendingKV(stepTag: "step-\(step)")
                 shellRoundsInTask += 1
@@ -6519,7 +6858,10 @@ extension Session {
                     try guardCurrent(id)
                     frame = result
                     stale.dispatched(a)
-            driftExemptions = 0
+                    driftExemptions = 0
+                    if ![.wait, .inspect, .done, .ask].contains(a.kind) {
+                        markInteractiveActionDispatched()
+                    }
                     rejected = 0
                     searchDispatched = true
                     keepSearchKey = true
@@ -6564,7 +6906,13 @@ extension Session {
                     try guardCurrent(id)
                     frame = search.frame
                     history.append(contentsOf:search.notes)
-                    if search.typed || search.submitted { stale.dispatched(a); rejected = 0; searchDispatched = true; keepSearchKey = true }
+                    if search.typed || search.submitted {
+                        stale.dispatched(a)
+                        markInteractiveActionDispatched()
+                        rejected = 0
+                        searchDispatched = true
+                        keepSearchKey = true
+                    }
                     if search.typed { latestInput = query }
                     pendingQuery = search.submitted || search.typed || strictForRun || guide ? nil : command
                     if search.submitted {
@@ -6674,6 +7022,7 @@ extension Session {
                 if (singleClick && proposal?.request.decision.kind != .perform) || pureLaunchDone {
                     fence.finish(for:stepKey)
                     commitPendingKV(stepTag: "step-\(step)")
+                    markInteractiveActionDispatched()
                     completion.observed(a, evidence: .window)
                     lastRunEffects = completion.effects
                     lastRunInAppEffects = completion.inAppEffects
@@ -6861,6 +7210,9 @@ extension Session {
                     clickTiming:clickTiming)
             stale.dispatched(a)
             driftExemptions = 0
+            if ![.wait, .inspect, .done, .ask].contains(a.kind) {
+                markInteractiveActionDispatched()
+            }
             if [.click, .clickElement, .search].contains(a.kind) ||
                (a.kind == .key && a.keys?.contains(where: { ["L", "F", "K", "P", "SPACE", "TAB"].contains($0) }) == true) {
                 editorActivatedInRun = true

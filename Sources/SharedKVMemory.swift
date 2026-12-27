@@ -57,6 +57,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
         var imageDataURL: String?
         var previousImageDataURL: String?
         var extraImageDataURLs: [String] = []
+        var extraImageLabels: [String] = []
         let stepTag: String
         let timestamp: Date
     }
@@ -141,7 +142,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         userText: String,
         image: Data?,
         previousImage: Data?,
-        extraImages: [Data] = []
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = []
     ) -> [[String: Any]] {
         let lockedSys = ensureSystemPrompt(sys, signature: sig)
         let snapshot = lock.withLock { turns }
@@ -158,6 +160,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             imageDataURL: image.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
             previousImageDataURL: previousImage.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
             extraImageDataURLs: extraImages.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+            extraImageLabels: extraImageLabels,
             stepTag: "probe",
             timestamp: Date()
         )
@@ -172,7 +175,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         signature sig: Signature,
         reflectionPrompt: String,
         latestFrame: Data?,
-        extraImages: [Data] = []
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = []
     ) -> [[String: Any]] {
         buildChatMessages(
             systemPrompt: sys,
@@ -180,7 +184,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
             userText: reflectionPrompt,
             image: latestFrame,
             previousImage: nil,
-            extraImages: extraImages
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels
         )
     }
 
@@ -191,7 +196,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         userText: String,
         image: Data?,
         previousImage: Data?,
-        extraImages: [Data] = []
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = []
     ) -> (instructions: String, input: [[String: Any]]) {
         let lockedSys = ensureSystemPrompt(sys, signature: sig)
         let snapshot = lock.withLock { turns }
@@ -208,6 +214,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             imageDataURL: image.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
             previousImageDataURL: previousImage.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
             extraImageDataURLs: extraImages.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+            extraImageLabels: extraImageLabels,
             stepTag: "probe",
             timestamp: Date()
         )
@@ -222,7 +229,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         signature sig: Signature,
         reflectionPrompt: String,
         latestFrame: Data?,
-        extraImages: [Data] = []
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = []
     ) -> (instructions: String, input: [[String: Any]]) {
         buildResponsesInput(
             systemPrompt: sys,
@@ -230,7 +238,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
             userText: reflectionPrompt,
             image: latestFrame,
             previousImage: nil,
-            extraImages: extraImages
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels
         )
     }
 
@@ -323,6 +332,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             if hasExtra {
                 pruned += turns[idx].extraImageDataURLs.count
                 turns[idx].extraImageDataURLs.removeAll()
+                turns[idx].extraImageLabels.removeAll()
             }
             if hasPrev {
                 turns[idx].previousImageDataURL = nil
@@ -393,15 +403,19 @@ final class SharedVisionKVSession: @unchecked Sendable {
         }
         var parts: [[String: Any]] = [["type": "text", "text": turn.text]]
         for (idx, extraURL) in turn.extraImageDataURLs.enumerated() {
-            parts.append(["type": "text", "text": "【回顾历史参考帧 #\(idx + 1)】"])
+            let customLabel = idx < turn.extraImageLabels.count ? turn.extraImageLabels[idx].trimmed : ""
+            let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
+            parts.append(["type": "text", "text": label])
             parts.append(["type": "image_url", "image_url": ["url": extraURL]])
         }
         if let prev = turn.previousImageDataURL {
             parts.append(["type": "text", "text": "【上一帧画面（动作前对比）】"])
             parts.append(["type": "image_url", "image_url": ["url": prev]])
-            parts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准）】"])
+            if turn.imageDataURL != nil {
+                parts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准）】"])
+            }
         } else if !turn.extraImageDataURLs.isEmpty && turn.imageDataURL != nil {
-            parts.append(["type": "text", "text": "【当前最新画面】"])
+            parts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准）】"])
         }
         if let img = turn.imageDataURL {
             parts.append(["type": "image_url", "image_url": ["url": img]])
@@ -418,15 +432,19 @@ final class SharedVisionKVSession: @unchecked Sendable {
         }
         var parts: [[String: Any]] = [["type": "input_text", "text": turn.text]]
         for (idx, extraURL) in turn.extraImageDataURLs.enumerated() {
-            parts.append(["type": "input_text", "text": "【回顾历史参考帧 #\(idx + 1)】"])
+            let customLabel = idx < turn.extraImageLabels.count ? turn.extraImageLabels[idx].trimmed : ""
+            let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
+            parts.append(["type": "input_text", "text": label])
             parts.append(["type": "input_image", "image_url": extraURL])
         }
         if let prev = turn.previousImageDataURL {
             parts.append(["type": "input_text", "text": "【上一帧画面（动作前对比）】"])
             parts.append(["type": "input_image", "image_url": prev])
-            parts.append(["type": "input_text", "text": "【当前最新画面】"])
+            if turn.imageDataURL != nil {
+                parts.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
+            }
         } else if !turn.extraImageDataURLs.isEmpty && turn.imageDataURL != nil {
-            parts.append(["type": "input_text", "text": "【当前最新画面】"])
+            parts.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
         }
         if let img = turn.imageDataURL {
             parts.append(["type": "input_image", "image_url": img])

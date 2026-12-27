@@ -455,6 +455,7 @@ final class SkydiveRealtimeCoordinator {
 
     // Callbacks wired to Session (Channel 1 WebRTC voice -> Channel 2 Realtime Vision)
     var onVideoTransmissionChanged: (@MainActor (Bool) -> Void)?
+    var onLocalAcousticOnset: ((UInt64) -> Void)?
     var onBargeIn: ((Int) -> Void)?
     var onLivePartial: ((String) -> Void)?
     var onUtterance: ((String, Timeline.Anchor?) -> Void)?
@@ -934,6 +935,12 @@ final class SkydiveRealtimeCoordinator {
                     try await freshWS.updateSessionAndAwaitAck(cfg, timeoutMs: 5000)
                 }
                 try Task.checkCancellation()
+                freshWS.onLocalAcousticOnset = { [weak self, weak freshWS] ticks in
+                    Task { @MainActor [weak self] in
+                        guard let self, let freshWS, (self.wsPeer == nil || self.wsPeer === freshWS) else { return }
+                        self.onLocalAcousticOnset?(ticks)
+                    }
+                }
                 try freshWS.startAudioCapture()
                 freshWS.setMicEnabled(true)
                 return (routeCandidate, cfg)

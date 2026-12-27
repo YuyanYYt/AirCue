@@ -3212,6 +3212,21 @@ protocol ActionPlanner: Sendable {
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String)
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data?,
+        annotatedImage: Data?,
+        extraImages: [Data],
+        extraImageLabels: [String],
+        kvSession: SharedVisionKVSession?,
+        ephemeral: Bool,
+        allowMicroBatch: Bool,
+        history: [String],
+        apps: [String],
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String)
     func reflectPostBurst(
         provider: Provider,
         prompt: String,
@@ -3308,6 +3323,37 @@ extension ActionPlanner {
             annotatedImage: annotatedImage,
             kvSession: kvSession,
             ephemeral: ephemeral,
+            history: history,
+            apps: apps,
+            onEvent: onEvent
+        )
+    }
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data? = nil,
+        annotatedImage: Data? = nil,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
+        kvSession: SharedVisionKVSession? = nil,
+        ephemeral: Bool = false,
+        allowMicroBatch: Bool,
+        history: [String],
+        apps: [String],
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
+        _ = extraImages
+        _ = extraImageLabels
+        return try await planStreamingWithReply(
+            provider: provider,
+            goal: goal,
+            frame: frame,
+            previousImage: previousImage,
+            annotatedImage: annotatedImage,
+            kvSession: kvSession,
+            ephemeral: ephemeral,
+            allowMicroBatch: allowMicroBatch,
             history: history,
             apps: apps,
             onEvent: onEvent
@@ -3864,6 +3910,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         input: String,
         image: Data?,
         previousImage: Data? = nil,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
         withElements: Bool = true,
         kvSession: SharedVisionKVSession? = nil,
         allowMicroBatch: Bool = false
@@ -3873,7 +3921,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             input: input,
             image: image,
             previousImage: previousImage,
-            extraImages: [],
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
             withElements: withElements,
             kvSession: kvSession,
             isReflection: false,
@@ -3889,6 +3938,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         image: Data?,
         previousImage: Data?,
         extraImages: [Data],
+        extraImageLabels: [String] = [],
         withElements: Bool,
         kvSession: SharedVisionKVSession?,
         isReflection: Bool,
@@ -3962,7 +4012,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         signature: sig,
                         reflectionPrompt: effectiveInput,
                         latestFrame: image,
-                        extraImages: extraImages
+                        extraImages: extraImages,
+                        extraImageLabels: extraImageLabels
                     )
                 } else {
                     messagesOrInput = kvSession.buildChatMessages(
@@ -3971,13 +4022,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         userText: effectiveInput,
                         image: image,
                         previousImage: previousImage,
-                        extraImages: extraImages
+                        extraImages: extraImages,
+                        extraImageLabels: extraImageLabels
                     )
                 }
             } else {
                 var items: [[String: Any]] = [["type": "text", "text": effectiveInput]]
                 for (idx, extra) in extraImages.enumerated() {
-                    items.append(["type": "text", "text": "【回顾历史参考帧 #\(idx + 1)】"])
+                    let customLabel = idx < extraImageLabels.count ? extraImageLabels[idx].trimmed : ""
+                    let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
+                    items.append(["type": "text", "text": label])
                     items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + extra.base64EncodedString()]])
                 }
                 if let previousImage {
@@ -3985,7 +4039,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + previousImage.base64EncodedString()]])
                     items.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准决定下一步）】"])
                 } else if !extraImages.isEmpty && image != nil {
-                    items.append(["type": "text", "text": "【当前最新画面】"])
+                    items.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准决定下一步）】"])
                 }
                 if let image {
                     items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
@@ -4037,7 +4091,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         signature: sig,
                         reflectionPrompt: effectiveInput,
                         latestFrame: image,
-                        extraImages: extraImages
+                        extraImages: extraImages,
+                        extraImageLabels: extraImageLabels
                     )
                     : kvSession.buildResponsesInput(
                         systemPrompt: sys,
@@ -4045,22 +4100,25 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         userText: effectiveInput,
                         image: image,
                         previousImage: previousImage,
-                        extraImages: extraImages
+                        extraImages: extraImages,
+                        extraImageLabels: extraImageLabels
                     )
                 instructionsText = built.instructions
                 messagesOrInput = built.input
             } else {
                 var content: [[String: Any]] = [["type": "input_text", "text": effectiveInput]]
                 for (idx, extra) in extraImages.enumerated() {
-                    content.append(["type": "input_text", "text": "【回顾历史参考帧 #\(idx + 1)】"])
+                    let customLabel = idx < extraImageLabels.count ? extraImageLabels[idx].trimmed : ""
+                    let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
+                    content.append(["type": "input_text", "text": label])
                     content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + extra.base64EncodedString()])
                 }
                 if let previousImage {
                     content.append(["type": "input_text", "text": "【上一帧画面（动作前对比）】"])
                     content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + previousImage.base64EncodedString()])
-                    content.append(["type": "input_text", "text": "【当前最新画面】"])
+                    content.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
                 } else if !extraImages.isEmpty && image != nil {
-                    content.append(["type": "input_text", "text": "【当前最新画面】"])
+                    content.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
                 }
                 if let image {
                     content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()])
@@ -4478,6 +4536,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         input: String,
         image: Data?,
         previousImage: Data? = nil,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
         withElements: Bool = true,
         kvSession: SharedVisionKVSession? = nil,
         ephemeral: Bool = false,
@@ -4492,7 +4552,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             input: input,
             image: image,
             previousImage: previousImage,
-            extraImages: [],
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
             withElements: withElements,
             kvSession: kvSession,
             isReflection: false,
@@ -4775,6 +4836,38 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
+        try await planStreamingWithReply(
+            provider: provider,
+            goal: goal,
+            frame: frame,
+            previousImage: previousImage,
+            annotatedImage: annotatedImage,
+            extraImages: [],
+            extraImageLabels: [],
+            kvSession: kvSession,
+            ephemeral: ephemeral,
+            allowMicroBatch: allowMicroBatch,
+            history: history,
+            apps: apps,
+            onEvent: onEvent
+        )
+    }
+
+    func planStreamingWithReply(
+        provider: Provider,
+        goal: String,
+        frame: Observation,
+        previousImage: Data? = nil,
+        annotatedImage: Data? = nil,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
+        kvSession: SharedVisionKVSession? = nil,
+        ephemeral: Bool = false,
+        allowMicroBatch: Bool,
+        history: [String],
+        apps: [String],
+        onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
+    ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
         try frame.requireVisualContent()
         if provider.preferences.apiProtocol.isRealtimeProtocol {
             let cmds = try await realtime.planStreaming(provider: provider, goal: goal, frame: frame, history: history, apps: apps, onEvent: onEvent)
@@ -4818,6 +4911,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             input: input,
             image: currentJPEG,
             previousImage: previousImage,
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
             withElements: withElements,
             kvSession: kvSession,
             ephemeral: ephemeral,

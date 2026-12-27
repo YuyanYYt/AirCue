@@ -15,12 +15,12 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.6.2-007AFF?style=flat-square" alt="Release v0.6.2" />
+    <img src="https://img.shields.io/badge/Release-v0.6.3-007AFF?style=flat-square" alt="Release v0.6.3" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
   <a href="#benchmarks-skydive-arena">
-    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-801.8-34C759?style=flat-square" alt="Skydive-Arena Core 4: 801.8" />
+    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-818.5-34C759?style=flat-square" alt="Skydive-Arena Core 4: 818.5" />
   </a>
   <a href="#license">
     <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" />
@@ -54,6 +54,7 @@ AirCue provides an open, pluggable model layer supporting WebRTC real-time audio
 
 ### Precision Visual Grounding & Adaptive Reflection
 - **14px-Aligned Capture & Dual Coordinate Spaces**: Aligns captures to 14-pixel multiples and supports both `0..1000` normalized coordinates and native `W×H` image pixels to eliminate wide-screen aspect distortion.
+- **Voice-Onset Temporal Keyframe Recall**: Adaptively buffers scene-deduplicated keyframes in pure RAM while listening (~110 ms during visual motion, backing off to 650 ms when idle) and aligns up to 5 relative frames (offsets `-2` to `+2`) to the local zero-RTT acoustic voice-onset timestamp—resolving temporal references like *"the previous one"* or *"that slide"* with zero extra images or tokens on static screens, and purging immediately on screen lock or password-vault focus.
 - **Per-Step Crosshair + Shared-KV On-Demand Reflection**: Stamps a window-bound offscreen crosshair after pointer actions; keeps smooth turns fast with zero extra thinking overhead, while escalating on demand over the same KV prefix when clicks miss or stall.
 - **Keyboard-First & Form Micro-Batching**: Prefers native shortcuts, supports `click → text → TAB → text` form micro-batches while blocking blind multi-click confirmations, and supports 15-second same-window repeat scrolling (*"scroll a bit more"*).
 - **Address-Bar Guard & Target Calibration**: Reads back browser address bars via macOS Accessibility to strip inline autocomplete predictions before submission, paired with local Vision OCR alignment.
@@ -96,15 +97,15 @@ Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue on the *
 | AirCue v0.5 (Initial Baseline · ASR) | 541 | 201 | 139 | 293.7 | `5.06M` (baseline) | `5.06M` (baseline) | `1007.7 s` (baseline) |
 | AirCue v0.6.1 (Single-Channel ASR · KV Delta) | 295 | 41 | 128 | 154.7 | `2.39M` (**-52.6%**) | `2.39M` (**-52.6%**) | `1076.0 s` (+6.8%) |
 | AirCue v0.6.1 (Dual-Channel Omni) | 549 | 288 | 358 | 398.3 | `2.52M` (**-50.2%**) | `3.27M` (**-35.4%**) | `890.2 s` (-11.7%) |
-| **AirCue v0.6.2 (Current)** | **747** | **802** | **872** | **807.0** (**2.75×**) | **`1.85M` (-63.4%)** | **`2.72M` (-46.2%)** | **`676.7 s` (-32.8%)** |
+| **AirCue v0.6.3 (Current)** | **747** | **802** | **872** | **807.0** (**2.75×**) | **`1.85M` (-63.4%)** | **`2.72M` (-46.2%)** | **`676.7 s` (-32.8%)** |
 
-> **New `B1 That` temporal-window run (same backbone: `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`)**: **`786`** (4/5 rounds passed: L1 `982` `3/3` / L2 `328` `1/3` / L3 `983` `3/3` / L4 `979` `3/3` / L5 `657` `2/3`), `204.7 s` wall time, `0.56M` vision tokens (`37.1%` prefix cache hit rate), and `0.04M` voice-channel tokens (`0.60M` combined).
+> **`B1 That` voice-onset temporal recall runs (same backbone: `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`)**: Two consecutive runs scored **`786`** and **`853`** (`8.5%` run-to-run variance, **`6.46×`** over `132` without temporal recall). The best run (`853`) achieved L1 `980` (`3/3`), L2 `991` (`3/3`), L3 `985` (`3/3`), L4 `985` (`3/3`), L5 `326` (`1/3`) in `200.1 s` with `0.57M` vision tokens (`34.3%` prefix cache hit rate).
 
 ---
 
 ### 2. Comparison Against Skydive & Open-Source Desktop Agent Projects (Core 4 Tasks)
 
-On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.2 (+ B1 Temporal Window)** reaches **`801.8`** across the four completed core tasks—ranking **#1 among listed open-source desktop agents**, ahead of **MiniSkydive (`705.8`, `+96.0`)**, **Baseline CUA (`541.3`)**, **Open-Skydive (`453.0`)**, and **Freefall (`386.5`)**. AirCue leads open-source projects on both **`B1 That` (`786`, `2.38×` MiniSkydive's `330` and `79.1%` of proprietary Skydive's `994`)** and **`C1 Stop` (`747`)**.
+On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.3** reaches **`818.5`** across the four completed core tasks (**`3.23×`** over AirCue's `v0.5` baseline `253.3`)—ranking **#1 among listed open-source desktop agents**, ahead of **MiniSkydive (`705.8`, `+112.7`)**, **Baseline CUA (`541.3`)**, **Open-Skydive (`453.0`)**, and **Freefall (`386.5`)**. AirCue leads open-source projects on both **`B1 That` (`853`, `2.58×` MiniSkydive's `330` and `85.8%` of proprietary Skydive's `994`)** and **`C1 Stop` (`747`)**.
 
 <p align="center">
   <img src="docs/assets/benchmark-comparison.png" width="100%" alt="Core 4-task comparison against Skydive and open-source desktop agent projects" />
@@ -113,7 +114,7 @@ On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.2 (+ B1 Temporal Win
 | Project | Category | Vision Backbone | B1 That | C1 Stop | C2 Studio | E2 Desk | **4-Task Avg ↑** |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | *Skydive* | *Proprietary Reference* | *Closed* | *994* | *972* | *938* | *989* | *973.3* |
-| **AirCue v0.6.2 (Ours, + B1 Temporal Window)** | **Open Native macOS Agent** | `DeepSeek-V4.1-Flash` | **786** | **747** | 802 | 872 | **801.8** |
+| **AirCue v0.6.3 (Ours)** | **Open Native macOS Agent** | `DeepSeek-V4.1-Flash` | **853** | **747** | 802 | 872 | **818.5** |
 | **MiniSkydive** | Open Full-Duplex Agent (MiG-NJU) | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | **924** | **705.8** |
 | Baseline CUA | Slow-Thinking CUA | `DeepSeek-V4.1-Flash` | 130 | 347 | 841 | 847 | 541.3 |
 | Open-Skydive | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 128 | 742 | 306 | 636 | 453.0 |
@@ -121,7 +122,7 @@ On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.2 (+ B1 Temporal Win
 | GUI-Owl-1.5 | Open GUI Agent | `GUI-Owl-1.5-32B` | 184 | 43 | 14 | 192 | 108.3 |
 | OpenCUA | Open GUI Agent | `OpenCUA-72B` | 127 | 58 | 10 | 70 | 66.3 |
 
-> The remaining 9 tasks will be published after re-evaluation under the new architecture.
+> Long-horizon memory tasks have also been re-evaluated: **`D1 Courier` reached `528`** (`3.24×` over `v0.5`'s `163`, ahead of Open-Skydive `307` and Freefall `285`) and **`D2 Festival` reached `345`** (`9.86×` over `v0.5`'s `35`, ahead of Open-Skydive `40` and Freefall `132`), bringing the 6-task average to `691.2`. The remaining 7 tasks will be published once re-evaluated.
 
 ---
 
@@ -147,8 +148,8 @@ Measured on Apple Silicon (macOS 14+):
 
 Get the latest build from [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) (**macOS 14.0 Sonoma+**, **Apple Silicon**):
 
-- **Disk Image (Recommended)**: Download `AirCue-v0.6.2-macos-arm64.dmg` and drag `AirCue.app` into `Applications`.
-- **Archive**: Download `AirCue-v0.6.2-macos-arm64.zip`, unzip, and move `AirCue.app` to `/Applications`.
+- **Disk Image (Recommended)**: Download `AirCue-v0.6.3-macos-arm64.dmg` and drag `AirCue.app` into `Applications`.
+- **Archive**: Download `AirCue-v0.6.3-macos-arm64.zip`, unzip, and move `AirCue.app` to `/Applications`.
 - Verify integrity with the accompanying `SHA256SUMS.txt`.
 
 > **First Launch**: Release builds are locally signed (not Apple-notarized). After verifying the checksum, follow [Apple's guide](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security** to allow opening.

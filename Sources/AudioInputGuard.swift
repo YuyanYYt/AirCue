@@ -135,7 +135,10 @@ final class AudioInputGuard: @unchecked Sendable {
     }
 
     var isScreenLocked: Bool {
-        state.lock.withLock { state.isScreenLocked }
+        if !usesCustomPolicy {
+            startMonitoring()
+        }
+        return state.lock.withLock { state.isScreenLocked }
     }
 
     var lastSyntheticKeystrokeAt: Date? {
@@ -206,7 +209,10 @@ final class AudioInputGuard: @unchecked Sendable {
     }
 
     func evaluate(speechActive: Bool) -> AudioInputGuardPolicy.SuppressionReason {
-        effectivePolicy.evaluate(speechActive: speechActive)
+        if !usesCustomPolicy {
+            startMonitoring()
+        }
+        return effectivePolicy.evaluate(speechActive: speechActive)
     }
 
     func shouldSuppress(speechActive: Bool) -> Bool {

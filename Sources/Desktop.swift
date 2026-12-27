@@ -802,42 +802,110 @@ struct DesktopCapture: Sendable {
         try Self.ensure(frame)
         return frame
     }
+    private func validateProbeSurface(
+        requestedPID: pid_t,
+        ownPID: pid_t
+    ) -> (pid: pid_t, window: Window, bundle: String, title: String)? {
+        guard CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return nil
+        }
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let effectivePID: pid_t
+        let targetWin: Window
+        let bundle: String
+        let title: String
+
+        if let frontApp, frontApp.processIdentifier != ownPID {
+            let fPID = frontApp.processIdentifier
+            guard fPID > 0 else { return nil }
+            // Never capture full display for a background PID covered by another foreground app (e.g. a vault).
+            guard requestedPID == 0 || fPID == requestedPID else { return nil }
+            guard let frontWin = Self.window(for: fPID),
+                  frontWin.id != 0,
+                  !frontWin.reportedUnshared,
+                  let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: ownPID),
+                  top.shared,
+                  top.pid == fPID,
+                  top.window.id == frontWin.id else {
+                return nil
+            }
+            effectivePID = fPID
+            targetWin = frontWin
+            bundle = frontApp.bundleIdentifier ?? ""
+            title = frontApp.localizedName ?? ""
+        } else {
+            // Own process is frontmost (or no front app): only allow explicit requestedPID whose top window is shared.
+            guard requestedPID > 0, requestedPID != ownPID,
+                  inspector.focusProtection(pid: 0) == .clear,
+                  let reqApp = NSRunningApplication(processIdentifier: requestedPID),
+                  reqApp.activationPolicy == .regular,
+                  !reqApp.isHidden,
+                  let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: ownPID),
+                  top.shared,
+                  top.pid == requestedPID,
+                  top.window.id != 0,
+                  !top.window.reportedUnshared else {
+                return nil
+            }
+            effectivePID = requestedPID
+            targetWin = top.window
+            bundle = reqApp.bundleIdentifier ?? ""
+            title = reqApp.localizedName ?? ""
+        }
+
+        guard !bundle.isEmpty,
+              !AppTarget.blocked(bundle),
+              !EpisodicFrameArchive.isProtectedVaultBundle(bundle) else {
+            return nil
+        }
+        // Fail-closed protection check (must be `.clear`, never `.unavailable` or `.protected`) + window-root AXProtectedContent.
+        guard inspector.focusProtection(pid: effectivePID) == .clear,
+              inspector.focusProtection(pid: 0) != .protected,
+              !inspector.focusInfo(pid: effectivePID).secure else {
+            return nil
+        }
+        return (effectivePID, targetWin, bundle, title)
+    }
+
     /// Lightweight, read-only pixel luma probe for thinking-phase drift monitoring.
     /// NEVER invalidates `frameSlot`, NEVER walks the AX tree, skips capture when secure input is active,
     /// and excludes AirCue's own windows so floating capsule animations never cause false drift.
     func sampleLumaOnly(pid: pid_t, limit: Int = 640) async -> (sample: [UInt8], image: CGImage, bundle: String, windowTitle: String)? {
-        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
-            return nil
-        }
+        guard let probe = await sampleTimelineProbe(pid: pid, limit: limit) else { return nil }
+        return (probe.sample, probe.image, probe.bundle, probe.windowTitle)
+    }
+
+    /// Lightweight, read-only timeline probe returning verified surface metadata and capture timestamp.
+    /// Validates foreground surface BOTH before AND after ScreenCaptureKit capture to eliminate
+    /// mid-capture TOCTOU vault/window switches. NEVER invalidates `frameSlot` and NEVER walks the AX tree.
+    func sampleTimelineProbe(pid: pid_t, limit: Int = 640) async -> (pid: pid_t, windowID: CGWindowID, bundle: String, windowTitle: String, sample: [UInt8], image: CGImage, captureTicks: UInt64)? {
         let ownPID = getpid()
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let effectivePID: pid_t = (pid > 0 && pid != ownPID)
-            ? pid
-            : ((frontApp?.processIdentifier != ownPID ? frontApp?.processIdentifier : nil) ?? 0)
-        if effectivePID > 0 && inspector.focusProtection(pid: effectivePID) == .protected {
+        guard let preSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID) else {
             return nil
         }
-        let frontWin = effectivePID > 0 ? Self.window(for: effectivePID) : nil
-        let bundle = (effectivePID > 0 ? NSRunningApplication(processIdentifier: effectivePID)?.bundleIdentifier : nil)
-            ?? frontApp?.bundleIdentifier ?? ""
-        guard !AppTarget.blocked(bundle) else { return nil }
 
         let available: SCShareableContent
-        if let cached = shareableCache.get(), !cached.displays.isEmpty {
+        if #available(macOS 14.4, *), let cached = shareableCache.get(), !cached.displays.isEmpty {
             available = cached
         } else if let fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
                   !fetched.displays.isEmpty {
-            shareableCache.set(fetched, ttlMs: 400)
+            if #available(macOS 14.4, *) {
+                shareableCache.set(fetched, ttlMs: 400)
+            }
             available = fetched
         } else {
             return nil
         }
-        let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
+        let refPoint = preSurface.window.bounds.center
         guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
             ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
             ?? available.displays.first else { return nil }
         let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
         let size = Self.dimensions(display.frame, limit: limit)
+        let captureTicks = DispatchTime.now().uptimeNanoseconds
         guard let (cg, _, limited) = try? await WindowFrames.captureDesktop(
             display: display,
             available: available,
@@ -846,14 +914,24 @@ struct DesktopCapture: Sendable {
             size: size,
             validate: {
                 try Task.checkCancellation()
-                guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+                guard CGPreflightScreenCaptureAccess(),
+                      AXIsProcessTrusted(),
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked else {
                     throw WindowTransition.changing
                 }
             }
-        ), !limited, !IsSecureEventInputEnabled() else { return nil }
+        ), !limited else { return nil }
+
+        // Post-capture TOCTOU verification: reject if foreground app/window/vault/security state changed mid-capture.
+        guard let postSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
+              postSurface.pid == preSurface.pid,
+              postSurface.window.id == preSurface.window.id,
+              postSurface.bundle == preSurface.bundle else {
+            return nil
+        }
         guard let luma = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
-        let title = (effectivePID > 0 ? NSRunningApplication(processIdentifier: effectivePID)?.localizedName : nil) ?? frontApp?.localizedName ?? ""
-        return (luma, cg, bundle, title)
+        return (preSurface.pid, preSurface.window.id, preSurface.bundle, preSurface.title, luma, cg, captureTicks)
     }
 
     private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }
