@@ -156,6 +156,7 @@ enum LiveWave4Tests {
         try testTimelineDeduplicationRefreshAndCGImageStateMachine()
         try testTemporalWindowAlignmentEdgeCasesAndIsolation()
         try testPrivacyAndSecurityGuards()
+        try testDeepSeekV4MultimodalRouting()
         try await testSharedKVAndLoopbackLabels()
         print("PASS LiveWave4Tests (v0.6.3 voice-onset timeline, PCM onset tracker, privacy & KV loopback)")
     }
@@ -538,6 +539,59 @@ enum LiveWave4Tests {
         locked.flag = true
         try check(timeline.buildWindow(for: pending, currentFrame: obs2, lastNonWaitActionTicks: nil, nowTicks: 19 * sec) == nil && timeline.count == 0,
                   "screen lock purges timeline RAM on buildWindow")
+    }
+
+    @MainActor
+    private static func testDeepSeekV4MultimodalRouting() throws {
+        // DeepSeek V4+ is natively multimodal vision; legacy V3/R1/Chat remain text-only
+        try check(DiscoveredModel.classify("deepseek-v4.1-flash") == .vision, "deepseek-v4.1-flash classifies as .vision")
+        try check(DiscoveredModel.classify("deepseek-v4.1-flash-1214") == .vision, "deepseek-v4.1-flash-1214 classifies as .vision")
+        try check(DiscoveredModel.classify("deepseek-v4-pro") == .vision, "deepseek-v4-pro classifies as .vision")
+        try check(DiscoveredModel.classify("deepseek-v3") == .textOnly, "legacy deepseek-v3 remains .textOnly")
+        try check(DiscoveredModel.classify("deepseek-r1") == .textOnly, "legacy deepseek-r1 remains .textOnly")
+        try check(DiscoveredModel.classify("deepseek-chat") == .textOnly, "legacy deepseek-chat remains .textOnly")
+
+        // Verify Qwen3.8 Realtime WS + DeepSeek-V4.1-Flash (chat + imagePixels) routes cleanly with .keyboardSafe!
+        let dsPreset = ProviderPreset(
+            id: "volc-ds-v4",
+            name: "Volces DeepSeek V4",
+            baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+            apiProtocol: .chat,
+            model: "deepseek-v4.1-flash",
+            useToolCalls: true,
+            thinking: .off,
+            capabilities: ProviderCapabilities(
+                supportsToolCalls: true,
+                thinkingParameterStyle: .thinkingObject,
+                supportsVision: true,
+                coordinateSpace: .imagePixels
+            )
+        )
+        let wsPreset = ProviderPreset(
+            id: "bailian-ws-qwen38",
+            name: "Bailian Qwen 3.8 WS",
+            baseURL: "https://ws-oqhnp6f6zytzcq63.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .webrtc,
+            model: "qwen3.8-omni-flash-realtime",
+            useToolCalls: true,
+            thinking: .off,
+            groundingProviderID: "volc-ds-v4"
+        )
+        var prefs = Preferences()
+        prefs.providers = [wsPreset, dsPreset]
+        prefs.activeProviderID = wsPreset.id
+        prefs.realtimeVoiceTransport = .realtimeWS
+        prefs.allowWebRTCScreen = true
+        prefs.dualBrainEnabled = false
+
+        try check(LiveModelRouting.hasDedicatedGroundingVL(prefs), "DeepSeek-V4.1-Flash recognized as dedicated grounding VL")
+        try check(SkydiveRealtimeCoordinator.resolvedDirectPolicy(prefs: prefs, guideMode: false) == .keyboardSafe,
+                  "Qwen3.8 WS + DeepSeek-V4.1-Flash resolves to .keyboardSafe policy")
+        let routing = LiveModelRouting(prefs, voiceCanSee: true)
+        try check(routing.stages.first?.model == "deepseek-v4.1-flash", "Stage 0 routes to deepseek-v4.1-flash")
+        try check(routing.stages.first?.apiProtocol == .chat, "Stage 0 preserves chat_completions protocol")
+        try check(routing.stages.first?.activeProvider.capabilities.coordinateSpace == .imagePixels,
+                  "Stage 0 preserves imagePixels coordinate space")
     }
 
     @MainActor

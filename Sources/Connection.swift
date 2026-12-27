@@ -439,6 +439,24 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
         return after.hasPrefix("v")
     }
 
+    /// DeepSeek V4+ (e.g. `deepseek-v4`, `deepseek-v4.1-flash`) is natively multimodal vision,
+    /// whereas legacy DeepSeek V2/V3/R1/Chat/Coder models remain text-only unless marked `-vl`/`janus`.
+    private static func isDeepSeekV4OrNewer(_ m: String) -> Bool {
+        var idx = m.startIndex
+        while idx < m.endIndex {
+            let atBoundary = idx == m.startIndex || "-_/".contains(m[m.index(before: idx)])
+            if atBoundary, m[idx...].hasPrefix("deepseek-v") {
+                let after = m[idx...].dropFirst("deepseek-v".count)
+                let digits = after.prefix(while: \.isNumber)
+                if let major = Int(digits), major >= 4 {
+                    return true
+                }
+            }
+            idx = m.index(after: idx)
+        }
+        return false
+    }
+
     static func classify(_ rawID: String) -> Capability {
         let m = rawID.trimmed.lowercased()
         guard !m.isEmpty else { return .general }
@@ -446,14 +464,14 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
             return .textOnly
         }
         if isQwenCoderOrDense(m) { return .textOnly }
-        if hasBoundaryPrefix(m, "deepseek") && !m.contains("vl") && !m.contains("janus") {
+        if hasBoundaryPrefix(m, "deepseek") && !m.contains("vl") && !m.contains("janus") && !isDeepSeekV4OrNewer(m) {
             return .textOnly
         }
         if hasBoundaryPrefix(m, "kimi-k2") && !m.contains("kimi-k2.5") && !m.contains("vl") {
             return .textOnly
         }
         if isRealtimeVision(m) { return .realtime }
-        if visionHints.contains(where: m.contains) || hasGlm4DotV(m) { return .vision }
+        if isDeepSeekV4OrNewer(m) || visionHints.contains(where: m.contains) || hasGlm4DotV(m) { return .vision }
         return .general
     }
 }
