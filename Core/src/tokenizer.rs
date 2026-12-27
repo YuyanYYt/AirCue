@@ -477,6 +477,29 @@ fn try_parse_drawing_json(bytes: &[u8]) -> Option<Result<Value, String>> {
             return Some(validate_drawing_json_obj(&shape, obj));
         }
     }
+
+    match kind.as_str() {
+        "rectangle" | "rect" | "box" | "circle" | "arc" | "line" | "arrow"
+        | "text1" | "label" | "background" | "bg" | "erase" | "selection" | "clear" => {
+            return Some(validate_drawing_json_obj(&kind, obj));
+        }
+        "polyline" => {
+            let has_drawing_fields = obj.contains_key("color")
+                || obj.contains_key("size")
+                || obj.contains_key("strokeWidth")
+                || obj.contains_key("stroke_width")
+                || obj.contains_key("speed")
+                || obj.contains_key("label");
+            let has_stroke_fields = obj.contains_key("smooth")
+                || obj.contains_key("duration_ms")
+                || obj.contains_key("hold_end_ms")
+                || obj.contains_key("button");
+            if has_drawing_fields || !has_stroke_fields {
+                return Some(validate_drawing_json_obj("polyline", obj));
+            }
+        }
+        _ => {}
+    }
     None
 }
 
@@ -784,6 +807,7 @@ fn validate_drawing_json_obj(prim: &str, obj: &serde_json::Map<String, Value>) -
                     let pt = obj
                         .get("point")
                         .and_then(parse_json_point)
+                        .or_else(|| parse_xy_pair(obj, "x", "y"))
                         .ok_or_else(|| "background move 缺少有效 point。".to_string())?;
                     Ok(json!({
                         "type": "drawing",
@@ -840,8 +864,17 @@ fn validate_drawing_json_obj(prim: &str, obj: &serde_json::Map<String, Value>) -
 }
 
 fn parse_json_point(v: &Value) -> Option<(u16, u16)> {
-    let o = v.as_object()?;
-    parse_xy_pair(o, "x", "y")
+    if let Some(o) = v.as_object() {
+        return parse_xy_pair(o, "x", "y");
+    }
+    if let Some(arr) = v.as_array() {
+        if arr.len() == 2 {
+            let x = parse_coord_val(&arr[0])?;
+            let y = parse_coord_val(&arr[1])?;
+            return Some((x, y));
+        }
+    }
+    None
 }
 
 fn parse_xy_pair(o: &serde_json::Map<String, Value>, kx: &str, ky: &str) -> Option<(u16, u16)> {

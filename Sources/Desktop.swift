@@ -449,8 +449,47 @@ struct DesktopCapture: Sendable {
     }
     static func dimensions(_ bounds:CGRect,limit:Int)->(width:Int,height:Int) {
         let scale=min(2,CGFloat(limit)/max(1,max(bounds.width,bounds.height)))
-        func even(_ n:CGFloat)->Int {max(2,Int((n*scale/2).rounded())*2)}
-        return (even(bounds.width),even(bounds.height))
+        guard limit>=640 else {
+            func even(_ n:CGFloat)->Int {max(2,Int((n*scale/2).rounded())*2)}
+            return (even(bounds.width),even(bounds.height))
+        }
+        // Align planning captures to 14px ViT patches (also satisfies even/28px alignment),
+        // with zero upscaling beyond `scale`, never exceeding `limit`, and <1.5% aspect error.
+        let patch=14
+        let maxEdge=(limit/patch)*patch
+        let safeW=max(1,bounds.width.isFinite ? bounds.width : 1)
+        let safeH=max(1,bounds.height.isFinite ? bounds.height : 1)
+        let rawW=min(CGFloat(limit),max(0,bounds.width.isFinite ? bounds.width : 0)*scale)
+        let rawH=min(CGFloat(limit),max(0,bounds.height.isFinite ? bounds.height : 0)*scale)
+        let maxW=max(patch,min(maxEdge,Int(((rawW+1e-9)/CGFloat(patch)).rounded(.down))*patch))
+        let maxH=max(patch,min(maxEdge,Int(((rawH+1e-9)/CGFloat(patch)).rounded(.down))*patch))
+        let targetAR=safeW/safeH
+        func aspectError(_ w:Int,_ h:Int)->CGFloat {
+            abs((CGFloat(w)/CGFloat(h))/targetAR-1)
+        }
+        func fit(_ wCap:Int,_ hCap:Int)->(width:Int,height:Int) {
+            if CGFloat(wCap)/safeW <= CGFloat(hCap)/safeH {
+                let idealH=CGFloat(wCap)*(safeH/safeW)
+                let h=max(patch,min(hCap,Int((idealH/CGFloat(patch)).rounded())*patch))
+                return (wCap,h)
+            } else {
+                let idealW=CGFloat(hCap)*(safeW/safeH)
+                let w=max(patch,min(wCap,Int((idealW/CGFloat(patch)).rounded())*patch))
+                return (w,hCap)
+            }
+        }
+        var best=fit(maxW,maxH)
+        if aspectError(best.width,best.height)>0.012 {
+            for dw in [0,patch] {
+                for dh in [0,patch] where dw != 0 || dh != 0 {
+                    let candidate=fit(max(patch,maxW-dw),max(patch,maxH-dh))
+                    if aspectError(candidate.width,candidate.height)<aspectError(best.width,best.height) {
+                        best=candidate
+                    }
+                }
+            }
+        }
+        return best
     }
     /// Shared geometry for the speculative Live frame and the executor's
     /// observation, even when the grounding model lives in a separate profile.

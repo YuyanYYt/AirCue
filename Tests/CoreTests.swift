@@ -52,6 +52,7 @@ actor Stub:ActionPlanner {
             try await LiveLongHorizonTests.run()
             try await LiveWave1Tests.run()
             try await LiveWave2Tests.run()
+            try await LiveWave3Tests.run()
             try WebScopeTests.run()
             return
         }
@@ -454,7 +455,7 @@ actor Stub:ActionPlanner {
         let subDisplay=CGRect(x:-1440,y:-200,width:1440,height:1080)
         try check(WindowFrames.displayCrop(window:screen,display:subDisplay)?.origin==CGPoint(x:0,y:237),"display-local crop")
         try check(WindowFrames.displayCrop(window:screen.offsetBy(dx:370,dy:0),display:subDisplay)==nil,"no cross-screen crop")
-        try check(dimensions.width==1080 && dimensions.height%2==0,"even capture size")
+        try check(dimensions.width==1078 && dimensions.height==672 && dimensions.width%14==0 && dimensions.height%14==0 && dimensions.width<=1080,"14px ViT-aligned capture size")
         try check(DesktopCapture.transientCaptureError(NSError(domain:SCStreamErrorDomain,code:-3802)) == .captureUnavailable(-3802),"retry startup")
         for code in [-3801,-3803,-3817,-3821] {
             try check(DesktopCapture.transientCaptureError(NSError(domain:SCStreamErrorDomain,code:code))==nil,"respect stopped capture")
@@ -720,6 +721,7 @@ actor Stub:ActionPlanner {
         try await LiveLongHorizonTests.run()
         try await LiveWave1Tests.run()
         try await LiveWave2Tests.run()
+        try await LiveWave3Tests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")

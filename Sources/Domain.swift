@@ -326,29 +326,41 @@ struct Action: Codable, Equatable, Sendable {
     var effect: Bool { ![.move, .release, .inspect, .wait, .done, .ask, .annotate, .clearAnnotations].contains(kind) }
     var isAnnotation: Bool { kind == .annotate || kind == .clearAnnotations }
     var desc: String {
+        desc(coordinateSpace: .norm1000, imageSize: nil)
+    }
+    func desc(coordinateSpace: ProviderCapabilities.CoordinateSpace, imageSize: CGSize?) -> String {
+        func formatPoint(_ u: UInt16, _ v: UInt16) -> String {
+            if coordinateSpace == .imagePixels, let sz = imageSize,
+               sz.width.isFinite, sz.height.isFinite, sz.width > 0, sz.height > 0 {
+                let px = Int((Double(u) / 1000.0 * Double(sz.width)).rounded())
+                let py = Int((Double(v) / 1000.0 * Double(sz.height)).rounded())
+                return "(\(px), \(py))"
+            }
+            return "(\(u), \(v))"
+        }
         switch kind {
         case .click:
             let btn = button == "right" ? "右键" : (button == "middle" ? "中键" : "")
-            return "\(btn)\(count == 2 ? "双击" : count == 3 ? "三击" : "点击") (\(x ?? 0), \(y ?? 0))"
+            return "\(btn)\(count == 2 ? "双击" : count == 3 ? "三击" : "点击") \(formatPoint(x ?? 0, y ?? 0))"
         case .clickElement: return "点击控件 #\(id ?? 0)"
         case .move:
             if relative == true {
                 return "相对移动 (\(dx ?? 0), \(dy ?? 0))"
             }
-            return "移动指针 (\(x ?? 0), \(y ?? 0))"
-        case .confirm: return "按住确认 \(ms ?? 0)ms (\(x ?? 0), \(y ?? 0))"
+            return "移动指针 \(formatPoint(x ?? 0, y ?? 0))"
+        case .confirm: return "按住确认 \(ms ?? 0)ms \(formatPoint(x ?? 0, y ?? 0))"
         case .release: return "释放按键"
-        case .mouseDown: return "按下鼠标 (\(x ?? 0), \(y ?? 0))"
-        case .mouseUp: return "松开鼠标 (\(x ?? 0), \(y ?? 0))"
-        case .drag: return "拖动到 (\(to?.x ?? 0), \(to?.y ?? 0))"
+        case .mouseDown: return "按下鼠标 \(formatPoint(x ?? 0, y ?? 0))"
+        case .mouseUp: return "松开鼠标 \(formatPoint(x ?? 0, y ?? 0))"
+        case .drag: return "拖动到 \(formatPoint(to?.x ?? 0, to?.y ?? 0))"
         case .stroke:
             let count = points?.count ?? 0
             if let last = points?.last {
-                return "路径拖动 \(count) 点至 (\(last.x), \(last.y))"
+                return "路径拖动 \(count) 点至 \(formatPoint(last.x, last.y))"
             }
             return "路径拖动 \(count) 点"
         case .scroll: return "滚动页面 (\(dx ?? 0), \(dy ?? 0))"
-        case .inspect: return "检查位置 (\(x ?? 0), \(y ?? 0))"
+        case .inspect: return "检查位置 \(formatPoint(x ?? 0, y ?? 0))"
         case .key: return "按下 " + (keys ?? []).joined(separator: " + ")
         case .text: return "输入文字 · \((text ?? "").count) 字"
         case .search: return scope?.title ?? "应用内搜索"
@@ -359,7 +371,7 @@ struct Action: Codable, Equatable, Sendable {
         case .wait: return "等待 \(ms ?? 0) 毫秒"
         case .done: return summary ?? "已完成"
         case .ask: return question ?? "等待补充"
-        case .annotate: return "标注" + ((label?.isEmpty == false) ? "「\(label ?? "")」" : " (\(x ?? 0), \(y ?? 0))")
+        case .annotate: return "标注" + ((label?.isEmpty == false) ? "「\(label ?? "")」" : " \(formatPoint(x ?? 0, y ?? 0))")
         case .clearAnnotations: return "清除标注"
         case .shell:
             let preview = String((command ?? "").redacted.compact.prefix(64))
@@ -415,14 +427,21 @@ struct Action: Codable, Equatable, Sendable {
         return point?.global(in: frame.bounds)
     }
     func evidence(in frame: Observation) -> String {
+        evidence(in: frame, coordinateSpace: .norm1000)
+    }
+    func evidence(in frame: Observation, coordinateSpace: ProviderCapabilities.CoordinateSpace) -> String {
+        let actionDesc = desc(
+            coordinateSpace: coordinateSpace,
+            imageSize: CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
+        )
         if let id, let label = frame.ax.items.first(where: { $0.id == id })?.label, !label.isEmpty {
-            return "\(desc)「\(label)」"
+            return "\(actionDesc)「\(label)」"
         }
         if kind == .shell, let command {
             return "执行命令「\(String(command.redacted.compact.prefix(160)))」"
         }
         if let text { return "输入「\(String(text.redacted.prefix(240)))」" }
-        return desc
+        return actionDesc
     }
 }
 
@@ -724,12 +743,16 @@ struct Observation: Sendable {
         let usePixels = coordinateSpace == .imagePixels && pw > 0 && ph > 0
         // Keep original IDs. A window's close button is not result number one.
         let items=ax.items.filter{!$0.windowControl}.map { item -> String in
-            let p=UnitPoint(item.frame.center, in:bounds)
             if usePixels {
-                let px = Int((Double(p.x) / 1000.0 * Double(pw)).rounded())
-                let py = Int((Double(p.y) / 1000.0 * Double(ph)).rounded())
+                let rx = Double(item.frame.center.x - bounds.minX) / Double(max(1, bounds.width))
+                let ry = Double(item.frame.center.y - bounds.minY) / Double(max(1, bounds.height))
+                let clampedX = min(1.0, max(0.0, rx.isFinite ? rx : 0.0))
+                let clampedY = min(1.0, max(0.0, ry.isFinite ? ry : 0.0))
+                let px = max(0, min(pw, Int((clampedX * Double(pw)).rounded())))
+                let py = max(0, min(ph, Int((clampedY * Double(ph)).rounded())))
                 return "#\(item.id) \(item.role) \(item.label) @\(px),\(py)"
             }
+            let p=UnitPoint(item.frame.center, in:bounds)
             return "#\(item.id) \(item.role) \(item.label) @\(p.x),\(p.y)"
         }
         let scopePrefix: String
@@ -841,9 +864,22 @@ struct ProgressGuard {
         }
     }
     func deadZoneSummary(for frame: Observation) -> String? {
+        deadZoneSummary(for: frame, coordinateSpace: .norm1000)
+    }
+    func deadZoneSummary(for frame: Observation, coordinateSpace: ProviderCapabilities.CoordinateSpace) -> String? {
         let matches = stagnantClicks.filter { $0.pid == frame.pid && $0.window == frame.windowID }
         guard !matches.isEmpty else { return nil }
-        let coords = matches.suffix(Self.maxStagnantSpots).map { "(\($0.unit.x),\($0.unit.y))" }.joined(separator: "、")
+        let pw = frame.picture.image.width
+        let ph = frame.picture.image.height
+        let usePixels = coordinateSpace == .imagePixels && pw > 0 && ph > 0
+        let coords = matches.suffix(Self.maxStagnantSpots).map { spot -> String in
+            if usePixels {
+                let px = Int((Double(spot.unit.x) / 1000.0 * Double(pw)).rounded())
+                let py = Int((Double(spot.unit.y) / 1000.0 * Double(ph)).rounded())
+                return "(\(px),\(py))"
+            }
+            return "(\(spot.unit.x),\(spot.unit.y))"
+        }.joined(separator: "、")
         return "【无效落点禁区】本窗口以下坐标已验证点击无效，严禁再次点击：\(coords)"
     }
     private mutating func recordStagnantClick(_ point: CGPoint, in frame: Observation) {

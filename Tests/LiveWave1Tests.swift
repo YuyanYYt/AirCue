@@ -646,23 +646,25 @@ enum LiveWave1Tests {
         var offPrefs = Preferences()
         offPrefs.activeProvider = ProviderPreset(
             id: "reflect-off", name: "Off", baseURL: server.baseURL, apiProtocol: .chat,
-            model: "qwen3.5-plus", useToolCalls: true, thinking: .off, builtIn: false
+            model: "qwen3.5-plus", useToolCalls: true, thinking: .off, builtIn: false,
+            capabilities: ProviderCapabilities(supportsThinking: false, thinkingParameterStyle: .enableThinking)
         )
         let offRes = try await client.reflectPostBurst(provider: Provider(offPrefs, token: "k"), prompt: "check", frame: obs)
-        try check(offRes.reflection == nil, "truncated reflection without rescue yields nil")
-        try check(server.requests.count == 1, "thinking == .off sends NO thinkRescue second request (got \(server.requests.count))")
+        try check(offRes.reflection == nil, "truncated reflection without thinking support yields nil")
+        try check(server.requests.count == 1, "supportsThinking == false sends NO thinkRescue second request (got \(server.requests.count))")
         let req0 = server.requests[0].bodyJSON
-        try check(req0["max_tokens"] as? Int == 1024 && (req0["enable_thinking"] as? Bool) == false && req0["reasoning_effort"] == nil,
-                  "reflectPostBurst with thinking == .off sends max_tokens=1024 and keeps thinking disabled")
+        try check(req0["max_tokens"] as? Int == 1024 && req0["enable_thinking"] == nil && req0["reasoning_effort"] == nil,
+                  "reflectPostBurst with supportsThinking == false sends max_tokens=1024 and omits thinking fields")
 
         var medPrefs = Preferences()
         medPrefs.activeProvider = ProviderPreset(
             id: "reflect-med", name: "Med", baseURL: server.baseURL, apiProtocol: .chat,
-            model: "qwen3.5-plus", useToolCalls: true, thinking: .medium, builtIn: false
+            model: "qwen3.5-plus", useToolCalls: true, thinking: .off, builtIn: false
         )
         let medRes = try await client.reflectPostBurst(provider: Provider(medPrefs, token: "k"), prompt: "check", frame: obs)
-        try check(medRes.reflection?.taskCompleted == true && server.requests.count == 2, "medium reflect succeeds")
-        try check(server.requests[1].bodyJSON["max_tokens"] as? Int == 4096, "thinking == .medium keeps max_tokens=4096")
+        try check(medRes.reflection?.taskCompleted == true && server.requests.count == 2, "on-demand reflect upgrades fast thinking == .off to .low when supported")
+        try check(server.requests[1].bodyJSON["max_tokens"] as? Int == 4096 && (server.requests[1].bodyJSON["enable_thinking"] as? Bool) == true,
+                  "on-demand low-think reflect enables thinking with max_tokens=4096")
     }
 
     // MARK: - 5. Connection: Defaults, Capabilities, RequestBudgetGate, 429, warmUp & Volces Plan 401

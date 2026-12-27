@@ -3,8 +3,8 @@ import Foundation
 /// A single relative navigation instruction must never turn into "scroll
 /// until the model is satisfied". Leave destinations and multi-part requests
 /// to the normal planner.
-struct ScrollRequest:Equatable {
-    enum Direction:String {case down="下",up="上",left="左",right="右"}
+struct ScrollRequest:Equatable, Sendable {
+    enum Direction:String, Sendable {case down="下",up="上",left="左",right="右"}
     let direction:Direction
     let short:Bool
 
@@ -31,11 +31,155 @@ struct ScrollRequest:Equatable {
         guard s.isEmpty else {return nil}
         return .init(direction:d,short:short)
     }
+
+    /// Resolves directionless repeat-scroll utterances (e.g. "再滚一点", "继续滑", "再来一页",
+    /// "scroll more", "keep scrolling") against a recent `ScrollRequest`.
+    /// Rejects explicit app targets, multi-step/compound instructions, and any phrase with an
+    /// explicit direction (which belongs to `ScrollRequest.parse`).
+    static func parseRepeat(_ goal: String, last: ScrollRequest) -> Self? {
+        guard !AppTarget.hasAmbiguousRoutingMarker(goal) else { return nil }
+        guard !AppTarget.launchText(goal).explicit else { return nil }
+        guard Self.parse(goal) == nil else { return nil }
+
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: { "\n\r\"'“”‘’「」『』《》上左右顶底".contains($0) }) else {
+            return nil
+        }
+
+        // English unambiguous repeat-scroll phrases
+        var english = trimmed.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if english.hasPrefix("please ") {
+            english = String(english.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        }
+        switch english {
+        case "scroll more", "scroll some more", "scroll further", "scroll again",
+             "keep scrolling", "continue scrolling":
+            return .init(direction: last.direction, short: last.short)
+        case "scroll a bit more", "scroll a little more", "scroll a little bit more":
+            return .init(direction: last.direction, short: true)
+        case "scroll one more page", "scroll another page", "one more page":
+            return .init(direction: last.direction, short: false)
+        default:
+            break
+        }
+
+        // Chinese unambiguous repeat-scroll grammar
+        var s = trimmed.filter { !$0.isWhitespace }[...]
+        let fillers = ["你好呀", "你好啊", "您好", "你好", "嗨", "喂", "好的", "好", "嗯", "呃", "那个", "那么", "那就"]
+        let connectors = ["接下来", "然后", "现在"]
+        let courtesy = ["麻烦你", "麻烦", "请你", "请", "你来", "能不能", "能否", "帮我", "给我", "替我"]
+
+        for _ in 0..<4 {
+            var advanced = false
+            if let f = fillers.first(where: s.hasPrefix) {
+                s = s.dropFirst(f.count)
+                if let c = s.first, "，,".contains(c) { s = s.dropFirst() }
+                advanced = true
+            }
+            if let conn = connectors.first(where: s.hasPrefix) {
+                s = s.dropFirst(conn.count)
+                if let c = s.first, "，,".contains(c) { s = s.dropFirst() }
+                advanced = true
+            }
+            if let p = courtesy.first(where: s.hasPrefix) {
+                s = s.dropFirst(p.count)
+                if let c = s.first, "，,".contains(c) { s = s.dropFirst() }
+                advanced = true
+            }
+            if !advanced { break }
+        }
+
+        // Reject any remaining internal clause separators / compound punctuation.
+        guard !s.isEmpty, !s.contains(where: \.isPunctuation) else { return nil }
+
+        // Special page-repeat idiom: "再来一页" / "再来一屏"
+        if s.hasPrefix("再来") {
+            var rest = s.dropFirst(2)
+            guard let pageExtent = ["一页", "一屏"].first(where: rest.hasPrefix) else { return nil }
+            rest = rest.dropFirst(pageExtent.count)
+            if rest == "吧" { rest = rest.dropFirst() }
+            guard rest.isEmpty else { return nil }
+            return .init(direction: last.direction, short: false)
+        }
+
+        var sawRepeat = false
+        var sawSlight = false
+        for _ in 0..<5 {
+            if let rep = ["继续", "接着", "再", "多"].first(where: s.hasPrefix) {
+                sawRepeat = true
+                s = s.dropFirst(rep.count)
+            } else if s.hasPrefix("稍微") {
+                sawSlight = true
+                s = s.dropFirst(2)
+            } else if let p = ["帮我", "给我", "请"].first(where: s.hasPrefix) {
+                s = s.dropFirst(p.count)
+            } else {
+                break
+            }
+        }
+        guard sawRepeat else { return nil }
+
+        guard let verb = ["滑动", "滚动", "翻页", "滑", "滚", "翻"].first(where: s.hasPrefix) else {
+            return nil
+        }
+        s = s.dropFirst(verb.count)
+
+        var shortOverride: Bool? = (verb == "翻页") ? false : (sawSlight ? true : nil)
+        if let shortExtent = ["一点点", "一点", "一下"].first(where: s.hasPrefix) {
+            s = s.dropFirst(shortExtent.count)
+            shortOverride = true
+        } else if let pageExtent = ["一页", "一屏"].first(where: s.hasPrefix) {
+            s = s.dropFirst(pageExtent.count)
+            shortOverride = false
+        }
+
+        if s == "吧" { s = s.dropFirst() }
+        guard s.isEmpty else { return nil }
+        return .init(direction: last.direction, short: shortOverride ?? last.short)
+    }
+
     func action(in bounds:CGRect) -> Action {
         let vertical=direction == .down || direction == .up
         let extent=vertical ? bounds.height:bounds.width
         let delta=Int(max(30,min(720,extent*(short ? 0.2:0.62)))) * (direction == .down || direction == .right ? -1:1)
         return Action(kind:.scroll,x:540,y:550,dx:vertical ? 0:delta,dy:vertical ? delta:0)
+    }
+}
+
+/// Ephemeral 15-second memory of the last executed `ScrollRequest` so directionless
+/// follow-ups ("再滚一点", "继续滑", "再翻一页") reuse the recent scroll direction.
+struct RecentScrollMemory: Equatable, Sendable {
+    static let ttlSeconds: TimeInterval = 15
+
+    private(set) var last: ScrollRequest?
+    private(set) var recordedAt: Date?
+
+    init(last: ScrollRequest? = nil, recordedAt: Date? = nil) {
+        self.last = last
+        self.recordedAt = recordedAt
+    }
+
+    mutating func remember(_ request: ScrollRequest, at now: Date = Date()) {
+        last = request
+        recordedAt = now
+    }
+
+    mutating func clear() {
+        last = nil
+        recordedAt = nil
+    }
+
+    func active(at now: Date = Date()) -> ScrollRequest? {
+        guard let last, let recordedAt else { return nil }
+        let elapsed = now.timeIntervalSince(recordedAt)
+        guard elapsed >= 0, elapsed <= Self.ttlSeconds else { return nil }
+        return last
+    }
+
+    func resolve(_ goal: String, now: Date = Date()) -> ScrollRequest? {
+        guard let activeLast = active(at: now) else { return nil }
+        return ScrollRequest.parseRepeat(goal, last: activeLast)
     }
 }
 

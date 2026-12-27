@@ -464,12 +464,77 @@ final class VoiceInput:ObservableObject {
         }
     }
 
+    private final class SpeechGateState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var localSpeechOpen = false
+        private var remoteSpeechOpen = false
+        private var currentlySuppressed = false
+
+        var isSpeechCurrentlyOpen: Bool {
+            lock.withLock { localSpeechOpen || remoteSpeechOpen }
+        }
+
+        func setLocalSpeechOpen(_ active: Bool) {
+            lock.withLock { localSpeechOpen = active }
+        }
+
+        func setRemoteSpeechOpen(_ active: Bool) {
+            lock.withLock { remoteSpeechOpen = active }
+        }
+
+        func handleSuppression(
+            reason: AudioInputGuardPolicy.SuppressionReason
+        ) -> (enteredSuppression: Bool, wasSpeechOpen: Bool) {
+            lock.withLock {
+                let entered = !currentlySuppressed
+                currentlySuppressed = true
+                let wasOpen = localSpeechOpen || remoteSpeechOpen
+                if reason == .screenLocked {
+                    localSpeechOpen = false
+                    remoteSpeechOpen = false
+                }
+                return (entered, wasOpen)
+            }
+        }
+
+        func markUnsuppressedFrame() {
+            lock.withLock {
+                currentlySuppressed = false
+            }
+        }
+
+        func reset() {
+            lock.withLock {
+                localSpeechOpen = false
+                remoteSpeechOpen = false
+                currentlySuppressed = false
+            }
+        }
+    }
+
+    private nonisolated static func makeSilenceBuffer(matching buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = buffer.frameLength
+        guard frames > 0,
+              let silence = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: frames) else {
+            return nil
+        }
+        silence.frameLength = frames
+        let audioBuffers = UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList)
+        for audioBuf in audioBuffers {
+            if let data = audioBuf.mData, audioBuf.mDataByteSize > 0 {
+                memset(data, 0, Int(audioBuf.mDataByteSize))
+            }
+        }
+        return silence
+    }
+
     @Published private(set) var transcript=""
     @Published private(set) var level:Double=0
     @Published private(set) var isRecording=false
     @Published var errorMessage:String?
     let speechOutput = VoiceSpeechOutput()
     private let echoGate = EchoGate()
+    private let speechGateState = SpeechGateState()
     var onResult:((String)->Void)?
     var onFailure:((String)->Void)?
     var onPartial:((String)->Void)?
@@ -662,6 +727,10 @@ final class VoiceInput:ObservableObject {
                 }
             }
             let gate = self.echoGate
+            let speechGate = self.speechGateState
+            let inputGuard = AudioInputGuard.shared
+            inputGuard.startMonitoring()
+            speechGate.reset()
             let vad = self.localVAD
             vad.reset()
             let sampleRate = format.sampleRate
@@ -669,6 +738,37 @@ final class VoiceInput:ObservableObject {
                 if gate.shouldSuppressMicInput {
                     return
                 }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let isSpeechCurrentlyOpen = speechGate.isSpeechCurrentlyOpen
+                let reason = inputGuard.evaluate(speechActive: isSpeechCurrentlyOpen)
+                if reason != .none {
+                    let suppression = speechGate.handleSuppression(reason: reason)
+                    vad.reset()
+                    if reason == .physicalTyping,
+                       let silence = Self.makeSilenceBuffer(matching: buffer) {
+                        if let req { req.append(silence) }
+                        if let encoder, let feed, let data = encoder.convert(silence) {
+                            if case .dropped = feed.yield(data) {
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.generation == current else { return }
+                                    self.fail("网络跟不上语速，已停止，避免漏听指令。")
+                                }
+                            }
+                        }
+                    }
+                    let notifySpeechClosed = (reason == .screenLocked && suppression.wasSpeechOpen)
+                    if suppression.enteredSuppression || notifySpeechClosed {
+                        Task { @MainActor [weak self] in
+                            guard let self, self.generation == current, self.isRecording else { return }
+                            self.level = 0
+                            if notifySpeechClosed {
+                                self.onSpeechActivity?(false, nowNs)
+                            }
+                        }
+                    }
+                    return
+                }
+                speechGate.markUnsuppressedFrame()
                 if let req {req.append(buffer)}
                 if let encoder,let feed,let data=encoder.convert(buffer) {
                     if case .dropped = feed.yield(data) {
@@ -683,8 +783,15 @@ final class VoiceInput:ObservableObject {
                 var sum:Float=0
                 for i in stride(from:0,to:n,by:4) {sum += samples[i]*samples[i]}
                 let value=min(1,Double(sqrt(sum/Float(max(n/4,1))))*10)
-                let nowNs = DispatchTime.now().uptimeNanoseconds
                 let vadEvent = vad.process(samples: samples, count: n, sampleRate: sampleRate, uptimeNs: nowNs)
+                switch vadEvent {
+                case .speechStarted:
+                    speechGate.setLocalSpeechOpen(true)
+                case .speechEnded:
+                    speechGate.setLocalSpeechOpen(false)
+                case .none, .silencePrefetch:
+                    break
+                }
                 Task { @MainActor [weak self] in
                     guard let self,self.generation==current,self.isRecording else {return}
                     self.level=value
@@ -821,7 +928,10 @@ final class VoiceInput:ObservableObject {
     private func consume(_ packet:SpeechPacket,settled:Bool=false,session:UUID) {
         guard session==generation else {return}
         if let active = packet.speechActivity {
+            speechGateState.setRemoteSpeechOpen(active)
             onSpeechActivity?(active, DispatchTime.now().uptimeNanoseconds)
+        } else if settled || packet.last || packet.sentenceEnded {
+            speechGateState.setRemoteSpeechOpen(false)
         }
         guard !packet.text.isEmpty || !packet.parts.isEmpty else {return}
         if !didHear {
@@ -881,6 +991,7 @@ final class VoiceInput:ObservableObject {
         engine=nil
         stream?.finish();stream=nil
         request?.endAudio();request=nil
+        speechGateState.reset()
         level=0
         isRecording=false
     }
@@ -893,6 +1004,7 @@ final class VoiceInput:ObservableObject {
         speaker.stopSpeaking(at:.immediate)
         speechOutput.stopSpeaking()
         echoGate.reset()
+        speechGateState.reset()
         settling?.cancel();rotate?.cancel()
         sending?.cancel();receiving?.cancel()
         stopCapture()

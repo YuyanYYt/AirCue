@@ -542,7 +542,10 @@ struct InputExecutor {
     private func post(_ event: CGEvent, _ frame: Observation? = nil) throws {
         _ = frame
         if let payload = HIDEventPayload.from(event: event) {
-            try virtualInput.post(event, payload: payload)
+            let usedHID = try virtualInput.post(event, payload: payload)
+            if usedHID && event.type == .keyDown {
+                AudioInputGuard.shared.recordSyntheticKeystroke()
+            }
         } else {
             event.setIntegerValueField(.eventSourceUserData, value: Int64(0x4350544400000000) | Int64(getpid()))
             event.post(tap: .cghidEventTap)

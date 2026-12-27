@@ -199,7 +199,7 @@ enum WindowFrames {
             config.showsCursor=false
             config.shouldBeOpaque=true
             config.scalesToFit=true
-            config.preservesAspectRatio=true
+            config.preservesAspectRatio=false
             config.colorSpaceName=CGColorSpace.sRGB
             return config
         }

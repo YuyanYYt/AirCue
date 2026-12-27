@@ -284,7 +284,8 @@ final class ModelConfigViewModel: ObservableObject {
             var shared = p.providers.first { $0.id == sharedProviderID } ??
                 ProviderPreset(name: "实时音视频", baseURL: "", apiProtocol: .webrtc, useToolCalls: true)
             let service = p.effectiveCustomSpeechEndpoint
-            if p.activeProviderID == "manual-default" && p.activeEndpoint.isEmpty && p.model.isEmpty {
+            if p.activeProviderID == "manual-default" && p.activeEndpoint.isEmpty && p.model.isEmpty &&
+                p.activeProvider.capabilities.coordinateSpace == .norm1000 {
                 p.providers.removeAll { $0.id == "manual-default" }
                 independentProviderID = nil
             }
@@ -299,13 +300,17 @@ final class ModelConfigViewModel: ObservableObject {
             p.customSpeechModel = ""
             p.customSpeechRealtimeURL = ""
         } else {
+            let savedCoordinateSpace = p.activeProvider.capabilities.coordinateSpace
             sharedProviderID = p.activeProviderID
             p.recognition = .custom
             p.customSpeechProtocol = .webrtcRealtime
             p.customSpeechEndpoint = p.activeEndpoint
             p.customSpeechModel = p.model
             p.customSpeechRealtimeURL = p.activeProvider.realtimeURLOverride ?? ""
-            if let earlier = p.providers.first(where: { $0.id == independentProviderID && $0.apiProtocol != .webrtc && !$0.baseURL.isEmpty }) {
+            if let earlier = p.providers.first(where: {
+                $0.id == independentProviderID && $0.apiProtocol != .webrtc &&
+                (!$0.baseURL.isEmpty || !$0.model.isEmpty || $0.capabilities.coordinateSpace != .norm1000)
+            }) {
                 p.activeProvider = earlier
             } else if let ground = p.activeGroundingProvider, !ground.apiProtocol.isRealtimeProtocol {
                 let model = p.effectiveGroundingModel
@@ -317,10 +322,15 @@ final class ModelConfigViewModel: ObservableObject {
                 vision.name = "视觉定位"
                 vision.fallbackModel = ""
                 vision.realtimeURLOverride = nil
+                vision.capabilities.coordinateSpace = savedCoordinateSpace
                 p.activeProvider = vision
             } else {
-                p.activeProvider = p.providers.first { $0.apiProtocol == .chat && $0.baseURL.isEmpty && $0.model.isEmpty }
+                var vision = p.providers.first { $0.apiProtocol == .chat && $0.baseURL.isEmpty && $0.model.isEmpty }
                     ?? ProviderPreset(name: "独立视觉", baseURL: "", useToolCalls: true)
+                if vision.capabilities.coordinateSpace == .norm1000 && savedCoordinateSpace != .norm1000 {
+                    vision.capabilities.coordinateSpace = savedCoordinateSpace
+                }
+                p.activeProvider = vision
             }
             independentProviderID = p.activeProviderID
         }
@@ -417,9 +427,17 @@ final class ModelConfigViewModel: ObservableObject {
                     provider.visionWebSocketURL = nil
                 }
                 provider.baseURL = address
-                provider.capabilities.applyInferredDefaults(baseURL: address, model: provider.model, id: provider.id)
+                Self.refreshInferredCapabilities(of: &provider)
             }
         }
+    }
+
+    /// Refresh endpoint/model-inferred capability defaults without overwriting
+    /// the user's explicit coordinate space selection.
+    nonisolated static func refreshInferredCapabilities(of preset: inout ProviderPreset) {
+        let coordinateSpace = preset.capabilities.coordinateSpace
+        preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: preset.model, id: preset.id)
+        preset.capabilities.coordinateSpace = coordinateSpace
     }
 
     func updateProvider(_ slot: ModelSlot, _ change: (inout ProviderPreset) -> Void) {
@@ -435,7 +453,7 @@ final class ModelConfigViewModel: ObservableObject {
     func setDiscoveredAsMainModel(_ item: DiscoveredModel) {
         updateProvider(.primary) { preset in
             preset.model = item.id
-            preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: item.id, id: preset.id)
+            Self.refreshInferredCapabilities(of: &preset)
         }
     }
 
@@ -448,7 +466,7 @@ final class ModelConfigViewModel: ObservableObject {
             if form.activeGroundingProvider != nil {
                 updateProvider(.grounding) { preset in
                     preset.model = item.id
-                    preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: item.id, id: preset.id)
+                    Self.refreshInferredCapabilities(of: &preset)
                 }
             }
         case .speech:

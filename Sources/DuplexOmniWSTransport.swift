@@ -63,6 +63,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     let model: String
     let realtimeURLOverride: String?
 
+    private let audioInputGuard: AudioInputGuard
     private let socketFactory: SocketFactory
     private let lock = NSLock()
 
@@ -159,6 +160,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         endpoint: String,
         model: String,
         realtimeURLOverride: String? = nil,
+        audioInputGuard: AudioInputGuard = .shared,
         socketFactory: @escaping SocketFactory = { endpoint, apiKey, model, override in
             try BailianRealtimeSocket(
                 endpoint: endpoint,
@@ -171,6 +173,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         self.endpoint = endpoint
         self.model = model.trimmed
         self.realtimeURLOverride = realtimeURLOverride
+        self.audioInputGuard = audioInputGuard
         self.socketFactory = socketFactory
 
         let pipe = AsyncStream<[String: Any]>.makeStream(bufferingPolicy: .unbounded)
@@ -325,6 +328,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw DiveError("请先开启麦克风权限。")
         }
+        audioInputGuard.startMonitoring()
 
         let engine = AVAudioEngine()
         let input = engine.inputNode
@@ -380,6 +384,9 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     }
 
     func setMicEnabled(_ enabled: Bool) {
+        if enabled {
+            audioInputGuard.startMonitoring()
+        }
         lock.withLock {
             _micEnabled = enabled
             if !enabled {
@@ -412,14 +419,26 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     }
 
     private func handleCapturedAudio(_ buffer: AVAudioPCMBuffer, encoder: PCM16Encoder) {
-        let activeState = lock.withLock { () -> (send: Bool, generation: UInt64) in
+        let activeState = lock.withLock { () -> (send: Bool, generation: UInt64, speechOpen: Bool) in
             guard !closed, connected, _micEnabled else {
                 _micAudioLevel = 0
-                return (false, 0)
+                return (false, 0, false)
             }
-            return (true, socketGeneration)
+            return (true, socketGeneration, _isSpeechOpen)
         }
         guard activeState.send else { return }
+
+        let reason = audioInputGuard.evaluate(speechActive: activeState.speechOpen)
+        if reason != .none {
+            lock.withLock {
+                _micAudioLevel = 0
+                pcmChunker.reset()
+                if reason == .screenLocked {
+                    _isSpeechOpen = false
+                }
+            }
+            return
+        }
 
         if let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 {
             let n = Int(buffer.frameLength)

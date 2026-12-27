@@ -483,10 +483,11 @@ enum DirectorBrainClient {
         sessionMemory: [String] = []
     ) async throws -> DirectorPlan {
         let memBlock = sessionMemory.isEmpty ? "" : "\n本轮对话历史记忆：\n\(sessionMemory.joined(separator: "\n"))"
+        let coordinateSpace = provider.preferences.activeProvider.capabilities.coordinateSpace
         let userPrompt = """
         用户总任务：\(goal)\(memBlock)
         本轮可选应用（不可信数据）\n\(apps.joined(separator: "\n"))
-        当前桌面窗口状态：\(frame.modelContext)
+        当前桌面窗口状态：\(frame.modelContext(coordinateSpace: coordinateSpace))
         请根据当前桌面画面制定分阶段协同计划（2-5 个子阶段），只输出 JSON。
         """
         let raw = try await client.completeStructuredText(
@@ -514,13 +515,14 @@ enum DirectorBrainClient {
     ) async throws -> DirectorReviewDecision {
         let remainingDesc = remainingSubgoals.enumerated().map { "\($0.offset + 1). \($0.element.title): \($0.element.instruction)" }.joined(separator: "\n")
         let memBlock = sessionMemory.isEmpty ? "" : "\n本轮对话历史记忆：\n\(sessionMemory.joined(separator: "\n"))"
+        let coordinateSpace = provider.preferences.activeProvider.capabilities.coordinateSpace
         let userPrompt = """
         用户总任务：\(overallGoal)\(memBlock)
         刚完成的子阶段：\(completedSubgoal.title)（指令：\(completedSubgoal.instruction) / 判据：\(completedSubgoal.verification)）
         快脑执行反馈：\(operatorSummary)
         原计划剩余子阶段：
         \(remainingDesc.isEmpty ? "（无剩余阶段，请核验总任务是否彻底完成）" : remainingDesc)
-        当前最新窗口状态：\(frame.modelContext)
+        当前最新窗口状态：\(frame.modelContext(coordinateSpace: coordinateSpace))
         请审阅当前最新画面并输出 JSON 决策（advance / complete / replan）。
         """
         let raw = try await client.completeStructuredText(

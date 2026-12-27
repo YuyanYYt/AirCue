@@ -567,8 +567,8 @@ enum LiveWave2Tests {
             imagePixelSize: CGSize(width: 1280, height: 800)
         )
         let arcObj = try JSONSerialization.jsonObject(with: Data(arcSanitized.utf8)) as! [String: Any]
-        try check((arcObj["radius"] as? Int) == 100 && arcObj["startAngle"] != nil && arcObj["strokeWidth"] != nil,
-                  "imagePixels preserves and scales annotate arc/circle extended fields")
+        try check((arcObj["radius"] as? Int) == 160 && arcObj["startAngle"] != nil && arcObj["strokeWidth"] != nil,
+                  "imagePixels preserves and scales annotate arc/circle extended fields against min(W,H)")
 
         // Pixel-space modelContext vs norm1000 byte stability
         let ctxPic = try Picture(makeImage(width: 1568, height: 980, seed: 2))

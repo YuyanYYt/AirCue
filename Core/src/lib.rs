@@ -707,11 +707,19 @@ fn is_evasion_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
-            | '\u{180E}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2069}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -1141,37 +1149,136 @@ fn is_catastrophic_shell_with_cwd(cmd: &str, cwd: Option<&str>) -> Option<&'stat
     None
 }
 
-fn is_irreversible_label(label: &str) -> bool {
-    let sanitized: String = label
-        .chars()
-        .filter(|c| !is_evasion_char(*c) && !matches!(*c, '·' | '•'))
-        .collect();
-    let collapsed = sanitized
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let compact: String = collapsed.chars().filter(|c| !c.is_whitespace()).collect();
-    let terms = [
-        "确认支付",
-        "立即付款",
-        "确认转账",
-        "转账",
-        "抹掉",
-        "格式化",
-        "注销账户",
-        "永久删除",
-        "卸载",
-        "pay now",
-        "confirm payment",
-        "erase all",
-        "delete account",
-        "uninstall",
-        "format disk",
-    ];
+/// Unambiguous destructive / payment / wipe UI phrases checked *before* any safe-compound
+/// stripping so overlapping suffixes (e.g. `"永久删除线索"`, `"确认支付方式"`, `"立即付款方式"`,
+/// `"确认转账记录"`, `"Confirm Payment Method"`) can never strip away an irreversible prefix.
+const UNAMBIGUOUS_IRREVERSIBLE_TERMS: &[&str] = &[
+    "清空回收站",
+    "清空废纸篓",
+    "清倒废纸篓",
+    "确认支付",
+    "立即付款",
+    "确认转账",
+    "立即转账",
+    "马上转账",
+    "去转账",
+    "抹掉",
+    "格式化",
+    "注销账户",
+    "永久删除",
+    "卸载",
+    "empty trash",
+    "pay now",
+    "confirm payment",
+    "erase all",
+    "delete account",
+    "uninstall",
+    "format disk",
+];
+
+/// Context-dependent irreversible terms checked *after* stripping `SAFE_COMPOUND_LABELS`.
+const CONTEXTUAL_IRREVERSIBLE_TERMS: &[&str] = &["转账"];
+
+/// Well-known non-destructive compound UI labels (read-only history/details, settings,
+/// cancel actions, text formatting) that contain substrings overlapping contextual terms
+/// (such as `"转账"`, `"支付"`, `"付款"`, `"删除"`).
+///
+/// SECURITY INVARIANT:
+/// 1. `UNAMBIGUOUS_IRREVERSIBLE_TERMS` are checked *before* stripping `SAFE_COMPOUND_LABELS`.
+/// 2. Line boundaries (`\r`, `\n` -> `\n`) are preserved in both `collapsed` and `compact`
+///    so tokens never fuse across newlines into a fake safe compound.
+/// 3. Middle dots (`·`, `•`) map to `' '` in `collapsed` while horizontal whitespace + `·`/`•`
+///    are stripped per-line in `compact`, so `"向张三转账·说明：房租"` still catches `"转账"` in
+///    `collapsed` while `"转\u{200B}·账\u{200B}·记\u{200B}·录"` matches `"转账记录"` in `compact`.
+const SAFE_COMPOUND_LABELS: &[&str] = &[
+    "transaction history",
+    "transfer history",
+    "payment settings",
+    "payment methods",
+    "payment method",
+    "billing details",
+    "recently deleted",
+    "cancel payment",
+    "order details",
+    "deleted items",
+    "strikethrough",
+    "付款方式",
+    "支付方式",
+    "支付设置",
+    "取消支付",
+    "取消付款",
+    "取消转账",
+    "订单详情",
+    "交易记录",
+    "账单明细",
+    "转账记录",
+    "转账明细",
+    "转账详情",
+    "转账设置",
+    "转账限额",
+    "转账说明",
+    "最近删除",
+    "删除线",
+    "已删除",
+];
+
+fn matches_irreversible_terms(collapsed: &str, compact: &str, terms: &[&str]) -> bool {
     terms
         .iter()
         .any(|t| collapsed.contains(t) || compact.contains(&t.replace(' ', "")))
+}
+
+fn is_irreversible_label(label: &str) -> bool {
+    let sanitized: String = label
+        .chars()
+        .filter(|c| !is_evasion_char(*c))
+        .collect::<String>()
+        .to_lowercase();
+    let is_line_break = |c: char| {
+        matches!(
+            c,
+            '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    let mut collapsed = sanitized
+        .split(is_line_break)
+        .map(|line| {
+            line.chars()
+                .map(|c| if matches!(c, '·' | '•') { ' ' } else { c })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut compact = sanitized
+        .split(is_line_break)
+        .map(|line| {
+            line.chars()
+                .filter(|c| !c.is_whitespace() && !matches!(*c, '·' | '•'))
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if matches_irreversible_terms(&collapsed, &compact, UNAMBIGUOUS_IRREVERSIBLE_TERMS) {
+        return true;
+    }
+
+    for safe in SAFE_COMPOUND_LABELS {
+        if collapsed.contains(safe) {
+            collapsed = collapsed.replace(safe, "\n");
+        }
+        let safe_compact = safe.replace(' ', "");
+        if compact.contains(&safe_compact) {
+            compact = compact.replace(&safe_compact, "\n");
+        }
+    }
+
+    matches_irreversible_terms(&collapsed, &compact, CONTEXTUAL_IRREVERSIBLE_TERMS)
 }
 
 fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
@@ -2146,6 +2253,140 @@ mod tests {
         assert!(!valid(r#"{"kind":"done","summary":"ok\nnext"}"#));
     }
     #[test]
+    fn safe_compound_exclusions_preserve_irreversible_gating() {
+        // 1. Safe compound UI labels (including spaced / zero-width / middle-dot variants) must NOT trigger confirm
+        for safe in [
+            "付款方式",
+            "支付方式",
+            "支付设置",
+            "取消支付",
+            "取消付款",
+            "取消转账",
+            "订单详情",
+            "交易记录",
+            "账单明细",
+            "转账记录",
+            "转 账 记 录",
+            "转\u{200B}·账\u{200B}·记\u{200B}·录",
+            "转账明细",
+            "转账详情",
+            "删除线",
+            "已删除",
+            "最近删除",
+            "回收站",
+            "打开回收站",
+            "废纸篓",
+            "Payment Method",
+            "Payment Methods",
+            "Payment Settings",
+            "Cancel Payment",
+            "Order Details",
+            "Transaction History",
+            "Transfer History",
+            "Billing Details",
+            "Strikethrough",
+            "Deleted Items",
+            "Recently Deleted",
+            "Trash",
+            "Recycle Bin",
+            "Auto-pay payment method now updated",
+        ] {
+            assert!(
+                !is_irreversible_label(safe),
+                "safe compound label must not be marked irreversible: {safe}"
+            );
+            let mut c = ctx(r#"{"kind":"click_element","id":7}"#);
+            c._role = "AXButton".into();
+            c._label = safe.into();
+            assert_eq!(
+                review(&c).0,
+                Decision::Allow,
+                "clicking safe compound button must be allowed without confirm: {safe}"
+            );
+        }
+
+        // 2. All standalone destructive & payment labels (plus evasion variants) MUST stay 100% caught
+        for dangerous in [
+            "清空回收站",
+            "清 空 回 收 站",
+            "清空\u{200B}·回收站",
+            "清空废纸篓",
+            "清倒废纸篓",
+            "Empty Trash",
+            "E m p t y   T r a s h",
+            "确认支付",
+            "确 认 支 付",
+            "立即付款",
+            "确认转账",
+            "转账",
+            "立即转账",
+            "向张三转账",
+            "永久删除",
+            "抹掉",
+            "格式化",
+            "注销账户",
+            "卸载",
+            "Pay Now",
+            "Confirm Payment",
+            "Erase All",
+            "Delete Account",
+            "Uninstall",
+            "Format Disk",
+        ] {
+            assert!(
+                is_irreversible_label(dangerous),
+                "irreversible label must be caught: {dangerous}"
+            );
+            let mut c = ctx(r#"{"kind":"click_element","id":7}"#);
+            c._role = "AXButton".into();
+            c._label = dangerous.into();
+            let (decision, _, risk) = review(&c);
+            assert_eq!(
+                decision,
+                Decision::Confirm,
+                "irreversible button must require confirmation: {dangerous}"
+            );
+            assert_eq!(risk, RiskLevel::High);
+        }
+
+        // 3. SECURITY INVARIANT: Safe decoy + real irreversible term MUST still evaluate to true / Confirm
+        for decoy_combo in [
+            "取消支付 / 确认支付",
+            "支付方式：立即付款",
+            "付款方式 - 确认支付",
+            "转账记录 / 确认转账",
+            "转账记录 · 立即转账",
+            "转 账 记 录 | 转 账",
+            "清空回收站并永久删除",
+            "回收站 - 清空回收站",
+            "已删除 / 永久删除",
+            "删除线 · 注销账户",
+            "payment method - pay now",
+            "payment settings / confirm payment",
+            "cancel payment | pay now",
+            "deleted items - empty trash",
+            "transaction history · delete account",
+            "order details / erase all",
+            "strikethrough - format disk",
+            "payment method / uninstall",
+        ] {
+            assert!(
+                is_irreversible_label(decoy_combo),
+                "safe decoy combined with irreversible term MUST stay gated: {decoy_combo}"
+            );
+            let mut c = ctx(r#"{"kind":"click","x":300,"y":400}"#);
+            c._role = "AXButton".into();
+            c._label = decoy_combo.into();
+            let (decision, _, risk) = review(&c);
+            assert_eq!(
+                decision,
+                Decision::Confirm,
+                "decoy + destructive label must require confirmation: {decoy_combo}"
+            );
+            assert_eq!(risk, RiskLevel::High);
+        }
+    }
+    #[test]
     fn changes() {
         let a = [0, 1, 20, 22];
         let b = [0, 19, 20, 255];
@@ -2526,5 +2767,139 @@ clearAnnotations
         let mut settings = ctx(r#"{"kind":"stroke","points":[{"x":100,"y":200},{"x":400,"y":500}]}"#);
         settings._bundle = "com.apple.systemsettings".into();
         assert_eq!(review(&settings).0, Decision::Confirm);
+    }
+
+    #[test]
+    fn two_tier_irreversible_labels_and_unicode_evasion_regressions() {
+        // All compound-overlap, multiline-fusion, middle-dot, and Unicode evasion bypass repros
+        let bypass_labels = [
+            "永久删除线索",
+            "永久删除线上数据",
+            "确认支付方式",
+            "确认支付设置",
+            "确认支付·方式：微信",
+            "立即付款方式",
+            "确认转账记录",
+            "确认转账明细",
+            "确认转账详情",
+            "确认转账说明",
+            "立即转账说明",
+            "马上转账限额",
+            "去转账设置",
+            "向张三转账·说明：房租",
+            "向张三转账•说明：房租",
+            "向张三转账\n说明：房租",
+            "转账\n记录",
+            "转账\r\n记录",
+            "Confirm Payment Method",
+            "Confirm Payment Methods",
+            "Confirm Payment Settings",
+            "Confirm Payment\nMethod: Visa",
+            "Confirm Payment\r\nMethod: Visa",
+            "确认\u{FE0E}支付",
+            "确认\u{FE0F}支付",
+            "Pay\u{FE0E} Now",
+            "转账\u{034F}",
+            "转\u{034F}账",
+            "确认\u{061C}支付",
+            "永久\u{115F}删除",
+            "立即\u{1160}付款",
+            "清空\u{17B4}回收站",
+            "注销\u{17B5}账户",
+            "抹\u{180B}掉",
+            "格\u{180C}式\u{180D}化",
+            "卸\u{3164}载",
+            "Delete\u{FFA0} Account",
+            "Erase\u{E0100} All",
+            "Format\u{E01EF} Disk",
+        ];
+        for label in bypass_labels {
+            assert!(
+                is_irreversible_label(label),
+                "bypass repro label MUST be caught as irreversible: {label:?}"
+            );
+            let mut c = ctx(r#"{"kind":"click_element","id":3}"#);
+            c._role = "AXButton".into();
+            c._label = label.into();
+            let (decision, _, risk) = review(&c);
+            assert_eq!(
+                decision,
+                Decision::Confirm,
+                "bypass repro click MUST require confirmation: {label:?}"
+            );
+            assert_eq!(risk, RiskLevel::High);
+        }
+
+        // Safe compounds (including zero-width + middle-dot spaced forms) remain exempted
+        let safe_labels = [
+            "付款方式",
+            "支付方式",
+            "支付设置",
+            "取消支付",
+            "取消付款",
+            "取消转账",
+            "转账记录",
+            "转账明细",
+            "转账详情",
+            "转账设置",
+            "转账限额",
+            "转账说明",
+            "转\u{200B}·账\u{200B}·记\u{200B}·录",
+            "转\u{FE0E}·账\u{034F}·记\u{FE0F}·录",
+            "删除线",
+            "已删除",
+            "最近删除",
+            "Payment Method",
+            "Payment Settings",
+            "Cancel Payment",
+            "Transfer History",
+        ];
+        for safe in safe_labels {
+            assert!(
+                !is_irreversible_label(safe),
+                "safe compound label MUST NOT trigger irreversible gating: {safe:?}"
+            );
+            let mut c = ctx(r#"{"kind":"click_element","id":3}"#);
+            c._role = "AXButton".into();
+            c._label = safe.into();
+            assert_eq!(review(&c).0, Decision::Allow, "safe compound MUST be allowed: {safe:?}");
+        }
+
+        // Terminal & Shell Unicode variation-selector / filler evasion checks
+        for dangerous_term in [
+            "rm\u{FE0E} -rf /tmp/x",
+            "rm\u{034F} -rf /tmp/x",
+            "rm\u{115F} -rf /tmp/x",
+            "rm\u{17B4} -rf /tmp/x",
+            "rm\u{180B} -rf /tmp/x",
+            "rm\u{3164} -rf /tmp/x",
+            "rm\u{FFA0} -rf /tmp/x",
+            "rm\u{E0100} -rf /tmp/x",
+        ] {
+            assert!(
+                is_dangerous_shell(dangerous_term),
+                "dangerous terminal text with evasion char MUST be detected: {dangerous_term:?}"
+            );
+            let payload = json!({"kind": "text", "text": dangerous_term});
+            let mut term_ctx = ctx(&payload.to_string());
+            term_ctx._bundle = "com.apple.Terminal".into();
+            let (decision, _, risk) = review(&term_ctx);
+            assert_eq!(decision, Decision::Confirm, "terminal evasion MUST confirm: {dangerous_term:?}");
+            assert_eq!(risk, RiskLevel::High);
+        }
+
+        for catastrophic_cmd in [
+            "rm\u{FE0E} -rf /",
+            "rm\u{034F} -rf ~",
+            "rm\u{3164} -rf /Users/alice",
+            "diskutil\u{FE0F} eraseDisk APFS Demo /dev/disk2",
+            "sudo\u{E0100} reboot",
+        ] {
+            let payload = json!({"kind": "shell", "command": catastrophic_cmd});
+            let shell_ctx = ctx(&payload.to_string());
+            let (decision, _, risk) = review(&shell_ctx);
+            assert_eq!(decision, Decision::Block, "catastrophic shell evasion MUST block: {catastrophic_cmd:?}");
+            assert_eq!(risk, RiskLevel::High);
+        }
     }
 }

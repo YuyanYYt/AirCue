@@ -230,6 +230,55 @@ final class Session: ObservableObject {
     private var voiceDownAt:Date?
     private var voiceStartedByKey=false
     private var pttDraining=false
+    private var recentScrollMemory = RecentScrollMemory()
+    private var recentScrollTarget: (bundle: String, pid: pid_t, windowID: CGWindowID)? = nil
+
+    private func clearRecentScrollMemory() {
+        recentScrollMemory.clear()
+        recentScrollTarget = nil
+    }
+
+    private func rememberRecentScroll(_ request: ScrollRequest, in frame: Observation) {
+        guard !frame.bundle.isEmpty, frame.windowID != 0 else {
+            clearRecentScrollMemory()
+            return
+        }
+        recentScrollMemory.remember(request)
+        recentScrollTarget = (bundle: frame.bundle, pid: frame.pid, windowID: frame.windowID)
+    }
+
+    private func inferScrollRequest(from action: Action, in frame: Observation) -> ScrollRequest? {
+        guard action.kind == .scroll else { return nil }
+        let dx = action.dx ?? 0
+        let dy = action.dy ?? 0
+        let direction: ScrollRequest.Direction
+        let magnitude: Int
+        let extent: CGFloat
+        if abs(dy) >= abs(dx), dy != 0 {
+            direction = dy < 0 ? .down : .up
+            magnitude = abs(dy)
+            extent = frame.effectiveWindowBounds.height
+        } else if dx != 0 {
+            direction = dx < 0 ? .right : .left
+            magnitude = abs(dx)
+            extent = frame.effectiveWindowBounds.width
+        } else {
+            return nil
+        }
+        let shortThreshold = max(60.0, Double(extent) * 0.35)
+        return ScrollRequest(direction: direction, short: Double(magnitude) <= shortThreshold)
+    }
+
+    private func resolveRecentScroll(_ goal: String, in frame: Observation) -> ScrollRequest? {
+        guard !frame.bundle.isEmpty, frame.windowID != 0,
+              let target = recentScrollTarget,
+              target.bundle == frame.bundle,
+              target.pid == frame.pid,
+              target.windowID == frame.windowID else {
+            return nil
+        }
+        return recentScrollMemory.resolve(goal)
+    }
     var busy:Bool {phase.active}
     var ready:Bool {configured && screen && access}
     var hasModelPermissions: Bool { screen && access && mic && (prefs.speechRoute != .system || speech) }
@@ -653,6 +702,7 @@ final class Session: ObservableObject {
     func clearWorkingMemory() {
         workingMemory.clearSession()
         destructiveGuard.reset()
+        clearRecentScrollMemory()
         sharedKV.reset()
         episodicArchive.reset()
         shellController.cancelAll()
@@ -741,6 +791,24 @@ final class Session: ObservableObject {
                 recordLiveDialog(request, delivered: message)
                 advanceLive()
                 return
+            } else if !busy, liveQueue.isEmpty,
+                      recentScrollTarget != nil,
+                      recentScrollMemory.resolve(request.utterance) != nil {
+                let cleanGoal = request.utterance.trimmed.isEmpty ? request.decision.text : request.utterance
+                request = LiveRequest(
+                    id: request.id,
+                    epoch: request.epoch,
+                    utterance: request.utterance,
+                    decision: .init(
+                        kind: .delegate,
+                        text: cleanGoal,
+                        relation: .new,
+                        strategy: .direct
+                    ),
+                    callID: request.callID,
+                    anchor: request.anchor,
+                    resumeFrom: nil
+                )
             } else if !busy, liveQueue.isEmpty, let completed = liveState.current,
                       completed.phase == .completed, !completed.expired(at: Date()) {
                 if completed.inAppEffectCount == 0 && !completed.wasLaunchOnly && !completed.wasAlreadySatisfied {
@@ -1263,6 +1331,7 @@ final class Session: ObservableObject {
         sharedKV.reset()
         episodicArchive.reset()
         workingMemory.clearSession()
+        clearRecentScrollMemory()
         liveState = LiveTaskState()
         releaseAllHeldInput()
         voice.stopSpeaking()
@@ -2591,6 +2660,7 @@ final class Session: ObservableObject {
     }
     func stop(_ why:String="已停止，控制权已交还给你。",show:Bool=true) {
         pttDraining=false
+        clearRecentScrollMemory()
         shellController.cancelAll()
         noiseCheckTask?.cancel()
         noiseCheckTask=nil
@@ -3056,6 +3126,7 @@ extension Session {
         }
         try await makeExecutor().menuShortcut(keys, pid: pid, window: window)
         desktop.markActionCompleted()
+        clearRecentScrollMemory()
         if yieldsEscape {
             try? await Task.sleep(for: .milliseconds(45))
             escapeStopYielded = false
@@ -3084,6 +3155,7 @@ extension Session {
             let launched=try await MacSpotlight.open(resolved,catalog:catalog,isolated:prefs.privatePointer)
             try guardCurrent(id)
             desktop.markActionCompleted()
+            clearRecentScrollMemory()
             lastRunEffects += 1
             if lastRunInAppEffects == 0 { lastRunWasLaunchOnly = true }
             if let live = liveJob {
@@ -3117,6 +3189,7 @@ extension Session {
             let events=try makeExecutor().shortcutEvents(["CMD","SPACE"])
             try makeExecutor().postEvents(events)
             desktop.markActionCompleted()
+            clearRecentScrollMemory()
             lastRunEffects += 1
             lastRunInAppEffects += 1
             if let live = liveJob {
@@ -3334,6 +3407,7 @@ extension Session {
             let route = "NSRunningApplication.terminate"
             _ = running.terminate()
             desktop.markActionCompleted()
+            clearRecentScrollMemory()
             lastRunEffects += 1
             lastRunInAppEffects += 1
             if let live = liveJob {
@@ -3467,6 +3541,7 @@ extension Session {
         }
         guard let win else { throw DiveError("目标应用没有可核对的前台窗口。") }
         try guardCurrent(id)
+        clearRecentScrollMemory()
         lastRunEffects += 1
         lastRunInAppEffects += 1
         if let live = liveJob {
@@ -3537,6 +3612,7 @@ extension Session {
         let anchor=Timeline.Anchor()
         _=try await executor.perform(action,frame:frame,hit:nil)
         desktop.markActionCompleted()
+        rememberRecentScroll(request, in: frame)
         lastRunEffects += 1
         lastRunInAppEffects += 1
         if let live = liveJob {
@@ -3582,6 +3658,7 @@ extension Session {
                     desktop.markActionCompleted()
                     try guardCurrent(id)
                     if result == .notDispatched {throw DiveError("播放控件不接受按下操作。")}
+                    clearRecentScrollMemory()
                     lastRunEffects += 1
                     lastRunInAppEffects += 1
                     if let live = liveJob {
@@ -4135,7 +4212,14 @@ extension Session {
             }
             history.append("只操作一次当前媒体的\(media.verb)按钮，若已处于请求的状态直接 done。不要在输入框中按空格。")
         }
-        if allowLocal,!practiceMode,!strictForRun,!guide,let scroll=ScrollRequest.parse(localCommandSource) {
+        let allowScrollFastPath = allowLocal || (
+            liveJob?.resumeFrom?.phase == .completed &&
+            !liveClickGoal &&
+            liveJob?.decision.needsIntentReview != true
+        )
+        if allowScrollFastPath,!practiceMode,!strictForRun,!guide,
+           let scroll = ScrollRequest.parse(localCommandSource)
+                ?? resolveRecentScroll(localCommandSource, in: frame) {
             return try await scrollOnce(scroll,frame:frame,id:id)
         }
         // Let the model select the native app and query. The local path only
@@ -4173,6 +4257,7 @@ extension Session {
                         try guardCurrent(id)
                         frame = search.frame
                         if search.typed || search.submitted {
+                            clearRecentScrollMemory()
                             let outcome = ActionFeedback.compare(before: priorSearch, after: frame, action: searchAction)
                             completion.observed(searchAction, evidence: outcome.evidence)
                             lastRunEffects = completion.effects
@@ -4287,11 +4372,34 @@ extension Session {
         var cycleDetector = FastBurstCycleDetector()
         var burstStepsSinceReflect = 0
         var lastMidTaskReflectStep = -10
+        var lastMidTaskReflectAt: ContinuousClock.Instant? = nil
         var verifiedProgressInBurst = false
         var lastShellExitCode: Int32? = nil
         var activeMilestonePlan = ""
-        var lastPointerPoint: CGPoint? = nil
+        var lastPointerMarker: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect)? = nil
         var shouldAnnotateNextFrame = false
+        var lastPointerWasIneffective = false
+        func clearPointerMarker() {
+            lastPointerMarker = nil
+            shouldAnnotateNextFrame = false
+            lastPointerWasIneffective = false
+        }
+        var activeCoordSpace: ProviderCapabilities.CoordinateSpace {
+            activeProvider?.preferences.activeProvider.capabilities.coordinateSpace ?? .norm1000
+        }
+        func formatCoordPair(_ ux: UInt16, _ uy: UInt16, in obs: Observation, space: ProviderCapabilities.CoordinateSpace) -> String {
+            let pw = obs.picture.image.width
+            let ph = obs.picture.image.height
+            if space == .imagePixels, pw > 0, ph > 0 {
+                let px = Int((Double(ux) / 1000.0 * Double(pw)).rounded())
+                let py = Int((Double(uy) / 1000.0 * Double(ph)).rounded())
+                return "(\(px), \(py))"
+            }
+            return "(\(ux), \(uy))"
+        }
+        func midTaskCooldownReady() -> Bool {
+            lastMidTaskReflectAt.map { ContinuousClock.now - $0 >= .seconds(7) } ?? true
+        }
         var postBurstDoneAudits = 0
         var lastReflectedDoneStep = -1
         var midTaskSoftRescues = 0
@@ -4350,7 +4458,7 @@ extension Session {
             let advisory = LiveAdvisory(phase: phase, budget: remainingAdviceWait)
             shadowAdvisory = advisory
             let jpeg = view.picture.jpeg
-            let ctx = view.modelContext
+            let ctx = view.modelContext(coordinateSpace: dirPrefs.activeProvider.capabilities.coordinateSpace)
             let goalSnap = effectivePlanningGoal(for: actionGoal)
             var recent = Array(history.suffix(6))
             if let hint = liveJob?.hint, !hint.isEmpty, !recent.contains(hint) {
@@ -4411,10 +4519,19 @@ extension Session {
             let reflectStart = Timeline.Anchor()
             let kvForReflect: SharedVisionKVSession? = ((siteEntered || siteReview == nil) && confirmBeforeFollowUp == nil) ? sharedKV : nil
             let kvGen = sharedKV.currentGeneration
+            let annotatedReflectJPEG: Data? = lastPointerMarker.flatMap { marker in
+                guard marker.pid == view.pid &&
+                      marker.windowID == view.windowID &&
+                      marker.bounds.close(to: view.bounds, tolerance: 2) else {
+                    return nil
+                }
+                return PointerMarkerAnnotation.annotate(image: view.picture.image, point: marker.point, in: view.bounds)
+            }
             let basePrompt = PostBurstReflection.buildPrompt(
                 goal: effectivePlanningGoal(for: actionGoal), step: step, stepBudget: stepBudget,
                 inAppEffects: completion.inAppEffects, appName: view.name, windowTitle: view.ax.windowTitle,
                 reason: reason, doneClaim: doneClaim, checklistContext: checklist.promptContext(), recentHistory: history)
+                + (annotatedReflectJPEG != nil ? "\n注：最新画面中的红十字标记即为上一步指针实际落点，请结合该位置核实是否命中目标或点偏。" : "")
             let previousTag = capsuleIntentTag
             capsuleIntentTag = "阶段质检中"
             defer { if capsuleIntentTag == "阶段质检中" { capsuleIntentTag = previousTag } }
@@ -4425,7 +4542,8 @@ extension Session {
                 prompt: basePrompt,
                 frame: view,
                 extraImages: [],
-                kvSession: kvForReflect
+                kvSession: kvForReflect,
+                annotatedImage: annotatedReflectJPEG
             )
             try guardCurrent(id)
             if let first = reflectRes.reflection,
@@ -4449,7 +4567,8 @@ extension Session {
                         prompt: recallPrompt,
                         frame: view,
                         extraImages: recalled.frames.map(\.jpegData),
-                        kvSession: kvForReflect
+                        kvSession: kvForReflect,
+                        annotatedImage: annotatedReflectJPEG
                     )
                     try guardCurrent(id)
                 }
@@ -4468,7 +4587,10 @@ extension Session {
                 liveState.saveChecklist(checklist, owner: request.id)
             }
             if let kvForReflect, !reflectRes.rawJSON.trimmed.isEmpty {
-                let compactSummary = "[阶段质检结论:\(reason)] completed=\(reflection.taskCompleted), progress=\(reflection.goalProgressPct)%, next=\(reflection.nextActionPlan)"
+                let defectSuffix = (reflection.nextActionPlan.trimmed.isEmpty && !reflection.missingOrDefect.trimmed.isEmpty)
+                    ? ", defect=\(reflection.missingOrDefect.trimmed)"
+                    : ""
+                let compactSummary = "[阶段质检结论:\(reason)] completed=\(reflection.taskCompleted), progress=\(reflection.goalProgressPct)%, next=\(reflection.nextActionPlan)\(defectSuffix)"
                 kvForReflect.commitTurn(
                     userText: "[MODE: POST_BURST_REFLECT] \(reason)",
                     image: nil,
@@ -4504,6 +4626,7 @@ extension Session {
             let check = verifyChecklistCompletion(reflection)
             if check.completed && !reflection.shouldContinue {
                 if let gate = LiveDispatchGate.current, gate.generation != turnGen || gate.isPaused {
+                    clearPointerMarker()
                     try await gate.wait()
                     try guardCurrent(id)
                     frame = try await observe(pid, id: id)
@@ -4518,7 +4641,11 @@ extension Session {
                 if let request = liveJob, !isDualBrainStage { liveState.saveChecklist(checklist, owner: request.id) }
                 history.append("【逐项清单未满足】\(veto)")
             }
-            if !reflection.nextActionPlan.isEmpty { history.append(planNote) }
+            if !reflection.nextActionPlan.trimmed.isEmpty {
+                history.append(planNote)
+            } else if !reflection.missingOrDefect.trimmed.isEmpty {
+                history.append("【阶段质检问题】\(reflection.missingOrDefect.trimmed)")
+            }
             if let shellCmd = reflection.shellCommand, !shellCmd.isEmpty { history.append("【质检建议脚本】可直接调用 shell：`\(shellCmd)`") }
             return .proceed(vetoed: check.vetoReason != nil)
         }
@@ -4560,10 +4687,14 @@ extension Session {
             } : nil
             let delivered = LiveTapRecord(in: previous, at: point ?? .zero, control: bounds, action: a)
             priorLiveTap = delivered
+            let actionDesc = a.desc(
+                coordinateSpace: activeCoordSpace,
+                imageSize: CGSize(width: previous.picture.image.width, height: previous.picture.image.height)
+            )
             history.append(isClick
                 ? "当前目标已单击一次。只根据新画面判断完成情况，优先核实已生效的结果，不得重复点击同一控件。"
-                : "当前操作（\(a.desc)）已派发一次。只根据新画面判断完成情况，优先核实已生效的结果，勿机械重复同一操作。")
-            log(a.desc, detail: postFeedback.summary, icon: a.symbol, ms: elapsed)
+                : "当前操作（\(actionDesc)）已派发一次。只根据新画面判断完成情况，优先核实已生效的结果，勿机械重复同一操作。")
+            log(actionDesc, detail: postFeedback.summary, icon: a.symbol, ms: elapsed)
             if isClick && !delivered.sameWindow(frame) {
                 finish(.question, "单击后前台窗口发生变化，已暂停，请确认新窗口。")
                 return .returnNil
@@ -4685,6 +4816,7 @@ extension Session {
             }
             if let gate = LiveDispatchGate.current, try await gate.wait() {
                 try guardCurrent(id)
+                clearPointerMarker()
                 pendingStepActions.removeAll()
                 frame = try await observe(pid, id: id)
                 try guardCurrent(id)
@@ -4942,12 +5074,18 @@ extension Session {
                 }
                 var annotatedJPEG: Data? = nil
                 if !practiceMode && !prov.preferences.apiProtocol.isRealtimeProtocol && shouldAnnotateNextFrame,
-                   let markPoint = lastPointerPoint,
-                   let marked = PointerMarkerAnnotation.annotate(image: planningFrame.picture.image, point: markPoint, in: planningFrame.bounds) {
+                   let marker = lastPointerMarker,
+                   marker.pid == planningFrame.pid &&
+                   marker.windowID == planningFrame.windowID &&
+                   marker.bounds.close(to: planningFrame.bounds, tolerance: 2),
+                   let marked = PointerMarkerAnnotation.annotate(image: planningFrame.picture.image, point: marker.point, in: planningFrame.bounds) {
                     annotatedJPEG = marked
-                    context.append("【红十字落点自纠】图中红十字准星标出了上一步未生效动作的实际落点。请肉眼核对偏差方向，重新校准坐标或改用快捷键/其他路径，切勿重复点击完全相同坐标。")
+                    if lastPointerWasIneffective {
+                        context.append("【红十字落点自纠】图中红十字准星标出了上一步未生效动作的实际落点。请肉眼核对偏差方向，重新校准坐标或改用快捷键/其他路径，切勿重复点击完全相同坐标。")
+                    } else {
+                        context.append("【红十字落点标记】图中红十字标出了上一步鼠标实际落点，请核对是否命中预期目标，若偏离到邻近按钮或表头请按肉眼偏差修正坐标。")
+                    }
                 }
-                shouldAnnotateNextFrame = false
                 if !practiceMode && !guide && (isComplexTask || completion.effects > 1 || modelRequestsDetail || episode != nil) {
                     context.append("核对用户要求的整体结果。部分进展继续执行。结束必须给出 completion=verified 和最新画面可见的 evidence，不能仅复述动作。")
                 }
@@ -5052,6 +5190,7 @@ extension Session {
                 }
                 driftTask?.cancel()
                 await driftTask?.value
+                shouldAnnotateNextFrame = false
                 lastDriftNeedsRefocus = driftMonitor.needsRefocus
                 try guardCurrent(id)
                 let cmds = planRes.commands
@@ -5193,6 +5332,7 @@ extension Session {
             }
             try guardCurrent(id)
             if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                clearPointerMarker()
                 try await gate.wait()
                 try guardCurrent(id)
                 pendingStepActions.removeAll()
@@ -5264,6 +5404,7 @@ extension Session {
                     finish(.question,"搜索结果尚未核实，未点击。");return nil
                 }
                 confirmBeforeFollowUp=nil
+                clearPointerMarker()
                 measure("verify.result",modelStart,"已从画面核实目标搜索结果",frame:frame,route:"page.visual")
                 frame=try await observe(pid,id:id)
                 continue
@@ -5298,6 +5439,7 @@ extension Session {
                     measure("goal.progress", .init(), "保留进度，继续核对目标", frame: frame, details: details)
                     history.append(hint + " 上次报告（观察数据）「\(String(a.desc.redacted.compact.prefix(180)))」，待核对「\(String(remaining.redacted.compact.prefix(240)))」。")
                     if a.completion == .replan { rejected += 1 }
+                    clearPointerMarker()
                     frame = try await observe(pid, id: id)
                     try guardCurrent(id)
                     completion.reobserved()
@@ -5354,6 +5496,7 @@ extension Session {
                                 try guardCurrent(id)
                                 frame = fresh
                                 guard advisory.phase.matches(fresh, version: phaseVersion) else {
+                                    clearPointerMarker()
                                     measure("dualbrain.expired", advisory.start, "状态改变，舍弃旧完成建议", frame: fresh)
                                     continue
                                 }
@@ -5366,6 +5509,7 @@ extension Session {
                                 try guardCurrent(id)
                                 frame = fresh
                                 guard advisory.phase.matches(fresh, version: phaseVersion) else {
+                                    clearPointerMarker()
                                     measure("dualbrain.expired", advisory.start, "状态变化，重新评估结束声明", frame: fresh)
                                     continue
                                 }
@@ -5381,6 +5525,7 @@ extension Session {
                                 }
                                 measure("dualbrain.veto_done", advisory.start, "慢脑否决提前结束，转为实际执行", frame: frame, route: director.model)
                                 log("慢脑接管继续执行", detail: strategy, icon: "brain.head.profile")
+                                clearPointerMarker()
                                 continue
                             case .ask(let question):
                                 doneRescues += 1
@@ -5403,6 +5548,7 @@ extension Session {
                         }
                         measure("goal.recheck", .init(), "0 应用内操作中性复核一次", frame: frame, details: details)
                         history.append("本轮尚未在目标应用内执行操作（in_app_effects=0）即声明完成。请严格中立地对照当前最新画面与用户最终目标核实：若核心操作尚未执行请立即执行下一步或 ask；仅当画面确已完整满足最终目标时才再次返回 done(completion=verified) 及具体可见 evidence。")
+                        clearPointerMarker()
                         frame = try await observe(pid, id: id)
                         try guardCurrent(id)
                         completion.reobserved()
@@ -5463,6 +5609,7 @@ extension Session {
                                 reflectorApproved: reflection.needMoreSteps || reflection.progressMade
                             )
                         }
+                        clearPointerMarker()
                         frame = try await observe(pid, id: id)
                         try guardCurrent(id)
                         completion.reobserved()
@@ -5493,6 +5640,7 @@ extension Session {
                     (simpleSearch != nil && !SearchEvidence.isResultReport(a.desc)) {
                     if readOnlyChecks==0 {
                         readOnlyChecks+=1
+                        clearPointerMarker()
                         try await Task.sleep(for:.milliseconds(450))
                         frame=try await observe(pid,id:id)
                         history.append("上一步没有证实搜索结果。仅当画面显示实际结果或明确无匹配时才可 done。只填了词、仍显示最近搜索、建议或历史时请继续定位，已经提交过则返回 ask。")
@@ -5508,6 +5656,7 @@ extension Session {
                 // A voice turn can begin and end during a site, director, or reflector check.
                 // A stale terminal claim cannot seal a newer observation.
                 if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                    clearPointerMarker()
                     try await gate.wait()
                     try guardCurrent(id)
                     pendingStepActions.removeAll()
@@ -5547,6 +5696,7 @@ extension Session {
                         try guardCurrent(id)
                         frame = fresh
                         guard advisory.phase.matches(fresh, version: phaseVersion) else {
+                            clearPointerMarker()
                             measure("dualbrain.expired", advisory.start, "状态变化，重新评估原问题", frame: fresh)
                             continue
                         }
@@ -5578,7 +5728,8 @@ extension Session {
                         hypot(existing.rect.midX - item.rect.midX, existing.rect.midY - item.rect.midY) < 28
                     }
                     if duplicate {
-                        let summaryLabel=item.label.trimmed.isEmpty ? a.desc : item.label.trimmed
+                        let annotateSize = CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
+                        let summaryLabel=item.label.trimmed.isEmpty ? a.desc(coordinateSpace: activeCoordSpace, imageSize: annotateSize) : item.label.trimmed
                         commitPendingKV(stepTag: "step-\(step)")
                         measure("input.annotate.done",modelStart,"已完成屏幕标注引导：\(summaryLabel)",frame:frame,target:try? a.target(in:frame),route:"overlay")
                         log("已完成屏幕标注引导",detail:summaryLabel,icon:"checkmark.circle",ms:elapsed)
@@ -5589,9 +5740,13 @@ extension Session {
                     if !practiceMode { onAnnotate?(annotations,frame.bounds) }
                 }
                 commitPendingKV(stepTag: "step-\(step)")
-                measure("input.annotate",modelStart,a.desc,frame:frame,target:try? a.target(in:frame),route:"overlay")
-                log(a.desc,detail:frame.name,icon:a.symbol,ms:elapsed)
-                history.append("已在画面标注「\((a.label ?? "").redacted)」(\(a.x ?? 0), \(a.y ?? 0))。引导模式只标不点，若演示已完成请直接 done 总结，或继续标注下一步。")
+                let annotateSize = CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
+                let annotateDesc = a.desc(coordinateSpace: activeCoordSpace, imageSize: annotateSize)
+                measure("input.annotate",modelStart,annotateDesc,frame:frame,target:try? a.target(in:frame),route:"overlay")
+                log(annotateDesc,detail:frame.name,icon:a.symbol,ms:elapsed)
+                let annotatePointText = formatCoordPair(a.x ?? 0, a.y ?? 0, in: frame, space: activeCoordSpace)
+                history.append("已在画面标注「\((a.label ?? "").redacted)」\(annotatePointText)。引导模式只标不点，若演示已完成请直接 done 总结，或继续标注下一步。")
+                clearPointerMarker()
                 continue
             }
             if a.kind == .clearAnnotations {
@@ -5600,6 +5755,7 @@ extension Session {
                 measure("input.clear_annotations",modelStart,"已清除标注",frame:frame,route:"overlay")
                 log(a.desc,detail:frame.name,icon:a.symbol,ms:elapsed)
                 history.append("已清除当前画面标注。")
+                clearPointerMarker()
                 continue
             }
             if config.guideMode && a.effect {
@@ -5620,6 +5776,7 @@ extension Session {
                 if !allowedKey && (![.click,.clickElement].contains(a.kind) || a.button=="right") {
                     guard rejected<2 else {throw DiveError("尚未定位播放控件，未派发按键。")}
                     rejected+=1
+                    clearPointerMarker()
                     measure("input.skipped",.init(),"请求控制播放，跳过不适用的按键或动作",frame:frame)
                     history.append("本轮没有派发任何操作。请直接定位画面中的播放或暂停控件，用单击完成。勿按键，无法确定就 ask。")
                     frame=try await observe(pid,id:id)
@@ -5631,6 +5788,7 @@ extension Session {
                a.kind == .text || a.kind == .search {
                 guard readOnlyChecks<1 else {throw DiveError("搜索词已输入，未重复写入。")}
                 readOnlyChecks+=1
+                clearPointerMarker()
                 history.append("已经输入目标词。只核实是否已实时筛选，仍须提交时仅向搜索框按一次 RETURN，勿重复输入。")
                 frame=try await observe(pid,id:id)
                 continue
@@ -5651,6 +5809,7 @@ extension Session {
                     guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
                           stale.retry() else {throw error}
                     try guardCurrent(id)
+                    clearPointerMarker()
                     measure("target.refresh",modelStart,"窗口发生变化，重新定位",frame:frame)
                     frame=try await observe(pid,id:id)
                     history.append("上一个窗口的位置或大小发生变化，动作未派发。请重新定位。")
@@ -5659,6 +5818,7 @@ extension Session {
             }
             if let number=a.id,(visualOnly && row==nil) || !frame.ax.items.contains(where:{$0.id==number}) {
                 guard stale.retry() else {throw DiveError("当前控件编号已失效，请检查目标窗口。")}
+                clearPointerMarker()
                 measure("target.refresh",.init(),"控件编号不在当前窗口，未点击",frame:frame)
                 history.append("本轮未提供控件编号，刚才的 click_element 未执行。必须改用 click 并给出当前图上的 x、y 坐标。")
                 frame=try await observe(pid,id:id)
@@ -5686,6 +5846,7 @@ extension Session {
                 }
                 if !site.allows(a,point:point,query:search.query,entered:entered,verifiedFocus:focused) {
                     scopeMisses+=1
+                    clearPointerMarker()
                     measure("search.scope.skipped",.init(),"落点或输入焦点不符合站内搜索，未操作",frame:frame,target:point,route:"page")
                     guard scopeMisses<=2 else {throw DiveError("未核实网页内搜索框，未切到地址栏。")}
                     history.append("上个动作未执行。只允许点击网页正文内的搜索输入框或放大镜图标，请给出 click 坐标。若没有可用的站内搜索请 ask。")
@@ -5714,6 +5875,7 @@ extension Session {
                     let outcome=try await runSearch(query,first:fresh,id:id,visual:live,page:site)
                     frame=outcome.frame
                     if outcome.typed || outcome.submitted {
+                        clearRecentScrollMemory()
                         let bindFeedback = ActionFeedback.compare(before: fresh, after: frame, action: a)
                         completion.observed(a, evidence: bindFeedback.evidence)
                         lastRunEffects = completion.effects
@@ -5729,6 +5891,7 @@ extension Session {
                         if outcome.submitted {
                             try await submittedQuery(query.query,in:frame)
                         }
+                        clearPointerMarker()
                         continue
                     }
                     // If AX-driven runSearch could not focus/readBack the custom desktop/Electron search input
@@ -5749,6 +5912,7 @@ extension Session {
                     let focusExec = makeExecutor()
                     let focusAct = Action(kind: .click, x: UnitPoint(focusPt, in: frame.bounds).x, y: UnitPoint(focusPt, in: frame.bounds).y, count: 1, button: "left")
                     if (try? await focusExec.perform(focusAct, frame: frame, hit: soleInput, preferAX: false, currentCursor: cursorPosition)) != nil {
+                        clearRecentScrollMemory()
                         editorActivatedInRun = true
                         measure("input.autofocus", .init(), "输入前自动点击唯一搜索框获取焦点", frame: frame, target: focusPt, route: "autofocus.single")
                         try? await Task.sleep(for: .milliseconds(95))
@@ -5758,6 +5922,7 @@ extension Session {
                 if !editorActivatedInRun && !["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(frame.ax.focusedRole) {
                     rejected += 1
                     guard rejected <= 2 else { throw DiveError("未聚焦任何输入框，未执行盲输。") }
+                    clearPointerMarker()
                     measure("input.skipped", .init(), "当前未聚焦输入框，拦截无焦点输入", frame: frame)
                     if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
                     history.append("当前没有聚焦任何输入框（焦点仍在 \(frame.ax.focusedRole.isEmpty ? "窗口背景" : frame.ax.focusedRole)，刚才的文字未输入）！必须先用 click 准确点击搜索框或输入框内部获取光标焦点，下一轮再发送 text。")
@@ -5767,13 +5932,14 @@ extension Session {
             }
             if policy.uselessRepeat(a,in:frame) || priorLiveTap?.repeats(a, in: frame) == true {
                 pendingStepActions.removeAll()
+                clearPointerMarker()
                 measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
                 rejected+=1
                 if rejected > 2 {
                     if !practiceMode { finish(.question, "多次点击该位置均未生效，请确认目标位置或提示我换一种操作方式。"); return nil }
                     throw DiveError("未找到有效控件，已跳过重复点击。")
                 }
-                if let deadZone = policy.deadZoneSummary(for: frame) { history.append(deadZone) }
+                if let deadZone = policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace) { history.append(deadZone) }
                 history.append("该位置刚才已点击过，没有可靠的生效证据。请重新核对目标，不要重复点击，未确认焦点时禁止输入。")
                 frame=try await observe(pid,id:id)
                 continue
@@ -5793,6 +5959,7 @@ extension Session {
             }
             if liveTap != nil, let proposal, proposal.request.decision.kind == .click, let point,
                !proposal.source.supports(proposal.request.decision.text, at: point, in: frame, hit: hit) {
+                clearPointerMarker()
                 measure("live.fallback", .init(), "本机控件与实时目标不一致，未点击", frame:frame)
                 handOffToPlanner(closing: proposal.request, reason: "本机控件与实时目标不一致，转交后台视觉模型")
                 history.append("上一个落点与当前控件冲突或位置不安全，尚未点击。请根据用户原话与当前画面重新判断。")
@@ -5803,6 +5970,7 @@ extension Session {
             if let point,[.click,.clickElement].contains(a.kind),
                ClickRequest.invalidTarget(goal:actionGoal,ordinal:ordinal,point:point,bounds:frame.bounds,
                     isWindowButton:item?.windowControl==true || hit?.windowControl==true) {
+                clearPointerMarker()
                 measure("input.skipped",.init(),"请求的是内容条目，已排除窗口按钮与顶栏",frame:frame,target:point)
                 guard rejected<2 else {throw DiveError("未定位到内容区里的指定条目。")}
                 rejected+=1
@@ -5832,6 +6000,7 @@ extension Session {
                     }
                     guard rejected<2 else {throw DiveError("已经在当前应用中，请指定要操作的内容。")}
                     rejected+=1
+                    clearPointerMarker()
                     measure("input.skipped",.init(),"目标已经在前台，不重复激活",frame:frame)
                     history.append("应用已经在前台，不要再激活它。请根据窗口完成后续操作，若只是要求打开请直接 done。")
                     frame=try await observe(pid,id:id)
@@ -5886,7 +6055,7 @@ extension Session {
                 )
             }()
             let review = forceDeleteConfirm || coldStartAmbiguous || (local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm))
-            let description=a.evidence(in:frame)
+            let description=a.evidence(in:frame,coordinateSpace:activeCoordSpace)
             if review {
                 if let point,!practiceMode {onHighlight?(point)}
                 var detail=description
@@ -5978,6 +6147,7 @@ extension Session {
                         frame = nextFrame
                     }
                 }
+                clearPointerMarker()
                 continue
             }
             if a.kind == .shell {
@@ -5990,6 +6160,7 @@ extension Session {
                 guard let shellCommand = a.command?.trimmed, !shellCommand.isEmpty else {
                     throw DiveError("Shell 命令不能为空。")
                 }
+                clearPointerMarker()
                 try fence.consume(for: stepKey, action: a)
                 try await LiveDispatchGate.beforeInput()
                 try guardCurrent(id)
@@ -6006,6 +6177,7 @@ extension Session {
                     attempt: id
                 )
                 try guardCurrent(id)
+                clearRecentScrollMemory()
                 fence.finish(for: stepKey)
                 commitPendingKV(stepTag: "step-\(step)")
                 shellRoundsInTask += 1
@@ -6054,6 +6226,8 @@ extension Session {
                        let reflection = try await runPostBurstReflectorSafe(reason: "shell_stagnation_rescue", view: frame) {
                         try guardCurrent(id)
                         midTaskSoftRescues += 1
+                        lastMidTaskReflectStep = step
+                        lastMidTaskReflectAt = .now
                         burstStepsSinceReflect = 0
                         policy.resetForModelEscalation()
                         switch try await applyMidTaskReflection(reflection, planNote: "【命令连败破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)", turnGen: turnGeneration) {
@@ -6064,24 +6238,33 @@ extension Session {
                     } else {
                         throw err
                     }
-                } else if PostBurstPolicy.shouldReflectMidTask(
-                    cycleLength: 0,
-                    ineffective: policy.ineffective,
-                    burstSteps: burstStepsSinceReflect,
-                    lastShellExitCode: lastShellExitCode
-                ), let reflection = try await runPostBurstReflectorSafe(reason: shellRes.succeeded ? "burst_checkpoint" : "shell_error", view: frame) {
-                    try guardCurrent(id)
-                    burstStepsSinceReflect = 0
-                    if !reflection.nextActionPlan.isEmpty {
-                        history.append("【阶段质检建议】\(reflection.nextActionPlan)")
+                } else if !isDualBrainStage &&
+                          step - lastMidTaskReflectStep >= 3 &&
+                          midTaskCooldownReady() &&
+                          PostBurstPolicy.shouldReflectMidTask(
+                              cycleLength: 0,
+                              ineffective: policy.ineffective,
+                              burstSteps: burstStepsSinceReflect,
+                              lastShellExitCode: lastShellExitCode
+                          ) {
+                    defer {
+                        burstStepsSinceReflect = 0
+                        lastMidTaskReflectStep = step
+                        lastMidTaskReflectAt = .now
                     }
-                    if fixedStepCap == nil && dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand {
-                        _ = dynamicBudget.tryExpand(
-                            currentStep: step,
-                            verifiedProgressInBurst: verifiedProgressInBurst || reflection.progressMade,
-                            cycleDetected: false,
-                            reflectorApproved: reflection.needMoreSteps || reflection.progressMade
-                        )
+                    if let reflection = try await runPostBurstReflectorSafe(reason: shellRes.succeeded ? "burst_checkpoint" : "shell_error", view: frame) {
+                        try guardCurrent(id)
+                        if !reflection.nextActionPlan.isEmpty {
+                            history.append("【阶段质检建议】\(reflection.nextActionPlan)")
+                        }
+                        if fixedStepCap == nil && dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand {
+                            _ = dynamicBudget.tryExpand(
+                                currentStep: step,
+                                verifiedProgressInBurst: verifiedProgressInBurst || reflection.progressMade,
+                                cycleDetected: false,
+                                reflectorApproved: reflection.needMoreSteps || reflection.progressMade
+                            )
+                        }
                     }
                 }
                 continue
@@ -6209,6 +6392,7 @@ extension Session {
                         let cause=frame.mismatch(check,for:a,afterReview:review)?.rawValue ?? "target"
                         measure("target.refresh",mark,"目标变化，本次未输入",frame:check,target:point,change:ratio,route:cause)
                         if review {throw DiveError("等待确认时目标画面发生变化，确认已失效。")}
+                        clearPointerMarker()
                         activeBatch?.invalidate()
                         activeBatch = nil
                         pendingStepActions.removeAll()
@@ -6254,6 +6438,7 @@ extension Session {
                                 }
                             }
                             if !proven {
+                                clearPointerMarker()
                                 measure("target.refresh",mark,"目标控件变动，重新观察，尚未点击",frame:check,target:reboundPoint,route:cause)
                                 activeBatch?.invalidate()
                                 activeBatch = nil
@@ -6281,6 +6466,7 @@ extension Session {
                 guard a == liveTap, webrtc.canContinue(proposal.request),
                       proposal.permits(a, in: frame), labelMatches else {
                     if review { throw TargetMoved.beforeDispatch }
+                    clearPointerMarker()
                     measure("live.fallback", .init(), "实时画面已变化，取消旧提议", frame: frame)
                     handOffToPlanner(closing: proposal.request, reason: "实时画面已变化，转交后台视觉模型")
                     history.append("实时提议已过期，尚未执行。请从最新画面重新判断。")
@@ -6306,6 +6492,7 @@ extension Session {
                     }
                     guard scopeMisses == 0 else { throw error }
                     scopeMisses += 1
+                    clearPointerMarker()
                     pendingStepActions.removeAll()
                     measure("search.scope.skipped", modelStart, "模型范围或格式无效，尚未输入", frame:frame)
                     history.append("未执行。核对当前应用与请求，search 必须明确选 scope 并提供实际输入。访问网址用 navigate，全网用 web，站内用 page，原生应用内用 app。无法决定就 ask。")
@@ -6362,6 +6549,7 @@ extension Session {
                     lastFieldPoint = nil
                     history.append("仅限当前站内搜索「\(query)」。操作网页正文内的搜索框或入口，不可改用地址栏、快捷键或其他站点。")
                     if siteReview != nil {
+                        clearPointerMarker()
                         pendingQuery = command
                         if liveTap != nil {
                             handOffToPlanner(closing: proposal?.request, reason: "站内搜索需要视觉核实网站与输入框")
@@ -6388,6 +6576,8 @@ extension Session {
                     handOffToPlanner(closing: proposal.request, reason: "未直接写入搜索框，转交后台视觉模型定位")
                 }
                 if searchDispatched {
+                    clearRecentScrollMemory()
+                    clearPointerMarker()
                     commitPendingKV(stepTag: "step-\(step)")
                     if !practiceMode && comparisonPending {
                         previousStepJPEG = previousSearchFrame.picture.jpeg
@@ -6422,6 +6612,7 @@ extension Session {
                     case .continueLoop: continue
                     }
                 }
+                clearPointerMarker()
                 continue
             }
             var dispatchStart=Timeline.Anchor()
@@ -6471,6 +6662,7 @@ extension Session {
                 try DesktopCapture.ensure(frame)
                 phase = .opening
                 pid=try await catalog.activate(destination)
+                clearRecentScrollMemory()
                 desktop.invalidateShareableCache()
                 try guardCurrent(id)
                 currentTarget=destination
@@ -6550,7 +6742,20 @@ extension Session {
                         self.cursorPosition=p
                         if self.prefs.showIndicator || self.isVoiceResident {self.onHighlight?(p)}
                     }
-                    if a.effect { desktop.markActionCompleted() }
+                    if a.effect {
+                        desktop.markActionCompleted()
+                        if !practiceMode {
+                            if a.kind == .scroll {
+                                if let scrollReq = inferScrollRequest(from: a, in: frame) {
+                                    rememberRecentScroll(scrollReq, in: frame)
+                                } else {
+                                    clearRecentScrollMemory()
+                                }
+                            } else {
+                                clearRecentScrollMemory()
+                            }
+                        }
+                    }
                     if [.drag, .stroke, .mouseUp, .release].contains(a.kind) && softFreeze.handleGestureReleased(busy: busy) {
                         activeBatch?.invalidate()
                         activeBatch = nil
@@ -6580,6 +6785,8 @@ extension Session {
                     // Mouse up has already run. Re-observe before choosing
                     // another action, never retry a partially delivered drag.
                     try guardCurrent(id)
+                    clearPointerMarker()
+                    clearRecentScrollMemory()
                     fence.finish(for: stepKey)
                     desktop.markActionCompleted()
                     pendingStepActions.removeAll()
@@ -6614,6 +6821,7 @@ extension Session {
                     continue
                 } catch TargetMoved.beforeDispatch where LiveDispatchGate.current != nil && (!LiveDispatchGate.mayCommit || LiveDispatchGate.current?.generation != gateGeneration) {
                     try guardCurrent(id)
+                    clearPointerMarker()
                     policy = previousPolicy
                     try await LiveDispatchGate.beforeInput()
                     try guardCurrent(id)
@@ -6622,6 +6830,7 @@ extension Session {
                 } catch let moved as TargetMoved {
                     // This error is thrown only before the first event is posted.
                     try guardCurrent(id)
+                    clearPointerMarker()
                     activeBatch?.invalidate()
                     activeBatch = nil
                     pendingStepActions.removeAll()
@@ -6711,15 +6920,28 @@ extension Session {
             if changed {
                 verifiedProgressInBurst = true
             }
+            let majorBoundary = previous.pid != frame.pid || previous.windowID != frame.windowID ||
+                [.window, .title, .controls, .content].contains(postFeedback.evidence)
+            phaseBoundary = majorBoundary
+            if majorBoundary {
+                progressVersion += 1
+                shadowAdvisory?.cancel()
+                shadowAdvisory = nil
+            }
             let pointerTargetForMarker: CGPoint? = [.drag, .stroke].contains(a.kind)
                 ? (a.endPoint?.global(in: previous.bounds) ?? point)
                 : ([.click, .clickElement, .confirm, .mouseDown].contains(a.kind) ? point : nil)
-            if let markerPt = pointerTargetForMarker,
-               (!changed && postFeedback.evidence != .focusReady) || cycleLen > 0 {
-                lastPointerPoint = markerPt
+            if majorBoundary {
+                clearPointerMarker()
+                if a.kind == .scroll && (previous.pid != frame.pid || previous.windowID != frame.windowID || postFeedback.evidence == .window) {
+                    clearRecentScrollMemory()
+                }
+            } else if let markerPt = pointerTargetForMarker {
+                lastPointerMarker = (point: markerPt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds)
                 shouldAnnotateNextFrame = true
-            } else if changed {
-                shouldAnnotateNextFrame = false
+                lastPointerWasIneffective = (!changed && postFeedback.evidence != .focusReady) || cycleLen > 0
+            } else {
+                clearPointerMarker()
             }
             var reflectedThisStep = false
             if let stagnationErr = hitStagnationError {
@@ -6728,6 +6950,8 @@ extension Session {
                     try guardCurrent(id)
                     reflectedThisStep = true
                     midTaskSoftRescues += 1
+                    lastMidTaskReflectStep = step
+                    lastMidTaskReflectAt = .now
                     burstStepsSinceReflect = 0
                     policy.resetForModelEscalation()
                     cycleDetector.reset()
@@ -6750,11 +6974,11 @@ extension Session {
                 activeBatch = nil
             }
             if !reflectedThisStep && !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && hitStagnationError == nil &&
-               step - lastMidTaskReflectStep >= 3 &&
+               step - lastMidTaskReflectStep >= 3 && midTaskCooldownReady() &&
                PostBurstPolicy.shouldReflectMidTask(cycleLength: cycleLen, ineffective: policy.ineffective, burstSteps: burstStepsSinceReflect, lastShellExitCode: nil) {
                 defer {
                     burstStepsSinceReflect = 0; if cycleLen > 0 { cycleDetector.reset() }
-                    lastMidTaskReflectStep = step; activeBatch?.invalidate(); activeBatch = nil
+                    lastMidTaskReflectStep = step; lastMidTaskReflectAt = .now; activeBatch?.invalidate(); activeBatch = nil
                 }
                 if let reflection = try await runPostBurstReflectorSafe(reason: cycleLen > 0 ? "cycle_\(cycleLen)" : "ineffective", view: frame) {
                     try guardCurrent(id)
@@ -6782,14 +7006,6 @@ extension Session {
                 verifiedProgressInBurst = false
                 measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
             }
-            let majorBoundary = previous.pid != frame.pid || previous.windowID != frame.windowID ||
-                [.window, .title, .controls, .content].contains(postFeedback.evidence)
-            phaseBoundary = majorBoundary
-            if majorBoundary {
-                progressVersion += 1
-                shadowAdvisory?.cancel()
-                shadowAdvisory = nil
-            }
             completion.observed(a, evidence: postFeedback.evidence)
             lastRunEffects = completion.effects
             lastRunInAppEffects = completion.inAppEffects
@@ -6799,7 +7015,8 @@ extension Session {
             let outcome = postFeedback.summary
             measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:postFeedback.change,route:postFeedback.route)
             let thoughtNote = stepThoughtBox.text.isEmpty ? "" : "（该步意图：\(String(stepThoughtBox.text.redacted.compact.prefix(72)))）"
-            history.append("第\(step)步：\(previous.name) / \(description)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
+            let stepEvidence = a.evidence(in: previous, coordinateSpace: activeCoordSpace)
+            history.append("第\(step)步：\(previous.name) / \(stepEvidence)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
             if let hint = postFeedback.plannerHint {
                 history.append(hint)
             }
@@ -6872,6 +7089,7 @@ extension Session {
                    let win = DesktopCapture.window(for: pid) {
                     try? await makeExecutor().menuShortcut(closeKeys, pid: pid, window: win)
                     desktop.markActionCompleted()
+                    clearRecentScrollMemory()
                     try? await Task.sleep(for: .milliseconds(220))
                     frame = try await observe(pid, id: id)
                     history.append("检测到当前页面为新打开标签页（无后退历史），已自动关闭该新标签页并幂等回归原标签页。")
@@ -6883,17 +7101,19 @@ extension Session {
             }
             if a.kind == .scroll && !changed {
                 consecutiveDeadScrolls += 1
+                let scrollPt = formatCoordPair(a.x ?? 500, a.y ?? 500, in: previous, space: activeCoordSpace)
                 if episode != nil {
-                    history.append("刚才在 (\(a.x ?? 500), \(a.y ?? 500)) 处的滚动未使该区域画面变化（该处可能不是可滚动列表，或处于折叠单行预览状态）。禁止继续在同一位置重复 scroll；请点击选集标题右侧的「选集」「全部」「展开」「>」箭头展开完整列表，或点击分段区间标签。")
+                    history.append("刚才在 \(scrollPt) 处的滚动未使该区域画面变化（该处可能不是可滚动列表，或处于折叠单行预览状态）。禁止继续在同一位置重复 scroll；请点击选集标题右侧的「选集」「全部」「展开」「>」箭头展开完整列表，或点击分段区间标签。")
                 } else if consecutiveDeadScrolls >= 2 {
                     history.append("已连续 \(consecutiveDeadScrolls) 次滚动均无变化，严禁再次使用 scroll！请改用确定性方式：先单击列表内部获取焦点后按方向键（DOWN/UP）或 PAGEDOWN，改用搜索/筛选输入框，或直接根据当前画面推进/返回 ask。")
                 } else {
-                    history.append("刚才在 (\(a.x ?? 500), \(a.y ?? 500)) 处的滚动未产生变化（可能已到边界、光标未落在可滚动容器内或未获焦点）。勿在原地重复滚动，可调整落点至列表内部、改用方向键/搜索框，或按当前画面推进。")
+                    history.append("刚才在 \(scrollPt) 处的滚动未产生变化（可能已到边界、光标未落在可滚动容器内或未获焦点）。勿在原地重复滚动，可调整落点至列表内部、改用方向键/搜索框，或按当前画面推进。")
                 }
             } else {
                 consecutiveDeadScrolls = 0
             }
-            log(a.desc,detail:"\(previous.name) · \(a.kind == .inspect ? feedback : outcome)",icon:a.symbol,ms:elapsed)
+            log(a.desc(coordinateSpace: activeCoordSpace, imageSize: CGSize(width: previous.picture.image.width, height: previous.picture.image.height)),
+                detail:"\(previous.name) · \(a.kind == .inspect ? feedback : outcome)",icon:a.symbol,ms:elapsed)
             if playOnce,a.effect {
                 playbackIssued=true
                 for delay in [0,260,480] {

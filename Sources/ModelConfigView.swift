@@ -367,6 +367,9 @@ struct ModelConfigView: View {
                         set: { viewModel.form.activeProvider.visionWebSocketURL = $0.isEmpty ? nil : $0 }
                     ))
                 }
+                if !form.apiProtocol.isRealtimeProtocol && form.activeGroundingProvider == nil {
+                    coordinateSpaceFields($viewModel.form.activeProvider.capabilities.coordinateSpace)
+                }
                 Button("编辑实时模型") { viewModel.channelTab = .speech }.buttonStyle(Soft(emphasis: true))
             }
         } else {
@@ -380,6 +383,7 @@ struct ModelConfigView: View {
                 serviceFields(.primary)
                 if !form.apiProtocol.isRealtimeProtocol {
                     labeledField("备用模型") { input("选填，同一接口的模型 ID", text: $viewModel.form.activeProvider.fallbackModel) }
+                    coordinateSpaceFields($viewModel.form.activeProvider.capabilities.coordinateSpace)
                 }
                 hint(form.apiProtocol.isRealtimeProtocol
                      ? "需要支持实时图像输入与工具调用的 WebSocket 服务。"
@@ -437,11 +441,33 @@ struct ModelConfigView: View {
                     Text("Responses").tag(APIProtocol.responses)
                 }.labelsHidden().pickerStyle(.segmented)
                 serviceFields(.grounding)
+                coordinateSpaceFields(Binding(
+                    get: { gp.capabilities.coordinateSpace },
+                    set: { space in
+                        viewModel.updateProvider(.grounding) { $0.capabilities.coordinateSpace = space }
+                    }
+                ))
             } else {
                 labeledField("定位模型") { input("选填，留空由实时模型定位", text: $viewModel.form.activeProvider.fallbackModel) }
+                if !form.activeProvider.fallbackModel.trimmed.isEmpty &&
+                    !DiscoveredModel.isRealtimeVision(form.activeProvider.fallbackModel) {
+                    coordinateSpaceFields($viewModel.form.activeProvider.capabilities.coordinateSpace)
+                }
                 hint("可用同一接口的非实时模型辅助定位，也可另选服务。")
             }
         }
+    }
+
+    @ViewBuilder private func coordinateSpaceFields(_ selection: Binding<ProviderCapabilities.CoordinateSpace>) -> some View {
+        labeledField("坐标系") {
+            Picker("坐标系", selection: selection) {
+                Text("0..1000 归一化（默认）").tag(ProviderCapabilities.CoordinateSpace.norm1000)
+                Text("原图像素 W×H（适配像素坐标模型）").tag(ProviderCapabilities.CoordinateSpace.imagePixels)
+            }
+            .labelsHidden()
+            .accessibilityLabel("坐标系")
+        }
+        hint("0..1000 适用于归一化坐标模型（如豆包/千问）；原图像素 W×H 让像素坐标模型（如 DeepSeek/GLM/OpenAI）输出精确图像像素，零纵横比畸变。")
     }
 
     // MARK: - Reusable endpoint and catalog editor
@@ -454,8 +480,7 @@ struct ModelConfigView: View {
             viewModel.updateProvider(slot) { provider in
                 provider[keyPath: path] = text
                 if path == \.model {
-                    provider.capabilities.applyInferredDefaults(
-                        baseURL: provider.baseURL, model: provider.model, id: provider.id)
+                    ModelConfigViewModel.refreshInferredCapabilities(of: &provider)
                 }
             }
         })
