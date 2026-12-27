@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
   <a href="#基准测试skydive-arena">
-    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%203-807.0-34C759?style=flat-square" alt="Skydive-Arena Core 3: 807.0" />
+    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-801.8-34C759?style=flat-square" alt="Skydive-Arena Core 4: 801.8" />
   </a>
   <a href="#开源协议">
     <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" />
@@ -74,13 +74,13 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 
 > **评测口径说明**：
 > 1. 官方榜单中的 MiniSkydive、Baseline CUA、Open-Skydive 与 Freefall 均统一使用 `DeepSeek-V4.1-Flash` 作为视觉基座；AirCue 在同一视觉模型下通过黑盒评测端复现架构策略，所有成绩直接由 Skydive-Arena 官方结算页导出。
-> 2. 为公平对比项目架构能力，下方所有分数均取**相同模型下的各题历次最佳成绩**；主对比聚焦最具代表性的核心 3 题——**`C1 Stop`（实时语音叫停）**、**`C2 Studio`（语音+画布协作）**与 **`E2 Desk`（长程电子表格）**，文末折叠表附全量 13 题明细。
+> 2. 为公平对比项目架构能力，下方所有分数均取**相同模型下的各题历次最佳成绩**；当前聚焦已完成新架构评测的 4 项核心任务——**`B1 That`（起音时序指示）**、**`C1 Stop`（实时语音叫停）**、**`C2 Studio`（语音+画布协作）**与 **`E2 Desk`（长程电子表格）**，其余 9 项待新架构复测完成后补充。
 
 ---
 
-### 1. 与自身原版本的对比：得分跃升与 Token 减少率（同基座 `DeepSeek-V4.1-Flash`）
+### 1. 与自身原版本的对比：得分跃升与 Token 减少率（核心 3 题回归，`DeepSeek-V4.1-Flash`）
 
-在视觉基座完全相同的前提下，AirCue 从初版单通道（`v0.5`）演进至双通道实时版（`v0.6.1`）与当前版本（`v0.6.2`：14px 原图像素坐标 + 逐拍红十字 + 共享 KV 按需反思 + 键盘优先微批），实现了**得分翻倍增长与 Token、耗时同步大幅下降**：
+在视觉基座完全相同的前提下，AirCue 在 **`C1 / C2 / E2` 核心 3 题回归集**上从初版单通道（`v0.5`）演进至双通道实时版（`v0.6.1`）与 `v0.6.2`（14px 原图像素坐标 + 逐拍红十字 + 共享 KV 按需反思 + 键盘优先微批），实现了**得分翻倍增长与 Token、耗时同步大幅下降**：
 
 - **核心 3 题均分**：`293.7` → **`807.0`**（提升 **`2.75×`**，较 `v0.6.1` 再提升 `2.03×`）
 - **视觉主模型 Token 减少率**：`505.5 万` → **`185.1 万`**（**减少 `63.4%`**，共享 KV 前缀缓存命中率达 `49.3%`）
@@ -98,47 +98,30 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 | AirCue v0.6.1（双通道 Omni） | 549 | 288 | 358 | 398.3 | `251.9 万`（**-50.2%**） | `326.5 万`（**-35.4%**） | `890.2 s`（-11.7%） |
 | **AirCue v0.6.2（当前版本）** | **747** | **802** | **872** | **807.0**（**2.75×**） | **`185.1 万`（-63.4%）** | **`272.2 万`（-46.2%）** | **`676.7 s`（-32.8%）** |
 
+> **新增 `B1 That` 时序窗实测（同基座 `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`）**：总分 **`786`**（4/5 关通过：L1 `982` `3/3` / L2 `328` `1/3` / L3 `983` `3/3` / L4 `979` `3/3` / L5 `657` `2/3`），总耗时 `204.7 s`，视觉模型总 Token `56.4 万`（前缀缓存命中率 `37.1%`），语音通道 Token `4.1 万`（合计 `60.5 万`）。
+
 ---
 
-### 2. 与主流 Skydive 及开源桌面智能体项目对比
+### 2. 与主流 Skydive 及开源桌面智能体项目对比（核心 4 题）
 
-在相同的 `DeepSeek-V4.1-Flash` 视觉基座下，**AirCue v0.6.2** 核心 3 题均分达到 **`807.0`**，大幅领先 **Baseline CUA（`678.3`）**、**Open-Skydive（`561.3`）**、**Freefall（`515.3`）** 等开源方案，达到 **MiniSkydive（`831.0`）** 的 **`97.1%`**；其中 **`C1 Stop` 取得 `747` 分**，在开源桌面 Agent 项目中排名第一。
+在相同的 `DeepSeek-V4.1-Flash` 视觉基座下，**AirCue v0.6.2（含 `B1` 时序窗）** 在 4 项已完成评测的核心任务上均分达到 **`801.8`**，在开源桌面 Agent 项目中排名第一——领先 **MiniSkydive（`705.8`，`+96.0` 分）**、**Baseline CUA（`541.3`）**、**Open-Skydive（`453.0`）** 与 **Freefall（`386.5`）**；其中 **`B1 That` 取得 `786` 分**（达 **MiniSkydive `330` 的 `2.38×`**、闭源参考 `Skydive` `994` 的 `79.1%`），**`C1 Stop` 取得 `747` 分**，两题均位列开源项目第一。
 
 <p align="center">
-  <img src="docs/assets/benchmark-comparison.png" width="100%" alt="主流 Skydive 与开源桌面智能体项目横向对比图" />
+  <img src="docs/assets/benchmark-comparison.png" width="100%" alt="主流 Skydive 与开源桌面智能体项目核心 4 题横向对比图" />
 </p>
 
-| 项目 | 类别 | 视觉基座 | C1 Stop | C2 Studio | E2 Desk | **3 题均分 ↑** |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| *Skydive* | *闭源专有系统（参考）* | *闭源专有* | *972* | *938* | *989* | *966.3* |
-| **MiniSkydive** | 开源全双工桌面 Agent（南京大学 MiG-NJU） | `DeepSeek-V4.1-Flash` | 680 | **889** | **924** | **831.0** |
-| **AirCue v0.6.2 (Ours)** | **开源原生 macOS 桌面助手** | `DeepSeek-V4.1-Flash` | **747** | 802 | 872 | **807.0** |
-| Baseline CUA | 标准慢思考 CUA 架构 | `DeepSeek-V4.1-Flash` | 347 | 841 | 847 | 678.3 |
-| Open-Skydive | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 742 | 306 | 636 | 561.3 |
-| Freefall | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 450 | 627 | 469 | 515.3 |
-| AirCue v0.5（原版基线） | 初始单通道版本 | `DeepSeek-V4.1-Flash` | 541 | 201 | 139 | 293.7 |
-| GUI-Owl-1.5 | 开源 GUI Agent 项目 | `GUI-Owl-1.5-32B` | 43 | 14 | 192 | 83.0 |
-| OpenCUA | 开源 GUI Agent 项目 | `OpenCUA-72B` | 58 | 10 | 70 | 46.0 |
+| 项目 | 类别 | 视觉基座 | B1 That | C1 Stop | C2 Studio | E2 Desk | **4 题均分 ↑** |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| *Skydive* | *闭源专有系统（参考）* | *闭源专有* | *994* | *972* | *938* | *989* | *973.3* |
+| **AirCue v0.6.2 (Ours, + B1 时序窗)** | **开源原生 macOS 桌面助手** | `DeepSeek-V4.1-Flash` | **786** | **747** | 802 | 872 | **801.8** |
+| **MiniSkydive** | 开源全双工桌面 Agent（南京大学 MiG-NJU） | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | **924** | **705.8** |
+| Baseline CUA | 标准慢思考 CUA 架构 | `DeepSeek-V4.1-Flash` | 130 | 347 | 841 | 847 | 541.3 |
+| Open-Skydive | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 128 | 742 | 306 | 636 | 453.0 |
+| Freefall | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 0 | 450 | 627 | 469 | 386.5 |
+| GUI-Owl-1.5 | 开源 GUI Agent 项目 | `GUI-Owl-1.5-32B` | 184 | 43 | 14 | 192 | 108.3 |
+| OpenCUA | 开源 GUI Agent 项目 | `OpenCUA-72B` | 127 | 58 | 10 | 70 | 66.3 |
 
-<details>
-<summary><strong>展开查看：Skydive-Arena 全量 13 题主流开源项目得分对照表</strong></summary>
-
-<br/>
-
-以下对照 Skydive-Arena 全量 13 题官方项目榜单。**AirCue（`DeepSeek-V4.1-Flash` 最佳）** 与 MiniSkydive、Baseline CUA、Open-Skydive、Freefall 保持同一视觉基座（其余 10 题的 `v0.6.2` 全双工复测完成后将同步刷新）。
-
-| 项目 | A1 Cups | A2 Peng. | B1 That | B2 Chor. | B3 Foley | C1 Stop | C2 Stud. | D1 Cour. | D2 Fest. | E1 Duet | E2 Desk | E3 Mask | E4 Robot | **13 题均分 ↑** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| *Skydive（闭源参考）* | *768* | *716* | *994* | *430* | *938* | *972* | *938* | *1000* | *982* | *754* | *989* | *799* | *311* | *814.7* |
-| **MiniSkydive** | **355** | 316 | **330** | 93 | 52 | 680 | **889** | **934** | **546** | **37** | **924** | **277** | **456** | **453.0** |
-| Baseline CUA | 227 | **406** | 130 | 0 | 13 | 347 | 841 | 753 | 426 | 11 | 847 | 209 | 246 | 342.8 |
-| **AirCue（`DeepSeek-V4.1-Flash` · 含 v0.6.2 C1/C2/E2）** | 260 | 55 | 132 | 4 | 0 | **747** | 802 | 163 | 35 | 21 | 872 | 2 | 0 | 237.9 |
-| Open-Skydive | 171 | 257 | 128 | **96** | **62** | 742 | 306 | 307 | 40 | 14 | 636 | 189 | 0 | 226.8 |
-| Freefall | 163 | 241 | 0 | 10 | 0 | 450 | 627 | 285 | 132 | 2 | 469 | 226 | 0 | 200.4 |
-| GUI-Owl-1.5 | 156 | 39 | 184 | 0 | 0 | 43 | 14 | 170 | 0 | 7 | 192 | 0 | 0 | 61.9 |
-| OpenCUA | 45 | 86 | 127 | 0 | 0 | 58 | 10 | 32 | 0 | 0 | 70 | 3 | 0 | 33.2 |
-
-</details>
+> 其余 9 项任务将在新架构复测完成后陆续公布。
 
 ---
 

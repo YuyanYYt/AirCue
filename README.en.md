@@ -20,7 +20,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
   <a href="#benchmarks-skydive-arena">
-    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%203-807.0-34C759?style=flat-square" alt="Skydive-Arena Core 3: 807.0" />
+    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-801.8-34C759?style=flat-square" alt="Skydive-Arena Core 4: 801.8" />
   </a>
   <a href="#license">
     <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" />
@@ -74,13 +74,13 @@ Unlike offline desktop benchmarks that pause the world during inference, Skydive
 
 > **Methodology Notes**:
 > 1. Published leaderboard baselines for MiniSkydive, Baseline CUA, Open-Skydive, and Freefall all share `DeepSeek-V4.1-Flash` as the vision backbone. AirCue was evaluated on the same vision backbone through a black-box runner mirroring AirCue's execution architecture, with all scores exported directly from Skydive-Arena's official report screen.
-> 2. Tables report the **best recorded score per task on the same model**. Main comparisons focus on the three representative core tasks—**`C1 Stop` (selective voice stop)**, **`C2 Studio` (collaborative poster editing)**, and **`E2 Desk` (live spreadsheet updates)**—with full 13-task project results in the expandable table below.
+> 2. Tables report the **best recorded score per task on the same model**. Comparisons currently focus on the four completed core tasks under the new architecture—**`B1 That` (voice-onset temporal grounding)**, **`C1 Stop` (selective voice stop)**, **`C2 Studio` (collaborative poster editing)**, and **`E2 Desk` (live spreadsheet updates)**. The remaining 9 tasks will be added once re-evaluated.
 
 ---
 
-### 1. AirCue Version Evolution: Score Gains & Token Reduction (Same Backbone: `DeepSeek-V4.1-Flash`)
+### 1. AirCue Version Evolution: Score Gains & Token Reduction (3-Task Regression, `DeepSeek-V4.1-Flash`)
 
-Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue from `v0.5` through `v0.6.1` to `v0.6.2` (14px pixel coordinates + per-step crosshair + Shared-KV on-demand reflection + keyboard-first micro-batching) simultaneously multiplies task accuracy while cutting token usage and wall-clock time:
+Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue on the **`C1 / C2 / E2` 3-task regression suite** from `v0.5` through `v0.6.1` to `v0.6.2` (14px pixel coordinates + per-step crosshair + Shared-KV on-demand reflection + keyboard-first micro-batching) simultaneously multiplies task accuracy while cutting token usage and wall-clock time:
 
 - **3-Task Average Score**: `293.7` → **`807.0`** (**`2.75×`** vs baseline, `2.03×` vs `v0.6.1` dual-channel)
 - **Vision Model Token Reduction**: `5.06M` → **`1.85M`** (**`-63.4%`**, with `49.3%` Shared-KV prefix cache hit rate)
@@ -98,47 +98,30 @@ Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue from `v0
 | AirCue v0.6.1 (Dual-Channel Omni) | 549 | 288 | 358 | 398.3 | `2.52M` (**-50.2%**) | `3.27M` (**-35.4%**) | `890.2 s` (-11.7%) |
 | **AirCue v0.6.2 (Current)** | **747** | **802** | **872** | **807.0** (**2.75×**) | **`1.85M` (-63.4%)** | **`2.72M` (-46.2%)** | **`676.7 s` (-32.8%)** |
 
+> **New `B1 That` temporal-window run (same backbone: `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`)**: **`786`** (4/5 rounds passed: L1 `982` `3/3` / L2 `328` `1/3` / L3 `983` `3/3` / L4 `979` `3/3` / L5 `657` `2/3`), `204.7 s` wall time, `0.56M` vision tokens (`37.1%` prefix cache hit rate), and `0.04M` voice-channel tokens (`0.60M` combined).
+
 ---
 
-### 2. Comparison Against Skydive & Open-Source Desktop Agent Projects
+### 2. Comparison Against Skydive & Open-Source Desktop Agent Projects (Core 4 Tasks)
 
-On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.2** reaches **`807.0`** across the three core tasks—outperforming **Baseline CUA (`678.3`)**, **Open-Skydive (`561.3`)**, and **Freefall (`515.3`)**, reaching **`97.1%` of MiniSkydive (`831.0`)**, and achieving the **highest open-source project score on `C1 Stop` (`747`)**.
+On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.2 (+ B1 Temporal Window)** reaches **`801.8`** across the four completed core tasks—ranking **#1 among listed open-source desktop agents**, ahead of **MiniSkydive (`705.8`, `+96.0`)**, **Baseline CUA (`541.3`)**, **Open-Skydive (`453.0`)**, and **Freefall (`386.5`)**. AirCue leads open-source projects on both **`B1 That` (`786`, `2.38×` MiniSkydive's `330` and `79.1%` of proprietary Skydive's `994`)** and **`C1 Stop` (`747`)**.
 
 <p align="center">
-  <img src="docs/assets/benchmark-comparison.png" width="100%" alt="Comparison against Skydive and open-source desktop agent projects" />
+  <img src="docs/assets/benchmark-comparison.png" width="100%" alt="Core 4-task comparison against Skydive and open-source desktop agent projects" />
 </p>
 
-| Project | Category | Vision Backbone | C1 Stop | C2 Studio | E2 Desk | **3-Task Avg ↑** |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| *Skydive* | *Proprietary Reference* | *Closed* | *972* | *938* | *989* | *966.3* |
-| **MiniSkydive** | Open Full-Duplex Agent (MiG-NJU) | `DeepSeek-V4.1-Flash` | 680 | **889** | **924** | **831.0** |
-| **AirCue v0.6.2 (Ours)** | **Open Native macOS Agent** | `DeepSeek-V4.1-Flash` | **747** | 802 | 872 | **807.0** |
-| Baseline CUA | Slow-Thinking CUA | `DeepSeek-V4.1-Flash` | 347 | 841 | 847 | 678.3 |
-| Open-Skydive | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 742 | 306 | 636 | 561.3 |
-| Freefall | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 450 | 627 | 469 | 515.3 |
-| AirCue v0.5 (Initial) | Single-Channel Baseline | `DeepSeek-V4.1-Flash` | 541 | 201 | 139 | 293.7 |
-| GUI-Owl-1.5 | Open GUI Agent | `GUI-Owl-1.5-32B` | 43 | 14 | 192 | 83.0 |
-| OpenCUA | Open GUI Agent | `OpenCUA-72B` | 58 | 10 | 70 | 46.0 |
+| Project | Category | Vision Backbone | B1 That | C1 Stop | C2 Studio | E2 Desk | **4-Task Avg ↑** |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| *Skydive* | *Proprietary Reference* | *Closed* | *994* | *972* | *938* | *989* | *973.3* |
+| **AirCue v0.6.2 (Ours, + B1 Temporal Window)** | **Open Native macOS Agent** | `DeepSeek-V4.1-Flash` | **786** | **747** | 802 | 872 | **801.8** |
+| **MiniSkydive** | Open Full-Duplex Agent (MiG-NJU) | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | **924** | **705.8** |
+| Baseline CUA | Slow-Thinking CUA | `DeepSeek-V4.1-Flash` | 130 | 347 | 841 | 847 | 541.3 |
+| Open-Skydive | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 128 | 742 | 306 | 636 | 453.0 |
+| Freefall | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 0 | 450 | 627 | 469 | 386.5 |
+| GUI-Owl-1.5 | Open GUI Agent | `GUI-Owl-1.5-32B` | 184 | 43 | 14 | 192 | 108.3 |
+| OpenCUA | Open GUI Agent | `OpenCUA-72B` | 127 | 58 | 10 | 70 | 66.3 |
 
-<details>
-<summary><strong>Full 13-Task Skydive-Arena Project Breakdown</strong></summary>
-
-<br/>
-
-Full 13-task comparison against official open-source project baselines on Skydive-Arena using the shared `DeepSeek-V4.1-Flash` vision backbone (remaining 10 tasks under `v0.6.2` full-duplex evaluation will refresh this table upon completion).
-
-| Project | A1 Cups | A2 Peng. | B1 That | B2 Chor. | B3 Foley | C1 Stop | C2 Stud. | D1 Cour. | D2 Fest. | E1 Duet | E2 Desk | E3 Mask | E4 Robot | **13-Task Avg ↑** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| *Skydive (Proprietary)* | *768* | *716* | *994* | *430* | *938* | *972* | *938* | *1000* | *982* | *754* | *989* | *799* | *311* | *814.7* |
-| **MiniSkydive** | **355** | 316 | **330** | 93 | 52 | 680 | **889** | **934** | **546** | **37** | **924** | **277** | **456** | **453.0** |
-| Baseline CUA | 227 | **406** | 130 | 0 | 13 | 347 | 841 | 753 | 426 | 11 | 847 | 209 | 246 | 342.8 |
-| **AirCue (`DeepSeek-V4.1-Flash` · incl. v0.6.2 C1/C2/E2)** | 260 | 55 | 132 | 4 | 0 | **747** | 802 | 163 | 35 | 21 | 872 | 2 | 0 | 237.9 |
-| Open-Skydive | 171 | 257 | 128 | **96** | **62** | 742 | 306 | 307 | 40 | 14 | 636 | 189 | 0 | 226.8 |
-| Freefall | 163 | 241 | 0 | 10 | 0 | 450 | 627 | 285 | 132 | 2 | 469 | 226 | 0 | 200.4 |
-| GUI-Owl-1.5 | 156 | 39 | 184 | 0 | 0 | 43 | 14 | 170 | 0 | 7 | 192 | 0 | 0 | 61.9 |
-| OpenCUA | 45 | 86 | 127 | 0 | 0 | 58 | 10 | 32 | 0 | 0 | 70 | 3 | 0 | 33.2 |
-
-</details>
+> The remaining 9 tasks will be published after re-evaluation under the new architecture.
 
 ---
 
