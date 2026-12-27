@@ -125,14 +125,13 @@ On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.2** reaches **`807.0
 
 <br/>
 
-Full 13-task comparison against official open-source project baselines on Skydive-Arena. **AirCue (`DeepSeek-V4.1-Flash`)** combines `v0.6.2` best scores on C1/C2/E2 with initial baseline runs on the remaining 10 tasks; AirCue's initial full 13-task `GLM-5.4` run (`316.6` overall, including **`579` on `B1 That`**, `+249` ahead of MiniSkydive) is also included for reference.
+Full 13-task comparison against official open-source project baselines on Skydive-Arena using the shared `DeepSeek-V4.1-Flash` vision backbone (remaining 10 tasks under `v0.6.2` full-duplex evaluation will refresh this table upon completion).
 
 | Project | A1 Cups | A2 Peng. | B1 That | B2 Chor. | B3 Foley | C1 Stop | C2 Stud. | D1 Cour. | D2 Fest. | E1 Duet | E2 Desk | E3 Mask | E4 Robot | **13-Task Avg ↑** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | *Skydive (Proprietary)* | *768* | *716* | *994* | *430* | *938* | *972* | *938* | *1000* | *982* | *754* | *989* | *799* | *311* | *814.7* |
-| **MiniSkydive** | **355** | 316 | 330 | 93 | 52 | 680 | **889** | **934** | **546** | **37** | **924** | **277** | **456** | **453.0** |
+| **MiniSkydive** | **355** | 316 | **330** | 93 | 52 | 680 | **889** | **934** | **546** | **37** | **924** | **277** | **456** | **453.0** |
 | Baseline CUA | 227 | **406** | 130 | 0 | 13 | 347 | 841 | 753 | 426 | 11 | 847 | 209 | 246 | 342.8 |
-| **AirCue (Initial Full · `GLM-5.4`)** | 174 | 268 | **579** | 0 | 0 | 378 | 758 | 764 | 198 | 31 | 894 | 72 | 0 | 316.6 |
 | **AirCue (`DeepSeek-V4.1-Flash` · incl. v0.6.2 C1/C2/E2)** | 260 | 55 | 132 | 4 | 0 | **747** | 802 | 163 | 35 | 21 | 872 | 2 | 0 | 237.9 |
 | Open-Skydive | 171 | 257 | 128 | **96** | **62** | 742 | 306 | 307 | 40 | 14 | 636 | 189 | 0 | 226.8 |
 | Freefall | 163 | 241 | 0 | 10 | 0 | 450 | 627 | 285 | 132 | 2 | 469 | 226 | 0 | 200.4 |
