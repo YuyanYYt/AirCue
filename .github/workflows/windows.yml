@@ -134,12 +134,7 @@ jobs:
       - name: Restore AirCue.App (win-x64)
         shell: pwsh
         run: |
-          $appLock = "windows/src/AirCue.App/packages.lock.json"
-          if (Test-Path $appLock) {
-            dotnet restore windows/src/AirCue.App/AirCue.App.csproj -r win-x64 --locked-mode
-          } else {
-            dotnet restore windows/src/AirCue.App/AirCue.App.csproj -r win-x64
-          }
+          dotnet restore windows/src/AirCue.App/AirCue.App.csproj -r win-x64 --force-evaluate
 
       - name: Build AirCue.App (WinUI 3 unpackaged x64)
         shell: pwsh
