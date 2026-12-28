@@ -61,7 +61,7 @@ object ActionValidator {
         "summary", "completion", "evidence", "remaining",
         "question", "decision_required",
         // Harmless explanatory fields stripped safely (never trusted security fields!)
-        "reason", "thought", "explanation", "description", "note", "intent", "intent_tag", "target",
+        "reason", "thought", "explanation", "description", "note", "intent", "intent_tag", "target", "site_status",
     )
 
     private val STRICT_FIELDS_BY_KIND: Map<String, Set<String>> = mapOf(
@@ -101,6 +101,33 @@ object ActionValidator {
         }
         val obj = parsed.value.asObjOrNull() ?: return ValidationResult.Invalid(ERR_FORMAT)
         return validateObject(obj, alreadyRepaired = parsed.repaired)
+    }
+
+    /**
+     * Single canonical parser for model-emitted action JSON in both `NORMALIZED_1000` and `IMAGE_PIXELS` modes.
+     * Runs strict/unambiguous-compat parsing (rejecting untrusted security fields, duplicate keys, lone surrogates),
+     * invokes [normalizer] once to convert pixel coordinates to `0..1000`, and finally enforces [validate].
+     */
+    fun validateModelJson(raw: String, normalizer: (Action) -> Action?): ValidationResult {
+        val parsed = when (val res = StrictJson.parse(raw, repairCommas = true)) {
+            is StrictJsonResult.Success -> res
+            is StrictJsonResult.Failure -> return ValidationResult.Invalid(ERR_FORMAT)
+        }
+        val obj = parsed.value.asObjOrNull() ?: return ValidationResult.Invalid(ERR_FORMAT)
+        val strict = parseStrict(obj)
+        val (rawAction, repaired) = if (strict != null) {
+            strict to parsed.repaired
+        } else {
+            val compat = parseCompatible(obj) ?: return ValidationResult.Invalid(ERR_FORMAT)
+            compat to true
+        }
+        val normalized = normalizer(rawAction) ?: return ValidationResult.Invalid(ERR_PARAMS)
+        return validate(normalized).let { res ->
+            when (res) {
+                is ValidationResult.Valid -> ValidationResult.Valid(res.action, repaired)
+                is ValidationResult.Invalid -> res
+            }
+        }
     }
 
     internal fun validateObject(obj: JsonValue.Obj, alreadyRepaired: Boolean = false): ValidationResult {
@@ -605,7 +632,7 @@ object ActionValidator {
 
         val impliedButton: String?
         val impliedCount: Int?
-        val kind: String
+        var kind: String
         when (rawKind) {
             "type_text", "input_text", "type" -> { kind = "text"; impliedButton = null; impliedCount = null }
             "press", "press_key", "hotkey" -> { kind = "key"; impliedButton = null; impliedCount = null }
@@ -654,12 +681,11 @@ object ActionValidator {
         }
         val evidence = nonNull(obj["evidence"])?.let { it.asStringOrNull() ?: return null }
         val remaining = nonNull(obj["remaining"])?.let { it.asStringOrNull() ?: return null }
-        if (kind != "done" && (completion != null || !evidence.isNullOrBlank() || !remaining.isNullOrBlank())) {
-            return null
+        if (kind == "done") {
+            if (!completion.isNullOrBlank()) out["completion"] = JsonValue.Str(completion)
+            if (!evidence.isNullOrBlank()) out["evidence"] = JsonValue.Str(evidence)
+            if (!remaining.isNullOrBlank()) out["remaining"] = JsonValue.Str(remaining)
         }
-        if (!completion.isNullOrBlank()) out["completion"] = JsonValue.Str(completion)
-        if (!evidence.isNullOrBlank()) out["evidence"] = JsonValue.Str(evidence)
-        if (!remaining.isNullOrBlank()) out["remaining"] = JsonValue.Str(remaining)
 
         val decisionReq = nonNull(obj["decision_required"])
         if (decisionReq != null) {
@@ -742,7 +768,19 @@ object ActionValidator {
         val fromVal = nonNull(obj["from"])
         val toVal = nonNull(obj["to"])
 
-        if (kind == "drag" || kind == "annotate") {
+        if (kind == "scroll" && fromVal != null && toVal != null && singlePoint == null &&
+            nonNull(obj["x"]) == null && nonNull(obj["y"]) == null &&
+            nonNull(obj["dx"]) == null && nonNull(obj["dy"]) == null
+        ) {
+            // Vision models commonly emit `scroll` with pixel `from`+`to` swipe endpoints.
+            val pf = parseCompatPoint(fromVal) ?: return null
+            val pt = parseCompatPoint(toVal) ?: return null
+            kind = "drag"
+            out["kind"] = JsonValue.Str("drag")
+            out["from"] = StrictJson.objOf("x" to JsonValue.NumInt(pf.x.toLong()), "y" to JsonValue.NumInt(pf.y.toLong()))
+            out["to"] = StrictJson.objOf("x" to JsonValue.NumInt(pt.x.toLong()), "y" to JsonValue.NumInt(pt.y.toLong()))
+            out.putIfAbsent("duration_ms", JsonValue.NumInt(300L))
+        } else if (kind == "drag" || kind == "annotate") {
             if (singlePoint != null) return null
             if (fromVal != null) {
                 val p = parseCompatPoint(fromVal) ?: return null

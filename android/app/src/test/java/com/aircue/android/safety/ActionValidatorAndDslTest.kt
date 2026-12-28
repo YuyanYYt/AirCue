@@ -155,4 +155,65 @@ class ActionValidatorAndDslTest {
             assertTrue("Expected failure for: $bad", DrawingDslParser.parse(bad) is DslParseResult.Failure)
         }
     }
+
+    @Test
+    fun validateModelJsonHandlesRealModelImagePixelPayloadsAndKeepsSecurityStrict() {
+        val geom = ScreenGeometry(
+            captureWidth = 574,
+            captureHeight = 1274,
+            sourceWidth = 1220,
+            sourceHeight = 2712,
+            screenWidth = 1220,
+            screenHeight = 2712,
+            contentRect = IntRect(0, 0, 1220, 2712),
+            rotation = 0,
+            geometryEpoch = 1L,
+        )
+        val normFn: (Action) -> Action? = { raw ->
+            CoordinateMapper.normalizeModelAction(raw, CoordinateMode.IMAGE_PIXELS, geom).getOrNull()
+        }
+
+        val clickRes = ActionValidator.validateModelJson(
+            """{"kind":"click","x":287,"y":637,"summary":"点击屏幕正中间","completion":"verified"}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(501, 500), clickRes.action)
+
+        val clickMetaRes = ActionValidator.validateModelJson(
+            """{"kind":"click","x":287,"y":637,"intent":"打开设置","thought":"居中","target":"设置","site_status":"matched","count":null,"button":null}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(501, 500), clickMetaRes.action)
+
+        val scrollSwipeRes = ActionValidator.validateModelJson(
+            """{"kind":"scroll","from":{"x":287,"y":800},"to":{"x":287,"y":400},"summary":"向下滑动屏幕"}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertTrue(scrollSwipeRes.action is Action.Drag)
+        val drag = scrollSwipeRes.action as Action.Drag
+        assertEquals(501, drag.from.x)
+        assertEquals(501, drag.to.x)
+        assertTrue("Swipe up (content down) expects to.y < from.y", drag.to.y < drag.from.y)
+        assertEquals(300, drag.durationMs)
+
+        val activateRes = ActionValidator.validateModelJson(
+            """{"kind":"activate","app":"微信","summary":"打开微信"}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Activate("微信"), activateRes.action)
+
+        // Security invariants remain strict
+        val rejected = listOf(
+            """{"kind":"click","x":287,"y":637,"confirmed":true}""",
+            """{"kind":"click","x":287,"y":637,"userConfirmed":true}""",
+            """{"kind":"click","x":287,"y":637,"risk":"low"}""",
+            """{"kind":"click","x":9999,"y":637}""",
+            """{"kind":"click","x":287,"\u0078":1,"y":637}""",
+            """{"kind":"scroll","from":{"x":287,"y":800},"to":{"x":287,"y":400},"dy":-300}""",
+            """{"kind":"scroll","from":{"x":287,"y":1500},"to":{"x":287,"y":400}}""",
+        )
+        for (raw in rejected) {
+            assertTrue("Expected invalid: $raw", ActionValidator.validateModelJson(raw, normFn) is ValidationResult.Invalid)
+        }
+    }
 }

@@ -54,6 +54,8 @@ object ModelPromptBuilder {
                 append("所有坐标字段（x/y/w/h/from/to/points）均为相对当前画面的 0 到 1000 整数（0..1000）。")
             }
             append("\n向下滚动 dy 为负，向上滚动 dy 为正。")
+            append("\n参数约束：仅填写当前 kind 必需字段，不要附带无关字段（例如 click 只需 kind/x/y，不要在非 done 动作中传 summary 或 completion）；scroll 使用 x/y/dx/dy，两点滑动请使用 drag 的 from/to。")
+            append("\n若用户只是提问、打招呼或确认是否听得到（无需操作界面），请直接用 done(summary=\"简短自然中文回答\") 或 ask(question=\"...\") 回复，不要空等 wait。")
             append("\n可用系统全局动作：BACK、HOME、RECENTS、NOTIFICATIONS、QUICK_SETTINGS（不含锁屏）。")
             append("\n可用按键：RETURN、TAB、SHIFT+TAB、ESC、SPACE、BACKSPACE、FORWARD_DELETE、UP、DOWN、LEFT、RIGHT、CTRL+A、CTRL+Z、CTRL+L、CTRL+F（禁用 CTRL+C/X/V）。")
             append("\nclose 仅支持 window（映射返回）；不支持强杀应用进程（app）。")

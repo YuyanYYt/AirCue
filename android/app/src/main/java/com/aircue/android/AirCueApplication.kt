@@ -43,6 +43,7 @@ import com.aircue.android.model.ProbeTurn
 import com.aircue.android.model.ProfileStore
 import com.aircue.android.model.ProviderCapabilities
 import com.aircue.android.model.ProviderPreset
+import com.aircue.android.model.ReplyAccumulator
 import com.aircue.android.model.SecretReadResult
 import com.aircue.android.model.SpeechSource
 import com.aircue.android.model.ThinkingMode
@@ -74,6 +75,7 @@ import com.aircue.android.service.ScreenCaptureManager
 import com.aircue.android.service.ServiceRuntimeBridge
 import com.aircue.android.service.SystemLifecycleGuard
 import com.aircue.android.service.VoiceForegroundService
+import com.aircue.android.telemetry.LatencyStage
 import com.aircue.android.telemetry.LatencyTimeline
 import com.aircue.android.telemetry.NanoClock
 import com.aircue.android.telemetry.WallClock
@@ -706,15 +708,37 @@ class AirCueApplication : Application() {
         )
         val completed = client.streamTurn(profile = profile, apiKey = key, envelope = envelope)
         val rawActions = mutableListOf<Action>()
+        var rejectedKind: String? = null
         if (completed.finishReason != "length") {
             if (completed.toolCalls.isNotEmpty()) {
                 for (tc in completed.toolCalls) {
-                    parseRawModelActionToNormalized(
+                    val parsedAction = parseRawModelActionToNormalized(
                         tc.argumentsJson, request.coordinateMode, request.geometry,
-                    )?.let { rawActions += it }
+                    )
+                    if (parsedAction != null) {
+                        rawActions += parsedAction
+                    } else {
+                        val meta = extractSafeActionMeta(tc.argumentsJson)
+                        rejectedKind = meta.first
+                        android.util.Log.w(
+                            "AirCueModel",
+                            "Rejected tool_call kind=${meta.first} keys=${meta.second} finish=${completed.finishReason} coord=${request.coordinateMode}",
+                        )
+                        telemetry.record(
+                            stage = LatencyStage.T7_SAFETY_AND_MAP,
+                            anchor = telemetry.startAnchor(),
+                            outcome = "parse_rejected",
+                            details = mapOf(
+                                "finish" to completed.finishReason,
+                                "tool_count" to completed.toolCalls.size.toString(),
+                                "kind" to meta.first,
+                                "keys" to meta.second,
+                            ),
+                        )
+                    }
                 }
             } else if (completed.text.isNotBlank()) {
-                val trimmed = completed.text.trim()
+                val trimmed = ReplyAccumulator.stripCodeFence(completed.text.trim())
                 if (trimmed.startsWith('{')) {
                     parseRawModelActionToNormalized(
                         trimmed, request.coordinateMode, request.geometry,
@@ -740,10 +764,15 @@ class AirCueApplication : Application() {
                 }
             }
         }
+        val fallbackReply = when {
+            rawActions.isNotEmpty() -> null
+            rejectedKind != null -> "模型动作格式未通过校验（$rejectedKind），已安全忽略，请重试"
+            else -> completed.text.takeIf { it.isNotBlank() }
+        }
         return PlannedModelStep(
             actions = rawActions,
             rawAssistantReply = completed.rawAssistantReply,
-            spokeText = completed.text.takeIf { it.isNotBlank() && rawActions.isEmpty() },
+            spokeText = fallbackReply,
             finishReason = completed.finishReason,
             promptTokens = completed.usage.promptTokens.toLong(),
             completionTokens = completed.usage.completionTokens.toLong(),
@@ -757,122 +786,28 @@ class AirCueApplication : Application() {
 
     /**
      * Single canonical coordinate normalization boundary (RFC-v2 §4.1):
-     * parses raw JSON with strict per-kind field allow-lists (rejecting unknown or forged
-     * security fields such as `confirmed`/`userConfirmed`/`user_confirmed`/`risk`/`strict`),
-     * normalizes `IMAGE_PIXELS` (`[0, captureW) x [0, captureH)`) to `0..1000`,
-     * and validates via `ActionValidator.validate(...)`.
+     * delegates to [ActionValidator.validateModelJson] so `NORMALIZED_1000` and `IMAGE_PIXELS`
+     * share identical strict/unambiguous-compat parsing and security rejections.
      */
     private fun parseRawModelActionToNormalized(
         rawJson: String,
         coordinateMode: CoordinateMode,
         geometry: com.aircue.android.safety.ScreenGeometry,
     ): Action? {
-        if (coordinateMode == CoordinateMode.NORMALIZED_1000) {
-            return (ActionValidator.validateJson(rawJson) as? ValidationResult.Valid)?.action
+        val result = ActionValidator.validateModelJson(rawJson) { raw ->
+            CoordinateMapper.normalizeModelAction(raw, coordinateMode, geometry).getOrNull()
         }
-        val parsed = StrictJson.parse(rawJson, repairCommas = true) as? StrictJsonResult.Success
-            ?: return null
-        val obj = parsed.value.asObjOrNull() ?: return null
-        val kind = obj["kind"]?.asStringOrNull()?.trim()?.lowercase()
-            ?: obj["action"]?.asStringOrNull()?.trim()?.lowercase()
-            ?: return null
-        val kindKeyPresent = if (obj.containsKey("kind")) "kind" else "action"
-        fun checkAllowed(vararg fields: String): Boolean {
-            val allowed = fields.toSet() + kindKeyPresent
-            return obj.fields.keys.all { it in allowed }
-        }
-        fun parsePointStrict(v: JsonValue): com.aircue.android.safety.ActionPoint? {
-            val po = v.asObjOrNull() ?: return null
-            if (!po.fields.keys.all { it == "x" || it == "y" } || po.fields.size != 2) return null
-            val px = po["x"]?.asExactIntOrNull() ?: return null
-            val py = po["y"]?.asExactIntOrNull() ?: return null
-            return com.aircue.android.safety.ActionPoint(px, py)
-        }
+        return (result as? ValidationResult.Valid)?.action
+    }
 
-        val rawAction: Action = when (kind) {
-            "click", "tap", "left_click", "click_point" -> {
-                if (!checkAllowed("x", "y", "count", "button")) return null
-                Action.Click(
-                    x = obj["x"]?.asExactIntOrNull() ?: return null,
-                    y = obj["y"]?.asExactIntOrNull() ?: return null,
-                    count = obj["count"]?.let { it.asExactIntOrNull() ?: return null } ?: 1,
-                    button = obj["button"]?.let { it.asStringOrNull() ?: return null } ?: "left",
-                )
-            }
-            "long_press", "longpress" -> {
-                if (!checkAllowed("x", "y", "duration_ms")) return null
-                Action.LongPress(
-                    x = obj["x"]?.asExactIntOrNull() ?: return null,
-                    y = obj["y"]?.asExactIntOrNull() ?: return null,
-                    durationMs = obj["duration_ms"]?.let { it.asExactIntOrNull() ?: return null } ?: 600,
-                )
-            }
-            "move" -> {
-                if (!checkAllowed("x", "y", "relative", "dx", "dy", "speed")) return null
-                Action.Move(
-                    x = obj["x"]?.asExactIntOrNull() ?: return null,
-                    y = obj["y"]?.asExactIntOrNull() ?: return null,
-                    relative = obj["relative"]?.let { it.asBoolOrNull() ?: return null },
-                    dx = obj["dx"]?.let { it.asExactIntOrNull() ?: return null },
-                    dy = obj["dy"]?.let { it.asExactIntOrNull() ?: return null },
-                    speed = obj["speed"]?.let { it.asDoubleOrNull() ?: return null },
-                )
-            }
-            "drag" -> {
-                if (!checkAllowed("from", "to", "duration_ms")) return null
-                val f = parsePointStrict(obj["from"] ?: return null) ?: return null
-                val t = parsePointStrict(obj["to"] ?: return null) ?: return null
-                Action.Drag(
-                    from = f,
-                    to = t,
-                    durationMs = obj["duration_ms"]?.let { it.asExactIntOrNull() ?: return null } ?: 300,
-                )
-            }
-            "stroke", "polyline", "path", "drag_path" -> {
-                if (!checkAllowed("points", "duration_ms", "button", "smooth", "hold_end_ms")) return null
-                val arr = obj["points"]?.asArrOrNull() ?: return null
-                val pts = arr.items.map { parsePointStrict(it) ?: return null }
-                Action.Stroke(
-                    points = pts,
-                    durationMs = obj["duration_ms"]?.let { it.asExactIntOrNull() ?: return null } ?: 450,
-                    button = obj["button"]?.let { it.asStringOrNull() ?: return null } ?: "left",
-                    smooth = obj["smooth"]?.let { it.asBoolOrNull() ?: return null } ?: true,
-                    holdEndMs = obj["hold_end_ms"]?.let { it.asExactIntOrNull() ?: return null },
-                )
-            }
-            "scroll" -> {
-                if (!checkAllowed("x", "y", "dx", "dy")) return null
-                Action.Scroll(
-                    x = obj["x"]?.asExactIntOrNull() ?: return null,
-                    y = obj["y"]?.asExactIntOrNull() ?: return null,
-                    dx = obj["dx"]?.let { it.asExactIntOrNull() ?: return null } ?: 0,
-                    dy = obj["dy"]?.let { it.asExactIntOrNull() ?: return null } ?: 0,
-                )
-            }
-            "inspect" -> {
-                if (!checkAllowed("x", "y")) return null
-                Action.Inspect(
-                    x = obj["x"]?.asExactIntOrNull() ?: return null,
-                    y = obj["y"]?.asExactIntOrNull() ?: return null,
-                )
-            }
-            "annotate" -> {
-                if (!checkAllowed("x", "y", "w", "h", "shape", "label", "color")) return null
-                Action.Annotate(
-                    x = obj["x"]?.asExactIntOrNull() ?: return null,
-                    y = obj["y"]?.asExactIntOrNull() ?: return null,
-                    w = obj["w"]?.let { it.asExactIntOrNull() ?: return null } ?: 0,
-                    h = obj["h"]?.let { it.asExactIntOrNull() ?: return null } ?: 0,
-                    shape = obj["shape"]?.let { it.asStringOrNull() ?: return null } ?: "box",
-                    label = obj["label"]?.let { it.asStringOrNull() ?: return null }.orEmpty(),
-                    color = obj["color"]?.let { it.asStringOrNull() ?: return null },
-                )
-            }
-            else -> return (ActionValidator.validateJson(rawJson) as? ValidationResult.Valid)?.action
-        }
-        val normalized = CoordinateMapper.normalizeModelAction(rawAction, coordinateMode, geometry).getOrNull()
-            ?: return null
-        return (ActionValidator.validate(normalized) as? ValidationResult.Valid)?.action
+    /** Extracts only action kind and sorted field names (never values/text/secrets) for diagnostics. */
+    private fun extractSafeActionMeta(rawJson: String): Pair<String, String> {
+        val obj = (StrictJson.parse(rawJson, repairCommas = true) as? StrictJsonResult.Success)
+            ?.value?.asObjOrNull() ?: return "invalid_json" to ""
+        val kind = (obj["kind"]?.asStringOrNull() ?: obj["action"]?.asStringOrNull() ?: "missing")
+            .lowercase().take(32)
+        val keys = obj.fields.keys.sorted().joinToString(",").take(120)
+        return kind to keys
     }
 
     private fun mapLocalProposal(
