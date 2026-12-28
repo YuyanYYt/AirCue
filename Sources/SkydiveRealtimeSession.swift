@@ -1677,13 +1677,78 @@ final class SkydiveRealtimeCoordinator {
                 let frontPID = frontApp?.processIdentifier ?? 0
                 let frontBundle = frontApp?.bundleIdentifier ?? ""
                 let frontName = frontApp?.localizedName ?? frontBundle
-                let winBounds = DesktopCapture.window(for: frontPID)?.bounds ?? displayBounds
-                let ax = AXInspector().snapshot(pid: frontPID, bounds: winBounds)
+                let frontWin = DesktopCapture.window(for: frontPID)
+                let winBounds = frontWin?.bounds ?? displayBounds
+                let axInspector = AXInspector()
+                let ax = axInspector.snapshot(pid: frontPID, bounds: winBounds)
                 try Task.checkCancellation()
                 guard self.steeringRevision == revision else { return }
 
+                // Enforce TextInputGate on WebRTC performOnDisplay `.text`/`.search` paths (closes unguarded bypass)
+                var textGateUserConfirmed = false
+                if action.kind == .text || action.kind == .search {
+                    let textPayload = action.text ?? ""
+                    let gateDecision: TextInputGate.Decision
+                    if let syntheticPic = Self.lightweightGatePicture {
+                        let gateObs = Observation(
+                            pid: frontPID,
+                            bundle: frontBundle,
+                            name: frontName,
+                            windowID: frontWin?.id ?? 0,
+                            bounds: displayBounds,
+                            ax: ax,
+                            picture: syntheticPic,
+                            captured: Date(),
+                            isDesktop: true,
+                            windowBounds: winBounds
+                        )
+                        gateDecision = TextInputGate.evaluate(
+                            text: textPayload,
+                            in: gateObs,
+                            license: nil,
+                            strictMode: prefs.strict,
+                            focusProtectionClear: axInspector.focusProtection(pid: frontPID) == .clear
+                        )
+                    } else {
+                        gateDecision = .deny(.noVerifiedTextTarget)
+                    }
+                    if case .deny(let denyReason) = gateDecision {
+                        if denyReason == .secureInput || denyReason == .axUnavailable {
+                            self.onTrace?("输入拦截", "TextInputGate: \(denyReason.rawValue)", "hand.raised", start.ms)
+                            outputJSON = #"{"ok":false,"error":"Action blocked by TextInputGate: \#(Self.escapeJSON(denyReason.rawValue))"}"#
+                            break
+                        }
+                        self.onPhase?(.confirming)
+                        let card = ReviewCard(
+                            title: "确认输入文字",
+                            detail: "输入「\(textPayload)」",
+                            reason: "当前窗口未确认可编辑输入焦点（\(denyReason.rawValue)），需要人工确认后才可键入。",
+                            app: frontName,
+                            action: action,
+                            point: action.point,
+                            picture: nil,
+                            localOnly: false,
+                            risk: .high
+                        )
+                        let approved: Bool
+                        if let onApproval = self.onApproval {
+                            approved = await onApproval(card)
+                        } else {
+                            approved = false
+                        }
+                        try Task.checkCancellation()
+                        guard self.steeringRevision == revision else { return }
+                        if !approved {
+                            self.onTrace?("拦截未聚焦键入", denyReason.rawValue, "xmark.shield", start.ms)
+                            outputJSON = #"{"ok":false,"error":"当前未确认聚焦可编辑输入框（\#(Self.escapeJSON(denyReason.rawValue))），未执行键入。请先点击目标输入框获取焦点。"}"#
+                            break
+                        }
+                        textGateUserConfirmed = true
+                    }
+                }
+
                 let targetPt = action.point?.global(in: displayBounds)
-                let hitItem = targetPt.flatMap { AXInspector().hitTest(pid: frontPID, point: $0) }
+                let hitItem = targetPt.flatMap { axInspector.hitTest(pid: frontPID, point: $0) }
 
                 // Rust Core.review safety auto-review (Skydive computer.safety.started/finished)
                 self.onPhase?(.checking)
@@ -1703,7 +1768,7 @@ final class SkydiveRealtimeCoordinator {
                     outputJSON = #"{"ok":false,"error":"Action blocked by auto-review: \#(Self.escapeJSON(review.reason))"}"#
                     break
                 }
-                if review.decision == .confirm && (prefs.strict || (prefs.highRiskConfirm && review.effectiveRisk == .high)) {
+                if !textGateUserConfirmed && review.decision == .confirm && (prefs.strict || (prefs.highRiskConfirm && review.effectiveRisk == .high)) {
                     self.onPhase?(.confirming)
                     let card = ReviewCard(
                         title: action.desc,
@@ -1817,6 +1882,15 @@ final class SkydiveRealtimeCoordinator {
         }
         self.actionTask = nil
     }
+
+    private static let lightweightGatePicture: Picture? = {
+        guard let ctx = CGContext(
+            data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let cg = ctx.makeImage() else { return nil }
+        return try? Picture(cg)
+    }()
 
     private static func escapeJSON(_ s: String) -> String {
         var out = ""

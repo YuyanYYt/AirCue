@@ -500,6 +500,15 @@ final class ClickTiming {
     }
 }
 
+struct PartialTextInterruptedError: LocalizedError, Equatable, Sendable {
+    let dispatchedSegments: Int
+    let totalSegments: Int
+
+    var errorDescription: String? {
+        "输入途中被打断（已派发 \(dispatchedSegments)/\(totalSegments) 段），输入框可能已残留部分草稿。"
+    }
+}
+
 /// The only module allowed to emit events. Approval is handled by the
 /// coordinator before entry. No clipboard, shell commands or pasteboard access.
 struct InputExecutor {
@@ -1588,6 +1597,9 @@ struct InputExecutor {
 
         case .text:
             guard let text = a.text else { throw DiveError("没有要输入的文字。") }
+            guard !text.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }) else {
+                throw DiveError("输入文本包含非法换行控制字符，已阻止发送。")
+            }
             guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
                 throw DiveError("安全输入已开启，无法继续。")
             }
@@ -1596,12 +1608,23 @@ struct InputExecutor {
             let delay = desktopText.chunkDelay
             for (index, chars) in parts.enumerated() {
                 let pair = try keyPair(0, chars: chars)
-                try await LiveDispatchGate.beforeInput(frame, at:nil, since:inputGeneration)
-                try ready(frame, requiresTextFocus: true)
+                do {
+                    try await LiveDispatchGate.beforeInput(frame, at:nil, since:inputGeneration)
+                    try ready(frame, requiresTextFocus: true)
+                } catch {
+                    if index > 0 {
+                        throw PartialTextInterruptedError(dispatchedSegments: index, totalSegments: parts.count)
+                    }
+                    throw error
+                }
                 try post(pair.0, frame)
                 try post(pair.1, frame)
                 if index + 1 < parts.count, delay > .zero {
-                    try await Task.sleep(for: delay)
+                    do {
+                        try await Task.sleep(for: delay)
+                    } catch {
+                        throw PartialTextInterruptedError(dispatchedSegments: index + 1, totalSegments: parts.count)
+                    }
                 }
             }
             try await pacing.waitQuietPeriod(.keyboard)
@@ -1907,6 +1930,9 @@ struct InputExecutor {
 
         case .text, .search:
             guard let text = a.text, !text.isEmpty else { throw DiveError("没有要输入的文字。") }
+            guard !text.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }) else {
+                throw DiveError("输入文本包含非法换行控制字符，已阻止发送。")
+            }
             let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
             let parts = desktopText.segments(for: text)
             let delay = desktopText.chunkDelay

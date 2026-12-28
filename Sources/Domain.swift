@@ -641,7 +641,11 @@ struct Observation: Sendable {
         let unnumbered=AXContext(windowTitle:ax.windowTitle,windowFrame:ax.windowFrame,items:[],
             focusedRole:ax.focusedRole,secure:ax.secure,focusedFrame:ax.focusedFrame,
             scrollAreas:ax.scrollAreas,focusedIsEmpty:ax.focusedIsEmpty,
-            textRegions:ax.textRegions,readouts:ax.readouts)
+            focusedIsEditable:ax.focusedIsEditable,
+            textRegions:ax.textRegions,readouts:ax.readouts,
+            axReadable:ax.axReadable,axTraversalComplete:ax.axTraversalComplete,
+            axFocusQueryClean:ax.axFocusQueryClean,hasNonShellAXNode:ax.hasNonShellAXNode,
+            focusedEditableAncestor:ax.focusedEditableAncestor,windowControlCount:ax.windowControlCount)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
                     isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds)
@@ -737,7 +741,10 @@ struct Observation: Sendable {
         modelContext(coordinateSpace: .norm1000)
     }
 
-    func modelContext(coordinateSpace: ProviderCapabilities.CoordinateSpace) -> String {
+    func modelContext(
+        coordinateSpace: ProviderCapabilities.CoordinateSpace,
+        opaqueInputHint: String? = nil
+    ) -> String {
         let pw = picture.image.width
         let ph = picture.image.height
         let usePixels = coordinateSpace == .imagePixels && pw > 0 && ph > 0
@@ -764,6 +771,19 @@ struct Observation: Sendable {
             scopePrefix = isDesktop ? "全桌面画面（0..1000 对应整块显示器），当前前台应用 \(name)" : "应用 \(name)"
         }
         let focusDescription: String = {
+            let isOpaqueShellRole = ax.focusedRole.isEmpty ||
+                ["AXWindow", "AXGroup", "AXUnknown", "AXApplication"].contains(ax.focusedRole)
+            if isOpaqueShellRole {
+                let isCleanOpaqueCanvas = !ax.secure && !ax.focusedEditableAncestor &&
+                    ax.axReadable && ax.axTraversalComplete && ax.axFocusQueryClean &&
+                    contentControls == 0 && !ax.hasNonShellAXNode &&
+                    ax.scrollAreas.isEmpty && ax.textRegions.isEmpty && ax.readouts.isEmpty
+                if isCleanOpaqueCanvas {
+                    let cleanHint = opaqueInputHint.flatMap { $0.trimmed.isEmpty ? nil : $0 }
+                    return cleanHint ?? "无系统控件焦点信息（自绘窗口，本机无法读取内部焦点；若未聚焦请先 click 目标输入框一次）"
+                }
+                return ax.focusedRole
+            }
             guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(ax.focusedRole) else {
                 return ax.focusedRole
             }

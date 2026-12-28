@@ -46,6 +46,10 @@ struct ActionFeedback: Sendable {
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
     ]
 
+    private static let nonFieldContainerRoles: Set<String> = [
+        "AXWindow", "AXGroup", "AXUnknown", "AXApplication", "AXWebArea"
+    ]
+
     private static func isEditorEditingKey(_ action: Action, in frame: Observation) -> Bool {
         guard editableRoles.contains(frame.ax.focusedRole),
               action.kind == .key, let keys = action.keys else { return false }
@@ -55,6 +59,10 @@ struct ActionFeedback: Sendable {
 
     var changed: Bool { evidence != .unchanged && evidence != .background && evidence != .loading }
     var route: String { "feedback.\(evidence.rawValue).\(samples)" }
+
+    func upgradedToFocusReady() -> ActionFeedback {
+        ActionFeedback(frame: frame, evidence: .focusReady, samples: samples, change: change, kind: kind, editingKey: editingKey)
+    }
     var summary: String {
         switch evidence {
         case .window: return "前台应用或窗口已变化"
@@ -100,6 +108,7 @@ struct ActionFeedback: Sendable {
         practice: Bool,
         clickTiming: ClickTiming? = nil,
         hit: AXItem? = nil,
+        editorBand: CGRect? = nil,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
         observe: () async throws -> Observation
@@ -121,7 +130,7 @@ struct ActionFeedback: Sendable {
         // A slow navigation still gets the full original observation window.
         let releaseWait = clickTiming?.takeReleaseWaitMS(for: action) ?? 0
         var due = single ? 0 : max(0, first - releaseWait)
-        let region = Region(action, in: before)
+        let region = Region(action, in: before, editorBand: editorBand)
         let editingKey = isEditorEditingKey(action, in: before)
         var prior: Self?
         var samples = 0
@@ -171,8 +180,8 @@ struct ActionFeedback: Sendable {
         }
     }
 
-    static func compare(before: Observation, after: Observation, action: Action, practice: Bool = false) -> Self {
-        compare(before: before, after: after, kind: action.kind, editingKey: isEditorEditingKey(action, in: before), region: Region(action, in: before), samples: 1, practice: practice)
+    static func compare(before: Observation, after: Observation, action: Action, practice: Bool = false, editorBand: CGRect? = nil) -> Self {
+        compare(before: before, after: after, kind: action.kind, editingKey: isEditorEditingKey(action, in: before), region: Region(action, in: before, editorBand: editorBand), samples: 1, practice: practice)
     }
 
     private static func compare(before: Observation, after: Observation, kind: Kind, editingKey: Bool, region: Region, samples: Int, practice: Bool = false) -> Self {
@@ -586,7 +595,7 @@ struct ActionFeedback: Sendable {
         case workspace(CGRect)
         case screen
 
-        init(_ action: Action, in frame: Observation) {
+        init(_ action: Action, in frame: Observation, editorBand: CGRect? = nil) {
             if action.kind == .drag || action.kind == .stroke {
                 let anchors: [CGPoint]
                 if action.kind == .stroke {
@@ -616,7 +625,17 @@ struct ActionFeedback: Sendable {
                 self = .screen
                 return
             }
+            if action.kind == .text,
+               let band = editorBand {
+                let clipped = band.intersection(frame.bounds)
+                if !clipped.isNull && clipped.width >= 8 && clipped.height >= 8 {
+                    self = .area(clipped, .editor)
+                    return
+                }
+            }
             if (action.kind == .text || ActionFeedback.isEditorEditingKey(action, in: frame)),
+               !ActionFeedback.nonFieldContainerRoles.contains(frame.ax.focusedRole),
+               TextInputGate.isEditableFocus(in: frame, secureEventInput: false),
                let field = frame.ax.focusedFrame, field.intersects(frame.bounds) {
                 self = .area(field, .editor)
             } else if action.kind == .key && !ActionFeedback.editableRoles.contains(frame.ax.focusedRole) {

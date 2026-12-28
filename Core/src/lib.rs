@@ -692,6 +692,11 @@ fn is_terminal_bundle(bundle: &str) -> bool {
             "com.github.wez.wezterm",
             "net.kovidgoyal.kitty",
             "co.zeit.hyper",
+            "com.mitchellh.ghostty",
+            "org.alacritty",
+            "com.raphaelamorim.rio",
+            "org.tabby",
+            "org.xquartz.x11",
         ],
     )
 }
@@ -2123,6 +2128,10 @@ mod tests {
             r#"{"kind":"annotate","x":1001,"y":10}"#,
             r#"{"kind":"annotate","x":10,"y":10,"shape":"triangle"}"#,
             r#"{"kind":"annotate","x":10,"y":10,"label":"sk-proj-secret12345"}"#,
+            r#"{"kind":"click","x":50,"y":50,"editor_bounds":[10,20,300,400]}"#,
+            r#"{"kind":"wait","ms":500,"wait_mode":"condition"}"#,
+            r#"{"kind":"click","x":50,"y":50,"verified_recipient":"Alice"}"#,
+            r#"{"kind":"click","x":50,"y":50,"verified_draft":"hello"}"#,
         ] {
             assert!(!valid(s), "{s}")
         }
@@ -2213,6 +2222,25 @@ mod tests {
         term_ret_unverified.unverified_terminal = true;
         assert_eq!(review(&term_ret_unverified).0, Decision::Confirm);
         assert_eq!(review(&term_ret_unverified).2, RiskLevel::High);
+
+        for gpu_term in [
+            "com.mitchellh.ghostty",
+            "org.alacritty",
+            "com.raphaelamorim.rio",
+            "org.tabby",
+            "org.xquartz.x11",
+        ] {
+            let mut gpu_cmd = ctx(r#"{"kind":"text","text":"rm -rf /tmp/foo"}"#);
+            gpu_cmd._bundle = gpu_term.into();
+            assert_eq!(review(&gpu_cmd).0, Decision::Confirm, "gpu terminal dangerous text: {gpu_term}");
+            assert_eq!(review(&gpu_cmd).2, RiskLevel::High);
+
+            let mut gpu_ret = ctx(r#"{"kind":"key","keys":["RETURN"]}"#);
+            gpu_ret._bundle = gpu_term.into();
+            gpu_ret.unverified_terminal = true;
+            assert_eq!(review(&gpu_ret).0, Decision::Confirm, "gpu terminal unverified return: {gpu_term}");
+            assert_eq!(review(&gpu_ret).2, RiskLevel::High);
+        }
 
         let mut settings = ctx(r#"{"kind":"click","x":100,"y":100}"#);
         settings._bundle = "com.apple.systempreferences".into();

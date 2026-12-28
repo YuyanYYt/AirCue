@@ -103,9 +103,11 @@ import Carbon
                 default: return "focus_changed"
                 }
                 if action.kind == .text {
-                    let editableRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
-                    guard editableRoles.contains(frame.ax.focusedRole),
-                          frame.ax.focusedFrame != nil else { return "unknown_editor" }
+                    let gateAllowed = TextInputGate.evaluate(text: action.text ?? "", in: frame, license: nil).allowed
+                    let editableOrKeypad = (TextInputGate.isEditableFocus(in: frame) &&
+                        (frame.ax.focusedFrame != nil || frame.ax.focusedEditableAncestor)) ||
+                        TextInputGate.hasPositiveNumericKeypad(in: frame)
+                    guard gateAllowed && editableOrKeypad else { return "unknown_editor" }
                 }
             }
             let safeBounds = surface.bounds.insetBy(dx: -0.5, dy: -0.5)

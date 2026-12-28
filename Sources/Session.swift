@@ -4,6 +4,237 @@ import SwiftUI
 import AVFoundation
 import Speech
 
+struct R2DraftState: Equatable, Sendable {
+    let attempt: UUID
+    let pid: pid_t
+    let windowID: CGWindowID
+    let windowBounds: CGRect
+    let editorBand: CGRect
+    let draftDigest: Int
+    let headerFingerprint: HeaderVisualFingerprint?
+    let echoVerified: Bool
+    let stepTyped: Int
+    var observedPostDraftStep: Int?
+
+    func matchesSurface(
+        _ frame: Observation,
+        currentHeaderFingerprint: HeaderVisualFingerprint? = nil
+    ) -> Bool {
+        guard frame.pid == pid,
+              frame.windowID == windowID,
+              frame.effectiveWindowBounds.close(to: windowBounds, tolerance: 4) else {
+            return false
+        }
+        if let saved = headerFingerprint {
+            guard let current = currentHeaderFingerprint ?? VisualCaretDetector.headerFingerprint(for: frame),
+                  saved.matches(current) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    mutating func observePostDraftFrame(
+        _ frame: Observation,
+        currentStep: Int,
+        currentHeaderFingerprint: HeaderVisualFingerprint? = nil
+    ) -> Bool {
+        guard echoVerified,
+              currentStep > stepTyped,
+              matchesSurface(frame, currentHeaderFingerprint: currentHeaderFingerprint) else {
+            return false
+        }
+        if observedPostDraftStep == nil {
+            observedPostDraftStep = currentStep
+        }
+        return true
+    }
+
+    var blocksSend: Bool {
+        !echoVerified || observedPostDraftStep == nil
+    }
+}
+
+struct ConservativeR2SendPoint: Equatable, Sendable {
+    let pid: pid_t
+    let windowID: CGWindowID
+    let headerFingerprint: HeaderVisualFingerprint?
+    let point: CGPoint
+
+    func matches(
+        frame: Observation,
+        currentHeaderFingerprint: HeaderVisualFingerprint? = nil
+    ) -> Bool {
+        guard frame.pid == pid, frame.windowID == windowID else {
+            return false
+        }
+        if let saved = headerFingerprint {
+            guard let current = currentHeaderFingerprint ?? VisualCaretDetector.headerFingerprint(for: frame),
+                  saved.matches(current) else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+struct SendAttemptLedger: Equatable, Sendable {
+    struct Record: Equatable, Sendable {
+        let scopeKey: String
+        let sentAt: Date
+        let logicalTaskID: UUID
+    }
+
+    static let ttlSeconds: TimeInterval = 90
+    private(set) var records: [Record] = []
+
+    static func scopeKey(pid: pid_t, windowTitle: String, text: String) -> String {
+        "\(pid)|\(windowTitle)|\(text)"
+    }
+
+    mutating func prune(now: Date = Date()) {
+        records.removeAll { now.timeIntervalSince($0.sentAt) > Self.ttlSeconds }
+    }
+
+    mutating func hasDuplicateSend(
+        scopeKey: String,
+        logicalTaskID: UUID,
+        now: Date = Date()
+    ) -> Bool {
+        prune(now: now)
+        guard !scopeKey.isEmpty else { return false }
+        return records.contains { $0.scopeKey == scopeKey && $0.logicalTaskID == logicalTaskID }
+    }
+
+    mutating func recordSend(
+        scopeKey: String,
+        logicalTaskID: UUID,
+        now: Date = Date()
+    ) {
+        prune(now: now)
+        guard !scopeKey.isEmpty else { return }
+        records.append(Record(scopeKey: scopeKey, sentAt: now, logicalTaskID: logicalTaskID))
+        if records.count > 32 {
+            records.removeFirst(records.count - 32)
+        }
+    }
+
+    mutating func reset() {
+        records.removeAll()
+    }
+}
+
+struct OpaqueTaskContext: Equatable, Sendable {
+    static let maxAgeSeconds: TimeInterval = 180
+
+    let pid: pid_t
+    let windowID: CGWindowID
+    let windowBounds: CGRect
+    let headerFingerprint: HeaderVisualFingerprint?
+    let editorBand: CGRect
+    let recipientCue: String
+    let pendingDraft: String
+    let executedSummary: String
+    let savedAt: Date
+    let logicalSendTaskID: UUID
+
+    static let recipientSwapMarkers: [String] = [
+        "换成", "改成", "换个", "改给", "发给别人", "不是这个", "不对", "算了", "取消", "别发", "不要发"
+    ]
+
+    static let interactiveHIDEventTypes: [CGEventType] = [
+        .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel
+    ]
+
+    static func shouldDiscard(
+        for utterance: String,
+        previousGoal: String = "",
+        target: AppTarget? = nil,
+        apps: [AppTarget] = []
+    ) -> Bool {
+        let trimmed = utterance.trimmed
+        guard !trimmed.isEmpty else { return false }
+        if SpeechBargeIn.isStop(trimmed, partial: false) { return true }
+        if recipientSwapMarkers.contains(where: { trimmed.contains($0) }) { return true }
+        if SpokenEdit.begins(trimmed) || SpokenEdit.parse(trimmed) != nil { return true }
+        if !previousGoal.trimmed.isEmpty,
+           SpeechRevision.parse(trimmed, previous: previousGoal, target: target, apps: apps) != nil {
+            return true
+        }
+        return false
+    }
+
+    static func userInteractedViaHardwareHID(
+        since savedAt: Date,
+        now: Date = Date(),
+        secondsSinceEvent: (CGEventType) -> Double = { type in
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type)
+        }
+    ) -> Bool {
+        let elapsed = max(0, now.timeIntervalSince(savedAt))
+        guard elapsed > 0 else { return false }
+        for eventType in interactiveHIDEventTypes {
+            let secs = secondsSinceEvent(eventType)
+            if secs.isFinite && secs >= 0 && secs < elapsed {
+                return true
+            }
+        }
+        return false
+    }
+
+    func matches(
+        frame: Observation,
+        now: Date = Date(),
+        currentHeaderFingerprint: HeaderVisualFingerprint? = nil,
+        requireHIDIdle: Bool = true,
+        secondsSinceEvent: ((CGEventType) -> Double)? = nil
+    ) -> Bool {
+        guard now.timeIntervalSince(savedAt) <= Self.maxAgeSeconds else { return false }
+        guard frame.pid == pid,
+              frame.windowID == windowID,
+              frame.effectiveWindowBounds.close(to: windowBounds, tolerance: 4) else {
+            return false
+        }
+        if let saved = headerFingerprint {
+            guard let current = currentHeaderFingerprint ?? VisualCaretDetector.headerFingerprint(for: frame),
+                  saved.matches(current) else {
+                return false
+            }
+        }
+        if requireHIDIdle {
+            let interacted = secondsSinceEvent.map {
+                Self.userInteractedViaHardwareHID(since: savedAt, now: now, secondsSinceEvent: $0)
+            } ?? Self.userInteractedViaHardwareHID(since: savedAt, now: now)
+            if interacted {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func isSameTargetContinuation(_ utterance: String) -> Bool {
+        let trimmed = utterance.trimmed
+        guard !trimmed.isEmpty, !shouldDiscard(for: trimmed) else { return false }
+        let cues = [
+            "直接发", "直接输", "已经点", "点好了", "焦点好了", "可以发了", "可以输了",
+            "继续发", "继续输", "发吧", "发出去", "发送吧", "帮我发", "你发吧", "现在发",
+            "already clicked", "go ahead", "just send", "send it", "type it"
+        ]
+        let lower = trimmed.lowercased()
+        return cues.contains(where: { lower.contains($0) }) || SpeechSteering.continuation(trimmed)
+    }
+
+    static func isMessagingInputGoal(goal: String, metadataTarget: String? = nil) -> Bool {
+        let target = (metadataTarget ?? "").trimmed.lowercased()
+        if ["搜索", "查找", "search", "find"].contains(where: { target.contains($0) }) {
+            return false
+        }
+        let g = goal.trimmed.lowercased()
+        let msgCues = ["发消息", "发给", "发送给", "私信", "回复", "发一条", "发个消息", "聊天", "send message", "reply to", "message "]
+        return msgCues.contains(where: { g.contains($0) })
+    }
+}
+
 enum Page: String, Identifiable, CaseIterable {
     case home, practice, history, access, settings
     var id: String { rawValue }
@@ -175,6 +406,14 @@ final class Session: ObservableObject {
     private var lastVoiceInteractionAt: Date = .distantPast
     private var runStartedInHotContext = false
     private var activeBatch: ActionBatch?
+    private var hydratedAXWindows = Set<String>()
+    private var electronHydratingWindows = Set<String>()
+    private var sendAttemptLedger = SendAttemptLedger()
+    private var lastOpaqueContext: OpaqueTaskContext?
+    private var activeLogicalSendTaskID = UUID()
+    private var lastConservativeR2SendPoint: ConservativeR2SendPoint?
+    private var preserveLogicalSendTaskOnNextRun = false
+    private var runInheritedSteerContext = false
     private var liveQueue = LiveTaskQueue()
     private var liveJob: LiveRequest?
     private var liveState = LiveTaskState()
@@ -400,6 +639,162 @@ final class Session: ObservableObject {
     private func clearRecentScrollMemory() {
         recentScrollMemory.clear()
         recentScrollTarget = nil
+    }
+
+    private func axWindowKey(pid: pid_t, windowID: CGWindowID) -> String {
+        "\(pid)|\(windowID)"
+    }
+
+    private func isElectronHydrating(_ frame: Observation) -> Bool {
+        guard frame.pid > 0, frame.windowID != 0 else { return false }
+        return electronHydratingWindows.contains(axWindowKey(pid: frame.pid, windowID: frame.windowID))
+    }
+
+    /// Hydrates lazy Electron/Chromium accessibility trees once per `(pid, windowID)` when a window
+    /// exposes zero content controls and no non-shell AX nodes, preventing unhydrated Electron apps
+    /// from being misclassified as R2 zero-AX surfaces.
+    private func hydrateElectronAXIfNeeded(_ frame: inout Observation, pid: pid_t, id: UUID) async throws {
+        guard !practiceMode, frame.pid > 0, frame.windowID != 0,
+              frame.contentControls == 0, !frame.ax.hasNonShellAXNode,
+              frame.ax.axReadable else { return }
+        let key = axWindowKey(pid: frame.pid, windowID: frame.windowID)
+        guard !hydratedAXWindows.contains(key), !electronHydratingWindows.contains(key) else { return }
+        if hydratedAXWindows.count > 128 { hydratedAXWindows.removeAll() }
+        electronHydratingWindows.insert(key)
+        defer {
+            electronHydratingWindows.remove(key)
+            hydratedAXWindows.insert(key)
+        }
+        let enabled = await desktop.inspector.requestControlTree(pid: frame.pid)
+        try guardCurrent(id)
+        if enabled {
+            measure("ax.hydrate", .init(), "请求惰性窗口启用 AXManualAccessibility（一次性水合）", frame: frame, route: "AXManualAccessibility")
+            try await Task.sleep(for: .milliseconds(200))
+            try guardCurrent(id)
+            frame = try await observe(pid > 0 ? pid : frame.pid, id: id)
+            try guardCurrent(id)
+        }
+    }
+
+    private func resetLogicalSendTaskContext() {
+        lastOpaqueContext = nil
+        activeLogicalSendTaskID = UUID()
+        lastConservativeR2SendPoint = nil
+        preserveLogicalSendTaskOnNextRun = false
+        runInheritedSteerContext = false
+    }
+
+    static func resolvedModelEditorBounds(from meta: PlannerTurnMetadata, in frame: Observation) -> CGRect? {
+        guard let norm = meta.editorBoundsNorm,
+              !norm.isNull, !norm.isEmpty,
+              frame.bounds.width > 0, frame.bounds.height > 0 else { return nil }
+        let windowBounds = frame.effectiveWindowBounds
+        guard !windowBounds.isNull, !windowBounds.isEmpty,
+              windowBounds.width > 0, windowBounds.height > 0 else { return nil }
+        let global = CGRect(
+            x: frame.bounds.minX + norm.minX * frame.bounds.width,
+            y: frame.bounds.minY + norm.minY * frame.bounds.height,
+            width: norm.width * frame.bounds.width,
+            height: norm.height * frame.bounds.height
+        )
+        let clamped = global.intersection(windowBounds)
+        guard !clamped.isNull, !clamped.isEmpty,
+              clamped.width >= 24, clamped.height >= 14,
+              clamped.width <= 760, clamped.height <= 280 else {
+            return nil
+        }
+        let windowArea = windowBounds.width * windowBounds.height
+        let rectArea = clamped.width * clamped.height
+        guard rectArea < 0.50 * windowArea else { return nil }
+        return clamped
+    }
+
+    static func boundedComposeFallbackBand(in windowBounds: CGRect) -> CGRect {
+        guard !windowBounds.isNull, !windowBounds.isEmpty,
+              windowBounds.width > 0, windowBounds.height > 0 else {
+            return .null
+        }
+        let w: CGFloat
+        let x: CGFloat
+        if windowBounds.width >= 520 {
+            w = min(720, windowBounds.width * 0.70)
+            x = windowBounds.minX + windowBounds.width * 0.30
+        } else {
+            w = min(720, windowBounds.width)
+            x = windowBounds.minX
+        }
+        let h = min(240, windowBounds.height * 0.26)
+        let y = windowBounds.maxY - h
+        return CGRect(x: x, y: y, width: w, height: h).intersection(windowBounds)
+    }
+
+    private static let nonSendUIIndicators: [String] = [
+        "contact", "sidebar", "search", "close", "cancel", "emoji", "sticker",
+        "attach", "file", "screenshot", "voice", "call", "history",
+        "关闭", "取消", "搜索", "表情", "文件", "截图", "语音", "电话",
+        "联系人", "聊天记录", "切换", "选择好友", "好友"
+    ]
+
+    static func isPlausibleR2SendClick(
+        point: CGPoint,
+        editorBand: CGRect,
+        windowBounds: CGRect,
+        target: String?,
+        ocrLabel: String?,
+        thought: String?
+    ) -> Bool {
+        guard !editorBand.isNull, !editorBand.isEmpty,
+              !windowBounds.isNull, !windowBounds.isEmpty else {
+            return false
+        }
+        guard !editorBand.contains(point) else { return false }
+        guard point.x >= editorBand.minX else { return false }
+        guard point.y >= editorBand.minY - 24 else { return false }
+        guard point.y <= min(windowBounds.maxY, editorBand.maxY + 120),
+              point.x <= min(windowBounds.maxX, editorBand.maxX + 140) else {
+            return false
+        }
+        let descriptors = [target, ocrLabel, thought]
+            .compactMap { $0?.trimmed.lowercased() }
+            .filter { !$0.isEmpty }
+        for text in descriptors {
+            if nonSendUIIndicators.contains(where: { text.contains($0) }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func windowScopedChange(before: Observation, after: Observation) -> Double {
+        guard !before.limitedSharing, !after.limitedSharing else { return 1.0 }
+        let winBefore = before.effectiveWindowBounds.intersection(before.bounds)
+        let winAfter = after.effectiveWindowBounds.intersection(after.bounds)
+        guard !winBefore.isNull, !winBefore.isEmpty,
+              !winAfter.isNull, !winAfter.isEmpty,
+              before.bounds.width > 0, before.bounds.height > 0,
+              after.bounds.width > 0, after.bounds.height > 0 else {
+            return 1.0
+        }
+        func windowGrid(_ obs: Observation, scope: CGRect) -> [UInt8]? {
+            let image = obs.picture.image
+            let sx = CGFloat(image.width) / obs.bounds.width
+            let sy = CGFloat(image.height) / obs.bounds.height
+            let imageRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let cropRect = CGRect(
+                x: (scope.minX - obs.bounds.minX) * sx,
+                y: (scope.minY - obs.bounds.minY) * sy,
+                width: scope.width * sx,
+                height: scope.height * sy
+            ).integral.intersection(imageRect)
+            guard cropRect.width >= 8, cropRect.height >= 8,
+                  let cropped = image.cropping(to: cropRect) else { return nil }
+            return try? Picture.luma(cropped, width: 160, height: 120)
+        }
+        guard let gA = windowGrid(before, scope: winBefore),
+              let gB = windowGrid(after, scope: winAfter) else {
+            return 1.0
+        }
+        return Core.change(gA, gB)
     }
 
     private func rememberRecentScroll(_ request: ScrollRequest, in frame: Observation) {
@@ -948,6 +1343,10 @@ final class Session: ObservableObject {
         shellController.cancelAll()
         activeBatch?.invalidate()
         activeBatch = nil
+        hydratedAXWindows.removeAll()
+        electronHydratingWindows.removeAll()
+        sendAttemptLedger.reset()
+        resetLogicalSendTaskContext()
         if !busy { liveState = LiveTaskState() }
         showBanner("已清空本次对话记忆")
     }
@@ -1008,6 +1407,15 @@ final class Session: ObservableObject {
         guard listening, webrtc.route?.live == true else { return }
         liveState.expireIfIdle()
         var request = liveState.continuing(incoming)
+        let shouldDiscardOpaque = OpaqueTaskContext.shouldDiscard(
+            for: request.utterance,
+            previousGoal: activeGoal,
+            target: currentTarget,
+            apps: apps
+        )
+        if shouldDiscardOpaque {
+            resetLogicalSendTaskContext()
+        }
         if request.decision.kind != .ignore {
             lastUserUtterance = request.utterance
         } else {
@@ -1184,6 +1592,7 @@ final class Session: ObservableObject {
         case .cancel:
             cancelEarlyLaunch()
             lastSpeechOnset = nil
+            resetLogicalSendTaskContext()
             liveState.cancel()
             liveDispatchGate?.cancel()
             interruptSpeech(replacing: false)
@@ -1267,6 +1676,8 @@ final class Session: ObservableObject {
             } else if replaces && hasActiveWork {
                 liveDispatchGate?.cancel()
                 interruptSpeech(replacing: true)
+            } else if replaces && !shouldDiscardOpaque {
+                preserveLogicalSendTaskOnNextRun = true
             } else if request.decision.kind == .delegate {
                 purgeQueuedLiveClicks()
             }
@@ -1961,6 +2372,17 @@ final class Session: ObservableObject {
         let keepWebRTC = listening && prefs.usesWebRTCVoiceSession && webrtc.isConnected
         let guideCmd=handleGuideCommandIfNeeded(trimmed)
         if guideCmd.handled { return }
+        let discardOpaque = OpaqueTaskContext.shouldDiscard(
+            for: trimmed,
+            previousGoal: activeGoal,
+            target: currentTarget,
+            apps: apps
+        )
+        if discardOpaque {
+            resetLogicalSendTaskContext()
+        } else if busy || pending != nil {
+            preserveLogicalSendTaskOnNextRun = true
+        }
         if keepWebRTC, webrtc.route?.live == true {
             webrtc.supersedeLiveTurn()
             cancelQueuedLive()
@@ -2369,6 +2791,9 @@ final class Session: ObservableObject {
         if !replacing {
             speechCommands=SpeechCommands()
             spokenSearch=nil
+            resetLogicalSendTaskContext()
+        } else {
+            preserveLogicalSendTaskOnNextRun = true
         }
         steering.interrupt()
         if busy || pending != nil {
@@ -2594,6 +3019,9 @@ final class Session: ObservableObject {
         runStartedInHotContext = hotContext
         lastVoiceInteractionAt = Date()
         var input=text
+        if OpaqueTaskContext.shouldDiscard(for: input, previousGoal: activeGoal, target: currentTarget, apps: apps) {
+            resetLogicalSendTaskContext()
+        }
         let literal=speechCommands.protectsDictation
         if !literal,let stop=SpeechBargeIn.splitStop(text) {
             if voiceWork || speechCommands.pending != nil {interruptSpeech(replacing:false)}
@@ -2944,6 +3372,21 @@ final class Session: ObservableObject {
     }
     private func begin(goal:String,target:AppTarget?,simulation:Bool) {
         guard !busy else {return}
+        let authSourceForTask = (liveJob?.decision.kind == .resume ? liveJob?.resumeFrom?.original : nil) ?? liveOriginalUtterance ?? goal
+        let discardOpaqueForRun = simulation || OpaqueTaskContext.shouldDiscard(
+            for: authSourceForTask,
+            previousGoal: lastOpaqueContext?.executedSummary ?? activeGoal,
+            target: target ?? currentTarget,
+            apps: apps
+        )
+        let steeredContinuation = !discardOpaqueForRun && preserveLogicalSendTaskOnNextRun
+        let sameTargetContinuation = !discardOpaqueForRun && lastOpaqueContext != nil && OpaqueTaskContext.isSameTargetContinuation(authSourceForTask)
+        preserveLogicalSendTaskOnNextRun = false
+        if discardOpaqueForRun || (!steeredContinuation && !sameTargetContinuation) {
+            resetLogicalSendTaskContext()
+        } else {
+            runInheritedSteerContext = steeredContinuation
+        }
         let id=UUID()
         attempt=id
         currentVoice=fromSpeech ? voiceSession.uuidString:nil
@@ -3075,6 +3518,10 @@ final class Session: ObservableObject {
         parkedArbitrationTask=nil
         activeBatch?.invalidate()
         activeBatch=nil
+        hydratedAXWindows.removeAll()
+        electronHydratingWindows.removeAll()
+        sendAttemptLedger.reset()
+        resetLogicalSendTaskContext()
         plannerInFlight=false
         softFreeze.resetSession()
         liveDispatchGate?.cancel()
@@ -4447,7 +4894,11 @@ extension Session {
             history.append("另有独立任务排队。核实本次要求全部满足后立即结束，不要等待无关内容。打开页面或提交搜索只代表一步，不能跳过本次尚未满足的要求。")
         }
         var latestInput=""
-        var latestSubmission:String?
+        var r2DraftState: R2DraftState? = nil
+        var partialDraftIntervened = false
+        var consecutiveR2ZeroEvidenceClicks = 0
+        var lastClickedOpaqueROI: (pid: pid_t, windowID: CGWindowID, windowBounds: CGRect, clickPoint: CGPoint, roiGlobal: CGRect, editorBand: CGRect?)? = nil
+        var latestRecipientCue = ""
         var attemptedSearches=Set<String>()
         var pendingQuery:SearchCommand?
         var lastFieldPoint:CGPoint?
@@ -4579,6 +5030,85 @@ extension Session {
         }
         frame=try await observe(pid,id:id)
         if !practiceMode,pid==0,frame.pid>0 {pid=frame.pid}
+        if !practiceMode {
+            try await hydrateElectronAXIfNeeded(&frame, pid: pid, id: id)
+            if pid == 0, frame.pid > 0 { pid = frame.pid }
+        }
+        let inheritedSteer = runInheritedSteerContext
+        runInheritedSteerContext = false
+        if !practiceMode, let inherited = lastOpaqueContext {
+            let sameTargetContinuation = OpaqueTaskContext.isSameTargetContinuation(authorizationSource)
+            let canContinueOpaque = inheritedSteer || sameTargetContinuation
+            if OpaqueTaskContext.shouldDiscard(
+                for: authorizationSource,
+                previousGoal: inherited.executedSummary,
+                target: currentTarget,
+                apps: apps
+            ) || !canContinueOpaque || !inherited.matches(frame: frame, requireHIDIdle: false) {
+                lastOpaqueContext = nil
+                if !inheritedSteer {
+                    activeLogicalSendTaskID = UUID()
+                    lastConservativeR2SendPoint = nil
+                }
+            } else {
+                activeLogicalSendTaskID = inherited.logicalSendTaskID
+                let hidTouched = OpaqueTaskContext.userInteractedViaHardwareHID(since: inherited.savedAt)
+                if latestInput.isEmpty && !inherited.pendingDraft.isEmpty {
+                    latestInput = inherited.pendingDraft
+                }
+                if latestRecipientCue.isEmpty && !inherited.recipientCue.isEmpty {
+                    latestRecipientCue = inherited.recipientCue
+                }
+                var inheritParts = [String]()
+                if !inherited.recipientCue.isEmpty { inheritParts.append("原目标对象：\(inherited.recipientCue)") }
+                if !inherited.pendingDraft.isEmpty { inheritParts.append("原待发送内容：\(inherited.pendingDraft)") }
+                if !inherited.executedSummary.isEmpty { inheritParts.append("上轮背景：\(inherited.executedSummary)") }
+                if hidTouched {
+                    inheritParts.append("期间用户在本机操作过键盘/鼠标，本机将在键入前重新探测局部光标，不盲目复用旧焦点许可")
+                }
+                if !inheritParts.isEmpty {
+                    history.append("【跨轮延续上下文】" + inheritParts.joined(separator: "；"))
+                }
+                measure("opaque.context.inherited", .init(), "延续同窗口同对象自绘上下文（需重新验证光标）", frame: frame,
+                        details: ["hid_touched": String(hidTouched), "steered": String(inheritedSteer)])
+            }
+        }
+        func saveIncrementalOpaqueContext(frame currentFrame: Observation, editorBand: CGRect) {
+            guard !practiceMode,
+                  !editorBand.isNull, !editorBand.isEmpty,
+                  !OpaqueTaskContext.shouldDiscard(for: authorizationSource, previousGoal: activeGoal, target: currentTarget, apps: apps),
+                  TextInputGate.classify(currentFrame, electronHydrating: isElectronHydrating(currentFrame)) == .r2VerifiedOpaqueZeroAX else {
+                return
+            }
+            let recipient = latestRecipientCue.trimmed.isEmpty
+                ? (lastOpaqueContext?.recipientCue ?? "")
+                : latestRecipientCue.trimmed
+            let draft = latestInput.trimmed.isEmpty
+                ? (lastOpaqueContext?.pendingDraft ?? "")
+                : latestInput.trimmed
+            lastOpaqueContext = OpaqueTaskContext(
+                pid: currentFrame.pid,
+                windowID: currentFrame.windowID,
+                windowBounds: currentFrame.effectiveWindowBounds,
+                headerFingerprint: VisualCaretDetector.headerFingerprint(for: currentFrame),
+                editorBand: editorBand,
+                recipientCue: recipient,
+                pendingDraft: draft,
+                executedSummary: String(authorizationSource.redacted.compact.prefix(160)),
+                savedAt: Date(),
+                logicalSendTaskID: activeLogicalSendTaskID
+            )
+        }
+        defer {
+            if !practiceMode, !Task.isCancelled, id == attempt {
+                let savedBand = r2DraftState?.editorBand
+                    ?? lastClickedOpaqueROI?.editorBand
+                    ?? lastOpaqueContext?.editorBand
+                if let savedBand, !savedBand.isNull, !savedBand.isEmpty {
+                    saveIncrementalOpaqueContext(frame: frame, editorBand: savedBand)
+                }
+            }
+        }
         if !practiceMode {
             updateDynamicScreenHotwords(from: frame)
             if !isDualBrainStage && liveJob?.resumeFrom == nil {
@@ -4844,7 +5374,6 @@ extension Session {
         var shellRoundsInTask = 0
         var lastDriftNeedsRefocus = false
         var driftExemptions = 0
-        var lastFocusedFrameForSubmit: CGRect? = frame.ax.focusedFrame
 
         let shadowDirectorPrefs: Preferences? = (!practiceMode && !ephemeral && !strictForRun && !guide &&
             linkArea == nil && prefs.dualBrainEnabled && client is ModelClient)
@@ -5409,6 +5938,15 @@ extension Session {
                 }
             }
             step+=1
+            if !practiceMode {
+                if let draft = r2DraftState, !draft.matchesSurface(frame) {
+                    r2DraftState = nil
+                    measure("opaque.draft.invalidated", .init(), "检测到窗口或顶部收件人变化，已清除 R2 草稿状态", frame: frame)
+                }
+                if let ctx = lastOpaqueContext, !ctx.matches(frame: frame, requireHIDIdle: false) {
+                    lastOpaqueContext = nil
+                }
+            }
             let turnGeneration = LiveDispatchGate.current?.generation
             let stepKey=fence.observe(attempt:id,step:step,observedAt:frame.captured)
             phase = .thinking
@@ -5513,6 +6051,7 @@ extension Session {
                 var target: String?
                 var siteStatus: String?
                 var text = ""
+                var metadata: PlannerTurnMetadata = PlannerTurnMetadata()
             }
             let stepThoughtBox = StepThoughtBox()
             var alignment: ClickAlignment?
@@ -5546,6 +6085,7 @@ extension Session {
                 }
                 stepThoughtBox.target = nil
                 stepThoughtBox.siteStatus = nil
+                stepThoughtBox.metadata = PlannerTurnMetadata()
                 if !practiceMode, !guide, !strictForRun, confirmBeforeFollowUp == nil,
                    linkArea == nil, site == nil, confirmBeforeFollowUp == nil, !prov.preferences.apiProtocol.isRealtimeProtocol {
                     alignment = ClickAlignment(frame: frame)
@@ -5657,6 +6197,28 @@ extension Session {
                 let allowMicroBatch = !practiceMode && !guide && !strictForRun &&
                     activeSiteReview == nil && confirmBeforeFollowUp == nil &&
                     !realtime && prov.preferences.effectiveToolCalls && prov.preferences.effectiveThinking == .off
+                let opaqueInputHintForTurn: String? = {
+                    guard !practiceMode,
+                          TextInputGate.classify(planningFrame, electronHydrating: isElectronHydrating(planningFrame)) == .r2VerifiedOpaqueZeroAX else {
+                        return nil
+                    }
+                    if let lic = textInputLicense, lic.isOpaqueR2, lic.matches(planningFrame) {
+                        return "自绘窗口：本机已在目标区检测到输入光标/编辑态就绪（一次性许可），下一步请直接调用 text 输入文字，严禁再次盲点输入框。"
+                    }
+                    if let draft = r2DraftState, draft.matchesSurface(planningFrame) {
+                        if !draft.echoVerified {
+                            return "自绘窗口：上次键入未在编辑区检测到文字回显，已锁定禁止发送；请先核对焦点并重新点击输入框确认输入成功后再发送。"
+                        }
+                        return "自绘窗口：输入框文字回显已确认，请对照当前画面核实顶部收件人与草稿内容一致后再执行发送。"
+                    }
+                    if partialDraftIntervened {
+                        return "自绘窗口：上次输入途中被打断，输入框可能已残留部分草稿，请先观察输入框现有文字，严禁盲目重输全文。"
+                    }
+                    return nil
+                }()
+                if !practiceMode, let draft = r2DraftState, draft.echoVerified, draft.observedPostDraftStep == nil, draft.matchesSurface(planningFrame) {
+                    context.append("【R2 发送前核对】请结合当前最新画面核实两项：1) 顶部收件人/聊天对象是否与用户要求完全一致；2) 输入框内文字草稿是否与用户授权内容一致。确认无误后再执行发送操作；若有偏差请立即修正或 ask。")
+                }
                 let planRes = try await client.planStreamingWithReply(
                     provider: stepProvider,
                     goal: planningGoal,
@@ -5669,6 +6231,7 @@ extension Session {
                     ephemeral: false,
                     allowMicroBatch: allowMicroBatch,
                     maxOutputTokensOverride: maxOutputTokensOverride,
+                    opaqueInputHint: opaqueInputHintForTurn,
                     history: context,
                     apps: practiceMode ? ["练习会话"] : offeredApps.plannerLines
                 ) { [weak self] event in
@@ -5694,6 +6257,18 @@ extension Session {
                             stepThoughtBox.text = thought
                             self.lastThought = thought
                             self.log("思考核验", detail: thought, icon: "brain")
+                        }
+                    case .turnMetadata(let meta):
+                        stepThoughtBox.metadata = meta
+                        if stepThoughtBox.target == nil, let t = meta.target, !t.isEmpty {
+                            stepThoughtBox.target = t
+                        }
+                        if let intent = meta.intent, !intent.isEmpty {
+                            self.capsuleIntentTag = intent
+                        }
+                        if stepThoughtBox.text.isEmpty, let thought = meta.thought, !thought.isEmpty {
+                            stepThoughtBox.text = thought
+                            self.lastThought = thought
                         }
                     case .earlyClickPreview(let ex, let ey):
                         // Purely visual read-only virtual pointer preview (never dispatches OS events).
@@ -5754,7 +6329,16 @@ extension Session {
                 }
                 if let decision = CompletionTracker.requiredDecision(in: actions) { return decision }
                 if actions.count > 1 {
-                    if !practiceMode, !guide, !strictForRun {
+                    let isOpaqueR2Plan = !practiceMode && TextInputGate.classify(
+                        frame,
+                        focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                        electronHydrating: isElectronHydrating(frame)
+                    ) == .r2VerifiedOpaqueZeroAX
+                    if isOpaqueR2Plan {
+                        activeBatch?.invalidate()
+                        activeBatch = nil
+                        pendingStepActions.removeAll()
+                    } else if !practiceMode, !guide, !strictForRun {
                         activeBatch = ActionBatch(actions: actions, in: frame, gateGeneration: LiveDispatchGate.current?.generation)
                         pendingStepActions.removeAll()
                     } else {
@@ -5843,12 +6427,21 @@ extension Session {
                 }
                 throw DiveError("未读取到模型配置。")
             }
+            if !practiceMode, !pendingStepActions.isEmpty,
+               TextInputGate.classify(
+                   frame,
+                   focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                   electronHydrating: isElectronHydrating(frame)
+               ) == .r2VerifiedOpaqueZeroAX {
+                pendingStepActions.removeAll()
+            }
             var dispatchedFromBatch = false
+            var plannedFreshlyByVLM = false
             do {
                 if let liveTap {
                     a = liveTap
                     stepThoughtBox.target = proposal?.request.decision.text
-                } else if let nextBatched = activeBatch?.next(in: frame, currentGateGeneration: LiveDispatchGate.current?.generation) {
+                } else if let nextBatched = activeBatch?.next(in: frame, currentGateGeneration: LiveDispatchGate.current?.generation, license: textInputLicense) {
                     a = nextBatched
                     dispatchedFromBatch = true
                 } else if !pendingStepActions.isEmpty {
@@ -5864,6 +6457,7 @@ extension Session {
                     a=Action(kind:.clickElement,id:row.id)
                 } else if let planned = try await planWithRecovery() {
                     a = planned
+                    plannedFreshlyByVLM = true
                 } else {
                     measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
                     history.append("已在画面绘制标注。若已完成演示请返回 done。")
@@ -5889,6 +6483,15 @@ extension Session {
                 try guardCurrent(id)
                 measure("model.expired", modelStart, "插话后重新核对当前画面，未派发旧提议", frame: frame)
                 continue
+            }
+            if !practiceMode, plannedFreshlyByVLM, var draft = r2DraftState, draft.echoVerified, draft.observedPostDraftStep == nil {
+                if draft.observePostDraftFrame(frame, currentStep: step) {
+                    r2DraftState = draft
+                    history.append("【R2 发送前核对】请结合当前最新画面核实两项：1) 顶部收件人/聊天对象是否与用户要求完全一致；2) 输入框内文字草稿是否与用户授权内容一致。确认无误后再执行发送操作；若有偏差请立即修正或 ask。")
+                } else {
+                    r2DraftState = nil
+                    measure("opaque.draft.invalidated", .init(), "检测到窗口或顶部收件人变化，已清除 R2 草稿状态", frame: frame)
+                }
             }
             let locateStage = dispatchedFromBatch ? "batch.next" : !hasLocalTarget ? "model" : (playRow != nil ? "play.locate" : "click.locate")
             let locateRoute = dispatchedFromBatch ? "batch" : liveTap != nil ? "live.webrtc" : !hasLocalTarget ? (activeProvider?.preferences.model ?? "") : "AX"
@@ -6489,9 +7092,34 @@ extension Session {
             if let lic = textInputLicense, !lic.matches(frame) {
                 textInputLicense = nil
             }
+            if let rec = stepThoughtBox.metadata.verifiedRecipient, !rec.isEmpty {
+                latestRecipientCue = rec
+            }
+            let hydratingNow = isElectronHydrating(frame)
+            let focusProtectionClearNow = practiceMode ? true : (desktop.inspector.focusProtection(pid: frame.pid) == .clear)
+            let surfaceTierBeforeAction = TextInputGate.classify(
+                frame,
+                focusProtectionClear: focusProtectionClearNow,
+                electronHydrating: hydratingNow
+            )
+            let highRiskOpaqueNow = TextInputGate.isHighRiskOpaqueEnvironment(
+                bundle: frame.bundle,
+                windowTitle: frame.ax.windowTitle,
+                goal: authorizationSource
+            )
+            let modelHintBounds = Self.resolvedModelEditorBounds(from: stepThoughtBox.metadata, in: frame)
             var textGateDecision: TextInputGate.Decision? = nil
+            var textGateConfirmedByUser = false
             if a.kind == .text, !practiceMode {
-                var decision = TextInputGate.evaluate(text: a.text ?? "", in: frame, license: textInputLicense)
+                var decision = TextInputGate.evaluate(
+                    text: a.text ?? "",
+                    in: frame,
+                    license: textInputLicense,
+                    strictMode: strictForRun,
+                    focusProtectionClear: focusProtectionClearNow,
+                    electronHydrating: hydratingNow,
+                    goal: authorizationSource
+                )
                 if !strictForRun, !decision.allowed, case .deny(.noVerifiedTextTarget) = decision {
                     let candidateInputs = frame.ax.items.filter { item in
                         !item.windowControl && item.isEditableInput &&
@@ -6525,17 +7153,192 @@ extension Session {
                                     numericOnly: false
                                 )
                             }
-                            decision = TextInputGate.evaluate(text: a.text ?? "", in: frame, license: textInputLicense)
+                            decision = TextInputGate.evaluate(
+                                text: a.text ?? "",
+                                in: frame,
+                                license: textInputLicense,
+                                strictMode: strictForRun,
+                                focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                                electronHydrating: isElectronHydrating(frame),
+                                goal: authorizationSource
+                            )
                         }
                     }
                 }
+                // Pre-Deny Nyquist Caret Probe (0ms / 300ms / 600ms) ONLY right before denying `.text`
+                // in R2 or R3 when a bounded target ROI is known (never full-window cold-start scans).
+                if !strictForRun, !highRiskOpaqueNow, !decision.allowed,
+                   case .deny(.noVerifiedTextTarget) = decision,
+                   (surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX || surfaceTierBeforeAction == .r3HybridWebArea) {
+                    let boundedProbe: (roi: CGRect, clickPoint: CGPoint?, hint: CGRect?)? = {
+                        let validRecent: (pid: pid_t, windowID: CGWindowID, windowBounds: CGRect, clickPoint: CGPoint, roiGlobal: CGRect, editorBand: CGRect?)? = {
+                            guard let recent = lastClickedOpaqueROI,
+                                  recent.pid == frame.pid, recent.windowID == frame.windowID,
+                                  recent.windowBounds.close(to: frame.effectiveWindowBounds, tolerance: 4) else {
+                                return nil
+                            }
+                            return recent
+                        }()
+                        if let hint = modelHintBounds {
+                            if let recent = validRecent,
+                               hint.insetBy(dx: -40, dy: -40).contains(recent.clickPoint) {
+                                let roi = VisualCaretDetector.suggestedCaptureROI(
+                                    around: recent.clickPoint,
+                                    in: frame.effectiveWindowBounds,
+                                    modelHintGlobal: hint
+                                )
+                                if !roi.isNull, !roi.isEmpty, roi.width >= 16, roi.height >= 16 {
+                                    return (roi, recent.clickPoint, hint)
+                                }
+                            }
+                            let padded = hint.insetBy(dx: -24, dy: -16).intersection(frame.effectiveWindowBounds)
+                            if !padded.isNull, !padded.isEmpty, padded.width >= 16, padded.height >= 16 {
+                                return (padded, nil, hint)
+                            }
+                        }
+                        if let recent = validRecent {
+                            let roi = recent.roiGlobal.intersection(frame.effectiveWindowBounds)
+                            if !roi.isNull, !roi.isEmpty, roi.width >= 16, roi.height >= 16 {
+                                return (roi, recent.clickPoint, recent.editorBand)
+                            }
+                        }
+                        if let inherited = lastOpaqueContext, inherited.matches(frame: frame, requireHIDIdle: false) {
+                            let padded = inherited.editorBand.insetBy(dx: -24, dy: -16).intersection(frame.effectiveWindowBounds)
+                            if !padded.isNull, !padded.isEmpty, padded.width >= 16, padded.height >= 16 {
+                                return (padded, inherited.editorBand.center, inherited.editorBand)
+                            }
+                        }
+                        return nil
+                    }()
+                    if let probe = boundedProbe {
+                        let probeStart = Timeline.Anchor()
+                        let messagingGoal = OpaqueTaskContext.isMessagingInputGoal(goal: authorizationSource, metadataTarget: stepThoughtBox.target)
+                        var blinkHit: VisualCaretResult? = nil
+                        var probeInterruptedByVoice = false
+                        if let f0 = await desktop.captureNativeROI(
+                            pid: frame.pid, windowID: frame.windowID,
+                            windowBounds: frame.effectiveWindowBounds, roiGlobal: probe.roi
+                        ) {
+                            try guardCurrent(id)
+                            if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                                probeInterruptedByVoice = true
+                            } else {
+                                try await Task.sleep(for: .milliseconds(300))
+                                try guardCurrent(id)
+                                if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                                    probeInterruptedByVoice = true
+                                } else if let f1 = await desktop.captureNativeROI(
+                                    pid: frame.pid, windowID: frame.windowID,
+                                    windowBounds: frame.effectiveWindowBounds, roiGlobal: f0.roiGlobal
+                                ) {
+                                    blinkHit = VisualCaretDetector.detectCaretBlink(
+                                        frameA: f0.image, frameB: f1.image,
+                                        roiGlobal: f0.roiGlobal, clickPoint: probe.clickPoint,
+                                        windowBounds: frame.effectiveWindowBounds, backingScale: f1.backingScale,
+                                        modelHintGlobal: probe.hint, isMessagingGoal: messagingGoal
+                                    )
+                                    if blinkHit == nil {
+                                        try await Task.sleep(for: .milliseconds(300))
+                                        try guardCurrent(id)
+                                        if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                                            probeInterruptedByVoice = true
+                                        } else if let f2 = await desktop.captureNativeROI(
+                                            pid: frame.pid, windowID: frame.windowID,
+                                            windowBounds: frame.effectiveWindowBounds, roiGlobal: f0.roiGlobal
+                                        ) {
+                                            blinkHit = VisualCaretDetector.detectCaretBlink(
+                                                frameA: f0.image, frameB: f2.image,
+                                                roiGlobal: f0.roiGlobal, clickPoint: probe.clickPoint,
+                                                windowBounds: frame.effectiveWindowBounds, backingScale: f2.backingScale,
+                                                modelHintGlobal: probe.hint, isMessagingGoal: messagingGoal
+                                            ) ?? VisualCaretDetector.detectCaretBlink(
+                                                frameA: f1.image, frameB: f2.image,
+                                                roiGlobal: f0.roiGlobal, clickPoint: probe.clickPoint,
+                                                windowBounds: frame.effectiveWindowBounds, backingScale: f2.backingScale,
+                                                modelHintGlobal: probe.hint, isMessagingGoal: messagingGoal
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if probeInterruptedByVoice {
+                            textInputLicense = nil
+                            if let gate = LiveDispatchGate.current {
+                                lastObservedGateGeneration = gate.generation
+                                try await gate.wait()
+                                try guardCurrent(id)
+                            }
+                            frame = try await observe(pid, id: id)
+                            continue
+                        }
+                        if let blinkHit,
+                           !highRiskOpaqueNow, !strictForRun,
+                           (try? DesktopCapture.ensure(frame)) != nil {
+                            textInputLicense = TextInputGate.makeVisualCaretLicense(
+                                in: frame,
+                                editorBand: blinkHit.clampedEditorBand,
+                                isOneShot: true
+                            )
+                            consecutiveR2ZeroEvidenceClicks = 0
+                            saveIncrementalOpaqueContext(frame: frame, editorBand: blinkHit.clampedEditorBand)
+                            measure("opaque.caret.blink", probeStart, "局部 Nyquist 光标闪烁探测命中，签发一次性输入许可", frame: frame, target: blinkHit.pointGlobal, route: "caret.blink")
+                            decision = TextInputGate.evaluate(
+                                text: a.text ?? "",
+                                in: frame,
+                                license: textInputLicense,
+                                strictMode: strictForRun,
+                                focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                                electronHydrating: isElectronHydrating(frame),
+                                goal: authorizationSource
+                            )
+                        }
+                    }
+                }
+                if case .deny(.noVerifiedTextTarget) = decision,
+                   surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX,
+                   consecutiveR2ZeroEvidenceClicks >= 2 {
+                    decision = .deny(.confirmRequired)
+                }
                 textGateDecision = decision
-                if case .deny(let denyReason) = decision {
+                if case .deny(.confirmRequired) = decision {
+                    let confirmReason: String = {
+                        if highRiskOpaqueNow {
+                            return "当前窗口属于高风险自绘环境（终端/远程桌面/虚拟机或敏感密码窗口），无法自动盲输，需要你确认后再键入。"
+                        }
+                        if strictForRun {
+                            return "当前处于严格确认模式且窗口为自绘界面，键入文字前需要你的确认。"
+                        }
+                        return "自绘窗口已连续点击输入框但未检测到本地光标或编辑态变化，为避免误输，需要你确认后再键入。"
+                    }()
+                    let card = ReviewCard(
+                        title: "确认向自绘窗口输入文字",
+                        detail: "输入「\(a.text ?? "")」",
+                        reason: confirmReason,
+                        app: frame.name + "  " + frame.ax.windowTitle,
+                        action: a,
+                        point: lastClickedOpaqueROI.map { UnitPoint($0.clickPoint, in: frame.bounds) },
+                        picture: frame.picture.image,
+                        localOnly: practiceMode,
+                        risk: .high
+                    )
+                    let asked = Timeline.Anchor()
+                    let ok = await approval(card)
+                    try guardCurrent(id)
+                    measure("confirm", asked, ok ? "用户允许自绘窗口键入" : "用户取消自绘窗口键入", frame: frame)
+                    guard ok else {
+                        finish(.stopped, "已取消，未向自绘窗口键入文字。", keepListening: listening)
+                        return nil
+                    }
+                    log("已确认自绘窗口键入", icon: "checkmark.shield")
+                    consecutiveR2ZeroEvidenceClicks = 0
+                    textGateConfirmedByUser = true
+                } else if case .deny(let denyReason) = decision {
                     rejected += 1
                     guard rejected <= 2 else { throw DiveError("未确认可安全输入的目标，未执行盲输（\(denyReason.rawValue)）。") }
                     clearPointerMarker()
                     measure("input.skipped", .init(), "拦截无确认输入目标的 text（\(denyReason.rawValue)）", frame: frame,
-                            details: ["deny_reason": denyReason.rawValue, "focused_role": frame.ax.focusedRole])
+                            details: ["deny_reason": denyReason.rawValue, "focused_role": frame.ax.focusedRole, "surface_tier": surfaceTierBeforeAction.rawValue])
                     if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
                     let reasonMsg: String = {
                         switch denyReason {
@@ -6547,7 +7350,12 @@ extension Session {
                             return "[BLOCKED · 未执行] 当前焦点（\(frame.ax.focusedRole)）属于列表或不可编辑单元格，未执行键入！请先 click 或双击可编辑输入框/编辑区域，确认可输入后再发送 text。"
                         case .numericPayloadRequired:
                             return "[BLOCKED · 未执行] 当前仅检测到数字/运算按键面板，仅允许键入标准数值或算式字符（如 363*178），未执行非数值键入。"
+                        case .confirmRequired:
+                            return "[BLOCKED · 未执行] 当前自绘窗口需要用户确认后才可键入。"
                         case .noVerifiedTextTarget:
+                            if surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX {
+                                return "[BLOCKED · 未执行] 当前自绘窗口未暴露系统焦点信息且未在目标区检测到编辑光标，未执行盲输。请先用 click 准确点击输入框内部，下一轮再发送 text。"
+                            }
                             return "[BLOCKED · 未执行] 当前没有聚焦可编辑输入框（焦点在 \(frame.ax.focusedRole.isEmpty ? "窗口背景" : frame.ax.focusedRole)，刚才的文字未输入）！请先用 click 准确点击输入框获取光标焦点，下一轮再发送 text。"
                         }
                     }()
@@ -6724,12 +7532,35 @@ extension Session {
                 }
             }
             let label=item?.label ?? ""
+            let ocrLabel: String = {
+                guard let pt = point, let lines = alignment?.lines else { return "" }
+                return lines.first(where: { $0.rect.insetBy(dx: -8, dy: -6).contains(pt) })?.value.trimmed ?? ""
+            }()
+            let clickThoughtSendCue: String = {
+                guard [.click, .clickElement].contains(a.kind) else { return "" }
+                let t = stepThoughtBox.text.trimmed.lowercased()
+                guard !t.isEmpty else { return "" }
+                let nonSendTargets = ["输入框", "搜索框", "联系人", "头像", "input", "search box"]
+                if nonSendTargets.contains(where: { t.contains($0) }) { return "" }
+                let explicitSendClickCues = ["点击发送", "点发送", "发送按钮", "提交按钮", "发布按钮", "click send", "send button", "submit button", "click submit"]
+                return explicitSendClickCues.contains(where: { t.contains($0) }) ? t : ""
+            }()
+            let effectiveLabel = [label, ocrLabel, stepThoughtBox.target ?? "", clickThoughtSendCue]
+                .map(\.trimmed)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
             let role=point == nil ? frame.ax.focusedRole : (item?.role ?? "")
             // A model-provided label may add a reason to confirm, never
             // override the OS-provided role or bypass the local review.
-            let reviewLabel = (liveTap != nil && proposal?.request.decision.kind == .click)
-                ? [label, proposal?.request.decision.text ?? ""].joined(separator: " ")
-                : label
+            let reviewLabel: String = {
+                if liveTap != nil && proposal?.request.decision.kind == .click {
+                    return [label, ocrLabel, proposal?.request.decision.text ?? ""].map(\.trimmed).filter { !$0.isEmpty }.joined(separator: " ")
+                }
+                if surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX && !effectiveLabel.isEmpty {
+                    return effectiveLabel
+                }
+                return label.isEmpty ? ocrLabel : label
+            }()
             let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && (latestInput.isEmpty || unverifiedTypedCommand)
             let context=LocalReview(action:a,bundle:frame.bundle,role:role,label:reviewLabel,secure:frame.ax.secure,
                         strict:strictForRun,expected_app:destination?.mentioned(in:authorizationSource) ?? false,
@@ -6741,19 +7572,47 @@ extension Session {
             measure("safety.finished",policyStart,local.decision.rawValue+" · "+local.effectiveRisk.rawValue+" · "+local.reason,frame:frame,target:point)
             measure("review",policyStart,local.decision.rawValue+" · "+local.reason,frame:frame,target:point)
             guard local.decision != .block else {throw DiveError(local.reason)}
-            let sending = a.keys?.contains("RETURN")==true || a.keys == ["CMD","SHIFT","D"] ||
-                          ["发送","send","提交","发布","回复","submit","publish"].contains(where:label.lowercased().contains)
-            if let currentFocus = frame.ax.focusedFrame {
-                if let prevFocus = lastFocusedFrameForSubmit, !prevFocus.close(to: currentFocus, tolerance: 4) {
-                    latestSubmission = nil
+            let normalizedActionChord = (a.kind == .key && a.keys != nil) ? LiveOperation.normalizedChord(a.keys!) : nil
+            let isReturnOrSendKey = (a.keys?.contains(where: { $0.uppercased().contains("RETURN") || $0.uppercased().contains("ENTER") }) == true) ||
+                normalizedActionChord == "CMD+SHIFT+D"
+            let pureIconR2SendClick: Bool = {
+                guard a.kind == .click, let pt = point else { return false }
+                if let draft = r2DraftState,
+                   draft.matchesSurface(frame),
+                   Self.isPlausibleR2SendClick(
+                       point: pt,
+                       editorBand: draft.editorBand,
+                       windowBounds: frame.effectiveWindowBounds,
+                       target: stepThoughtBox.target,
+                       ocrLabel: ocrLabel,
+                       thought: stepThoughtBox.text
+                   ) {
+                    return true
                 }
-                lastFocusedFrameForSubmit = currentFocus
+                if let prevSend = lastConservativeR2SendPoint,
+                   prevSend.matches(frame: frame),
+                   hypot(prevSend.point.x - pt.x, prevSend.point.y - pt.y) <= 28 {
+                    return true
+                }
+                return false
+            }()
+            let sendKeywords = ["发送", "send", "提交", "发布", "回复", "submit", "publish"]
+            let labelMatchesSend = sendKeywords.contains(where: { effectiveLabel.lowercased().contains($0) })
+            let sending = isReturnOrSendKey || (([.click, .clickElement].contains(a.kind)) && (labelMatchesSend || pureIconR2SendClick))
+            if sending, let draft = r2DraftState, draft.blocksSend {
+                rejected += 1
+                clearPointerMarker()
+                measure("input.skipped", .init(), "R2 草稿尚未完成发送前新帧核对或未确认回显，已阻止发送", frame: frame,
+                        details: ["echo_verified": String(draft.echoVerified), "observed_post_draft": String(draft.observedPostDraftStep != nil)])
+                guard rejected <= 2 else { throw DiveError("自绘窗口文字回显或收件人核对未完成，已阻止发送。") }
+                history.append("[BLOCKED · 未执行] 刚在自绘窗口输入草稿，尚未在新画面中核对收件人与输入框文字回显，已阻止直接发送。请先观察最新画面确认收件人与草稿无误后再发送。")
+                frame = try await observe(pid, id: id)
+                continue
             }
-            if !sending && [.click, .clickElement, .drag, .stroke, .scroll, .shell, .activate].contains(a.kind) {
-                latestSubmission = nil
-            }
-            let submissionScope = "\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"
-            if sending && !latestInput.trimmed.isEmpty && latestSubmission == submissionScope {
+            let effectiveDraftForLedger = latestInput.trimmed.isEmpty ? (lastOpaqueContext?.pendingDraft ?? "") : latestInput
+            let submissionScope = SendAttemptLedger.scopeKey(pid: frame.pid, windowTitle: frame.ax.windowTitle, text: effectiveDraftForLedger)
+            if sending && !effectiveDraftForLedger.trimmed.isEmpty &&
+               sendAttemptLedger.hasDuplicateSend(scopeKey: submissionScope, logicalTaskID: activeLogicalSendTaskID) {
                 throw DiveError("相同内容已有一次提交操作，请手动查看结果，未再次提交。")
             }
             let isItemDelete = DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: reviewLabel)
@@ -6770,7 +7629,7 @@ extension Session {
                     targetLabel: reviewLabel
                 )
             }()
-            let review = forceDeleteConfirm || coldStartAmbiguous || (local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm))
+            let review = !textGateConfirmedByUser && (forceDeleteConfirm || coldStartAmbiguous || (local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm)))
             let description=a.evidence(in:frame,coordinateSpace:activeCoordSpace)
             if review {
                 if let point,!practiceMode {onHighlight?(point)}
@@ -7353,6 +8212,67 @@ extension Session {
             var dispatchStart=Timeline.Anchor()
             var clickTiming: ClickTiming?
             var feedback=""
+            var preClickROI: NativeROICapture? = nil
+            var activeOpaqueEditorBand: CGRect? = nil
+            if !practiceMode, !sending, a.kind == .click, (a.count ?? 1) == 1, (a.button == nil || a.button?.lowercased() == "left"),
+               let clickPt = point,
+               surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX,
+               TextInputGate.hasTextInputIntent(
+                   goal: authorizationSource,
+                   metadataTarget: stepThoughtBox.target,
+                   hasEditorBoundsHint: modelHintBounds != nil
+               ) {
+                let win = frame.effectiveWindowBounds.intersection(frame.bounds)
+                if !win.isNull, !win.isEmpty, win.contains(clickPt),
+                   !ClickRequest.navigationArea(clickPt, bounds: win),
+                   item?.windowControl != true, hit?.windowControl != true {
+                    let roi = VisualCaretDetector.suggestedCaptureROI(
+                        around: clickPt,
+                        in: frame.effectiveWindowBounds,
+                        modelHintGlobal: modelHintBounds
+                    )
+                    if !roi.isNull, !roi.isEmpty {
+                        preClickROI = await desktop.captureNativeROI(
+                            pid: frame.pid,
+                            windowID: frame.windowID,
+                            windowBounds: frame.effectiveWindowBounds,
+                            roiGlobal: roi
+                        )
+                        try guardCurrent(id)
+                        lastClickedOpaqueROI = (
+                            pid: frame.pid,
+                            windowID: frame.windowID,
+                            windowBounds: frame.effectiveWindowBounds,
+                            clickPoint: clickPt,
+                            roiGlobal: preClickROI?.roiGlobal ?? roi,
+                            editorBand: modelHintBounds
+                        )
+                    }
+                }
+            }
+            if a.kind == .text, !practiceMode {
+                let isOpaqueR2Text = surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX || textInputLicense?.isOpaqueR2 == true
+                if isOpaqueR2Text {
+                    let matchingRecent = lastClickedOpaqueROI.flatMap { recent -> (pid: pid_t, windowID: CGWindowID, windowBounds: CGRect, clickPoint: CGPoint, roiGlobal: CGRect, editorBand: CGRect?)? in
+                        (recent.pid == frame.pid && recent.windowID == frame.windowID && recent.windowBounds.close(to: frame.effectiveWindowBounds, tolerance: 4)) ? recent : nil
+                    }
+                    let rawBand = textInputLicense?.editorBand
+                        ?? matchingRecent?.editorBand
+                        ?? modelHintBounds
+                        ?? matchingRecent?.roiGlobal
+                        ?? Self.boundedComposeFallbackBand(in: frame.effectiveWindowBounds)
+                    let clipped = rawBand.intersection(frame.effectiveWindowBounds)
+                    activeOpaqueEditorBand = (!clipped.isNull && !clipped.isEmpty)
+                        ? clipped
+                        : Self.boundedComposeFallbackBand(in: frame.effectiveWindowBounds)
+                } else {
+                    activeOpaqueEditorBand = nil
+                }
+                // Consume One-Shot license IMMEDIATELY BEFORE dispatching the first segment!
+                if textInputLicense?.isOneShot == true {
+                    textInputLicense = nil
+                }
+            }
             if a.kind == .wait {
                 if practiceMode {
                     try await Task.sleep(for:.milliseconds(max(80,a.ms ?? 300)))
@@ -7517,6 +8437,33 @@ extension Session {
                         escRestored = true
                         syncEscapeStop()
                     }
+                } catch let partial as PartialTextInterruptedError {
+                    try guardCurrent(id)
+                    clearPointerMarker()
+                    textInputLicense = nil
+                    r2DraftState = nil
+                    partialDraftIntervened = true
+                    lastObservedGateGeneration = LiveDispatchGate.current?.generation
+                    clearRecentScrollMemory()
+                    fence.finish(for: stepKey)
+                    desktop.markActionCompleted()
+                    pendingStepActions.removeAll()
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                    progressVersion += 1
+                    let note = "上次输入途中被语音打断，输入框中可能已残留部分草稿，恢复前请先观察输入框现有文字，严禁盲目重输全文"
+                    measure("input.text.partial_interrupted", dispatchStart, note, frame: frame,
+                            details: ["dispatched_segments": String(partial.dispatchedSegments), "total_segments": String(partial.totalSegments)])
+                    if let request = liveJob { liveState.dispatched(a, observed: note, owner: request.id, step: step) }
+                    history.append(note)
+                    completion.observed(a, evidence: .unchanged)
+                    lastRunEffects = completion.effects
+                    lastRunInAppEffects = completion.inAppEffects
+                    try await LiveDispatchGate.beforeInput()
+                    try guardCurrent(id)
+                    frame = try await observe(pid, id: id)
+                    completion.reobserved()
+                    continue
                 } catch is LiveDispatchGate.InterruptedDrag {
                     // Mouse up has already run. Re-observe before choosing
                     // another action, never retry a partially delivered drag.
@@ -7607,13 +8554,55 @@ extension Session {
             if a.effect {rejected=0}
             if a.kind == .text {
                 unverifiedTypedCommand = !(a.text.map { authorizationSource.contains($0) } ?? false)
+                partialDraftIntervened = false
             } else if a.kind == .key && (a.keys?.contains("RETURN") == true) {
                 unverifiedTypedCommand = false
             }
             if let text=a.text {latestInput=text}
-            if sending && !latestInput.trimmed.isEmpty {latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"}
+            if sending && !effectiveDraftForLedger.trimmed.isEmpty {
+                sendAttemptLedger.recordSend(scopeKey: submissionScope, logicalTaskID: activeLogicalSendTaskID)
+            }
+            if sending, a.kind == .click, (pureIconR2SendClick || surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX), let pt = point {
+                lastConservativeR2SendPoint = ConservativeR2SendPoint(
+                    pid: frame.pid,
+                    windowID: frame.windowID,
+                    headerFingerprint: VisualCaretDetector.headerFingerprint(for: frame),
+                    point: pt
+                )
+            }
+            if sending {
+                r2DraftState = nil
+            }
             let previous=frame
             let verifyStart=Timeline.Anchor()
+            // Phase 1 early post-click caret capture (t ≈ 100-140ms post-mouseUp, inside [0..500ms] blink-ON plateau).
+            // Runs ONLY when preClickROI != nil (R2 zero-AX non-send clicks with text intent) — ZERO overhead elsewhere!
+            let messagingGoalForClick = preClickROI != nil
+                ? OpaqueTaskContext.isMessagingInputGoal(goal: authorizationSource, metadataTarget: stepThoughtBox.target)
+                : false
+            var postROI1: NativeROICapture? = nil
+            var earlyCaretHit: VisualCaretResult? = nil
+            if !practiceMode, let preROI = preClickROI, let clickPt = point {
+                if let earlyROI = await desktop.captureNativeROI(
+                    pid: previous.pid,
+                    windowID: previous.windowID,
+                    windowBounds: previous.effectiveWindowBounds,
+                    roiGlobal: preROI.roiGlobal
+                ) {
+                    try guardCurrent(id)
+                    postROI1 = earlyROI
+                    earlyCaretHit = VisualCaretDetector.detectCaretAppearance(
+                        before: preROI.image,
+                        after: earlyROI.image,
+                        roiGlobal: preROI.roiGlobal,
+                        clickPoint: clickPt,
+                        windowBounds: previous.effectiveWindowBounds,
+                        backingScale: earlyROI.backingScale,
+                        modelHintGlobal: modelHintBounds,
+                        isMessagingGoal: messagingGoalForClick
+                    )
+                }
+            }
             phase = .observing
             let postFeedback = try await ActionFeedback.collect(
                 before: previous,
@@ -7621,7 +8610,8 @@ extension Session {
                 settleMS: prefs.settle,
                 practice: practiceMode,
                 clickTiming: clickTiming,
-                hit: hit
+                hit: hit,
+                editorBand: activeOpaqueEditorBand
             ) { [weak self] in
                 guard let self else { throw CancellationError() }
                 return try await self.observe(pid, id: id)
@@ -7641,6 +8631,12 @@ extension Session {
                 }
                 currentApp = frame.name
             }
+            if !practiceMode, (frame.pid != previous.pid || frame.windowID != previous.windowID) {
+                consecutiveR2ZeroEvidenceClicks = 0
+                lastClickedOpaqueROI = nil
+                r2DraftState = nil
+                try await hydrateElectronAXIfNeeded(&frame, pid: pid, id: id)
+            }
             if !practiceMode {
                 updateDynamicScreenHotwords(from: frame)
                 episodicArchive.appendAsync(step: step, observation: frame, label: "post_action", note: "\(a.kind.rawValue) -> \(postFeedback.evidence.rawValue)", expectedGeneration: archiveGen)
@@ -7655,12 +8651,184 @@ extension Session {
                 hit: item,
                 priorDecision: textGateDecision
             )
+            var opaqueVisualVerified = false
+            let sameWindowPostClick = previous.pid == frame.pid &&
+                previous.windowID == frame.windowID &&
+                previous.effectiveWindowBounds.close(to: frame.effectiveWindowBounds, tolerance: 4)
+            let clickWindowScopedChange: Double? = (!practiceMode && sameWindowPostClick &&
+                (preClickROI != nil || (lastClickedOpaqueROI != nil && [.click, .clickElement].contains(a.kind))))
+                ? Self.windowScopedChange(before: previous, after: frame)
+                : nil
+            if let wc = clickWindowScopedChange, wc >= 0.015 {
+                lastClickedOpaqueROI = nil
+            }
+            if !practiceMode, let preROI = preClickROI, let clickPt = point, sameWindowPostClick {
+                let winChange = clickWindowScopedChange ?? Self.windowScopedChange(before: previous, after: frame)
+                let postHighRisk = TextInputGate.isHighRiskOpaqueEnvironment(
+                    bundle: frame.bundle, windowTitle: frame.ax.windowTitle, goal: authorizationSource
+                )
+                if winChange >= 0.015 {
+                    lastClickedOpaqueROI = nil
+                } else if let earlyCaret = earlyCaretHit {
+                    // Phase 1 already detected caret — ZERO extra ROI capture & ZERO extra wait!
+                    if !postHighRisk && !strictForRun {
+                        textInputLicense = TextInputGate.makeVisualCaretLicense(
+                            in: frame,
+                            editorBand: earlyCaret.clampedEditorBand,
+                            isOneShot: true
+                        )
+                        opaqueVisualVerified = true
+                        consecutiveR2ZeroEvidenceClicks = 0
+                        lastClickedOpaqueROI = (
+                            pid: frame.pid, windowID: frame.windowID,
+                            windowBounds: frame.effectiveWindowBounds,
+                            clickPoint: clickPt, roiGlobal: preROI.roiGlobal,
+                            editorBand: earlyCaret.clampedEditorBand
+                        )
+                        saveIncrementalOpaqueContext(frame: frame, editorBand: earlyCaret.clampedEditorBand)
+                        measure("opaque.caret.appeared", verifyStart, "点击后首阶段 1:1 ROI 检测到编辑光标，签发一次性输入许可", frame: frame, target: earlyCaret.pointGlobal, route: "caret.appeared.p1")
+                    }
+                } else if let postROI2 = await desktop.captureNativeROI(
+                    pid: frame.pid,
+                    windowID: frame.windowID,
+                    windowBounds: frame.effectiveWindowBounds,
+                    roiGlobal: preROI.roiGlobal
+                ) {
+                    try guardCurrent(id)
+                    let appearedP2 = VisualCaretDetector.detectCaretAppearance(
+                        before: preROI.image,
+                        after: postROI2.image,
+                        roiGlobal: preROI.roiGlobal,
+                        clickPoint: clickPt,
+                        windowBounds: frame.effectiveWindowBounds,
+                        backingScale: postROI2.backingScale,
+                        modelHintGlobal: modelHintBounds,
+                        isMessagingGoal: messagingGoalForClick
+                    )
+                    let blinkedP1P2: VisualCaretResult? = (appearedP2 == nil)
+                        ? postROI1.flatMap { roi1 in
+                            VisualCaretDetector.detectCaretBlink(
+                                frameA: roi1.image,
+                                frameB: postROI2.image,
+                                roiGlobal: preROI.roiGlobal,
+                                clickPoint: clickPt,
+                                windowBounds: frame.effectiveWindowBounds,
+                                backingScale: postROI2.backingScale,
+                                modelHintGlobal: modelHintBounds,
+                                isMessagingGoal: messagingGoalForClick
+                            )
+                        }
+                        : nil
+                    if let caret = appearedP2 ?? blinkedP1P2 {
+                        if !postHighRisk && !strictForRun {
+                            textInputLicense = TextInputGate.makeVisualCaretLicense(
+                                in: frame,
+                                editorBand: caret.clampedEditorBand,
+                                isOneShot: true
+                            )
+                            opaqueVisualVerified = true
+                            consecutiveR2ZeroEvidenceClicks = 0
+                            lastClickedOpaqueROI = (
+                                pid: frame.pid, windowID: frame.windowID,
+                                windowBounds: frame.effectiveWindowBounds,
+                                clickPoint: clickPt, roiGlobal: preROI.roiGlobal,
+                                editorBand: caret.clampedEditorBand
+                            )
+                            saveIncrementalOpaqueContext(frame: frame, editorBand: caret.clampedEditorBand)
+                            let isBlink = (appearedP2 == nil)
+                            measure(
+                                isBlink ? "opaque.caret.blink" : "opaque.caret.appeared",
+                                verifyStart,
+                                isBlink
+                                    ? "点击后双阶段 1:1 ROI 检测到闪烁光标（已聚焦输入框），签发一次性输入许可"
+                                    : "点击后二阶段 1:1 ROI 检测到编辑光标，签发一次性输入许可",
+                                frame: frame,
+                                target: caret.pointGlobal,
+                                route: isBlink ? "caret.blink.p1p2" : "caret.appeared.p2"
+                            )
+                        }
+                    } else if let editState = VisualCaretDetector.detectLocalEditStateChange(
+                        before: preROI.image,
+                        after: postROI2.image,
+                        roiGlobal: preROI.roiGlobal,
+                        clickPoint: clickPt,
+                        windowBounds: frame.effectiveWindowBounds,
+                        backingScale: postROI2.backingScale,
+                        modelHintGlobal: modelHintBounds,
+                        wholeWindowChange: winChange,
+                        isMessagingGoal: messagingGoalForClick
+                    ), !postHighRisk && !strictForRun {
+                        textInputLicense = TextInputGate.makeOpaqueEditStateLicense(
+                            in: frame,
+                            editorBand: editState.clampedEditorBand
+                        )
+                        opaqueVisualVerified = true
+                        consecutiveR2ZeroEvidenceClicks = 0
+                        lastClickedOpaqueROI = (
+                            pid: frame.pid, windowID: frame.windowID,
+                            windowBounds: frame.effectiveWindowBounds,
+                            clickPoint: clickPt, roiGlobal: preROI.roiGlobal,
+                            editorBand: editState.clampedEditorBand
+                        )
+                        saveIncrementalOpaqueContext(frame: frame, editorBand: editState.clampedEditorBand)
+                        measure("opaque.edit_state", verifyStart, "点击后局部编辑区检测到占位符/焦点态变化，签发一次性输入许可", frame: frame, target: clickPt, route: "edit_state")
+                    } else if !postFeedback.changed && winChange < 0.006 {
+                        consecutiveR2ZeroEvidenceClicks += 1
+                    }
+                } else if !postFeedback.changed && winChange < 0.006 {
+                    consecutiveR2ZeroEvidenceClicks += 1
+                }
+            }
+            if !practiceMode, a.kind == .text,
+               (activeOpaqueEditorBand != nil || surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX) {
+                let headerFP = VisualCaretDetector.headerFingerprint(for: frame)
+                let matchingRecent = lastClickedOpaqueROI.flatMap { recent -> (pid: pid_t, windowID: CGWindowID, windowBounds: CGRect, clickPoint: CGPoint, roiGlobal: CGRect, editorBand: CGRect?)? in
+                    (recent.pid == frame.pid && recent.windowID == frame.windowID && recent.windowBounds.close(to: frame.effectiveWindowBounds, tolerance: 4)) ? recent : nil
+                }
+                let band = activeOpaqueEditorBand
+                    ?? matchingRecent?.editorBand
+                    ?? modelHintBounds
+                    ?? matchingRecent?.roiGlobal
+                    ?? Self.boundedComposeFallbackBand(in: frame.effectiveWindowBounds)
+                if !postFeedback.changed {
+                    r2DraftState = R2DraftState(
+                        attempt: id,
+                        pid: frame.pid,
+                        windowID: frame.windowID,
+                        windowBounds: frame.effectiveWindowBounds,
+                        editorBand: band,
+                        draftDigest: (a.text ?? "").hashValue,
+                        headerFingerprint: headerFP,
+                        echoVerified: false,
+                        stepTyped: step,
+                        observedPostDraftStep: nil
+                    )
+                    history.append("已尝试向输入框键入，但编辑区域未检测到文字回显，已阻止后续发送，请核对当前焦点。")
+                } else {
+                    r2DraftState = R2DraftState(
+                        attempt: id,
+                        pid: frame.pid,
+                        windowID: frame.windowID,
+                        windowBounds: frame.effectiveWindowBounds,
+                        editorBand: band,
+                        draftDigest: (a.text ?? "").hashValue,
+                        headerFingerprint: headerFP,
+                        echoVerified: true,
+                        stepTyped: step,
+                        observedPostDraftStep: nil
+                    )
+                    saveIncrementalOpaqueContext(frame: frame, editorBand: band)
+                }
+            }
+            let effectiveFeedback = (opaqueVisualVerified && !postFeedback.changed)
+                ? postFeedback.upgradedToFocusReady()
+                : postFeedback
             burstStepsSinceReflect += 1
             var changed: Bool = false
             var hitStagnationError: Error? = nil
             do {
                 changed = try policy.accept(
-                    postFeedback,
+                    effectiveFeedback,
                     before: previous,
                     action: a,
                     riskLevel: local.effectiveRisk,
@@ -7678,7 +8846,7 @@ extension Session {
                 verifiedProgressInBurst = true
             }
             let majorBoundary = previous.pid != frame.pid || previous.windowID != frame.windowID ||
-                [.window, .title, .controls, .content].contains(postFeedback.evidence)
+                [.window, .title, .controls, .content].contains(effectiveFeedback.evidence)
             phaseBoundary = majorBoundary
             if majorBoundary {
                 progressVersion += 1
@@ -7690,13 +8858,13 @@ extension Session {
                 : ([.click, .clickElement, .confirm, .mouseDown].contains(a.kind) ? point : nil)
             if majorBoundary {
                 clearPointerMarker()
-                if a.kind == .scroll && (previous.pid != frame.pid || previous.windowID != frame.windowID || postFeedback.evidence == .window) {
+                if a.kind == .scroll && (previous.pid != frame.pid || previous.windowID != frame.windowID || effectiveFeedback.evidence == .window) {
                     clearRecentScrollMemory()
                 }
             } else if let markerPt = pointerTargetForMarker {
                 lastPointerMarker = (point: markerPt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds)
                 shouldAnnotateNextFrame = true
-                lastPointerWasIneffective = (!changed && postFeedback.evidence != .focusReady) || cycleLen > 0
+                lastPointerWasIneffective = (!changed && effectiveFeedback.evidence != .focusReady) || cycleLen > 0
                 lastPointerWasBlocked = false
             } else {
                 clearPointerMarker()
@@ -7773,36 +8941,36 @@ extension Session {
                 verifiedProgressInBurst = false
                 measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
             }
-            completion.observed(a, evidence: postFeedback.evidence)
+            completion.observed(a, evidence: effectiveFeedback.evidence)
             lastRunEffects = completion.effects
             lastRunInAppEffects = completion.inAppEffects
             if let request = liveJob {
-                liveState.dispatched(a, observed: postFeedback.summary, owner: request.id, step: step)
+                liveState.dispatched(a, observed: effectiveFeedback.summary, owner: request.id, step: step)
             }
-            let outcome = postFeedback.summary
-            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:postFeedback.change,route:postFeedback.route)
+            let outcome = effectiveFeedback.summary
+            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:effectiveFeedback.change,route:effectiveFeedback.route)
             let thoughtNote = stepThoughtBox.text.isEmpty ? "" : "（该步意图：\(String(stepThoughtBox.text.redacted.compact.prefix(72)))）"
             let stepEvidence = a.evidence(in: previous, coordinateSpace: activeCoordSpace)
             let statusTag: String = {
-                if changed || postFeedback.evidence == .focusReady {
+                if changed || effectiveFeedback.evidence == .focusReady {
                     return "[EXECUTED · 已确认生效]"
                 }
-                if postFeedback.evidence == .loading {
+                if effectiveFeedback.evidence == .loading {
                     return "[EXECUTED · 暂时无法确认（画面仍在加载切换）]"
                 }
-                if postFeedback.evidence == .background {
+                if effectiveFeedback.evidence == .background {
                     return "[EXECUTED · 暂时无法确认（页面他处有变化，未自动判生效，请结合前后图自行核实）]"
                 }
                 return "[EXECUTED · 未检测到变化（可能是点偏，也可能是目标已处于预期状态）]"
             }()
             history.append("第\(step)步 \(statusTag)：\(previous.name) / \(stepEvidence)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
-            if let hint = postFeedback.plannerHint {
+            if let hint = effectiveFeedback.plannerHint {
                 history.append(hint)
             }
             if liveTap != nil, let proposal {
                 switch try await handleLivePostAction(
                     proposal, action: a, previous: previous,
-                    postFeedback: postFeedback, changed: changed, hit: hit, point: point,
+                    postFeedback: effectiveFeedback, changed: changed, hit: hit, point: point,
                     review: review, sending: sending, verifyStart: verifyStart, elapsed: elapsed
                 ) {
                 case .returnText(let summary): return summary
@@ -7846,10 +9014,16 @@ extension Session {
                 return "已向当前输入框写入指定内容。"
             }
             if let next = pendingStepActions.first {
-                carryBatch = LiveDispatchGate.current?.generation == turnGeneration &&
+                let isOpaqueR2Now = !practiceMode && TextInputGate.classify(
+                    frame,
+                    focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                    electronHydrating: isElectronHydrating(frame)
+                ) == .r2VerifiedOpaqueZeroAX
+                carryBatch = !isOpaqueR2Now && LiveDispatchGate.current?.generation == turnGeneration &&
                     CompletionTracker.canContinueBatch(next, after: a, before: previous,
                         feedback: postFeedback, reviewed: review, submitted: sending || isItemDelete)
                 if !carryBatch {
+                    pendingStepActions.removeAll()
                     measure("batch.expired", .init(), "前一步未核实或目标已改变，用新画面重新规划", frame: frame)
                 }
             } else if activeBatch?.isEmpty == false {
@@ -7945,7 +9119,10 @@ extension Session {
                         pendingQuery=nil
                         if let site,!siteEntered {
                             frame=try await submitPageQuery(query,receipt:result,site:site,id:id)
-                            latestSubmission="\(frame.pid)|\(frame.ax.windowTitle)|\(latestInput)"
+                            sendAttemptLedger.recordSend(
+                                scopeKey: SendAttemptLedger.scopeKey(pid: frame.pid, windowTitle: frame.ax.windowTitle, text: latestInput),
+                                logicalTaskID: activeLogicalSendTaskID
+                            )
                             try await submittedQuery(query.query,in:frame)
                         } else {
                             history.append("你点击的单行输入框已写入本次搜索词，本机已读回并逐字核对。不要再点击输入框或重复输入。请看图确认是搜索框，若尚未搜索就用 RETURN 一次。")

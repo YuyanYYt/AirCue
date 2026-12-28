@@ -217,6 +217,18 @@ struct AXContext: Sendable {
     var textRegions: [CGRect] = []
     /// Local-only fingerprints of non-editable labels in the focused window.
     var readouts: [AXReadout] = []
+    /// False when AX inspection failed, timed out, or was denied (`Self.empty`).
+    var axReadable: Bool = true
+    /// False when BFS traversal hit a budget cap, deadline, IPC error, or cross-PID child drop.
+    var axTraversalComplete: Bool = true
+    /// False when `kAXFocusedUIElementAttribute` returned an unexpected error, cross-PID OOPIF element, or unreadable node.
+    var axFocusQueryClean: Bool = true
+    /// True when any non-root visited AX node has a semantic non-shell role or any collected item is not a window chrome control.
+    var hasNonShellAXNode: Bool = false
+    /// True when the focused web/container element exposes a valid non-secure `AXEditableAncestor`.
+    var focusedEditableAncestor: Bool = false
+    /// Count of collected window-chrome controls (close/minimize/zoom/fullscreen buttons).
+    var windowControlCount: Int = 0
 }
 
 /// AX reads are synchronous IPC. Run these methods off the main thread.
@@ -247,8 +259,24 @@ final class AXInspector: Sendable {
 
     private static func empty(secure: Bool = false) -> AXContext {
         AXContext(windowTitle: "", windowFrame: nil, items: [],
-                  focusedRole: secure ? "AXSecureTextField" : "", secure: secure, focusedFrame: nil)
+                  focusedRole: secure ? "AXSecureTextField" : "", secure: secure, focusedFrame: nil,
+                  axReadable: false, axTraversalComplete: false, axFocusQueryClean: false)
     }
+
+    private static func axErrorValue(_ raw: AnyObject) -> AXError? {
+        guard CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        let value = raw as! AXValue
+        guard AXValueGetType(value) == .axError else { return nil }
+        var err = AXError.success
+        guard AXValueGetValue(value, .axError, &err) else { return nil }
+        return err
+    }
+
+    private static let nonShellRoles: Set<String> = [
+        "AXWebArea", "AXOutline", "AXTable", "AXList", "AXBrowser", "AXCollection",
+        "AXImage", "AXScrollArea", "AXSplitGroup", "AXSheet", "AXDialog", "AXPopover",
+        "AXTabGroup", "AXLink", "AXStaticText"
+    ]
 
     func snapshot(pid: pid_t, bounds: CGRect) -> AXContext {
         if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
@@ -258,13 +286,83 @@ final class AXInspector: Sendable {
         guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute,
                                            kAXFocusedUIElementAttribute]),
               state[0] as? Bool == true else { return Self.empty() }
-        let focusElem = element(state[2], pid: pid)
-        let focus = focusElem.flatMap(readNode)
-        if focus?.secure == true { return Self.empty(secure: true) }
+        var focusElem: AXUIElement?
+        var focus: Node?
+        var axFocusQueryClean: Bool
+        var unwrappedInsideWebContainer = false
+        let rawFocus = state[2]
+        if CFGetTypeID(rawFocus) == AXUIElementGetTypeID() {
+            let rawElem = rawFocus as! AXUIElement
+            var owner: pid_t = 0
+            if AXUIElementGetPid(rawElem, &owner) == .success, owner == pid {
+                let node = readNode(rawElem)
+                if node?.secure == true { return Self.empty(secure: true) }
+                focusElem = rawElem
+                focus = node
+                axFocusQueryClean = (node != nil)
+            } else {
+                if readNode(rawElem)?.secure == true { return Self.empty(secure: true) }
+                axFocusQueryClean = false
+            }
+        } else if let focusErr = Self.axErrorValue(rawFocus) {
+            axFocusQueryClean = (focusErr == .noValue || focusErr == .attributeUnsupported || focusErr == .notImplemented)
+        } else {
+            axFocusQueryClean = false
+        }
+
+        // Multi-hop cycle-safe focus unwrapping for web/container bridges (up to 4 hops).
+        // Reuses already-fetched `focus.role` so zero redundant kAXRoleAttribute IPCs occur.
+        if var currentElem = focusElem, var currentNode = focus {
+            let unwrapContainers: Set<String> = ["AXWebArea", "AXGroup", "AXScrollArea"]
+            var seenFocus = Set<AXUIElement>()
+            seenFocus.insert(currentElem)
+            var passedWebArea = (currentNode.role == "AXWebArea")
+            for _ in 0..<4 {
+                guard unwrapContainers.contains(currentNode.role), !Task.isCancelled else { break }
+                if DispatchTime.now() >= deadline {
+                    axFocusQueryClean = false
+                    break
+                }
+                var inner: CFTypeRef?
+                let innerStatus = AXUIElementCopyAttributeValue(currentElem, kAXFocusedUIElementAttribute as CFString, &inner)
+                guard innerStatus == .success, let inner, CFGetTypeID(inner) == AXUIElementGetTypeID() else {
+                    if innerStatus != .noValue && innerStatus != .attributeUnsupported && innerStatus != .notImplemented && innerStatus != .success {
+                        axFocusQueryClean = false
+                    }
+                    break
+                }
+                let childElem = inner as! AXUIElement
+                guard seenFocus.insert(childElem).inserted else { break }
+                let childNode = readNode(childElem)
+                if childNode?.secure == true { return Self.empty(secure: true) }
+                var childOwner: pid_t = 0
+                guard AXUIElementGetPid(childElem, &childOwner) == .success, childOwner == pid else {
+                    axFocusQueryClean = false
+                    break
+                }
+                guard let childNode else {
+                    axFocusQueryClean = false
+                    break
+                }
+                if passedWebArea {
+                    unwrappedInsideWebContainer = true
+                }
+                if childNode.role == "AXWebArea" {
+                    passedWebArea = true
+                }
+                currentElem = childElem
+                currentNode = childNode
+            }
+            focusElem = currentElem
+            focus = currentNode
+        }
+
         guard let window = element(state[1], pid: pid), let root = readNode(window),
               !root.hidden, !root.secure, let windowFrame = root.frame,
               windowFrame.intersects(bounds) else { return Self.empty() }
         let visible = windowFrame.intersection(bounds)
+        var traversalIncomplete = false
+        var hasNonShellAXNode = false
         var result = [AXItem]()
         var scrollAreas = [CGRect]()
         var textRegions = [CGRect]()
@@ -276,8 +374,15 @@ final class AXInspector: Sendable {
               DispatchTime.now() < deadline, !Task.isCancelled {
             let (current, depth) = queue[next]
             next += 1
-            guard visited.insert(current).inserted,
-                  let node = depth == 0 ? root : readNode(current), !node.secure, !node.hidden else { continue }
+            guard visited.insert(current).inserted else { continue }
+            guard let node = depth == 0 ? root : readNode(current) else {
+                if depth > 0 { traversalIncomplete = true }
+                continue
+            }
+            guard !node.secure, !node.hidden else { continue }
+            if depth > 0, Self.nonShellRoles.contains(node.role) {
+                hasNonShellAXNode = true
+            }
             if let frame = node.frame, !visible.intersects(frame) { continue }
             // Preserve the existing traversal budget and numbering of actionable elements.
             // Collect static text readouts only (exclude editable inputs so rotating search placeholders/carets never false-credit `.output`).
@@ -302,15 +407,24 @@ final class AXInspector: Sendable {
                 let item = makeItem(id: result.count + 1, node: node, frame: frame,
                                     element: current, window: window)
                 if !item.label.isEmpty || item.canPress || Self.inputRoles.contains(item.role) {
+                    if !item.windowControl {
+                        hasNonShellAXNode = true
+                    }
                     result.append(item)
                 }
             }
-            guard depth < 14, queue.count < 320, DispatchTime.now() < deadline,
-                  !Self.inputRoles.contains(node.role) else { continue }
+            if Self.inputRoles.contains(node.role) { continue }
+            if depth >= 14 || queue.count >= 320 || DispatchTime.now() >= deadline {
+                traversalIncomplete = true
+                continue
+            }
             let limit = min(32, 320 - queue.count)
-            let descendants = children(current, pid: pid, limit: limit, until: deadline)
+            let descendants = children(current, pid: pid, limit: limit, until: deadline, incomplete: &traversalIncomplete)
             if node.role=="AXToolbar" {queue.insert(contentsOf:descendants.map{($0,depth+1)},at:next)}
             else {queue.append(contentsOf: descendants.map { ($0, depth + 1) })}
+        }
+        if next < queue.count || next >= 200 || result.count >= 48 || queue.count >= 320 || DispatchTime.now() >= deadline {
+            traversalIncomplete = true
         }
         if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
         guard !Task.isCancelled, let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {
@@ -324,7 +438,9 @@ final class AXInspector: Sendable {
                let count = (raw as? NSNumber)?.intValue {
                 return count == 0
             }
-            // Chromium/Electron/WebKit inputs often omit AXNumberOfCharacters; check emptiness only on stack without retaining text.
+            // Never copy kAXValueAttribute on AXTextArea (Terminal/iTerm2/large editors may hold huge scrollbacks).
+            guard focus.role != "AXTextArea" else { return nil }
+            // Chromium/Electron/WebKit single-line inputs often omit AXNumberOfCharacters; check emptiness only on stack without retaining text.
             var val: CFTypeRef?
             if AXUIElementCopyAttributeValue(focusElem, kAXValueAttribute as CFString, &val) == .success,
                let text = val as? String {
@@ -334,9 +450,15 @@ final class AXInspector: Sendable {
         }()
         let focusEditable: Bool? = {
             guard let focusElem, let focus, !focus.secure else { return nil }
+            // Container / ambiguous roles cannot be judged non-editable from kAXValueAttribute alone;
+            // return nil (not false) so R2/R3 container clicks and contenteditable editors stay eligible.
+            let containerRoles: Set<String> = [
+                "AXWebArea", "AXWindow", "AXGroup", "AXUnknown", "AXApplication"
+            ]
+            if containerRoles.contains(focus.role) { return nil }
             // Only query kAXValueAttribute settability on text-capable roles & AXCell.
             // Never query non-text AppKit controls (AXCheckBox, AXSwitch, AXRadioButton, AXSlider,
-            // AXDisclosureTriangle, AXScrollBar) whose boolean/numeric AXValue is also settable.
+            // AXButton, AXDisclosureTriangle, AXScrollBar) whose boolean/numeric AXValue is also settable.
             let textOrCellRoles: Set<String> = [
                 "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
                 "AXDateField", "AXTimeField", "AXCell"
@@ -348,10 +470,40 @@ final class AXInspector: Sendable {
             }
             return settable.boolValue
         }()
+        var focusedEditableAncestor = false
+        if let focusElem, let focus, !focus.secure, focusEditable != true {
+            let allowEditableAncestorQuery: Bool
+            if focus.role == "AXTextField" && focusEditable == false {
+                // Explicitly read-only AXTextField: never promote via AXEditableAncestor.
+                allowEditableAncestorQuery = false
+            } else {
+                allowEditableAncestorQuery = unwrappedInsideWebContainer ||
+                    ["AXTextArea", "AXGroup", "AXWebArea"].contains(focus.role)
+            }
+            if allowEditableAncestorQuery {
+                var editableAnc: CFTypeRef?
+                if AXUIElementCopyAttributeValue(focusElem, "AXEditableAncestor" as CFString, &editableAnc) == .success,
+                   let editableAnc, CFGetTypeID(editableAnc) == AXUIElementGetTypeID() {
+                    let ancElem = editableAnc as! AXUIElement
+                    if let ancNode = readNode(ancElem) {
+                        if ancNode.secure { return Self.empty(secure: true) }
+                        var ancOwner: pid_t = 0
+                        if AXUIElementGetPid(ancElem, &ancOwner) == .success, ancOwner == pid, !ancNode.hidden {
+                            focusedEditableAncestor = true
+                        }
+                    }
+                }
+            }
+        }
+        let windowControlCount = result.filter(\.windowControl).count
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
                          scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty, focusedIsEditable: focusEditable,
-                         textRegions: textRegions, readouts: readouts)
+                         textRegions: textRegions, readouts: readouts,
+                         axReadable: true, axTraversalComplete: !traversalIncomplete,
+                         axFocusQueryClean: axFocusQueryClean, hasNonShellAXNode: hasNonShellAXNode,
+                         focusedEditableAncestor: focusedEditableAncestor,
+                         windowControlCount: windowControlCount)
     }
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {
@@ -560,15 +712,45 @@ final class AXInspector: Sendable {
 
     private func children(_ parent: AXUIElement, pid: pid_t, limit: Int,
                           until deadline: DispatchTime) -> [AXUIElement] {
+        var ignored = false
+        return children(parent, pid: pid, limit: limit, until: deadline, incomplete: &ignored)
+    }
+
+    private func children(_ parent: AXUIElement, pid: pid_t, limit: Int,
+                          until deadline: DispatchTime, incomplete: inout Bool) -> [AXUIElement] {
+        guard limit > 0 else {
+            incomplete = true
+            return []
+        }
+        let fetchLimit = limit < Int.max ? limit + 1 : limit
         for key in [kAXVisibleChildrenAttribute, kAXChildrenAttribute] {
-            guard DispatchTime.now() < deadline else { return [] }
-            var raw: CFArray?
-            let status = AXUIElementCopyAttributeValues(parent, key as CFString, 0, limit, &raw)
-            if status == .success, let values = raw as? [AnyObject] {
-                let found=values.prefix(limit).compactMap { element($0, pid: pid) }
-                if !found.isEmpty {return found}
+            guard DispatchTime.now() < deadline else {
+                incomplete = true
+                return []
             }
-            if status == .cannotComplete { break }
+            var raw: CFArray?
+            let status = AXUIElementCopyAttributeValues(parent, key as CFString, 0, fetchLimit, &raw)
+            if status == .success, let values = raw as? [AnyObject] {
+                if values.count > limit {
+                    incomplete = true
+                }
+                let slice = values.prefix(limit)
+                var found = [AXUIElement]()
+                found.reserveCapacity(slice.count)
+                for rawChild in slice {
+                    if let owned = element(rawChild, pid: pid) {
+                        found.append(owned)
+                    } else if CFGetTypeID(rawChild) == AXUIElementGetTypeID() {
+                        // Cross-PID child dropped (OOPIF / embedded helper process)
+                        incomplete = true
+                    }
+                }
+                if !found.isEmpty { return found }
+            }
+            if status == .cannotComplete || status == .apiDisabled {
+                incomplete = true
+                break
+            }
         }
         return []
     }
@@ -1164,17 +1346,22 @@ extension AXInspector {
     }
     /// Chromium and Electron often report `AXWebArea` for the application-level
     /// `kAXFocusedUIElementAttribute` while the actual focused `<input>` lives
-    /// on `AXWebArea`'s own `kAXFocusedUIElementAttribute` or carries `AXFocused == true`.
+    /// nested under `AXWebArea`/`AXGroup`/`AXScrollArea`'s `kAXFocusedUIElementAttribute`.
     private func resolveFocusedChild(from rootFocus: AXUIElement, pid: pid_t) -> AXUIElement {
-        if let role = attributes(rootFocus, [kAXRoleAttribute])?.first as? String,
-           ["AXWebArea", "AXGroup", "AXScrollArea"].contains(role) {
+        let containerRoles: Set<String> = ["AXWebArea", "AXGroup", "AXScrollArea"]
+        var current = rootFocus
+        var seen = Set<AXUIElement>()
+        seen.insert(current)
+        for _ in 0..<4 {
+            guard let role = attributes(current, [kAXRoleAttribute])?.first as? String,
+                  containerRoles.contains(role) else { break }
             var inner: CFTypeRef?
-            if AXUIElementCopyAttributeValue(rootFocus, kAXFocusedUIElementAttribute as CFString, &inner) == .success,
-               let inner, let child = element(inner, pid: pid) {
-                return child
-            }
+            guard AXUIElementCopyAttributeValue(current, kAXFocusedUIElementAttribute as CFString, &inner) == .success,
+                  let inner, let child = element(inner, pid: pid),
+                  seen.insert(child).inserted else { break }
+            current = child
         }
-        return rootFocus
+        return current
     }
 
     private func isFocused(_ field:AXUIElement,pid:pid_t) -> Bool {

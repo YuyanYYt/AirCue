@@ -223,6 +223,67 @@ enum WindowFrames {
         let image=try await SingleFrameOutput.capture(filter,configuration:configuration())
         return (image,routePrefix+".stream",false)
     }
+    /// On-demand 1:1 native Retina ROI capture for visual caret / local edit-state verification.
+    /// Mirrors `captureDesktop`: pass `onlyWindow: nil` for normal display capture excluding AirCue's
+    /// own apps (preserving same-PID popovers/sheets and respecting occluding windows); reserve
+    /// `onlyWindow` ONLY for the `ownMenu` underlay case.
+    /// Defaults `ignoreBlankValidation = true` so uniform empty input boxes (white/dark) succeed.
+    static func captureNativeROI(
+        display: SCDisplay,
+        available: SCShareableContent,
+        onlyWindow: SCWindow? = nil,
+        excludedWindows: [SCWindow],
+        roiInDisplayPoints: CGRect,
+        backingScale: CGFloat,
+        ignoreBlankValidation: Bool = true,
+        validate: () throws -> Void
+    ) async throws -> CGImage {
+        let displayLocal = CGRect(origin: .zero, size: display.frame.size)
+        let clampedROI = roiInDisplayPoints.intersection(displayLocal)
+        guard !clampedROI.isNull, !clampedROI.isEmpty,
+              clampedROI.width >= 4, clampedROI.height >= 4 else {
+            throw DiveError("ROI 区域无效。")
+        }
+        let scale = max(1.0, backingScale.isFinite ? backingScale : 1.0)
+        func configuration() -> SCStreamConfiguration {
+            let config = SCStreamConfiguration()
+            config.sourceRect = clampedROI
+            config.width = max(16, Int((clampedROI.width * scale).rounded()))
+            config.height = max(16, Int((clampedROI.height * scale).rounded()))
+            config.capturesAudio = false
+            config.showsCursor = false
+            config.shouldBeOpaque = true
+            config.scalesToFit = true
+            config.preservesAspectRatio = false
+            config.colorSpaceName = CGColorSpace.sRGB
+            return config
+        }
+        let filter: SCContentFilter
+        if let onlyWindow {
+            filter = SCContentFilter(display: display, including: [onlyWindow])
+        } else {
+            let ownApps = await ownApplications(in: available)
+            filter = !ownApps.isEmpty
+                ? SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+                : SCContentFilter(display: display, excludingWindows: excludedWindows)
+        }
+        try Task.checkCancellation()
+        try validate()
+        do {
+            let shot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration())
+            if shot.width >= 16 && shot.height >= 16 && (ignoreBlankValidation || usable(shot)) {
+                return shot
+            }
+        } catch {
+            guard DesktopCapture.transientCaptureError(error as NSError) != nil else { throw error }
+        }
+        try validate()
+        let image = try await SingleFrameOutput.capture(filter, configuration: configuration())
+        guard image.width >= 16 && image.height >= 16 && (ignoreBlankValidation || usable(image)) else {
+            throw DiveError("ROI 采集尺寸不足。")
+        }
+        return image
+    }
     static func displayCrop(window:CGRect,display:CGRect) -> CGRect? {
         guard display.contains(window),!window.isEmpty else {return nil}
         return window.offsetBy(dx:-display.minX,dy:-display.minY)

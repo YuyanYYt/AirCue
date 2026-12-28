@@ -934,12 +934,185 @@ struct DesktopCapture: Sendable {
         return (preSurface.pid, preSurface.window.id, preSurface.bundle, preSurface.title, luma, cg, captureTicks)
     }
 
+    private static func backingScale(for displayID: CGDirectDisplayID) -> CGFloat {
+        let screens = Thread.isMainThread ? NSScreen.screens : DispatchQueue.main.sync { NSScreen.screens }
+        for screen in screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+               CGDirectDisplayID(num.uint32Value) == displayID {
+                let s = screen.backingScaleFactor
+                if s.isFinite && s >= 1.0 { return s }
+            }
+        }
+        if let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 {
+            let ratio = CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+            if ratio.isFinite && ratio >= 1.5 { return ratio.rounded() }
+        }
+        return 1.0
+    }
+
+    /// On-demand 1:1 native Retina ROI capture for opaque zero-AX / hybrid visual caret checks.
+    /// Multi-display safe; never affects normal full-frame captures and never throws into normal flows.
+    func captureNativeROI(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowBounds: CGRect,
+        roiGlobal: CGRect
+    ) async -> NativeROICapture? {
+        guard !Task.isCancelled,
+              CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return nil
+        }
+        guard !roiGlobal.isNull, !roiGlobal.isEmpty,
+              roiGlobal.minX.isFinite, roiGlobal.minY.isFinite,
+              roiGlobal.width >= 8, roiGlobal.height >= 8 else {
+            return nil
+        }
+
+        let ownPID = getpid()
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ownMenu = frontPID == ownPID && pid > 0
+        if pid > 0 {
+            guard pid != ownPID else { return nil }
+            if let frontPID,
+               frontPID != pid && frontPID != ownPID {
+                return nil
+            }
+            if let app = NSRunningApplication(processIdentifier: pid) {
+                let bundle = app.bundleIdentifier ?? ""
+                if !bundle.isEmpty && (AppTarget.blocked(bundle) || EpisodicFrameArchive.isProtectedVaultBundle(bundle)) {
+                    return nil
+                }
+            }
+            guard inspector.focusProtection(pid: pid) == .clear,
+                  inspector.focusProtection(pid: 0) != .protected,
+                  !inspector.focusInfo(pid: pid).secure else {
+                return nil
+            }
+            if windowID != 0, Window(id: windowID, bounds: windowBounds).reportedUnshared {
+                return nil
+            }
+            if ownMenu {
+                // Mirror captureDesktop: while AirCue's menu/overlay owns focus, verify the
+                // underlay window is still the topmost shared non-AirCue window before isolating it.
+                guard inspector.focusProtection(pid: 0) == .clear,
+                      let app = NSRunningApplication(processIdentifier: pid),
+                      app.activationPolicy == .regular, !app.isHidden,
+                      let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: ownPID),
+                      top.pid == pid, top.shared,
+                      (windowID == 0 || top.window.id == windowID) else {
+                    return nil
+                }
+            }
+        } else {
+            guard inspector.focusProtection(pid: 0) != .protected else { return nil }
+        }
+
+        let available: SCShareableContent
+        if !ownMenu, let cached = shareableCache.get(), !cached.displays.isEmpty {
+            available = cached
+        } else if let fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu),
+                  !fetched.displays.isEmpty {
+            if !ownMenu {
+                shareableCache.set(fetched, ttlMs: 400)
+            }
+            available = fetched
+        } else {
+            return nil
+        }
+
+        guard let display = available.displays.first(where: { $0.frame.contains(roiGlobal.center) })
+            ?? available.displays.first(where: { $0.frame.contains(windowBounds.center) })
+            ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? available.displays.first else {
+            return nil
+        }
+
+        let clippedGlobal = roiGlobal.intersection(display.frame)
+        guard !clippedGlobal.isNull, !clippedGlobal.isEmpty else { return nil }
+        let minX = max(display.frame.minX, floor(clippedGlobal.minX))
+        let minY = max(display.frame.minY, floor(clippedGlobal.minY))
+        let maxX = min(display.frame.maxX, ceil(clippedGlobal.maxX))
+        let maxY = min(display.frame.maxY, ceil(clippedGlobal.maxY))
+        let alignedGlobal = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+        guard alignedGlobal.width >= 8, alignedGlobal.height >= 8 else { return nil }
+        let roiInDisplay = alignedGlobal.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        let scale = Self.backingScale(for: display.displayID)
+
+        // Mirror captureDesktop: pass `onlyWindow: nil` (display capture excluding AirCue's own apps)
+        // whenever AirCue is NOT the frontmost/overlay app so same-PID popovers/sheets are preserved
+        // and occluding foreign windows are never seen underneath. Reserve `onlyWindow` ONLY for the
+        // `ownMenu` underlay case.
+        let matchedWindow: SCWindow?
+        if ownMenu {
+            guard windowID != 0,
+                  let target = available.windows.first(where: {
+                      $0.windowID == windowID && $0.isOnScreen &&
+                      $0.owningApplication?.processID == pid &&
+                      $0.frame.intersects(alignedGlobal)
+                  }) else {
+                return nil
+            }
+            matchedWindow = target
+        } else {
+            matchedWindow = nil
+        }
+        let excluded = matchedWindow != nil ? [] : available.windows.filter { $0.owningApplication?.processID == ownPID }
+
+        guard let cg = try? await WindowFrames.captureNativeROI(
+            display: display,
+            available: available,
+            onlyWindow: matchedWindow,
+            excludedWindows: excluded,
+            roiInDisplayPoints: roiInDisplay,
+            backingScale: scale,
+            ignoreBlankValidation: true,
+            validate: {
+                try Task.checkCancellation()
+                guard CGPreflightScreenCaptureAccess(),
+                      AXIsProcessTrusted(),
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked else {
+                    throw WindowTransition.changing
+                }
+            }
+        ) else {
+            return nil
+        }
+
+        // Post-capture TOCTOU security check
+        guard !Task.isCancelled,
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return nil
+        }
+        if pid > 0 {
+            if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+               frontPID != pid && frontPID != ownPID {
+                return nil
+            }
+            guard inspector.focusProtection(pid: pid) == .clear,
+                  inspector.focusProtection(pid: 0) != .protected else {
+                return nil
+            }
+        }
+        return NativeROICapture(image: cg, roiGlobal: alignedGlobal, backingScale: scale)
+    }
+
     private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }
     func hit(_ point:CGPoint,in frame:Observation) async -> AXItem? {
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
         guard targetPID > 0 else { return nil }
         return inspector.hitTest(pid:targetPID,point:point)
     }
+}
+
+struct NativeROICapture: Sendable {
+    let image: CGImage
+    let roiGlobal: CGRect
+    let backingScale: CGFloat
 }
 
 

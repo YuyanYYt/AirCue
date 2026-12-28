@@ -5,9 +5,21 @@ import Foundation
 
 // MARK: - Window- & Focus-Scoped Text Input License and Positive Capability Gate
 
+/// 4-tier Accessibility surface classification driving positive capability routing:
+/// - `r0ProtectedOrUnavailable`: secure input, protected focus, unreadable AX, or missing window
+/// - `r1RichAX`: standard native / rich AX surfaces (including positive editable focus & keypads)
+/// - `r2VerifiedOpaqueZeroAX`: verified pure zero-AX surfaces (e.g. Qt/SDL/custom-drawn windows like WeChat)
+/// - `r3HybridWebArea`: web/Electron hybrid `AXWebArea` surfaces
+enum AXSurfaceCapability: String, Equatable, Sendable {
+    case r0ProtectedOrUnavailable
+    case r1RichAX
+    case r2VerifiedOpaqueZeroAX
+    case r3HybridWebArea
+}
+
 /// Scoped permission for `.text` dispatch. Bound to a specific foreground process, window,
-/// title, and focused element so switching windows, tabs, focus targets, or user interruption
-/// immediately revokes the license (preventing blind typing into unrelated UI).
+/// title, focused element, and (for opaque surfaces) window bounds & clamped editor band
+/// so switching windows, tabs, focus targets, or user interruption immediately revokes the license.
 struct TextInputLicense: Equatable, Sendable {
     enum Source: String, Equatable, Sendable {
         case editableFocus
@@ -15,6 +27,8 @@ struct TextInputLicense: Equatable, Sendable {
         case editorFocusShortcut
         case verifiedDirectText
         case positiveKeypadWindow
+        case visualCaretFocus
+        case opaqueLocalEditState
     }
 
     let pid: pid_t
@@ -24,12 +38,46 @@ struct TextInputLicense: Equatable, Sendable {
     let focusedFrame: CGRect?
     let source: Source
     let numericOnly: Bool
+    let windowBounds: CGRect?
+    let editorBand: CGRect?
+    let isOneShot: Bool
+
+    init(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowTitle: String,
+        focusedRole: String,
+        focusedFrame: CGRect?,
+        source: Source,
+        numericOnly: Bool,
+        windowBounds: CGRect? = nil,
+        editorBand: CGRect? = nil,
+        isOneShot: Bool = false
+    ) {
+        self.pid = pid
+        self.windowID = windowID
+        self.windowTitle = windowTitle
+        self.focusedRole = focusedRole
+        self.focusedFrame = focusedFrame
+        self.source = source
+        self.numericOnly = numericOnly
+        self.windowBounds = windowBounds
+        self.editorBand = editorBand
+        self.isOneShot = isOneShot
+    }
+
+    var isOpaqueR2: Bool {
+        isOneShot || source == .visualCaretFocus || source == .opaqueLocalEditState
+    }
 
     func matches(_ frame: Observation) -> Bool {
         guard frame.pid == pid,
               frame.windowID == windowID,
               frame.ax.windowTitle == windowTitle,
               frame.ax.focusedRole == focusedRole else {
+            return false
+        }
+        if let wb = windowBounds, !frame.effectiveWindowBounds.close(to: wb, tolerance: 4) {
             return false
         }
         switch (focusedFrame, frame.ax.focusedFrame) {
@@ -63,6 +111,7 @@ enum TextInputGate {
         case nonEditableContainer
         case nonEditableCell
         case numericPayloadRequired
+        case confirmRequired
         case noVerifiedTextTarget
     }
 
@@ -72,6 +121,53 @@ enum TextInputGate {
 
     static let nonEditableContainerRoles: Set<String> = [
         "AXOutline", "AXBrowser", "AXList", "AXRow", "AXTable", "AXCollection"
+    ]
+
+    private static let opaqueZeroAXRoles: Set<String> = [
+        "", "AXWindow", "AXGroup", "AXUnknown", "AXApplication"
+    ]
+
+    private static let highRiskOpaqueBundlePrefixes: [String] = [
+        // GPU / zero-AX terminals
+        "com.mitchellh.ghostty",
+        "org.alacritty",
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "com.github.wez.wezterm",
+        "net.kovidgoyal.kitty",
+        "co.zeit.hyper",
+        "com.raphaelamorim.rio",
+        "org.tabby",
+        "org.xquartz.x11",
+        // Remote Desktop / VMs / Mirroring
+        "com.apple.screensharing",
+        "com.microsoft.rdc.macos",
+        "com.realvnc",
+        "com.teamviewer",
+        "com.anydesk",
+        "com.carriez.flutter_hbb",
+        "com.parallels",
+        "com.utmapp.utm",
+        "com.vmware.fusion",
+        "com.apple.screencontinuity",
+        "tv.parsec"
+    ]
+
+    private static let sensitiveOpaqueSubstrings: [String] = [
+        "密码", "口令", "密钥", "验证码", "支付密码",
+        "password", "passcode", "keychain", "1password", "bitwarden"
+    ]
+
+    private static let textIntentCJKKeywords: [String] = [
+        "发", "回复", "输入", "打字", "写", "填", "搜索", "搜",
+        "改名", "重命名", "备注", "评论", "私信", "聊天", "消息",
+        "提示词", "输入框", "对话框"
+    ]
+
+    private static let textIntentASCIIKeywords: [String] = [
+        "send", "type", "typing", "reply", "message", "search",
+        "input", "edit", "comment", "chat"
     ]
 
     private static let singleDigitLabels: Set<String> = [
@@ -84,8 +180,103 @@ enum TextInputGate {
         "add", "plus", "subtract", "minus", "multiply", "times", "divide", "equals", "equal", "clear", "all clear"
     ]
 
+    /// Classifies an observation into the 4-tier AX surface model.
+    /// Note: `!frame.ax.axTraversalComplete` and `frame.limitedSharing` are NEVER placed into R0
+    /// (they simply disqualify R2 so incomplete/limited surfaces stay on standard R1/R3 checks).
+    static func classify(
+        _ frame: Observation,
+        focusProtectionClear: Bool = true,
+        electronHydrating: Bool = false,
+        secureEventInput: Bool = IsSecureEventInputEnabled()
+    ) -> AXSurfaceCapability {
+        if secureEventInput || frame.ax.secure ||
+            frame.ax.focusedRole == kAXSecureTextFieldSubrole ||
+            isFocusedProtected(in: frame) ||
+            !focusProtectionClear ||
+            isAXUnavailable(in: frame) ||
+            !frame.ax.axReadable ||
+            frame.ax.windowFrame == nil {
+            return .r0ProtectedOrUnavailable
+        }
+        if isEditableFocus(in: frame, secureEventInput: secureEventInput) {
+            return .r1RichAX
+        }
+        if frame.ax.focusedRole == "AXWebArea" {
+            return .r3HybridWebArea
+        }
+        if frame.ax.axReadable &&
+            frame.ax.axTraversalComplete &&
+            frame.ax.axFocusQueryClean &&
+            !electronHydrating &&
+            !frame.limitedSharing &&
+            frame.contentControls == 0 &&
+            !frame.ax.hasNonShellAXNode &&
+            frame.ax.scrollAreas.isEmpty &&
+            frame.ax.textRegions.isEmpty &&
+            frame.ax.readouts.isEmpty &&
+            opaqueZeroAXRoles.contains(frame.ax.focusedRole) &&
+            frame.ax.windowFrame != nil {
+            return .r2VerifiedOpaqueZeroAX
+        }
+        return .r1RichAX
+    }
+
+    /// True for GPU/zero-AX terminals, remote desktops, VMs, screen mirroring, or sensitive
+    /// password/PIN/payment windows where silent auto-typing in opaque R2 surfaces must be denied
+    /// with `.confirmRequired` even if a cursor blinks.
+    static func isHighRiskOpaqueEnvironment(
+        bundle: String,
+        windowTitle: String,
+        goal: String = ""
+    ) -> Bool {
+        let b = bundle.trimmed.lowercased()
+        if !b.isEmpty {
+            if highRiskOpaqueBundlePrefixes.contains(where: { b == $0 || b.hasPrefix($0 + ".") }) {
+                return true
+            }
+            if b.contains("1password") || b.contains("bitwarden") || b.contains("keychain") {
+                return true
+            }
+        }
+        let lowerTitle = windowTitle.trimmed.lowercased()
+        let lowerGoal = goal.trimmed.lowercased()
+        for text in [lowerTitle, lowerGoal] where !text.isEmpty {
+            if sensitiveOpaqueSubstrings.contains(where: { text.contains($0) }) {
+                return true
+            }
+            if containsWholeASCIIWord("pin", in: text) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// True ONLY when `hasEditorBoundsHint` is set OR the goal/target indicates messaging, typing,
+    /// searching, form-filling, or editing. Keeps ordinary non-input clicks in zero-AX apps at 0ms.
+    static func hasTextInputIntent(
+        goal: String,
+        metadataTarget: String? = nil,
+        hasEditorBoundsHint: Bool = false
+    ) -> Bool {
+        if hasEditorBoundsHint { return true }
+        let texts = [goal, metadataTarget ?? ""].map { $0.trimmed }.filter { !$0.isEmpty }
+        guard !texts.isEmpty else { return false }
+        for text in texts {
+            if textIntentCJKKeywords.contains(where: { text.contains($0) }) {
+                return true
+            }
+            let lower = text.lowercased()
+            if textIntentASCIIKeywords.contains(where: { containsASCIIWordPrefix($0, in: lower) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// True ONLY when the focused element is positively verified as editable:
     /// - standard editable input role (and not explicitly read-only `focusedIsEditable == false`), OR
+    /// - an unwrapped web `contenteditable` element (`focusedEditableAncestor == true` on
+    ///   `AXTextArea` / `AXGroup` / `AXWebArea`), OR
     /// - an `AXCell` whose `kAXValueAttribute` is positively settable (`focusedIsEditable == true`)
     ///   and NOT a sidebar mailbox/folder cell.
     /// Non-text AppKit controls (AXCheckBox, AXSwitch, AXSlider, AXRadioButton, etc.) always return false.
@@ -96,7 +287,11 @@ enum TextInputGate {
         let role = frame.ax.focusedRole
         if nonEditableContainerRoles.contains(role) { return false }
         if standardEditableRoles.contains(role) {
-            return frame.ax.focusedIsEditable != false
+            if frame.ax.focusedIsEditable != false { return true }
+            return role == "AXTextArea" && frame.ax.focusedEditableAncestor
+        }
+        if frame.ax.focusedEditableAncestor && ["AXTextArea", "AXGroup", "AXWebArea"].contains(role) {
+            return true
         }
         if role == "AXCell" {
             return frame.ax.focusedIsEditable == true && !looksLikeSidebarListCell(in: frame)
@@ -171,16 +366,24 @@ enum TextInputGate {
         text: String,
         in frame: Observation,
         license: TextInputLicense?,
-        secureEventInput: Bool = IsSecureEventInputEnabled()
+        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        strictMode: Bool = false,
+        focusProtectionClear: Bool = true,
+        electronHydrating: Bool = false,
+        goal: String = ""
     ) -> Decision {
-        guard !secureEventInput, !frame.ax.secure,
-              frame.ax.focusedRole != kAXSecureTextFieldSubrole,
-              !isFocusedProtected(in: frame) else {
+        // 1. R0 Security / Secure / Window Missing / AX Unavailable
+        if secureEventInput || frame.ax.secure ||
+            frame.ax.focusedRole == kAXSecureTextFieldSubrole ||
+            isFocusedProtected(in: frame) ||
+            !focusProtectionClear {
             return .deny(.secureInput)
         }
-        if isAXUnavailable(in: frame) {
+        if isAXUnavailable(in: frame) || !frame.ax.axReadable || frame.ax.windowFrame == nil {
             return .deny(.axUnavailable)
         }
+
+        // 2. Non-editable container / non-editable AXCell
         let role = frame.ax.focusedRole
         if nonEditableContainerRoles.contains(role) {
             return .deny(.nonEditableContainer)
@@ -189,16 +392,46 @@ enum TextInputGate {
             if frame.ax.focusedIsEditable == true && !looksLikeSidebarListCell(in: frame) {
                 return .allow(.editableFocus, numericOnly: false)
             }
-            if let license, license.matches(frame), !license.numericOnly,
-               frame.ax.focusedIsEditable == true && !looksLikeSidebarListCell(in: frame) {
-                return .allow(license.source, numericOnly: false)
-            }
             return .deny(.nonEditableCell)
         }
+
+        // 3. R1 Positive AX Editable Focus
         if isEditableFocus(in: frame, secureEventInput: secureEventInput) {
             return .allow(.editableFocus, numericOnly: false)
         }
+
+        // 4. Strict mode OR High-Risk Opaque Environment when in R2
+        let capability = classify(
+            frame,
+            focusProtectionClear: focusProtectionClear,
+            electronHydrating: electronHydrating,
+            secureEventInput: secureEventInput
+        )
+        let highRiskOpaque = isHighRiskOpaqueEnvironment(
+            bundle: frame.bundle,
+            windowTitle: frame.ax.windowTitle,
+            goal: goal
+        )
+        if capability == .r2VerifiedOpaqueZeroAX && (strictMode || highRiskOpaque) {
+            return .deny(.confirmRequired)
+        }
+
+        // 5. R1 Positive Numeric Keypad
+        if hasPositiveNumericKeypad(in: frame) {
+            if isStrictKeypadPayload(text) {
+                return .allow(.positiveKeypadWindow, numericOnly: true)
+            }
+            return .deny(.numericPayloadRequired)
+        }
+
+        // 6. Valid matching TextInputLicense
         if let license, license.matches(frame) {
+            if license.source == .visualCaretFocus || license.source == .opaqueLocalEditState {
+                if strictMode || highRiskOpaque {
+                    return .deny(.confirmRequired)
+                }
+                return .allow(license.source, numericOnly: false)
+            }
             if license.numericOnly {
                 return isStrictKeypadPayload(text)
                     ? .allow(license.source, numericOnly: true)
@@ -206,17 +439,14 @@ enum TextInputGate {
             }
             return .allow(license.source, numericOnly: false)
         }
-        if hasPositiveNumericKeypad(in: frame) {
-            if isStrictKeypadPayload(text) {
-                return .allow(.positiveKeypadWindow, numericOnly: true)
-            }
-            return .deny(.numericPayloadRequired)
-        }
+
+        // 7. Otherwise
         return .deny(.noVerifiedTextTarget)
     }
 
     /// Computes the updated scoped `TextInputLicense` after an action completes.
     /// Ordinary button clicks NEVER grant a text license; switching windows/titles/focus revokes it.
+    /// Opaque R2 licenses are strictly one-shot (consumed by `.text` and revoked on focus-destroying actions).
     static func updatedLicense(
         previous existing: TextInputLicense?,
         after action: Action,
@@ -227,7 +457,11 @@ enum TextInputGate {
         priorDecision: Decision? = nil,
         secureEventInput: Bool = IsSecureEventInputEnabled()
     ) -> TextInputLicense? {
-        guard !secureEventInput, !frame.ax.secure, frame.ax.focusedRole != kAXSecureTextFieldSubrole else { return nil }
+        guard !secureEventInput, !frame.ax.secure,
+              frame.ax.focusedRole != kAXSecureTextFieldSubrole,
+              !isFocusedProtected(in: frame),
+              frame.ax.axReadable,
+              frame.ax.windowFrame != nil else { return nil }
         if action.kind == .activate || action.kind == .close {
             return isEditableFocus(in: frame, secureEventInput: secureEventInput)
                 ? makeLicense(in: frame, source: .editableFocus, numericOnly: false)
@@ -238,16 +472,36 @@ enum TextInputGate {
         }
         switch action.kind {
         case .search:
-            return makeLicense(in: frame, source: .clickedEditableControl, numericOnly: false)
+            // Never mint an unconditional wildcard license on `.search`; editable focus is already handled above.
+            return nil
         case .text:
+            // One-Shot & Confirm-Override Non-Escalation (Carbon P0-1):
+            // 1. ALL one-shot / opaque R2 licenses are consumed immediately and NEVER upgraded.
+            guard existing?.isOneShot != true, existing?.isOpaqueR2 != true else {
+                return nil
+            }
+            // 2. priorDecision MUST be an explicit non-opaque `.allow(src, numOnly)`
+            //    (NEVER nil, NEVER `.deny(.confirmRequired)` after a user ReviewCard approval).
+            guard case .allow(let src, let numOnly)? = priorDecision,
+                  src != .visualCaretFocus,
+                  src != .opaqueLocalEditState else {
+                return nil
+            }
+            // 3. NEVER mint `.verifiedDirectText` on an R2 verified opaque zero-AX surface.
+            guard classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
+                return nil
+            }
+            // 4. On R3 `AXWebArea`, ONLY allow keeping/minting `.verifiedDirectText` if `existing`
+            //    was already a non-one-shot R1/R3 license matching the surface.
+            if frame.ax.focusedRole == "AXWebArea" {
+                guard let existing, !existing.isOneShot, !existing.isOpaqueR2, existing.matches(frame) else {
+                    return nil
+                }
+            }
             guard feedback.changed else {
                 return (existing?.matches(frame) == true) ? existing : nil
             }
-            let numericOnly: Bool = {
-                if case .allow(_, let numOnly)? = priorDecision { return numOnly }
-                return existing?.numericOnly ?? false
-            }()
-            return makeLicense(in: frame, source: .verifiedDirectText, numericOnly: numericOnly)
+            return makeLicense(in: frame, source: .verifiedDirectText, numericOnly: numOnly)
         case .click, .clickElement:
             // Clicking an ordinary button, tab, link, checkbox, switch, menu item, list cell, or custom
             // HTML div button (hit == nil) must NEVER grant a text-input license unless OS focus genuinely
@@ -263,13 +517,34 @@ enum TextInputGate {
                feedback.changed {
                 return makeLicense(in: frame, source: .clickedEditableControl, numericOnly: false)
             }
-            // Or if ActionFeedback positively confirmed editor/focusReady on AXWebArea without hitting a non-editor control.
-            if frame.ax.focusedRole == "AXWebArea",
-               (feedback.evidence == .editor || feedback.evidence == .focusReady) {
-                return makeLicense(in: frame, source: .clickedEditableControl, numericOnly: false)
+            // Revoke opaque R2 license if the click fell outside `editorBand` (or hit a non-input control / non-left click);
+            // keep only when clicking inside the verified `editorBand` in the same matched frame until replaced by a fresh mint.
+            if let existing, existing.isOpaqueR2 {
+                guard existing.matches(frame),
+                      hit == nil,
+                      action.kind == .click,
+                      (action.button == nil || action.button == "left"),
+                      let band = existing.editorBand,
+                      let pt = try? action.target(in: before),
+                      band.contains(pt) else {
+                    return nil
+                }
+                return existing
             }
             return nil
+        case .scroll, .drag, .stroke, .confirm, .mouseDown, .mouseUp:
+            if existing?.isOpaqueR2 == true {
+                return nil
+            }
+            return (existing?.matches(frame) == true) ? existing : nil
         case .key:
+            if let existing, existing.isOpaqueR2 {
+                let normalizedKeys = (action.keys ?? []).map { $0.trimmed.uppercased() }
+                if (normalizedKeys == ["BACKSPACE"] || normalizedKeys == ["FORWARD_DELETE"]) && existing.matches(frame) {
+                    return existing
+                }
+                return nil
+            }
             let chord = action.keys.flatMap { LiveOperation.normalizedChord($0) } ?? ""
             let focusChords: Set<String> = ["CMD+L", "CMD+F", "CMD+K"]
             if focusChords.contains(chord),
@@ -280,6 +555,43 @@ enum TextInputGate {
         default:
             return (existing?.matches(frame) == true) ? existing : nil
         }
+    }
+
+    static func makeVisualCaretLicense(
+        in frame: Observation,
+        editorBand: CGRect,
+        isOneShot: Bool = true
+    ) -> TextInputLicense {
+        TextInputLicense(
+            pid: frame.pid,
+            windowID: frame.windowID,
+            windowTitle: frame.ax.windowTitle,
+            focusedRole: frame.ax.focusedRole,
+            focusedFrame: frame.ax.focusedFrame,
+            source: .visualCaretFocus,
+            numericOnly: false,
+            windowBounds: frame.effectiveWindowBounds,
+            editorBand: editorBand,
+            isOneShot: isOneShot
+        )
+    }
+
+    static func makeOpaqueEditStateLicense(
+        in frame: Observation,
+        editorBand: CGRect
+    ) -> TextInputLicense {
+        TextInputLicense(
+            pid: frame.pid,
+            windowID: frame.windowID,
+            windowTitle: frame.ax.windowTitle,
+            focusedRole: frame.ax.focusedRole,
+            focusedFrame: frame.ax.focusedFrame,
+            source: .opaqueLocalEditState,
+            numericOnly: false,
+            windowBounds: frame.effectiveWindowBounds,
+            editorBand: editorBand,
+            isOneShot: true
+        )
     }
 
     private static func makeLicense(
@@ -296,6 +608,44 @@ enum TextInputGate {
             source: source,
             numericOnly: numericOnly
         )
+    }
+
+    private static func isASCIILetter(_ u: UnicodeScalar) -> Bool {
+        (u.value >= 65 && u.value <= 90) || (u.value >= 97 && u.value <= 122)
+    }
+
+    private static func containsWholeASCIIWord(_ word: String, in lowerText: String) -> Bool {
+        let scalars = Array(lowerText.unicodeScalars)
+        let target = Array(word.unicodeScalars)
+        guard !target.isEmpty, scalars.count >= target.count else { return false }
+        for i in 0...(scalars.count - target.count) {
+            if i > 0 && isASCIILetter(scalars[i - 1]) { continue }
+            let end = i + target.count
+            if end < scalars.count && isASCIILetter(scalars[end]) { continue }
+            var matched = true
+            for k in 0..<target.count where scalars[i + k] != target[k] {
+                matched = false
+                break
+            }
+            if matched { return true }
+        }
+        return false
+    }
+
+    private static func containsASCIIWordPrefix(_ prefix: String, in lowerText: String) -> Bool {
+        let scalars = Array(lowerText.unicodeScalars)
+        let target = Array(prefix.unicodeScalars)
+        guard !target.isEmpty, scalars.count >= target.count else { return false }
+        for i in 0...(scalars.count - target.count) {
+            if i > 0 && isASCIILetter(scalars[i - 1]) { continue }
+            var matched = true
+            for k in 0..<target.count where scalars[i + k] != target[k] {
+                matched = false
+                break
+            }
+            if matched { return true }
+        }
+        return false
     }
 
     private static func isFocusedProtected(in frame: Observation) -> Bool {

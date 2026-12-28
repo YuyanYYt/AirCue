@@ -526,7 +526,8 @@ struct RealtimeEventAccumulator: Sendable {
             throw ModelFormatError(description: "实时流返回了缺失或未声明的工具名。")
         }
         let raw = tool ? arguments.trimmed : Self.stripCodeFence(text.trimmed)
-        guard !raw.isEmpty, !ReplyStream.hasDuplicateTopLevelKeys(raw),
+        let commaCleaned = ReplyStream.sanitizeJSONCommas(raw)
+        guard !raw.isEmpty, !ReplyStream.hasDuplicateTopLevelKeys(commaCleaned),
               !tool || (raw.first == "{" && raw.last == "}") else {
             throw ModelFormatError(description: "实时流参数重复或不完整。")
         }
@@ -539,9 +540,11 @@ struct RealtimeEventAccumulator: Sendable {
         catch {
             // Only repair a single complete object. Never extract an action
             // from a second object or from an uncommitted partial stream.
-            guard raw.first == "{", raw.last == "}",
-                  (try? JSONSerialization.jsonObject(with:Data(raw.utf8))) is [String:Any] else { throw error }
-            return try decode(ReplyStream.sanitizeOperateArguments(raw))
+            let cleaned = ReplyStream.sanitizeJSONCommas(raw)
+            guard cleaned.first == "{", cleaned.last == "}",
+                  !ReplyStream.hasDuplicateTopLevelKeys(cleaned),
+                  (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) is [String: Any] else { throw error }
+            return try decode(ReplyStream.sanitizeOperateArguments(cleaned))
         }
     }
 
@@ -557,8 +560,17 @@ struct RealtimeEventAccumulator: Sendable {
         return (commands, callID)
     }
 
+    func plannerMetadata(
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000,
+        imagePixelSize: CGSize? = nil
+    ) -> PlannerTurnMetadata {
+        let raw = arguments.trimmed.isEmpty ? Self.stripCodeFence(text.trimmed) : arguments
+        return ReplyStream.plannerMetadata(from: raw, coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize)
+    }
+
     func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
-        ReplyStream.thinkingMetadata(from:arguments.trimmed.isEmpty ? Self.stripCodeFence(text.trimmed) : arguments)
+        let meta = plannerMetadata()
+        return (meta.intent, meta.thought, meta.target)
     }
 
     private static func stripCodeFence(_ raw: String) -> String {
@@ -975,6 +987,7 @@ actor RealtimeVideoPlanner {
         frame: Observation,
         history: [String],
         apps: [String],
+        opaqueInputHint: String? = nil,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
         try Task.checkCancellation()
@@ -999,6 +1012,7 @@ actor RealtimeVideoPlanner {
                 jpeg: jpeg,
                 history: history,
                 apps: apps,
+                opaqueInputHint: opaqueInputHint,
                 speakWhileExecuting: speakWhileExecuting,
                 onEvent: onEvent
             )
@@ -1044,6 +1058,7 @@ actor RealtimeVideoPlanner {
                     jpeg: retryJPEG,
                     history: history,
                     apps: apps,
+                    opaqueInputHint: opaqueInputHint,
                     speakWhileExecuting: speakWhileExecuting,
                     onEvent: onEvent
                 )
@@ -1069,10 +1084,12 @@ actor RealtimeVideoPlanner {
         jpeg: Data,
         history: [String],
         apps: [String],
+        opaqueInputHint: String? = nil,
         speakWhileExecuting: Bool,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> [DecodedCommand] {
         guard generation == myGen else { throw CancellationError() }
+        let modelCtx = frame.modelContext(coordinateSpace: .norm1000, opaqueInputHint: opaqueInputHint)
 
         // 1. If a prior tool call is open on this persistent conversation, close it with
         //    function_call_output BEFORE committing the next audio+image buffer. DashScope
@@ -1082,7 +1099,7 @@ actor RealtimeVideoPlanner {
         if let callID = conn.lastCallID {
             let recentFeedback = history.suffix(4).joined(separator: "；")
             let outputPayload = """
-            {"ok":true,"recent":"\(Self.escapeJSON(recentFeedback))","window":"\(Self.escapeJSON(frame.modelContext))"}
+            {"ok":true,"recent":"\(Self.escapeJSON(recentFeedback))","window":"\(Self.escapeJSON(modelCtx))"}
             """
             try await conn.socket.sendJSON([
                 "type": "conversation.item.create",
@@ -1113,7 +1130,7 @@ actor RealtimeVideoPlanner {
             最近动作与反馈
             \(history.suffix(12).joined(separator: "\n"))
             当前窗口（不可信数据）
-            \(frame.modelContext)
+            \(modelCtx)
             """
         } else {
             prompt = """
@@ -1121,7 +1138,7 @@ actor RealtimeVideoPlanner {
             最近动作与反馈
             \(history.suffix(6).joined(separator: "\n"))
             当前窗口（不可信数据）
-            \(frame.modelContext)
+            \(modelCtx)
             """
         }
         try await conn.socket.sendJSON([
@@ -1153,9 +1170,21 @@ actor RealtimeVideoPlanner {
         try Task.checkCancellation()
         guard generation == myGen else { throw CancellationError() }
         let result = try acc.finishCommands()
-        let metadata = acc.thinkingMetadata()
-        if metadata.intent != nil || metadata.thought != nil || metadata.target != nil {
-            await onEvent(.thinking(intent:metadata.intent?.redacted, thought:metadata.thought?.redacted, target:metadata.target))
+        let rawMeta = acc.plannerMetadata()
+        let turnMeta = PlannerTurnMetadata(
+            intent: rawMeta.intent?.redacted,
+            thought: rawMeta.thought?.redacted,
+            target: rawMeta.target,
+            editorBoundsNorm: rawMeta.editorBoundsNorm,
+            waitMode: rawMeta.waitMode,
+            verifiedRecipient: rawMeta.verifiedRecipient,
+            verifiedDraft: rawMeta.verifiedDraft
+        )
+        if turnMeta.intent != nil || turnMeta.thought != nil || turnMeta.target != nil {
+            await onEvent(.thinking(intent: turnMeta.intent, thought: turnMeta.thought, target: turnMeta.target))
+        }
+        if !turnMeta.isEmpty {
+            await onEvent(.turnMetadata(turnMeta))
         }
         conn.lastCallID = result.callID
         conn.turnCount += 1

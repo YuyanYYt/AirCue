@@ -58,11 +58,21 @@ struct ActionBatch: Sendable {
         return LiveOperation.normalizedChord(keys)
     }
 
-    init?(actions: [Action], in frame: Observation, gateGeneration: UInt64?) {
+    init?(
+        actions: [Action],
+        in frame: Observation,
+        gateGeneration: UInt64?,
+        secureEventInput: Bool = IsSecureEventInputEnabled()
+    ) {
+        // Completely ban micro-batching (e.g. [click, text, RETURN]) on R2 verified opaque zero-AX surfaces
+        // while keeping R1 rich-AX batching 100% fast and intact.
+        guard TextInputGate.classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
+            return nil
+        }
         guard actions.count >= 2, actions.count <= Self.maxTotalSteps,
               let first = actions.first else { return nil }
         let tail = Array(actions.dropFirst())
-        guard Self.isBatchAllowed(first: first, tail: tail, in: frame) else { return nil }
+        guard Self.isBatchAllowed(first: first, tail: tail, in: frame, secureEventInput: secureEventInput) else { return nil }
         if Self.normalizedChord(of: first) == "TAB" {
             guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
                   let origin = frame.ax.focusedFrame else { return nil }
@@ -81,7 +91,15 @@ struct ActionBatch: Sendable {
         self.awaitingFeedback = first.effect
     }
 
-    static func isBatchAllowed(first: Action, tail: [Action], in frame: Observation) -> Bool {
+    static func isBatchAllowed(
+        first: Action,
+        tail: [Action],
+        in frame: Observation,
+        secureEventInput: Bool = IsSecureEventInputEnabled()
+    ) -> Bool {
+        guard TextInputGate.classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
+            return false
+        }
         guard !tail.isEmpty, tail.count + 1 <= maxTotalSteps else { return false }
         // First action must be safe, non-destructive, and not cross-app/drag/close/terminal.
         let allowedFirstKinds: Set<Kind> = [.click, .clickElement, .text, .key]
@@ -165,8 +183,18 @@ struct ActionBatch: Sendable {
     }
 
     /// Pops the next micro-batch action only if all 5 circuit breakers and form TAB guards pass on the fresh `Observation`.
-    mutating func next(in frame: Observation, currentGateGeneration: UInt64?, secureEventInput: Bool = IsSecureEventInputEnabled()) -> Action? {
+    mutating func next(
+        in frame: Observation,
+        currentGateGeneration: UInt64?,
+        license: TextInputLicense? = nil,
+        secureEventInput: Bool = IsSecureEventInputEnabled()
+    ) -> Action? {
         guard !awaitingFeedback, !remaining.isEmpty else { return nil }
+
+        guard TextInputGate.classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
+            invalidate()
+            return nil
+        }
 
         // Circuit Breaker 1: Voice gate generation change (any pause/resume invalidates batch).
         if startGateGeneration != currentGateGeneration {
@@ -212,24 +240,35 @@ struct ActionBatch: Sendable {
             }
             pendingPostTabCheck = false
         } else if candidate.kind == .text {
-            let focusedEditable = TextInputGate.isEditableFocus(in: frame, secureEventInput: secureEventInput)
-            let focusConfirmed: Bool
-            switch lastDispatchedKind {
-            case .click, .clickElement:
-                focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
-            case .key:
-                focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
-                    lastFeedbackEvidence == .focusReady || lastFeedbackChanged
-            case .text:
-                focusConfirmed = lastFeedbackChanged
-            default:
-                focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
-            }
-            let positiveKeypadOK = !focusedEditable &&
-                TextInputGate.evaluate(text: candidate.text ?? "", in: frame, license: nil, secureEventInput: secureEventInput).allowed
-            guard (focusedEditable && focusConfirmed) || positiveKeypadOK else {
+            let decision = TextInputGate.evaluate(
+                text: candidate.text ?? "",
+                in: frame,
+                license: license,
+                secureEventInput: secureEventInput
+            )
+            guard case .allow(let src, _) = decision,
+                  src != .visualCaretFocus, src != .opaqueLocalEditState else {
                 invalidate()
                 return nil
+            }
+            if src != .positiveKeypadWindow {
+                let focusConfirmed: Bool
+                switch lastDispatchedKind {
+                case .click, .clickElement:
+                    focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady ||
+                        (src == .clickedEditableControl && lastFeedbackChanged)
+                case .key:
+                    focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
+                        lastFeedbackEvidence == .focusReady || lastFeedbackChanged
+                case .text:
+                    focusConfirmed = lastFeedbackChanged
+                default:
+                    focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
+                }
+                guard focusConfirmed else {
+                    invalidate()
+                    return nil
+                }
             }
         }
 

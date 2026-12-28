@@ -2455,6 +2455,63 @@ struct ReplyStream {
         return false
     }
 
+    /// String-aware JSON punctuation repair matching Rust `sanitize_json_commas`:
+    /// fixes `,,` -> `,`, `,}` -> `}`, `,]` -> `]`, `{,` -> `{`, `[,` -> `[` ONLY outside
+    /// double-quoted JSON string literals, respecting `\"` and `\\` escapes.
+    static func sanitizeJSONCommas(_ raw: String) -> String {
+        let bytes = Array(raw.utf8)
+        var out = [UInt8]()
+        out.reserveCapacity(bytes.count)
+        var inString = false
+        var escaped = false
+        var lastSig: UInt8? = nil
+        var changed = false
+
+        @inline(__always)
+        func isWS(_ b: UInt8) -> Bool {
+            b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A
+        }
+
+        for idx in 0..<bytes.count {
+            let b = bytes[idx]
+            if inString {
+                out.append(b)
+                if escaped {
+                    escaped = false
+                } else if b == 0x5C { // '\\'
+                    escaped = true
+                } else if b == 0x22 { // '"'
+                    inString = false
+                    lastSig = 0x22
+                }
+                continue
+            }
+            if b == 0x22 { // '"'
+                inString = true
+                out.append(b)
+                continue
+            }
+            if b == 0x2C { // ','
+                let afterOpenOrComma = (lastSig == 0x7B || lastSig == 0x5B || lastSig == 0x2C)
+                var j = idx + 1
+                while j < bytes.count && (isWS(bytes[j]) || bytes[j] == 0x2C) {
+                    j += 1
+                }
+                let beforeClose = (j < bytes.count && (bytes[j] == 0x7D || bytes[j] == 0x5D))
+                if afterOpenOrComma || beforeClose {
+                    changed = true
+                    continue
+                }
+            }
+            out.append(b)
+            if !isWS(b) {
+                lastSig = b
+            }
+        }
+        guard changed, let cleaned = String(bytes: out, encoding: .utf8) else { return raw }
+        return cleaned
+    }
+
     /// Repair benign extra schema fields emitted by OpenAI-compatible VLMs on `operate` tool calls
     /// (e.g., filling both `id` and `x,y` from `#id Role @x,y`, or `click_element` with `x,y` and no `id`,
     /// or `app` / empty `keys` on a click) without weakening strict `Core.parse` validation or duplicate-key checks.
@@ -2526,7 +2583,8 @@ struct ReplyStream {
         guard !objects.isEmpty else { return nil }
         if objects.count == 1 { return objects[0] }
         for candidate in objects {
-            if let data = candidate.data(using: .utf8),
+            let cleanedCandidate = sanitizeJSONCommas(candidate)
+            if let data = cleanedCandidate.data(using: .utf8),
                let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                (dict["kind"] != nil || dict["action"] != nil || dict["type"] != nil) {
                 return candidate
@@ -2541,8 +2599,9 @@ struct ReplyStream {
         imagePixelSize: CGSize? = nil
     ) -> String {
         let trimmed = raw.trimmed
-        guard let slice = extractBalancedActionJSON(trimmed),
-              slice.first == "{", slice.last == "}",
+        guard let extracted = extractBalancedActionJSON(trimmed) else { return raw }
+        let slice = sanitizeJSONCommas(extracted)
+        guard slice.first == "{", slice.last == "}",
               !hasDuplicateTopLevelKeys(slice),
               let data = slice.data(using: .utf8),
               var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -3031,6 +3090,11 @@ struct ReplyStream {
                 obj.removeValue(forKey: metaKey)
             }
         }
+        // Explicitly strip planner turn-metadata fields (parsed via `plannerMetadata(...)`)
+        // and keep them OUT of `allowedKeys` so Rust's strict `deny_unknown_fields` stays intact.
+        for turnMetaKey in ["editor_bounds", "wait_mode", "verified_recipient", "verified_draft"] {
+            obj.removeValue(forKey: turnMetaKey)
+        }
         let allowedKeys: Set<String> = [
             "kind", "action", "type", "primitive", "x", "y", "w", "h", "shape", "label", "color",
             "radius", "startAngle", "start_angle", "endAngle", "end_angle", "strokeWidth", "stroke_width", "center", "size",
@@ -3137,32 +3201,178 @@ struct ReplyStream {
         return status
     }
 
-    func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
-        let firstArgs = toolSlots.first?.arguments.trimmed ?? ""
-        return Self.thinkingMetadata(from: !firstArgs.isEmpty ? firstArgs : Self.stripCodeFence(text.trimmed))
+    func plannerMetadata() -> PlannerTurnMetadata {
+        plannerMetadata(coordinateSpace: coordinateSpace, imagePixelSize: imagePixelSize)
     }
 
-    static func thinkingMetadata(from rawSource: String) -> (intent: String?, thought: String?, target: String?) {
-        guard let start = rawSource.firstIndex(of: "{"),
-              let end = rawSource.lastIndex(of: "}"),
-              start <= end else { return (nil, nil, nil) }
-        let slice = String(rawSource[start...end])
-        guard let obj = try? JSONSerialization.jsonObject(with: Data(slice.utf8)) as? [String: Any] else {
-            return (nil, nil, nil)
+    func plannerMetadata(
+        coordinateSpace: ProviderCapabilities.CoordinateSpace,
+        imagePixelSize: CGSize? = nil
+    ) -> PlannerTurnMetadata {
+        let slotArgs = toolSlots.map { $0.arguments.trimmed }.filter { !$0.isEmpty }
+        let sources: [String]
+        if !slotArgs.isEmpty {
+            sources = slotArgs
+        } else {
+            let fallback = Self.stripCodeFence(text.trimmed)
+            sources = fallback.isEmpty ? [] : [fallback]
         }
+        guard !sources.isEmpty else { return PlannerTurnMetadata() }
+        var intent: String?
+        var thought: String?
+        var target: String?
+        var editorBoundsNorm: CGRect?
+        var waitMode: String?
+        var verifiedRecipient: String?
+        var verifiedDraft: String?
+        for source in sources {
+            let m = Self.plannerMetadata(
+                from: source,
+                coordinateSpace: coordinateSpace,
+                imagePixelSize: imagePixelSize
+            )
+            if intent == nil { intent = m.intent }
+            if thought == nil { thought = m.thought }
+            if target == nil { target = m.target }
+            if editorBoundsNorm == nil { editorBoundsNorm = m.editorBoundsNorm }
+            if waitMode == nil { waitMode = m.waitMode }
+            if verifiedRecipient == nil { verifiedRecipient = m.verifiedRecipient }
+            if verifiedDraft == nil { verifiedDraft = m.verifiedDraft }
+        }
+        return PlannerTurnMetadata(
+            intent: intent,
+            thought: thought,
+            target: target,
+            editorBoundsNorm: editorBoundsNorm,
+            waitMode: waitMode,
+            verifiedRecipient: verifiedRecipient,
+            verifiedDraft: verifiedDraft
+        )
+    }
+
+    static func plannerMetadata(
+        from rawSource: String,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000,
+        imagePixelSize: CGSize? = nil
+    ) -> PlannerTurnMetadata {
+        let parsedObj: [String: Any]? = {
+            if let start = rawSource.firstIndex(of: "{"),
+               let end = rawSource.lastIndex(of: "}"),
+               start <= end {
+                let slice = Self.sanitizeJSONCommas(String(rawSource[start...end]))
+                if let obj = try? JSONSerialization.jsonObject(with: Data(slice.utf8)) as? [String: Any] {
+                    return obj
+                }
+            }
+            if let balanced = Self.extractBalancedActionJSON(rawSource) {
+                let cleaned = Self.sanitizeJSONCommas(balanced)
+                if let obj = try? JSONSerialization.jsonObject(with: Data(cleaned.utf8)) as? [String: Any] {
+                    return obj
+                }
+            }
+            return nil
+        }()
+        guard let obj = parsedObj else { return PlannerTurnMetadata() }
+
         let rawIntent = ((obj["intent"] as? String) ?? (obj["intent_tag"] as? String))?.trimmed
-        let rawThought = ((obj["thought"] as? String) ?? (obj["reason"] as? String))?.trimmed
         let cleanIntent = rawIntent.flatMap { s -> String? in
             let compact = String(s.prefix(10)).trimmed
             return compact.isEmpty ? nil : compact
         }
+        let rawThought = ((obj["thought"] as? String) ?? (obj["reason"] as? String))?.trimmed
         let cleanThought = rawThought.flatMap { s -> String? in
             let compact = String(s.prefix(120)).trimmed
             return compact.isEmpty ? nil : compact
         }
         let target = (obj["target"] as? String)?.trimmed
         let label = target.flatMap { (1...80).contains($0.count) && $0 == $0.redacted && !$0.contains(where: \.isNewline) ? $0 : nil }
-        return (cleanIntent, cleanThought, label)
+
+        let editorBoundsNorm: CGRect? = {
+            guard let rawArr = obj["editor_bounds"] as? [Any], rawArr.count == 4 else { return nil }
+            let nums: [Double] = rawArr.compactMap { v in
+                if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                    let d = n.doubleValue
+                    return d.isFinite ? d : nil
+                }
+                if let s = (v as? String)?.trimmed, let d = Double(s), d.isFinite {
+                    return d
+                }
+                return nil
+            }
+            guard nums.count == 4 else { return nil }
+            let x1 = nums[0], y1 = nums[1], x2 = nums[2], y2 = nums[3]
+            guard x1 >= 0, y1 >= 0, x2 > x1, y2 > y1 else { return nil }
+            let denomW: Double
+            let denomH: Double
+            let maxW: Double
+            let maxH: Double
+            if coordinateSpace == .imagePixels {
+                guard let sz = imagePixelSize,
+                      sz.width.isFinite, sz.height.isFinite,
+                      sz.width > 0, sz.height > 0 else { return nil }
+                denomW = Double(sz.width)
+                denomH = Double(sz.height)
+                maxW = denomW + 40.0
+                maxH = denomH + 40.0
+            } else {
+                denomW = 1000.0
+                denomH = 1000.0
+                maxW = 1000.0
+                maxH = 1000.0
+            }
+            guard x2 <= maxW, y2 <= maxH else { return nil }
+            let nx1 = min(1.0, max(0.0, x1 / denomW))
+            let ny1 = min(1.0, max(0.0, y1 / denomH))
+            let nx2 = min(1.0, max(0.0, x2 / denomW))
+            let ny2 = min(1.0, max(0.0, y2 / denomH))
+            guard nx2 > nx1, ny2 > ny1 else { return nil }
+            return CGRect(x: nx1, y: ny1, width: nx2 - nx1, height: ny2 - ny1)
+        }()
+
+        let waitMode: String? = {
+            guard let raw = (obj["wait_mode"] as? String)?.trimmed.lowercased(),
+                  raw == "condition" || raw == "normal" else { return nil }
+            return raw
+        }()
+
+        func cleanVerifiedText(_ raw: Any?, maxChars: Int) -> String? {
+            guard let s = raw as? String else { return nil }
+            let collapsed = s
+                .components(separatedBy: .newlines)
+                .map(\.trimmed)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let filteredScalars = collapsed.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+            let clean = String(String.UnicodeScalarView(filteredScalars)).trimmed
+            guard !clean.isEmpty else { return nil }
+            let redacted = clean.redacted.trimmed
+            guard !redacted.isEmpty else { return nil }
+            let clipped = String(redacted.prefix(maxChars)).trimmed
+            return clipped.isEmpty ? nil : clipped
+        }
+
+        let verifiedRecipient = cleanVerifiedText(obj["verified_recipient"], maxChars: 80)
+        let verifiedDraft = cleanVerifiedText(obj["verified_draft"], maxChars: 160)
+
+        return PlannerTurnMetadata(
+            intent: cleanIntent,
+            thought: cleanThought,
+            target: label,
+            editorBoundsNorm: editorBoundsNorm,
+            waitMode: waitMode,
+            verifiedRecipient: verifiedRecipient,
+            verifiedDraft: verifiedDraft
+        )
+    }
+
+    func thinkingMetadata() -> (intent: String?, thought: String?, target: String?) {
+        let meta = plannerMetadata()
+        return (meta.intent, meta.thought, meta.target)
+    }
+
+    static func thinkingMetadata(from rawSource: String) -> (intent: String?, thought: String?, target: String?) {
+        let meta = plannerMetadata(from: rawSource)
+        return (meta.intent, meta.thought, meta.target)
     }
 
     static func stripCodeFence(_ raw: String) -> String {
@@ -3174,10 +3384,45 @@ struct ReplyStream {
     }
 }
 
+struct PlannerTurnMetadata: Equatable, Sendable {
+    let intent: String?
+    let thought: String?
+    let target: String?
+    let editorBoundsNorm: CGRect?
+    let waitMode: String?
+    let verifiedRecipient: String?
+    let verifiedDraft: String?
+
+    init(
+        intent: String? = nil,
+        thought: String? = nil,
+        target: String? = nil,
+        editorBoundsNorm: CGRect? = nil,
+        waitMode: String? = nil,
+        verifiedRecipient: String? = nil,
+        verifiedDraft: String? = nil
+    ) {
+        self.intent = intent
+        self.thought = thought
+        self.target = target
+        self.editorBoundsNorm = editorBoundsNorm
+        self.waitMode = waitMode
+        self.verifiedRecipient = verifiedRecipient
+        self.verifiedDraft = verifiedDraft
+    }
+
+    var isEmpty: Bool {
+        intent == nil && thought == nil && target == nil &&
+        editorBoundsNorm == nil && waitMode == nil &&
+        verifiedRecipient == nil && verifiedDraft == nil
+    }
+}
+
 enum PlannerStreamEvent: Sendable {
     case siteStatus(String)
     case spokenDelta(String)
     case thinking(intent: String?, thought: String?, target: String? = nil)
+    case turnMetadata(PlannerTurnMetadata)
     case earlyClickPreview(x: Int, y: Int)
     case command(DecodedCommand)
 }
@@ -3242,6 +3487,7 @@ protocol ActionPlanner: Sendable {
         ephemeral: Bool,
         allowMicroBatch: Bool,
         maxOutputTokensOverride: Int?,
+        opaqueInputHint: String?,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
@@ -3360,6 +3606,7 @@ extension ActionPlanner {
         ephemeral: Bool = false,
         allowMicroBatch: Bool,
         maxOutputTokensOverride: Int? = nil,
+        opaqueInputHint: String? = nil,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
@@ -3367,6 +3614,7 @@ extension ActionPlanner {
         _ = extraImages
         _ = extraImageLabels
         _ = maxOutputTokensOverride
+        _ = opaqueInputHint
         return try await planStreamingWithReply(
             provider: provider,
             goal: goal,
@@ -3825,6 +4073,14 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                                     "description":"仅 done，核对用户要求的整体终态；外放台词/无关杂音静默忽略填 ambient_ignored"]
         properties["evidence"] = ["type":"string", "description":"仅 done，最新画面上证明目标已达到的具体事实"]
         properties["remaining"] = ["type":"string", "description":"仅未完成时，仍需完成或核实的事项"]
+        properties["editor_bounds"] = ["type": "array", "items": ["type": "number"], "minItems": 4, "maxItems": 4,
+                                       "description": "可选：自绘输入框边界 [x1,y1,x2,y2]"]
+        properties["wait_mode"] = ["type": "string", "enum": ["normal", "condition"],
+                                   "description": "仅 wait 可选：条件等待填 condition"]
+        properties["verified_recipient"] = ["type": "string",
+                                            "description": "仅发送前可选：画面核对到的收件人名"]
+        properties["verified_draft"] = ["type": "string",
+                                        "description": "仅发送前可选：输入框核对到的草稿"]
         if siteEvidence {
             properties["site_status"] = ["type": "string", "enum": ["matched", "different", "uncertain"],
                                          "description": "按网站证据如实选择匹配、冲突或无法确认"]
@@ -3872,7 +4128,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "duration_ms": ["type": "integer"], "ms": ["type": "integer"],
                 "speed": ["type": "number"], "relative": ["type": "boolean"],
                 "summary": ["type": "string"], "question": ["type": "string"],
-                "intent": ["type": "string"], "thought": ["type": "string"]
+                "intent": ["type": "string"], "thought": ["type": "string"],
+                "editor_bounds": ["type": "array", "items": ["type": "number"], "minItems": 4, "maxItems": 4, "description": "可选：自绘输入框边界 [x1,y1,x2,y2]"],
+                "wait_mode": ["type": "string", "enum": ["normal", "condition"], "description": "仅 wait 可选：条件等待填 condition"],
+                "verified_recipient": ["type": "string", "description": "仅发送前可选：画面核对到的收件人名"],
+                "verified_draft": ["type": "string", "description": "仅发送前可选：输入框核对到的草稿"]
             ]
             params = ["type": "object", "properties": properties, "required": ["kind"], "additionalProperties": false]
         }
@@ -4739,9 +4999,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         if provider.requiresSiteEvidence, let status = reply.siteStatus() {
             await onEvent(.siteStatus(status))
         }
-        let meta = reply.thinkingMetadata()
-        if meta.intent != nil || meta.thought != nil || meta.target != nil {
-            await onEvent(.thinking(intent: meta.intent, thought: meta.thought, target: meta.target))
+        let turnMeta = reply.plannerMetadata()
+        if turnMeta.intent != nil || turnMeta.thought != nil || turnMeta.target != nil {
+            await onEvent(.thinking(intent: turnMeta.intent, thought: turnMeta.thought, target: turnMeta.target))
+        }
+        if !turnMeta.isEmpty {
+            await onEvent(.turnMetadata(turnMeta))
         }
         let commands = try reply.commands()
         let isAmbientIgnored = commands.contains { cmd in
@@ -4986,6 +5249,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             ephemeral: ephemeral,
             allowMicroBatch: allowMicroBatch,
             maxOutputTokensOverride: nil,
+            opaqueInputHint: nil,
             history: history,
             apps: apps,
             onEvent: onEvent
@@ -5004,17 +5268,18 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         ephemeral: Bool = false,
         allowMicroBatch: Bool,
         maxOutputTokensOverride: Int? = nil,
+        opaqueInputHint: String? = nil,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
         try frame.requireVisualContent()
         if provider.preferences.apiProtocol.isRealtimeProtocol {
-            let cmds = try await realtime.planStreaming(provider: provider, goal: goal, frame: frame, history: history, apps: apps, onEvent: onEvent)
+            let cmds = try await realtime.planStreaming(provider: provider, goal: goal, frame: frame, history: history, apps: apps, opaqueInputHint: opaqueInputHint, onEvent: onEvent)
             return (cmds, "", goal)
         }
         let effectiveCoordinateSpace = Self.effectiveCoordinateSpace(for: provider.preferences.activeProvider)
-        let contextText = frame.modelContext(coordinateSpace: effectiveCoordinateSpace)
+        let contextText = frame.modelContext(coordinateSpace: effectiveCoordinateSpace, opaqueInputHint: opaqueInputHint)
         let isFollowUpKV = (kvSession?.turnCount ?? 0) > 0
         let input: String
         if isFollowUpKV {
