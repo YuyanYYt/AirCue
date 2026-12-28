@@ -149,7 +149,7 @@ object ActionValidator {
         }
         return validate(prepared, allowMultilineText = allowMultilineText).let { res ->
             when (res) {
-                is ValidationResult.Valid -> ValidationResult.Valid(res.action, repaired)
+                is ValidationResult.Valid -> ValidationResult.Valid(res.action, repaired || res.repaired)
                 is ValidationResult.Invalid -> res
             }
         }
@@ -165,7 +165,7 @@ object ActionValidator {
         }
         return validate(action).let { res ->
             when (res) {
-                is ValidationResult.Valid -> ValidationResult.Valid(res.action, repaired)
+                is ValidationResult.Valid -> ValidationResult.Valid(res.action, repaired || res.repaired)
                 is ValidationResult.Invalid -> res
             }
         }
@@ -173,6 +173,7 @@ object ActionValidator {
 
     /** Normalizes and validates an already-parsed [Action] (used by both JSON and DSL paths). */
     fun validate(rawAction: Action, allowMultilineText: Boolean = false): ValidationResult {
+        var touchRepaired = false
         val normalized: Action = when (rawAction) {
             is Action.Click -> {
                 val btn = rawAction.button.trim().lowercase(Locale.ROOT)
@@ -181,7 +182,15 @@ object ActionValidator {
                     rawAction.count in 1..3 &&
                     btn in ALLOWED_BUTTONS
                 if (!ok) return ValidationResult.Invalid(ERR_PARAMS)
-                rawAction.copy(button = btn)
+                when {
+                    btn == "middle" -> return ValidationResult.Invalid(ERR_PARAMS)
+                    btn == "right" && rawAction.count > 1 -> return ValidationResult.Invalid(ERR_PARAMS)
+                    btn == "right" -> {
+                        touchRepaired = true
+                        Action.LongPress(x = rawAction.x, y = rawAction.y, durationMs = 600)
+                    }
+                    else -> rawAction.copy(button = btn)
+                }
             }
             is Action.LongPress -> {
                 val ok = rawAction.x in 0..1000 &&
@@ -230,7 +239,7 @@ object ActionValidator {
                 val ok = rawAction.points.size in 2..64 &&
                     rawAction.points.all { it.isNormalizedValid() } &&
                     rawAction.durationMs in 60..8000 &&
-                    btn in ALLOWED_BUTTONS &&
+                    btn == "left" &&
                     arcLen > 0L &&
                     (rawAction.holdEndMs == null || rawAction.holdEndMs in 0..1000)
                 if (!ok) return ValidationResult.Invalid(ERR_PARAMS)
@@ -381,7 +390,7 @@ object ActionValidator {
                 rawAction.copy(button = btn)
             }
         }
-        return ValidationResult.Valid(normalized, repaired = false)
+        return ValidationResult.Valid(normalized, repaired = touchRepaired)
     }
 
     private fun isSafeAppIdentifier(app: String): Boolean {

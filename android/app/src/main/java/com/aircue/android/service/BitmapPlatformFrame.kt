@@ -38,6 +38,9 @@ class BitmapPlatformFrame(
     @Volatile
     private var recycled: Boolean = false
 
+    @Volatile
+    private var cachedLuma64: ByteArray? = null
+
     /** Increments reference count when sharing across concurrent readers; returns false if closed. */
     fun retain(): Boolean {
         while (true) {
@@ -52,17 +55,26 @@ class BitmapPlatformFrame(
     override fun computeDownsampledLuma(gridW: Int, gridH: Int): ByteArray {
         val safeW = gridW.coerceIn(1, 256)
         val safeH = gridH.coerceIn(1, 256)
-        val out = ByteArray(safeW * safeH)
+        if (safeW == 64 && safeH == 64) {
+            cachedLuma64?.let { return it }
+        }
         synchronized(lock) {
+            if (safeW == 64 && safeH == 64) {
+                cachedLuma64?.let { return it }
+            }
+            val out = ByteArray(safeW * safeH)
             if (recycled || bitmap.isRecycled || width <= 0 || height <= 0) {
                 return out
             }
+            // Row-batched getPixels (~64 JNI calls reusing a ~4KB row buffer instead of 4,096 getPixel calls).
+            val rowBuf = IntArray(width)
             var idx = 0
             for (gy in 0 until safeH) {
                 val py = ((gy.toLong() * height) / safeH).toInt().coerceIn(0, height - 1)
+                bitmap.getPixels(rowBuf, 0, width, 0, py, width, 1)
                 for (gx in 0 until safeW) {
                     val px = ((gx.toLong() * width) / safeW).toInt().coerceIn(0, width - 1)
-                    val argb = bitmap.getPixel(px, py)
+                    val argb = rowBuf[px]
                     val r = (argb shr 16) and 0xFF
                     val g = (argb shr 8) and 0xFF
                     val b = argb and 0xFF
@@ -71,8 +83,11 @@ class BitmapPlatformFrame(
                     out[idx++] = luma.toByte()
                 }
             }
+            if (safeW == 64 && safeH == 64) {
+                cachedLuma64 = out
+            }
+            return out
         }
-        return out
     }
 
     /**
@@ -121,6 +136,96 @@ class BitmapPlatformFrame(
             val stream = ByteArrayOutputStream(32 * 1024)
             scratch!!.compress(Bitmap.CompressFormat.JPEG, safeQuality, stream)
             return stream.toByteArray()
+        } finally {
+            scratch?.let {
+                if (!it.isRecycled) it.recycle()
+            }
+        }
+    }
+
+    /**
+     * Single-allocation, single-resize encoder matching [PlatformFrame.encodeCleanAndAnnotatedJpeg].
+     */
+    override fun encodeCleanAndAnnotatedJpeg(
+        maxEdge: Int,
+        quality: Int,
+        redCross: RedCrossSpec,
+    ): Pair<ByteArray, ByteArray> = encodeCleanAndAnnotatedJpeg(
+        cropLeftPx = 0,
+        cropTopPx = 0,
+        cropRightPx = width,
+        cropBottomPx = height,
+        maxLongSidePx = maxEdge,
+        quality = quality,
+        crossXPx = redCross.xPx,
+        crossYPx = redCross.yPx,
+        redCrossRadiusPx = redCross.radiusPx,
+        redCrossArmPx = redCross.armPx,
+    )
+
+    /**
+     * Single-allocation, single-resize encoder producing `(cleanJpeg, annotatedJpeg)` in one pass:
+     * resizes the cropped region into `scratch` once, compresses `cleanJpeg`, draws the red crosshair
+     * in place onto `scratch`, compresses `annotatedJpeg`, and recycles `scratch` immediately.
+     */
+    fun encodeCleanAndAnnotatedJpeg(
+        cropLeftPx: Int,
+        cropTopPx: Int,
+        cropRightPx: Int,
+        cropBottomPx: Int,
+        maxLongSidePx: Int,
+        quality: Int,
+        crossXPx: Int,
+        crossYPx: Int,
+        redCrossRadiusPx: Int = 14,
+        redCrossArmPx: Int = 21,
+    ): Pair<ByteArray, ByteArray> {
+        val safeQuality = quality.coerceIn(10, 100)
+        val safeLeft = cropLeftPx.coerceIn(0, (width - 1).coerceAtLeast(0))
+        val safeTop = cropTopPx.coerceIn(0, (height - 1).coerceAtLeast(0))
+        val safeRight = cropRightPx.coerceIn(safeLeft + 1, width.coerceAtLeast(safeLeft + 1))
+        val safeBottom = cropBottomPx.coerceIn(safeTop + 1, height.coerceAtLeast(safeTop + 1))
+        val srcW = (safeRight - safeLeft).coerceAtLeast(1)
+        val srcH = (safeBottom - safeTop).coerceAtLeast(1)
+        val (targetW, targetH) = CoordinateMapper.scaledDimensions(
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            maxEdge = maxLongSidePx.coerceAtLeast(14),
+            alignment = 14,
+        )
+        var scratch: Bitmap? = null
+        try {
+            synchronized(lock) {
+                check(!recycled && !bitmap.isRecycled) { "PlatformFrame already closed" }
+                scratch = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(scratch!!)
+                val srcRect = Rect(safeLeft, safeTop, safeRight, safeBottom)
+                val dstRect = Rect(0, 0, targetW, targetH)
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                canvas.drawBitmap(bitmap, srcRect, dstRect, paint)
+            }
+            val cleanStream = ByteArrayOutputStream(32 * 1024)
+            scratch!!.compress(Bitmap.CompressFormat.JPEG, safeQuality, cleanStream)
+            val cleanJpeg = cleanStream.toByteArray()
+
+            drawRedCrossOnCanvas(
+                Canvas(scratch!!),
+                RedCrossSpec(
+                    xPx = crossXPx - safeLeft,
+                    yPx = crossYPx - safeTop,
+                    radiusPx = redCrossRadiusPx,
+                    armPx = redCrossArmPx,
+                ),
+                srcW,
+                srcH,
+                targetW,
+                targetH,
+            )
+            val annotatedStream = ByteArrayOutputStream(32 * 1024)
+            scratch!!.compress(Bitmap.CompressFormat.JPEG, safeQuality, annotatedStream)
+            val annotatedJpeg = annotatedStream.toByteArray()
+
+            return cleanJpeg to annotatedJpeg
         } finally {
             scratch?.let {
                 if (!it.isRecycled) it.recycle()

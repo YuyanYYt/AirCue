@@ -71,8 +71,10 @@ class IdleWaiter(
         isCancelled: () -> Boolean = { false },
         earlyExitPredicate: (suspend () -> Boolean)? = null,
         animCapOverrideMs: Long? = null,
+        quietMsOverrideMs: Long? = null,
     ): SettleOutcome {
-        val effectiveAnimCapMs = (animCapOverrideMs ?: animCapMs).coerceIn(quietMs, hardCapMs)
+        val effectiveQuietMs = (quietMsOverrideMs ?: quietMs).coerceIn(0L, hardCapMs)
+        val effectiveAnimCapMs = (animCapOverrideMs ?: animCapMs).coerceIn(effectiveQuietMs, hardCapMs)
         val startNs = nanoClock()
         var lastActivityNs = startNs
         var sawChange = false
@@ -135,7 +137,7 @@ class IdleWaiter(
                     }
                 } else if (!eventMoved) {
                     val quietSoFar = (nanoClock() - lastActivityNs) / 1_000_000L
-                    if (quietSoFar >= quietMs) {
+                    if (quietSoFar >= effectiveQuietMs) {
                         animatingSinceNs = null
                     }
                 }
@@ -144,12 +146,12 @@ class IdleWaiter(
                 val elapsedMs = if (nowNs >= startNs) (nowNs - startNs) / 1_000_000L else 0L
                 val quietElapsedMs = if (nowNs >= lastActivityNs) (nowNs - lastActivityNs) / 1_000_000L else 0L
 
-                if (quietElapsedMs >= quietMs && !eventMoved && !deltaMoved) {
+                if (quietElapsedMs >= effectiveQuietMs && !eventMoved && !deltaMoved) {
                     return SettleOutcome(SettleExitReason.QUIET, elapsedMs, samples, sawChange, lastDelta)
                 }
 
-                val animStart = animatingSinceNs
-                if (animStart != null && ((nowNs - animStart) / 1_000_000L) >= effectiveAnimCapMs) {
+                // Total animCap measured from startNs (action completion), not after initial dwell.
+                if (animatingSinceNs != null && elapsedMs >= effectiveAnimCapMs) {
                     return SettleOutcome(SettleExitReason.ANIM_CAP, elapsedMs, samples, sawChange, lastDelta)
                 }
 

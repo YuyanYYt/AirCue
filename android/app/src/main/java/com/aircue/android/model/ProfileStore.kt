@@ -93,6 +93,30 @@ class ProfileStore(
         validated
     }
 
+    /**
+     * Updates the active profile in-place (including safe rename).
+     * Rejects renaming onto any name in [ProfileStoreSnapshot.otherProfiles] and never leaves
+     * a ghost copy of the previous active profile name.
+     */
+    fun updateActiveProfile(profile: ModelProfile): ModelProfile = synchronized(lock) {
+        val current = loadSnapshot()
+        val forbiddenNames = current.otherProfiles.map { it.name }.toSet()
+        val validated = profile.validated(existingOtherNames = forbiddenNames, allowIncomplete = false)
+        val next = ProfileStoreSnapshot(activeProfile = validated, otherProfiles = current.otherProfiles)
+        persistSnapshotLocked(next)
+        validated
+    }
+
+    /** Zero-side-effect API key format check matching [putKey] / [putSpeechKey] constraints. */
+    fun validateKeyFormat(rawKey: String) {
+        validateApiKey(rawKey)
+    }
+
+    /** Restores a previously captured snapshot on disk and in memory (for transactional rollback). */
+    fun restoreSnapshot(snapshot: ProfileStoreSnapshot) = synchronized(lock) {
+        persistSnapshotLocked(snapshot)
+    }
+
     fun saveNewOrUpdateProfile(profile: ModelProfile, setActive: Boolean = true): ModelProfile = synchronized(lock) {
         val current = loadSnapshot()
         val existingOthers = current.otherProfiles.filter { it.name != profile.profileTitle }
@@ -113,6 +137,25 @@ class ProfileStore(
         }
         persistSnapshotLocked(next)
         validated
+    }
+
+    fun createBlankProfile(): ModelProfile = synchronized(lock) {
+        val current = loadSnapshot()
+        val existingNames = current.allProfiles.map { it.name }.toSet()
+        var n = 1
+        var candidate = "新方案 $n"
+        while (candidate in existingNames) {
+            n++
+            candidate = "新方案 $n"
+        }
+        val blank = ModelProfile.blank(candidate)
+        val others = current.otherProfiles.toMutableList()
+        if (hasSettings(current.activeProfile)) {
+            others.add(current.activeProfile)
+        }
+        val next = ProfileStoreSnapshot(activeProfile = blank, otherProfiles = others)
+        persistSnapshotLocked(next)
+        blank
     }
 
     fun duplicateActiveProfile(): ModelProfile = synchronized(lock) {
@@ -199,23 +242,33 @@ class ProfileStore(
     fun exportProfileJson(profile: ModelProfile): String =
         StrictJson.stringify(encodeProfile(profile.copy(allowRealtimeScreen = null)), sortObjectKeys = true)
 
+    /** Returns a snapshot copy of Base64-encoded encrypted credential slots (zero plaintext exposure). */
+    fun snapshotEncryptedCredentials(): Map<String, String> = synchronized(lock) {
+        LinkedHashMap(loadEncryptedMapLocked())
+    }
+
+    /** Restores previously captured Base64-encoded encrypted credential slots on disk and in memory. */
+    fun restoreEncryptedCredentials(backup: Map<String, String>) = synchronized(lock) {
+        persistEncryptedMapLocked(LinkedHashMap(backup))
+    }
+
     fun putKey(apiKey: String, endpoint: String) = synchronized(lock) {
         val clean = validateApiKey(apiKey)
         val normalized = EndpointValidator.normalize(endpoint)
-        val map = loadEncryptedMapLocked()
+        val nextMap = LinkedHashMap(loadEncryptedMapLocked())
         val encrypted = cipher.encrypt(clean.toByteArray(StandardCharsets.UTF_8), aadFor(normalized))
-        map[normalized] = encrypted.encodeBase64()
-        persistEncryptedMapLocked(map)
+        nextMap[normalized] = encrypted.encodeBase64()
+        persistEncryptedMapLocked(nextMap)
     }
 
     fun clearKey(endpoint: String) = synchronized(lock) {
         val normalized = runCatching { EndpointValidator.normalize(endpoint) }.getOrNull() ?: return
-        val map = loadEncryptedMapLocked()
+        val nextMap = LinkedHashMap(loadEncryptedMapLocked())
         var changed = false
         for (k in EndpointValidator.candidateVaultKeys(normalized)) {
-            if (map.remove(k) != null) changed = true
+            if (nextMap.remove(k) != null) changed = true
         }
-        if (changed) persistEncryptedMapLocked(map)
+        if (changed) persistEncryptedMapLocked(nextMap)
     }
 
     fun getKey(endpoint: String): SecretReadResult = synchronized(lock) {
@@ -247,26 +300,42 @@ class ProfileStore(
         val clean = validateApiKey(apiKey)
         val normalized = EndpointValidator.normalize(endpoint)
         val slot = speechSlot(normalized)
-        val map = loadEncryptedMapLocked()
+        val nextMap = LinkedHashMap(loadEncryptedMapLocked())
         val encrypted = cipher.encrypt(clean.toByteArray(StandardCharsets.UTF_8), aadFor(slot))
-        map[slot] = encrypted.encodeBase64()
-        persistEncryptedMapLocked(map)
+        nextMap[slot] = encrypted.encodeBase64()
+        persistEncryptedMapLocked(nextMap)
     }
 
     fun clearSpeechKey(endpoint: String) = synchronized(lock) {
         val normalized = runCatching { EndpointValidator.normalize(endpoint) }.getOrNull() ?: return
-        val map = loadEncryptedMapLocked()
+        val nextMap = LinkedHashMap(loadEncryptedMapLocked())
         var changed = false
         for (k in EndpointValidator.candidateVaultKeys(normalized)) {
-            if (map.remove(speechSlot(k)) != null) changed = true
+            if (nextMap.remove(speechSlot(k)) != null) changed = true
         }
-        if (changed) persistEncryptedMapLocked(map)
+        if (changed) persistEncryptedMapLocked(nextMap)
     }
 
     fun hasDedicatedSpeechKey(endpoint: String): Boolean = synchronized(lock) {
         val normalized = runCatching { EndpointValidator.normalize(endpoint) }.getOrNull() ?: return false
         val map = loadEncryptedMapLocked()
         return EndpointValidator.candidateVaultKeys(normalized).any { !map[speechSlot(it)].isNullOrEmpty() }
+    }
+
+    /** Strictly reads only the dedicated speech key slot for [endpoint]; never falls back to the primary key slot. */
+    fun getSpeechKeyExact(endpoint: String): SecretReadResult = synchronized(lock) {
+        val normalized = runCatching { EndpointValidator.normalize(endpoint) }.getOrNull()
+            ?: return SecretReadResult.NotConfigured
+        val map = loadEncryptedMapLocked()
+        for (k in EndpointValidator.candidateVaultKeys(normalized)) {
+            val slot = speechSlot(k)
+            val encoded = map[slot] ?: continue
+            return decryptSlot(encoded, slot)
+        }
+        if (credentialsCorrupt) {
+            return SecretReadResult.NeedsReentry("本地加密凭据文件已损坏，请重新输入 API 密钥。")
+        }
+        return SecretReadResult.NotConfigured
     }
 
     fun getSpeechKey(endpoint: String): SecretReadResult = synchronized(lock) {
@@ -561,7 +630,7 @@ class ProfileStore(
             directorProviderId = obj["directorProviderId"]?.asStringOrNull(),
             directorModel = obj["directorModel"]?.asStringOrNull().orEmpty(),
             directorThinking = ThinkingMode.fromWireName(obj["directorThinking"]?.asStringOrNull()),
-            speakWhileExecuting = obj["speakWhileExecuting"]?.asBoolOrNull() ?: true,
+            speakWhileExecuting = obj["speakWhileExecuting"]?.asBoolOrNull() ?: false,
             longTermMemoryEnabled = obj["longTermMemoryEnabled"]?.asBoolOrNull() ?: true
         )
     }

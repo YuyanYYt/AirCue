@@ -65,6 +65,15 @@ object ServiceRuntimeBridge {
     var onStopRequested: (() -> Unit)? = null
 
     @Volatile
+    var onNotificationEmergencyStop: (() -> Unit)? = null
+
+    @Volatile
+    var onNotificationStopVoice: (() -> Unit)? = null
+
+    @Volatile
+    var onVoiceServiceDestroyed: (() -> Unit)? = null
+
+    @Volatile
     var onOverlayCloseRequested: (() -> Unit)? = null
 
     @Volatile
@@ -128,11 +137,19 @@ object ServiceRuntimeBridge {
     }
 
     fun clearActiveProjection(target: MediaProjection? = null) {
-        val prev = activeProjection.get()
-        if (target == null || prev === target) {
-            activeProjection.set(null)
-            _projectionActive.value = false
-            pendingProjectionGrant.set(null)
+        val transitioned = synchronized(this) {
+            val prev = activeProjection.get()
+            if (target == null || prev === target) {
+                activeProjection.set(null)
+                _projectionActive.value = false
+                pendingProjectionGrant.set(null)
+                prev != null
+            } else {
+                false
+            }
+        }
+        // Only notify on a real non-null -> null transition to prevent duplicate/recursive stops (A16).
+        if (transitioned) {
             onProjectionStopped?.invoke()
         }
     }

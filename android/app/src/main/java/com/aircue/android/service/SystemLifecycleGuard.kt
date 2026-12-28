@@ -26,6 +26,7 @@ class SystemLifecycleGuard(
     private val onPrivacyPolicyChanged: (policy: RiskPolicy, packageName: String, activityName: String, windowTitle: String, reason: String) -> Unit,
     private val onGeometryChanged: (geometryEpoch: Long, rotation: Int) -> Unit,
     private val customHardBlockPackages: Set<String> = emptySet(),
+    private val onUnlockEvent: ((evaluated: RiskPolicy) -> Unit)? = null,
 ) {
     private val keyguardManager = context.getSystemService(KeyguardManager::class.java)
     private val displayManager = context.getSystemService(DisplayManager::class.java)
@@ -78,7 +79,6 @@ class SystemLifecycleGuard(
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     screenInteractive = true
-                    // Re-evaluate the actual foreground app on unlock (never blindly reset Alipay/1Password to ALLOW).
                     val evaluated = PasswordManagerBlocklist.evaluate(
                         packageName = lastPackage,
                         activityName = lastActivityName,
@@ -86,10 +86,18 @@ class SystemLifecycleGuard(
                         customHardBlockPackages = customHardBlockPackages,
                     )
                     lastPolicy = evaluated
-                    if (evaluated == RiskPolicy.HARD_BLOCK) {
-                        onHardPrivacyTrigger("user_unlocked_on_hard_block:$lastPackage")
+                    if (onUnlockEvent != null) {
+                        if (evaluated == RiskPolicy.HARD_BLOCK) {
+                            onHardPrivacyTrigger("user_unlocked_on_hard_block:$lastPackage")
+                        }
+                        // Outer unlock gate holds mute via unlockRecheckPending until A11y verifies real app windows.
+                        onUnlockEvent.invoke(evaluated)
                     } else {
-                        onPrivacyPolicyChanged(evaluated, lastPackage, lastActivityName, lastWindowTitle, "user_unlocked")
+                        if (evaluated == RiskPolicy.HARD_BLOCK) {
+                            onHardPrivacyTrigger("user_unlocked_on_hard_block:$lastPackage")
+                        } else {
+                            onPrivacyPolicyChanged(evaluated, lastPackage, lastActivityName, lastWindowTitle, "user_unlocked")
+                        }
                     }
                 }
             }

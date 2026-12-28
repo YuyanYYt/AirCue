@@ -6,9 +6,37 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class EndpointAndProfileTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private class TestCipher : SecretCipher {
+        private val key: SecretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        private val rng = SecureRandom()
+        override fun encrypt(plaintext: ByteArray, aad: ByteArray): EncryptedBlob {
+            val iv = ByteArray(12).also { rng.nextBytes(it) }
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            return EncryptedBlob(iv = iv, ciphertext = cipher.doFinal(plaintext))
+        }
+        override fun decrypt(blob: EncryptedBlob, aad: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.iv))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(blob.ciphertext)
+        }
+    }
 
     @Test
     fun normalizesValidHttpsAndLocalEndpoints() {
@@ -212,5 +240,305 @@ class EndpointAndProfileTest {
         assertNull(ProviderCapabilities.inferredFixedTemperature("gpt-4o"))
         assertFalse(ProviderCapabilities.inferredSupportsThinkingDisable("minimax-m4-preview"))
         assertTrue(ProviderCapabilities.inferredSupportsThinkingDisable("deepseek-v4"))
+    }
+
+    @Test
+    fun createBlankProfileArchivesConfiguredActiveAndAvoidsNameCollisions() {
+        val dir = tempFolder.newFolder("blank-profile-store")
+        val store = ProfileStore(dir, TestCipher())
+
+        // Initial active profile is blank -> creating blank does NOT archive the empty one.
+        val firstBlank = store.createBlankProfile()
+        assertEquals("新方案 1", firstBlank.name)
+        assertTrue(store.loadSnapshot().otherProfiles.isEmpty())
+
+        // Save a configured profile named "新方案 2" to force collision avoidance.
+        val configured = ModelProfile(
+            name = "新方案 2",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p1",
+                    name = "OpenAI",
+                    baseUrl = "https://api.openai.com/v1",
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "gpt-4o"
+                )
+            ),
+            activeProviderId = "p1"
+        )
+        store.saveNewOrUpdateProfile(configured, setActive = true)
+
+        // Pre-seed "新方案 1" in others as well to ensure both collisions are skipped.
+        val extra = configured.copy(name = "新方案 1")
+        store.saveNewOrUpdateProfile(extra, setActive = false)
+
+        val created = store.createBlankProfile()
+        assertEquals("新方案 3", created.name)
+        val snap = store.loadSnapshot()
+        assertEquals("新方案 3", snap.activeProfile.name)
+        assertEquals("", snap.activeProfile.model)
+        assertEquals("", snap.activeProfile.activeEndpoint)
+        assertTrue("configured active profile must be archived", snap.otherProfiles.any { it.name == "新方案 2" && it.model == "gpt-4o" })
+        assertTrue(snap.otherProfiles.any { it.name == "新方案 1" })
+    }
+
+    @Test
+    fun getSpeechKeyExactNeverFallsBackToPrimaryKey() {
+        val dir = tempFolder.newFolder("speech-exact-store")
+        val store = ProfileStore(dir, TestCipher())
+        val ep = "https://api.openai.com/v1"
+        val primary = "sk-primary-only-123456"
+        val speech = "sk-speech-only-654321"
+
+        store.putKey(primary, ep)
+        // Legacy getSpeechKey falls back to primary.
+        assertEquals(SecretReadResult.Found(primary), store.getSpeechKey(ep))
+        // Strict getSpeechKeyExact must NOT fall back to primary slot.
+        assertEquals(SecretReadResult.NotConfigured, store.getSpeechKeyExact(ep))
+
+        store.putSpeechKey(speech, ep)
+        assertEquals(SecretReadResult.Found(speech), store.getSpeechKeyExact(ep))
+        store.clearSpeechKey(ep)
+        assertEquals(SecretReadResult.NotConfigured, store.getSpeechKeyExact(ep))
+        assertEquals(SecretReadResult.Found(primary), store.getKey(ep))
+    }
+
+    @Test
+    fun normalizeAndSameOriginEnforceStrictHostPortAndSchemeRules() {
+        // normalize rejects empty '@', trailing dot, and fragment
+        for (bad in listOf(
+            "https://@api.openai.com/v1",
+            "https://api.openai.com./v1",
+            "https://api.openai.com/v1#frag",
+            "https://user:pass@api.openai.com/v1",
+        )) {
+            var failed = false
+            try {
+                EndpointValidator.normalize(bad)
+            } catch (_: IllegalArgumentException) {
+                failed = true
+            }
+            assertTrue("Expected normalize to reject $bad", failed)
+        }
+
+        // sameOrigin across https/wss and loopback http/ws
+        assertTrue(EndpointValidator.sameOrigin("https://API.OpenAI.com/v1", "wss://api.openai.com:443/v1/realtime?model=gpt-4o"))
+        assertTrue(EndpointValidator.sameOrigin("http://127.0.0.1:8080/v1", "ws://127.0.0.1:8080/realtime"))
+        assertTrue(EndpointValidator.sameOrigin("http://localhost/v1", "ws://LOCALHOST:80/ws"))
+        assertFalse(EndpointValidator.sameOrigin("https://api.openai.com/v1", "https://api.openai.com:8443/v1"))
+        assertFalse(EndpointValidator.sameOrigin("https://api.openai.com/v1", "https://api.example.com/v1"))
+        assertFalse(EndpointValidator.sameOrigin("https://api.openai.com/v1", "https://api.openai.com./v1"))
+        assertFalse(EndpointValidator.sameOrigin("https://@api.openai.com/v1", "https://api.openai.com/v1"))
+        assertFalse(EndpointValidator.sameOrigin("https://api.openai.com/v1#x", "https://api.openai.com/v1"))
+        assertFalse(EndpointValidator.sameOrigin("http://192.168.1.5:8080/v1", "ws://192.168.1.5:8080/ws"))
+        assertFalse(EndpointValidator.sameOrigin("ws://api.openai.com/v1", "wss://api.openai.com/v1"))
+    }
+
+    @Test
+    fun realtimeProfileWithoutHttpGroundingIsRejectedOnFullValidation() {
+        val omniOnly = ModelProfile(
+            name = "实时单通道",
+            providers = listOf(
+                ProviderPreset(
+                    id = "rt",
+                    name = "Omni",
+                    baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    apiProtocol = ApiProtocol.REALTIME,
+                    model = "qwen3.8-omni-flash-realtime",
+                )
+            ),
+            activeProviderId = "rt",
+        )
+        var rejected = false
+        try {
+            omniOnly.validated(allowIncomplete = false)
+        } catch (e: IllegalArgumentException) {
+            rejected = e.message.orEmpty().contains("当前预览版暂不支持单通道实时看屏")
+        }
+        assertTrue("Expected realtime without grounding to be rejected", rejected)
+
+        // Adding a valid HTTP grounding provider allows saving.
+        val withGrounding = ModelProfile(
+            name = "实时+定位",
+            providers = listOf(
+                ProviderPreset(
+                    id = "vl",
+                    name = "VL",
+                    baseUrl = "https://api.openai.com/v1",
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "gpt-4o",
+                ),
+                ProviderPreset(
+                    id = "rt",
+                    name = "Omni",
+                    baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    apiProtocol = ApiProtocol.REALTIME,
+                    model = "qwen3.8-omni-flash-realtime",
+                    groundingProviderId = "vl",
+                )
+            ),
+            activeProviderId = "rt",
+        )
+        val ok = withGrounding.validated(allowIncomplete = false)
+        assertEquals("gpt-4o", ok.effectiveGroundingModel)
+    }
+
+    @Test
+    fun updateActiveProfilePreventsOverwriteAndGhostRenameAndSupportsKeyValidationAndRollback() {
+        val dir = tempFolder.newFolder("update-active-store")
+        val store = ProfileStore(dir, TestCipher())
+        val pA = ModelProfile(
+            name = "A",
+            providers = listOf(ProviderPreset(id = "a", name = "A", baseUrl = "https://api.openai.com/v1", model = "gpt-4o")),
+            activeProviderId = "a",
+        )
+        val pB = ModelProfile(
+            name = "B",
+            providers = listOf(ProviderPreset(id = "b", name = "B", baseUrl = "https://api.deepseek.com/v1", model = "deepseek-v4")),
+            activeProviderId = "b",
+        )
+        store.saveNewOrUpdateProfile(pA, setActive = true)
+        store.saveNewOrUpdateProfile(pB, setActive = false)
+        val beforeRename = store.loadSnapshot()
+
+        // A -> B must throw and NOT overwrite B.
+        var collide = false
+        try {
+            store.updateActiveProfile(pA.copy(name = "B"))
+        } catch (_: IllegalArgumentException) {
+            collide = true
+        }
+        assertTrue("Expected rename A -> B collision failure", collide)
+        assertEquals("A", store.loadSnapshot().activeProfile.name)
+        assertEquals(listOf("B"), store.loadSnapshot().otherProfiles.map { it.name })
+
+        // A -> C renames in place without leaving ghost A.
+        store.updateActiveProfile(pA.copy(name = "C"))
+        assertEquals("C", store.loadSnapshot().activeProfile.name)
+        assertEquals(listOf("B"), store.loadSnapshot().otherProfiles.map { it.name })
+
+        // Rollback restores prior snapshot cleanly on disk and memory.
+        store.restoreSnapshot(beforeRename)
+        val reloaded = ProfileStore(dir, TestCipher()).loadSnapshot()
+        assertEquals("A", reloaded.activeProfile.name)
+        assertEquals(listOf("B"), reloaded.otherProfiles.map { it.name })
+
+        // validateKeyFormat has zero side effects and rejects whitespace/empty.
+        store.validateKeyFormat("sk-valid-key-123456")
+        var badKey = false
+        try {
+            store.validateKeyFormat("bad key with space")
+        } catch (_: IllegalArgumentException) {
+            badKey = true
+        }
+        assertTrue(badKey)
+    }
+
+    @Test
+    fun realtimeWithHttpGroundingStaysRealtimePlusVisionAndDoesNotCollapseToOmniShared() {
+        val hybrid = ModelProfile(
+            name = "同端点实时+HTTP定位",
+            providers = listOf(
+                ProviderPreset(
+                    id = "vl",
+                    name = "VL",
+                    baseUrl = "https://api.openai.com/v1",
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "gpt-4o",
+                ),
+                ProviderPreset(
+                    id = "rt",
+                    name = "RT",
+                    baseUrl = "https://api.openai.com/v1",
+                    apiProtocol = ApiProtocol.REALTIME,
+                    model = "gpt-4o-realtime-preview",
+                    groundingProviderId = "vl",
+                ),
+            ),
+            activeProviderId = "rt",
+            useRealtimeVoiceChannel = true,
+            speechModel = "gpt-4o-realtime-preview",
+        )
+        assertEquals(CompositionMode.REALTIME_PLUS_VISION, hybrid.compositionMode)
+    }
+
+    @Test
+    fun credentialSnapshotRollbackAndCopyOnWritePreventDirtyMemoryOnWriteFailure() {
+        val dir = tempFolder.newFolder("cow-vault")
+        val cipher = TestCipher()
+        val store = ProfileStore(dir, cipher)
+        val ep = "https://api.openai.com/v1"
+        val origKey = "sk-orig-key-123456"
+        val nextKey = "sk-next-key-654321"
+
+        store.putKey(origKey, ep)
+        val backup = store.snapshotEncryptedCredentials()
+        assertFalse("backup must contain ciphertext only", backup.values.any { it.contains(origKey) })
+
+        store.putKey(nextKey, ep)
+        assertEquals(SecretReadResult.Found(nextKey), store.getKey(ep))
+
+        store.restoreEncryptedCredentials(backup)
+        assertEquals(SecretReadResult.Found(origKey), store.getKey(ep))
+        assertEquals(SecretReadResult.Found(origKey), ProfileStore(dir, cipher).getKey(ep))
+
+        // Replace credentials file with a symlink to force writeAtomic IO failure -> memory cache MUST remain clean!
+        val credsFile = java.io.File(dir, ProfileStore.CREDENTIALS_FILE_NAME)
+        val target = java.io.File(tempFolder.root, "dummy-target").apply { writeText("x") }
+        val symlinkCreated = try {
+            credsFile.delete()
+            java.nio.file.Files.createSymbolicLink(credsFile.toPath(), target.toPath())
+            true
+        } catch (_: UnsupportedOperationException) {
+            false
+        }
+        if (symlinkCreated) {
+            var failed = false
+            try {
+                store.putKey("sk-must-not-stick-123456", ep)
+            } catch (_: SecretStorageException) {
+                failed = true
+            }
+            assertTrue("expected symlink write failure", failed)
+            assertEquals("in-memory key cache must remain clean after failed write", SecretReadResult.Found(origKey), store.getKey(ep))
+            var clearFailed = false
+            try {
+                store.clearKey(ep)
+            } catch (_: SecretStorageException) {
+                clearFailed = true
+            }
+            assertTrue("expected symlink clear failure", clearFailed)
+            assertEquals("in-memory key cache must remain intact after failed clear", SecretReadResult.Found(origKey), store.getKey(ep))
+        }
+    }
+
+    @Test
+    fun phase1DefaultsAreMutedWithTunedPortraitPaceAndAmbientIgnoredRule() {
+        assertFalse(ModelProfile(name = "默认").speakWhileExecuting)
+        assertFalse(com.aircue.android.engine.ModelConfigUiState().speakWhileExecuting)
+        assertEquals("balanced", com.aircue.android.engine.ModelConfigUiState().pace)
+        assertEquals(1120, Pace.FAST.imageLimit)
+        assertEquals(70, Pace.FAST.jpegQuality)
+        assertEquals(1280, Pace.BALANCED.imageLimit)
+        assertEquals(72, Pace.BALANCED.jpegQuality)
+        assertEquals(1568, Pace.PRECISE.imageLimit)
+        assertEquals(80, Pace.PRECISE.jpegQuality)
+
+        val sys = ModelPromptBuilder.buildImmutableSystemPrompt(
+            guideMode = false,
+            useTools = true,
+            withElements = true,
+            speakWhileExecuting = false,
+            coordinateMode = CoordinateMode.NORMALIZED_1000,
+        )
+        assertTrue(sys.contains("ambient_ignored"))
+        val tools = ModelPromptBuilder.deterministicToolsString(
+            apiProtocol = ApiProtocol.CHAT,
+            guideMode = false,
+            withElements = true,
+            siteEvidence = false,
+            coordinateMode = CoordinateMode.NORMALIZED_1000,
+        )
+        assertTrue(tools.contains("外放/杂音/自言自语"))
     }
 }

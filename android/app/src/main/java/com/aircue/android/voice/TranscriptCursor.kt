@@ -116,7 +116,7 @@ class TranscriptCursor(
             out.add(Clause(text = line, continuation = sentenceHasEmittedClause))
             sentenceHasEmittedClause = true
         }
-        if (settled || event.last || event.sentenceEnded) {
+        if (event.sentenceEnded || event.last) {
             sentenceHasEmittedClause = false
         }
         return UpdateResult(
@@ -153,14 +153,20 @@ class TranscriptCursor(
             }
         }
 
+        val resetAfterNullSentence = event.sentenceId == null && (event.sentenceEnded || event.last)
         val tail = uncommitted(event.text, settled = isSettled)
         if (tail == null || normCps(tail).isEmpty()) {
+            if (resetAfterNullSentence) consume(IntArray(0), raw = null)
             return output
         }
         val fullNorm = normCps(event.text)
         if (isSettled) {
             output.add(tail.trim())
-            consume(fullNorm, raw = event.text)
+            if (resetAfterNullSentence) {
+                consume(IntArray(0), raw = null)
+            } else {
+                consume(fullNorm, raw = event.text)
+            }
             return output
         }
 

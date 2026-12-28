@@ -1,0 +1,643 @@
+package com.aircue.android.service
+
+import com.aircue.android.engine.SessionPhase
+import com.aircue.android.safety.IntRect
+import com.aircue.android.safety.RiskPolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ServiceHardeningTest {
+
+    // ---- P1-5 / ADV-He05: SegmentedGesturePlanner ----
+
+    @Test
+    fun scrollAndShortDragsUpTo550msRemainSingleSegmentForNativeFling() {
+        for (dur in listOf(180L, 280L, 380L, 480L, 550L)) {
+            val segs = SegmentedGesturePlanner.planDrag(500f, 1600f, 500f, 700f, dur)
+            assertEquals("Expected single segment for ${dur}ms scroll/drag", 1, segs.size)
+            assertEquals(dur, segs[0].durationMs)
+            assertFalse(segs[0].willContinue)
+        }
+        val longDrag = SegmentedGesturePlanner.planDrag(500f, 1600f, 500f, 700f, 560L)
+        assertTrue("Expected segmented drag above 550ms", longDrag.size >= 2)
+        assertEquals(560L, longDrag.sumOf { it.durationMs })
+    }
+
+    @Test
+    fun longPress400msAndAboveSlicesIntoMax180msSegments() {
+        for (dur in listOf(400L, 450L, 600L, 1000L, 2500L)) {
+            val segs = SegmentedGesturePlanner.planLongPress(540f, 960f, dur)
+            assertTrue("Expected multiple segments for ${dur}ms long press", segs.size >= 2)
+            assertEquals("Total duration mismatch for ${dur}ms", dur, segs.sumOf { it.durationMs })
+            for (i in segs.indices) {
+                assertTrue("Segment $i exceeds 180ms: ${segs[i].durationMs}", segs[i].durationMs <= 180L)
+                assertEquals(i < segs.lastIndex, segs[i].willContinue)
+                assertEquals(GesturePointF(540f, 960f), segs[i].startPoint)
+                assertEquals(GesturePointF(540f, 960f), segs[i].endPoint)
+            }
+        }
+    }
+
+    @Test
+    fun dragAndStrokeSegmentsPreserveExactContinuityAndVertices() {
+        val drag = SegmentedGesturePlanner.planDrag(100f, 200f, 100f, 1100f, 600L)
+        assertEquals(4, drag.size)
+        assertEquals(600L, drag.sumOf { it.durationMs })
+        assertEquals(GesturePointF(100f, 200f), drag.first().startPoint)
+        assertEquals(GesturePointF(100f, 1100f), drag.last().endPoint)
+        for (i in 1 until drag.size) {
+            assertEquals(drag[i - 1].endPoint, drag[i].startPoint)
+            assertTrue(drag[i - 1].willContinue)
+        }
+        assertFalse(drag.last().willContinue)
+
+        val lShape = listOf(
+            GesturePointF(0f, 0f),
+            GesturePointF(300f, 0f),
+            GesturePointF(300f, 300f),
+        )
+        val stroke = SegmentedGesturePlanner.planStroke(lShape, 600L)
+        assertEquals(4, stroke.size)
+        assertEquals(600L, stroke.sumOf { it.durationMs })
+        assertEquals(lShape.first(), stroke.first().startPoint)
+        assertEquals(lShape.last(), stroke.last().endPoint)
+        for (i in 1 until stroke.size) {
+            assertEquals(stroke[i - 1].endPoint, stroke[i].startPoint)
+        }
+        val allPts = stroke.flatMap { it.points }
+        assertTrue("Corner vertex must be retained", allPts.any { it == GesturePointF(300f, 0f) })
+    }
+
+    @Test
+    fun degenerateStrokeInputsHandledSafely() {
+        assertTrue(SegmentedGesturePlanner.planStroke(emptyList(), 500L).isEmpty())
+        assertTrue(SegmentedGesturePlanner.planStroke(listOf(GesturePointF(1f, 2f)), 500L).isEmpty())
+        val zeroLen = SegmentedGesturePlanner.planStroke(
+            listOf(GesturePointF(50f, 60f), GesturePointF(50f, 60f)),
+            450L,
+        )
+        assertEquals(3, zeroLen.size)
+        assertEquals(450L, zeroLen.sumOf { it.durationMs })
+    }
+
+    // ---- P1-5 / ADV-C04 / ADV-C06② / ADV-He08: PillGeometryHelper & PillLayoutHelper ----
+
+    @Test
+    fun pillExpandAndOverlapDetectPointsAndCrossingSegments() {
+        val pill = PillGeometryHelper.PixelRect(left = 780, top = 120, right = 1050, bottom = 210)
+        val expanded = PillGeometryHelper.expandRect(pill, 24)
+        assertEquals(PillGeometryHelper.PixelRect(756, 96, 1074, 234), expanded)
+
+        assertFalse(PillGeometryHelper.pathOverlapsRect(listOf(540 to 1500), expanded))
+        assertTrue(PillGeometryHelper.pathOverlapsRect(listOf(760 to 150), expanded))
+        assertTrue(PillGeometryHelper.pathOverlapsRect(listOf(900 to 900, 900 to 10), expanded))
+        assertFalse(PillGeometryHelper.pathOverlapsRect(listOf(200 to 900, 200 to 10), expanded))
+    }
+
+    @Test
+    fun pillRelocatesToPhysicalOppositeSideThenVertically() {
+        val flipped = PillGeometryHelper.chooseRelocatedPlacement(
+            pillWidth = 260,
+            pillHeight = 90,
+            currentY = 120,
+            currentAlignRight = true,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            marginPx = 24,
+            edgeMarginX = 30,
+            minTopY = 120,
+            bottomMarginY = 240,
+            targetPoints = listOf(920 to 160),
+            allowStartOnlyFallback = true,
+            edgeMarginLeftPx = 45,
+            edgeMarginRightPx = 30,
+        )
+        assertNotNull(flipped)
+        assertFalse(flipped!!.alignRight)
+        assertEquals(45, flipped.x)
+        assertEquals(120, flipped.y)
+
+        val shiftedDown = PillGeometryHelper.chooseRelocatedPlacement(
+            pillWidth = 260,
+            pillHeight = 90,
+            currentY = 120,
+            currentAlignRight = true,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            marginPx = 24,
+            edgeMarginX = 30,
+            minTopY = 120,
+            bottomMarginY = 240,
+            targetPoints = listOf(50 to 160, 1030 to 160),
+            allowStartOnlyFallback = true,
+        )
+        assertNotNull(shiftedDown)
+        assertTrue(shiftedDown!!.y > 1500)
+
+        val sweepAll = listOf(920 to 160, 120 to 160, 120 to 2100, 920 to 2100)
+        assertNotNull(
+            PillGeometryHelper.chooseRelocatedPlacement(
+                260, 90, 120, true, 1080, 2400, 24, 30, 120, 240, sweepAll, true,
+            ),
+        )
+        assertNull(
+            PillGeometryHelper.chooseRelocatedPlacement(
+                260, 90, 120, true, 1080, 2400, 24, 30, 120, 240, sweepAll, false,
+            ),
+        )
+    }
+
+    @Test
+    fun pillLayoutHelperUsesPhysicalSidesRespectsInsetsAndSkipsRelocationWhileDragging() {
+        assertEquals(PillLayoutHelper.GRAVITY_TOP or PillLayoutHelper.GRAVITY_RIGHT, PillLayoutHelper.gravityForSide(true))
+        assertEquals(PillLayoutHelper.GRAVITY_TOP or PillLayoutHelper.GRAVITY_LEFT, PillLayoutHelper.gravityForSide(false))
+
+        assertTrue(PillLayoutHelper.shouldSkipRelocation(isUserDragging = true))
+        assertFalse(PillLayoutHelper.shouldSkipRelocation(isUserDragging = false))
+
+        // ADV-C04: Pure listening state keeps compact "收起"; active phases show red "终止"
+        assertFalse(PillLayoutHelper.isPillTaskActive(SessionPhase.IDLE, false))
+        assertFalse(PillLayoutHelper.isPillTaskActive(SessionPhase.LISTENING, false))
+        assertTrue(PillLayoutHelper.isPillTaskActive(SessionPhase.LISTENING, true))
+        assertTrue(PillLayoutHelper.isPillTaskActive(SessionPhase.THINKING, false))
+        assertTrue(PillLayoutHelper.isPillTaskActive(SessionPhase.EXECUTING, false))
+        assertTrue(PillLayoutHelper.isPillTaskActive(SessionPhase.REFLECTING, false))
+
+        // Landscape cutout on left (88px) + right nav bar (40px)
+        val safe = PillLayoutHelper.resolveSafePillBounds(
+            screenWidth = 2400,
+            screenHeight = 1080,
+            insets = PillLayoutHelper.SafeInsets(left = 88, top = 72, right = 40, bottom = 36),
+            extraEdgeMarginX = 20,
+            extraTopMarginY = 12,
+            extraBottomMarginY = 16,
+        )
+        assertEquals(108, safe.minLeft)
+        assertEquals(2340, safe.maxRight)
+        assertEquals(84, safe.minTop)
+        assertEquals(1028, safe.maxBottom)
+
+        // Right-aligned offset below inset is clamped up to rightOffsetMin (60); overflow clamped cleanly.
+        val clampedRightLow = PillLayoutHelper.clampPillCoords(0, 10, 240, 80, true, safe)
+        assertEquals(60 to 84, clampedRightLow)
+        val clampedRightHigh = PillLayoutHelper.clampPillCoords(5000, 5000, 240, 80, true, safe)
+        assertEquals((2400 - 108 - 240) to (1028 - 80), clampedRightHigh)
+
+        // Left-aligned stays inside [108, 2340 - 240]
+        val clampedLeftLow = PillLayoutHelper.clampPillCoords(10, 20, 240, 80, false, safe)
+        assertEquals(108 to 84, clampedLeftLow)
+        val clampedLeftHigh = PillLayoutHelper.clampPillCoords(5000, 200, 240, 80, false, safe)
+        assertEquals((2340 - 240) to 200, clampedLeftHigh)
+    }
+
+    // ---- S-2 / H-03 / ADV-He02 / ADV-He09: Split-screen privacy & live-node consistency ----
+
+    @Test
+    fun splitScreenEvaluationFailsClosedAndTracksConfirmOrPauseWindows() {
+        val activeNormal = WindowPrivacyMetadata(
+            windowId = 10,
+            type = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+            packageName = "com.example.reader",
+            title = "Reader",
+            className = "MainActivity",
+            isActive = true,
+            isSecure = false,
+            hasPasswordFocus = false,
+            riskPolicy = RiskPolicy.ALLOW,
+        )
+        val secondaryConfirm = activeNormal.copy(
+            windowId = 15,
+            packageName = "com.tencent.mm",
+            title = "微信",
+            isActive = false,
+            riskPolicy = RiskPolicy.CONFIRM_OR_PAUSE,
+        )
+        val imeConfirm = secondaryConfirm.copy(
+            windowId = 16,
+            type = WindowPrivacyHelper.WINDOW_TYPE_INPUT_METHOD,
+        )
+        val secondaryPay = activeNormal.copy(
+            windowId = 20,
+            packageName = "com.eg.android.AlipayGphone",
+            title = "支付宝",
+            isActive = false,
+            riskPolicy = RiskPolicy.HARD_BLOCK,
+        )
+
+        val normalEval = WindowPrivacyHelper.evaluateVisibleWindows(listOf(activeNormal))
+        assertFalse(normalEval.shouldHardBlockFullFrame)
+        assertFalse(normalEval.hasConfirmOrPauseWindow)
+
+        val confirmEval = WindowPrivacyHelper.evaluateVisibleWindows(listOf(activeNormal, secondaryConfirm))
+        assertFalse(confirmEval.shouldHardBlockFullFrame)
+        assertTrue(confirmEval.hasConfirmOrPauseWindow)
+
+        // IME window should not trigger CONFIRM_OR_PAUSE app flag
+        val imeEval = WindowPrivacyHelper.evaluateVisibleWindows(listOf(activeNormal, imeConfirm))
+        assertFalse(imeEval.hasConfirmOrPauseWindow)
+
+        val payEval = WindowPrivacyHelper.evaluateVisibleWindows(listOf(activeNormal, secondaryConfirm, secondaryPay))
+        assertTrue(payEval.shouldHardBlockFullFrame)
+        assertTrue(payEval.hasConfirmOrPauseWindow)
+        assertEquals(20, payEval.blockingWindowId)
+    }
+
+    @Test
+    fun opaqueFocusedAppWindowDetectionOnlyFlagsKnownHardBlockPackages() {
+        assertTrue(
+            WindowPrivacyHelper.isOpaqueFocusedAppWindow(
+                windowType = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+                isFocused = true,
+                hasRoot = false,
+                knownPackage = "com.eg.android.AlipayGphone",
+                selfPackage = "com.aircue.android",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.isOpaqueFocusedAppWindow(
+                windowType = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+                isFocused = true,
+                hasRoot = false,
+                knownPackage = "com.android.settings",
+                selfPackage = "com.aircue.android",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.isOpaqueFocusedAppWindow(
+                windowType = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+                isFocused = true,
+                hasRoot = false,
+                knownPackage = "",
+                selfPackage = "com.aircue.android",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.isOpaqueFocusedAppWindow(
+                windowType = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+                isFocused = true,
+                hasRoot = false,
+                knownPackage = WindowPrivacyHelper.SYSTEM_UI_PACKAGE,
+                selfPackage = "com.aircue.android",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.isOpaqueFocusedAppWindow(
+                windowType = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+                isFocused = true,
+                hasRoot = false,
+                knownPackage = "com.aircue.android",
+                selfPackage = "com.aircue.android",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.isOpaqueFocusedAppWindow(
+                windowType = WindowPrivacyHelper.WINDOW_TYPE_APPLICATION,
+                isFocused = true,
+                hasRoot = true,
+                knownPackage = "com.eg.android.AlipayGphone",
+                selfPackage = "com.aircue.android",
+            ),
+        )
+    }
+
+    @Test
+    fun onlyActiveApplicationWindowNodesAreTraversed() {
+        assertTrue(WindowPrivacyHelper.shouldTraverseWindowNodes(WindowPrivacyHelper.WINDOW_TYPE_APPLICATION, true, false))
+        assertFalse(WindowPrivacyHelper.shouldTraverseWindowNodes(WindowPrivacyHelper.WINDOW_TYPE_APPLICATION, false, false))
+        assertFalse(WindowPrivacyHelper.shouldTraverseWindowNodes(WindowPrivacyHelper.WINDOW_TYPE_INPUT_METHOD, true, false))
+        assertFalse(WindowPrivacyHelper.shouldTraverseWindowNodes(WindowPrivacyHelper.WINDOW_TYPE_APPLICATION, true, true))
+    }
+
+    @Test
+    fun matchesLiveNodeEnforcesEnabledRoleAndStrongIdConsistencyWith24pxTolerance() {
+        val bounds = IntRect(100, 1200, 500, 1320)
+
+        // Same viewId, text changed from "加购" -> "确认支付" MUST be rejected
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "加购", "确认支付", "", "",
+                true, true, false, false, true, bounds, bounds,
+            ),
+        )
+
+        // Strong ID with disabled node (liveEnabled = false) MUST be rejected (ADV-He09)
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "加购", "加购", "", "",
+                true, true, false, false, false, bounds, bounds,
+            ),
+        )
+
+        // Strong ID with flipped clickable/editable role MUST be rejected (ADV-He09)
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "加购", "加购", "", "",
+                true, false, false, false, true, bounds, bounds,
+            ),
+        )
+
+        // Minor layout shift (20px <= 24px default tolerance) passes
+        assertTrue(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "加购", "加购", "加入购物车", "加入购物车",
+                true, true, false, false, true, bounds, IntRect(120, 1218, 518, 1338),
+            ),
+        )
+
+        // Shift > 24px rejected
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "加购", "加购", "", "",
+                true, true, false, false, true, bounds, IntRect(126, 1200, 500, 1320),
+            ),
+        )
+
+        // WindowId or package mismatch MUST be rejected
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 11, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "id/btn", "id/btn", "确定", "确定", "", "",
+                true, true, false, false, true, bounds, bounds,
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.evil.app",
+                "android.widget.Button", "android.widget.Button",
+                "id/btn", "id/btn", "确定", "确定", "", "",
+                true, true, false, false, true, bounds, bounds,
+            ),
+        )
+
+        // Weak ID disabled vs enabled
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.view.View", "android.view.View",
+                "", "", "", "", "", "",
+                true, true, false, false, false, bounds, bounds,
+            ),
+        )
+        assertTrue(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.view.View", "android.view.View",
+                "", "", "", "", "", "",
+                true, true, false, false, true, bounds, bounds,
+            ),
+        )
+    }
+
+    @Test
+    fun windowMatchHelperRejectsFallbackClickOnWindowSwitch() {
+        assertTrue(WindowMatchHelper.matchesTargetWindow("com.a", 10, 10, "com.a", 10))
+        assertFalse(WindowMatchHelper.matchesTargetWindow("com.a", 10, 10, "com.b", 10))
+        assertFalse(WindowMatchHelper.matchesTargetWindow("com.a", 10, 10, "com.a", 11))
+        assertFalse(WindowMatchHelper.matchesTargetWindow("com.a", 10, 9, "com.a", 10))
+        assertFalse(WindowMatchHelper.matchesTargetWindow("com.a", 10, 10, null, 10))
+        assertFalse(WindowMatchHelper.matchesTargetWindow("com.a", 10, 10, "com.a", null))
+    }
+
+    // ---- P0-3 / ADV-He06: ServiceRuntimeBridge callbacks ----
+
+    @Test
+    fun serviceRuntimeBridgeCallbacksAreIndependentlyInvocable() {
+        val prevStop = ServiceRuntimeBridge.onNotificationEmergencyStop
+        val prevVoice = ServiceRuntimeBridge.onNotificationStopVoice
+        val prevDestroyed = ServiceRuntimeBridge.onVoiceServiceDestroyed
+        try {
+            var stopCalls = 0
+            var voiceCalls = 0
+            var destroyedCalls = 0
+            ServiceRuntimeBridge.onNotificationEmergencyStop = { stopCalls++ }
+            ServiceRuntimeBridge.onNotificationStopVoice = { voiceCalls++ }
+            ServiceRuntimeBridge.onVoiceServiceDestroyed = { destroyedCalls++ }
+            ServiceRuntimeBridge.onNotificationEmergencyStop?.invoke()
+            ServiceRuntimeBridge.onNotificationStopVoice?.invoke()
+            ServiceRuntimeBridge.onVoiceServiceDestroyed?.invoke()
+            assertEquals(1, stopCalls)
+            assertEquals(1, voiceCalls)
+            assertEquals(1, destroyedCalls)
+        } finally {
+            ServiceRuntimeBridge.onNotificationEmergencyStop = prevStop
+            ServiceRuntimeBridge.onNotificationStopVoice = prevVoice
+            ServiceRuntimeBridge.onVoiceServiceDestroyed = prevDestroyed
+        }
+    }
+
+    // ---- A02: Focused editable validation without Y-coordinate pinning ----
+
+    @Test
+    fun matchesFocusedEditableValidatesIdentityWithoutPinningYCoordinate() {
+        assertTrue(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                nodePackage = "com.example.chat",
+                selfPackage = "com.aircue.android",
+                isPassword = false,
+                isEnabled = true,
+                isVisibleToUser = true,
+                liveWindowId = 42,
+                liveViewId = "com.example.chat:id/input",
+                liveClassName = "android.widget.EditText",
+                expectedPackage = "com.example.chat",
+                expectedWindowId = 42,
+                expectedViewId = "com.example.chat:id/input",
+                expectedClassName = "android.widget.EditText",
+            ),
+        )
+        // Reject self package, password, disabled, hidden, window/package/viewId/class mismatch
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.aircue.android", "com.aircue.android", false, true, true, 42, "id/in", "EditText",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.example.chat", "com.aircue.android", true, true, true, 42, "id/in", "EditText",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.example.chat", "com.aircue.android", false, false, true, 42, "id/in", "EditText",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.example.chat", "com.aircue.android", false, true, false, 42, "id/in", "EditText",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.other.app", "com.aircue.android", false, true, true, 42, "id/in", "EditText",
+                expectedPackage = "com.example.chat", expectedWindowId = 42,
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.example.chat", "com.aircue.android", false, true, true, 99, "id/in", "EditText",
+                expectedPackage = "com.example.chat", expectedWindowId = 42,
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.example.chat", "com.aircue.android", false, true, true, 42, "id/other", "EditText",
+                expectedViewId = "id/in",
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesFocusedEditable(
+                "com.example.chat", "com.aircue.android", false, true, true, 42, "id/in", "android.widget.TextView",
+                expectedClassName = "android.widget.EditText",
+            ),
+        )
+    }
+
+    // ---- A09: ControlledClipboardHelper nonce & rich-clip restore guard ----
+
+    @Test
+    fun clipboardRestoreGuardProtectsUserNewClipsIncludingUriIntentAndHtml() {
+        val nonce = "nonce-123"
+        val hash = "abc123"
+        assertTrue(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 1, false, false, false, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, null, hash, 1, false, false, false, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, "other-nonce", hash, 1, false, false, false, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 2, false, false, false, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 1, true, false, false, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 1, false, true, false, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 1, false, false, true, hash))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 1, false, false, false, "different"))
+        assertFalse(ClipboardRestoreGuard.shouldRestore(nonce, nonce, hash, 1, false, false, false, null))
+    }
+
+    // ---- A16: ServiceRuntimeBridge.clearActiveProjection notifies only on non-null -> null ----
+
+    @Test
+    fun clearActiveProjectionDoesNotNotifyWhenAlreadyNull() {
+        val prevStopped = ServiceRuntimeBridge.onProjectionStopped
+        try {
+            var calls = 0
+            ServiceRuntimeBridge.onProjectionStopped = { calls++ }
+            ServiceRuntimeBridge.clearActiveProjection()
+            ServiceRuntimeBridge.clearActiveProjection()
+            assertEquals(0, calls)
+        } finally {
+            ServiceRuntimeBridge.onProjectionStopped = prevStopped
+        }
+    }
+
+    // ---- Codex Review Round 2: unlock app window, host payment activity, layout change clamp ----
+
+    @Test
+    fun hasVerifiableAppWindowRejectsEmptyAndSystemOnlyTransitions() {
+        assertFalse(WindowPrivacyHelper.hasVerifiableAppWindow(emptyList()))
+        assertFalse(WindowPrivacyHelper.hasVerifiableAppWindow(listOf(3, WindowPrivacyHelper.WINDOW_TYPE_INPUT_METHOD)))
+        assertTrue(WindowPrivacyHelper.hasVerifiableAppWindow(listOf(3, WindowPrivacyHelper.WINDOW_TYPE_APPLICATION)))
+    }
+
+    @Test
+    fun liveHostBlockedChecksSurfaceActivityOnlyForMatchingPackage() {
+        // Host app (WeChat) on WalletPayUI MUST be hard-blocked when surface matches live package
+        assertTrue(
+            WindowMatchHelper.isLiveHostBlocked(
+                livePackage = "com.tencent.mm",
+                surfacePackage = "com.tencent.mm",
+                surfaceActivity = "com.tencent.mm.plugin.wallet.pay.ui.WalletPayUI",
+                surfaceTitle = "支付",
+            ),
+        )
+        // Normal LauncherUI in WeChat is NOT hard-blocked
+        assertFalse(
+            WindowMatchHelper.isLiveHostBlocked(
+                livePackage = "com.tencent.mm",
+                surfacePackage = "com.tencent.mm",
+                surfaceActivity = "com.tencent.mm.ui.LauncherUI",
+                surfaceTitle = "微信",
+            ),
+        )
+        // Stale surface from WeChat WalletPayUI must NOT falsely block Feishu once livePackage changed
+        assertFalse(
+            WindowMatchHelper.isLiveHostBlocked(
+                livePackage = "com.ss.android.lark",
+                surfacePackage = "com.tencent.mm",
+                surfaceActivity = "com.tencent.mm.plugin.wallet.pay.ui.WalletPayUI",
+                surfaceTitle = "支付",
+            ),
+        )
+        // Empty livePackage falls back conservatively to surfacePackage + activity
+        assertTrue(
+            WindowMatchHelper.isLiveHostBlocked(
+                livePackage = "",
+                surfacePackage = "com.taobao.taobao",
+                surfaceActivity = "CashierActivity",
+                surfaceTitle = "收银台",
+            ),
+        )
+        // Dedicated payment package is always blocked regardless of surface details
+        assertTrue(
+            WindowMatchHelper.isLiveHostBlocked(
+                livePackage = "com.eg.android.AlipayGphone",
+                surfacePackage = "com.ss.android.lark",
+                surfaceActivity = "MainActivity",
+                surfaceTitle = "飞书",
+            ),
+        )
+    }
+
+    @Test
+    fun shouldClampOnLayoutChangeTriggersOnlyWhenSizeChangesAndNotDragging() {
+        assertTrue(PillLayoutHelper.shouldClampOnLayoutChange(false, 0, 0, 300, 140, 0, 0, 200, 80))
+        assertTrue(PillLayoutHelper.shouldClampOnLayoutChange(false, 0, 0, 200, 140, 0, 0, 200, 80))
+        assertFalse(PillLayoutHelper.shouldClampOnLayoutChange(false, 10, 20, 210, 100, 0, 0, 200, 80))
+        assertFalse(PillLayoutHelper.shouldClampOnLayoutChange(true, 0, 0, 300, 140, 0, 0, 200, 80))
+    }
+
+    // ---- Phase 1: lazy metadata gate, secure-clear race guard, host-app pill suppression ----
+
+    @Test
+    fun shouldReadExtraNodeMetadataSkipsEmptyNonInteractiveContainers() {
+        assertFalse(WindowPrivacyHelper.shouldReadExtraNodeMetadata(isInteractive = false, text = "", contentDesc = "   "))
+        assertTrue(WindowPrivacyHelper.shouldReadExtraNodeMetadata(isInteractive = true, text = "", contentDesc = ""))
+        assertTrue(WindowPrivacyHelper.shouldReadExtraNodeMetadata(isInteractive = false, text = "确认支付", contentDesc = ""))
+        assertTrue(WindowPrivacyHelper.shouldReadExtraNodeMetadata(isInteractive = false, text = "", contentDesc = "关闭"))
+    }
+
+    @Test
+    fun shouldClearSecureFlagGuardsAgainstActiveSecureOrPasswordWindows() {
+        assertTrue(WindowPrivacyHelper.shouldClearSecureFlagOnScreenshotSuccess(false, false))
+        assertFalse(WindowPrivacyHelper.shouldClearSecureFlagOnScreenshotSuccess(true, false))
+        assertFalse(WindowPrivacyHelper.shouldClearSecureFlagOnScreenshotSuccess(false, true))
+        assertFalse(WindowPrivacyHelper.shouldClearSecureFlagOnScreenshotSuccess(true, true))
+    }
+
+    @Test
+    fun shouldShowPillHidesIdlePillOnHostAppWhileKeepingActiveAndConfirmVisible() {
+        assertFalse(PillLayoutHelper.shouldShowPill(false, false, SessionPhase.EXECUTING, false))
+        assertFalse(PillLayoutHelper.shouldShowPill(true, true, SessionPhase.IDLE, false))
+        assertFalse(PillLayoutHelper.shouldShowPill(true, true, SessionPhase.LISTENING, false))
+        assertFalse(PillLayoutHelper.shouldShowPill(true, true, SessionPhase.EMERGENCY_STOP, false))
+        assertTrue(PillLayoutHelper.shouldShowPill(true, true, SessionPhase.EXECUTING, false))
+        assertTrue(PillLayoutHelper.shouldShowPill(true, true, SessionPhase.IDLE, true))
+        assertTrue(PillLayoutHelper.shouldShowPill(true, false, SessionPhase.IDLE, false))
+        assertTrue(PillLayoutHelper.shouldShowPill(true, false, SessionPhase.LISTENING, false))
+    }
+}

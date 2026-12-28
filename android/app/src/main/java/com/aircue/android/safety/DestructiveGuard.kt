@@ -51,6 +51,35 @@ object DestructiveGuard {
         "转账", "打款", "发消息", "send message",
     )
 
+    private val DANGEROUS_SETTINGS_MARKERS = listOf(
+        "无障碍",
+        "开发者",
+        "usb调试",
+        "恢复出厂",
+        "格式化",
+        "抹掉",
+        "重置",
+        "卸载",
+        "清除数据",
+        "清除全部",
+        "强制停止",
+        "停用",
+        "未知应用",
+        "未知来源",
+        "始终允许",
+        "仅使用期间",
+        "设备管理员",
+        "root",
+        "密钥",
+        "密码",
+        "指纹",
+        "面容",
+        "锁屏",
+        "权限管理",
+        "授权",
+        "允许",
+    )
+
     private val PURE_TEXT_FIELD_CLASSES = setOf(
         "android.widget.EditText",
         "androidx.appcompat.widget.AppCompatEditText",
@@ -267,7 +296,7 @@ object DestructiveGuard {
             )
         }
 
-        // 7. System Settings mutations require confirmation; vertical read-only scroll and navigation back/home stay usable.
+        // 7. System Settings: allow ordinary menu navigation unless strictMode or targeting dangerous mutations.
         if (PasswordManagerBlocklist.isSystemSettingsPackage(ctx.packageName)) {
             val isSafeVerticalScroll = action is Action.Scroll &&
                 kotlin.math.abs(action.dy) >= kotlin.math.abs(action.dx) * 2
@@ -278,6 +307,17 @@ object DestructiveGuard {
                     GlobalActionType.RECENTS,
                 ))
             if (!isSafeNavigation) {
+                val isNavAction = action is Action.Click || action is Action.ClickElement
+                val labelNorm = TextSecurity.normalizeForSecurity(ctx.targetLabel.orEmpty())
+                val hitsDangerousSetting = DANGEROUS_SETTINGS_MARKERS.any { labelNorm.contains(it) }
+                if (!ctx.strictMode && isNavAction && labelNorm.isNotBlank() && !hitsDangerousSetting) {
+                    return ReviewResult(
+                        verdict = ReviewVerdict.ALLOW,
+                        risk = RiskLevel.MEDIUM,
+                        reason = "常规设置浏览（涉及权限/重置/密码时仍会请您确认）",
+                        ruleName = "system_settings_nav",
+                    )
+                }
                 return confirmOrAllow(
                     ctx = ctx,
                     risk = RiskLevel.HIGH,

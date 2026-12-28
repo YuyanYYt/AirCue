@@ -49,8 +49,13 @@ object EndpointValidator {
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: throw IllegalArgumentException("请填写 HTTPS 服务地址。")
         val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
             ?: throw IllegalArgumentException("服务地址缺少主机名。")
-        if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
-            throw IllegalArgumentException("服务地址不允许包含账号信息、查询参数或锚点。")
+        if (uri.rawUserInfo != null ||
+            uri.rawAuthority?.contains('@') == true ||
+            uri.rawQuery != null ||
+            uri.rawFragment != null ||
+            host.endsWith(".")
+        ) {
+            throw IllegalArgumentException("服务地址不允许包含账号信息、尾点主机名、查询参数或锚点。")
         }
         val schemeAllowed = scheme == "https" || (scheme == "http" && isLocalHost(host))
         if (!schemeAllowed) {
@@ -105,8 +110,12 @@ object EndpointValidator {
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: throw IllegalArgumentException("自定义实时流地址缺少协议。")
         val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
             ?: throw IllegalArgumentException("自定义实时流地址缺少主机名。")
-        if (uri.rawUserInfo != null || uri.rawFragment != null) {
-            throw IllegalArgumentException("自定义实时流地址不允许包含账号信息或锚点。")
+        if (uri.rawUserInfo != null ||
+            uri.rawAuthority?.contains('@') == true ||
+            uri.rawFragment != null ||
+            host.endsWith(".")
+        ) {
+            throw IllegalArgumentException("自定义实时流地址不允许包含账号信息、尾点主机名或锚点。")
         }
         val schemeAllowed = scheme == "wss" || scheme == "https" ||
             ((scheme == "ws" || scheme == "http") && isLocalHost(host))
@@ -222,6 +231,52 @@ object EndpointValidator {
         val a = runCatching { normalize(lhs) }.getOrNull() ?: return false
         val b = runCatching { normalize(rhs) }.getOrNull() ?: return false
         return a == b
+    }
+
+    /**
+     * Strict same-origin check across HTTP/WS pairs:
+     * - `https` / `wss` map to scheme group `"https"` (default port 443).
+     * - Loopback `http` / `ws` map to scheme group `"http"` (default port 80).
+     * - Rejects userinfo, `@`, `#`, fragments, trailing dot hosts, and non-loopback cleartext.
+     */
+    fun sameOrigin(lhs: String, rhs: String): Boolean {
+        val a = parseOrigin(lhs) ?: return false
+        val b = parseOrigin(rhs) ?: return false
+        return a == b
+    }
+
+    private data class NormalizedOrigin(
+        val schemeGroup: String,
+        val host: String,
+        val effectivePort: Int,
+    )
+
+    private fun parseOrigin(raw: String): NormalizedOrigin? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() ||
+            trimmed.any { it.isWhitespace() || it == '\n' || it == '\r' } ||
+            TextSecurity.containsSecret(trimmed)
+        ) {
+            return null
+        }
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true || uri.rawFragment != null) {
+            return null
+        }
+        val rawScheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+        if (host.endsWith(".")) return null
+        val schemeGroup = when (rawScheme) {
+            "https", "wss" -> "https"
+            "http", "ws" -> if (isLocalHost(host)) "http" else return null
+            else -> return null
+        }
+        val effectivePort = when {
+            uri.port > 0 -> uri.port
+            schemeGroup == "https" -> 443
+            else -> 80
+        }
+        return NormalizedOrigin(schemeGroup, host, effectivePort)
     }
 
     fun candidateVaultKeys(normalizedEndpoint: String): List<String> {

@@ -243,6 +243,39 @@ class ScreenCaptureManager(
         return captureFromAccessibility(a11y, startGen)
     }
 
+    /**
+     * Non-blocking MediaProjection-only frame grab for background timeline sampling (N-C17-02):
+     * never hides the pill (`withHiddenForCapture`), never waits 180ms for a new frame,
+     * and never falls back to `AccessibilityService.takeScreenshot()`.
+     */
+    fun captureProjectionFrameOnly(expectedGeneration: Long?): CaptureResult {
+        val startGen = expectedGeneration ?: generationProvider()
+        if (lifecycleGuard.isKeyguardLocked) {
+            return CaptureResult.SecureBlocked
+        }
+        val a11y = ServiceRuntimeBridge.getAccessibility()
+        if (a11y?.isCurrentWindowLikelySecure() == true) {
+            return CaptureResult.SecureBlocked
+        }
+        if (!isProjectionActive || synchronized(readerLock) { imageReader } == null) {
+            return CaptureResult.Failed(-1, "projection_inactive")
+        }
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val frame = acquireLatestFrameSafely(startGen, nowNs)
+            ?: return CaptureResult.Failed(-3, "no_frame_available")
+        if (generationProvider() != startGen || lifecycleGuard.isKeyguardLocked) {
+            frame.close()
+            return CaptureResult.Failed(-2, "privacy_generation_stale")
+        }
+        if (frame.isEffectivelyUniformBlack() && a11y?.isCurrentWindowLikelySecure() == true) {
+            frame.close()
+            return CaptureResult.SecureBlocked
+        }
+        frameDeltaGate.recordCaptureSuccess(CaptureSource.MEDIA_PROJECTION, nowNs)
+        lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)
+        return CaptureResult.Success(frame)
+    }
+
     private suspend fun captureFromMediaProjection(startGen: Long): CaptureResult {
         val nowNs = SystemClock.elapsedRealtimeNanos()
         if (synchronized(readerLock) { imageReader } == null) {
@@ -267,12 +300,13 @@ class ScreenCaptureManager(
         }
 
         // MediaProjection silently returns black frames on FLAG_SECURE windows instead of erroring.
+        // Never clear the secure flag based solely on a non-black MediaProjection frame (ADV-He03);
+        // only AccessibilityService.takeScreenshot() success conclusively proves FLAG_SECURE cleared.
         val a11y = ServiceRuntimeBridge.getAccessibility()
         if (frame.isEffectivelyUniformBlack() && a11y?.isCurrentWindowLikelySecure() == true) {
             frame.close()
             return CaptureResult.SecureBlocked
         }
-        a11y?.markSecureWindowDetected(false)
 
         frameDeltaGate.recordCaptureSuccess(CaptureSource.MEDIA_PROJECTION, SystemClock.elapsedRealtimeNanos())
         lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)

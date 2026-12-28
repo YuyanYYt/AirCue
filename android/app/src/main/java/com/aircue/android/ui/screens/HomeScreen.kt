@@ -132,7 +132,7 @@ fun HomeScreen(
                 iconRes = R.drawable.ic_shield,
                 tint = palette.statusAmber,
                 bg = palette.statusAmberSoft,
-                text = state.privacyBadge.ifBlank { "隐私保护 · 当前应用已禁用时间轴帧缓存，仅使用实时帧" }
+                text = state.privacyBadge.ifBlank { "提示：当前应用可能含敏感内容，涉及密码或支付请手动接管" }
             )
         } else if (state.privacyLevel == PrivacyLevel.HARD_BLOCK_RED) {
             StatusNoticeStrip(

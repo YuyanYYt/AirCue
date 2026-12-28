@@ -326,5 +326,17 @@ class DestructiveGuardAndBlocklistTest {
         assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.GlobalAction(GlobalActionType.HOME), secCtx).verdict)
         assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.GlobalAction(GlobalActionType.RECENTS), secCtx).verdict)
         assertEquals(ReviewVerdict.CONFIRM, DestructiveGuard.review(Action.Click(500, 500), secCtx).verdict)
+        assertEquals(
+            ReviewVerdict.ALLOW,
+            DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = "显示与亮度")).verdict,
+        )
+        assertEquals(
+            ReviewVerdict.CONFIRM,
+            DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = "无障碍")).verdict,
+        )
+        assertEquals(
+            ReviewVerdict.CONFIRM,
+            DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = "允许")).verdict,
+        )
     }
 }

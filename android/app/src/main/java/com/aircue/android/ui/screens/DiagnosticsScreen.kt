@@ -5,6 +5,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -17,11 +19,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,11 +53,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DiagnosticsScreen(
     state: DiagnosticsUiState,
     onCopyLogs: () -> Unit,
     onClearLogs: () -> Unit,
+    onClearDiskLogs: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = AirCueThemeDefaults.palette
@@ -58,6 +67,7 @@ fun DiagnosticsScreen(
         state.stageStats.maxOfOrNull { maxOf(it.p90Ms, it.p50Ms) }?.coerceAtLeast(50L) ?: 100L
     }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.CHINA) }
+    var confirmClearDiskLogs by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -204,28 +214,31 @@ fun DiagnosticsScreen(
 
         // Redacted Logs Viewer & One-tap Copy
         AirCueCard(padding = 14.dp, spacing = 10.dp) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            SectionTitleBadge(
+                iconRes = R.drawable.ic_lock,
+                title = "脱敏诊断日志"
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SectionTitleBadge(
-                    iconRes = R.drawable.ic_lock,
-                    title = "脱敏诊断日志"
+                SoftButton(
+                    text = "复制",
+                    iconRes = R.drawable.ic_copy,
+                    enabled = state.recentLogs.isNotEmpty(),
+                    onClick = onCopyLogs
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SoftButton(
-                        text = "复制",
-                        iconRes = R.drawable.ic_copy,
-                        enabled = state.recentLogs.isNotEmpty(),
-                        onClick = onCopyLogs
-                    )
-                    SoftButton(
-                        text = "清空",
-                        enabled = state.recentLogs.isNotEmpty(),
-                        onClick = onClearLogs
-                    )
-                }
+                SoftButton(
+                    text = "清视图",
+                    enabled = state.recentLogs.isNotEmpty(),
+                    onClick = onClearLogs
+                )
+                SoftButton(
+                    text = "删历史日志",
+                    iconRes = R.drawable.ic_trash,
+                    danger = true,
+                    onClick = { confirmClearDiskLogs = true }
+                )
             }
             Text(
                 text = "日志仅记录脱敏元数据与耗时，严禁包含 API 密钥、截图、音频或密码内容。",
@@ -259,6 +272,23 @@ fun DiagnosticsScreen(
         }
 
         Spacer(Modifier.height(4.dp))
+    }
+
+    if (confirmClearDiskLogs) {
+        AlertDialog(
+            onDismissRequest = { confirmClearDiskLogs = false },
+            title = { Text("删除历史日志？") },
+            text = { Text("将删除本机保存的所有轮转 JSONL 历史诊断日志文件，此操作不可撤销。") },
+            dismissButton = {
+                TextButton(onClick = { confirmClearDiskLogs = false }) { Text("取消") }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearDiskLogs = false
+                    onClearDiskLogs()
+                }) { Text("删除", color = palette.statusStop) }
+            }
+        )
     }
 }
 

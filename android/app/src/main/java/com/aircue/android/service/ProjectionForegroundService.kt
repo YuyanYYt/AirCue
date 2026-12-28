@@ -28,10 +28,21 @@ class ProjectionForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP, ACTION_EMERGENCY_STOP -> {
-                if (intent.action == ACTION_EMERGENCY_STOP) {
-                    ServiceRuntimeBridge.emitEmergencyStop(SystemClock.elapsedRealtimeNanos())
+            ACTION_EMERGENCY_STOP -> {
+                try {
+                    val handler = ServiceRuntimeBridge.onNotificationEmergencyStop
+                    if (handler != null) {
+                        handler.invoke()
+                    } else {
+                        ServiceRuntimeBridge.emitEmergencyStop(SystemClock.elapsedRealtimeNanos())
+                    }
+                } finally {
+                    teardown()
+                    stopSelf()
                 }
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
                 teardown()
                 stopSelf()
                 return START_NOT_STICKY
@@ -152,6 +163,14 @@ class ProjectionForegroundService : Service() {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            val emergencyStopIntent = PendingIntent.getService(
+                context,
+                1005,
+                Intent(context, ProjectionForegroundService::class.java).apply {
+                    action = ACTION_EMERGENCY_STOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             val stopIntent = PendingIntent.getService(
                 context,
                 1004,
@@ -166,6 +185,13 @@ class ProjectionForegroundService : Service() {
                 .setContentText("屏幕高频采帧已开启（单次授权 · 锁屏自动停止）")
                 .setContentIntent(openAppIntent)
                 .setOngoing(true)
+                .addAction(
+                    Notification.Action.Builder(
+                        null,
+                        "急停",
+                        emergencyStopIntent,
+                    ).build()
+                )
                 .addAction(
                     Notification.Action.Builder(
                         null,

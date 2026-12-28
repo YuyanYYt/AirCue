@@ -291,4 +291,44 @@ class ActionValidatorAndDslTest {
             assertTrue("Expected invalid: $raw", ActionValidator.validateModelJson(raw, normFn) is ValidationResult.Invalid)
         }
     }
+
+    @Test
+    fun normalizesTouchRightClickToLongPressRejectsMiddleAndDoubleRightAndRemovesButtonFromSchema() {
+        val rightClick = ActionValidator.validateJson("""{"kind":"right_click","x":120,"y":240}""") as ValidationResult.Valid
+        assertTrue(rightClick.repaired)
+        assertEquals(Action.LongPress(120, 240, 600), rightClick.action)
+
+        val strictRight = ActionValidator.validateJson("""{"kind":"click","x":120,"y":240,"button":"right","count":1}""") as ValidationResult.Valid
+        assertTrue(strictRight.repaired)
+        assertEquals(Action.LongPress(120, 240, 600), strictRight.action)
+
+        val modelRight = ActionValidator.validateModelJson("""{"kind":"click","x":120,"y":240,"button":"right"}""", { it }) as ValidationResult.Valid
+        assertTrue(modelRight.repaired)
+        assertEquals(Action.LongPress(120, 240, 600), modelRight.action)
+
+        assertTrue(ActionValidator.validateJson("""{"kind":"middle_click","x":10,"y":20}""") is ValidationResult.Invalid)
+        assertTrue(ActionValidator.validateJson("""{"kind":"click","x":10,"y":20,"button":"middle"}""") is ValidationResult.Invalid)
+        assertTrue(ActionValidator.validateJson("""{"kind":"click","x":10,"y":20,"button":"right","count":2}""") is ValidationResult.Invalid)
+
+        val toolsJson = com.aircue.android.model.ModelPromptBuilder.deterministicToolsString(
+            apiProtocol = com.aircue.android.model.ApiProtocol.CHAT,
+            guideMode = false,
+            withElements = true,
+            siteEvidence = false,
+            coordinateMode = CoordinateMode.NORMALIZED_1000,
+        )
+        assertTrue("button field must be removed from Android operate schema", !toolsJson.contains("\"button\""))
+        assertTrue("long_press hint must mention context menu", toolsJson.contains("上下文菜单请使用 long_press"))
+
+        // ADV-C17-05: Action.Stroke allows only button == "left"
+        assertTrue(
+            ActionValidator.validate(Action.Stroke(listOf(ActionPoint(10, 10), ActionPoint(200, 200)), button = "left")) is ValidationResult.Valid
+        )
+        assertTrue(
+            ActionValidator.validate(Action.Stroke(listOf(ActionPoint(10, 10), ActionPoint(200, 200)), button = "right")) is ValidationResult.Invalid
+        )
+        assertTrue(
+            ActionValidator.validate(Action.Stroke(listOf(ActionPoint(10, 10), ActionPoint(200, 200)), button = "middle")) is ValidationResult.Invalid
+        )
+    }
 }

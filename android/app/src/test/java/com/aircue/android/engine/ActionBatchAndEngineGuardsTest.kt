@@ -317,6 +317,42 @@ class ActionBatchAndEngineGuardsTest {
         val shortCap = waiter2.awaitSettle(uiChangeCount = uiCount2, animCapOverrideMs = 450L)
         assertEquals(SettleExitReason.ANIM_CAP, shortCap.exitReason)
         assertTrue("animCapOverrideMs should cap near 450ms, got ${shortCap.elapsedMs}", shortCap.elapsedMs <= 520L)
+
+        // Phase 1: total animCap is measured from startNs (not after minInitialWaitMs), plus quietMsOverrideMs.
+        val mono3 = AtomicLong(0L)
+        val uiCount3 = MutableStateFlow(0L)
+        val waiter3 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            pollIntervalMs = 20L,
+            nanoClock = { mono3.get() },
+            sleeper = { ms ->
+                mono3.addAndGet(ms * 1_000_000L)
+                uiCount3.value = uiCount3.value + 1L
+            },
+        )
+        val totalCap = waiter3.awaitSettle(
+            uiChangeCount = uiCount3,
+            minInitialWaitMs = 120L,
+            quietMsOverrideMs = 80L,
+            animCapOverrideMs = 200L,
+        )
+        assertEquals(SettleExitReason.ANIM_CAP, totalCap.exitReason)
+        assertTrue("total animCap from startNs must stop near 200ms, got ${totalCap.elapsedMs}", totalCap.elapsedMs <= 240L)
+
+        val mono4 = AtomicLong(0L)
+        val waiter4 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            pollIntervalMs = 20L,
+            nanoClock = { mono4.get() },
+            sleeper = { ms -> mono4.addAndGet(ms * 1_000_000L) },
+        )
+        val customQuiet = waiter4.awaitSettle(quietMsOverrideMs = 80L)
+        assertEquals(SettleExitReason.QUIET, customQuiet.exitReason)
+        assertTrue("quietMsOverrideMs=80 should settle before default 150ms, got ${customQuiet.elapsedMs}", customQuiet.elapsedMs <= 120L)
     }
 
     @Test

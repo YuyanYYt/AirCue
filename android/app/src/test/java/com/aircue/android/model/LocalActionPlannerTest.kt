@@ -64,8 +64,17 @@ class LocalActionPlannerTest {
         val vol = planner.plan("调大音量", null, epoch = 1)
         assertEquals(DeviceControlType.VOLUME_UP, (vol as LocalPlanResult.DeviceControl).type)
 
-        val pause = planner.plan("暂停播放", null, epoch = 1)
-        assertEquals(DeviceControlType.MEDIA_PLAY_PAUSE, (pause as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.VOLUME_MUTE, (planner.plan("静音", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.VOLUME_UNMUTE, (planner.plan("取消静音", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.VOLUME_UNMUTE, (planner.plan("解除静音", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.VOLUME_UNMUTE, (planner.plan("恢复声音", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PLAY, (planner.plan("播放", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PLAY, (planner.plan("继续播放", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PLAY, (planner.plan("恢复播放", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PAUSE, (planner.plan("暂停", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PAUSE, (planner.plan("暂停播放", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PLAY_PAUSE, (planner.plan("播放暂停", null, 1) as LocalPlanResult.DeviceControl).type)
+        assertEquals(DeviceControlType.MEDIA_PLAY_PAUSE, (planner.plan("切换播放", null, 1) as LocalPlanResult.DeviceControl).type)
     }
 
     @Test

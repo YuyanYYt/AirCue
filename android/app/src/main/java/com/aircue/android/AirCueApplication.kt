@@ -39,6 +39,7 @@ import com.aircue.android.model.ModelProfile
 import com.aircue.android.model.ModelPromptBuilder
 import com.aircue.android.model.ModelRequestEnvelope
 import com.aircue.android.model.OpenAiCompatibleClient
+import com.aircue.android.model.Pace
 import com.aircue.android.model.ProbeTurn
 import com.aircue.android.model.ProfileStore
 import com.aircue.android.model.ProviderCapabilities
@@ -56,6 +57,7 @@ import com.aircue.android.safety.DrawingDslParser
 import com.aircue.android.safety.DslCommand
 import com.aircue.android.safety.DslParseResult
 import com.aircue.android.safety.JsonValue
+import com.aircue.android.safety.PasswordManagerBlocklist
 import com.aircue.android.safety.RiskPolicy
 import com.aircue.android.safety.StrictJson
 import com.aircue.android.safety.StrictJsonResult
@@ -84,7 +86,10 @@ import com.aircue.android.voice.AndroidPlatformSpeechRecognizerBackend
 import com.aircue.android.voice.AndroidSpeechRecognizerAdapter
 import com.aircue.android.voice.AndroidTtsEngine
 import com.aircue.android.voice.ArkSeedAsrWsClient
+import com.aircue.android.voice.ArkSeedProtocolCodec
+import com.aircue.android.voice.AsrProtocolException
 import com.aircue.android.voice.AudioCaptureEngine
+import com.aircue.android.voice.BailianProtocolCodec
 import com.aircue.android.voice.BailianWsAsrClient
 import com.aircue.android.voice.CustomHttpVadAsrClient
 import com.aircue.android.voice.CustomRealtimeWsAsrClient
@@ -113,6 +118,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -152,7 +158,11 @@ class AirCueApplication : Application() {
         private set
 
     private val hardMutedByPrivacy = AtomicBoolean(false)
+    private val policyHardBlocked = AtomicBoolean(false)
+    private val unlockRecheckPending = AtomicBoolean(false)
     private val isBusyForVoice = AtomicBoolean(false)
+    private val lastBgSampleAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+    private val bgSampleInFlight = AtomicBoolean(false)
     private val isDictationProtected = AtomicBoolean(false)
     private val voiceStartGen = java.util.concurrent.atomic.AtomicLong(0L)
     private val audioRouteLabelRef = AtomicReference("P2 外放半双工（EchoGate 240ms）")
@@ -161,6 +171,10 @@ class AirCueApplication : Application() {
     private val installedAppsLock = Any()
     private var cachedInstalledApps: List<InstalledAppInfo> = emptyList()
     private var cachedAppsAtMs: Long = 0L
+
+    companion object {
+        private val COMPLETE_FINISH_REASONS = setOf("stop", "tool_calls", "function_call", "end_turn", "completed")
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -211,27 +225,78 @@ class AirCueApplication : Application() {
             installedAppsProvider = { loadInstalledAppsCached().map { it.label }.distinct() },
         )
 
+        fun syncExternalHardMute(reasonHint: SuppressionReason? = null) {
+            val a11y = ServiceRuntimeBridge.getAccessibility()
+            val lockscreen = ::lifecycleGuard.isInitialized && lifecycleGuard.isKeyguardLocked
+            val secureWin = a11y?.isCurrentWindowLikelySecure() == true
+            val pwdFocus = a11y?.hasCachedPasswordFocus() == true
+            val blocked = policyHardBlocked.get()
+            val unlockPending = unlockRecheckPending.get()
+            val shouldMute = lockscreen || secureWin || pwdFocus || blocked || unlockPending
+            hardMutedByPrivacy.set(shouldMute)
+            if (shouldMute) {
+                voiceStartGen.incrementAndGet()
+                ttsHolder.get()?.stopSpeaking()
+            }
+            if (::voiceController.isInitialized) {
+                val reason = when {
+                    !shouldMute -> SuppressionReason.NONE
+                    lockscreen || unlockPending -> SuppressionReason.HARD_MUTE_LOCKSCREEN
+                    secureWin -> SuppressionReason.HARD_MUTE_SECURE_WINDOW
+                    pwdFocus -> SuppressionReason.HARD_MUTE_PASSWORD_FIELD
+                    else -> reasonHint ?: SuppressionReason.HARD_MUTE_SENSITIVE_APP
+                }
+                voiceController.setExternalHardMuted(shouldMute, reason)
+            }
+        }
+
         lifecycleGuard = SystemLifecycleGuard(
             context = this,
             onHardPrivacyTrigger = { reason ->
-                voiceStartGen.incrementAndGet()
+                val isLockEvent = reason == "screen_off" || reason == "keyguard_locked" || reason == "initial_locked"
+                if (!isLockEvent) {
+                    policyHardBlocked.set(true)
+                }
                 timelineHolder.get()?.purge()
-                hardMutedByPrivacy.set(true)
-                ttsHolder.get()?.stopSpeaking()
+                val suppressReason = if (isLockEvent) {
+                    SuppressionReason.HARD_MUTE_LOCKSCREEN
+                } else {
+                    SuppressionReason.HARD_MUTE_SENSITIVE_APP
+                }
+                syncExternalHardMute(suppressReason)
                 systemGuard.refreshPermissions()
                 if (reason == "screen_off") {
                     ProjectionForegroundService.stop(this)
                 }
             },
             onPrivacyPolicyChanged = { policy, _, _, _, _ ->
-                if (policy != RiskPolicy.HARD_BLOCK) {
-                    hardMutedByPrivacy.set(false)
-                }
+                policyHardBlocked.set(policy == RiskPolicy.HARD_BLOCK)
+                syncExternalHardMute(if (policy == RiskPolicy.HARD_BLOCK) SuppressionReason.HARD_MUTE_SENSITIVE_APP else null)
                 systemGuard.refreshPermissions()
             },
             onGeometryChanged = { _, _ ->
                 if (::captureManager.isInitialized) {
                     captureManager.resizeProjectionIfNeeded()
+                }
+                if (::overlayManager.isInitialized) {
+                    overlayManager.clampPillToScreen()
+                }
+            },
+            onUnlockEvent = { evaluated ->
+                policyHardBlocked.set(evaluated == RiskPolicy.HARD_BLOCK)
+                val a11y = ServiceRuntimeBridge.getAccessibility()
+                if (a11y != null) {
+                    unlockRecheckPending.set(true)
+                    syncExternalHardMute(SuppressionReason.HARD_MUTE_LOCKSCREEN)
+                    a11y.requestPrivacyRecheckAsync { verified ->
+                        if (verified || ServiceRuntimeBridge.getAccessibility() == null) {
+                            unlockRecheckPending.set(false)
+                        }
+                        syncExternalHardMute()
+                    }
+                } else {
+                    unlockRecheckPending.set(false)
+                    syncExternalHardMute()
                 }
             },
         )
@@ -243,7 +308,7 @@ class AirCueApplication : Application() {
             isSecureContextProvider = {
                 ServiceRuntimeBridge.getAccessibility()?.isCurrentWindowLikelySecure() == true
             },
-            allowConfirmOrPauseCaching = false,
+            allowConfirmOrPauseCaching = true,
         )
         timelineHolder.set(timelineRef)
         ttsHolder.set(ttsManager)
@@ -278,7 +343,8 @@ class AirCueApplication : Application() {
                 lifecycleGuard.isKeyguardLocked -> SuppressionReason.HARD_MUTE_LOCKSCREEN
                 ServiceRuntimeBridge.getAccessibility()?.isCurrentWindowLikelySecure() == true ->
                     SuppressionReason.HARD_MUTE_SECURE_WINDOW
-                ServiceRuntimeBridge.getAccessibility()?.hasPasswordFocus() == true ->
+                // Perf-3: zero-IPC cached password focus on the 32ms audio hot path (action/capture paths still do live checks).
+                ServiceRuntimeBridge.getAccessibility()?.hasCachedPasswordFocus() == true ->
                     SuppressionReason.HARD_MUTE_PASSWORD_FIELD
                 hardMutedByPrivacy.get() -> SuppressionReason.HARD_MUTE_SENSITIVE_APP
                 echoGate.shouldSuppressMicInput() -> SuppressionReason.SOFT_MUTE_ECHO_GATE
@@ -326,24 +392,52 @@ class AirCueApplication : Application() {
             sanitizer = SafetyVoiceTextSanitizer,
             telemetry = voiceTelemetry,
             config = voiceConfig,
+            usesSystemSpeechRecognizer = {
+                profileStore.loadSnapshot().activeProfile.recognition == SpeechSource.SYSTEM
+            },
+            onFatalStopRequested = { reason ->
+                voiceStartGen.incrementAndGet()
+                VoiceForegroundService.stop(this@AirCueApplication)
+                if (::session.isInitialized) {
+                    session.onMicPreempted(true, reason)
+                }
+            },
         )
+
+        val startVoiceWithFgsReady: suspend () -> Boolean = {
+            val myGen = voiceStartGen.incrementAndGet()
+            val readySignal = ServiceRuntimeBridge.prepareVoiceServiceStart()
+            if (hardMutedByPrivacy.get() || lifecycleGuard.isKeyguardLocked) {
+                false
+            } else if (!VoiceForegroundService.start(this@AirCueApplication)) {
+                systemGuard.refreshPermissions()
+                false
+            } else {
+                val ready = ServiceRuntimeBridge.awaitVoiceServiceReady(readySignal, timeoutMs = 1500L)
+                if (ready && voiceStartGen.get() == myGen && !hardMutedByPrivacy.get() && !lifecycleGuard.isKeyguardLocked) {
+                    voiceController.start(useExternalRealtimeConsumer = false)
+                    // Double-check intent didn't get cancelled right as voiceController.start() ran.
+                    if (voiceStartGen.get() != myGen || hardMutedByPrivacy.get() || lifecycleGuard.isKeyguardLocked) {
+                        voiceController.cancel()
+                        VoiceForegroundService.stop(this@AirCueApplication)
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    VoiceForegroundService.stop(this@AirCueApplication)
+                    if (!ready) {
+                        systemGuard.refreshPermissions()
+                    }
+                    false
+                }
+            }
+        }
 
         val voicePort = object : SessionVoicePort {
             override fun startListening() {
-                val myGen = voiceStartGen.incrementAndGet()
-                // Ensure VoiceForegroundService finishes startForeground(MICROPHONE) before starting AudioRecord.
-                val readySignal = ServiceRuntimeBridge.prepareVoiceServiceStart()
-                if (!VoiceForegroundService.start(this@AirCueApplication)) {
-                    systemGuard.refreshPermissions()
-                    return
-                }
                 appScope.launch {
-                    val ready = ServiceRuntimeBridge.awaitVoiceServiceReady(readySignal, timeoutMs = 1500L)
-                    if (ready && voiceStartGen.get() == myGen && !hardMutedByPrivacy.get()) {
-                        voiceController.start(useExternalRealtimeConsumer = false)
-                    } else if (!ready) {
-                        systemGuard.refreshPermissions()
-                    }
+                    startVoiceWithFgsReady()
                 }
             }
 
@@ -354,13 +448,8 @@ class AirCueApplication : Application() {
             }
 
             override fun setHardMuted(muted: Boolean, reason: String) {
-                if (muted) {
-                    voiceStartGen.incrementAndGet()
-                }
-                hardMutedByPrivacy.set(muted)
-                if (muted) {
-                    ttsManager.stopSpeaking()
-                }
+                policyHardBlocked.set(muted)
+                syncExternalHardMute(if (muted) SuppressionReason.HARD_MUTE_SENSITIVE_APP else null)
             }
 
             override fun speakFeedback(text: String) {
@@ -432,6 +521,25 @@ class AirCueApplication : Application() {
             nanoClock = nanoClock,
             wallClock = wallClock,
             voiceOnsetTimeline = timelineRef,
+            onStopMicAndFgs = {
+                voiceStartGen.incrementAndGet()
+                voiceController.cancel()
+                VoiceForegroundService.stop(this@AirCueApplication)
+            },
+            onSpeakFeedback = { text ->
+                if (!profilePort.isOutputMuted() &&
+                    profileStore.loadSnapshot().activeProfile.speakWhileExecuting &&
+                    !hardMutedByPrivacy.get() &&
+                    !lifecycleGuard.isKeyguardLocked
+                ) {
+                    ttsManager.speak(text)
+                }
+            },
+            isLongTermMemoryEnabled = {
+                profileStore.loadSnapshot().activeProfile.longTermMemoryEnabled
+            },
+            onAwaitStartListening = startVoiceWithFgsReady,
+            everydayPrivacyPauseEnabled = false,
             externalScope = appScope,
         )
 
@@ -442,10 +550,22 @@ class AirCueApplication : Application() {
         }
         ServiceRuntimeBridge.onProjectionStopped = {
             captureManager.detachProjection()
+            ProjectionForegroundService.stop(this)
             systemGuard.refreshPermissions()
         }
         ServiceRuntimeBridge.onStopRequested = {
             session.onEmergencyStop()
+        }
+        ServiceRuntimeBridge.onNotificationEmergencyStop = {
+            session.onNotificationEmergencyStop()
+        }
+        ServiceRuntimeBridge.onNotificationStopVoice = {
+            session.onNotificationStopVoice()
+        }
+        ServiceRuntimeBridge.onVoiceServiceDestroyed = {
+            voiceStartGen.incrementAndGet()
+            voiceController.cancel()
+            session.onVoiceServiceDestroyed()
         }
         ServiceRuntimeBridge.onOverlayConfirmDecision = { cardId, approved ->
             session.onConfirmDecision(cardId, approved)
@@ -461,8 +581,57 @@ class AirCueApplication : Application() {
         }
 
         AirCueAccessibilityService.windowSecurityCallback = { pkg, activity, title, isPwd, isSecure ->
+            if (unlockRecheckPending.get() && pkg.isNotEmpty() && pkg != packageName && pkg != "com.android.systemui") {
+                unlockRecheckPending.set(false)
+            }
             systemGuard.updateActiveWindow(pkg, activity, title)
             lifecycleGuard.onForegroundWindowChanged(pkg, activity, title, isPwd, isSecure)
+            syncExternalHardMute()
+        }
+
+        // A15: Non-blocking, projection-only background frame sampler during idle listening.
+        // Zero pill flicker (no withHiddenForCapture), zero 180ms wait, zero A11y fallback screenshots, zero Step-1 contention.
+        fun trySampleBackgroundFrame(minIntervalMs: Long) {
+            if (!::session.isInitialized || !session.isListening || isBusyForVoice.get()) return
+            if (!ServiceRuntimeBridge.projectionActive.value) return
+            if (hardMutedByPrivacy.get() || lifecycleGuard.isKeyguardLocked) return
+            val a11y = ServiceRuntimeBridge.getAccessibility() ?: return
+            if (a11y.isCurrentWindowLikelySecure() || a11y.hasCachedPasswordFocus()) return
+            val (surfPkg, surfAct, surfTitle) = a11y.currentSurface()
+            if (surfPkg.isEmpty() || PasswordManagerBlocklist.evaluate(surfPkg, surfAct, surfTitle) != RiskPolicy.ALLOW) {
+                return
+            }
+            val nowMs = SystemClock.elapsedRealtime()
+            val prevMs = lastBgSampleAtMs.get()
+            if (nowMs - prevMs < minIntervalMs) return
+            if (!lastBgSampleAtMs.compareAndSet(prevMs, nowMs)) return
+            if (!bgSampleInFlight.compareAndSet(false, true)) return
+            val sampleGen = timelineRef.currentGeneration
+            appScope.launch(Dispatchers.IO) {
+                try {
+                    if (!session.isListening || isBusyForVoice.get() || hardMutedByPrivacy.get() || lifecycleGuard.isKeyguardLocked) {
+                        return@launch
+                    }
+                    val res = runCatching { captureManager.captureProjectionFrameOnly(sampleGen) }.getOrNull()
+                        ?: return@launch
+                    if (res is com.aircue.android.engine.CaptureResult.Success) {
+                        res.frame.use { frame ->
+                            if (isBusyForVoice.get() || hardMutedByPrivacy.get() || lifecycleGuard.isKeyguardLocked) {
+                                return@launch
+                            }
+                            if (timelineRef.currentGeneration != sampleGen) return@launch
+                            val snap = runCatching { captureManager.snapshotWindow() }.getOrNull() ?: return@launch
+                            if (snap.isSecureWindow || snap.hasConfirmOrPauseWindow) return@launch
+                            if (PasswordManagerBlocklist.evaluate(snap.packageName, snap.activityName, snap.title) != RiskPolicy.ALLOW) {
+                                return@launch
+                            }
+                            session.onBackgroundFrame(frame, snap, sampleGen)
+                        }
+                    }
+                } finally {
+                    bgSampleInFlight.set(false)
+                }
+            }
         }
 
         // Observe service health & voice events cleanly.
@@ -474,6 +643,7 @@ class AirCueApplication : Application() {
                     if (a11y != null) {
                         a11y.uiChangeCount.collectLatest { count ->
                             systemGuard.syncUiChangeCount(count)
+                            trySampleBackgroundFrame(minIntervalMs = 1_500L)
                         }
                     }
                 }
@@ -505,19 +675,24 @@ class AirCueApplication : Application() {
             voiceController.events.collect { event ->
                 when (event) {
                     is VoiceEvent.LivePartial -> session.onVoicePartial(event.tail)
-                    is VoiceEvent.SpeechActivity -> session.onVoiceSpeechActivity(event.active, event.onsetNanos)
+                    is VoiceEvent.SpeechActivity -> {
+                        if (event.active) {
+                            trySampleBackgroundFrame(minIntervalMs = 900L)
+                        }
+                        session.onVoiceSpeechActivity(event.active, event.onsetNanos)
+                    }
                     is VoiceEvent.FinalClause -> session.submitUtterance(
                         rawUtterance = event.text,
                         onsetNanos = event.onsetNanos,
                         endNanos = event.endNanos,
                         isContinuation = event.continuation,
                     )
-                    is VoiceEvent.MicPreempted -> session.onMicPreempted(event.exhausted, event.message)
-                    is VoiceEvent.ConnectionError -> {
-                        if (!event.recoverable) {
-                            session.onMicPreempted(true, event.message)
+                    is VoiceEvent.MicPreempted -> {
+                        if (!event.exhausted) {
+                            session.onMicPreempted(false, event.message)
                         }
                     }
+                    is VoiceEvent.ConnectionError -> Unit
                     is VoiceEvent.PartialStop, is VoiceEvent.SilencePrefetch -> Unit
                 }
             }
@@ -529,11 +704,13 @@ class AirCueApplication : Application() {
 
     fun attachActivity(activity: MainActivity) {
         activeActivityRef.set(WeakReference(activity))
+        overlayManager.setHostAppForeground(true)
     }
 
     fun detachActivity(activity: MainActivity) {
         if (activeActivityRef.get()?.get() === activity) {
             activeActivityRef.set(null)
+            overlayManager.setHostAppForeground(false)
         }
     }
 
@@ -552,68 +729,74 @@ class AirCueApplication : Application() {
         }
         val endpoint = profile.effectiveVoiceEndpoint.trim()
         val voiceModel = profile.effectiveVoiceModel.trim()
-        val endpointHost = runCatching { java.net.URI(endpoint).host?.lowercase().orEmpty() }.getOrDefault("")
-        val wantsBailianByModel = voiceModel.equals("qwen-audio-3.1-asr-flash-streaming", ignoreCase = true) ||
-            voiceModel.equals("fun-asr-realtime", ignoreCase = true) ||
-            endpointHost == "dashscope.aliyuncs.com" ||
-            endpointHost.endsWith(".dashscope.aliyuncs.com") ||
-            endpointHost.endsWith(".aliyuncs.com")
-        val wantsArkSeed = endpointHost == "openspeech.bytedance.com" ||
-            endpointHost.endsWith(".bytedance.com") ||
-            endpointHost.endsWith(".volcengine.com") ||
-            endpointHost.endsWith(".volces.com") ||
-            voiceModel.contains("seedasr", ignoreCase = true) ||
-            voiceModel.contains("sauc", ignoreCase = true)
-
         if (endpoint.isBlank()) {
-            return AndroidSpeechRecognizerAdapter(
-                backend = AndroidPlatformSpeechRecognizerBackend(this),
-                mainRunner = mainThreadRunner,
-                config = config,
+            throw AsrProtocolException("未配置自定义语音服务地址，请先填写或手动切换至系统听写。")
+        }
+        if (profile.customSpeechProtocol == CustomSpeechProtocol.WEBRTC_REALTIME) {
+            throw AsrProtocolException("当前预览版暂不支持 WebRTC 实时语音协议，请改选 Realtime WS 或 HTTP 分段。")
+        }
+        val endpointHost = runCatching { java.net.URI(endpoint).host?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty() }.getOrDefault("")
+        val hasTrailingDotHost = runCatching { java.net.URI(endpoint).host?.endsWith(".") == true }.getOrDefault(false)
+        if (hasTrailingDotHost) {
+            throw AsrProtocolException("语音服务地址主机名不能以点号结尾，请检查后重试。")
+        }
+        val isWsProtocol = profile.customSpeechProtocol == CustomSpeechProtocol.REALTIME_WS
+        if (isWsProtocol && endpointHost == "ark.cn-beijing.volces.com") {
+            throw AsrProtocolException(
+                "火山方舟大模型地址 (ark.cn-beijing.volces.com) 不支持双向流式语音 WS；" +
+                    "请前往「模型方案 → 语音识别 (ASR)」点击切换为豆包官方语音地址 https://openspeech.bytedance.com 并保存。"
             )
         }
-        val keyResult = when (val sp = store.getSpeechKey(endpoint)) {
+        // P0-1: Route strictly by explicit final host — NEVER hijack custom gateways or Ark main URLs by model substring.
+        val isOfficialArkSeedHost = endpointHost == "openspeech.bytedance.com"
+        val isOfficialBailianHost = endpointHost == "dashscope.aliyuncs.com" ||
+            endpointHost == "dashscope-intl.aliyuncs.com" ||
+            BailianProtocolCodec.isValidMaasHost(endpointHost)
+        val useArkSeed = isWsProtocol && isOfficialArkSeedHost
+        val useBailian = isWsProtocol && isOfficialBailianHost
+        val finalTargetUrl = when {
+            useArkSeed -> ArkSeedProtocolCodec.ENDPOINT
+            useBailian -> BailianProtocolCodec.inferenceWsUrl(endpoint)
+            else -> endpoint
+        }
+        if (!EndpointValidator.sameOrigin(endpoint, finalTargetUrl)) {
+            throw AsrProtocolException("语音实际连接地址与配置源域名不一致，已阻止发送密钥。")
+        }
+        // S-6 + P0-1 (Round 2): Look up key using normalized HTTPS config slot `endpoint` (never `wss://` finalTargetUrl),
+        // and allow primary key fallback ONLY on exact sameOrigin (official WS) or exact sameEndpoint (custom gateway).
+        val keyResult = when (val sp = store.getSpeechKeyExact(endpoint)) {
             is SecretReadResult.Found -> sp
             SecretReadResult.NotConfigured -> {
-                // BUG-093: ONLY fall back to the primary API key when the ASR endpoint is the EXACT same host/base!
-                if (EndpointValidator.sameEndpoint(endpoint, profile.activeEndpoint)) {
-                    store.getKey(profile.activeEndpoint)
+                val canReusePrimary = if (useArkSeed || useBailian) {
+                    EndpointValidator.sameOrigin(profile.activeEndpoint, finalTargetUrl)
                 } else {
-                    SecretReadResult.NotConfigured
+                    EndpointValidator.sameEndpoint(profile.activeEndpoint, finalTargetUrl)
                 }
+                if (canReusePrimary) store.getKey(profile.activeEndpoint) else SecretReadResult.NotConfigured
             }
             is SecretReadResult.NeedsReentry -> sp
         }
         val apiKey = when (keyResult) {
             is SecretReadResult.Found -> keyResult.apiKey
             SecretReadResult.NotConfigured -> {
-                if (EndpointValidator.isLocalEndpoint(endpoint)) "" else {
-                    session.onMicPreempted(false, "未配置语音服务密钥，已临时切换至系统听写")
-                    return AndroidSpeechRecognizerAdapter(
-                        backend = AndroidPlatformSpeechRecognizerBackend(this),
-                        mainRunner = mainThreadRunner,
-                        config = config,
-                    )
+                if (EndpointValidator.isLocalEndpoint(finalTargetUrl)) "" else {
+                    throw AsrProtocolException("未配置该语音服务地址对应的 API 密钥，已中止连接（不会静默切换至系统听写）。")
                 }
             }
             is SecretReadResult.NeedsReentry -> {
-                session.onMicPreempted(false, keyResult.message)
-                return AndroidSpeechRecognizerAdapter(
-                    backend = AndroidPlatformSpeechRecognizerBackend(this),
-                    mainRunner = mainThreadRunner,
-                    config = config,
-                )
+                throw AsrProtocolException("${keyResult.message}（不会静默切换至系统听写）")
             }
         }
         val wsTransport = OkHttpVoiceWebSocketTransport(AirCueHttpClient.shared)
         return when {
-            wantsArkSeed && apiKey.isNotEmpty() ->
+            useArkSeed ->
                 ArkSeedAsrWsClient(
                     apiKey = apiKey,
                     transport = wsTransport,
                     config = config,
+                    endpoint = finalTargetUrl,
                 )
-            wantsBailianByModel && (profile.customSpeechProtocol == CustomSpeechProtocol.REALTIME_WS || profile.recognition == SpeechSource.SYSTEM) -> {
+            useBailian -> {
                 val safeModel = if (voiceModel.equals("fun-asr-realtime", ignoreCase = true)) {
                     "fun-asr-realtime"
                 } else {
@@ -627,7 +810,7 @@ class AirCueApplication : Application() {
                     config = config,
                 )
             }
-            profile.customSpeechProtocol == CustomSpeechProtocol.REALTIME_WS ->
+            isWsProtocol ->
                 CustomRealtimeWsAsrClient(
                     baseUrl = endpoint,
                     apiKey = apiKey,
@@ -732,7 +915,7 @@ class AirCueApplication : Application() {
         val rawActions = mutableListOf<Action>()
         var rejectedKind: String? = null
         var extractedTarget: String? = null
-        if (completed.finishReason != "length") {
+        if (completed.finishReason.lowercase(Locale.ROOT) in COMPLETE_FINISH_REASONS) {
             if (completed.toolCalls.isNotEmpty()) {
                 for (tc in completed.toolCalls) {
                     val parsedAction = parseRawModelActionToNormalized(
@@ -761,6 +944,10 @@ class AirCueApplication : Application() {
                         )
                     }
                 }
+                // S-3: Never execute a half-broken multi-tool micro-batch.
+                if (completed.toolCalls.size > 1 && rejectedKind != null) {
+                    rawActions.clear()
+                }
             } else if (completed.text.isNotBlank()) {
                 val trimmed = ReplyAccumulator.stripCodeFence(completed.text.trim())
                 for (candidateJson in extractBalancedJsonObjects(trimmed)) {
@@ -776,13 +963,21 @@ class AirCueApplication : Application() {
                 if (rawActions.isEmpty()) {
                     when (val dr = DrawingDslParser.parse(trimmed)) {
                         is DslParseResult.Success -> {
+                            var dslRejected = false
                             for (cmd in dr.commands) {
                                 if (cmd is DslCommand.ActionCmd) {
                                     val norm = CoordinateMapper.normalizeModelAction(
                                         cmd.action, request.coordinateMode, request.geometry,
-                                    ).getOrNull() ?: continue
+                                    ).getOrNull()
+                                    if (norm == null) {
+                                        dslRejected = true
+                                        break
+                                    }
                                     val prepared = if (!request.isFocusedMultiLine && norm is Action.Text) {
-                                        if (TextSecurity.containsSecretAcrossLineBreaks(norm.text)) continue
+                                        if (TextSecurity.containsSecretAcrossLineBreaks(norm.text)) {
+                                            dslRejected = true
+                                            break
+                                        }
                                         Action.Text(TextSecurity.stripLineBreaksForSingleLine(norm.text))
                                     } else {
                                         norm
@@ -790,8 +985,15 @@ class AirCueApplication : Application() {
                                     val validated = ActionValidator.validate(prepared, allowMultilineText = request.isFocusedMultiLine)
                                     if (validated is ValidationResult.Valid) {
                                         rawActions += validated.action
+                                    } else {
+                                        dslRejected = true
+                                        break
                                     }
                                 }
+                            }
+                            if (dslRejected) {
+                                rawActions.clear()
+                                rejectedKind = "dsl_partial_rejected"
                             }
                         }
                         is DslParseResult.Failure -> Unit
@@ -910,7 +1112,11 @@ class AirCueApplication : Application() {
                 val mapped = when (res.type) {
                     ModelDeviceControlType.VOLUME_UP -> DeviceControlType.VOLUME_UP
                     ModelDeviceControlType.VOLUME_DOWN -> DeviceControlType.VOLUME_DOWN
+                    ModelDeviceControlType.VOLUME_MUTE,
                     ModelDeviceControlType.MUTE -> DeviceControlType.VOLUME_MUTE
+                    ModelDeviceControlType.VOLUME_UNMUTE -> DeviceControlType.VOLUME_UNMUTE
+                    ModelDeviceControlType.MEDIA_PLAY -> DeviceControlType.MEDIA_PLAY
+                    ModelDeviceControlType.MEDIA_PAUSE -> DeviceControlType.MEDIA_PAUSE
                     ModelDeviceControlType.MEDIA_PLAY_PAUSE -> DeviceControlType.MEDIA_PLAY_PAUSE
                     ModelDeviceControlType.MEDIA_NEXT -> DeviceControlType.MEDIA_NEXT
                     ModelDeviceControlType.MEDIA_PREV -> DeviceControlType.MEDIA_PREV
@@ -939,6 +1145,10 @@ class AirCueApplication : Application() {
                     )
                 }
                 .sortedWith(compareBy<Triple<Boolean, String, String>>({ it.first }, { it.second.lowercase() }))
+                .filterNot { (_, label, pkg) ->
+                    PasswordManagerBlocklist.isHardBlockPackage(pkg) ||
+                        PasswordManagerBlocklist.isHardBlockedAppNameOrPackage(label)
+                }
                 .map { (_, label, pkg) -> InstalledAppInfo(packageName = pkg, label = label) }
             cachedInstalledApps = list
             cachedAppsAtMs = now
@@ -1020,7 +1230,7 @@ private class AndroidProfilePort(
     @Volatile private var strictModeFlag = false
     @Volatile private var controlledPasteFlag = false
     @Volatile private var experimentalAecFlag = false
-    @Volatile private var outputMutedFlag = false
+    @Volatile private var outputMutedFlag = true
 
     init {
         loadAppPrefs()
@@ -1033,7 +1243,7 @@ private class AndroidProfilePort(
         strictModeFlag = obj["strictMode"]?.asBoolOrNull() ?: false
         controlledPasteFlag = obj["controlledPasteEnabled"]?.asBoolOrNull() ?: false
         experimentalAecFlag = obj["experimentalHardwareAec"]?.asBoolOrNull() ?: false
-        outputMutedFlag = obj["outputMuted"]?.asBoolOrNull() ?: false
+        outputMutedFlag = obj["outputMuted"]?.asBoolOrNull() ?: true
     }
 
     private fun saveAppPrefs() {
@@ -1071,6 +1281,46 @@ private class AndroidProfilePort(
             tmp = null
         } catch (_: Exception) {
             tmp?.delete()
+        }
+    }
+
+    private fun saveAppPrefsOrThrow() {
+        val targetPath = prefsFile.toPath()
+        if (prefsFile.exists() && java.nio.file.Files.isSymbolicLink(targetPath)) {
+            throw java.io.IOException("应用偏好文件为非法符号链接")
+        }
+        val parent = prefsFile.parentFile ?: throw java.io.IOException("无法定位偏好目录")
+        if (!parent.exists() && !parent.mkdirs()) {
+            throw java.io.IOException("无法创建偏好目录")
+        }
+        val payload = StrictJson.stringify(
+            StrictJson.objOf(
+                "strictMode" to JsonValue.Bool(strictModeFlag),
+                "controlledPasteEnabled" to JsonValue.Bool(controlledPasteFlag),
+                "experimentalHardwareAec" to JsonValue.Bool(experimentalAecFlag),
+                "outputMuted" to JsonValue.Bool(outputMutedFlag),
+            ),
+            sortObjectKeys = true,
+        ).toByteArray(StandardCharsets.UTF_8)
+        val tmp = File(parent, "${prefsFile.name}.${UUID.randomUUID()}.tmp")
+        try {
+            val perms = java.util.EnumSet.of(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            )
+            java.nio.file.Files.createFile(tmp.toPath(), java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(payload)
+                out.fd.sync()
+            }
+            try {
+                java.nio.file.Files.move(tmp.toPath(), targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(tmp.toPath(), targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
         }
     }
 
@@ -1136,7 +1386,10 @@ private class AndroidProfilePort(
             val groundingUrl = draft.groundingEndpoint.trim()
             val groundingModel = draft.groundingModel.trim()
             val nextProviders = current.providers.toMutableList()
-            val groundingId: String? = if (groundingUrl.isNotEmpty() || groundingModel.isNotEmpty()) {
+            val groundingId: String? = if (
+                draft.modeId == "realtime_plus_vision" &&
+                (groundingUrl.isNotEmpty() || groundingModel.isNotEmpty())
+            ) {
                 val existingIdx = nextProviders.indexOfFirst { it.id == oldActive.groundingProviderId && it.id != oldActive.id }
                 val gId = if (existingIdx >= 0) nextProviders[existingIdx].id else "grounding-${UUID.randomUUID().toString().take(8)}"
                 val gPreset = ProviderPreset(
@@ -1153,7 +1406,8 @@ private class AndroidProfilePort(
                 if (existingIdx >= 0) nextProviders[existingIdx] = gPreset else nextProviders.add(gPreset)
                 gId
             } else {
-                oldActive.groundingProviderId
+                // A06: Clear stale groundingProviderId when switching away from realtime_plus_vision or clearing fields.
+                null
             }
             val caps = ProviderCapabilities.defaults(
                 id = oldActive.id,
@@ -1178,6 +1432,7 @@ private class AndroidProfilePort(
                 oldActive.apiProtocol != updatedProvider.apiProtocol
             val resolvedAllowScreen = if (recipientChanged) false else draft.allowRealtimeScreen
 
+            val normalizedSpeechEndpoint = normalizeOfficialSpeechEndpointInput(draft.speechEndpoint.trim())
             val updated = current.copy(
                 name = draft.name.trim().ifEmpty { current.name },
                 providers = nextProviders,
@@ -1186,25 +1441,55 @@ private class AndroidProfilePort(
                 useRealtimeVoiceChannel = draft.modeId == "realtime_plus_vision" || draft.modeId == "omni_shared",
                 allowRealtimeScreen = resolvedAllowScreen,
                 customSpeechProtocol = speechProto,
-                customSpeechEndpoint = draft.speechEndpoint.trim(),
+                customSpeechEndpoint = normalizedSpeechEndpoint,
                 customSpeechModel = draft.speechModel.trim(),
                 dualBrainEnabled = draft.dualBrainEnabled,
+                longTermMemoryEnabled = draft.longTermMemoryEnabled,
+                speakWhileExecuting = draft.speakWhileExecuting,
+                pace = Pace.fromWireName(draft.pace),
             )
-            val saved = store.saveNewOrUpdateProfile(updated, setActive = true)
-            strictModeFlag = draft.strictMode
-            controlledPasteFlag = draft.controlledPasteEnabled
-            experimentalAecFlag = draft.experimentalHardwareAec
-            saveAppPrefs()
-
-            if (draft.clearPrimaryApiKey) {
-                store.clearKey(saved.activeEndpoint)
-            } else if (!draft.newPrimaryApiKey.isNullOrBlank()) {
-                store.putKey(draft.newPrimaryApiKey, saved.activeEndpoint)
+            // A08: Pre-validate new API keys BEFORE mutating profiles.json or app_prefs.json.
+            if (!draft.clearPrimaryApiKey && !draft.newPrimaryApiKey.isNullOrBlank()) {
+                store.validateKeyFormat(draft.newPrimaryApiKey)
             }
-            if (draft.clearSpeechApiKey && saved.effectiveVoiceEndpoint.isNotBlank()) {
-                store.clearSpeechKey(saved.effectiveVoiceEndpoint)
-            } else if (!draft.newSpeechApiKey.isNullOrBlank() && saved.effectiveVoiceEndpoint.isNotBlank()) {
-                store.putSpeechKey(draft.newSpeechApiKey, saved.effectiveVoiceEndpoint)
+            if (!draft.clearSpeechApiKey && !draft.newSpeechApiKey.isNullOrBlank()) {
+                store.validateKeyFormat(draft.newSpeechApiKey)
+            }
+
+            // A07 + A08: Snapshot profile + ciphertext credentials + prefs for atomic rollback.
+            val prevSnapshot = store.loadSnapshot()
+            val prevCreds = store.snapshotEncryptedCredentials()
+            val prevStrict = strictModeFlag
+            val prevPaste = controlledPasteFlag
+            val prevAec = experimentalAecFlag
+
+            val saved = store.updateActiveProfile(updated)
+            try {
+                strictModeFlag = draft.strictMode
+                controlledPasteFlag = draft.controlledPasteEnabled
+                experimentalAecFlag = draft.experimentalHardwareAec
+                saveAppPrefsOrThrow()
+
+                val oldPrimaryEndpoint = prevSnapshot.activeProfile.activeEndpoint
+                val oldSpeechEndpoint = prevSnapshot.activeProfile.effectiveVoiceEndpoint
+                if (draft.clearPrimaryApiKey) {
+                    if (oldPrimaryEndpoint.isNotBlank()) store.clearKey(oldPrimaryEndpoint)
+                } else if (!draft.newPrimaryApiKey.isNullOrBlank()) {
+                    store.putKey(draft.newPrimaryApiKey, saved.activeEndpoint)
+                }
+                if (draft.clearSpeechApiKey) {
+                    if (oldSpeechEndpoint.isNotBlank()) store.clearSpeechKey(oldSpeechEndpoint)
+                } else if (!draft.newSpeechApiKey.isNullOrBlank() && saved.effectiveVoiceEndpoint.isNotBlank()) {
+                    store.putSpeechKey(draft.newSpeechApiKey, saved.effectiveVoiceEndpoint)
+                }
+            } catch (writeErr: Exception) {
+                runCatching { store.restoreEncryptedCredentials(prevCreds) }
+                runCatching { store.restoreSnapshot(prevSnapshot) }
+                strictModeFlag = prevStrict
+                controlledPasteFlag = prevPaste
+                experimentalAecFlag = prevAec
+                runCatching { saveAppPrefs() }
+                throw writeErr
             }
             telemetry.recordKvReset("profile_saved")
             buildUiState(saveSuccess = "已保存并启用「${saved.name}」")
@@ -1214,10 +1499,9 @@ private class AndroidProfilePort(
     }
 
     override fun createBlankProfile(): ModelConfigUiState {
-        // Use saveActiveProfile (allowIncomplete = true) so empty drafts never throw IllegalArgumentException.
-        val snap = store.loadSnapshot()
-        val blank = ModelProfile.blank("新方案 ${snap.allProfiles.size + 1}")
-        store.saveActiveProfile(blank)
+        // S-5: Archive existing active profile into otherProfiles and allocate a unique non-colliding name.
+        store.createBlankProfile()
+        telemetry.recordKvReset("profile_created")
         return buildUiState()
     }
 
@@ -1247,6 +1531,70 @@ private class AndroidProfilePort(
         return buildUiState()
     }
 
+    override fun migrateArkSpeechToOfficial(): ModelConfigUiState {
+        return try {
+            val prevSnapshot = store.loadSnapshot()
+            val prevCreds = store.snapshotEncryptedCredentials()
+            val current = prevSnapshot.activeProfile
+            val oldEndpoint = current.customSpeechEndpoint.trim()
+            val uri = runCatching { java.net.URI(oldEndpoint) }.getOrNull()
+            val rawHost = uri?.host
+            val scheme = uri?.scheme?.lowercase(Locale.ROOT)
+            val isExactArkHost = uri != null &&
+                uri.rawUserInfo == null &&
+                uri.rawAuthority?.contains('@') != true &&
+                uri.rawFragment == null &&
+                rawHost != null &&
+                !rawHost.endsWith(".") &&
+                rawHost.lowercase(Locale.ROOT) == "ark.cn-beijing.volces.com" &&
+                (scheme == "https" || scheme == "wss") &&
+                (uri.port == -1 || uri.port == 443)
+            if (!isExactArkHost) {
+                return buildUiState(saveError = "当前语音地址不是火山方舟官方域名，已取消迁移。")
+            }
+            val keyRes = when (val dedicated = store.getSpeechKeyExact(oldEndpoint)) {
+                is SecretReadResult.Found -> dedicated
+                is SecretReadResult.NeedsReentry -> dedicated
+                SecretReadResult.NotConfigured -> {
+                    if (EndpointValidator.sameEndpoint(oldEndpoint, current.activeEndpoint)) {
+                        store.getKey(current.activeEndpoint)
+                    } else {
+                        SecretReadResult.NotConfigured
+                    }
+                }
+            }
+            if (keyRes is SecretReadResult.NeedsReentry) {
+                return buildUiState(saveError = keyRes.message)
+            }
+            val targetEndpoint = "https://openspeech.bytedance.com"
+            val updated = current.copy(
+                recognition = SpeechSource.CUSTOM,
+                customSpeechProtocol = CustomSpeechProtocol.REALTIME_WS,
+                customSpeechEndpoint = targetEndpoint,
+                customSpeechModel = current.customSpeechModel.trim().ifBlank { "bigmodel" },
+            )
+            store.updateActiveProfile(updated)
+            try {
+                if (keyRes is SecretReadResult.Found) {
+                    store.putSpeechKey(keyRes.apiKey, targetEndpoint)
+                }
+            } catch (writeErr: Exception) {
+                runCatching { store.restoreEncryptedCredentials(prevCreds) }
+                runCatching { store.restoreSnapshot(prevSnapshot) }
+                throw writeErr
+            }
+            telemetry.recordKvReset("speech_endpoint_migrated")
+            val msg = if (keyRes is SecretReadResult.Found) {
+                "已将语音地址切换为 $targetEndpoint 并迁移当前火山语音密钥"
+            } else {
+                "已将语音地址切换为 $targetEndpoint，请填入并保存语音密钥"
+            }
+            buildUiState(saveSuccess = msg)
+        } catch (e: Exception) {
+            buildUiState(saveError = TextSecurity.redactSensitive(e.message ?: "切换失败"))
+        }
+    }
+
     override fun addMemory(content: String): ModelConfigUiState {
         val clean = content.trim()
         if (clean.isEmpty() || TextSecurity.containsSecret(clean)) {
@@ -1268,8 +1616,10 @@ private class AndroidProfilePort(
         return buildUiState()
     }
 
-    override fun memoryPromptSummary(): String =
-        memoryStore.load().joinToString("\n") { "- ${it.content}" }
+    override fun memoryPromptSummary(): String {
+        if (!store.loadSnapshot().activeProfile.longTermMemoryEnabled) return ""
+        return memoryStore.load().joinToString("\n") { "- ${it.content}" }
+    }
 
     private fun buildUiState(saveError: String? = null, saveSuccess: String? = null): ModelConfigUiState {
         val snap = store.loadSnapshot()
@@ -1326,7 +1676,40 @@ private class AndroidProfilePort(
             memories = memoryStore.load(),
             saveError = saveError,
             saveSuccess = saveSuccess,
+            longTermMemoryEnabled = active.longTermMemoryEnabled,
+            speakWhileExecuting = active.speakWhileExecuting,
+            pace = active.pace.wireName,
         )
+    }
+
+    private fun normalizeOfficialSpeechEndpointInput(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return raw
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return raw
+        val rawHost = uri.host ?: return raw
+        // ADV-R2-C01 / N-R2-03: Never silently launder malformed/credential-bearing/query/trailing-dot/non-443 URLs!
+        if (TextSecurity.containsSecret(raw) ||
+            uri.rawUserInfo != null ||
+            uri.rawAuthority?.contains('@') == true ||
+            uri.rawQuery != null ||
+            uri.rawFragment != null ||
+            (uri.port != -1 && uri.port != 443) ||
+            rawHost.endsWith(".")
+        ) {
+            return raw
+        }
+        val host = rawHost.lowercase(Locale.ROOT)
+        val isBailian = host == "dashscope.aliyuncs.com" ||
+            host == "dashscope-intl.aliyuncs.com" ||
+            BailianProtocolCodec.isValidMaasHost(host)
+        if (scheme == "wss" && (host == "openspeech.bytedance.com" || isBailian)) {
+            return if (host == "openspeech.bytedance.com") {
+                "https://openspeech.bytedance.com"
+            } else {
+                "https://$host/compatible-mode/v1"
+            }
+        }
+        return raw
     }
 
     private fun sha256Short(input: String): String {

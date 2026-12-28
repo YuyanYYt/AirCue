@@ -7,6 +7,26 @@ import android.content.Context
 import android.os.Build
 import android.os.PersistableBundle
 import java.security.MessageDigest
+import java.util.UUID
+
+/** Pure Kotlin guard preventing controlled-paste restore from clobbering user clipboard changes (A09). */
+internal object ClipboardRestoreGuard {
+    fun shouldRestore(
+        expectedNonce: String,
+        actualNonce: String?,
+        expectedHash: String,
+        itemCount: Int,
+        hasUri: Boolean,
+        hasIntent: Boolean,
+        hasHtml: Boolean,
+        currentTextHash: String?,
+    ): Boolean {
+        if (expectedNonce.isEmpty() || actualNonce != expectedNonce) return false
+        if (itemCount != 1 || hasUri || hasIntent || hasHtml) return false
+        if (currentTextHash == null || currentTextHash != expectedHash) return false
+        return true
+    }
+}
 
 /**
  * Controlled Level-3 clipboard paste helper enforcing RFC-v2 privacy invariants:
@@ -22,6 +42,7 @@ class ControlledClipboardHelper(context: Context) {
 
     data class PasteSession(
         val tempHash: String,
+        val tempNonce: String,
         val previousPlainClip: ClipData?,
         val hadPreviousClip: Boolean,
     )
@@ -66,6 +87,7 @@ class ControlledClipboardHelper(context: Context) {
             null
         }
 
+        val tempNonce = UUID.randomUUID().toString()
         val tempClip = ClipData.newPlainText("aircue_input", text).apply {
             description.extras = PersistableBundle().apply {
                 val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -74,6 +96,7 @@ class ControlledClipboardHelper(context: Context) {
                     EXTRA_IS_SENSITIVE_LEGACY
                 }
                 putBoolean(key, true)
+                putString(KEY_TEMP_NONCE, tempNonce)
             }
         }
 
@@ -82,6 +105,7 @@ class ControlledClipboardHelper(context: Context) {
             PrepareResult.Ready(
                 PasteSession(
                     tempHash = sha256(text),
+                    tempNonce = tempNonce,
                     previousPlainClip = prevClip,
                     hadPreviousClip = hadPrev,
                 ),
@@ -94,19 +118,25 @@ class ControlledClipboardHelper(context: Context) {
     fun restoreAfterPaste(session: PasteSession) {
         val mgr = clipboard ?: return
         try {
-            val clip = mgr.primaryClip
-            val currentText = clip
-                ?.takeIf { it.itemCount > 0 }
-                ?.getItemAt(0)
-                ?.text
-                ?.toString()
-            if (currentText != null) {
-                if (sha256(currentText) != session.tempHash) {
-                    // User copied something else while paste was executing; do NOT overwrite it.
-                    return
-                }
-            } else if (session.hadPreviousClip) {
-                // Background read returned null while user had a previous clip; avoid clobbering blindly.
+            // Check nonce on ClipDescription metadata FIRST so we never touch/read a user's new image/file/text.
+            val actualNonce = mgr.primaryClipDescription?.extras?.getString(KEY_TEMP_NONCE)
+            if (actualNonce != session.tempNonce) {
+                return
+            }
+            val clip = mgr.primaryClip ?: return
+            val item = clip.takeIf { it.itemCount == 1 }?.getItemAt(0) ?: return
+            val currentText = item.text?.toString()
+            val canRestore = ClipboardRestoreGuard.shouldRestore(
+                expectedNonce = session.tempNonce,
+                actualNonce = actualNonce,
+                expectedHash = session.tempHash,
+                itemCount = clip.itemCount,
+                hasUri = item.uri != null,
+                hasIntent = item.intent != null,
+                hasHtml = item.htmlText != null,
+                currentTextHash = currentText?.let(::sha256),
+            )
+            if (!canRestore) {
                 return
             }
             if (session.hadPreviousClip && session.previousPlainClip != null) {
@@ -130,6 +160,7 @@ class ControlledClipboardHelper(context: Context) {
     }
 
     companion object {
+        internal const val KEY_TEMP_NONCE = "com.aircue.android.clip_temp_nonce"
         private const val EXTRA_IS_SENSITIVE_LEGACY = "android.content.extra.IS_SENSITIVE"
         private const val HEX = "0123456789abcdef"
     }

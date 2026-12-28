@@ -589,30 +589,41 @@ class OpenAiCompatibleClient(
         rescueReasoningText: String? = null,
         onEvent: suspend (ModelStreamEvent) -> Unit
     ): StreamResult {
-        return budgetGate.withForeground429Retry(
-            allowRetry = true,
-            maxRetries = 2,
-            budgetMs = 4_000L,
-            sleepFn = sleepFn
-        ) {
-            val bodyJson = buildRequestBodyJson(
-                preset = preset,
-                envelope = envelope,
-                useTools = useTools,
-                enableParallel = enableParallel,
-                includeStreamOptions = includeStreamOptions,
-                rescueReasoningText = rescueReasoningText,
-                includeParallelToolCalls = includeParallelToolCalls,
-            )
-            executeSingleStream(
-                url = url,
-                apiKey = apiKey,
-                endpointKey = endpointKey,
-                bodyJson = bodyJson,
-                envelope = envelope,
-                allowMicroBatch = enableParallel,
-                onEvent = onEvent
-            )
+        var transportRetriesLeft = 1
+        while (true) {
+            try {
+                return budgetGate.withForeground429Retry(
+                    allowRetry = true,
+                    maxRetries = 2,
+                    budgetMs = 4_000L,
+                    sleepFn = sleepFn
+                ) {
+                    val bodyJson = buildRequestBodyJson(
+                        preset = preset,
+                        envelope = envelope,
+                        useTools = useTools,
+                        enableParallel = enableParallel,
+                        includeStreamOptions = includeStreamOptions,
+                        rescueReasoningText = rescueReasoningText,
+                        includeParallelToolCalls = includeParallelToolCalls,
+                    )
+                    executeSingleStream(
+                        url = url,
+                        apiKey = apiKey,
+                        endpointKey = endpointKey,
+                        bodyJson = bodyJson,
+                        envelope = envelope,
+                        allowMicroBatch = enableParallel,
+                        onEvent = onEvent
+                    )
+                }
+            } catch (e: ModelTransportException) {
+                if (!e.retryable || transportRetriesLeft <= 0) throw e
+                transportRetriesLeft--
+                currentCoroutineContext().ensureActive()
+                sleepFn(TRANSPORT_RETRY_BACKOFF_MS)
+                currentCoroutineContext().ensureActive()
+            }
         }
     }
 
@@ -695,6 +706,7 @@ class OpenAiCompatibleClient(
                         }
                     }
 
+                    var sawDone = false
                     val contentType = resp.header("Content-Type")?.lowercase(Locale.ROOT).orEmpty()
                     if (contentType.contains("application/json")) {
                         val bytes = readBoundedBytes(body.byteStream(), ReplyAccumulator.MAX_TOTAL_BYTES)
@@ -706,7 +718,6 @@ class OpenAiCompatibleClient(
                         }
                     } else {
                         val parser = SseParser()
-                        var sawDone = false
                         InputStreamReader(body.byteStream(), StandardCharsets.UTF_8).use { reader ->
                             val buf = CharArray(4096)
                             while (!sawDone) {
@@ -738,7 +749,11 @@ class OpenAiCompatibleClient(
                                 for (ev in parser.finish()) {
                                     currentCoroutineContext().ensureActive()
                                     val payload = ev.data.trim()
-                                    if (payload.isEmpty() || payload == "[DONE]") continue
+                                    if (payload.isEmpty()) continue
+                                    if (payload == "[DONE]") {
+                                        sawDone = true
+                                        break
+                                    }
                                     markFirstToken()
                                     acc.addJsonChunk(payload)
                                 }
@@ -751,6 +766,15 @@ class OpenAiCompatibleClient(
                         }
                     }
                     currentCoroutineContext().ensureActive()
+                    if (sawDone && !acc.ended && acc.finishReason == null && acc.hasVisibleActionOrText) {
+                        acc.markSseDone()
+                    }
+                    if (!acc.ended && acc.finishReason == null) {
+                        throw ModelTransportException("流式响应未完整结束", retryable = true)
+                    }
+                    if (sawDone && acc.finishReason == "stop" && !acc.hasVisibleActionOrText && acc.reasoningText.isBlank()) {
+                        throw ModelTransportException("流式响应为空", retryable = true)
+                    }
                     val totalMs = ((nanoClock.nowNanos() - startNanos).coerceAtLeast(0L)) / 1_000_000L
                     if (totalAnchor != null && telemetry != null) {
                         telemetry.record(LatencyStage.T6_MODEL_TOTAL, totalAnchor)
@@ -879,5 +903,6 @@ class OpenAiCompatibleClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         const val DEFAULT_MAX_HTTP_IMAGE_BYTES = 2 * 1024 * 1024
         const val THINK_RESCUE_MAX_TOKENS = 600
+        const val TRANSPORT_RETRY_BACKOFF_MS = 300L
     }
 }

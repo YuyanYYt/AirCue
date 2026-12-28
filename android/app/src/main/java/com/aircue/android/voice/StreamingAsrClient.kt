@@ -9,6 +9,8 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import java.io.IOException
+import java.util.Locale
+import java.util.TreeMap
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -383,7 +385,9 @@ class ArkSeedAsrWsClient(
     private val apiKey: String,
     private val transport: VoiceWebSocketTransport,
     private val config: VoiceConfig = VoiceConfig(),
+    endpoint: String = ArkSeedProtocolCodec.ENDPOINT,
 ) : StreamingAsrClient {
+    private val wsUrl: String = endpoint.trim()
     private val queue = AsrEventQueue()
     private val closed = AtomicBoolean(false)
 
@@ -392,6 +396,11 @@ class ArkSeedAsrWsClient(
     override val events: Flow<SpeechPacket> get() = queue.flow
 
     init {
+        val uri = AsrEndpointValidator.parseAndValidate(wsUrl, setOf("wss"), allowLocalCleartext = false)
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.').orEmpty()
+        if (host != "openspeech.bytedance.com" || (uri.port != -1 && uri.port != 443)) {
+            throw AsrProtocolException("火山语音服务域名无效，仅允许 openspeech.bytedance.com。")
+        }
         AsrEndpointValidator.validateApiKey(apiKey, required = true)
     }
 
@@ -405,7 +414,7 @@ class ArkSeedAsrWsClient(
             "X-Api-Connect-Id" to reqId,
         )
         transport.open(
-            url = ArkSeedProtocolCodec.ENDPOINT,
+            url = wsUrl,
             headers = headers,
             listener = object : VoiceWebSocketTransport.Listener {
                 override fun onOpen(httpStatus: Int) {
@@ -487,17 +496,38 @@ class CustomHttpVadAsrClient(
     private val queue = AsrEventQueue()
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val stateLock = Any()
+    private data class PendingSegment(
+        val pcm: ByteArray,
+        val sentenceId: Long,
+        val continuedFromSplit: Boolean,
+    )
+
+    private data class SegmentOutcome(
+        val text: String,
+        val continuedFromSplit: Boolean,
+    )
+
     private val preRoll = PreRollRingBuffer(config.preRollBytes)
     private val activePcm = ArrayList<ByteArray>()
     private var activePcmBytes = 0
     private var inSpeech = false
     private var speechMs = 0
     private var silenceMs = 0
+    private var peakRms = 0.0
+    private var segmentContinuedFromSplit = false
     private var nextSentenceId = 1L
+    private var nextEmitSentenceId = 1L
+    private var lastEmittedText = ""
+    private val pendingEmit = TreeMap<Long, SegmentOutcome>()
     private var pendingRequests = 0
+    @Volatile private var streamEndedFlag = false
+    private var terminalEmitted = false
     private val closed = AtomicBoolean(false)
     private val lastStatus = AtomicInteger(0)
     private val concurrencyLimit = Semaphore(4)
+
+    internal val bufferedAudioBytes: Int get() = synchronized(stateLock) { activePcmBytes }
+    internal val isInSpeech: Boolean get() = synchronized(stateLock) { inSpeech }
 
     override val statusCode: Int get() = lastStatus.get()
     override val silentRotateMs: Long get() = config.bailianSilentRotateMs
@@ -517,12 +547,13 @@ class CustomHttpVadAsrClient(
 
     override suspend fun pushAudio(pcm16: ByteArray, last: Boolean) {
         if (closed.get()) return
-        val segments = mutableListOf<Triple<ByteArray, Long, Boolean>>()
+        val segments = mutableListOf<PendingSegment>()
         synchronized(stateLock) {
             if (closed.get()) return
             if (pcm16.isNotEmpty()) {
                 val chunkMs = maxOf(20, (pcm16.size / 2) * 1000 / config.sampleRateHz)
-                val voiced = Pcm16Utils.computeRms(pcm16) >= 0.013
+                val rms = Pcm16Utils.computeRms(pcm16)
+                val voiced = rms >= 0.013
                 if (voiced) {
                     if (!inSpeech) {
                         inSpeech = true
@@ -532,43 +563,90 @@ class CustomHttpVadAsrClient(
                             activePcmBytes += roll.size
                         }
                         speechMs = 0
+                        peakRms = 0.0
+                        segmentContinuedFromSplit = false
                     }
                     val copy = pcm16.copyOf()
                     activePcm.add(copy)
                     activePcmBytes += copy.size
                     speechMs += chunkMs
                     silenceMs = 0
+                    if (rms > peakRms) peakRms = rms
+                    if (speechMs >= MAX_CONTINUOUS_SPEECH_MS || activePcmBytes >= MAX_ACTIVE_PCM_BYTES) {
+                        val segmentBytes = drainActiveLocked()
+                        segments.add(PendingSegment(segmentBytes, nextSentenceId++, segmentContinuedFromSplit))
+                        pendingRequests++
+                        val overlapBytes = ((config.sampleRateHz * config.channels * config.bytesPerSample * OVERLAP_MS) / 1000) and 1.inv()
+                        val keep = minOf(overlapBytes, segmentBytes.size) and 1.inv()
+                        if (keep > 0) {
+                            val overlap = segmentBytes.copyOfRange(segmentBytes.size - keep, segmentBytes.size)
+                            activePcm.add(overlap)
+                            activePcmBytes = overlap.size
+                        }
+                        speechMs = 0
+                        peakRms = 0.0
+                        inSpeech = true
+                        segmentContinuedFromSplit = true
+                    }
                 } else if (inSpeech) {
                     val copy = pcm16.copyOf()
                     activePcm.add(copy)
                     activePcmBytes += copy.size
                     silenceMs += chunkMs
+                    val pureOverlapDiscard = segmentContinuedFromSplit && speechMs == 0 && silenceMs >= 320
+                    val continuedTailPause = segmentContinuedFromSplit && speechMs >= 40 && silenceMs >= 320
+                    val shortCommandPause = silenceMs >= 320 && speechMs >= 120 && peakRms >= SHORT_COMMAND_PEAK_RMS
                     val naturalPause = silenceMs >= 360 && speechMs >= 280
-                    val rollingPause = speechMs >= 2_400 && silenceMs >= 160
-                    val maxCap = speechMs >= 9_500
-                    if (naturalPause || rollingPause || maxCap) {
-                        segments.add(Triple(drainActiveLocked(), nextSentenceId++, false))
+                    val rollingPause = speechMs >= 1_800 && silenceMs >= 160
+                    val dropNoise = !segmentContinuedFromSplit && silenceMs >= 480 && (speechMs < 120 || peakRms < SHORT_COMMAND_PEAK_RMS)
+                    if (pureOverlapDiscard || dropNoise) {
+                        activePcm.clear()
+                        activePcmBytes = 0
+                        inSpeech = false
+                        speechMs = 0
+                        silenceMs = 0
+                        peakRms = 0.0
+                        segmentContinuedFromSplit = false
+                    } else if (continuedTailPause || shortCommandPause || naturalPause || rollingPause) {
+                        segments.add(PendingSegment(drainActiveLocked(), nextSentenceId++, segmentContinuedFromSplit))
                         pendingRequests++
                         inSpeech = false
                         speechMs = 0
                         silenceMs = 0
+                        peakRms = 0.0
+                        segmentContinuedFromSplit = false
                     }
                 } else {
                     preRoll.write(pcm16)
                 }
             }
             if (last) {
-                if (inSpeech && speechMs >= 180 && activePcmBytes > 0) {
-                    segments.add(Triple(drainActiveLocked(), nextSentenceId++, true))
+                streamEndedFlag = true
+                val shouldFlushTail = inSpeech && activePcmBytes > 0 && (
+                    speechMs >= 120 ||
+                        (speechMs >= 80 && peakRms >= SHORT_COMMAND_PEAK_RMS) ||
+                        (segmentContinuedFromSplit && speechMs >= 40)
+                    )
+                if (shouldFlushTail) {
+                    segments.add(PendingSegment(drainActiveLocked(), nextSentenceId++, segmentContinuedFromSplit))
                     pendingRequests++
-                    inSpeech = false
-                } else if (pendingRequests == 0) {
+                } else {
+                    activePcm.clear()
+                    activePcmBytes = 0
+                }
+                inSpeech = false
+                speechMs = 0
+                silenceMs = 0
+                peakRms = 0.0
+                segmentContinuedFromSplit = false
+                if (pendingRequests == 0 && pendingEmit.isEmpty() && !terminalEmitted) {
+                    terminalEmitted = true
                     queue.emit(SpeechPacket(text = "", last = true))
                 }
             }
         }
-        for ((pcm, sid, isEnd) in segments) {
-            launchUpload(pcm, sid, isEnd)
+        for (segment in segments) {
+            launchUpload(segment.pcm, segment.sentenceId, segment.continuedFromSplit)
         }
     }
 
@@ -584,7 +662,7 @@ class CustomHttpVadAsrClient(
         return out
     }
 
-    private fun launchUpload(pcm: ByteArray, sentenceId: Long, isStreamEnd: Boolean) {
+    private fun launchUpload(pcm: ByteArray, sentenceId: Long, continuedFromSplit: Boolean) {
         scope.launch {
             concurrencyLimit.withPermit {
                 if (closed.get()) return@withPermit
@@ -636,44 +714,71 @@ class CustomHttpVadAsrClient(
                             close()
                             return@withPermit
                         }
-                        finishSegment("", sentenceId, isStreamEnd)
+                        finishSegment("", sentenceId, continuedFromSplit)
                         return@withPermit
                     }
                     val recognized = CustomAsrCodec.extractTranscribedText(responseBytes.second, config.maxWsMessageBytes)
-                    finishSegment(recognized, sentenceId, isStreamEnd)
+                    finishSegment(recognized, sentenceId, continuedFromSplit)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Throwable) {
-                    finishSegment("", sentenceId, isStreamEnd)
+                    finishSegment("", sentenceId, continuedFromSplit)
                 }
             }
         }
     }
 
-    private fun finishSegment(text: String, sentenceId: Long, forceLast: Boolean) {
+    private fun finishSegment(text: String, sentenceId: Long, continuedFromSplit: Boolean) {
         val clean = text.trim()
         synchronized(stateLock) {
             if (closed.get()) return
             pendingRequests = maxOf(0, pendingRequests - 1)
-            val isLast = forceLast && pendingRequests == 0
-            if (clean.isNotEmpty() || isLast) {
-                val parts = if (clean.isEmpty()) emptyList() else {
-                    listOf(SpeechPart(clean, (sentenceId * 100L).toInt(), (sentenceId * 100L + 50L).toInt(), true))
+            pendingEmit[sentenceId] = SegmentOutcome(clean, continuedFromSplit)
+            while (pendingEmit.containsKey(nextEmitSentenceId)) {
+                val sid = nextEmitSentenceId++
+                val outcome = pendingEmit.remove(sid) ?: continue
+                val resolvedText = if (outcome.continuedFromSplit && outcome.text.isNotEmpty() && lastEmittedText.isNotEmpty()) {
+                    deduplicateSplitOverlap(lastEmittedText, outcome.text).trim()
+                } else {
+                    outcome.text
                 }
-                val emitted = queue.emit(
-                    SpeechPacket(
-                        text = clean,
-                        parts = parts,
-                        last = isLast,
-                        sentenceId = sentenceId,
-                        sentenceEnded = true,
-                    ),
-                )
-                if (!emitted) {
-                    queue.fail(IOException("自定义语音识别事件背压溢出。"))
+                if (resolvedText.isNotEmpty()) {
+                    lastEmittedText = resolvedText
+                }
+                val isLast = streamEndedFlag && pendingRequests == 0 && pendingEmit.isEmpty() && !terminalEmitted
+                if (resolvedText.isNotEmpty() || isLast) {
+                    if (isLast) terminalEmitted = true
+                    val parts = if (resolvedText.isEmpty()) emptyList() else {
+                        listOf(SpeechPart(resolvedText, (sid * 100L).toInt(), (sid * 100L + 50L).toInt(), true))
+                    }
+                    val emitted = queue.emit(
+                        SpeechPacket(
+                            text = resolvedText,
+                            parts = parts,
+                            last = isLast,
+                            sentenceId = sid,
+                            sentenceEnded = true,
+                        ),
+                    )
+                    if (!emitted) {
+                        queue.fail(IOException("自定义语音识别事件背压溢出。"))
+                        return
+                    }
                 }
             }
         }
+    }
+
+    private fun deduplicateSplitOverlap(previous: String, current: String): String {
+        val prevNorm = UnicodeCodePointUtils.normalizedCodePoints(previous)
+        val currNorm = UnicodeCodePointUtils.normalizedCodePoints(current)
+        val maxOverlap = minOf(3, prevNorm.size, currNorm.size)
+        for (len in maxOverlap downTo 1) {
+            if (UnicodeCodePointUtils.sliceEquals(prevNorm, prevNorm.size - len, currNorm, 0, len)) {
+                return UnicodeCodePointUtils.sliceAfterNormalizedCount(current, len)
+            }
+        }
+        return current
     }
 
     private fun readBoundedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray {
@@ -698,9 +803,23 @@ class CustomHttpVadAsrClient(
             preRoll.clear()
             activePcm.clear()
             activePcmBytes = 0
+            inSpeech = false
+            speechMs = 0
+            silenceMs = 0
+            peakRms = 0.0
+            segmentContinuedFromSplit = false
+            pendingEmit.clear()
+            lastEmittedText = ""
         }
         scope.cancel()
         queue.close()
+    }
+
+    companion object {
+        private const val MAX_CONTINUOUS_SPEECH_MS = 6_000
+        private const val MAX_ACTIVE_PCM_BYTES = 256_000
+        private const val OVERLAP_MS = 240
+        private const val SHORT_COMMAND_PEAK_RMS = 0.022
     }
 }
 
@@ -731,7 +850,24 @@ class CustomRealtimeWsAsrClient(
 
     init {
         val uri = AsrEndpointValidator.parseAndValidate(wsUrl, setOf("ws", "wss"), allowLocalCleartext = true)
-        val host = uri.host.orEmpty().lowercase()
+        if (!overrideUrl.isNullOrBlank()) {
+            val baseUri = AsrEndpointValidator.parseAndValidate(
+                baseUrl,
+                setOf("http", "https", "ws", "wss"),
+                allowLocalCleartext = true,
+            )
+            val expectedScheme = if (baseUri.scheme.lowercase(Locale.ROOT) in setOf("http", "ws")) "ws" else "wss"
+            val actualScheme = uri.scheme.lowercase(Locale.ROOT)
+            val expectedPort = if (baseUri.port != -1) baseUri.port else if (expectedScheme == "ws") 80 else 443
+            val actualPort = if (uri.port != -1) uri.port else if (actualScheme == "ws") 80 else 443
+            if (actualScheme != expectedScheme ||
+                uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') != baseUri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ||
+                actualPort != expectedPort
+            ) {
+                throw AsrProtocolException("实时语音覆盖地址必须与 baseUrl 保持相同的协议、主机和端口。")
+            }
+        }
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT).trimEnd('.')
         AsrEndpointValidator.validateApiKey(apiKey.trim(), required = !AsrEndpointValidator.isLocalHost(host))
         val requested = transcriptionModel.trim()
         effectiveTranscriptionModel = when {
@@ -900,6 +1036,9 @@ class AndroidSpeechRecognizerAdapter(
     private val scope = CoroutineScope(SupervisorJob() + timerDispatcher)
     private val closed = AtomicBoolean(false)
     private val generation = AtomicLong(0L)
+    private val attemptGen = AtomicLong(0L)
+    private val nextSentenceId = AtomicLong(1L)
+    private val busyRetries = AtomicInteger(0)
     private val lastError = AtomicInteger(0)
     @Volatile private var settleJob: Job? = null
     @Volatile private var restartJob: Job? = null
@@ -915,72 +1054,87 @@ class AndroidSpeechRecognizerAdapter(
             throw AsrProtocolException("系统中文听写服务暂不可用。")
         }
         val gen = generation.incrementAndGet()
+        busyRetries.set(0)
         active = true
         mainRunner.run {
             if (!closed.get() && generation.get() == gen) {
-                backend.start(createListener(gen), preferOffline, hotwords)
+                val sid = nextSentenceId.incrementAndGet()
+                val myAttempt = attemptGen.incrementAndGet()
+                backend.start(createListener(gen, myAttempt, sid), preferOffline, hotwords)
             }
         }
     }
 
-    private fun createListener(gen: Long): SystemRecognizerBackend.Listener =
+    private fun createListener(gen: Long, myAttempt: Long, sid: Long): SystemRecognizerBackend.Listener =
         object : SystemRecognizerBackend.Listener {
             override fun onPartial(text: String) {
-                if (closed.get() || generation.get() != gen || text.isBlank()) return
-                queue.emit(SpeechPacket(text = text, last = false, settled = false))
-                scheduleSettle(text, gen)
+                if (closed.get() || generation.get() != gen || attemptGen.get() != myAttempt || text.isBlank()) return
+                busyRetries.set(0)
+                queue.emit(SpeechPacket(text = text, last = false, sentenceId = sid, settled = false))
+                scheduleSettle(text, gen, myAttempt, sid)
             }
 
             override fun onFinal(text: String) {
-                if (closed.get() || generation.get() != gen) return
+                if (closed.get() || generation.get() != gen || attemptGen.get() != myAttempt) return
                 settleJob?.cancel()
                 if (text.isNotBlank()) {
-                    queue.emit(SpeechPacket(text = text, last = false, sentenceEnded = true, settled = true))
+                    busyRetries.set(0)
+                    queue.emit(SpeechPacket(text = text, last = false, sentenceId = sid, sentenceEnded = true, settled = true))
                 }
-                scheduleRestart(gen)
+                scheduleRestart(gen, config.speechRecognizerRestartDebounceMs)
             }
 
             override fun onError(code: Int) {
-                if (closed.get() || generation.get() != gen) return
+                if (closed.get() || generation.get() != gen || attemptGen.get() != myAttempt) return
                 lastError.set(code)
                 settleJob?.cancel()
-                // Common transient errors on continuous system recognition: NO_MATCH(7), SPEECH_TIMEOUT(6), BUSY(8)
-                if (code == ERROR_NO_MATCH ||
-                    code == ERROR_SPEECH_TIMEOUT ||
-                    code == ERROR_RECOGNIZER_BUSY
-                ) {
-                    scheduleRestart(gen)
-                } else {
-                    queue.fail(AsrProtocolException("系统听写中断（错误码 $code）。", code))
+                when (code) {
+                    ERROR_RECOGNIZER_BUSY -> {
+                        val attempt = busyRetries.getAndIncrement()
+                        if (attempt < MAX_BUSY_RETRIES) {
+                            val backoff = BUSY_RETRY_BACKOFF_MS.getOrElse(attempt) { BUSY_RETRY_BACKOFF_MS.last() }
+                            scheduleRestart(gen, backoff)
+                        } else {
+                            active = false
+                            queue.fail(AsrProtocolException("系统听写服务持续繁忙（错误码 $code）。", code))
+                        }
+                    }
+                    ERROR_NO_MATCH,
+                    ERROR_SPEECH_TIMEOUT,
+                    -> scheduleRestart(gen, config.speechRecognizerRestartDebounceMs)
+                    else -> queue.fail(AsrProtocolException("系统听写中断（错误码 $code）。", code))
                 }
             }
         }
 
-    private fun scheduleSettle(text: String, gen: Long) {
+    private fun scheduleSettle(text: String, gen: Long, myAttempt: Long, sid: Long) {
         settleJob?.cancel()
         settleJob = scope.launch {
             delay(config.speechRecognizerSettleMs)
-            if (!closed.get() && generation.get() == gen) {
+            if (!closed.get() && generation.get() == gen && attemptGen.get() == myAttempt) {
                 // CRITICAL: NEVER fabricate last = true on silent settle timeout!
-                queue.emit(SpeechPacket(text = text, last = false, sentenceEnded = false, settled = true))
+                queue.emit(SpeechPacket(text = text, last = false, sentenceId = sid, sentenceEnded = false, settled = true))
             }
         }
     }
 
-    private fun scheduleRestart(gen: Long) {
+    private fun scheduleRestart(gen: Long, delayMs: Long) {
+        val restartAttempt = attemptGen.incrementAndGet()
         restartJob?.cancel()
         restartJob = scope.launch {
             mainRunner.run {
-                if (!closed.get() && generation.get() == gen) {
+                if (!closed.get() && generation.get() == gen && attemptGen.get() == restartAttempt) {
                     runCatching { backend.cancel() }
                 }
             }
-            // Mandatory 300ms cancel→restart settle debounce preventing ERROR_RECOGNIZER_BUSY.
-            delay(config.speechRecognizerRestartDebounceMs)
-            if (!closed.get() && active && generation.get() == gen) {
+            // Mandatory cancel→restart settle debounce / BUSY backoff preventing ERROR_RECOGNIZER_BUSY.
+            delay(delayMs)
+            if (!closed.get() && active && generation.get() == gen && attemptGen.get() == restartAttempt) {
                 mainRunner.run {
-                    if (!closed.get() && active && generation.get() == gen) {
-                        backend.start(createListener(gen), preferOffline, hotwords)
+                    if (!closed.get() && active && generation.get() == gen && attemptGen.get() == restartAttempt) {
+                        val sid = nextSentenceId.incrementAndGet()
+                        val myAttempt = attemptGen.incrementAndGet()
+                        backend.start(createListener(gen, myAttempt, sid), preferOffline, hotwords)
                     }
                 }
             }
@@ -1000,6 +1154,7 @@ class AndroidSpeechRecognizerAdapter(
         if (!closed.compareAndSet(false, true)) return
         active = false
         generation.incrementAndGet()
+        attemptGen.incrementAndGet()
         settleJob?.cancel()
         restartJob?.cancel()
         scope.cancel()
@@ -1014,6 +1169,8 @@ class AndroidSpeechRecognizerAdapter(
         const val ERROR_SPEECH_TIMEOUT = 6
         const val ERROR_NO_MATCH = 7
         const val ERROR_RECOGNIZER_BUSY = 8
+        const val MAX_BUSY_RETRIES = 3
+        val BUSY_RETRY_BACKOFF_MS: List<Long> = listOf(300L, 600L, 1_200L)
 
         fun mainLooperRunner(): MainThreadRunner {
             val handler = Handler(Looper.getMainLooper())

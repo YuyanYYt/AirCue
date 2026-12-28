@@ -79,6 +79,19 @@ class ReplyAccumulator(
 
     fun consumeDrainedSpeakLine(line: String): Boolean = spokenFilter.consumeMatchingSpeakLine(line)
 
+    /**
+     * Finalizes an SSE stream when the server sent `[DONE]` with visible content/tool arguments
+     * but omitted a terminal `finish_reason`.
+     */
+    fun markSseDone() {
+        if (!ended) {
+            finishThinkStream()
+            spokenFilter.finish()
+            finishReason = "stop"
+            ended = true
+        }
+    }
+
     fun addJsonChunk(rawJson: String) {
         val bytes = rawJson.toByteArray(Charsets.UTF_8).size
         totalBytes += bytes

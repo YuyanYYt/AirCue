@@ -141,7 +141,7 @@ class ActionBatch private constructor(
         // Circuit Breaker 5: rebind ClickElement uniquely (defensive even though 2nd click is banned)
         if (candidate is Action.ClickElement) {
             val original = initialNodes.firstOrNull { it.id == candidate.id }
-            if (original == null) {
+            if (original == null || !original.isEnabled || !original.clickable) {
                 invalidate()
                 return null
             }
@@ -149,7 +149,11 @@ class ActionBatch private constructor(
                 it.className == original.className &&
                     it.text == original.text &&
                     it.contentDescription == original.contentDescription &&
-                    it.viewId == original.viewId
+                    it.viewId == original.viewId &&
+                    it.windowId == original.windowId &&
+                    it.isEnabled &&
+                    it.clickable &&
+                    sameBounds(it.bounds, original.bounds, tolerance = REBIND_BOUNDS_TOLERANCE_PX)
             }
             if (exactMatches.size != 1) {
                 invalidate()
@@ -189,6 +193,7 @@ class ActionBatch private constructor(
 
     companion object {
         const val MAX_TOTAL_STEPS = 4
+        const val REBIND_BOUNDS_TOLERANCE_PX = 36 // ~12dp at 3x density
 
         private val ALLOWED_FIRST_CHORDS = setOf("TAB", "CTRL+A", "CTRL+L", "CTRL+F")
         private val BANNED_BATCH_CHORDS = setOf(

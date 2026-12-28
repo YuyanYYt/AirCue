@@ -63,6 +63,7 @@ object ModelPromptBuilder {
             append("\n可用按键：RETURN、BACKSPACE、FORWARD_DELETE、CTRL+A（禁用剪贴板快捷键）。")
             append("\nclose 仅支持 window（映射返回）；不支持强杀应用进程（app）或 tab。")
             append("\n若用户只是提问、打招呼或确认是否听得到（无需操作界面），请直接用 done(summary=\"简短自然中文回答\") 或 ask(question=\"...\") 回复，不要空等 wait。")
+            append("\n8. 若听到的声音明显是外放视频/播客/歌词/背景杂音或非对助手下达的自言自语，请直接调用 done(completion=\"ambient_ignored\", summary=\"\") 静默忽略，不要点击、不要弹窗气泡、也不要发声。")
             if (withElements && !guideMode) {
                 append("\n提示：若画面与节点列表冲突，以当前最新画面视觉位置为准。")
             }
@@ -196,7 +197,7 @@ object ModelPromptBuilder {
         props["kind"] = StrictJson.objOf(
             "type" to JsonValue.Str("string"),
             "enum" to JsonValue.Arr(kinds.map { JsonValue.Str(it) }),
-            "description" to JsonValue.Str("要执行的动作类型。")
+            "description" to JsonValue.Str("要执行的动作类型（上下文菜单请使用 long_press）。")
         )
         props["x"] = coordProp()
         props["y"] = coordProp()
@@ -217,7 +218,8 @@ object ModelPromptBuilder {
                 JsonValue.Str("replan"),
                 JsonValue.Str("unverified"),
                 JsonValue.Str("ambient_ignored")
-            )
+            ),
+            "description" to JsonValue.Str("仅用于 done；若为外放/杂音/自言自语等非指令语音，传 ambient_ignored 且 summary 留空。")
         )
         props["evidence"] = StrictJson.objOf("type" to JsonValue.Str("string"))
         props["remaining"] = StrictJson.objOf("type" to JsonValue.Str("string"))
@@ -238,10 +240,6 @@ object ModelPromptBuilder {
             props["label"] = StrictJson.objOf("type" to JsonValue.Str("string"))
             props["color"] = StrictJson.objOf("type" to JsonValue.Str("string"))
         } else {
-            props["button"] = StrictJson.objOf(
-                "type" to JsonValue.Str("string"),
-                "enum" to StrictJson.arrOf(JsonValue.Str("left"), JsonValue.Str("right"), JsonValue.Str("middle"))
-            )
             props["count"] = StrictJson.objOf(
                 "type" to JsonValue.Str("integer"),
                 "minimum" to JsonValue.NumInt(1),
@@ -250,7 +248,8 @@ object ModelPromptBuilder {
             props["duration_ms"] = StrictJson.objOf(
                 "type" to JsonValue.Str("integer"),
                 "minimum" to JsonValue.NumInt(0),
-                "maximum" to JsonValue.NumInt(5_000)
+                "maximum" to JsonValue.NumInt(5_000),
+                "description" to JsonValue.Str("用于 long_press/drag/stroke 的持续毫秒数；上下文菜单请使用 long_press。")
             )
             props["dx"] = StrictJson.objOf("type" to JsonValue.Str("integer"), "description" to JsonValue.Str("scroll 水平千分比幅度（负数向右看内容）。"))
             props["dy"] = StrictJson.objOf("type" to JsonValue.Str("integer"), "description" to JsonValue.Str("scroll 垂直千分比幅度（负数向下看内容，如 -500；正数向上看）。"))

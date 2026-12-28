@@ -17,6 +17,7 @@ import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
@@ -33,6 +34,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -48,6 +50,253 @@ data class OverlayAnnotationItem(
     val label: String = "",
     val colorHex: String? = null,
 )
+
+/**
+ * Pure Kotlin geometry helper for floating-pill hit-test avoidance and opposite-side relocation.
+ * Extracted so collision and placement decisions are thoroughly testable on plain JVM.
+ */
+internal object PillGeometryHelper {
+    data class PixelRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+        val width: Int get() = (right - left).coerceAtLeast(0)
+        val height: Int get() = (bottom - top).coerceAtLeast(0)
+
+        fun containsInclusive(x: Int, y: Int): Boolean =
+            x in left..right && y in top..bottom
+    }
+
+    data class PillPlacement(val alignRight: Boolean, val x: Int, val y: Int)
+
+    fun expandRect(rect: PixelRect, marginPx: Int): PixelRect {
+        val m = marginPx.coerceAtLeast(0)
+        return PixelRect(
+            left = rect.left - m,
+            top = rect.top - m,
+            right = rect.right + m,
+            bottom = rect.bottom + m,
+        )
+    }
+
+    fun pathOverlapsRect(points: List<Pair<Int, Int>>, rect: PixelRect): Boolean {
+        if (points.isEmpty()) return false
+        if (points.size == 1) {
+            val (x, y) = points[0]
+            return rect.containsInclusive(x, y)
+        }
+        for (i in 0 until points.lastIndex) {
+            val (x0, y0) = points[i]
+            val (x1, y1) = points[i + 1]
+            if (segmentIntersectsRect(x0.toDouble(), y0.toDouble(), x1.toDouble(), y1.toDouble(), rect)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Liang-Barsky segment-AABB intersection (inclusive boundary). */
+    fun segmentIntersectsRect(
+        x0: Double,
+        y0: Double,
+        x1: Double,
+        y1: Double,
+        rect: PixelRect,
+    ): Boolean {
+        val dx = x1 - x0
+        val dy = y1 - y0
+        var tMin = 0.0
+        var tMax = 1.0
+
+        val checks = arrayOf(
+            -dx to (x0 - rect.left),
+            dx to (rect.right - x0),
+            -dy to (y0 - rect.top),
+            dy to (rect.bottom - y0),
+        )
+        for ((p, q) in checks) {
+            if (p == 0.0) {
+                if (q < 0.0) return false
+            } else {
+                val t = q / p
+                if (p < 0.0) {
+                    if (t > tMax) return false
+                    if (t > tMin) tMin = t
+                } else {
+                    if (t < tMin) return false
+                    if (t < tMax) tMax = t
+                }
+            }
+        }
+        return tMin <= tMax
+    }
+
+    /**
+     * Picks an alternate pill placement when a gesture path overlaps the current pill rectangle:
+     * 1. Horizontal opposite side at the same Y (`TOP|RIGHT ↔ TOP|LEFT`, physical coords — RTL-safe).
+     * 2. Same side shifted downward away from top gestures (or back upward if currently low).
+     * 3. Opposite side shifted vertically.
+     * Prefers zero overlap with the full path; for long gestures, falls back to any candidate that
+     * does not cover the gesture's `ACTION_DOWN` start point so the stop button stays touchable.
+     */
+    fun chooseRelocatedPlacement(
+        pillWidth: Int,
+        pillHeight: Int,
+        currentY: Int,
+        currentAlignRight: Boolean,
+        screenWidth: Int,
+        screenHeight: Int,
+        marginPx: Int,
+        edgeMarginX: Int,
+        minTopY: Int,
+        bottomMarginY: Int,
+        targetPoints: List<Pair<Int, Int>>,
+        allowStartOnlyFallback: Boolean,
+        edgeMarginLeftPx: Int = edgeMarginX,
+        edgeMarginRightPx: Int = edgeMarginX,
+    ): PillPlacement? {
+        if (pillWidth <= 0 || pillHeight <= 0 || screenWidth <= 0 || screenHeight <= 0) return null
+        val maxTop = (screenHeight - pillHeight - bottomMarginY).coerceAtLeast(minTopY)
+        val clampedCurY = currentY.coerceIn(minTopY, maxTop)
+        val altY = if (clampedCurY <= (minTopY + maxTop) / 2) maxTop else minTopY
+        fun offsetFor(alignRight: Boolean): Int = if (alignRight) edgeMarginRightPx else edgeMarginLeftPx
+        val candidates = listOf(
+            PillPlacement(alignRight = !currentAlignRight, x = offsetFor(!currentAlignRight), y = clampedCurY),
+            PillPlacement(alignRight = currentAlignRight, x = offsetFor(currentAlignRight), y = altY),
+            PillPlacement(alignRight = !currentAlignRight, x = offsetFor(!currentAlignRight), y = altY),
+        )
+        fun rectFor(p: PillPlacement): PixelRect {
+            val left = if (p.alignRight) {
+                (screenWidth - p.x - pillWidth).coerceAtLeast(0)
+            } else {
+                p.x.coerceAtLeast(0)
+            }
+            return PixelRect(left, p.y, left + pillWidth, p.y + pillHeight)
+        }
+        val clear = candidates.firstOrNull { p ->
+            !pathOverlapsRect(targetPoints, expandRect(rectFor(p), marginPx))
+        }
+        if (clear != null) return clear
+        if (allowStartOnlyFallback && targetPoints.isNotEmpty()) {
+            val startOnly = listOf(targetPoints.first())
+            return candidates.firstOrNull { p ->
+                !pathOverlapsRect(startOnly, expandRect(rectFor(p), marginPx))
+            }
+        }
+        return null
+    }
+}
+
+/**
+ * Pure Kotlin layout/state helper for the floating pill:
+ * - Physical `LEFT`/`RIGHT` gravity (immune to RTL reversal).
+ * - Safe inset bounds respecting status bar, navigation bar, and display cutout.
+ * - Task-active button state (`LISTENING` stays compact `收起`, active tasks turn red `终止`).
+ * - Relocation suppression while the user is actively dragging the pill.
+ */
+internal object PillLayoutHelper {
+    const val GRAVITY_TOP = 48
+    const val GRAVITY_LEFT = 3
+    const val GRAVITY_RIGHT = 5
+
+    data class SafeInsets(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
+    data class SafePillBounds(
+        val screenWidth: Int,
+        val screenHeight: Int,
+        val minLeft: Int,
+        val maxRight: Int,
+        val minTop: Int,
+        val maxBottom: Int,
+        val leftOffsetMin: Int,
+        val rightOffsetMin: Int,
+    )
+
+    fun gravityForSide(alignRight: Boolean): Int =
+        GRAVITY_TOP or (if (alignRight) GRAVITY_RIGHT else GRAVITY_LEFT)
+
+    fun shouldSkipRelocation(isUserDragging: Boolean): Boolean = isUserDragging
+
+    /**
+     * Suppresses the floating pill on top of the AirCue host app while idle/listening with no
+     * pending confirmation card, preventing translucent ghosting over MainActivity's top bar.
+     */
+    fun shouldShowPill(
+        stateVisible: Boolean,
+        hostAppForeground: Boolean,
+        phase: SessionPhase,
+        hasPendingConfirm: Boolean,
+    ): Boolean {
+        if (!stateVisible) return false
+        if (hasPendingConfirm) return true
+        if (hostAppForeground && !isPillTaskActive(phase, false)) {
+            return false
+        }
+        return true
+    }
+
+    fun shouldClampOnLayoutChange(
+        isUserDragging: Boolean,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        oldLeft: Int,
+        oldTop: Int,
+        oldRight: Int,
+        oldBottom: Int,
+    ): Boolean = !isUserDragging && ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop))
+
+    fun isPillTaskActive(phase: SessionPhase, hasPendingConfirm: Boolean): Boolean =
+        hasPendingConfirm || phase in setOf(
+            SessionPhase.THINKING,
+            SessionPhase.EXECUTING,
+            SessionPhase.REFLECTING,
+        )
+
+    fun resolveSafePillBounds(
+        screenWidth: Int,
+        screenHeight: Int,
+        insets: SafeInsets,
+        extraEdgeMarginX: Int,
+        extraTopMarginY: Int,
+        extraBottomMarginY: Int,
+    ): SafePillBounds {
+        val leftOff = insets.left.coerceAtLeast(0) + extraEdgeMarginX.coerceAtLeast(0)
+        val rightOff = insets.right.coerceAtLeast(0) + extraEdgeMarginX.coerceAtLeast(0)
+        val minTop = insets.top.coerceAtLeast(0) + extraTopMarginY.coerceAtLeast(0)
+        val maxRight = (screenWidth - rightOff).coerceAtLeast(leftOff)
+        val maxBottom = (screenHeight - insets.bottom.coerceAtLeast(0) - extraBottomMarginY.coerceAtLeast(0))
+            .coerceAtLeast(minTop)
+        return SafePillBounds(
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            minLeft = leftOff,
+            maxRight = maxRight,
+            minTop = minTop,
+            maxBottom = maxBottom,
+            leftOffsetMin = leftOff,
+            rightOffsetMin = rightOff,
+        )
+    }
+
+    fun clampPillCoords(
+        x: Int,
+        y: Int,
+        pillWidth: Int,
+        pillHeight: Int,
+        alignRight: Boolean,
+        safe: SafePillBounds,
+    ): Pair<Int, Int> {
+        val w = pillWidth.coerceAtLeast(0)
+        val h = pillHeight.coerceAtLeast(0)
+        val minX = if (alignRight) safe.rightOffsetMin else safe.leftOffsetMin
+        val maxX = if (alignRight) {
+            (safe.screenWidth - safe.minLeft - w).coerceAtLeast(minX)
+        } else {
+            (safe.maxRight - w).coerceAtLeast(minX)
+        }
+        val maxY = (safe.maxBottom - h).coerceAtLeast(safe.minTop)
+        return x.coerceIn(minX, maxX) to y.coerceIn(safe.minTop, maxY)
+    }
+}
 
 /**
  * Native View+Canvas overlay manager:
@@ -75,6 +324,8 @@ class OverlayManager(
     private var pillParams: WindowManager.LayoutParams? = null
     private var pillRoot: LinearLayout? = null
     @Volatile private var pillAttached = false
+    @Volatile private var pillUserDragging = false
+    @Volatile private var hostAppForeground = false
     private var pillUsingFallback = false
     private var touchThroughRefCount = 0
 
@@ -84,6 +335,7 @@ class OverlayManager(
     private var pillStopBtn: Button? = null
     private var pillConfirmRow: LinearLayout? = null
     private var pillConfirmTitle: TextView? = null
+    private var pillConfirmDetail: TextView? = null
     private var pillAllowBtn: Button? = null
     private var pillDenyBtn: Button? = null
     @Volatile private var activeConfirmId: String? = null
@@ -104,6 +356,29 @@ class OverlayManager(
             val view = ensureAnnotationLayer() ?: return@runOnMain
             view.setAnnotations(items, geometry)
         }
+    }
+
+    /** Suspends until annotation layer attach & draw succeed (or returns `false` on error / 500ms timeout, A17). */
+    suspend fun showAnnotationsChecked(
+        items: List<OverlayAnnotationItem>,
+        geometry: ScreenGeometry,
+        timeoutMs: Long = 500L,
+    ): Boolean {
+        val done = CompletableDeferred<Boolean>()
+        runOnMain {
+            try {
+                val view = ensureAnnotationLayer()
+                if (view == null) {
+                    done.complete(false)
+                    return@runOnMain
+                }
+                view.setAnnotations(items, geometry)
+                done.complete(true)
+            } catch (_: Throwable) {
+                done.complete(false)
+            }
+        }
+        return withTimeoutOrNull(timeoutMs) { done.await() } == true
     }
 
     fun clearAnnotations() {
@@ -139,13 +414,26 @@ class OverlayManager(
         }
     }
 
+    fun setHostAppForeground(inHostApp: Boolean) {
+        hostAppForeground = inHostApp
+        runOnMain {
+            val latest = lastRenderedPill
+            if (!PillLayoutHelper.shouldShowPill(latest.visible, hostAppForeground, latest.phase, latest.pendingConfirm != null)) {
+                detachPill()
+                return@runOnMain
+            }
+            val root = ensurePillLayer() ?: return@runOnMain
+            bindPillState(root, latest)
+        }
+    }
+
     fun updateSteeringPill(state: SteeringPillState) {
         // Always render the latest published snapshot inside runOnMain so an older background
         // mainHandler.post can never overwrite a newer synchronous main-thread update (e.g. EMERGENCY_STOP).
         lastRenderedPill = state
         runOnMain {
             val latest = lastRenderedPill
-            if (!latest.visible) {
+            if (!PillLayoutHelper.shouldShowPill(latest.visible, hostAppForeground, latest.phase, latest.pendingConfirm != null)) {
                 detachPill()
                 return@runOnMain
             }
@@ -224,16 +512,63 @@ class OverlayManager(
     }
 
     /**
-     * Temporarily sets `FLAG_NOT_TOUCHABLE` on the floating `SteeringPill` during gesture
-     * injection while keeping `View.VISIBLE` and `alpha=1f` (preserving Android 15 FGS exemption),
-     * preventing taps near the pill from being swallowed or accidentally hitting Emergency Stop.
+     * Keeps the floating `SteeringPill` Emergency Stop button clickable whenever possible:
+     * - When [targetPoints] do NOT overlap the pill rectangle (+8dp margin): zero `FLAG_NOT_TOUCHABLE`
+     *   and zero `awaitTwoFrames()` latency.
+     * - When overlapping a long gesture (>250ms) or avoidable short tap: relocates the pill to the
+     *   opposite side / alternate vertical band (keeping it clickable without interrupting after).
+     * - Only sets transient `FLAG_NOT_TOUCHABLE` when relocation cannot avoid the touch target
+     *   (or when called with no [targetPoints] by legacy callers).
      */
-    suspend fun <T> withPillTouchThrough(block: suspend () -> T): T {
-        val acquiredRoot = withContext(Dispatchers.Main.immediate) {
-            val wm = pillWindowManager ?: return@withContext null
-            val root = pillRoot ?: return@withContext null
-            val params = pillParams ?: return@withContext null
-            if (!pillAttached || activeConfirmId != null) return@withContext null
+    suspend fun <T> withPillTouchThrough(
+        targetPoints: List<Pair<Int, Int>> = emptyList(),
+        isLongGesture: Boolean = false,
+        block: suspend () -> T,
+    ): T {
+        val action = withContext(Dispatchers.Main.immediate) {
+            val wm = pillWindowManager ?: return@withContext PillTouchAction.NO_OP
+            val root = pillRoot ?: return@withContext PillTouchAction.NO_OP
+            val params = pillParams ?: return@withContext PillTouchAction.NO_OP
+            if (!pillAttached || activeConfirmId != null) return@withContext PillTouchAction.NO_OP
+            if (PillLayoutHelper.shouldSkipRelocation(pillUserDragging)) {
+                return@withContext PillTouchAction.NO_OP
+            }
+
+            if (targetPoints.isNotEmpty()) {
+                val pillRect = resolvePillRectOnScreen(root, params, wm)
+                if (pillRect != null) {
+                    val marginPx = dp(root.context, 8)
+                    val expanded = PillGeometryHelper.expandRect(pillRect, marginPx)
+                    if (!PillGeometryHelper.pathOverlapsRect(targetPoints, expanded)) {
+                        return@withContext PillTouchAction.NO_OP
+                    }
+                    val safe = resolveSafePillBounds(root.context, wm)
+                    val placement = PillGeometryHelper.chooseRelocatedPlacement(
+                        pillWidth = pillRect.width,
+                        pillHeight = pillRect.height,
+                        currentY = pillRect.top,
+                        currentAlignRight = isRightAligned(params),
+                        screenWidth = safe.screenWidth,
+                        screenHeight = safe.screenHeight,
+                        marginPx = marginPx,
+                        edgeMarginX = dp(root.context, 10),
+                        minTopY = safe.minTop,
+                        bottomMarginY = (safe.screenHeight - safe.maxBottom).coerceAtLeast(0),
+                        targetPoints = targetPoints,
+                        allowStartOnlyFallback = isLongGesture,
+                        edgeMarginLeftPx = safe.leftOffsetMin,
+                        edgeMarginRightPx = safe.rightOffsetMin,
+                    )
+                    if (placement != null) {
+                        params.gravity = PillLayoutHelper.gravityForSide(placement.alignRight)
+                        params.x = placement.x
+                        params.y = placement.y
+                        runCatching { wm.updateViewLayout(root, params) }
+                        return@withContext PillTouchAction.RELOCATED
+                    }
+                }
+            }
+
             touchThroughRefCount += 1
             if (touchThroughRefCount == 1 &&
                 (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
@@ -241,29 +576,129 @@ class OverlayManager(
                 params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 runCatching { wm.updateViewLayout(root, params) }
             }
-            root
+            PillTouchAction.TOUCH_THROUGH(root)
         }
-        if (acquiredRoot == null) return block()
-        return try {
-            awaitTwoFrames()
-            block()
-        } finally {
-            withContext(NonCancellable + Dispatchers.Main.immediate) {
-                if (pillRoot === acquiredRoot) {
-                    touchThroughRefCount = (touchThroughRefCount - 1).coerceAtLeast(0)
-                    if (touchThroughRefCount == 0 && pillAttached) {
-                        val wm = pillWindowManager
-                        val params = pillParams
-                        if (wm != null && params != null &&
-                            (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
-                        ) {
-                            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                            runCatching { wm.updateViewLayout(acquiredRoot, params) }
+        return when (action) {
+            PillTouchAction.NO_OP -> block()
+            PillTouchAction.RELOCATED -> {
+                awaitTwoFrames()
+                block()
+            }
+            is PillTouchAction.TOUCH_THROUGH -> try {
+                awaitTwoFrames()
+                block()
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (pillRoot === action.root) {
+                        touchThroughRefCount = (touchThroughRefCount - 1).coerceAtLeast(0)
+                        if (touchThroughRefCount == 0 && pillAttached) {
+                            val wm = pillWindowManager
+                            val params = pillParams
+                            if (wm != null && params != null &&
+                                (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+                            ) {
+                                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                                runCatching { wm.updateViewLayout(action.root, params) }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    private sealed interface PillTouchAction {
+        data object NO_OP : PillTouchAction
+        data object RELOCATED : PillTouchAction
+        data class TOUCH_THROUGH(val root: View) : PillTouchAction
+    }
+
+    private fun isRightAligned(params: WindowManager.LayoutParams): Boolean =
+        (params.gravity and Gravity.HORIZONTAL_GRAVITY_MASK) == Gravity.RIGHT
+
+    private fun resolveSafePillBounds(context: Context, wm: WindowManager): PillLayoutHelper.SafePillBounds {
+        val metrics = runCatching { wm.maximumWindowMetrics }.getOrNull()
+        val bounds = metrics?.bounds
+        val screenW = bounds?.width() ?: context.resources.displayMetrics.widthPixels
+        val screenH = bounds?.height() ?: context.resources.displayMetrics.heightPixels
+        val sysInsets = runCatching {
+            metrics?.windowInsets?.getInsetsIgnoringVisibility(
+                WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars() or
+                    WindowInsets.Type.displayCutout(),
+            )
+        }.getOrNull()
+        return PillLayoutHelper.resolveSafePillBounds(
+            screenWidth = screenW,
+            screenHeight = screenH,
+            insets = PillLayoutHelper.SafeInsets(
+                left = sysInsets?.left ?: 0,
+                top = sysInsets?.top ?: 0,
+                right = sysInsets?.right ?: 0,
+                bottom = sysInsets?.bottom ?: 0,
+            ),
+            extraEdgeMarginX = dp(context, 10),
+            extraTopMarginY = dp(context, 8),
+            extraBottomMarginY = dp(context, 12),
+        )
+    }
+
+    /** Re-clamps the floating pill inside safe screen insets after rotation or resize (`onGeometryChanged`). */
+    fun clampPillToScreen() {
+        runOnMain {
+            if (!pillAttached) return@runOnMain
+            val wm = pillWindowManager ?: return@runOnMain
+            val root = pillRoot ?: return@runOnMain
+            val params = pillParams ?: return@runOnMain
+            val safe = resolveSafePillBounds(root.context, wm)
+            val w = if (root.width > 0) root.width else {
+                root.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+                root.measuredWidth
+            }
+            val h = if (root.height > 0) root.height else {
+                root.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+                root.measuredHeight
+            }
+            val (newX, newY) = PillLayoutHelper.clampPillCoords(
+                x = params.x,
+                y = params.y,
+                pillWidth = w,
+                pillHeight = h,
+                alignRight = isRightAligned(params),
+                safe = safe,
+            )
+            if (newX != params.x || newY != params.y) {
+                params.x = newX
+                params.y = newY
+                runCatching { wm.updateViewLayout(root, params) }
+            }
+        }
+    }
+
+    private fun resolvePillRectOnScreen(
+        root: View,
+        params: WindowManager.LayoutParams,
+        wm: WindowManager,
+    ): PillGeometryHelper.PixelRect? {
+        val measured = if (root.width > 0 && root.height > 0) {
+            val loc = IntArray(2)
+            root.getLocationOnScreen(loc)
+            return PillGeometryHelper.PixelRect(loc[0], loc[1], loc[0] + root.width, loc[1] + root.height)
+        } else {
+            root.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+            root.measuredWidth to root.measuredHeight
+        }
+        val (w, h) = measured
+        if (w <= 0 || h <= 0) return null
+        val bounds = runCatching { wm.maximumWindowMetrics.bounds }.getOrNull()
+        val screenW = bounds?.width() ?: root.resources.displayMetrics.widthPixels
+        val left = if (isRightAligned(params)) {
+            (screenW - params.x - w).coerceAtLeast(0)
+        } else {
+            params.x.coerceAtLeast(0)
+        }
+        val top = params.y.coerceAtLeast(0)
+        return PillGeometryHelper.PixelRect(left, top, left + w, top + h)
     }
 
     fun releaseAll() {
@@ -327,6 +762,7 @@ class OverlayManager(
         }
         val wm = context.getSystemService(WindowManager::class.java) ?: return null
         val root = buildPillView(context)
+        val safeInit = resolveSafePillBounds(context, wm)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -336,10 +772,12 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            // Tuck ultra-compact pill into top-right header margin so it stays out of the way.
-            gravity = Gravity.TOP or Gravity.END
-            x = dp(context, 10)
-            y = dp(context, 46)
+            // Physical TOP|RIGHT (immune to RTL reversal) + explicit cutout/insets control (ADV-He08).
+            gravity = PillLayoutHelper.gravityForSide(alignRight = true)
+            fitInsetsTypes = 0
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            x = safeInit.rightOffsetMin
+            y = safeInit.minTop
         }
         // Allow user to drag the pill vertically/horizontally out of the way.
         var downRawX = 0f
@@ -351,6 +789,7 @@ class OverlayManager(
         root.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    pillUserDragging = true
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     startX = params.x
@@ -359,20 +798,28 @@ class OverlayManager(
                     true
                 }
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    val dx = (downRawX - ev.rawX).toInt()
+                    val rightAligned = isRightAligned(params)
+                    val dx = if (rightAligned) {
+                        (downRawX - ev.rawX).toInt()
+                    } else {
+                        (ev.rawX - downRawX).toInt()
+                    }
                     val dy = (ev.rawY - downRawY).toInt()
                     if (!dragging && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
                         dragging = true
                     }
                     if (dragging) {
-                        val bounds = runCatching { wm.maximumWindowMetrics.bounds }.getOrNull()
-                        val screenW = bounds?.width() ?: context.resources.displayMetrics.widthPixels
-                        val screenH = bounds?.height() ?: context.resources.displayMetrics.heightPixels
-                        val minY = dp(context, 24)
-                        val maxX = (screenW - v.width).coerceAtLeast(0)
-                        val maxY = (screenH - v.height).coerceAtLeast(minY)
-                        params.x = (startX + dx).coerceIn(0, maxX)
-                        params.y = (startY + dy).coerceIn(minY, maxY)
+                        val safe = resolveSafePillBounds(context, wm)
+                        val (cx, cy) = PillLayoutHelper.clampPillCoords(
+                            x = startX + dx,
+                            y = startY + dy,
+                            pillWidth = v.width,
+                            pillHeight = v.height,
+                            alignRight = rightAligned,
+                            safe = safe,
+                        )
+                        params.x = cx
+                        params.y = cy
                         runCatching { wm.updateViewLayout(v, params) }
                         true
                     } else false
@@ -380,9 +827,16 @@ class OverlayManager(
                 android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                     val wasDrag = dragging
                     dragging = false
+                    pillUserDragging = false
                     wasDrag
                 }
                 else -> false
+            }
+        }
+        // Re-clamp after real layout measurement so expanding/collapsing confirm cards never clip off-screen (ADV-C17-03).
+        root.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (PillLayoutHelper.shouldClampOnLayoutChange(pillUserDragging, l, t, r, b, oldL, oldT, oldR, oldB)) {
+                clampPillToScreen()
             }
         }
         return try {
@@ -405,6 +859,7 @@ class OverlayManager(
             runCatching { wm.removeViewImmediate(root) }
         }
         pillAttached = false
+        pillUserDragging = false
         pillRoot = null
         pillWindowManager = null
         pillParams = null
@@ -414,6 +869,7 @@ class OverlayManager(
         pillStopBtn = null
         pillConfirmRow = null
         pillConfirmTitle = null
+        pillConfirmDetail = null
         pillAllowBtn = null
         pillDenyBtn = null
         activeConfirmId = null
@@ -424,9 +880,9 @@ class OverlayManager(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(context, 10), dp(context, 5), dp(context, 6), dp(context, 5))
             background = GradientDrawable().apply {
-                setColor(Color.argb(220, 22, 22, 26))
+                setColor(Color.argb(242, 22, 22, 26))
                 cornerRadius = dp(context, 20).toFloat()
-                setStroke(dp(context, 1), Color.argb(65, 255, 255, 255))
+                setStroke(dp(context, 1), Color.argb(75, 255, 255, 255))
             }
             elevation = dp(context, 6).toFloat()
         }
@@ -480,13 +936,7 @@ class OverlayManager(
             }
             setOnClickListener {
                 val cur = lastRenderedPill
-                val active = cur.pendingConfirm != null || cur.phase in setOf(
-                    SessionPhase.LISTENING,
-                    SessionPhase.THINKING,
-                    SessionPhase.EXECUTING,
-                    SessionPhase.REFLECTING,
-                )
-                if (active) {
+                if (PillLayoutHelper.isPillTaskActive(cur.phase, cur.pendingConfirm != null)) {
                     ServiceRuntimeBridge.emitEmergencyStop(android.os.SystemClock.elapsedRealtimeNanos())
                 } else {
                     ServiceRuntimeBridge.onOverlayCloseRequested?.invoke()
@@ -500,21 +950,42 @@ class OverlayManager(
         topRow.addView(stopBtn)
         container.addView(topRow)
 
-        // Inline safety confirmation row (hidden 0px unless a confirmation prompt is actually active).
+        // Inline safety confirmation card (hidden 0px unless a confirmation prompt is active; A05).
         val confirmRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(0, dp(context, 5), 0, dp(context, 1))
+            setPadding(0, dp(context, 6), 0, dp(context, 2))
         }
         val confirmTitle = TextView(context).apply {
             setTextColor(Color.rgb(255, 214, 10))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(context, 140)
+            maxWidth = dp(context, 232)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val confirmDetail = TextView(context).apply {
+            setTextColor(Color.rgb(229, 229, 234))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(context, 232)
+            visibility = View.GONE
+            setPadding(0, dp(context, 2), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        val confirmButtons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(context, 5), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
@@ -535,7 +1006,7 @@ class OverlayManager(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(context, 26),
-            ).apply { marginStart = dp(context, 5) }
+            ).apply { marginStart = dp(context, 6) }
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
                 ServiceRuntimeBridge.onOverlayConfirmDecision?.invoke(id, true)
@@ -558,7 +1029,7 @@ class OverlayManager(
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(context, 26),
-            ).apply { marginStart = dp(context, 5) }
+            )
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
                 ServiceRuntimeBridge.onOverlayConfirmDecision?.invoke(id, false)
@@ -566,11 +1037,14 @@ class OverlayManager(
         }
         pillConfirmRow = confirmRow
         pillConfirmTitle = confirmTitle
+        pillConfirmDetail = confirmDetail
         pillAllowBtn = allowBtn
         pillDenyBtn = denyBtn
+        confirmButtons.addView(denyBtn)
+        confirmButtons.addView(allowBtn)
         confirmRow.addView(confirmTitle)
-        confirmRow.addView(allowBtn)
-        confirmRow.addView(denyBtn)
+        confirmRow.addView(confirmDetail)
+        confirmRow.addView(confirmButtons)
         container.addView(confirmRow)
 
         return container
@@ -597,16 +1071,11 @@ class OverlayManager(
         }
         pillTitleView?.text = bubbleText
 
-        val isActive = state.pendingConfirm != null || state.phase in setOf(
-            SessionPhase.LISTENING,
-            SessionPhase.THINKING,
-            SessionPhase.EXECUTING,
-            SessionPhase.REFLECTING,
-        )
+        val isActive = PillLayoutHelper.isPillTaskActive(state.phase, state.pendingConfirm != null)
         pillStopBtn?.let { btn ->
             btn.text = if (isActive) "终止" else "收起"
             (btn.background as? GradientDrawable)?.setColor(
-                if (isActive) Color.rgb(255, 59, 48) else Color.argb(95, 255, 255, 255),
+                if (isActive) Color.rgb(255, 59, 48) else Color.rgb(72, 72, 78),
             )
             btn.contentDescription = if (isActive) "终止当前任务" else "收起悬浮窗"
         }
@@ -635,9 +1104,17 @@ class OverlayManager(
                 pillAllowBtn?.visibility = View.VISIBLE
                 pillDenyBtn?.text = "取消"
             }
+            if (confirm.detail.isBlank()) {
+                pillConfirmDetail?.text = ""
+                pillConfirmDetail?.visibility = View.GONE
+            } else {
+                pillConfirmDetail?.text = confirm.detail
+                pillConfirmDetail?.visibility = View.VISIBLE
+            }
             pillConfirmRow?.visibility = View.VISIBLE
         } else {
             activeConfirmId = null
+            pillConfirmDetail?.visibility = View.GONE
             pillConfirmRow?.visibility = View.GONE
         }
 

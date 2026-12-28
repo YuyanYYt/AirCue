@@ -164,12 +164,14 @@ fun modeDisplayTitle(modeId: String): String = when (modeId) {
     else -> "ASR + 视觉模型"
 }
 
-fun speechProtocolTitle(protocol: String): String = when (protocol) {
-    "system" -> "系统听写"
-    "http" -> "自定义 HTTP"
-    "webrtc" -> "WebRTC 实时"
-    else -> "Realtime WS"
-}
+fun speechProtocolTitle(protocol: String): String =
+    when (protocol.trim().lowercase(java.util.Locale.ROOT)) {
+        "system" -> "系统听写"
+        "openai_audio", "http" -> "HTTP 分段"
+        "webrtc_realtime", "webrtc" -> "WebRTC（未接入）"
+        "realtime_ws" -> "Realtime WS"
+        else -> "未识别协议"
+    }
 
 fun visionProtocolTitle(protocol: String): String = when (protocol) {
     "responses" -> "Responses"

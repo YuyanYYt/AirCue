@@ -5,6 +5,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -249,5 +250,123 @@ class LatencyTimelineTest {
         val content = logDir.listFiles { f -> f.name.endsWith(".jsonl") }!!.single().readText()
         assertTrue(content.contains("\"ab\":\"second\"") || content.contains("\"ab\":\"first\""))
         assertTrue("expected colliding key suffix _2 in $content", content.contains("\"ab_2\":"))
+    }
+
+    @Test
+    fun defaultTotalBytesIsTightenedTo16MiB() {
+        assertEquals(16L * 1024L * 1024L, LatencyTimeline.DEFAULT_TOTAL_BYTES)
+    }
+
+    @Test
+    fun clearAllLogsIncludingDiskPreventsResurrectionAndPreservesNewEntriesAndRefusesSymlinks() = runBlocking {
+        val logDir = tempFolder.newFolder("clear-logs")
+        val externalFile = File(tempFolder.root, "external-keep.jsonl").apply { writeText("keep\n") }
+        val symlinkSegment = File(logDir, "aircue-999-9.jsonl").toPath()
+        val symlinkSupported = try {
+            Files.createSymbolicLink(symlinkSegment, externalFile.toPath())
+            true
+        } catch (_: UnsupportedOperationException) {
+            false
+        }
+
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        val slowDispatcher = executor.asCoroutineDispatcher()
+        try {
+            val timeline = LatencyTimeline(
+                logDirectory = logDir,
+                ioDispatcher = slowDispatcher,
+                queueCapacity = 16
+            )
+            // First write an entry and flush so a real aircue-*.jsonl segment exists on disk.
+            timeline.recordDurationNanos(LatencyStage.T6_MODEL_TOTAL, 20_000_000L, outcome = "old_persisted")
+            timeline.flush()
+            assertTrue(
+                logDir.listFiles { f -> f.name.startsWith("aircue-") && f.name.endsWith(".jsonl") && !Files.isSymbolicLink(f.toPath()) }!!
+                    .isNotEmpty()
+            )
+
+            // Block writer thread, enqueue stale entries (overflowing queue too), then clear disk logs!
+            executor.submit {
+                started.countDown()
+                release.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            repeat(25) { i ->
+                timeline.recordDurationNanos(LatencyStage.T7_SAFETY_AND_MAP, 1_000_000L, outcome = "stale_queued_$i")
+            }
+            assertTrue(timeline.droppedLogCount > 0L)
+
+            timeline.clearAllLogsIncludingDisk()
+            assertEquals(0L, timeline.droppedLogCount)
+            assertTrue(timeline.snapshot.value.recentLogs.isEmpty())
+
+            // Enqueue a brand-new post-clear entry BEFORE releasing the blocked writer thread.
+            timeline.recordDurationNanos(LatencyStage.T8_ACTION_DISPATCH, 5_000_000L, outcome = "fresh_after_clear")
+
+            release.countDown()
+            timeline.flushAndClose()
+
+            val regularSegments = logDir.listFiles { f ->
+                f.name.startsWith("aircue-") && f.name.endsWith(".jsonl") && !Files.isSymbolicLink(f.toPath())
+            }!!.sortedBy { it.name }
+            assertEquals(1, regularSegments.size)
+            val text = regularSegments.single().readText()
+            assertFalse("old persisted entry must be deleted", text.contains("old_persisted"))
+            assertFalse("stale queued entry must never resurrect", text.contains("stale_queued_"))
+            assertTrue("fresh post-clear entry must be written", text.contains("fresh_after_clear"))
+
+            if (symlinkSupported) {
+                assertTrue("symlink must not be deleted", Files.isSymbolicLink(symlinkSegment))
+                assertEquals("keep\n", externalFile.readText())
+            }
+        } finally {
+            release.countDown()
+            slowDispatcher.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun clearAllLogsIncludingDiskPreparesFreshEmptySegmentAndKeepsUnrelatedFiles() = runBlocking {
+        val logDir = tempFolder.newFolder("clear-empty-logs")
+        val unrelated = File(logDir, "other.txt").apply { writeText("stay") }
+        val timeline = LatencyTimeline(logDirectory = logDir, ioDispatcher = Dispatchers.IO)
+        timeline.use {
+            timeline.recordDurationNanos(LatencyStage.T6_MODEL_TOTAL, 10_000_000L, outcome = "to_be_deleted")
+            timeline.flush()
+            val beforeFile = timeline.currentLogFile
+            assertNotNull(beforeFile)
+            timeline.clearAllLogsIncludingDisk()
+            timeline.flush()
+            val afterFile = timeline.currentLogFile
+            assertNotNull("writer must be prepared immediately after disk clear", afterFile)
+            assertEquals("fresh segment must be empty", 0L, afterFile!!.length())
+            timeline.flushAndClose()
+        }
+        val segments = logDir.listFiles { f -> f.name.startsWith("aircue-") && f.name.endsWith(".jsonl") }.orEmpty()
+        assertEquals(1, segments.size)
+        assertEquals("", segments.single().readText())
+        assertTrue(unrelated.exists())
+    }
+
+    @Test
+    fun unifiedOrdinalSequenceRemainsStrictlyMonotonicAcrossRiskAndStageEntries() = runBlocking {
+        val logDir = tempFolder.newFolder("seq-logs")
+        val timeline = LatencyTimeline(logDirectory = logDir, ioDispatcher = Dispatchers.IO)
+        timeline.use {
+            timeline.recordDurationNanos(LatencyStage.T6_MODEL_TOTAL, 10_000_000L, outcome = "a")
+            timeline.recordRiskBlock("rule1", "HIGH", "com.example", "click")
+            timeline.recordDurationNanos(LatencyStage.T8_ACTION_DISPATCH, 5_000_000L, outcome = "b")
+            timeline.flushAndClose()
+        }
+        val lines = logDir.listFiles { f -> f.name.startsWith("aircue-") && f.name.endsWith(".jsonl") }!!
+            .single().readLines().filter { it.isNotBlank() }
+        assertEquals(3, lines.size)
+        val seqs = lines.map { line ->
+            Regex("\"seq\":(\\d+)").find(line)!!.groupValues[1].toLong()
+        }
+        assertEquals(listOf(1L, 2L, 3L), seqs)
     }
 }

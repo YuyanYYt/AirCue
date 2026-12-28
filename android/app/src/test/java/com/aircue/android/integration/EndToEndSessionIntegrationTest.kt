@@ -491,11 +491,11 @@ class EndToEndSessionIntegrationTest {
             fixture.close()
         }
 
-        // Second check: when fresh snapshot stays safe, executor receives freshSnap (not stale snapshot).
+        // Second check: when fresh snapshot keeps the same window title and target identity, executor receives freshSnap.
         val freshSnap = defaultSettingsSnapshot(
             pkg = "com.tencent.mm",
             activity = "LauncherUI",
-            title = "聊天-更新",
+            title = "聊天",
             sig = "sig-fresh",
             nodes = listOf(
                 ScreenNode(

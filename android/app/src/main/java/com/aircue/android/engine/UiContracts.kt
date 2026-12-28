@@ -98,7 +98,7 @@ data class ModelConfigUiState(
     val primaryModel: String = "",
     val speechEndpoint: String = "",
     val speechModel: String = "",
-    val speechProtocol: String = "realtime_ws", // "system" | "http" | "realtime_ws" | "webrtc"
+    val speechProtocol: String = "realtime_ws", // "system" | "openai_audio" | "realtime_ws" | "webrtc_realtime" (legacy aliases: "http", "webrtc")
     val primaryProtocol: String = "chat_completions", // "chat_completions" | "responses" | "realtime_stream"
     val groundingEndpoint: String = "",
     val groundingModel: String = "",
@@ -118,7 +118,10 @@ data class ModelConfigUiState(
     val calibrationMessage: String = "",
     val memories: List<MemoryEntryUi> = emptyList(),
     val saveError: String? = null,
-    val saveSuccess: String? = null
+    val saveSuccess: String? = null,
+    val longTermMemoryEnabled: Boolean = true,
+    val speakWhileExecuting: Boolean = false,
+    val pace: String = "balanced"
 )
 
 data class SafetyConfirmCardUi(
@@ -251,7 +254,10 @@ data class ProfileEditDraft(
     val newPrimaryApiKey: String? = null,
     val newSpeechApiKey: String? = null,
     val clearPrimaryApiKey: Boolean = false,
-    val clearSpeechApiKey: Boolean = false
+    val clearSpeechApiKey: Boolean = false,
+    val longTermMemoryEnabled: Boolean = true,
+    val speakWhileExecuting: Boolean = false,
+    val pace: String = "balanced"
 )
 
 /**
@@ -291,8 +297,10 @@ interface EngineUiController {
     fun onDuplicateActiveProfile()
     fun onDeleteProfile(name: String)
     fun onToggleCoordinateMode(coordinateMode: String)
+    fun onMigrateArkSpeechToOfficial() {}
     fun onRunCalibrationTest()
     fun onReportCalibrationFeedback(offsetSuspected: Boolean)
+    fun onClearCalibrationOverlay() {}
     fun onAddMemory(content: String)
     fun onDeleteMemory(id: String)
     fun onClearMemories()
@@ -300,4 +308,5 @@ interface EngineUiController {
     // Diagnostics
     fun onCopyDiagnosticsLogs()
     fun onClearDiagnosticsLogs()
+    fun onClearDiskLogs() {}
 }

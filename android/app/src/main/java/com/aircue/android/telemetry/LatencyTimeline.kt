@@ -44,7 +44,7 @@ import kotlinx.coroutines.withContext
  *   `Channel(DROP_OLDEST).trySend()`) so [droppedLogCount] is 100% exact without race or silent loss.
  * - Never swallows [CancellationException].
  * - Owner-only permissions (`0700` dir / `0600` segment files), symlink refusal, `4MB` segment cap,
- *   and `64MB` total budget.
+ *   and `16MB` total budget.
  * - Built-in defense-in-depth redaction so raw secrets, bidi controls, audio, images, or AX trees
  *   are never persisted.
  */
@@ -97,7 +97,11 @@ class LatencyTimeline(
     private val logQueue = ArrayDeque<QueuedEntry>(queueCapacity.coerceAtMost(512))
     private val wakeup = Channel<Unit>(capacity = Channel.CONFLATED)
     private val flushedSeq = AtomicLong(0L)
-    private val queuedSeq = AtomicLong(0L)
+    private val lastEnqueuedSeq = AtomicLong(0L)
+    private val clearFloorSeq = AtomicLong(0L)
+    private val pendingDiskClearCount = AtomicLong(0L)
+    private val processedDiskClearCount = AtomicLong(0L)
+    private val logDirectoryRef: File? = logDirectory
 
     private val writerRef = AtomicReference<RotatingJsonlWriter?>(null)
     private val writerExceptionHandler = CoroutineExceptionHandler { _, _ ->
@@ -131,15 +135,17 @@ class LatencyTimeline(
         try {
             writerRef.get()?.prepare()
             while (true) {
+                processPendingDiskClearIfNeeded()
                 drainQueueOnce()
-                if (closed.get() && isQueueEmpty()) {
+                if (closed.get() && isQueueEmpty() && processedDiskClearCount.get() >= pendingDiskClearCount.get()) {
                     break
                 }
                 val signal = wakeup.receiveCatching()
-                if (signal.isClosed && isQueueEmpty()) {
+                if (signal.isClosed && isQueueEmpty() && processedDiskClearCount.get() >= pendingDiskClearCount.get()) {
                     break
                 }
             }
+            processPendingDiskClearIfNeeded()
             drainQueueOnce()
         } catch (ce: CancellationException) {
             throw ce
@@ -272,7 +278,7 @@ class LatencyTimeline(
                 appendRecentLog(formatRecentLog(stage, durationMs, safeApp, safeOutcome, safeExit))
             }
             if (writerRef.get() != null) {
-                enqueueLine(jsonLine)
+                enqueueLine(seq, jsonLine)
             }
         }
 
@@ -334,8 +340,9 @@ class LatencyTimeline(
             recentRiskBlocks.addLast(record)
         }
         if (writerRef.get() != null) {
-            val line = buildRiskJsonLine(ordinal.incrementAndGet(), record)
-            enqueueLine(line)
+            val seq = ordinal.incrementAndGet()
+            val line = buildRiskJsonLine(seq, record)
+            enqueueLine(seq, line)
         }
         maybeEmitSnapshot(nowNanos = nanoClock.nowNanos(), force = true)
     }
@@ -352,16 +359,16 @@ class LatencyTimeline(
     /** Forces an immediate [MetricsSnapshot] emission bypassing the `<= 4Hz` throttle. */
     fun publishSnapshotNow(): MetricsSnapshot = buildAndEmitSnapshot(nanoClock.nowNanos())
 
-    /** Suspends until all lines currently enqueued are flushed to disk (or writer closes). */
+    /** Suspends until all lines currently enqueued and any pending disk clears are processed (or writer closes). */
     suspend fun flush() {
         val job = writerJob ?: return
         if (!job.isActive) return
-        val target = synchronized(queueLock) {
-            queuedSeq.get()
+        val (targetSeq, targetClear) = synchronized(queueLock) {
+            lastEnqueuedSeq.get() to pendingDiskClearCount.get()
         }
         wakeup.trySend(Unit)
         withContext(ioDispatcher) {
-            while (job.isActive && flushedSeq.get() < target) {
+            while (job.isActive && (flushedSeq.get() < targetSeq || processedDiskClearCount.get() < targetClear)) {
                 wakeup.trySend(Unit)
                 delay(5L)
             }
@@ -416,7 +423,56 @@ class LatencyTimeline(
         buildAndEmitSnapshot(nanoClock.nowNanos())
     }
 
-    private fun enqueueLine(line: String) {
+    /**
+     * Clears in-memory metrics, pending queue, dropped count, and schedules symlink-safe deletion
+     * of all `aircue-*.jsonl` segments on the single background writer coroutine.
+     * Performs ZERO disk I/O on the calling thread and advances [clearFloorSeq] so stale in-flight
+     * entries can never resurrect after deletion.
+     */
+    fun clearAllLogsIncludingDisk() {
+        report.reset()
+        frameDeltaGate.reset()
+        lastExitReasonRef.set("")
+        lastActiveSource.set(CaptureSource.A11Y_SCREENSHOT)
+        lastFrameDeltaIntervalMs.set(FrameDeltaGate.A11Y_IDLE_MS)
+        synchronized(recentLock) {
+            recentLogs.clear()
+            recentRiskBlocks.clear()
+        }
+        synchronized(queueLock) {
+            val floor = ordinal.get()
+            clearFloorSeq.updateAndGet { prev -> maxOf(prev, floor) }
+            lastEnqueuedSeq.updateAndGet { prev -> maxOf(prev, floor) }
+            logQueue.clear()
+            droppedCount.set(0L)
+            if (logDirectoryRef != null && writerJob != null && !closed.get()) {
+                pendingDiskClearCount.incrementAndGet()
+            }
+        }
+        wakeup.trySend(Unit)
+        buildAndEmitSnapshot(nanoClock.nowNanos())
+    }
+
+    private fun processPendingDiskClearIfNeeded() {
+        while (true) {
+            val targetClear = pendingDiskClearCount.get()
+            if (processedDiskClearCount.get() >= targetClear) return
+            val floor = clearFloorSeq.get()
+            val dir = logDirectoryRef
+            if (dir != null) {
+                writerRef.get()?.clearAllSegments()
+                if (!closed.get()) {
+                    val fresh = RotatingJsonlWriter(dir, maxSegmentBytes, maxTotalBytes, wallClock)
+                    fresh.prepare()
+                    writerRef.set(fresh)
+                }
+            }
+            flushedSeq.accumulateAndGet(floor, ::maxOf)
+            processedDiskClearCount.set(targetClear)
+        }
+    }
+
+    private fun enqueueLine(seq: Long, line: String) {
         if (closed.get()) {
             droppedCount.incrementAndGet()
             return
@@ -432,12 +488,18 @@ class LatencyTimeline(
                 droppedCount.incrementAndGet()
                 return
             }
+            if (seq <= clearFloorSeq.get()) {
+                flushedSeq.accumulateAndGet(seq, ::maxOf)
+                return
+            }
             if (logQueue.size >= queueCapacity) {
                 logQueue.removeFirst()
                 droppedCount.incrementAndGet()
             }
-            val nextSeq = queuedSeq.incrementAndGet()
-            logQueue.addLast(QueuedEntry(nextSeq, line))
+            logQueue.addLast(QueuedEntry(seq, line))
+            if (seq > lastEnqueuedSeq.get()) {
+                lastEnqueuedSeq.set(seq)
+            }
         }
         wakeup.trySend(Unit)
     }
@@ -445,7 +507,7 @@ class LatencyTimeline(
     private fun isQueueEmpty(): Boolean = synchronized(queueLock) { logQueue.isEmpty() }
 
     private fun drainQueueOnce() {
-        val writer = writerRef.get() ?: return
+        if (writerRef.get() == null) return
         while (true) {
             val batch = synchronized(queueLock) {
                 if (logQueue.isEmpty()) {
@@ -462,13 +524,21 @@ class LatencyTimeline(
             } ?: break
 
             for (entry in batch) {
+                if (pendingDiskClearCount.get() > processedDiskClearCount.get()) {
+                    processPendingDiskClearIfNeeded()
+                }
+                if (entry.seq <= clearFloorSeq.get()) {
+                    flushedSeq.accumulateAndGet(entry.seq, ::maxOf)
+                    continue
+                }
+                val writer = writerRef.get() ?: break
                 val written = writer.appendLine(entry.line)
                 if (!written) {
                     droppedCount.incrementAndGet()
                 }
-                flushedSeq.set(entry.seq)
+                flushedSeq.accumulateAndGet(entry.seq, ::maxOf)
             }
-            writer.flush()
+            writerRef.get()?.flush()
         }
     }
 
@@ -621,7 +691,7 @@ class LatencyTimeline(
     }
 
     /**
-     * Owner-only rotating JSONL writer (`4MB` segment cap, `64MB` total budget, symlink-safe).
+     * Owner-only rotating JSONL writer (`4MB` segment cap, `16MB` total budget, symlink-safe).
      */
     private class RotatingJsonlWriter(
         private val directory: File,
@@ -724,6 +794,48 @@ class LatencyTimeline(
                 output = null
                 ready = false
             }
+        }
+
+        /**
+         * Deletes all regular `aircue-*.jsonl` segment files in [directory], strictly refusing
+         * symlinks for both the directory and individual files.
+         */
+        @Synchronized
+        fun clearAllSegments(): Boolean {
+            flushAndClose()
+            activeFile = null
+            activeSize = 0L
+            availableBytes = maxTotalBytes
+            val dirPath = directory.toPath()
+            if (Files.isSymbolicLink(dirPath)) {
+                return false
+            }
+            if (!directory.exists() || !directory.isDirectory) {
+                return true
+            }
+            val baseDir = try {
+                dirPath.toRealPath(LinkOption.NOFOLLOW_LINKS)
+            } catch (_: Exception) {
+                dirPath.toAbsolutePath().normalize()
+            }
+            val children = try {
+                Files.newDirectoryStream(baseDir).use { stream -> stream.toList() }
+            } catch (_: Exception) {
+                return false
+            }
+            for (child in children) {
+                val fileName = child.fileName?.toString() ?: continue
+                if (!fileName.startsWith(FILE_PREFIX) || !fileName.endsWith(FILE_SUFFIX)) continue
+                if (Files.isSymbolicLink(child) || !Files.isRegularFile(child, LinkOption.NOFOLLOW_LINKS)) {
+                    continue
+                }
+                try {
+                    Files.deleteIfExists(child)
+                } catch (_: Exception) {
+                    // Best-effort cleanup; keep removing other segments.
+                }
+            }
+            return true
         }
 
         private fun rotateLocked(): Boolean {
@@ -845,7 +957,7 @@ class LatencyTimeline(
 
     companion object {
         const val DEFAULT_SEGMENT_BYTES = 4L * 1024L * 1024L
-        const val DEFAULT_TOTAL_BYTES = 64L * 1024L * 1024L
+        const val DEFAULT_TOTAL_BYTES = 16L * 1024L * 1024L
         const val DEFAULT_QUEUE_CAPACITY = 512
         const val DEFAULT_SNAPSHOT_INTERVAL_MS = 250L // <= 4Hz UI updates
         const val DEFAULT_MAX_RECENT_LOGS = 80

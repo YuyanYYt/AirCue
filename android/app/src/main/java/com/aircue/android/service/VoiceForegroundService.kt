@@ -15,6 +15,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import com.aircue.android.MainActivity
 import com.aircue.android.R
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dedicated microphone foreground service (decoupled from MediaProjection per Android 14/15 rules).
@@ -22,17 +23,39 @@ import com.aircue.android.R
  */
 class VoiceForegroundService : Service() {
 
+    private val stopNotified = AtomicBoolean(false)
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP, ACTION_EMERGENCY_STOP -> {
-                if (intent.action == ACTION_EMERGENCY_STOP) {
-                    ServiceRuntimeBridge.emitEmergencyStop(SystemClock.elapsedRealtimeNanos())
+            ACTION_EMERGENCY_STOP -> {
+                stopNotified.set(true)
+                try {
+                    val handler = ServiceRuntimeBridge.onNotificationEmergencyStop
+                    if (handler != null) {
+                        handler.invoke()
+                    } else {
+                        ServiceRuntimeBridge.emitEmergencyStop(SystemClock.elapsedRealtimeNanos())
+                    }
+                } finally {
+                    stopForegroundCleanly()
+                    stopSelf()
                 }
-                stopForegroundCleanly()
-                stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                stopNotified.set(true)
+                stopForegroundCleanly()
+                try {
+                    ServiceRuntimeBridge.onNotificationStopVoice?.invoke()
+                } finally {
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                stopNotified.set(false)
             }
         }
 
@@ -78,6 +101,9 @@ class VoiceForegroundService : Service() {
 
     override fun onDestroy() {
         ServiceRuntimeBridge.setVoiceServiceRunning(false)
+        if (stopNotified.compareAndSet(false, true)) {
+            ServiceRuntimeBridge.onVoiceServiceDestroyed?.invoke()
+        }
         super.onDestroy()
     }
 

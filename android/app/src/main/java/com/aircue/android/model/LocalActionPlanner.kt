@@ -19,7 +19,11 @@ enum class DeviceControlType {
     VOLUME_UP,
     VOLUME_DOWN,
     MUTE,
+    VOLUME_MUTE,
+    VOLUME_UNMUTE,
     MEDIA_PLAY_PAUSE,
+    MEDIA_PLAY,
+    MEDIA_PAUSE,
     MEDIA_NEXT,
     MEDIA_PREV
 }
@@ -121,8 +125,11 @@ class LocalActionPlanner(
         val type = when (key) {
             "大声点", "调大音量", "增大音量", "音量加", "声音大一点", "音量大一点", "volumeup" -> DeviceControlType.VOLUME_UP
             "小声点", "调小音量", "降低音量", "音量减", "声音小一点", "音量小一点", "volumedown" -> DeviceControlType.VOLUME_DOWN
-            "静音", "闭嘴静音", "mute" -> DeviceControlType.MUTE
-            "暂停", "暂停播放", "播放", "继续播放", "play", "pause", "playpause" -> DeviceControlType.MEDIA_PLAY_PAUSE
+            "静音", "闭嘴静音", "mute" -> DeviceControlType.VOLUME_MUTE
+            "取消静音", "解除静音", "恢复声音", "unmute" -> DeviceControlType.VOLUME_UNMUTE
+            "播放", "继续播放", "恢复播放", "play" -> DeviceControlType.MEDIA_PLAY
+            "暂停", "暂停播放", "pause" -> DeviceControlType.MEDIA_PAUSE
+            "播放暂停", "切换播放", "playpause" -> DeviceControlType.MEDIA_PLAY_PAUSE
             "下一首", "下一曲", "切歌", "nexttrack", "nextsong" -> DeviceControlType.MEDIA_NEXT
             "上一首", "上一曲", "previoustrack", "previoussong" -> DeviceControlType.MEDIA_PREV
             else -> return null

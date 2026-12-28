@@ -3,6 +3,8 @@ package com.aircue.android.model
 import com.aircue.android.safety.CoordinateMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -298,5 +300,190 @@ class SseAndOpenAiClientTest {
             thinkingPreset, env, useTools = true, enableParallel = false, includeStreamOptions = true, includeParallelToolCalls = false
         )
         assertFalse(fallbackBody.contains("\"parallel_tool_calls\""))
+    }
+
+    @Test
+    fun streamTurnThrowsRetryableTransportErrorOnPrematureEofWithoutFinishReason() = runBlocking {
+        val ssePayload = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"operate\",\"arguments\":\"{\\\"kind\\\":\\\"click\\\"\"}}]}}]}\n\n"
+        val fakeHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(ssePayload.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val client = OpenAiCompatibleClient(httpClient = fakeHttp)
+        val profile = ModelProfile(
+            name = "test",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "test-vl",
+                    thinking = ThinkingMode.OFF
+                )
+            ),
+            activeProviderId = "p"
+        )
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "sys",
+            immutableToolsJson = "[]",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+        var thrown: ModelTransportException? = null
+        try {
+            client.streamTurn(profile = profile, apiKey = "", envelope = env)
+        } catch (e: ModelTransportException) {
+            thrown = e
+        }
+        assertNotNull("Expected ModelTransportException on premature EOF", thrown)
+        assertTrue("Expected retryable=true", thrown!!.retryable)
+        assertTrue(thrown.message.orEmpty().contains("流式响应未完整结束"))
+    }
+
+    @Test
+    fun streamTurnAcceptsDoneMarkerWithVisibleContentAndRetriesPrematureEofOnce() = runBlocking {
+        // 1) [DONE] with visible content and no finish_reason completes via markSseDone().
+        val doneWithContent = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+        val okHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(doneWithContent.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val profile = ModelProfile(
+            name = "test",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "test-vl",
+                    thinking = ThinkingMode.OFF
+                )
+            ),
+            activeProviderId = "p"
+        )
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "sys",
+            immutableToolsJson = "[]",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+        val completed = OpenAiCompatibleClient(httpClient = okHttp).streamTurn(profile = profile, apiKey = "", envelope = env)
+        assertEquals("stop", completed.finishReason)
+        assertEquals("hi", completed.text)
+
+        // 2) [DONE] with empty output still throws retryable transport exception.
+        val emptyDone = "data: [DONE]\n\n"
+        val emptyAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val sleepDelays = mutableListOf<Long>()
+        val emptyHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                emptyAttempts.incrementAndGet()
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(emptyDone.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        var emptyThrown: ModelTransportException? = null
+        try {
+            OpenAiCompatibleClient(httpClient = emptyHttp, sleepFn = { sleepDelays.add(it) })
+                .streamTurn(profile = profile, apiKey = "", envelope = env)
+        } catch (e: ModelTransportException) {
+            emptyThrown = e
+        }
+        assertNotNull(emptyThrown)
+        assertTrue(emptyThrown!!.retryable)
+        assertEquals("Expected 1 retry (2 total attempts)", 2, emptyAttempts.get())
+        assertEquals(listOf(OpenAiCompatibleClient.TRANSPORT_RETRY_BACKOFF_MS), sleepDelays)
+
+        // 3) Premature EOF on attempt 1 retries once after 300ms and succeeds on attempt 2.
+        val recoverAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val recoverDelays = mutableListOf<Long>()
+        val partialEof = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"
+        val recoverHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val payload = if (recoverAttempts.incrementAndGet() == 1) partialEof else doneWithContent
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(payload.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val recovered = OpenAiCompatibleClient(httpClient = recoverHttp, sleepFn = { recoverDelays.add(it) })
+            .streamTurn(profile = profile, apiKey = "", envelope = env)
+        assertEquals(2, recoverAttempts.get())
+        assertEquals(listOf(OpenAiCompatibleClient.TRANSPORT_RETRY_BACKOFF_MS), recoverDelays)
+        assertEquals("hi", recovered.text)
+    }
+
+    @Test
+    fun streamTurnDoesNotRetryNonRetryable401() = runBlocking {
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val fakeHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                attempts.incrementAndGet()
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(401)
+                    .message("Unauthorized")
+                    .body("unauthorized".toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            .build()
+        val profile = ModelProfile(
+            name = "test",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "test-vl",
+                    thinking = ThinkingMode.OFF
+                )
+            ),
+            activeProviderId = "p"
+        )
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "sys",
+            immutableToolsJson = "[]",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+        var thrown: ModelTransportException? = null
+        try {
+            OpenAiCompatibleClient(httpClient = fakeHttp).streamTurn(profile = profile, apiKey = "", envelope = env)
+        } catch (e: ModelTransportException) {
+            thrown = e
+        }
+        assertNotNull(thrown)
+        assertFalse(thrown!!.retryable)
+        assertEquals(1, attempts.get())
     }
 }

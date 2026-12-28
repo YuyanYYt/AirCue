@@ -10,6 +10,7 @@ import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.Locale
 import java.util.zip.GZIPInputStream
 
 /**
@@ -27,7 +28,7 @@ object AsrEndpointValidator {
     )
 
     fun isLocalHost(host: String): Boolean {
-        val h = host.lowercase()
+        val h = host.lowercase(Locale.ROOT).trimEnd('.')
         return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
     }
 
@@ -41,14 +42,21 @@ object AsrEndpointValidator {
         } catch (_: Exception) {
             throw AsrProtocolException("语音服务地址格式错误。")
         }
-        val scheme = uri.scheme?.lowercase() ?: throw AsrProtocolException("语音服务缺少协议头。")
-        val host = uri.host ?: throw AsrProtocolException("语音服务缺少主机名。")
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: throw AsrProtocolException("语音服务缺少协议头。")
+        val rawHost = uri.host ?: throw AsrProtocolException("语音服务缺少主机名。")
         if (scheme !in allowedSchemes) {
             throw AsrProtocolException("不支持的语音服务协议：$scheme")
         }
-        if (uri.userInfo != null) {
+        if (uri.userInfo != null || uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true) {
             throw AsrProtocolException("语音服务地址禁止包含凭据信息。")
         }
+        if (uri.rawFragment != null) {
+            throw AsrProtocolException("语音服务地址禁止包含片段标识符。")
+        }
+        if (rawHost.endsWith(".")) {
+            throw AsrProtocolException("语音服务主机名禁止包含尾部点号。")
+        }
+        val host = rawHost.lowercase(Locale.ROOT).trimEnd('.')
         val isCleartext = scheme == "http" || scheme == "ws"
         if (isCleartext && !(allowLocalCleartext && isLocalHost(host))) {
             throw AsrProtocolException("非本机语音服务必须使用加密协议（HTTPS/WSS）。")
@@ -58,7 +66,7 @@ object AsrEndpointValidator {
             for (pair in query.split('&')) {
                 val rawKey = pair.substringBefore('=')
                 val decodedKey = try {
-                    URLDecoder.decode(rawKey.replace("+", "%2B"), StandardCharsets.UTF_8.name()).lowercase()
+                    URLDecoder.decode(rawKey.replace("+", "%2B"), StandardCharsets.UTF_8.name()).lowercase(Locale.ROOT)
                 } catch (_: IllegalArgumentException) {
                     throw AsrProtocolException("语音服务查询参数格式无效。")
                 }
@@ -115,7 +123,7 @@ object BailianProtocolCodec {
 
     fun hostFromEndpoint(endpoint: String): String {
         val uri = AsrEndpointValidator.parseAndValidate(endpoint, setOf("https"), allowLocalCleartext = false)
-        val host = uri.host?.lowercase() ?: throw AsrProtocolException("百炼兼容模式地址无效。")
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: throw AsrProtocolException("百炼兼容模式地址无效。")
         val normalizedPath = (uri.path ?: "").trimEnd('/')
         val validHost = isValidMaasHost(host) || host == "dashscope.aliyuncs.com" || host == "dashscope-intl.aliyuncs.com"
         if (uri.port != -1 || normalizedPath != "/compatible-mode/v1" || !validHost || !uri.rawQuery.isNullOrEmpty()) {

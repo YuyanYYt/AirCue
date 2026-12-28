@@ -23,9 +23,9 @@ enum class RealtimeVoiceTransport(val wireName: String, val label: String) {
 }
 
 enum class Pace(val wireName: String, val title: String, val imageLimit: Int, val jpegQuality: Int) {
-    FAST("fast", "快速", 1280, 70),
-    BALANCED("balanced", "均衡", 1568, 80),
-    PRECISE("precise", "精细", 1960, 85);
+    FAST("fast", "快速", 1120, 70),
+    BALANCED("balanced", "均衡", 1280, 72),
+    PRECISE("precise", "精细", 1568, 80);
 
     companion object {
         fun fromWireName(raw: String?): Pace = entries.firstOrNull { it.wireName == raw } ?: BALANCED
@@ -61,7 +61,12 @@ enum class CustomSpeechProtocol(val wireName: String, val label: String) {
 
     companion object {
         fun fromWireName(raw: String?): CustomSpeechProtocol =
-            entries.firstOrNull { it.wireName == raw } ?: OPENAI_AUDIO
+            when (raw?.trim()?.lowercase(Locale.ROOT)) {
+                "openai_audio", "http" -> OPENAI_AUDIO
+                "realtime_ws" -> REALTIME_WS
+                "webrtc_realtime", "webrtc" -> WEBRTC_REALTIME
+                else -> OPENAI_AUDIO
+            }
     }
 }
 
@@ -214,7 +219,7 @@ data class ModelProfile(
     val directorProviderId: String? = null,
     val directorModel: String = "",
     val directorThinking: ThinkingMode = ThinkingMode.HIGH,
-    val speakWhileExecuting: Boolean = true,
+    val speakWhileExecuting: Boolean = false,
     val longTermMemoryEnabled: Boolean = true
 ) {
     val activeProvider: ProviderPreset
@@ -287,6 +292,9 @@ data class ModelProfile(
     val compositionMode: CompositionMode
         get() = when {
             usesRealtimeVoiceSession &&
+                apiProtocol.isRealtimeProtocol &&
+                activeGroundingProvider == null &&
+                effectiveGroundingModel.isEmpty() &&
                 EndpointValidator.sameEndpoint(effectiveVoiceEndpoint, activeEndpoint) &&
                 effectiveVoiceModel == model.trim() -> CompositionMode.OMNI_SHARED
             usesRealtimeVoiceSession -> CompositionMode.REALTIME_PLUS_VISION
@@ -450,10 +458,14 @@ data class ModelProfile(
             require(result.model.isNotEmpty()) { "请填写${mainRole}模型 ID。" }
             if (result.apiProtocol.isRealtimeProtocol) {
                 EndpointValidator.realtimeUrl(result.activeEndpoint, result.model, result.visionSocketOverride)
-                result.activeGroundingProvider?.let { gp ->
-                    require(gp.baseUrl.isNotEmpty() && result.effectiveGroundingModel.isNotEmpty()) {
-                        "请填写定位服务地址和模型 ID。"
-                    }
+                val gp = result.activeGroundingProvider
+                require(
+                    gp != null &&
+                        !gp.apiProtocol.isRealtimeProtocol &&
+                        gp.baseUrl.isNotEmpty() &&
+                        result.effectiveGroundingModel.isNotEmpty()
+                ) {
+                    "当前预览版暂不支持单通道实时看屏，请配置独立的 HTTP 视觉/定位模型，或将视觉接口改为 Chat / Responses。"
                 }
             }
             if (result.usesRealtimeVoiceSession) {

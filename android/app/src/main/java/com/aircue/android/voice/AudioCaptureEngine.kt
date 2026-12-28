@@ -466,6 +466,10 @@ class AudioCaptureEngine(
                         continue
                     }
                     is ZeroFrameHijackDetector.Action.Exhausted -> {
+                        runCatching { source?.stop() }
+                        runCatching { source?.release() }
+                        activeSource = null
+                        source = null
                         callbacks.onMicPreempted(
                             VoiceEvent.MicPreempted(
                                 attempt = hijack.attempts,
@@ -473,6 +477,7 @@ class AudioCaptureEngine(
                                 message = "麦克风持续全零（可能正在通话或被其他应用占用）。",
                             ),
                         )
+                        break
                     }
                 }
 

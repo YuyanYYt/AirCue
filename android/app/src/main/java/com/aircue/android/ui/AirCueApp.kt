@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -165,22 +166,28 @@ fun AirCueApp(
                     modifier = Modifier.weight(1f)
                 )
 
-                AirCueTab.MODELS -> ModelConfigScreen(
-                    state = modelConfigState,
-                    isSessionLocked = isSessionLocked,
-                    onSwitchProfile = controller::onSwitchProfile,
-                    onCreateBlankProfile = controller::onCreateBlankProfile,
-                    onDuplicateActiveProfile = controller::onDuplicateActiveProfile,
-                    onDeleteProfile = controller::onDeleteProfile,
-                    onSaveProfile = controller::onSaveProfile,
-                    onToggleCoordinateMode = controller::onToggleCoordinateMode,
-                    onRunCalibrationTest = controller::onRunCalibrationTest,
-                    onReportCalibrationFeedback = controller::onReportCalibrationFeedback,
-                    onAddMemory = controller::onAddMemory,
-                    onDeleteMemory = controller::onDeleteMemory,
-                    onClearMemories = controller::onClearMemories,
-                    modifier = Modifier.weight(1f)
-                )
+                AirCueTab.MODELS -> {
+                    DisposableEffect(Unit) {
+                        onDispose { controller.onClearCalibrationOverlay() }
+                    }
+                    ModelConfigScreen(
+                        state = modelConfigState,
+                        isSessionLocked = isSessionLocked,
+                        onSwitchProfile = controller::onSwitchProfile,
+                        onCreateBlankProfile = controller::onCreateBlankProfile,
+                        onDuplicateActiveProfile = controller::onDuplicateActiveProfile,
+                        onDeleteProfile = controller::onDeleteProfile,
+                        onSaveProfile = controller::onSaveProfile,
+                        onToggleCoordinateMode = controller::onToggleCoordinateMode,
+                        onMigrateArkSpeechToOfficial = controller::onMigrateArkSpeechToOfficial,
+                        onRunCalibrationTest = controller::onRunCalibrationTest,
+                        onReportCalibrationFeedback = controller::onReportCalibrationFeedback,
+                        onAddMemory = controller::onAddMemory,
+                        onDeleteMemory = controller::onDeleteMemory,
+                        onClearMemories = controller::onClearMemories,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 AirCueTab.PERMISSIONS -> PermissionsScreen(
                     state = permissionsState,
@@ -193,6 +200,7 @@ fun AirCueApp(
                     state = diagnosticsState,
                     onCopyLogs = controller::onCopyDiagnosticsLogs,
                     onClearLogs = controller::onClearDiagnosticsLogs,
+                    onClearDiskLogs = controller::onClearDiskLogs,
                     modifier = Modifier.weight(1f)
                 )
             }

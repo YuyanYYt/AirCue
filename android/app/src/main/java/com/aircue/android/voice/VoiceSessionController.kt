@@ -39,6 +39,8 @@ class VoiceSessionController(
     private val telemetry: VoiceTelemetrySink = NoOpVoiceTelemetrySink,
     private val config: VoiceConfig = VoiceConfig(),
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val usesSystemSpeechRecognizer: () -> Boolean = { false },
+    private val onFatalStopRequested: ((reason: String) -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val generation = AtomicLong(0L)
@@ -46,6 +48,14 @@ class VoiceSessionController(
     private val recording = AtomicBoolean(false)
     private val finishing = AtomicBoolean(false)
     private val hardMuted = AtomicBoolean(false)
+    private val externalHardMuted = AtomicBoolean(false)
+    private val sessionWithoutCapture = AtomicBoolean(false)
+    private val sessionExternalRealtime = AtomicBoolean(false)
+    private val asrConnected = AtomicBoolean(false)
+    private val overflowReconnectTriggered = AtomicBoolean(false)
+    private val droppedChunks = AtomicLong(0L)
+    private val consecutiveDroppedChunks = AtomicLong(0L)
+    private val cleanSendStreak = AtomicLong(0L)
     private val reconnectAttempts = AtomicLong(0L)
     private val didHear = AtomicBoolean(false)
     private val lastOnsetNanos = AtomicLong(0L)
@@ -63,7 +73,6 @@ class VoiceSessionController(
         },
         onEmergencyStop = { stopPhrase, token, onsetNanos ->
             ttsManager.stopSpeaking()
-            telemetry.recordEvent("t3.barge_in_stop", "partial_stop")
             onEmergencyStopSync(stopPhrase, token, onsetNanos)
         },
     )
@@ -82,6 +91,7 @@ class VoiceSessionController(
     val isRecording: Boolean get() = recording.get()
     val isFinishing: Boolean get() = finishing.get()
     val currentGeneration: Long get() = generation.get()
+    val droppedAudioChunks: Long get() = droppedChunks.get()
 
     /**
      * Starts full-duplex listening. Pass [useExternalRealtimeConsumer] = `true` when Mode 1/2
@@ -91,6 +101,91 @@ class VoiceSessionController(
         startInternal(preserveReconnectAttempts = false, useExternalRealtimeConsumer = useExternalRealtimeConsumer)
     }
 
+    /**
+     * Applies an external privacy/hard-mute transition (e.g. lockscreen, password field, sensitive app).
+     * When no [AudioCaptureEngine] drives the active session (system `SpeechRecognizer` mode),
+     * `muted = true` immediately tears down the recognizer client and `muted = false` reconnects it
+     * while [isRecording] remains true.
+     */
+    fun setExternalHardMuted(
+        muted: Boolean,
+        reason: SuppressionReason = SuppressionReason.HARD_MUTE_SENSITIVE_APP,
+    ) {
+        val wasMuted = externalHardMuted.getAndSet(muted)
+        hardMuted.set(muted)
+        val gen = generation.get()
+        if (wasMuted != muted) {
+            telemetry.recordEvent(
+                "t1.audio_guard",
+                if (muted) "external_hard_mute_${reason.name}" else "external_hard_unmute",
+            )
+        }
+        if (muted) {
+            val pendingReconnect = synchronized(lock) {
+                val r = reconnectJob
+                reconnectJob = null
+                r
+            }
+            pendingReconnect?.cancel()
+        }
+        val isNoCaptureSession = synchronized(lock) {
+            sessionWithoutCapture.get() ||
+                usesSystemSpeechRecognizer() ||
+                activeClient is AndroidSpeechRecognizerAdapter
+        }
+        if (!isNoCaptureSession) return
+        if (muted) {
+            disconnectAsrForHardMute(gen)
+        } else if (recording.get() && !finishing.get() && !sessionExternalRealtime.get()) {
+            val freshPair = synchronized(lock) {
+                if (generation.get() != gen || !recording.get() || finishing.get() || hardMuted.get() || activeClient != null) {
+                    null
+                } else {
+                    val cGen = clientGeneration.incrementAndGet()
+                    val freshQueue = createAudioQueue(gen, cGen)
+                    audioQueue = freshQueue
+                    cGen to freshQueue
+                }
+            }
+            if (freshPair != null) {
+                connectAsr(gen, freshPair.first, freshPair.second)
+            }
+        }
+    }
+
+    private fun createAudioQueue(gen: Long, cGen: Long): Channel<ByteArray> =
+        // Drop oldest buffered frames during slow TLS+WS handshakes instead of killing the session.
+        Channel(
+            capacity = config.maxBackpressureChunks,
+            onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+            onUndeliveredElement = { _ -> onAudioChunkDropped(gen, cGen) },
+        )
+
+    private fun onAudioChunkDropped(gen: Long, cGen: Long) {
+        if (generation.get() != gen || clientGeneration.get() != cGen) return
+        if (!recording.get() || finishing.get() || hardMuted.get()) return
+        droppedChunks.incrementAndGet()
+        cleanSendStreak.set(0L)
+        if (!asrConnected.get()) {
+            // Grace period during TLS+WS handshake: keep real-time tail fresh without alarming.
+            return
+        }
+        val drops = consecutiveDroppedChunks.incrementAndGet()
+        if (drops >= BACKPRESSURE_DROP_RECONNECT_THRESHOLD &&
+            overflowReconnectTriggered.compareAndSet(false, true)
+        ) {
+            telemetry.recordEvent("t2.asr_partial", "audio_backpressure_drop_$drops")
+            scope.launch {
+                handleConnectionEnded(
+                    gen = gen,
+                    cGen = cGen,
+                    error = java.io.IOException("音频发送队列连续丢帧（${drops} 帧），尝试重连。"),
+                    statusCode = 0,
+                )
+            }
+        }
+    }
+
     private fun startInternal(preserveReconnectAttempts: Boolean, useExternalRealtimeConsumer: Boolean) {
         val priorAttempts = if (preserveReconnectAttempts) reconnectAttempts.get() else 0L
         cancelInternal(stopTts = false)
@@ -98,25 +193,34 @@ class VoiceSessionController(
         val gen = generation.get()
         recording.set(true)
         finishing.set(false)
-        hardMuted.set(false)
+        val extMuted = externalHardMuted.get()
+        hardMuted.set(extMuted)
         didHear.set(false)
+        asrConnected.set(false)
+        overflowReconnectTriggered.set(false)
+        droppedChunks.set(0L)
+        consecutiveDroppedChunks.set(0L)
+        cleanSendStreak.set(0L)
+        sessionExternalRealtime.set(useExternalRealtimeConsumer)
+        sessionWithoutCapture.set(false)
         val now = clock.nowNanos()
         sessionStartedNanos.set(now)
         lastWordNanos.set(now)
 
-        val queue = if (!useExternalRealtimeConsumer) {
-            // Drop oldest buffered frames during slow TLS+WS handshakes instead of killing the session.
-            Channel<ByteArray>(
-                capacity = config.maxBackpressureChunks,
-                onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
-            )
+        var createdSystemRecognizer = false
+        if (!useExternalRealtimeConsumer && !extMuted) {
+            val cGen = clientGeneration.incrementAndGet()
+            val queue = createAudioQueue(gen, cGen)
+            synchronized(lock) { audioQueue = queue }
+            createdSystemRecognizer = connectAsr(gen, cGen, queue)
+            if (generation.get() != gen || !recording.get()) return
         } else {
-            null
+            synchronized(lock) { audioQueue = null }
         }
-        synchronized(lock) { audioQueue = queue }
 
-        if (!useExternalRealtimeConsumer && queue != null) {
-            connectAsr(gen, queue)
+        if (usesSystemSpeechRecognizer() || createdSystemRecognizer) {
+            sessionWithoutCapture.set(true)
+            return
         }
 
         captureEngine.start(
@@ -153,20 +257,18 @@ class VoiceSessionController(
                         // Zero billed silence frames during lockscreen/password/HARD_BLOCK app!
                         disconnectAsrForHardMute(gen)
                     } else if (recording.get() && !useExternalRealtimeConsumer) {
-                        val freshQueue = synchronized(lock) {
+                        val freshPair = synchronized(lock) {
                             if (generation.get() != gen || activeClient != null) {
                                 null
                             } else {
-                                Channel<ByteArray>(
-                                    capacity = config.maxBackpressureChunks,
-                                    onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
-                                ).also {
-                                    audioQueue = it
-                                }
+                                val cGen = clientGeneration.incrementAndGet()
+                                val freshQueue = createAudioQueue(gen, cGen)
+                                audioQueue = freshQueue
+                                cGen to freshQueue
                             }
                         }
-                        if (freshQueue != null) {
-                            connectAsr(gen, freshQueue)
+                        if (freshPair != null) {
+                            connectAsr(gen, freshPair.first, freshPair.second)
                         }
                     }
                 }
@@ -179,6 +281,12 @@ class VoiceSessionController(
                 override fun onMicPreempted(event: VoiceEvent.MicPreempted) {
                     if (generation.get() != gen) return
                     _events.tryEmit(event)
+                    if (event.exhausted) {
+                        val safeMsg = sanitizer.redactSensitive(event.message)
+                        telemetry.recordError("t2.asr_partial", -4, safeMsg)
+                        cancelInternal(stopTts = false)
+                        onFatalStopRequested?.invoke(safeMsg)
+                    }
                 }
 
                 override fun onRouteChanged(mode: AudioRouteMode) {
@@ -194,19 +302,23 @@ class VoiceSessionController(
         )
     }
 
-    private fun connectAsr(gen: Long, queue: Channel<ByteArray>) {
-        val cGen = clientGeneration.incrementAndGet()
+    private fun connectAsr(gen: Long, cGen: Long, queue: Channel<ByteArray>): Boolean {
         val client = try {
             asrClientFactory()
         } catch (t: Throwable) {
             handleFailure(gen, t.message ?: "语音连接配置无效。", code = 0, recoverable = false)
-            return
+            return false
         }
+        val isSystemRecognizer = client is AndroidSpeechRecognizerAdapter
         synchronized(lock) {
             if (generation.get() != gen || clientGeneration.get() != cGen) {
                 client.close()
-                return
+                return false
             }
+            asrConnected.set(false)
+            consecutiveDroppedChunks.set(0L)
+            cleanSendStreak.set(0L)
+            overflowReconnectTriggered.set(false)
             activeClient = client
             sendJob = scope.launch {
                 try {
@@ -215,11 +327,23 @@ class VoiceSessionController(
                         client.close()
                         return@launch
                     }
+                    asrConnected.set(true)
+                    consecutiveDroppedChunks.set(0L)
+                    cleanSendStreak.set(0L)
                     startReceiver(gen, cGen, client)
                     startSilentRotator(gen, cGen, client.silentRotateMs)
                     for (chunk in queue) {
                         if (generation.get() != gen || clientGeneration.get() != cGen) break
+                        val dropMark = droppedChunks.get()
                         client.pushAudio(chunk, last = false)
+                        if (droppedChunks.get() == dropMark) {
+                            if (cleanSendStreak.incrementAndGet() >= BACKPRESSURE_CLEAR_STREAK) {
+                                consecutiveDroppedChunks.set(0L)
+                                cleanSendStreak.set(0L)
+                            }
+                        } else {
+                            cleanSendStreak.set(0L)
+                        }
                     }
                     if (generation.get() == gen && clientGeneration.get() == cGen && finishing.get()) {
                         val tail = synchronized(lock) {
@@ -236,6 +360,7 @@ class VoiceSessionController(
                 }
             }
         }
+        return isSystemRecognizer
     }
 
     private fun startReceiver(gen: Long, cGen: Long, client: StreamingAsrClient) {
@@ -336,18 +461,25 @@ class VoiceSessionController(
         val oldSend: Job?
         val oldRecv: Job?
         val oldRotate: Job?
+        val oldReconnect: Job?
         val oldQueue: Channel<ByteArray>?
         synchronized(lock) {
             if (generation.get() != gen) return
             // Bump clientGeneration so stale callbacks from this retired socket can never tear down a fresh reconnect.
             clientGeneration.incrementAndGet()
+            asrConnected.set(false)
+            consecutiveDroppedChunks.set(0L)
+            cleanSendStreak.set(0L)
+            overflowReconnectTriggered.set(false)
             oldClient = activeClient; activeClient = null
             oldSend = sendJob; sendJob = null
             oldRecv = receiveJob; receiveJob = null
             oldRotate = rotateJob; rotateJob = null
+            oldReconnect = reconnectJob; reconnectJob = null
             oldQueue = audioQueue; audioQueue = null
             pendingFinalTail = null
         }
+        oldReconnect?.cancel()
         oldQueue?.close()
         oldSend?.cancel()
         oldRecv?.cancel()
@@ -400,6 +532,9 @@ class VoiceSessionController(
         telemetry.recordError("t2.asr_partial", code, safeMsg)
         cancelInternal(stopTts = false)
         _events.tryEmit(VoiceEvent.ConnectionError(recoverable = recoverable, code = code, message = safeMsg))
+        if (!recoverable) {
+            onFatalStopRequested?.invoke(safeMsg)
+        }
     }
 
     private fun renew(gen: Long) {
@@ -474,6 +609,12 @@ class VoiceSessionController(
         recording.set(false)
         finishing.set(false)
         hardMuted.set(false)
+        sessionWithoutCapture.set(false)
+        sessionExternalRealtime.set(false)
+        asrConnected.set(false)
+        overflowReconnectTriggered.set(false)
+        consecutiveDroppedChunks.set(0L)
+        cleanSendStreak.set(0L)
         reconnectAttempts.set(0L)
 
         val oldClient: StreamingAsrClient?
@@ -507,5 +648,10 @@ class VoiceSessionController(
             ttsManager.stopSpeaking()
         }
         ttsManager.echoGate.reset()
+    }
+
+    companion object {
+        const val BACKPRESSURE_DROP_RECONNECT_THRESHOLD = 15L
+        const val BACKPRESSURE_CLEAR_STREAK = 10L
     }
 }

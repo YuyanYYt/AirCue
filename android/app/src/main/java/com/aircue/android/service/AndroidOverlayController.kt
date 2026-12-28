@@ -13,8 +13,8 @@ class AndroidOverlayController(
     private val overlayManager: OverlayManager,
 ) : OverlayController {
 
-    override fun showAnnotations(items: List<AnnotationOverlayItem>, geometry: ScreenGeometry) {
-        val mapped = items.map { item ->
+    private fun mapAnnotationItems(items: List<AnnotationOverlayItem>): List<OverlayAnnotationItem> =
+        items.map { item ->
             OverlayAnnotationItem(
                 leftPx = item.bounds.left,
                 topPx = item.bounds.top,
@@ -26,14 +26,22 @@ class AndroidOverlayController(
                     OverlayShape.ARC -> "circle"
                     OverlayShape.LINE, OverlayShape.POLYLINE -> "line"
                     OverlayShape.ARROW -> "arrow"
+                    OverlayShape.CROSS -> "cross"
                     OverlayShape.LABEL -> "label"
                 },
                 label = item.label,
                 colorHex = item.color,
             )
         }
-        overlayManager.showAnnotations(mapped, geometry)
+
+    override fun showAnnotations(items: List<AnnotationOverlayItem>, geometry: ScreenGeometry) {
+        overlayManager.showAnnotations(mapAnnotationItems(items), geometry)
     }
+
+    override suspend fun showAnnotationsChecked(
+        items: List<AnnotationOverlayItem>,
+        geometry: ScreenGeometry,
+    ): Boolean = overlayManager.showAnnotationsChecked(mapAnnotationItems(items), geometry)
 
     override fun clearAnnotations() {
         overlayManager.clearAnnotations()

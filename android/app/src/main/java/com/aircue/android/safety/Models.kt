@@ -97,6 +97,7 @@ data class WindowSnapshot(
     val timestampNanos: Long,
     val signature: String,
     val isSecureWindow: Boolean = false,
+    val hasConfirmOrPauseWindow: Boolean = false,
 )
 
 data class ReadBudget(
@@ -146,6 +147,19 @@ interface PlatformFrame : AutoCloseable {
         quality: Int,
         redCross: RedCrossSpec? = null,
     ): ByteArray
+
+    /**
+     * Returns `(cleanJpeg, annotatedJpeg)` in a single pass when a red crosshair is drawn.
+     * Bitmap-backed implementations override this to avoid decoding/resizing twice;
+     * default falls back to two [cropAndAnnotateToJpeg] calls for simple fakes.
+     */
+    fun encodeCleanAndAnnotatedJpeg(
+        maxEdge: Int,
+        quality: Int,
+        redCross: RedCrossSpec,
+    ): Pair<ByteArray, ByteArray> =
+        cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = null) to
+            cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = redCross)
 
     override fun close()
 }

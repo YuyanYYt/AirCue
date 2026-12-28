@@ -74,6 +74,8 @@ import com.aircue.android.ui.state.speechProtocolTitle
 import com.aircue.android.ui.state.visionProtocolTitle
 import com.aircue.android.ui.theme.AirCueThemeDefaults
 import com.aircue.android.ui.theme.MonoTextStyle
+import java.net.URI
+import java.util.Locale
 
 private enum class ConfigSubPage(val title: String) {
     OVERVIEW("模型方案"),
@@ -99,8 +101,74 @@ private data class LocalConfigDraft(
     val strictMode: Boolean = false,
     val controlledPasteEnabled: Boolean = false,
     val experimentalHardwareAec: Boolean = false,
-    val allowRealtimeScreen: Boolean = false
+    val allowRealtimeScreen: Boolean = false,
+    val longTermMemoryEnabled: Boolean = true,
+    val speakWhileExecuting: Boolean = false,
+    val pace: String = "balanced"
 )
+
+private val KNOWN_ENDPOINT_SUFFIXES = listOf(
+    "/chat/completions", "/responses", "/models", "/audio/transcriptions"
+)
+
+private fun normalizeEndpointForKeyComparison(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+    val host = uri.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+    val port = when {
+        uri.port <= 0 -> -1
+        scheme == "https" && uri.port == 443 -> -1
+        scheme == "http" && uri.port == 80 -> -1
+        else -> uri.port
+    }
+    var path = uri.rawPath.orEmpty()
+    while (path.endsWith("/")) path = path.dropLast(1)
+    for (suffix in KNOWN_ENDPOINT_SUFFIXES) {
+        if (path.lowercase(Locale.ROOT).endsWith(suffix)) {
+            path = path.dropLast(suffix.length)
+            while (path.endsWith("/")) path = path.dropLast(1)
+        }
+    }
+    val portPart = if (port > 0) ":$port" else ""
+    return "$scheme://$host$portPart$path"
+}
+
+private fun isExactArkLlmHost(raw: String): Boolean =
+    isExactHost(raw, "ark.cn-beijing.volces.com")
+
+private fun isExactOfficialArkSpeechHost(raw: String): Boolean =
+    isExactHost(raw, "openspeech.bytedance.com")
+
+private fun isExactHost(raw: String, expectedHost: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return false
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+    if (uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true || uri.rawFragment != null) return false
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+    if (scheme != "https" && scheme != "wss") return false
+    if (uri.port != -1 && uri.port != 443) return false
+    val host = uri.host ?: return false
+    if (host.endsWith(".")) return false
+    return host.lowercase(Locale.ROOT) == expectedHost
+}
+
+private fun speechSharesPrimaryEndpoint(primaryEndpoint: String, speechEndpoint: String): Boolean {
+    if (speechEndpoint.trim().isEmpty()) return true
+    val primary = normalizeEndpointForKeyComparison(primaryEndpoint) ?: return false
+    val speech = normalizeEndpointForKeyComparison(speechEndpoint) ?: return false
+    return primary == speech
+}
+
+private fun normalizeSpeechProtocolWireName(raw: String): String =
+    when (raw.trim().lowercase(Locale.ROOT)) {
+        "system" -> "system"
+        "openai_audio", "http" -> "openai_audio"
+        "webrtc_realtime", "webrtc" -> "webrtc_realtime"
+        "realtime_ws" -> "realtime_ws"
+        else -> raw
+    }
 
 private fun ModelConfigUiState.toLocalDraft(): LocalConfigDraft = LocalConfigDraft(
     name = activeProfileName,
@@ -110,7 +178,7 @@ private fun ModelConfigUiState.toLocalDraft(): LocalConfigDraft = LocalConfigDra
     primaryProtocol = primaryProtocol,
     speechEndpoint = speechEndpoint,
     speechModel = speechModel,
-    speechProtocol = speechProtocol,
+    speechProtocol = normalizeSpeechProtocolWireName(speechProtocol),
     groundingEndpoint = groundingEndpoint,
     groundingModel = groundingModel,
     coordinateMode = coordinateMode,
@@ -119,7 +187,10 @@ private fun ModelConfigUiState.toLocalDraft(): LocalConfigDraft = LocalConfigDra
     strictMode = strictMode,
     controlledPasteEnabled = controlledPasteEnabled,
     experimentalHardwareAec = experimentalHardwareAec,
-    allowRealtimeScreen = allowRealtimeScreen
+    allowRealtimeScreen = allowRealtimeScreen,
+    longTermMemoryEnabled = longTermMemoryEnabled,
+    speakWhileExecuting = speakWhileExecuting,
+    pace = pace.trim().lowercase(Locale.ROOT).takeIf { it in setOf("fast", "balanced", "precise") } ?: "balanced"
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -133,6 +204,7 @@ fun ModelConfigScreen(
     onDeleteProfile: (String) -> Unit,
     onSaveProfile: (ProfileEditDraft) -> Unit,
     onToggleCoordinateMode: (String) -> Unit,
+    onMigrateArkSpeechToOfficial: () -> Unit = {},
     onRunCalibrationTest: () -> Unit,
     onReportCalibrationFeedback: (offsetSuspected: Boolean) -> Unit,
     onAddMemory: (String) -> Unit,
@@ -146,7 +218,7 @@ fun ModelConfigScreen(
     var baseline by remember { mutableStateOf(state.toLocalDraft()) }
 
     // Write-only API key buffers: permanently masked with PasswordVisualTransformation,
-    // never echoed back, never copied, cleared immediately upon save/revert/profile switch.
+    // never echoed back, never copied, cleared only upon saveSuccess/revert/profile switch.
     var primaryKeyDraft by remember { mutableStateOf("") }
     var speechKeyDraft by remember { mutableStateOf("") }
     var clearPrimaryKeyFlag by remember { mutableStateOf(false) }
@@ -178,6 +250,9 @@ fun ModelConfigScreen(
         state.controlledPasteEnabled,
         state.experimentalHardwareAec,
         state.allowRealtimeScreen,
+        state.longTermMemoryEnabled,
+        state.speakWhileExecuting,
+        state.pace,
         state.hasSavedPrimaryKey,
         state.hasDedicatedSpeechKey,
         state.saveSuccess
@@ -190,6 +265,9 @@ fun ModelConfigScreen(
             // Inline coordinate calibration toggle only persists coordinateMode; keep unrelated unsaved edits intact.
             draft = draft.copy(coordinateMode = synced.coordinateMode)
             baseline = baseline.copy(coordinateMode = synced.coordinateMode)
+            pendingCoordToggleTarget = null
+        } else if (state.saveError != null) {
+            // Preserve user's in-progress draft and typed API keys when a subsequent save fails after an earlier saveSuccess.
             pendingCoordToggleTarget = null
         } else {
             pendingCoordToggleTarget = null
@@ -345,26 +423,47 @@ fun ModelConfigScreen(
                         val modes = listOf(
                             Triple("asr_plus_vision", "ASR + 视觉模型", "延迟最低推荐 · 流式转写搭配任意 OpenAI 兼容视觉 API"),
                             Triple("realtime_plus_vision", "实时语音 + 独立视觉", "全双工随时打断 · 独立高精度视觉定位模型"),
-                            Triple("omni_shared", "共用实时模型", "单一 Omni / Realtime 接口同时收音看屏")
+                            Triple("omni_shared", "共用实时模型（未接入）", "当前预览版暂未接入单通道实时看屏")
                         )
                         modes.forEach { (id, title, subtitle) ->
                             ModeSelectorCard(
                                 title = title,
                                 subtitle = subtitle,
                                 selected = draft.modeId == id,
+                                enabled = id != "omni_shared",
                                 onClick = {
                                     val nextSpeechProto = when (id) {
                                         "omni_shared", "realtime_plus_vision" ->
-                                            if (draft.speechProtocol in setOf("system", "http")) "realtime_ws" else draft.speechProtocol
+                                            if (draft.speechProtocol in setOf("system", "openai_audio", "http")) "realtime_ws" else draft.speechProtocol
                                         else ->
-                                            if (draft.speechProtocol == "webrtc") "realtime_ws" else draft.speechProtocol
+                                            if (draft.speechProtocol in setOf("webrtc_realtime", "webrtc")) "realtime_ws" else draft.speechProtocol
                                     }
+                                    val nextPrimaryProto =
+                                        if (id != "realtime_plus_vision" && draft.primaryProtocol == "realtime_stream") {
+                                            "chat_completions"
+                                        } else {
+                                            draft.primaryProtocol
+                                        }
                                     draft = draft.copy(
                                         modeId = id,
                                         speechProtocol = nextSpeechProto,
+                                        primaryProtocol = nextPrimaryProto,
                                         allowRealtimeScreen = if (id == "asr_plus_vision") false else draft.allowRealtimeScreen
                                     )
                                 }
+                            )
+                        }
+                        if (draft.modeId == "omni_shared") {
+                            Text(
+                                text = "当前存量方案为共用实时模型（未接入）。当前预览版暂未接入单通道实时看屏，请切换至「ASR + 兼容视觉模型」或「Realtime 语音 + 独立视觉」。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.statusAmber
+                            )
+                        } else {
+                            Text(
+                                text = "当前预览版暂未接入单通道实时看屏，请使用「ASR + 兼容视觉模型」或「Realtime 语音 + 独立视觉」。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.quiet
                             )
                         }
                     }
@@ -423,23 +522,48 @@ fun ModelConfigScreen(
                             iconRes = R.drawable.ic_waveform,
                             title = "语音协议与通道"
                         )
+                        val isRealtimeMode = draft.modeId == "omni_shared" || draft.modeId == "realtime_plus_vision"
                         val protocols = listOf(
-                            "realtime_ws" to "Realtime WS",
-                            "http" to "HTTP 分段",
-                            "system" to "系统听写",
-                            "webrtc" to "WebRTC"
+                            Triple("realtime_ws", "Realtime WS", true),
+                            Triple("openai_audio", "HTTP 分段", true),
+                            Triple("system", "系统听写", !isRealtimeMode),
+                            Triple("webrtc_realtime", "WebRTC（未接入）", false)
                         )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            protocols.forEach { (id, label) ->
+                            protocols.forEach { (id, label, enabled) ->
                                 OptionChip(
                                     label = label,
                                     selected = draft.speechProtocol == id,
+                                    enabled = enabled,
                                     onClick = { draft = draft.copy(speechProtocol = id) }
                                 )
                             }
+                        }
+                        if (draft.speechProtocol == "webrtc_realtime") {
+                            Text(
+                                text = "当前方案已设为 WebRTC（未接入），预览版暂不支持 WebRTC 实时传输；请改选 Realtime WS、HTTP 分段或系统听写，避免无声降级。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.statusAmber
+                            )
+                        } else if (isRealtimeMode && draft.speechProtocol == "system") {
+                            Text(
+                                text = "当前实时语音组合模式不支持系统听写，请改选 Realtime WS 或 HTTP 分段后保存。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.statusAmber
+                            )
+                        } else {
+                            Text(
+                                text = if (isRealtimeMode) {
+                                    "当前为实时语音组合模式，系统听写已禁用；且预览版暂不支持 WebRTC 实时传输。"
+                                } else {
+                                    "当前预览版暂不支持 WebRTC 实时传输（WebRTC 选项已置灰），请使用 Realtime WS 或 HTTP 分段。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.quiet
+                            )
                         }
 
                         if (draft.speechProtocol == "system") {
@@ -449,6 +573,27 @@ fun ModelConfigScreen(
                                 color = palette.quiet
                             )
                         } else {
+                            val isDraftArkLlmHost = draft.speechProtocol == "realtime_ws" &&
+                                isExactArkLlmHost(draft.speechEndpoint)
+                            val isSavedArkLlmHost = state.speechProtocol == "realtime_ws" &&
+                                isExactArkLlmHost(state.speechEndpoint)
+                            if (draft.speechProtocol == "realtime_ws") {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OptionChip(
+                                        label = "填入豆包官方语音 WS",
+                                        selected = isExactOfficialArkSpeechHost(draft.speechEndpoint),
+                                        onClick = {
+                                            draft = draft.copy(
+                                                speechEndpoint = "https://openspeech.bytedance.com",
+                                                speechModel = draft.speechModel.ifBlank { "bigmodel" }
+                                            )
+                                        }
+                                    )
+                                }
+                            }
                             OutlinedTextField(
                                 value = draft.speechEndpoint,
                                 onValueChange = { draft = draft.copy(speechEndpoint = it) },
@@ -458,6 +603,32 @@ fun ModelConfigScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(11.dp)
                             )
+                            if (isDraftArkLlmHost) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.statusAmber.copy(alpha = 0.12f))
+                                        .border(1.dp, palette.statusAmber.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "检测到填写的是火山方舟大模型地址 (ark.cn-beijing.volces.com)，它不支持双向流式语音 WS（会报 404）。如需使用豆包语音，请显式切换为官方语音地址 https://openspeech.bytedance.com。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.statusAmber
+                                    )
+                                    if (isSavedArkLlmHost) {
+                                        SoftButton(
+                                            text = "切至官方地址并迁移语音密钥",
+                                            emphasis = true,
+                                            enabled = !isSessionLocked,
+                                            onClick = onMigrateArkSpeechToOfficial,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+                                }
+                            }
                             OutlinedTextField(
                                 value = draft.speechModel,
                                 onValueChange = { draft = draft.copy(speechModel = it) },
@@ -467,6 +638,16 @@ fun ModelConfigScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(11.dp)
                             )
+                            val sharesDraftPrimaryEndpoint = speechSharesPrimaryEndpoint(
+                                primaryEndpoint = draft.primaryEndpoint,
+                                speechEndpoint = draft.speechEndpoint
+                            )
+                            val savedEffectiveSpeechEndpoint = state.speechEndpoint.ifBlank { state.primaryEndpoint }
+                            val draftEffectiveSpeechEndpoint = draft.speechEndpoint.ifBlank { draft.primaryEndpoint }
+                            val savedNorm = normalizeEndpointForKeyComparison(savedEffectiveSpeechEndpoint)
+                            val draftNorm = normalizeEndpointForKeyComparison(draftEffectiveSpeechEndpoint)
+                            val hasSavedDedicatedKeyForDraft = state.hasDedicatedSpeechKey &&
+                                savedNorm != null && savedNorm == draftNorm
                             MaskedApiKeyField(
                                 label = "语音 API 密钥（仅写入，永不回显）",
                                 draftValue = speechKeyDraft,
@@ -476,22 +657,12 @@ fun ModelConfigScreen(
                                 },
                                 statusHint = when {
                                     clearSpeechKeyFlag -> "保存后将清除独立语音密钥"
-                                    state.hasDedicatedSpeechKey -> "已在本机加密保存独立密钥，留空保留"
-                                    state.sharesPrimaryKey -> "留空将自动复用同地址主密钥"
-                                    else -> "粘贴密钥，仅保存在 Android Keystore 加密存储"
+                                    hasSavedDedicatedKeyForDraft -> "已在本机加密保存独立密钥，留空保留"
+                                    sharesDraftPrimaryEndpoint -> "留空将自动复用当前主密钥地址"
+                                    else -> "语音地址与主地址不同，请粘贴独立语音密钥（仅保存在 Android Keystore 加密存储）"
                                 },
-                                canClearSaved = state.hasDedicatedSpeechKey && speechKeyDraft.isEmpty() && !clearSpeechKeyFlag,
+                                canClearSaved = hasSavedDedicatedKeyForDraft && speechKeyDraft.isEmpty() && !clearSpeechKeyFlag,
                                 onClearSaved = { confirmClearKeySlot = "speech" }
-                            )
-                        }
-
-                        if (draft.modeId != "asr_plus_vision") {
-                            HorizontalDivider(color = palette.rule, thickness = 0.7.dp)
-                            SwitchSettingRow(
-                                title = "允许实时模型接收画面",
-                                subtitle = "默认关闭；复制方案或修改接收地址后会自动重置为关闭以防误发截图。",
-                                checked = draft.allowRealtimeScreen,
-                                onCheckedChange = { draft = draft.copy(allowRealtimeScreen = it) }
                             )
                         }
                     }
@@ -532,21 +703,34 @@ fun ModelConfigScreen(
                             iconRes = R.drawable.ic_target,
                             title = "视觉模型接口"
                         )
+                        val allowsRealtimeVisionProto = draft.modeId == "realtime_plus_vision"
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             listOf(
-                                "chat_completions" to "Chat",
-                                "responses" to "Responses",
-                                "realtime_stream" to "WebSocket"
-                            ).forEach { (id, label) ->
+                                Triple("chat_completions", "Chat", true),
+                                Triple("responses", "Responses", true),
+                                Triple("realtime_stream", "WebSocket", allowsRealtimeVisionProto)
+                            ).forEach { (id, label, enabled) ->
                                 OptionChip(
                                     label = label,
                                     selected = draft.primaryProtocol == id,
+                                    enabled = enabled,
                                     onClick = { draft = draft.copy(primaryProtocol = id) }
                                 )
                             }
+                        }
+                        if (!allowsRealtimeVisionProto) {
+                            Text(
+                                text = if (draft.primaryProtocol == "realtime_stream") {
+                                    "当前方案选择了 WebSocket 实时视觉协议，但未处于「实时语音 + 独立视觉」模式。请改选 Chat / Responses，或切至「实时语音 + 独立视觉」并配合独立 HTTP 定位模型。"
+                                } else {
+                                    "WebSocket 仅在「实时语音 + 独立视觉」模式下可选，需配合独立 HTTP 定位模型。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (draft.primaryProtocol == "realtime_stream") palette.statusAmber else palette.quiet
+                            )
                         }
                         OutlinedTextField(
                             value = draft.primaryEndpoint,
@@ -605,6 +789,34 @@ fun ModelConfigScreen(
                         }
                     }
 
+                    AirCueCard(padding = 14.dp, spacing = 10.dp) {
+                        SectionTitleBadge(
+                            iconRes = R.drawable.ic_layers,
+                            title = "画面速度与清晰度"
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                "fast" to "快速 1120px",
+                                "balanced" to "均衡 1280px",
+                                "precise" to "精细 1568px"
+                            ).forEach { (id, label) ->
+                                OptionChip(
+                                    label = label,
+                                    selected = draft.pace == id,
+                                    onClick = { draft = draft.copy(pace = id) }
+                                )
+                            }
+                        }
+                        Text(
+                            text = "默认均衡 1280px；快速档降低上传耗时与 Token，精细档适合小字密集页面。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.quiet
+                        )
+                    }
+
                     CoordinateCalibrationCard(
                         coordinateMode = draft.coordinateMode,
                         calibrationState = state.calibrationState,
@@ -649,7 +861,7 @@ fun ModelConfigScreen(
                         }
                         SwitchSettingRow(
                             title = "启用 DualBrain 快慢双脑",
-                            subtitle = "常规路径低延迟直出；连续点偏或循环停滞时复用 SharedKV 前缀按需反思校准。",
+                            subtitle = "实验项：当前预览版尚未接入主执行循环。预留用于常规路径低延迟直出、连续点偏或循环停滞时复用 SharedKV 前缀按需反思校准。",
                             checked = draft.dualBrainEnabled,
                             onCheckedChange = { draft = draft.copy(dualBrainEnabled = it) }
                         )
@@ -666,6 +878,13 @@ fun ModelConfigScreen(
                             subtitle = "仅在原生 SET_TEXT 失败且非敏感输入框时使用；Android 12+ 可能触发系统粘贴提示，操作后自动还原。",
                             checked = draft.controlledPasteEnabled,
                             onCheckedChange = { draft = draft.copy(controlledPasteEnabled = it) }
+                        )
+                        HorizontalDivider(color = palette.rule, thickness = 0.7.dp)
+                        SwitchSettingRow(
+                            title = "执行结果语音播报",
+                            subtitle = "默认关闭；仅语音下发且未静音时播报，打字下发始终静音",
+                            checked = draft.speakWhileExecuting,
+                            onCheckedChange = { draft = draft.copy(speakWhileExecuting = it) }
                         )
                         HorizontalDivider(color = palette.rule, thickness = 0.7.dp)
                         SwitchSettingRow(
@@ -695,6 +914,13 @@ fun ModelConfigScreen(
                                 )
                             }
                         }
+                        SwitchSettingRow(
+                            title = "启用长期偏好记忆",
+                            subtitle = "开启后，以下偏好记忆会随非敏感指令上下文发送给当前模型；关闭后仅保留本地条目，不再注入模型提示词。",
+                            checked = draft.longTermMemoryEnabled,
+                            onCheckedChange = { draft = draft.copy(longTermMemoryEnabled = it) }
+                        )
+                        HorizontalDivider(color = palette.rule, thickness = 0.7.dp)
                         Text(
                             text = "仅保存稳定的交互习惯与工具偏好（切勿写入密码/密钥/地址），任务执行时按需召回。",
                             style = MaterialTheme.typography.bodySmall,
@@ -834,14 +1060,13 @@ fun ModelConfigScreen(
                         newPrimaryApiKey = primaryKeyDraft.trim().takeIf { it.isNotEmpty() },
                         newSpeechApiKey = speechKeyDraft.trim().takeIf { it.isNotEmpty() },
                         clearPrimaryApiKey = clearPrimaryKeyFlag,
-                        clearSpeechApiKey = clearSpeechKeyFlag
+                        clearSpeechApiKey = clearSpeechKeyFlag,
+                        longTermMemoryEnabled = draft.longTermMemoryEnabled,
+                        speakWhileExecuting = draft.speakWhileExecuting,
+                        pace = draft.pace
                     )
-                    // Immediately wipe plaintext drafts from UI memory after handoff.
-                    // Keep `baseline` unchanged until save succeeds (so Revert stays enabled on saveError).
-                    primaryKeyDraft = ""
-                    speechKeyDraft = ""
-                    clearPrimaryKeyFlag = false
-                    clearSpeechKeyFlag = false
+                    // Do not prematurely wipe key drafts or clear flags here: LaunchedEffect clears
+                    // them only after state.saveSuccess / persisted fields update, so saveError keeps user input.
                     onSaveProfile(submitted)
                 }
             )
@@ -1022,11 +1247,19 @@ private fun CoordinateCalibrationCard(
                     val y = size.height * r / rows
                     drawLine(palette.rule, Offset(4f, y), Offset(size.width - 4f, y), 1f)
                 }
-                val cx = size.width * 0.62f
-                val cy = size.height * 0.54f
-                drawCircle(palette.accent.copy(alpha = 0.22f), 10.dp.toPx(), Offset(cx, cy))
-                drawLine(palette.statusStop, Offset(cx - 8f, cy), Offset(cx + 8f, cy), 2f)
-                drawLine(palette.statusStop, Offset(cx, cy - 8f), Offset(cx, cy + 8f), 2f)
+                val cx = size.width * 0.35f
+                val cy = size.height * 0.30f
+                val boxHalf = 8.dp.toPx()
+                drawRoundRect(
+                    color = palette.statusStop,
+                    topLeft = Offset(cx - boxHalf, cy - boxHalf),
+                    size = Size(boxHalf * 2f, boxHalf * 2f),
+                    cornerRadius = CornerRadius(3.dp.toPx()),
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+                drawCircle(palette.statusStop.copy(alpha = 0.16f), 5.dp.toPx(), Offset(cx, cy))
+                drawLine(palette.statusStop, Offset(cx - 10f, cy), Offset(cx + 10f, cy), 2f)
+                drawLine(palette.statusStop, Offset(cx, cy - 10f), Offset(cx, cy + 10f), 2f)
             }
             Column(
                 modifier = Modifier.weight(1f),
@@ -1055,19 +1288,22 @@ private fun CoordinateCalibrationCard(
         }
 
         // Calibration trial status
-        val badgeText = when (calibrationState) {
-            CalibrationTestState.IDLE -> "未测试"
-            CalibrationTestState.RUNNING -> "试标中…"
-            CalibrationTestState.PASSED -> "落点准确"
-            CalibrationTestState.OFFSET_SUSPECTED -> "疑似偏移"
-            CalibrationTestState.FAILED -> "测试失败"
+        val awaitingUserConfirm = calibrationState == CalibrationTestState.IDLE && calibrationMessage.isNotBlank()
+        val badgeText = when {
+            awaitingUserConfirm -> "待确认落点"
+            calibrationState == CalibrationTestState.IDLE -> "未测试"
+            calibrationState == CalibrationTestState.RUNNING -> "试标中…"
+            calibrationState == CalibrationTestState.PASSED -> "落点准确"
+            calibrationState == CalibrationTestState.OFFSET_SUSPECTED -> "疑似偏移"
+            else -> "测试失败"
         }
-        val badgeColor = when (calibrationState) {
-            CalibrationTestState.PASSED -> palette.statusOk
-            CalibrationTestState.OFFSET_SUSPECTED -> palette.statusAmber
-            CalibrationTestState.FAILED -> palette.statusStop
-            CalibrationTestState.RUNNING -> palette.accent
-            CalibrationTestState.IDLE -> palette.quiet
+        val badgeColor = when {
+            awaitingUserConfirm -> palette.statusAmber
+            calibrationState == CalibrationTestState.PASSED -> palette.statusOk
+            calibrationState == CalibrationTestState.OFFSET_SUSPECTED -> palette.statusAmber
+            calibrationState == CalibrationTestState.FAILED -> palette.statusStop
+            calibrationState == CalibrationTestState.RUNNING -> palette.accent
+            else -> palette.quiet
         }
 
         Row(
@@ -1075,7 +1311,11 @@ private fun CoordinateCalibrationCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            StatusPillBadge(text = badgeText, dotColor = badgeColor, highlighted = calibrationState != CalibrationTestState.IDLE)
+            StatusPillBadge(
+                text = badgeText,
+                dotColor = badgeColor,
+                highlighted = calibrationState != CalibrationTestState.IDLE || awaitingUserConfirm
+            )
             SoftButton(
                 text = "试标测试（只标不点）",
                 iconRes = R.drawable.ic_target,
@@ -1089,8 +1329,15 @@ private fun CoordinateCalibrationCard(
             Text(
                 text = calibrationMessage,
                 style = MaterialTheme.typography.bodySmall,
-                color = palette.quiet
+                color = if (awaitingUserConfirm) palette.ink else palette.quiet
             )
+            if (awaitingUserConfirm) {
+                Text(
+                    text = "红框与十字准星已绘制（4 秒后自动隐藏），请核对屏幕左上 (35%, 30%) 的落点位置后点击「标注准确」或「偏移了，换坐标系」。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.statusAmber
+                )
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1117,20 +1364,35 @@ private fun ModeSelectorCard(
     title: String,
     subtitle: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    enabled: Boolean = true
 ) {
     val palette = AirCueThemeDefaults.palette
+    val containerColor = when {
+        !enabled && selected -> palette.statusAmber.copy(alpha = 0.12f)
+        !enabled -> palette.pane.copy(alpha = 0.45f)
+        selected -> palette.accentSoft
+        else -> palette.pane.copy(alpha = 0.65f)
+    }
+    val borderColor = when {
+        !enabled && selected -> palette.statusAmber.copy(alpha = 0.55f)
+        !enabled -> palette.rule.copy(alpha = 0.65f)
+        selected -> palette.accent.copy(alpha = 0.7f)
+        else -> palette.rule
+    }
+    val titleColor = if (enabled || selected) palette.ink else palette.quiet.copy(alpha = 0.65f)
+    val subtitleColor = if (enabled) palette.quiet else palette.quiet.copy(alpha = 0.6f)
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .semantics { this.selected = selected }
-            .clickable(role = Role.RadioButton, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick),
         shape = RoundedCornerShape(12.dp),
-        color = if (selected) palette.accentSoft else palette.pane.copy(alpha = 0.65f),
+        color = containerColor,
         border = BorderStroke(
             width = if (selected) 1.2.dp else 0.7.dp,
-            color = if (selected) palette.accent.copy(alpha = 0.7f) else palette.rule
+            color = borderColor
         )
     ) {
         Row(
@@ -1142,19 +1404,19 @@ private fun ModeSelectorCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
-                    color = palette.ink
+                    color = titleColor
                 )
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = palette.quiet
+                    color = subtitleColor
                 )
             }
             if (selected) {
                 Icon(
                     painter = painterResource(R.drawable.ic_check_circle),
                     contentDescription = "已选中",
-                    tint = palette.accent,
+                    tint = if (enabled) palette.accent else palette.statusAmber,
                     modifier = Modifier.size(19.dp)
                 )
             } else {
@@ -1162,7 +1424,11 @@ private fun ModeSelectorCard(
                     modifier = Modifier
                         .size(18.dp)
                         .clip(CircleShape)
-                        .border(1.4.dp, palette.quiet.copy(alpha = 0.5f), CircleShape)
+                        .border(
+                            1.4.dp,
+                            if (enabled) palette.quiet.copy(alpha = 0.5f) else palette.quiet.copy(alpha = 0.28f),
+                            CircleShape
+                        )
                 )
             }
         }
@@ -1236,20 +1502,36 @@ private fun OptionChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val palette = AirCueThemeDefaults.palette
+    val containerColor = when {
+        !enabled -> palette.pane.copy(alpha = 0.55f)
+        selected -> palette.accentSoft
+        else -> palette.pane
+    }
+    val borderColor = when {
+        !enabled -> palette.rule.copy(alpha = 0.65f)
+        selected -> palette.accent.copy(alpha = 0.65f)
+        else -> palette.rule
+    }
+    val textColor = when {
+        !enabled -> palette.quiet.copy(alpha = 0.6f)
+        selected -> palette.link
+        else -> palette.ink
+    }
     Surface(
         modifier = modifier
             .defaultMinSize(minHeight = 38.dp)
             .clip(RoundedCornerShape(10.dp))
             .semantics { this.selected = selected }
-            .clickable(role = Role.RadioButton, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.RadioButton, onClick = onClick),
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) palette.accentSoft else palette.pane,
+        color = containerColor,
         border = BorderStroke(
             width = 0.85.dp,
-            color = if (selected) palette.accent.copy(alpha = 0.65f) else palette.rule
+            color = borderColor
         )
     ) {
         Box(
@@ -1259,8 +1541,8 @@ private fun OptionChip(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (selected) palette.link else palette.ink,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = textColor,
+                fontWeight = if (selected && enabled) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

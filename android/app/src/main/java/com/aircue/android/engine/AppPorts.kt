@@ -57,7 +57,10 @@ enum class DeviceControlType {
     VOLUME_UP,
     VOLUME_DOWN,
     VOLUME_MUTE,
+    VOLUME_UNMUTE,
     MEDIA_PLAY_PAUSE,
+    MEDIA_PLAY,
+    MEDIA_PAUSE,
     MEDIA_NEXT,
     MEDIA_PREV
 }
@@ -84,6 +87,7 @@ enum class OverlayShape {
     LINE,
     POLYLINE,
     ARROW,
+    CROSS,
     LABEL
 }
 
@@ -97,6 +101,13 @@ data class AnnotationOverlayItem(
 
 interface OverlayController {
     fun showAnnotations(items: List<AnnotationOverlayItem>, geometry: ScreenGeometry)
+    suspend fun showAnnotationsChecked(
+        items: List<AnnotationOverlayItem>,
+        geometry: ScreenGeometry
+    ): Boolean {
+        showAnnotations(items, geometry)
+        return true
+    }
     fun clearAnnotations()
     suspend fun glidePointer(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Long)
     fun pulseClick(x: Int, y: Int)
