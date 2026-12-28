@@ -19,7 +19,7 @@ namespace AirCue.Platform.Windows.Capture;
 /// context menus, and IME candidates are preserved) with automatic DXGI Desktop Duplication fallback.
 /// </summary>
 [SupportedOSPlatform("windows10.0.19041.0")]
-public sealed unsafe partial class WgcScreenCapture : IScreenCapture, IDisposable
+public sealed partial class WgcScreenCapture : IScreenCapture, IDisposable
 {
     private const int SampleLumaWidth = 320;
     private const int SampleLumaHeight = 200;
@@ -476,7 +476,7 @@ public sealed unsafe partial class WgcScreenCapture : IScreenCapture, IDisposabl
         }
     }
 
-    private CapturedBgraBuffer ExtractFrameBuffer(
+    private unsafe CapturedBgraBuffer ExtractFrameBuffer(
         Direct3D11CaptureFrame frame,
         ScreenRect monitorBoundsPx,
         ScreenRect? cropRegionVirtualPx)
@@ -539,7 +539,7 @@ public sealed unsafe partial class WgcScreenCapture : IScreenCapture, IDisposabl
         }
     }
 
-    private static GraphicsCaptureItem? CreateCaptureItemForMonitor(nint hMonitor)
+    private static unsafe GraphicsCaptureItem? CreateCaptureItemForMonitor(nint hMonitor)
     {
         const string className = "Windows.Graphics.Capture.GraphicsCaptureItem";
         nint hstring = 0;
@@ -594,7 +594,7 @@ public sealed unsafe partial class WgcScreenCapture : IScreenCapture, IDisposabl
         }
     }
 
-    private bool EnsureWgcDevice()
+    private unsafe bool EnsureWgcDevice()
     {
         if (_d3dDevice != 0 && _winrtDevice is not null)
         {
@@ -793,7 +793,7 @@ public sealed unsafe partial class WgcScreenCapture : IScreenCapture, IDisposabl
         using var stream = new InMemoryRandomAccessStream();
         var props = new BitmapPropertySet
         {
-            { "ImageQuality", new BitmapTypedValue((float)Math.Clamp(quality, 0.1, 1.0), Windows.Foundation.PropertyType.Single) },
+            { "ImageQuality", new BitmapTypedValue((float)Math.Clamp(quality, 0.1, 1.0), global::Windows.Foundation.PropertyType.Single) },
         };
         var encoder = BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, stream, props).AsTask().GetAwaiter().GetResult();
         encoder.SetSoftwareBitmap(softwareBitmap);
@@ -824,14 +824,14 @@ public sealed unsafe partial class WgcScreenCapture : IScreenCapture, IDisposabl
     }
 
     [LibraryImport("d3d11.dll")]
-    private static partial int CreateDirect3D11DeviceFromDXGIDevice(nint dxgiDevice, nint* graphicsDevice);
+    private static unsafe partial int CreateDirect3D11DeviceFromDXGIDevice(nint dxgiDevice, nint* graphicsDevice);
 
     [LibraryImport("combase.dll")]
-    private static partial int WindowsCreateString(char* sourceString, uint length, nint* hstring);
+    private static unsafe partial int WindowsCreateString(char* sourceString, uint length, nint* hstring);
 
     [LibraryImport("combase.dll")]
     private static partial int WindowsDeleteString(nint hstring);
 
     [LibraryImport("combase.dll")]
-    private static partial int RoGetActivationFactory(nint activatableClassId, Guid* iid, nint* factory);
+    private static unsafe partial int RoGetActivationFactory(nint activatableClassId, Guid* iid, nint* factory);
 }

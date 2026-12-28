@@ -850,9 +850,9 @@ public sealed class WasapiAudioCapture : IAudioCaptureAndGuard, IDisposable
 
             return new WaveFormatInfo(
                 Math.Max(1, sampleRate),
-                Math.Max(1, channels),
-                Math.Max(8, bits),
-                Math.Max(1, blockAlign),
+                Math.Max((int)1, channels),
+                Math.Max((int)8, bits),
+                Math.Max((int)1, blockAlign),
                 isFloat);
         }
     }

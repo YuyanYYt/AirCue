@@ -623,13 +623,15 @@ public sealed unsafe partial class Direct2DOverlayHost : IDisposable
                                 AlphaMode = D2D1AlphaModePremultiplied,
                                 Flags = 0,
                             };
+                            nint swapChain = 0;
                             // IDXGIFactory2::CreateSwapChainForComposition = slot 24
                             if (((delegate* unmanaged[Stdcall]<nint, nint, DXGI_SWAP_CHAIN_DESC1*, nint, nint*, int>)(*(void***)dxgiFactory)[24])(
-                                    dxgiFactory, _d3dDevice, &desc, 0, &_swapChain) < 0)
+                                    dxgiFactory, _d3dDevice, &desc, 0, &swapChain) < 0)
                             {
                                 ReleaseGraphics();
                                 return false;
                             }
+                            _swapChain = swapChain;
                         }
                         finally
                         {
@@ -652,28 +654,36 @@ public sealed unsafe partial class Direct2DOverlayHost : IDisposable
             // Direct2D 1.1 factory -> device -> device context
             Guid d2dIid = IidID2D1Factory1;
             var opts = new D2D1_FACTORY_OPTIONS { DebugLevel = 0 };
-            if (D2D1CreateFactory(D2D1FactoryTypeSingleThreaded, &d2dIid, &opts, &_d2dFactory) < 0 || _d2dFactory == 0)
+            nint d2dFactory = 0;
+            if (D2D1CreateFactory(D2D1FactoryTypeSingleThreaded, &d2dIid, &opts, &d2dFactory) < 0 || d2dFactory == 0)
             {
                 ReleaseGraphics();
                 return false;
             }
+            _d2dFactory = d2dFactory;
 
             // ID2D1Factory1::CreateDevice = slot 17
-            if (((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)(*(void***)_d2dFactory)[17])(_d2dFactory, dxgiDevice, &_d2dDevice) < 0 || _d2dDevice == 0)
+            nint d2dDevice = 0;
+            if (((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)(*(void***)_d2dFactory)[17])(_d2dFactory, dxgiDevice, &d2dDevice) < 0 || d2dDevice == 0)
             {
                 ReleaseGraphics();
                 return false;
             }
+            _d2dDevice = d2dDevice;
 
             // ID2D1Device::CreateDeviceContext = slot 4
-            if (((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)(*(void***)_d2dDevice)[4])(_d2dDevice, D2D1DeviceContextOptionsNone, &_d2dContext) < 0 || _d2dContext == 0)
+            nint d2dContext = 0;
+            if (((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)(*(void***)_d2dDevice)[4])(_d2dDevice, D2D1DeviceContextOptionsNone, &d2dContext) < 0 || d2dContext == 0)
             {
                 ReleaseGraphics();
                 return false;
             }
+            _d2dContext = d2dContext;
 
             Guid dwIid = IidIDWriteFactory;
-            _ = DWriteCreateFactory(DWriteFactoryTypeShared, &dwIid, &_dwriteFactory);
+            nint dwriteFactory = 0;
+            _ = DWriteCreateFactory(DWriteFactoryTypeShared, &dwIid, &dwriteFactory);
+            _dwriteFactory = dwriteFactory;
 
             if (!BindSwapChainTargetBitmap())
             {
@@ -683,24 +693,30 @@ public sealed unsafe partial class Direct2DOverlayHost : IDisposable
 
             // DirectComposition device -> target -> visual bound to swap chain
             Guid dcompIid = IidIDCompositionDevice;
-            if (DCompositionCreateDevice(dxgiDevice, &dcompIid, &_dcompDevice) < 0 || _dcompDevice == 0)
+            nint dcompDevice = 0;
+            if (DCompositionCreateDevice(dxgiDevice, &dcompIid, &dcompDevice) < 0 || dcompDevice == 0)
             {
                 ReleaseGraphics();
                 return false;
             }
+            _dcompDevice = dcompDevice;
 
             // IDCompositionDevice: 6 CreateTargetForHwnd, 7 CreateVisual
-            if (((delegate* unmanaged[Stdcall]<nint, nint, int, nint*, int>)(*(void***)_dcompDevice)[6])(_dcompDevice, _hwnd, 1, &_dcompTarget) < 0 || _dcompTarget == 0)
+            nint dcompTarget = 0;
+            if (((delegate* unmanaged[Stdcall]<nint, nint, int, nint*, int>)(*(void***)_dcompDevice)[6])(_dcompDevice, _hwnd, 1, &dcompTarget) < 0 || dcompTarget == 0)
             {
                 ReleaseGraphics();
                 return false;
             }
+            _dcompTarget = dcompTarget;
 
-            if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)(*(void***)_dcompDevice)[7])(_dcompDevice, &_dcompVisual) < 0 || _dcompVisual == 0)
+            nint dcompVisual = 0;
+            if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)(*(void***)_dcompDevice)[7])(_dcompDevice, &dcompVisual) < 0 || dcompVisual == 0)
             {
                 ReleaseGraphics();
                 return false;
             }
+            _dcompVisual = dcompVisual;
 
             // IDCompositionVisual::SetContent = slot 15, IDCompositionTarget::SetRoot = slot 3
             if (((delegate* unmanaged[Stdcall]<nint, nint, int>)(*(void***)_dcompVisual)[15])(_dcompVisual, _swapChain) < 0
@@ -749,8 +765,10 @@ public sealed unsafe partial class Direct2DOverlayHost : IDisposable
             };
 
             // ID2D1DeviceContext::CreateBitmapFromDxgiSurface = slot 62
+            nint targetBitmap = 0;
             int hr = ((delegate* unmanaged[Stdcall]<nint, nint, D2D1_BITMAP_PROPERTIES1*, nint*, int>)(*(void***)_d2dContext)[62])(
-                _d2dContext, backBuffer, &props, &_targetBitmap);
+                _d2dContext, backBuffer, &props, &targetBitmap);
+            _targetBitmap = targetBitmap;
             return hr >= 0 && _targetBitmap != 0;
         }
         finally

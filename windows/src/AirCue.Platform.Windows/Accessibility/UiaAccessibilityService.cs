@@ -24,7 +24,7 @@ public sealed record UiaValueReadResult(
 /// No live COM/UIA pointer ever crosses method boundaries.
 /// </summary>
 [SupportedOSPlatform("windows10.0.19041.0")]
-public sealed unsafe partial class UiaAccessibilityService : IAccessibilityTree, IDisposable
+public sealed partial class UiaAccessibilityService : IAccessibilityTree, IDisposable
 {
     private const uint CoInitMultithreaded = 0x0;
     private const uint ClsCtxInprocServer = 0x1;
@@ -583,7 +583,7 @@ public sealed unsafe partial class UiaAccessibilityService : IAccessibilityTree,
     /// <summary>
     /// Thread-confined COM UIA wrapper living exclusively inside a single MTA worker thread.
     /// </summary>
-    private sealed class UiaComSession : IDisposable
+    private sealed unsafe class UiaComSession : IDisposable
     {
         private readonly ILogSink _log;
         private nint _automation;
@@ -1615,7 +1615,7 @@ public sealed unsafe partial class UiaAccessibilityService : IAccessibilityTree,
     private static partial void CoUninitialize();
 
     [LibraryImport("ole32.dll")]
-    private static partial int CoCreateInstance(
+    private static unsafe partial int CoCreateInstance(
         Guid* rclsid,
         nint pUnkOuter,
         uint dwClsContext,
@@ -1623,16 +1623,16 @@ public sealed unsafe partial class UiaAccessibilityService : IAccessibilityTree,
         nint* ppv);
 
     [LibraryImport("oleaut32.dll")]
-    private static partial int VariantClear(VARIANT* pvarg);
+    private static unsafe partial int VariantClear(VARIANT* pvarg);
 
     [LibraryImport("oleaut32.dll")]
-    private static partial int SafeArrayGetLBound(nint psa, uint nDim, int* plLbound);
+    private static unsafe partial int SafeArrayGetLBound(nint psa, uint nDim, int* plLbound);
 
     [LibraryImport("oleaut32.dll")]
-    private static partial int SafeArrayGetUBound(nint psa, uint nDim, int* plUbound);
+    private static unsafe partial int SafeArrayGetUBound(nint psa, uint nDim, int* plUbound);
 
     [LibraryImport("oleaut32.dll")]
-    private static partial int SafeArrayAccessData(nint psa, void** ppvData);
+    private static unsafe partial int SafeArrayAccessData(nint psa, void** ppvData);
 
     [LibraryImport("oleaut32.dll")]
     private static partial int SafeArrayUnaccessData(nint psa);
