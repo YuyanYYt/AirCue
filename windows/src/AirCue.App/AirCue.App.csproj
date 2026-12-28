@@ -61,7 +61,7 @@
       Directory.Build.props disables Central Package Management (ManagePackageVersionsCentrally=false).
       Pin explicit versions here and verify/commit packages.lock.json after the first Windows `dotnet restore`.
     -->
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250108002" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250310001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
   </ItemGroup>
 
