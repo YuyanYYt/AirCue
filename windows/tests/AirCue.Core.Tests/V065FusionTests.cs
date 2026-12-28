@@ -1064,7 +1064,7 @@ public sealed class V065FusionTests
             height: 180,
             probeHandler: (_, exactSize, _) =>
             {
-                int idx = ++probeCount1;
+                int idx = Interlocked.Increment(ref probeCount1);
                 clock1.Advance(TimeSpan.FromMilliseconds(16));
                 int w = Math.Max(2, (int)Math.Round(exactSize.Width));
                 int h = Math.Max(2, (int)Math.Round(exactSize.Height));
@@ -1106,7 +1106,7 @@ public sealed class V065FusionTests
             height: 180,
             probeHandler: (_, exactSize, _) =>
             {
-                int idx = ++perStepProbe2;
+                int idx = Interlocked.Increment(ref perStepProbe2);
                 clock2.Advance(TimeSpan.FromMilliseconds(16));
                 if (idx == 2 && session2Ref is not null)
                 {
@@ -1121,7 +1121,7 @@ public sealed class V065FusionTests
             });
         var planner2 = new ScriptedPlanner(req =>
         {
-            perStepProbe2 = 0;
+            Interlocked.Exchange(ref perStepProbe2, 0);
             return new PlannerResponse(
             [
                 new CoreAction { Kind = ActionKind.Follow, X = (ushort)(460 + req.Step * 5), Y = 500, Hold = false, DurationMs = 500 },
@@ -1156,7 +1156,7 @@ public sealed class V065FusionTests
             height: 180,
             probeHandler: (_, exactSize, _) =>
             {
-                int idx = ++perStepProbe3;
+                int idx = Interlocked.Increment(ref perStepProbe3);
                 clock3.Advance(TimeSpan.FromMilliseconds(16));
                 if (idx >= 2)
                 {
@@ -1171,7 +1171,7 @@ public sealed class V065FusionTests
             });
         var planner3 = new ScriptedPlanner(req =>
         {
-            perStepProbe3 = 0;
+            Interlocked.Exchange(ref perStepProbe3, 0);
             return new PlannerResponse(
             [
                 new CoreAction { Kind = ActionKind.Follow, X = (ushort)(460 + req.Step * 5), Y = 500, Hold = false, DurationMs = 500 },

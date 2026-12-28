@@ -236,7 +236,7 @@ internal sealed class FakeNanoClock : INanoClock
         }
     }
 
-    public Task DelayAsync(TimeSpan delay, CancellationToken ct = default)
+    public async Task DelayAsync(TimeSpan delay, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         lock (_lock)
@@ -248,7 +248,10 @@ internal sealed class FakeNanoClock : INanoClock
                 _nowUptimeNs += (long)(delay.TotalMilliseconds * 1_000_000.0);
             }
         }
-        return Task.CompletedTask;
+        if (delay > TimeSpan.Zero)
+        {
+            await Task.Delay(1, ct).ConfigureAwait(false);
+        }
     }
 }
 
