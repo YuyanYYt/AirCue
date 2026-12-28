@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>You speak, it sees your screen and acts.</strong><br/>
-  A native macOS 14+ menu-bar voice &amp; vision desktop agent
+  Real-time voice &amp; vision agent for <strong>macOS 14+</strong> and <strong>Android 11–16</strong>
 </p>
 
 <p align="center">
@@ -15,13 +15,13 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square" alt="macOS Release v0.6.3" />
+    <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.6.3" />
   </a>
   <a href="#android-preview">
-    <img src="https://img.shields.io/badge/Android%20Preview-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
+    <img src="https://img.shields.io/badge/Android-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
   </a>
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
-  <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%2014%2B%20%7C%20Android%2011--16-1D1D1F?style=flat-square" alt="macOS 14+ and Android 11-16" />
+  <img src="https://img.shields.io/badge/Stack-Swift%2FRust%20%7C%20Kotlin%2FCompose-F05138?style=flat-square" alt="Swift/Rust and Kotlin/Compose" />
   <a href="#benchmarks-skydive-arena">
     <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-818.5-34C759?style=flat-square" alt="Skydive-Arena Core 4: 818.5" />
   </a>
@@ -31,11 +31,11 @@
 </p>
 
 <p align="center">
+  <a href="#supported-platforms">Platforms</a> ·
   <a href="#features">Features</a> ·
   <a href="#benchmarks-skydive-arena">Benchmarks</a> ·
-  <a href="#installation">Installation</a> ·
-  <a href="#model-configuration">Configuration</a> ·
-  <a href="#android-preview">Android Preview</a> ·
+  <a href="#macos-installation">macOS Setup</a> ·
+  <a href="#android-preview">Android Setup</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#build-from-source">Build</a> ·
   <a href="#license">License</a>
@@ -43,33 +43,51 @@
 
 ---
 
-**AirCue** is a lightweight, menu-bar-native multimodal desktop agent for macOS built with **Swift 5 / AppKit** and a **Rust safety kernel**. Speak naturally and AirCue observes your live screen, plans actions, and executes clicks, typing, search, scrolling, multi-step workflows, or click-through visual annotations—while staying interruptible at every moment.
+**AirCue** is an open multimodal voice and screen-control agent available on both **macOS** (stable `v0.6.3`) and **Android** (pre-release `android-v0.1.0-preview.2`). Speak naturally and AirCue observes your screen, plans actions, and performs taps/clicks, typing, scrolling, multi-step workflows, or read-only visual annotations—while staying interruptible at any moment.
 
-AirCue provides an open, pluggable model layer supporting WebRTC real-time audio/video models, Realtime WebSocket APIs, streaming ASR, and any OpenAI-compatible vision model. All profiles, credentials, and run logs stay strictly on your Mac.
+Both clients share an open, pluggable model design supporting Realtime audio/WebSocket APIs, streaming ASR, and OpenAI-compatible vision models. All profiles and API keys remain strictly local (`0600` files on macOS, `AES-256-GCM` encryption on Android).
+
+## Supported Platforms
+
+| Platform | Version | Requirements | Stack | Download & Guide |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS Desktop** (Stable) | `v0.6.3` (`Latest`) | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [Download DMG / ZIP](https://github.com/YuyanYYt/AirCue/releases/latest) · [Setup](#macos-installation) |
+| **Android Mobile** (Preview) | `android-v0.1.0-preview.2` (`Pre-release`) | Android 11–16 (HarmonyOS 4.x / EMUI; no NEXT 5.0+) | Kotlin · Jetpack Compose · AccessibilityService | [Direct APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk) · [Setup](#android-preview) |
 
 ---
 
 ## Features
 
-### Real-Time Voice & Interruption Control
+### macOS Desktop (Stable `v0.6.3`)
+
+#### Real-Time Voice & Interruption Control
 - **Full-Duplex Live Interaction**: Supports WebRTC audio/video and Realtime WebSocket streams alongside streaming ASR + HTTP vision pipelines.
 - **Instant Barge-In & Mid-Run Steering**: New speech immediately freezes undispatched actions and releases held inputs; press `⌃⌥ Space` for mid-task text steering or `Esc` for a global kill switch.
 - **Typing-Noise & Screen-Lock Audio Guard**: Suppresses idle mechanical keyboard noise (`1.25 s` holdoff) without cutting off active speech—injecting zeroed silence frames so ASR trailing-silence clocks and WebSocket keepalives stay healthy—and auto-mutes on macOS screen lock.
 
-### Precision Visual Grounding & Adaptive Reflection
+#### Precision Visual Grounding & Adaptive Reflection
 - **14px-Aligned Capture & Dual Coordinate Spaces**: Aligns captures to 14-pixel multiples and supports both `0..1000` normalized coordinates and native `W×H` image pixels to eliminate wide-screen aspect distortion.
 - **Voice-Onset Temporal Keyframe Recall**: Adaptively buffers scene-deduplicated keyframes in pure RAM while listening (~110 ms during visual motion, backing off to 650 ms when idle) and aligns up to 5 relative frames (offsets `-2` to `+2`) to the local zero-RTT acoustic voice-onset timestamp—resolving temporal references like *"the previous one"* or *"that slide"* with zero extra images or tokens on static screens, and purging immediately on screen lock or password-vault focus.
 - **Per-Step Crosshair + Shared-KV On-Demand Reflection**: Stamps a window-bound offscreen crosshair after pointer actions; keeps smooth turns fast with zero extra thinking overhead, while escalating on demand over the same KV prefix when clicks miss or stall.
 - **Keyboard-First & Form Micro-Batching**: Prefers native shortcuts, supports `click → text → TAB → text` form micro-batches while blocking blind multi-click confirmations, and supports 15-second same-window repeat scrolling (*"scroll a bit more"*).
 - **Address-Bar Guard & Target Calibration**: Reads back browser address bars via macOS Accessibility to strip inline autocomplete predictions before submission, paired with local Vision OCR alignment.
 
-### Local Safety Kernel & Screen Guide
+#### Local Safety Kernel & Screen Guide
 - **Sub-Millisecond Rust Policy Engine**: Validates action schemas and enforces two-tier irreversible risk gating (`< 1 ms`) against password managers, destructive shell commands, payments, and deletions—including Unicode variation-selector evasion defense—with tiered confirmation dialogs.
 - **Read-Only Screen Guide & Floating Notes**: Click-through transparent overlay supporting boxes, circles, arcs, arrows, polylines, and labels excluded from subsequent screenshots, plus persistent frosted-glass notes.
+
+### Android Mobile (Preview `android-v0.1.0-preview.2`)
+
+- **Fast Accessibility Execution**: Measured on Redmi K60 Ultra (HyperOS OS3.0): `t4.a11y_tree` `4.8–26 ms` and `t5` dispatch `13.2–25.2 ms`, with honest end-of-list detection to prevent rubber-band scroll loops.
+- **Compact Draggable Floating Pill**: Single-row status dot, one-line reply bubble, and a single button (**Stop** while running / **Hide** when idle without killing the app or unbinding Accessibility).
+- **Persistent Mute & Flexible Model Combos**: Toggle TTS mute, read-only annotations, and floating pill visibility from `控制台`; supports Shared Realtime, Realtime Voice + Separate Vision, and ASR + Vision with `0..1000` or native `W×H` pixel coordinates.
+- **Local Key Encryption & Privacy Guards**: Write-only API keys encrypted locally with `AES-256-GCM`; automatic hard-mute and cache purge on banking, payment, password-manager, lock-screen, and `FLAG_SECURE` screens, plus cross-newline secret detection.
 
 ---
 
 ## Benchmarks (Skydive-Arena)
+
+> **Scope note**: The Skydive-Arena benchmark results below evaluate the **macOS desktop architecture (`v0.6.3`)**. See [Android Preview](#android-preview) for on-device Android details.
 
 ### Benchmark Attribution
 
@@ -146,7 +164,7 @@ Measured on Apple Silicon (macOS 14+):
 
 ---
 
-## Installation
+## macOS Installation
 
 ### Download Release
 
@@ -189,7 +207,7 @@ Open the menu bar icon → **System Permissions** (or **System Settings → Priv
 
 ---
 
-## Model Configuration
+## macOS Model Configuration
 
 Open **AirCue menu bar icon → Model Profiles** to create, duplicate, and hot-switch between saved configurations.
 
@@ -229,6 +247,8 @@ adb install -r AirCue-Android-v0.1.0-preview.2.apk
 
 ## Architecture
 
+### macOS Desktop (`main` branch)
+
 | Layer | Technologies | Responsibilities |
 | :--- | :--- | :--- |
 | **Native UI** | Swift 5 · SwiftUI · AppKit · QuartzCore | Menu-bar accessory app, 60/120fps virtual cursor, click-through overlay & notes |
@@ -238,9 +258,20 @@ adb install -r AirCue-Android-v0.1.0-preview.2.apk
 | **Safety Kernel** | Rust (`Core/src/lib.rs`, `libcptdive_core`) | `< 1 ms` action validation, drawing DSL parsing & two-tier risk gating |
 | **Local Storage** | JSON (`0600`) · SQLite WAL · JSONL | Local profile & key isolation, redacted history & 2 GB rolling logs |
 
+### Android Mobile (`feat/android-aircue` branch)
+
+| Layer | Technologies | Responsibilities |
+| :--- | :--- | :--- |
+| **UI & Overlay** | Kotlin · Jetpack Compose · `OverlayManager` | 4-tab console (`控制台`/`模型方案`/`权限`/`诊断`), click-through annotations & compact pill |
+| **System Control** | `AccessibilityService` · `MediaProjection` | Node tree inspection, taps/swipes/input, per-session capture & a11y screenshot fallback |
+| **Voice & Models** | `EchoAwareTtsManager` · WS / HTTP SSE | Persistent mute, 3 composition modes, 6 built-in presets & dual coordinate spaces |
+| **Safety & Storage** | `ActionValidator` · `TextSecurity` · `AES-256-GCM` | Sensitive-screen hard-mute, cross-newline secret checks & write-only encrypted key slots |
+
 ---
 
 ## Build from Source
+
+### macOS Desktop (`main` branch)
 
 Requires **macOS 14+ (Apple Silicon)**, Xcode Command Line Tools (Swift 5), and Rust `>= 1.85` (or run `python3 Scripts/bootstrap-rust.py`).
 
@@ -260,6 +291,18 @@ python3 Scripts/sign-local.py init
 # Build and verify dist/AirCue.app
 ./build.sh
 codesign --verify --strict --verbose=2 dist/AirCue.app
+```
+
+### Android Mobile (`feat/android-aircue` branch)
+
+Requires **JDK 21**, **Android SDK (`compileSdk=35` / `build-tools 35.0.0`)**, and Gradle 8.9 (or `./gradlew`).
+
+```bash
+git checkout feat/android-aircue
+cd android
+
+# Runs unit tests, compileDebugKotlin, lintDebug, assembleDebug, and APK signature checks
+./verify.sh
 ```
 
 ---

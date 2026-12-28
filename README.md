@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>你开口说话，它看懂屏幕并替你操作</strong><br/>
-  面向 macOS 14+ 的原生菜单栏实时语音与视觉桌面助手
+  面向 <strong>macOS 14+</strong> 与 <strong>Android 11–16</strong> 的实时语音与视觉助手
 </p>
 
 <p align="center">
@@ -15,13 +15,13 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square" alt="macOS Release v0.6.3" />
+    <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.6.3" />
   </a>
   <a href="#安卓版下载与配置">
-    <img src="https://img.shields.io/badge/Android%20Preview-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
+    <img src="https://img.shields.io/badge/Android-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
   </a>
-  <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
-  <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%2014%2B%20%7C%20Android%2011--16-1D1D1F?style=flat-square" alt="macOS 14+ and Android 11-16" />
+  <img src="https://img.shields.io/badge/Stack-Swift%2FRust%20%7C%20Kotlin%2FCompose-F05138?style=flat-square" alt="Swift/Rust and Kotlin/Compose" />
   <a href="#基准测试skydive-arena">
     <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-818.5-34C759?style=flat-square" alt="Skydive-Arena Core 4: 818.5" />
   </a>
@@ -31,11 +31,11 @@
 </p>
 
 <p align="center">
+  <a href="#支持平台与快速下载">支持平台</a> ·
   <a href="#核心特性">核心特性</a> ·
   <a href="#基准测试skydive-arena">基准测试</a> ·
-  <a href="#快速安装">快速安装</a> ·
-  <a href="#模型配置">模型配置</a> ·
-  <a href="#安卓版下载与配置">安卓版下载与配置</a> ·
+  <a href="#macos-快速安装">macOS 安装</a> ·
+  <a href="#安卓版下载与配置">Android 下载与配置</a> ·
   <a href="#架构概览">架构概览</a> ·
   <a href="#源码构建">源码构建</a> ·
   <a href="#开源协议">开源协议</a>
@@ -43,33 +43,51 @@
 
 ---
 
-**AirCue** 是一款轻量级、常驻菜单栏的 macOS 原生多模态桌面助手，基于 **Swift 5 / AppKit** 与 **Rust 安全内核**构建。它通过实时语音与屏幕视觉理解当前工作界面，自主规划并执行点击、输入、搜索、滚屏、多步任务编排或「只标不点」的屏幕标注教学，且在任意时刻支持语音打断与人工接管。
+**AirCue** 是一款开放的多模态实时语音与屏幕操作助手，同时提供 **macOS 原生桌面端**（正式版 `v0.6.3`）与 **Android 移动端**（预览版 `android-v0.1.0-preview.2`）。它通过语音与屏幕视觉理解当前界面，自主规划并执行点击、输入、滑动、多步任务编排或「只标不点」的屏幕标注引导，并支持随时打断与人工接管。
 
-AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音视频模型、Realtime WebSocket、流式语音识别与任意 OpenAI 兼容视觉大模型，所有配置与运行数据均在本地保存。
+两个客户端均采用开放的多模型接入架构，可按需组合 Realtime 音视频 / WebSocket、流式语音识别与任意 OpenAI 兼容视觉模型；所有配置与 API 密钥均仅保存在本机（macOS 本地 `0600` 隔离文件，Android 本地 `AES-256-GCM` 加密保存）。
+
+## 支持平台与快速下载
+
+| 平台 | 当前版本 | 系统要求 | 技术栈 | 下载与教程 |
+| :--- | :--- | :--- | :--- | :--- |
+| **macOS 桌面端**（正式版） | `v0.6.3`（`Latest`） | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [下载 DMG / ZIP](https://github.com/YuyanYYt/AirCue/releases/latest) · [安装与配置](#macos-快速安装) |
+| **Android 移动端**（预览版） | `android-v0.1.0-preview.2`（`Pre-release`） | Android 11–16（兼容 HarmonyOS 4.x / EMUI，不支持 NEXT 5.0+） | Kotlin · Jetpack Compose · 无障碍服务 | [直链下载 APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk) · [下载与配置](#安卓版下载与配置) |
 
 ---
 
 ## 核心特性
 
-### 实时语音与打断控制
+### macOS 桌面端（正式版 `v0.6.3`）
+
+#### 实时语音与打断控制
 - **全双工 Live 交互**：支持 WebRTC 音视频与 Realtime WebSocket 双向通道，也支持流式 ASR 搭配任意视觉模型，边说边看边做。
 - **即时打断与中途纠偏**：检测到新语音立即冻结待执行动作并释放键鼠；按下 `⌃⌥ 空格` 可在任务执行中途输入文字补充要求，全局 `Esc` 随时急停。
 - **防误触音频门控**：内置物理键盘敲击 `1.25 s` 防误触静音门控（仅在空闲时过滤敲击声，不打断已开口语音，同时向识别流注入静音帧保护尾静音切句与长连接保活），系统锁屏时自动静音。
 
-### 高精度视觉执行与反思纠偏
+#### 高精度视觉执行与反思纠偏
 - **14px 对齐采集与双坐标系支持**：桌面截图自动对齐至 14 像素倍数，兼容 `0..1000` 归一化坐标与 `原图像素 W×H` 两种输出体系，消除宽屏缩放带来的纵横比偏移。
 - **开口瞬间时间轴关键帧回溯**：语音聆听期间以自适应轻采样（动态变化画面 ~110 ms / 静默退避至 650 ms）在纯内存去重缓存近期变化场景，结合本地零 RTT 声学起音时间戳自动附带开口前后最多 5 帧历史对照画面（偏移 `-2` 至 `+2`），精准响应「刚才那个 / 上一个 / 下一个」等时序指代；静止页面零额外图片与 Token 开销，锁屏或切换密码管理器时即时清空。
 - **逐拍红十字标定 + 共享 KV 按需反思**：每次指针动作后在离屏画面叠加窗口绑定的红十字落点标记；常规顺畅路径由快脑低延迟直出，仅在连续点偏或停滞时复用同一 KV 前缀按需触发低思考复核，精准破局而不拖慢简单任务。
 - **键盘优先与表单微批**：优先走原生快捷键，并在多栏表单输入场景支持 `click → text → TAB → text` 微批执行，同时禁止无核验的连续盲点提交；支持 15 秒同窗内「再滚一下 / 再翻一页」自然续滚。
 - **地址栏防误跳与落点校准**：通过 macOS Accessibility 严格回读地址栏文本，自动剥离浏览器行内补全后缀后再回车，结合本地 Vision OCR 复核点击目标。
 
-### 本地安全边界与屏幕引导
+#### 本地安全边界与屏幕引导
 - **毫秒级 Rust 安全策略内核**：`< 1 ms` 完成动作 Schema 校验与两层不可逆操作识别，自动拦截密码管理器操作、高危终端命令及支付/删除类风险动作（防字符插入与变体选择符绕过），并提供低/中/高三级确认卡片。
 - **屏幕引导模式（只标不点）与浮动便签**：独立透明标注层支持矩形、圆、弧、箭头、折线与文本标注，鼠标可穿透且不会进入下一帧截屏；内置持久化磨砂玻璃便签浮窗。
+
+### Android 移动端（预览版 `android-v0.1.0-preview.2`）
+
+- **低延迟无障碍操控与边界防死循环**：基于 `AccessibilityService` 实机优化（Redmi K60 Ultra / HyperOS OS3.0 实测 `t4.a11y_tree` `4.8~26ms`、`t5` 定位分发 `13.2~25.2ms`），支持列表底部边界诚实反馈与自动结束，避免空滑循环。
+- **超紧凑悬浮胶囊与不杀进程收起**：单行可拖动布局仅保留状态圆点、单行气泡回复与单颗按钮（执行中显示红色 `终止` 急停，空闲显示 `收起` 隐藏浮窗，不强退应用、不断开无障碍）。
+- **静音开关与灵活模型组合**：`控制台` 提供持久化 `静音`（仅关语音播报，保留气泡回复）、`引导标注（只标不点）` 与 `悬浮控制条` 开关；支持 `Omni / Realtime 共用`、`Realtime 语音 + 独立视觉`、`ASR + 兼容视觉模型` 三种模式及 `0..1000` / `原图像素 W×H` 双坐标系。
+- **本地加密与敏感页保护**：API 密钥仅写入、永不回显，本机 `AES-256-GCM` 加密保存；进入银行、支付、密码管理器、锁屏或 `FLAG_SECURE` 页面自动硬静音、拦截操作并清空画面缓存，支持跨换行密钥泄漏拦截。
 
 ---
 
 ## 基准测试（Skydive-Arena）
+
+> **评测范围说明**：以下 Skydive-Arena 基准测试针对 **macOS 桌面端架构（`v0.6.3`）** 进行；Android 端真机延迟实测见 [安卓版下载与配置](#安卓版下载与配置)。
 
 ### 基准说明与出处
 
@@ -146,7 +164,7 @@ AirCue 采用开放的多模型接入架构，可自由组合 WebRTC 实时音�
 
 ---
 
-## 快速安装
+## macOS 快速安装
 
 ### 方式一：下载官方安装包
 
@@ -185,7 +203,7 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 ---
 
-## 模型配置
+## macOS 模型配置
 
 点击菜单栏 **AirCue 图标 → 模型方案**，点击 **空白导入** 新建方案（或 **复制** 派生方案），填写服务地址、模型 ID 与 API 密钥后点击 **保存并启用**。支持保存多套方案并通过菜单栏一键热切换。
 
@@ -340,6 +358,8 @@ adb shell am start -n com.aircue.android/.MainActivity
 
 ## 架构概览
 
+### macOS 桌面端（`main` 分支）
+
 | 模块 | 实现 | 职责 |
 | :--- | :--- | :--- |
 | **原生交互层** | Swift 5 · SwiftUI · AppKit · QuartzCore | 纯菜单栏常驻、60/120fps 虚拟指针、穿透标注层与浮动便签 |
@@ -349,9 +369,20 @@ adb shell am start -n com.aircue.android/.MainActivity
 | **本地安全内核** | Rust (`Core/src/lib.rs`, `libcptdive_core`) | `< 1 ms` 动作 Schema 校验、绘图 DSL 解析与两层不可逆风险门控 |
 | **本地存储** | JSON (`0600`) · SQLite WAL · JSONL | 配置与密钥本地隔离存放、脱敏任务历史、2 GB 自动轮转诊断日志 |
 
+### Android 移动端（`feat/android-aircue` 分支）
+
+| 模块 | 实现 | 职责 |
+| :--- | :--- | :--- |
+| **原生界面与浮窗** | Kotlin · Jetpack Compose · `OverlayManager` | 四页控制台（`控制台`/`模型方案`/`权限`/`诊断`）、穿透标注与超紧凑悬浮胶囊 |
+| **无障碍与截屏采集** | `AccessibilityService` · `MediaProjection` | 控件树读取、手势点击/滑动/输入执行、按需屏幕共享与低频无障碍截屏兜底 |
+| **语音与多模型层** | `EchoAwareTtsManager` · WS / HTTP SSE | 持久化静音门控、三种模型组合、6 个内置预设与双坐标系转换 |
+| **安全与本地加密** | `ActionValidator` · `TextSecurity` · `AES-256-GCM` | 敏感页硬静音拦截、跨换行密钥检测与仅写入式本机密钥加密槽 |
+
 ---
 
 ## 源码构建
+
+### macOS 桌面端（`main` 分支）
 
 环境要求：**macOS 14+（Apple Silicon）**、Xcode Command Line Tools（Swift 5）、Rust `>= 1.85`（或运行 `python3 Scripts/bootstrap-rust.py` 自动准备）。
 
@@ -371,6 +402,18 @@ python3 Scripts/sign-local.py init
 # 编译、打包并校验 dist/AirCue.app
 ./build.sh
 codesign --verify --strict --verbose=2 dist/AirCue.app
+```
+
+### Android 移动端（`feat/android-aircue` 分支）
+
+环境要求：**JDK 21**、**Android SDK（`compileSdk=35` / `build-tools 35.0.0`）**、Gradle 8.9（或内置 `./gradlew`）。
+
+```bash
+git checkout feat/android-aircue
+cd android
+
+# 自动运行单元测试、Kotlin 编译、lintDebug、assembleDebug 与 APK 签名校验
+./verify.sh
 ```
 
 ---
