@@ -156,15 +156,46 @@ jobs:
             if ($null -ne $inFile) {
               $outFile = Join-Path $inFile.DirectoryName "output.json"
               Write-Host "=== Found input.json: $($inFile.FullName) ==="
-              if (Test-Path $outFile) { Write-Host "=== Existing output.json ==="; Get-Content $outFile }
+              $rawIn = Get-Content $inFile.FullName -Raw | ConvertFrom-Json
+              Write-Host "OutputType=$($rawIn.OutputType) IsPass1=$($rawIn.IsPass1) ProjectName=$($rawIn.ProjectName) RootNamespace=$($rawIn.RootNamespace)"
+              Write-Host "Language=$($rawIn.Language) TargetPlatformMinVersion=$($rawIn.TargetPlatformMinVersion)"
+              Write-Host "XamlPages=$((@($rawIn.XamlPages) | ForEach-Object { $_.ItemSpec }) -join ', ')"
+              Write-Host "XamlApplications=$((@($rawIn.XamlApplications) | ForEach-Object { $_.ItemSpec }) -join ', ')"
               if ($null -ne $xc) {
-                Write-Host "=== Re-running $($xc.FullName) ==="
-                & $xc.FullName $inFile.FullName $outFile
-                Write-Host "=== XamlCompiler exit: $LASTEXITCODE ==="
-                if (Test-Path $outFile) { Write-Host "=== output.json ==="; Get-Content $outFile }
+                $tempIn = Join-Path $inFile.DirectoryName "diag_in.json"
+                $tempOut = Join-Path $inFile.DirectoryName "diag_out.json"
+                # 1. Test empty XamlPages (App.xaml only)
+                $copy = Get-Content $inFile.FullName -Raw | ConvertFrom-Json
+                $copy.XamlPages = @()
+                $copy | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $tempIn
+                Remove-Item $tempOut -ErrorAction SilentlyContinue
+                $res = & $xc.FullName $tempIn $tempOut 2>&1
+                Write-Host "[DIAG AppOnly] exit=$LASTEXITCODE out=$(Test-Path $tempOut) msg=$($res -join ' | ')"
+                if (Test-Path $tempOut) { Write-Host (Get-Content $tempOut -Raw) }
+                # 2. Bisect each XamlPage individually
+                foreach ($page in @($rawIn.XamlPages)) {
+                  $copy = Get-Content $inFile.FullName -Raw | ConvertFrom-Json
+                  $copy.XamlPages = @($page)
+                  $copy | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $tempIn
+                  Remove-Item $tempOut -ErrorAction SilentlyContinue
+                  $res = & $xc.FullName $tempIn $tempOut 2>&1
+                  Write-Host "[DIAG $($page.ItemSpec)] exit=$LASTEXITCODE out=$(Test-Path $tempOut) msg=$($res -join ' | ')"
+                  if (Test-Path $tempOut) {
+                    $o = Get-Content $tempOut -Raw
+                    if ($o -match 'Message|Error|LogEntries') { Write-Host $o }
+                  }
+                }
+                # 3. Also test without XamlApplications (blank app)
+                $copy = Get-Content $inFile.FullName -Raw | ConvertFrom-Json
+                $copy.XamlApplications = @()
+                $copy.XamlPages = @()
+                $copy | ConvertTo-Json -Depth 20 | Set-Content -Encoding utf8 $tempIn
+                Remove-Item $tempOut -ErrorAction SilentlyContinue
+                $res = & $xc.FullName $tempIn $tempOut 2>&1
+                Write-Host "[DIAG Empty] exit=$LASTEXITCODE out=$(Test-Path $tempOut) msg=$($res -join ' | ')"
               }
-              Write-Host "=== input.json XamlPages ==="
-              (Get-Content $inFile.FullName | ConvertFrom-Json).XamlPages | ForEach-Object { Write-Host $_.ItemSpec }
+              Write-Host "=== Trying in-proc UseXamlCompilerExecutable=false ==="
+              dotnet build windows/src/AirCue.App/AirCue.App.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -p:WindowsPackageType=None -p:UseXamlCompilerExecutable=false --no-restore -v:minimal 2>&1 | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
             } else {
               Write-Host "=== No input.json found under windows/src/AirCue.App/obj ==="
             }
