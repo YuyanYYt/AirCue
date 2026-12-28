@@ -1673,7 +1673,7 @@ public sealed class SpeechCommands
             }
         }
         var parsed = AppTargetExtensions.ParseLaunchText(raw);
-        return parsed.Explicit && parsed.Rest.Length == 0;
+        return parsed.Explicit && parsed.Remainder.Length == 0;
     }
 
     /// <summary>True when <paramref name="s"/> is an unfinished spoken clause.</summary>
@@ -2130,7 +2130,7 @@ public sealed class SpeechCommands
         }
 
         var parsed = AppTargetExtensions.ParseLaunchText(s);
-        return parsed.Explicit && parsed.Rest.Length == 0;
+        return parsed.Explicit && parsed.Remainder.Length == 0;
     }
 
     private string JoinClauses(string left, string right)
@@ -2157,7 +2157,7 @@ public sealed class SpeechCommands
         return left + glue + cleanRight;
     }
 
-    private static (string First, string Rest)? SplitLaunch(string s, AppTarget app)
+    private static (string First, string Remainder)? SplitLaunch(string s, AppTarget app)
     {
         if (!AppTargetExtensions.ParseLaunchText(s).Explicit)
         {

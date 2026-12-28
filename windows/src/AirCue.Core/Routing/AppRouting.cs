@@ -152,7 +152,7 @@ public static class AppTargetExtensions
     /// <summary>
     /// Extracts an explicit app-launch prefix flag and remainder text (mirroring <c>AppTarget.launchText(_:)</c>).
     /// </summary>
-    public static (bool Explicit, string Rest) ParseLaunchText(string? raw)
+    public static (bool Explicit, string Remainder) ParseLaunchText(string? raw)
     {
         string text = TextRedaction.Trimmed(raw);
         if (text.Length == 0)

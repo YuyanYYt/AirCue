@@ -409,7 +409,7 @@ public static class ClickRequest
         {
             return false;
         }
-        string text = AppTargetExtensions.ParseLaunchText(goal).Rest;
+        string text = AppTargetExtensions.ParseLaunchText(goal).Remainder;
         if (new[] { "窗口", "标签页", "选项卡", "最小化", "最大化", "关闭", "全屏", "退出", "输入", "发送" }
             .Any(t => text.Contains(t, StringComparison.Ordinal))
             || text.EndsWith("多集", StringComparison.Ordinal)
@@ -447,7 +447,7 @@ public static class ClickRequest
         {
             return false;
         }
-        string text = AppTargetExtensions.ParseLaunchText(goal).Rest.ToLowerInvariant();
+        string text = AppTargetExtensions.ParseLaunchText(goal).Remainder.ToLowerInvariant();
         return ordinal || !IsExplicitWindowButtonCommand(text);
     }
 
@@ -1039,7 +1039,7 @@ public sealed record SearchSequence(SearchCommand Command, string? FollowUp)
             var words = AppTargetExtensions.ParseLaunchText(follow);
             bool play = PlaybackIntent.IsFirst(follow)
                 || ParseEpisodeLabel(follow) is not null
-                || (!words.Explicit && words.Rest is "播放" or "播放它" or "播放这个");
+                || (!words.Explicit && words.Remainder is "播放" or "播放它" or "播放这个");
             if (SearchSyntax.Balanced(prefix) && SearchSyntax.Balanced(tail)
                 && (ClickRequest.IsSingle(tail) || play))
             {
