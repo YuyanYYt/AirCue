@@ -156,6 +156,7 @@ fun AirCueApp(
                     onSubmitInstruction = controller::onSubmitTextInstruction,
                     onSetGuideMode = controller::onSetGuideMode,
                     onSetOverlayEnabled = controller::onSetOverlayEnabled,
+                    onSetMuted = controller::onSetMuted,
                     onClearAnnotations = controller::onClearAnnotations,
                     onSwitchProfile = controller::onSwitchProfile,
                     onOpenModels = { selectedTab = AirCueTab.MODELS },

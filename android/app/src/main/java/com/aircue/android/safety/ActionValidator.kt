@@ -52,7 +52,7 @@ object ActionValidator {
         "x", "y", "w", "h", "shape", "label", "color",
         "id", "element_id", "count", "button",
         "from", "to", "points", "smooth", "hold_end_ms",
-        "point", "coordinate", "coordinates", "position", "location",
+        "point", "coordinate", "coordinates", "position", "location", "bbox",
         "duration_ms", "ms",
         "cmd", "command", "timeout_sec", "timeout", "timeout_s", "timeout_ms", "cwd",
         "dx", "dy", "relative", "speed",
@@ -93,6 +93,7 @@ object ActionValidator {
 
     private val FORBIDDEN_APP_CHARS = charArrayOf('/', ':', '\\', ';', '|', '\u0000')
     private val URI_SCHEME_PREFIX = Regex("(?i)^[a-z][a-z0-9+.-]*://")
+    private val PACKED_XY_PATTERN = Regex("""^\s*(\d+(?:\.\d+)?)(?:\s*[,;]\s*|\s+)(\d+(?:\.\d+)?)\s*$""")
 
     fun validateJson(raw: String): ValidationResult {
         val parsed = when (val res = StrictJson.parse(raw, repairCommas = true)) {
@@ -108,7 +109,11 @@ object ActionValidator {
      * Runs strict/unambiguous-compat parsing (rejecting untrusted security fields, duplicate keys, lone surrogates),
      * invokes [normalizer] once to convert pixel coordinates to `0..1000`, and finally enforces [validate].
      */
-    fun validateModelJson(raw: String, normalizer: (Action) -> Action?): ValidationResult {
+    fun validateModelJson(
+        raw: String,
+        normalizer: (Action) -> Action?,
+        allowMultilineText: Boolean = false,
+    ): ValidationResult {
         val parsed = when (val res = StrictJson.parse(raw, repairCommas = true)) {
             is StrictJsonResult.Success -> res
             is StrictJsonResult.Failure -> return ValidationResult.Invalid(ERR_FORMAT)
@@ -121,8 +126,28 @@ object ActionValidator {
             val compat = parseCompatible(obj) ?: return ValidationResult.Invalid(ERR_FORMAT)
             compat to true
         }
-        val normalized = normalizer(rawAction) ?: return ValidationResult.Invalid(ERR_PARAMS)
-        return validate(normalized).let { res ->
+        val normalizedRaw = normalizer(rawAction) ?: return ValidationResult.Invalid(ERR_PARAMS)
+        // Preserve explicit `scroll` semantics after pixel->unit normalization so Settings safety
+        // guards and FastBurstCycleDetector treat `scroll(from,to)` identically to `scroll(x,y,dx,dy)`.
+        val rawKind = (obj["kind"] ?: obj["action"] ?: obj["type"])?.asStringOrNull()?.trim()?.lowercase(Locale.ROOT)
+        val normalized = if (rawKind == "scroll" && normalizedRaw is Action.Drag) {
+            val dx = (normalizedRaw.to.x - normalizedRaw.from.x).coerceIn(-1000, 1000)
+            val dy = (normalizedRaw.to.y - normalizedRaw.from.y).coerceIn(-1000, 1000)
+            if (dx == 0 && dy == 0) return ValidationResult.Invalid(ERR_PARAMS)
+            Action.Scroll(x = normalizedRaw.from.x, y = normalizedRaw.from.y, dx = dx, dy = dy)
+        } else {
+            normalizedRaw
+        }
+        // Check secrets BEFORE and AFTER single-line line-break normalization so split or glued tokens cannot bypass.
+        val prepared = if (!allowMultilineText && normalized is Action.Text) {
+            if (TextSecurity.containsSecretAcrossLineBreaks(normalized.text)) {
+                return ValidationResult.Invalid(ERR_PARAMS)
+            }
+            normalized.copy(text = TextSecurity.stripLineBreaksForSingleLine(normalized.text))
+        } else {
+            normalized
+        }
+        return validate(prepared, allowMultilineText = allowMultilineText).let { res ->
             when (res) {
                 is ValidationResult.Valid -> ValidationResult.Valid(res.action, repaired)
                 is ValidationResult.Invalid -> res
@@ -147,7 +172,7 @@ object ActionValidator {
     }
 
     /** Normalizes and validates an already-parsed [Action] (used by both JSON and DSL paths). */
-    fun validate(rawAction: Action): ValidationResult {
+    fun validate(rawAction: Action, allowMultilineText: Boolean = false): ValidationResult {
         val normalized: Action = when (rawAction) {
             is Action.Click -> {
                 val btn = rawAction.button.trim().lowercase(Locale.ROOT)
@@ -234,7 +259,12 @@ object ActionValidator {
             }
             is Action.GlobalAction -> rawAction
             is Action.Text -> {
-                if (!TextSecurity.clean(rawAction.text, 4096) || TextSecurity.containsSecret(rawAction.text)) {
+                val textOk = if (allowMultilineText) {
+                    TextSecurity.cleanMultiline(rawAction.text, 4096)
+                } else {
+                    TextSecurity.clean(rawAction.text, 4096)
+                }
+                if (!textOk || TextSecurity.containsSecret(rawAction.text)) {
                     return ValidationResult.Invalid(ERR_PARAMS)
                 }
                 rawAction
@@ -272,28 +302,30 @@ object ActionValidator {
                 rawAction
             }
             is Action.Done -> {
-                val ev = rawAction.evidence?.let { if (it.isBlank()) "" else it }
-                val rem = rawAction.remaining?.let { if (it.isBlank()) "" else it }
+                val summary = TextSecurity.foldLineBreaksToSpace(rawAction.summary)
+                val ev = rawAction.evidence?.let { folded -> if (folded.isBlank()) "" else TextSecurity.foldLineBreaksToSpace(folded) }
+                val rem = rawAction.remaining?.let { folded -> if (folded.isBlank()) "" else TextSecurity.foldLineBreaksToSpace(folded) }
                 val isAmbient = rawAction.completion == "ambient_ignored"
                 val summaryOk = if (isAmbient) {
-                    rawAction.summary.isBlank() ||
-                        (TextSecurity.clean(rawAction.summary, 500) && !TextSecurity.containsSecret(rawAction.summary))
+                    summary.isBlank() ||
+                        (TextSecurity.clean(summary, 500) && !TextSecurity.containsSecret(summary))
                 } else {
-                    TextSecurity.clean(rawAction.summary, 4096) && !TextSecurity.containsSecret(rawAction.summary)
+                    TextSecurity.clean(summary, 4096) && !TextSecurity.containsSecret(summary)
                 }
                 val compOk = rawAction.completion == null || rawAction.completion in ALLOWED_COMPLETIONS
                 val evOk = ev == null || ev.isEmpty() || (TextSecurity.clean(ev, 600) && !TextSecurity.containsSecret(ev))
                 val remOk = rem == null || rem.isEmpty() || (TextSecurity.clean(rem, 600) && !TextSecurity.containsSecret(rem))
                 if (!summaryOk || !compOk || !evOk || !remOk) return ValidationResult.Invalid(ERR_PARAMS)
-                rawAction.copy(evidence = ev, remaining = rem)
+                rawAction.copy(summary = summary, evidence = ev, remaining = rem)
             }
             is Action.Ask -> {
-                if (!TextSecurity.clean(rawAction.question, 500) ||
-                    TextSecurity.containsSecret(rawAction.question)
+                val question = TextSecurity.foldLineBreaksToSpace(rawAction.question)
+                if (!TextSecurity.clean(question, 500) ||
+                    TextSecurity.containsSecret(question)
                 ) {
                     return ValidationResult.Invalid(ERR_PARAMS)
                 }
-                rawAction
+                rawAction.copy(question = question)
             }
             is Action.Annotate -> {
                 val shape = rawAction.shape.trim().lowercase(Locale.ROOT)
@@ -566,10 +598,10 @@ object ActionValidator {
         is JsonValue.NumInt -> if (v.value in Int.MIN_VALUE..Int.MAX_VALUE) v.value.toInt() else null
         is JsonValue.NumDouble -> {
             val d = v.value
-            if (!d.isFinite() || d % 1.0 != 0.0 || kotlin.math.abs(d) > Int.MAX_VALUE.toDouble()) null
-            else d.toInt()
+            if (!d.isFinite() || kotlin.math.abs(d) > Int.MAX_VALUE.toDouble()) null
+            else kotlin.math.round(d).toInt()
         }
-        is JsonValue.Str -> v.value.trim().toIntOrNull()
+        is JsonValue.Str -> v.value.trim().toDoubleOrNull()?.takeIf { it.isFinite() && kotlin.math.abs(it) <= Int.MAX_VALUE.toDouble() }?.let { kotlin.math.round(it).toInt() }
         else -> null
     }
 
@@ -592,13 +624,22 @@ object ActionValidator {
                 ActionPoint(x, y)
             }
         }
-        is JsonValue.Arr -> {
-            if (v.items.size != 2) null
-            else {
+        is JsonValue.Arr -> when (v.items.size) {
+            2 -> {
                 val x = parseCompatInt(v.items[0]) ?: return null
                 val y = parseCompatInt(v.items[1]) ?: return null
                 ActionPoint(x, y)
             }
+            4 -> {
+                // Treat 4-element bbox [x1, y1, x2, y2] as its center point (Long arithmetic prevents Int overflow).
+                val x1 = parseCompatInt(v.items[0]) ?: return null
+                val y1 = parseCompatInt(v.items[1]) ?: return null
+                val x2 = parseCompatInt(v.items[2]) ?: return null
+                val y2 = parseCompatInt(v.items[3]) ?: return null
+                if (x2 < x1 || y2 < y1) null
+                else ActionPoint(((x1.toLong() + x2.toLong()) / 2L).toInt(), ((y1.toLong() + y2.toLong()) / 2L).toInt())
+            }
+            else -> null
         }
         else -> null
     }
@@ -697,9 +738,33 @@ object ActionValidator {
         if (impliedButton != null) out["button"] = JsonValue.Str(impliedButton)
         if (impliedCount != null) out["count"] = JsonValue.NumInt(impliedCount.toLong())
 
+        // Unpack dual coordinates occasionally packed into string "x" (e.g. doubao-seed: {"x":"842 935"})
+        // strictly for point-based kinds when "y" is omitted, then run normal bounds/safety checks.
+        val rawXField = nonNull(obj["x"])
+        val rawYField = nonNull(obj["y"])
+        var packedXVal: JsonValue? = null
+        var packedYVal: JsonValue? = null
+        if (kind in setOf("click", "long_press", "move", "mouse_down", "mouse_up", "confirm", "inspect", "scroll") &&
+            rawYField == null &&
+            rawXField is JsonValue.Str &&
+            rawXField.value.length <= 64
+        ) {
+            val m = PACKED_XY_PATTERN.matchEntire(rawXField.value)
+            if (m != null) {
+                val px = m.groupValues[1].toDoubleOrNull()
+                val py = m.groupValues[2].toDoubleOrNull()
+                if (px != null && py != null && px.isFinite() && py.isFinite() &&
+                    px <= Int.MAX_VALUE.toDouble() && py <= Int.MAX_VALUE.toDouble()
+                ) {
+                    packedXVal = JsonValue.NumInt(kotlin.math.round(px).toLong())
+                    packedYVal = JsonValue.NumInt(kotlin.math.round(py).toLong())
+                }
+            }
+        }
+
         val intPairs = listOf(
-            "x" to nonNull(obj["x"]),
-            "y" to nonNull(obj["y"]),
+            "x" to (packedXVal ?: rawXField),
+            "y" to (packedYVal ?: rawYField),
             "w" to nonNull(obj["w"]),
             "h" to nonNull(obj["h"]),
             "id" to idVal,
@@ -755,13 +820,14 @@ object ActionValidator {
             out["keys"] = arr
         }
 
-        // Handle point aliases (`from`, `to`, `point`, `coordinate`, `coordinates`, `position`, `location`).
+        // Handle point aliases (`from`, `to`, `point`, `coordinate`, `coordinates`, `position`, `location`, `bbox`).
         val pointAlias = listOfNotNull(
             nonNull(obj["point"]),
             nonNull(obj["coordinate"]),
             nonNull(obj["coordinates"]),
             nonNull(obj["position"]),
             nonNull(obj["location"]),
+            nonNull(obj["bbox"]),
         )
         if (pointAlias.size > 1) return null
         val singlePoint = pointAlias.firstOrNull()
@@ -928,6 +994,14 @@ object ActionValidator {
             }
             if (out.containsKey(targetKey)) return null
             out[targetKey] = JsonValue.Str(s)
+        }
+
+        if (kind == "click" && out.containsKey("id") && out.containsKey("x") && out.containsKey("y")) {
+            // Flat operate schema exposes both `id` and `x/y`; prefer explicit visual coords for `click`.
+            out.remove("id")
+        } else if (kind == "click_element" && out.containsKey("id")) {
+            out.remove("x")
+            out.remove("y")
         }
 
         return parseStrict(JsonValue.Obj(out))

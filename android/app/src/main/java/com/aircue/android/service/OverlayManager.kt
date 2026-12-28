@@ -32,9 +32,10 @@ import com.aircue.android.engine.SteeringPillState
 import com.aircue.android.safety.CoordinateMapper
 import com.aircue.android.safety.ScreenGeometry
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -71,13 +72,14 @@ class OverlayManager(
 
     private var annotationWindowManager: WindowManager? = null
     private var annotationView: AnnotationCanvasView? = null
-    private var annotationAttached = false
+    @Volatile private var annotationAttached = false
 
     private var pillWindowManager: WindowManager? = null
     private var pillParams: WindowManager.LayoutParams? = null
     private var pillRoot: LinearLayout? = null
-    private var pillAttached = false
+    @Volatile private var pillAttached = false
     private var pillUsingFallback = false
+    private var touchThroughRefCount = 0
 
     // Pill child references
     private var pillStatusDot: View? = null
@@ -90,14 +92,19 @@ class OverlayManager(
     private var pillConfirmTitle: TextView? = null
     private var pillAllowBtn: Button? = null
     private var pillDenyBtn: Button? = null
-    private var activeConfirmId: String? = null
-    private var lastRenderedPill: SteeringPillState = SteeringPillState()
+    private var pillMuteBtn: Button? = null
+    @Volatile private var activeConfirmId: String? = null
+    @Volatile private var lastRenderedPill: SteeringPillState = SteeringPillState()
 
     val isUsingFallbackOverlay: Boolean
         get() = pillUsingFallback
 
     val activeAnnotationCount: Int
         get() = annotationView?.annotationCount ?: 0
+
+    fun hasVisibleOverlayContent(): Boolean =
+        (annotationAttached && (annotationView?.hasDrawableContent() == true)) ||
+            (pillAttached && pillRoot?.visibility == View.VISIBLE)
 
     fun showAnnotations(items: List<OverlayAnnotationItem>, geometry: ScreenGeometry) {
         runOnMain {
@@ -140,14 +147,17 @@ class OverlayManager(
     }
 
     fun updateSteeringPill(state: SteeringPillState) {
+        // Always render the latest published snapshot inside runOnMain so an older background
+        // mainHandler.post can never overwrite a newer synchronous main-thread update (e.g. EMERGENCY_STOP).
         lastRenderedPill = state
         runOnMain {
-            if (!state.visible) {
+            val latest = lastRenderedPill
+            if (!latest.visible) {
                 detachPill()
                 return@runOnMain
             }
             val root = ensurePillLayer() ?: return@runOnMain
-            bindPillState(root, state)
+            bindPillState(root, latest)
         }
     }
 
@@ -203,20 +213,20 @@ class OverlayManager(
                 isLeader = false
             }
         }
-        if (isLeader) {
-            runOnMain {
-                if (hideAnnotations) annotationView?.visibility = View.INVISIBLE
-                if (hidePillPixels) pillRoot?.alpha = 0f
-            }
-            try {
-                awaitTwoFrames()
-            } finally {
-                gateToAwait.complete(Unit)
-            }
-        } else {
-            gateToAwait.await()
-        }
         return try {
+            if (isLeader) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (hideAnnotations) annotationView?.visibility = View.INVISIBLE
+                    if (hidePillPixels) pillRoot?.alpha = 0f
+                }
+                try {
+                    awaitTwoFrames()
+                } finally {
+                    gateToAwait.complete(Unit)
+                }
+            } else {
+                gateToAwait.await()
+            }
             block()
         } finally {
             val shouldRestore = synchronized(hideLock) {
@@ -233,6 +243,49 @@ class OverlayManager(
                 runOnMain {
                     annotationView?.visibility = View.VISIBLE
                     pillRoot?.alpha = 1f
+                }
+            }
+        }
+    }
+
+    /**
+     * Temporarily sets `FLAG_NOT_TOUCHABLE` on the floating `SteeringPill` during gesture
+     * injection while keeping `View.VISIBLE` and `alpha=1f` (preserving Android 15 FGS exemption),
+     * preventing taps near the pill from being swallowed or accidentally hitting Emergency Stop.
+     */
+    suspend fun <T> withPillTouchThrough(block: suspend () -> T): T {
+        val acquiredRoot = withContext(Dispatchers.Main.immediate) {
+            val wm = pillWindowManager ?: return@withContext null
+            val root = pillRoot ?: return@withContext null
+            val params = pillParams ?: return@withContext null
+            if (!pillAttached || activeConfirmId != null) return@withContext null
+            touchThroughRefCount += 1
+            if (touchThroughRefCount == 1 &&
+                (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+            ) {
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                runCatching { wm.updateViewLayout(root, params) }
+            }
+            root
+        }
+        if (acquiredRoot == null) return block()
+        return try {
+            awaitTwoFrames()
+            block()
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                if (pillRoot === acquiredRoot) {
+                    touchThroughRefCount = (touchThroughRefCount - 1).coerceAtLeast(0)
+                    if (touchThroughRefCount == 0 && pillAttached) {
+                        val wm = pillWindowManager
+                        val params = pillParams
+                        if (wm != null && params != null &&
+                            (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+                        ) {
+                            params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                            runCatching { wm.updateViewLayout(acquiredRoot, params) }
+                        }
+                    }
                 }
             }
         }
@@ -308,8 +361,54 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(context, 44)
+            // Avoid covering top-center app search bars / navigation headers.
+            gravity = Gravity.TOP or Gravity.END
+            x = dp(context, 10)
+            y = dp(context, 112)
+        }
+        // Allow user to drag the pill vertically/horizontally out of the way.
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+        root.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startX = params.x
+                    startY = params.y
+                    dragging = false
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = (downRawX - ev.rawX).toInt()
+                    val dy = (ev.rawY - downRawY).toInt()
+                    if (!dragging && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val bounds = runCatching { wm.maximumWindowMetrics.bounds }.getOrNull()
+                        val screenW = bounds?.width() ?: context.resources.displayMetrics.widthPixels
+                        val screenH = bounds?.height() ?: context.resources.displayMetrics.heightPixels
+                        val minY = dp(context, 24)
+                        val maxX = (screenW - v.width).coerceAtLeast(0)
+                        val maxY = (screenH - v.height).coerceAtLeast(minY)
+                        params.x = (startX + dx).coerceIn(0, maxX)
+                        params.y = (startY + dy).coerceIn(minY, maxY)
+                        runCatching { wm.updateViewLayout(v, params) }
+                        true
+                    } else false
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    val wasDrag = dragging
+                    dragging = false
+                    wasDrag
+                }
+                else -> false
+            }
         }
         return try {
             wm.addView(root, params)
@@ -336,6 +435,7 @@ class OverlayManager(
         pillRoot = null
         pillWindowManager = null
         pillParams = null
+        touchThroughRefCount = 0
         pillStatusDot = null
         pillTitleView = null
         pillSubView = null
@@ -346,13 +446,14 @@ class OverlayManager(
         pillConfirmTitle = null
         pillAllowBtn = null
         pillDenyBtn = null
+        pillMuteBtn = null
         activeConfirmId = null
     }
 
     private fun buildPillView(context: Context): LinearLayout {
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
+            setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8))
             background = GradientDrawable().apply {
                 setColor(Color.argb(232, 24, 24, 28))
                 cornerRadius = dp(context, 22).toFloat()
@@ -379,8 +480,9 @@ class OverlayManager(
         val textCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(context, 10)
+                marginEnd = dp(context, 6)
             }
+            minimumWidth = dp(context, 64)
         }
         val title = TextView(context).apply {
             setTextColor(Color.WHITE)
@@ -409,13 +511,45 @@ class OverlayManager(
         textCol.addView(sub)
         textCol.addView(badge)
 
-        val steerBtn = Button(context).apply {
-            text = "插话"
+        val muteBtn = Button(context).apply {
+            text = "静音"
+            isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.WHITE)
-            minimumHeight = dp(context, 34)
-            minimumWidth = dp(context, 48)
-            setPadding(dp(context, 8), 0, dp(context, 8), 0)
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 42)
+            setPadding(dp(context, 9), 0, dp(context, 9), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(context, 32),
+            ).apply { marginEnd = dp(context, 5) }
+            background = GradientDrawable().apply {
+                setColor(Color.argb(75, 255, 255, 255))
+                cornerRadius = dp(context, 14).toFloat()
+            }
+            contentDescription = "静音切换"
+            setOnClickListener {
+                ServiceRuntimeBridge.onToggleMuteRequested?.invoke()
+            }
+        }
+        pillMuteBtn = muteBtn
+
+        val steerBtn = Button(context).apply {
+            text = "插话"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.WHITE)
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 42)
+            setPadding(dp(context, 9), 0, dp(context, 9), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(context, 32),
+            )
             background = GradientDrawable().apply {
                 setColor(Color.argb(90, 255, 255, 255))
                 cornerRadius = dp(context, 14).toFloat()
@@ -427,15 +561,18 @@ class OverlayManager(
 
         val stopBtn = Button(context).apply {
             text = "急停"
+            isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.WHITE)
-            minimumHeight = dp(context, 34)
-            minimumWidth = dp(context, 48)
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 42)
             setPadding(dp(context, 10), 0, dp(context, 10), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { marginStart = dp(context, 6) }
+                dp(context, 32),
+            ).apply { marginStart = dp(context, 5) }
             background = GradientDrawable().apply {
                 setColor(Color.rgb(255, 59, 48))
                 cornerRadius = dp(context, 14).toFloat()
@@ -445,10 +582,36 @@ class OverlayManager(
             }
         }
 
+        val closeBtn = Button(context).apply {
+            text = "×"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.argb(230, 255, 255, 255))
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 30)
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                dp(context, 30),
+                dp(context, 32),
+            ).apply { marginStart = dp(context, 5) }
+            background = GradientDrawable().apply {
+                setColor(Color.argb(65, 255, 255, 255))
+                cornerRadius = dp(context, 16).toFloat()
+            }
+            contentDescription = "隐藏悬浮窗"
+            setOnClickListener {
+                ServiceRuntimeBridge.onOverlayCloseRequested?.invoke()
+            }
+        }
+
         topRow.addView(dot)
         topRow.addView(textCol)
+        topRow.addView(muteBtn)
         topRow.addView(steerBtn)
         topRow.addView(stopBtn)
+        topRow.addView(closeBtn)
         container.addView(topRow)
 
         // Inline steering text input row (focusable flag toggled dynamically)
@@ -482,16 +645,21 @@ class OverlayManager(
         }
         val sendBtn = Button(context).apply {
             text = "发送"
+            isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.WHITE)
-            minimumHeight = dp(context, 34)
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 46)
+            setPadding(dp(context, 10), 0, dp(context, 10), 0)
             background = GradientDrawable().apply {
                 setColor(Color.rgb(10, 132, 255))
                 cornerRadius = dp(context, 14).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(context, 32),
             ).apply { marginStart = dp(context, 6) }
             setOnClickListener {
                 val txt = edit.text?.toString()?.trim().orEmpty()
@@ -524,16 +692,21 @@ class OverlayManager(
         }
         val allowBtn = Button(context).apply {
             text = "允许"
+            isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.WHITE)
-            minimumHeight = dp(context, 34)
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 46)
+            setPadding(dp(context, 10), 0, dp(context, 10), 0)
             background = GradientDrawable().apply {
                 setColor(Color.rgb(52, 199, 89))
                 cornerRadius = dp(context, 12).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(context, 32),
             ).apply { marginStart = dp(context, 6) }
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
@@ -542,16 +715,21 @@ class OverlayManager(
         }
         val denyBtn = Button(context).apply {
             text = "取消"
+            isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.WHITE)
-            minimumHeight = dp(context, 34)
+            minWidth = 0
+            minHeight = 0
+            minimumHeight = dp(context, 32)
+            minimumWidth = dp(context, 46)
+            setPadding(dp(context, 10), 0, dp(context, 10), 0)
             background = GradientDrawable().apply {
                 setColor(Color.argb(110, 255, 255, 255))
                 cornerRadius = dp(context, 12).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(context, 32),
             ).apply { marginStart = dp(context, 6) }
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
@@ -614,6 +792,14 @@ class OverlayManager(
             val isHardBlock = confirm.isHardBlock ||
                 confirm.actionKind.uppercase() in setOf("BLOCK", "SHELL", "HARD_BLOCK")
             activeConfirmId = confirm.cardId
+            val wm = pillWindowManager
+            val params = pillParams
+            if (wm != null && params != null &&
+                (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0
+            ) {
+                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                runCatching { wm.updateViewLayout(root, params) }
+            }
             if (isHardBlock) {
                 pillConfirmTitle?.setTextColor(Color.rgb(255, 69, 58))
                 pillConfirmTitle?.text = "已拦截 · ${confirm.title}"
@@ -629,6 +815,14 @@ class OverlayManager(
         } else {
             activeConfirmId = null
             pillConfirmRow?.visibility = View.GONE
+        }
+
+        pillMuteBtn?.let { btn ->
+            btn.text = if (state.isMuted) "已静" else "静音"
+            (btn.background as? GradientDrawable)?.setColor(
+                if (state.isMuted) Color.argb(200, 255, 159, 10) else Color.argb(75, 255, 255, 255),
+            )
+            btn.contentDescription = if (state.isMuted) "已静音，点击取消静音" else "点击静音语音播报"
         }
 
         if (state.isTextInputActive != (pillInputRow?.visibility == View.VISIBLE)) {

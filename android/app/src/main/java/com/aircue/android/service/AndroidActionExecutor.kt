@@ -71,8 +71,10 @@ class AndroidActionExecutor(
                     action.x, action.y, geometry, expectedGeometryEpoch = lifecycleGuard.geometryEpoch,
                 ) ?: return finish(false, "gesture", error = "屏幕尺寸或旋转已变化，请重采样")
                 if (a11y == null) return finish(false, "gesture", error = "无障碍服务未连接")
-                overlayManager.pulseClick(pt.x, pt.y)
-                val ok = a11y.dispatchClick(pt.x, pt.y, action.count)
+                val ok = overlayManager.withPillTouchThrough {
+                    a11y.dispatchClick(pt.x, pt.y, action.count)
+                }
+                if (ok) overlayManager.pulseClick(pt.x, pt.y)
                 finish(ok, "gesture", error = if (ok) null else "手势派发被系统拒绝或取消")
             }
 
@@ -81,8 +83,10 @@ class AndroidActionExecutor(
                     action.x, action.y, geometry, expectedGeometryEpoch = lifecycleGuard.geometryEpoch,
                 ) ?: return finish(false, "gesture", error = "屏幕尺寸或旋转已变化，请重采样")
                 if (a11y == null) return finish(false, "gesture", error = "无障碍服务未连接")
-                overlayManager.pulseClick(pt.x, pt.y)
-                val ok = a11y.dispatchLongPress(pt.x, pt.y, action.durationMs)
+                val ok = overlayManager.withPillTouchThrough {
+                    a11y.dispatchLongPress(pt.x, pt.y, action.durationMs)
+                }
+                if (ok) overlayManager.pulseClick(pt.x, pt.y)
                 finish(ok, "gesture", error = if (ok) null else "长按手势派发失败")
             }
 
@@ -99,9 +103,20 @@ class AndroidActionExecutor(
                     if (geometry.geometryEpoch != lifecycleGuard.geometryEpoch) {
                         return finish(false, "gesture", error = "屏幕尺寸或旋转已变化，取消控件兜底点击")
                     }
-                    val cx = node.bounds.centerX.coerceIn(0, (geometry.screenWidth - 1).coerceAtLeast(0))
-                    val cy = node.bounds.centerY.coerceIn(0, (geometry.screenHeight - 1).coerceAtLeast(0))
-                    val gestureOk = a11y.dispatchClick(cx, cy, 1)
+                    // Intersect bounds with visible screen instead of clamping off-screen nodes to screen corners.
+                    val visLeft = maxOf(node.bounds.left, 0)
+                    val visTop = maxOf(node.bounds.top, 0)
+                    val visRight = minOf(node.bounds.right, geometry.screenWidth)
+                    val visBottom = minOf(node.bounds.bottom, geometry.screenHeight)
+                    if (visRight <= visLeft || visBottom <= visTop) {
+                        return finish(false, "gesture", error = "目标控件已滚出可见区域")
+                    }
+                    val cx = visLeft + (visRight - visLeft) / 2
+                    val cy = visTop + (visBottom - visTop) / 2
+                    val gestureOk = overlayManager.withPillTouchThrough {
+                        a11y.dispatchClick(cx, cy, 1)
+                    }
+                    if (gestureOk) overlayManager.pulseClick(cx, cy)
                     finish(gestureOk, "gesture", error = if (gestureOk) null else "控件点击与坐标兜底均失败")
                 }
             }
@@ -114,33 +129,80 @@ class AndroidActionExecutor(
                     action.to.x, action.to.y, geometry, expectedGeometryEpoch = lifecycleGuard.geometryEpoch,
                 ) ?: return finish(false, "gesture", error = "终点坐标无效或已旋转")
                 if (a11y == null) return finish(false, "gesture", error = "无障碍服务未连接")
-                val ok = a11y.dispatchDrag(from.x, from.y, to.x, to.y, action.durationMs)
+                val safeDur = action.durationMs.coerceIn(180, 5000)
+                val ok = overlayManager.withPillTouchThrough {
+                    a11y.dispatchDrag(from.x, from.y, to.x, to.y, safeDur)
+                }
                 finish(ok, "gesture", error = if (ok) null else "拖拽手势派发失败")
             }
 
             is Action.Stroke -> {
                 if (a11y == null) return finish(false, "gesture", error = "无障碍服务未连接")
                 val expectedEpoch = lifecycleGuard.geometryEpoch
-                val ok = a11y.dispatchStroke(action.points, action.durationMs) { pt ->
-                    CoordinateMapper.toPhysicalPoint(pt.x, pt.y, geometry, expectedEpoch)
-                        ?.let { it.x to it.y }
+                val ok = overlayManager.withPillTouchThrough {
+                    a11y.dispatchStroke(action.points, action.durationMs) { pt ->
+                        CoordinateMapper.toPhysicalPoint(pt.x, pt.y, geometry, expectedEpoch)
+                            ?.let { it.x to it.y }
+                    }
                 }
                 finish(ok, "gesture", error = if (ok) null else "轨迹手势派发失败或坐标过期")
             }
 
             is Action.Scroll -> {
-                val origin = CoordinateMapper.toPhysicalPoint(
+                val originRaw = CoordinateMapper.toPhysicalPoint(
                     action.x, action.y, geometry, expectedGeometryEpoch = lifecycleGuard.geometryEpoch,
                 ) ?: return finish(false, "gesture", error = "滚动锚点无效或已旋转")
                 if (a11y == null) return finish(false, "gesture", error = "无障碍服务未连接")
+                // Keep start/end away from system gesture zones (status bar / nav bar / edge back).
+                val safeTop = (geometry.contentRect.top + maxOf(geometry.insetTop + 48, 96))
+                    .coerceAtMost(geometry.contentRect.bottom - 160)
+                val safeBottom = (geometry.contentRect.bottom - maxOf(geometry.insetBottom + 64, 120))
+                    .coerceAtLeast(safeTop + 160)
+                val safeLeft = (geometry.contentRect.left + maxOf(geometry.insetLeft + 36, 48))
+                    .coerceAtMost(geometry.contentRect.right - 120)
+                val safeRight = (geometry.contentRect.right - maxOf(geometry.insetRight + 36, 48))
+                    .coerceAtLeast(safeLeft + 120)
+                val originX = originRaw.x.coerceIn(safeLeft, safeRight)
+                val originY = originRaw.y.coerceIn(safeTop, safeBottom)
                 // Align with macOS: dy < 0 scrolls content downward => finger swipes UP.
-                val spanY = (geometry.contentRect.height * 0.42).toInt().coerceIn(120, 900)
-                val spanX = (geometry.contentRect.width * 0.42).toInt().coerceIn(120, 700)
-                val deltaY = if (action.dy != 0) ((action.dy.coerceIn(-2400, 2400) / 1000.0) * spanY).toInt() else 0
-                val deltaX = if (action.dx != 0) ((action.dx.coerceIn(-2400, 2400) / 1000.0) * spanX).toInt() else 0
-                val endX = (origin.x + deltaX).coerceIn(geometry.contentRect.left + 8, (geometry.contentRect.right - 8).coerceAtLeast(geometry.contentRect.left + 8))
-                val endY = (origin.y + deltaY).coerceIn(geometry.contentRect.top + 8, (geometry.contentRect.bottom - 8).coerceAtLeast(geometry.contentRect.top + 8))
-                val ok = a11y.dispatchDrag(origin.x, origin.y, endX, endY, 260)
+                val spanY = (geometry.contentRect.height * 0.52).toInt().coerceIn(240, 1400)
+                val spanX = (geometry.contentRect.width * 0.52).toInt().coerceIn(200, 900)
+                val minSwipeY = maxOf(180, (geometry.contentRect.height * 0.16).toInt())
+                val minSwipeX = maxOf(160, (geometry.contentRect.width * 0.16).toInt())
+                fun computeDelta(raw: Int, span: Int, minSwipe: Int): Int {
+                    if (raw == 0) return 0
+                    val absRaw = kotlin.math.abs(raw)
+                    // Treat tiny wheel-notch values (1..40) as ~0.32x screen scroll rather than a tap (<touchSlop).
+                    val scaled = if (absRaw <= 40) {
+                        (span * 0.62).toInt()
+                    } else {
+                        ((absRaw.coerceAtMost(2400) / 1000.0) * span).toInt().coerceAtLeast(minSwipe)
+                    }
+                    return if (raw < 0) -scaled else scaled
+                }
+                val deltaY = computeDelta(action.dy, spanY, minSwipeY)
+                val deltaX = computeDelta(action.dx, spanX, minSwipeX)
+                var startX = originX
+                var startY = originY
+                val endX = (startX + deltaX).coerceIn(safeLeft, safeRight)
+                val endY = (startY + deltaY).coerceIn(safeTop, safeBottom)
+                // If clamped near an edge, pull origin back so swipe distance stays >= minSwipe instead of turning into a long press.
+                if (deltaY != 0 && kotlin.math.abs(endY - startY) < minSwipeY) {
+                    val backOffset = if (deltaY < 0) minSwipeY else -minSwipeY
+                    startY = (endY + backOffset).coerceIn(safeTop, safeBottom)
+                }
+                if (deltaX != 0 && kotlin.math.abs(endX - startX) < minSwipeX) {
+                    val backOffset = if (deltaX < 0) minSwipeX else -minSwipeX
+                    startX = (endX + backOffset).coerceIn(safeLeft, safeRight)
+                }
+                val dist = kotlin.math.hypot((endX - startX).toDouble(), (endY - startY).toDouble())
+                if (dist < 40.0) {
+                    return finish(false, "gesture", error = "滚动起止距离过短，已避免误触长按")
+                }
+                val durMs = (dist / 2.2).toInt().coerceIn(280, 480)
+                val ok = overlayManager.withPillTouchThrough {
+                    a11y.dispatchDrag(startX, startY, endX, endY, durMs)
+                }
                 finish(ok, "gesture", error = if (ok) null else "滑动手势派发失败")
             }
 
@@ -166,11 +228,17 @@ class AndroidActionExecutor(
                 } else {
                     action.text
                 }
-                // Level 1: ACTION_SET_TEXT + strict AddressBarGuard readback (blocks inline autocomplete drift)
+                // Level 1: ACTION_SET_TEXT + strict AddressBarGuard readback (with 45ms retry for async UI refresh)
                 val setRes = a11y.setTextOnFocused(sanitized)
-                val readbackOk = setRes.readback == null || AddressBarGuard.queryMatches(setRes.readback, sanitized)
+                var finalReadback = setRes.readback
+                var readbackOk = finalReadback == null || AddressBarGuard.queryMatches(finalReadback, sanitized)
+                if (setRes.success && !readbackOk) {
+                    delay(45L)
+                    finalReadback = a11y.refreshFocusedText() ?: finalReadback
+                    readbackOk = finalReadback == null || AddressBarGuard.queryMatches(finalReadback, sanitized)
+                }
                 if (setRes.success && readbackOk) {
-                    return finish(true, "set_text", readback = setRes.readback)
+                    return finish(true, "set_text", readback = finalReadback)
                 }
                 // Level 2: Optional API 33+ Accessibility IME commitText
                 if (imeCommitEnabledProvider() && a11y.commitTextViaIme(sanitized)) {
@@ -217,10 +285,15 @@ class AndroidActionExecutor(
                         finish(ok, "set_text", error = if (ok) null else "全选动作失败")
                     }
                     norm == listOf("RETURN") || norm == listOf("ENTER") -> {
-                        finish(false, "unsupported", unsupported = true, error = "无障碍服务不支持通用回车键注入，请点击键盘或表单按钮")
+                        val ok = a11y.performImeEnterOnFocused()
+                        finish(
+                            ok,
+                            "ime_enter",
+                            error = if (ok) null else "当前输入框不支持回车提交，请直接点击界面或键盘上的搜索/发送/确认按钮",
+                        )
                     }
                     else -> {
-                        finish(false, "unsupported", unsupported = true, error = "Android 触屏端暂不支持按键组合：${norm.joinToString("+")}")
+                        finish(false, "unsupported", unsupported = false, error = "Android 触屏端暂不支持按键组合：${norm.joinToString("+")}，请改用界面按钮")
                     }
                 }
             }
@@ -244,8 +317,9 @@ class AndroidActionExecutor(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 } ?: return finish(false, "launch", error = "应用无启动入口：$pkg")
                 return try {
-                    context.startActivity(launchIntent)
-                    finish(true, "launch", readback = pkg)
+                    val started = serviceStartAttempt(launchIntent)
+                    if (started) finish(true, "launch", readback = pkg)
+                    else finish(false, "launch", error = "启动应用失败：$pkg")
                 } catch (_: Exception) {
                     finish(false, "launch", error = "启动应用失败：$pkg")
                 }
@@ -370,6 +444,17 @@ class AndroidActionExecutor(
      * Resolves an installed launchable app package using minimal `<queries>` (`MAIN`/`LAUNCHER`).
      * Never calls `Intent.parseUri()` or requires `QUERY_ALL_PACKAGES`.
      */
+    private fun serviceStartAttempt(intent: Intent): Boolean {
+        val a11y = ServiceRuntimeBridge.getAccessibility()
+        if (a11y != null && a11y.startActivityFromService(intent)) {
+            return true
+        }
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun resolveLaunchablePackage(query: String): String? {
         val trimmed = query.trim()
         if (trimmed.isEmpty() || '/' in trimmed || ".." in trimmed || ':' in trimmed) return null

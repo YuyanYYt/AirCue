@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -76,13 +77,19 @@ class AirCueAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val count = eventCounter.incrementAndGet()
-        _uiChangeCount.value = count
-
         val eventPkg = event.packageName?.toString().orEmpty()
         if (eventPkg == packageName) {
             return
         }
+        val cls = event.className?.toString().orEmpty()
+        // Ignore transient Toast events so they never overwrite active package/title or clear security flags.
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            cls.contains("Toast", ignoreCase = true)
+        ) {
+            return
+        }
+        val count = eventCounter.incrementAndGet()
+        _uiChangeCount.value = count
 
         val type = event.eventType
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
@@ -91,18 +98,21 @@ class AirCueAccessibilityService : AccessibilityService() {
         ) {
             val prevPkg = lastPackageName
             val prevAct = lastActivityName
+            val windowChanged = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                (eventPkg.isNotEmpty() && eventPkg != prevPkg ||
+                    (cls.isNotEmpty() && cls != prevAct))
             if (eventPkg.isNotEmpty()) {
                 lastPackageName = eventPkg
             }
-            val windowChanged = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                (eventPkg.isNotEmpty() && eventPkg != prevPkg ||
-                    event.className?.toString().orEmpty().let { it.isNotEmpty() && it != prevAct })
             if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                val cls = event.className?.toString().orEmpty()
                 if (cls.isNotEmpty()) lastActivityName = cls
-                val textJoin = event.text?.joinToString(" ").orEmpty().trim()
-                if (textJoin.isNotEmpty()) {
-                    lastWindowTitle = textJoin
+                // Never copy arbitrary event.text into lastWindowTitle (prevents Toast/chat text poisoning blocklist).
+                val windowTitle = runCatching {
+                    windows?.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                        ?.title?.toString()?.trim().orEmpty()
+                }.getOrDefault("")
+                if (windowTitle.isNotEmpty()) {
+                    lastWindowTitle = windowTitle
                 } else if (windowChanged) {
                     lastWindowTitle = ""
                 }
@@ -122,7 +132,7 @@ class AirCueAccessibilityService : AccessibilityService() {
             lastPasswordFocus = isPwd
 
             val hintSecure = detectSecureHint(event)
-            // Never let a same-window TYPE_VIEW_FOCUSED clear a secure flag discovered by takeScreenshot error code 6.
+            // Never latch based on arbitrary text; clear on window change so transient secure flags cannot deadlock.
             val effectiveSecure = if (windowChanged) {
                 hintSecure
             } else {
@@ -156,9 +166,23 @@ class AirCueAccessibilityService : AccessibilityService() {
         } catch (_: Exception) {
             emptyList()
         }
+        // Prioritize active TYPE_APPLICATION window first, then other app windows / IME; skip system bars.
+        val sortedWindows = windowList.sortedBy { w ->
+            when {
+                w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive -> 0
+                w.type == AccessibilityWindowInfo.TYPE_APPLICATION -> 1
+                w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD -> 2
+                w.type == AccessibilityWindowInfo.TYPE_SYSTEM -> 4
+                else -> 3
+            }
+        }
 
-        val rootsToVisit = mutableListOf<Pair<AccessibilityWindowInfo?, AccessibilityNodeInfo>>()
-        for (win in windowList) {
+        val rootsToVisit = mutableListOf<Triple<Int, AccessibilityWindowInfo?, AccessibilityNodeInfo>>()
+        for (win in sortedWindows) {
+            // Skip pure status/navigation bars once we have an application window.
+            if (win.type == AccessibilityWindowInfo.TYPE_SYSTEM && rootsToVisit.isNotEmpty()) {
+                continue
+            }
             val root = try {
                 win.root
             } catch (_: Exception) {
@@ -169,14 +193,14 @@ class AirCueAccessibilityService : AccessibilityService() {
                 recycleQuietly(root)
                 continue
             }
-            if (win.isActive || activeWindowId == -1 && win.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+            if (win.type == AccessibilityWindowInfo.TYPE_APPLICATION && (win.isActive || activeWindowId == -1)) {
                 activeWindowId = win.id
                 if (rootPkg.isNotEmpty()) activePkg = rootPkg
                 val winTitle = win.title?.toString().orEmpty()
                 if (winTitle.isNotEmpty()) activeTitle = winTitle
                 activeClass = root.className?.toString().orEmpty().ifEmpty { activeClass }
             }
-            rootsToVisit += win to root
+            rootsToVisit += Triple(win.id, win, root)
         }
 
         if (rootsToVisit.isEmpty()) {
@@ -189,16 +213,34 @@ class AirCueAccessibilityService : AccessibilityService() {
                 activeWindowId = fallback.windowId
                 activePkg = fallback.packageName?.toString().orEmpty().ifEmpty { activePkg }
                 activeClass = fallback.className?.toString().orEmpty().ifEmpty { activeClass }
-                rootsToVisit += null to fallback
+                rootsToVisit += Triple(fallback.windowId, null, fallback)
             } else if (fallback != null) {
                 recycleQuietly(fallback)
             }
         }
 
-        var nextId = 1
+        val wmBounds = runCatching {
+            getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+        }.getOrNull()
+        val dm = resources.displayMetrics
+        val screenRect = IntRect(
+            0,
+            0,
+            (wmBounds?.width() ?: dm.widthPixels).coerceAtLeast(1),
+            (wmBounds?.height() ?: dm.heightPixels).coerceAtLeast(1),
+        )
+        val interactiveBuf = ArrayList<ScreenNode>(160)
+        val labelBuf = ArrayList<ScreenNode>(120)
+        val maxInteractive = 200
+        val maxLabels = 96
+        var visitedCount = 0
         val rectBuf = Rect()
-        fun traverse(node: AccessibilityNodeInfo, depth: Int) {
-            if (nextId > 256 || nodes.size >= budget.maxNodes || depth > budget.maxDepth) {
+        val imeEnterActionId = AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
+
+        fun traverse(node: AccessibilityNodeInfo, winId: Int, depth: Int) {
+            if (visitedCount >= budget.maxNodes || depth > budget.maxDepth ||
+                (interactiveBuf.size >= maxInteractive && labelBuf.size >= maxLabels)
+            ) {
                 truncated = true
                 return
             }
@@ -206,31 +248,66 @@ class AirCueAccessibilityService : AccessibilityService() {
                 truncated = true
                 return
             }
+            // Skip invisible subtrees immediately to eliminate wasted Binder IPC calls.
+            if (!node.isVisibleToUser) {
+                return
+            }
+            visitedCount++
             node.getBoundsInScreen(rectBuf)
             val bounds = IntRect(rectBuf.left, rectBuf.top, rectBuf.right, rectBuf.bottom)
-            val text = node.text?.toString().orEmpty()
-            val desc = node.contentDescription?.toString().orEmpty()
-            val viewId = node.viewIdResourceName.orEmpty()
-            val isInteresting = node.isClickable || node.isEditable || node.isScrollable ||
-                node.isFocused || node.isPassword || text.isNotBlank() || desc.isNotBlank()
-            if (isInteresting && !bounds.isEmpty && nextId <= 256) {
-                nodes += ScreenNode(
-                    id = nextId++,
-                    className = node.className?.toString().orEmpty(),
-                    text = text,
-                    contentDescription = desc,
-                    viewId = viewId,
-                    bounds = bounds,
-                    clickable = node.isClickable,
-                    editable = node.isEditable,
-                    scrollable = node.isScrollable,
-                    focused = node.isFocused,
-                    isPassword = node.isPassword,
-                )
+            // Skip non-empty off-screen subtrees immediately, but still descend through empty-bounds wrappers.
+            if (!bounds.isEmpty && !bounds.intersects(screenRect)) {
+                return
+            }
+            if (!bounds.isEmpty) {
+                val text = node.text?.toString().orEmpty()
+                val desc = node.contentDescription?.toString().orEmpty()
+                val hint = node.hintText?.toString().orEmpty()
+                val viewId = node.viewIdResourceName.orEmpty()
+                val isInteractive = node.isClickable || node.isEditable || node.isScrollable ||
+                    node.isFocused || node.isPassword
+                if (isInteractive && interactiveBuf.size < maxInteractive) {
+                    val hasImeEnter = node.isEditable && node.actionList.any { it.id == imeEnterActionId }
+                    interactiveBuf += ScreenNode(
+                        id = 0,
+                        className = node.className?.toString().orEmpty(),
+                        text = text,
+                        contentDescription = desc,
+                        viewId = viewId,
+                        bounds = bounds,
+                        clickable = node.isClickable,
+                        editable = node.isEditable,
+                        scrollable = node.isScrollable,
+                        focused = node.isFocused,
+                        isPassword = node.isPassword,
+                        windowId = winId,
+                        isEnabled = node.isEnabled,
+                        hintText = hint,
+                        isMultiLine = node.isMultiLine,
+                        supportsImeEnter = hasImeEnter,
+                    )
+                } else if ((text.isNotBlank() || desc.isNotBlank()) && labelBuf.size < maxLabels) {
+                    labelBuf += ScreenNode(
+                        id = 0,
+                        className = node.className?.toString().orEmpty(),
+                        text = text,
+                        contentDescription = desc,
+                        viewId = viewId,
+                        bounds = bounds,
+                        clickable = false,
+                        editable = false,
+                        scrollable = false,
+                        focused = false,
+                        isPassword = false,
+                        windowId = winId,
+                        isEnabled = node.isEnabled,
+                        hintText = hint,
+                    )
+                }
             }
             val childCount = node.childCount
             for (i in 0 until childCount) {
-                if (nodes.size >= budget.maxNodes || SystemClock.elapsedRealtime() >= deadlineMs) {
+                if (visitedCount >= budget.maxNodes || SystemClock.elapsedRealtime() >= deadlineMs) {
                     truncated = true
                     break
                 }
@@ -240,7 +317,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                     null
                 } ?: continue
                 try {
-                    traverse(child, depth + 1)
+                    traverse(child, winId, depth + 1)
                 } finally {
                     recycleQuietly(child)
                 }
@@ -248,16 +325,27 @@ class AirCueAccessibilityService : AccessibilityService() {
         }
 
         try {
-            for ((_, root) in rootsToVisit) {
-                traverse(root, 0)
+            for ((winId, _, root) in rootsToVisit) {
+                traverse(root, winId, 0)
             }
         } finally {
-            for ((_, root) in rootsToVisit) {
+            for ((_, _, root) in rootsToVisit) {
                 recycleQuietly(root)
             }
         }
 
-        // Even when DFS truncated past node #256, ALWAYS probe the focused input for isPassword.
+        // Assign stable 1..255 IDs prioritizing interactive controls first so bottom buttons never get starved.
+        var nextId = 1
+        for (n in interactiveBuf) {
+            if (nextId > 255) break
+            nodes += n.copy(id = nextId++)
+        }
+        for (n in labelBuf) {
+            if (nextId > 255) break
+            nodes += n.copy(id = nextId++)
+        }
+
+        // Always probe focused input for isPassword; reserve ID 256 so it never collides with regular nodes.
         val focusedPwd = try {
             val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (focused != null) {
@@ -265,7 +353,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                     if (focused.isPassword) {
                         focused.getBoundsInScreen(rectBuf)
                         ScreenNode(
-                            id = nextId.coerceAtMost(256),
+                            id = 256,
                             className = focused.className?.toString().orEmpty(),
                             text = "",
                             contentDescription = "",
@@ -276,6 +364,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                             scrollable = focused.isScrollable,
                             focused = true,
                             isPassword = true,
+                            windowId = focused.windowId,
                         )
                     } else {
                         null
@@ -337,14 +426,14 @@ class AirCueAccessibilityService : AccessibilityService() {
         var allOk = true
         repeat(safeCount) { idx ->
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, 68L)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             if (!dispatchGestureSuspend(gesture)) {
                 allOk = false
                 return@repeat
             }
             if (idx < safeCount - 1) {
-                kotlinx.coroutines.delay(55L)
+                kotlinx.coroutines.delay(75L)
             }
         }
         return allOk
@@ -539,6 +628,31 @@ class AirCueAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun refreshFocusedText(): String? {
+        val node = findFocusedEditableNode() ?: return null
+        return try {
+            node.refresh()
+            node.text?.toString()
+        } finally {
+            recycleQuietly(node)
+        }
+    }
+
+    fun performImeEnterOnFocused(): Boolean {
+        val node = findFocusedEditableNode() ?: return false
+        return try {
+            if (node.isPassword) return false
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        } finally {
+            recycleQuietly(node)
+        }
+    }
+
+    fun startActivityFromService(intent: android.content.Intent): Boolean = runCatching {
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
     private fun findFocusedEditableNode(): AccessibilityNodeInfo? {
         val direct = try {
             findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -551,35 +665,85 @@ class AirCueAccessibilityService : AccessibilityService() {
             }
             recycleQuietly(direct)
         }
-        return null
+        // Fallback scan in active application window for custom editors that don't expose FOCUS_INPUT.
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (root.packageName?.toString() == packageName) {
+            recycleQuietly(root)
+            return null
+        }
+        val deadline = SystemClock.elapsedRealtime() + 40L
+        var visited = 0
+        fun searchFocused(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+            if (depth > 32 || visited++ >= 120 || SystemClock.elapsedRealtime() >= deadline) return null
+            if (!node.isVisibleToUser) return null
+            if (node.isFocused && (node.isEditable || node.className?.toString()?.contains("EditText", true) == true)) {
+                return node
+            }
+            for (i in 0 until node.childCount) {
+                if (visited >= 120 || SystemClock.elapsedRealtime() >= deadline) break
+                val child = try { node.getChild(i) } catch (_: Exception) { null } ?: continue
+                val hit = searchFocused(child, depth + 1)
+                if (hit != null) {
+                    if (hit !== child) recycleQuietly(child)
+                    return hit
+                }
+                recycleQuietly(child)
+            }
+            return null
+        }
+        return try {
+            val found = searchFocused(root, 0)
+            if (found !== root) recycleQuietly(root)
+            found
+        } catch (_: Exception) {
+            recycleQuietly(root)
+            null
+        }
     }
 
     private fun findLiveNode(target: ScreenNode): AccessibilityNodeInfo? {
         val rectBuf = Rect()
+        val deadline = SystemClock.elapsedRealtime() + 80L
+        var visited = 0
+        val hasStrongId = target.viewId.isNotEmpty() || target.text.isNotEmpty() || target.contentDescription.isNotEmpty()
         val windowList = try {
             windows ?: emptyList()
         } catch (_: Exception) {
             emptyList()
         }
+        val orderedWindows = windowList.sortedBy { w ->
+            if (target.windowId > 0 && w.id == target.windowId) 0
+            else if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) 1
+            else 2
+        }
         fun search(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
-            if (depth > 48) return null
+            if (depth > 48 || visited++ >= 400 || SystemClock.elapsedRealtime() >= deadline) return null
+            if (!node.isVisibleToUser) return null
             node.getBoundsInScreen(rectBuf)
-            val sameBounds = rectBuf.left == target.bounds.left &&
-                rectBuf.top == target.bounds.top &&
-                rectBuf.right == target.bounds.right &&
-                rectBuf.bottom == target.bounds.bottom
+            val boundsMatch = kotlin.math.abs(rectBuf.left - target.bounds.left) <= 6 &&
+                kotlin.math.abs(rectBuf.top - target.bounds.top) <= 6 &&
+                kotlin.math.abs(rectBuf.right - target.bounds.right) <= 6 &&
+                kotlin.math.abs(rectBuf.bottom - target.bounds.bottom) <= 6
             val sameClass = node.className?.toString().orEmpty() == target.className
-            val sameViewId = node.viewIdResourceName.orEmpty() == target.viewId
-            val sameText = node.text?.toString().orEmpty() == target.text
-            if (sameBounds && sameClass && (sameViewId || sameText)) {
-                return node
+            val liveViewId = node.viewIdResourceName.orEmpty()
+            val liveText = node.text?.toString().orEmpty()
+            val liveDesc = node.contentDescription?.toString().orEmpty()
+            val idMatch = target.viewId.isNotEmpty() && liveViewId == target.viewId
+            val textMatch = target.text.isNotEmpty() && liveText == target.text
+            val descMatch = target.contentDescription.isNotEmpty() && liveDesc == target.contentDescription
+            val matched = if (hasStrongId) {
+                boundsMatch && sameClass && (idMatch || textMatch || descMatch)
+            } else {
+                boundsMatch && sameClass && node.isClickable == target.clickable && node.isEditable == target.editable
             }
+            if (matched) return node
             for (i in 0 until node.childCount) {
-                val child = try {
-                    node.getChild(i)
-                } catch (_: Exception) {
-                    null
-                } ?: continue
+                if (visited >= 400 || SystemClock.elapsedRealtime() >= deadline) break
+                val child = try { node.getChild(i) } catch (_: Exception) { null } ?: continue
                 val found = search(child, depth + 1)
                 if (found != null) {
                     if (found !== child) recycleQuietly(child)
@@ -589,12 +753,14 @@ class AirCueAccessibilityService : AccessibilityService() {
             }
             return null
         }
-        for (win in windowList) {
-            val root = try {
-                win.root
-            } catch (_: Exception) {
-                null
-            } ?: continue
+        for (win in orderedWindows) {
+            if (!hasStrongId && target.windowId > 0 && win.id != target.windowId) {
+                continue
+            }
+            if (target.windowId > 0 && win.id != target.windowId && win.type == AccessibilityWindowInfo.TYPE_SYSTEM) {
+                continue
+            }
+            val root = try { win.root } catch (_: Exception) { null } ?: continue
             if (root.packageName?.toString() == packageName) {
                 recycleQuietly(root)
                 continue
@@ -605,6 +771,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                 return hit
             }
             recycleQuietly(root)
+            if (visited >= 400 || SystemClock.elapsedRealtime() >= deadline) break
         }
         return null
     }
@@ -634,9 +801,9 @@ class AirCueAccessibilityService : AccessibilityService() {
         }
 
     private fun detectSecureHint(event: AccessibilityEvent): Boolean {
-        val text = event.text?.joinToString(" ").orEmpty().lowercase()
         val cls = event.className?.toString().orEmpty().lowercase()
-        return cls.contains("securekeyboard") || text.contains("安全键盘") || text.contains("已禁止截屏")
+        // Only trust secure keyboard window classes here; arbitrary event.text substrings caused permanent deadlocks.
+        return cls.contains("securekeyboard")
     }
 
     private fun buildSignature(pkg: String, title: String, windowId: Int, nodes: List<ScreenNode>): String {
@@ -652,6 +819,7 @@ class AirCueAccessibilityService : AccessibilityService() {
             md.update(n.className.toByteArray(Charsets.UTF_8))
             md.update(n.viewId.toByteArray(Charsets.UTF_8))
             md.update(n.text.take(24).toByteArray(Charsets.UTF_8))
+            md.update("${n.bounds.centerX},${n.bounds.centerY}".toByteArray(Charsets.UTF_8))
         }
         val d = md.digest()
         val sb = StringBuilder(16)

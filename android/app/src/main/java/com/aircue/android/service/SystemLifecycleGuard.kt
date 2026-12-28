@@ -48,6 +48,15 @@ class SystemLifecycleGuard(
     @Volatile
     private var screenInteractive: Boolean = true
 
+    @Volatile
+    private var lastDisplayRotation: Int = -1
+
+    @Volatile
+    private var lastDisplayWidth: Int = -1
+
+    @Volatile
+    private var lastDisplayHeight: Int = -1
+
     val geometryEpoch: Long
         get() = _geometryEpoch.get()
 
@@ -93,8 +102,24 @@ class SystemLifecycleGuard(
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != Display.DEFAULT_DISPLAY) return
             val rotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0
-            val epoch = _geometryEpoch.incrementAndGet()
-            onGeometryChanged(epoch, rotation)
+            val wm = (ServiceRuntimeBridge.getAccessibility() ?: context)
+                .getSystemService(android.view.WindowManager::class.java)
+            val bounds = runCatching { wm?.maximumWindowMetrics?.bounds }.getOrNull()
+            val w = bounds?.width() ?: context.resources.displayMetrics.widthPixels
+            val h = bounds?.height() ?: context.resources.displayMetrics.heightPixels
+            // LTPO refresh-rate / auto-brightness / HDR changes fire onDisplayChanged with identical geometry.
+            // Only bump geometryEpoch when rotation or dimensions actually change!
+            if (rotation == lastDisplayRotation && w == lastDisplayWidth && h == lastDisplayHeight) {
+                return
+            }
+            val hadPrevious = lastDisplayRotation != -1
+            lastDisplayRotation = rotation
+            lastDisplayWidth = w
+            lastDisplayHeight = h
+            if (hadPrevious) {
+                val epoch = _geometryEpoch.incrementAndGet()
+                onGeometryChanged(epoch, rotation)
+            }
         }
     }
 
@@ -112,6 +137,14 @@ class SystemLifecycleGuard(
             context.registerReceiver(screenReceiver, filter)
         }
         displayManager?.registerDisplayListener(displayListener, mainHandler)
+        runCatching {
+            lastDisplayRotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0
+            val wm = (ServiceRuntimeBridge.getAccessibility() ?: context)
+                .getSystemService(android.view.WindowManager::class.java)
+            val b = wm?.maximumWindowMetrics?.bounds
+            lastDisplayWidth = b?.width() ?: context.resources.displayMetrics.widthPixels
+            lastDisplayHeight = b?.height() ?: context.resources.displayMetrics.heightPixels
+        }
         if (isKeyguardLocked) {
             onHardPrivacyTrigger("initial_locked")
         }

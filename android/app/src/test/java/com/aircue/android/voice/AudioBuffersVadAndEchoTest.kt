@@ -375,4 +375,37 @@ class AudioBuffersVadAndEchoTest {
         assertFalse(tts.isSpeaking)
         assertFalse(gate.shouldSuppressMicInput())
     }
+
+    @Test
+    fun ttsMuteStopsImmediatelyAndSuppressesSpeechWithoutEchoSuppression() {
+        val gate = EchoGate(clock = { 1_000_000_000L }, enabled = true, tailCooldownMs = 240L)
+        var speaks = 0
+        var stops = 0
+        val engine = object : TtsEngine {
+            override fun setListener(listener: TtsEngine.Listener?) = Unit
+            override fun speak(utteranceId: String, text: String, flushQueue: Boolean, volume: Float): Boolean {
+                speaks++
+                return true
+            }
+            override fun stop() { stops++ }
+            override fun shutdown() = Unit
+        }
+        val tts = EchoAwareTtsManager(engine, gate, sanitizer = DefaultVoiceTextSanitizer)
+        tts.speak("正在打开")
+        assertEquals(1, speaks)
+        assertTrue(tts.isSpeaking)
+
+        tts.setMuted(true)
+        assertEquals(1, stops)
+        assertFalse(tts.isSpeaking)
+
+        tts.speak("静音时不应播报")
+        tts.appendDelta("你好。")
+        tts.flush()
+        assertEquals(1, speaks)
+
+        tts.setMuted(false)
+        tts.speak("恢复播报")
+        assertEquals(2, speaks)
+    }
 }

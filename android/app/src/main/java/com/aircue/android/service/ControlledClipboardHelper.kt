@@ -94,13 +94,19 @@ class ControlledClipboardHelper(context: Context) {
     fun restoreAfterPaste(session: PasteSession) {
         val mgr = clipboard ?: return
         try {
-            val currentText = mgr.primaryClip
+            val clip = mgr.primaryClip
+            val currentText = clip
                 ?.takeIf { it.itemCount > 0 }
                 ?.getItemAt(0)
                 ?.text
                 ?.toString()
-            if (currentText == null || sha256(currentText) != session.tempHash) {
-                // User copied something else while paste was executing; do NOT overwrite it.
+            if (currentText != null) {
+                if (sha256(currentText) != session.tempHash) {
+                    // User copied something else while paste was executing; do NOT overwrite it.
+                    return
+                }
+            } else if (session.hadPreviousClip) {
+                // Background read returned null while user had a previous clip; avoid clobbering blindly.
                 return
             }
             if (session.hadPreviousClip && session.previousPlainClip != null) {

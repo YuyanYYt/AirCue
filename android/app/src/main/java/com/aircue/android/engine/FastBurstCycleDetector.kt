@@ -18,7 +18,8 @@ class FastBurstCycleDetector(
         val sig: String,
         val progressed: Boolean,
         val windowKey: String,
-        val axDigest: Int
+        val axDigest: Int,
+        val packageName: String = "",
     )
 
     private val entries = ArrayList<Entry>()
@@ -34,15 +35,57 @@ class FastBurstCycleDetector(
         action: Action,
         progressed: Boolean = false,
         windowKey: String = "",
-        axDigest: Int = 0
+        axDigest: Int = 0,
+        packageName: String = "",
     ): Int {
         if (!hasSideEffect(action)) return 0
         val sig = signature(action)
-        entries.add(Entry(sig, progressed, windowKey, axDigest))
+        val pkg = packageName.ifBlank { windowKey.substringBefore('|', "") }
+        entries.add(Entry(sig, progressed, windowKey, axDigest, pkg))
         if (entries.size > maxHistory) {
             entries.removeAt(0)
         }
         return detectCycleLength()
+    }
+
+    /** Human-readable warning summarizing the detected loop so the model stops repeating it. */
+    fun lastForbiddenHint(): String? {
+        val len = detectCycleLength()
+        if (len <= 0 || entries.isEmpty()) return null
+        val recent = entries.takeLast(len).map { it.sig }.distinct().joinToString(" / ")
+        val pkgPingPong = hasPackagePingPong()
+        return if (pkgPingPong) {
+            "检测到在两个应用之间反复切换循环（涉及：$recent），禁止继续按 BACK/HOME 或重复点击同一桌面图标；请直接调用 activate(app) 或换用页面内入口。"
+        } else {
+            "检测到重复无效动作循环（周期 $len，动作：$recent），请不要重复该操作，换用其他控件、坐标或先确认当前页面状态。"
+        }
+    }
+
+    private fun hasPackagePingPong(): Boolean {
+        if (entries.size < 4) return false
+        val lastPkg = entries.last().packageName
+        val prevPkg = entries[entries.lastIndex - 1].packageName
+        // Require the latest step to have actually bounced back (clears once agent stays & acts in target app).
+        if (lastPkg.isBlank() || prevPkg.isBlank() || lastPkg == prevPkg) return false
+        // Exempt a single first-time activate(app) recovery recommended by lastForbiddenHint();
+        // repeated activate(A) <-> activate(B) oscillations within the last 4 steps still trigger ping-pong.
+        if (entries.last().sig.startsWith("activate:") &&
+            entries.takeLast(4).count { it.sig.startsWith("activate:") } == 1
+        ) {
+            return false
+        }
+        val distinctRun = ArrayList<String>()
+        for (e in entries) {
+            if (e.packageName.isBlank()) continue
+            if (distinctRun.lastOrNull() != e.packageName) {
+                distinctRun.add(e.packageName)
+            }
+        }
+        val m = distinctRun.size
+        return m >= 4 &&
+            distinctRun[m - 1] == distinctRun[m - 3] &&
+            distinctRun[m - 2] == distinctRun[m - 4] &&
+            distinctRun[m - 1] != distinctRun[m - 2]
     }
 
     fun detectCycleLength(): Int {
@@ -73,6 +116,11 @@ class FastBurstCycleDetector(
             if (sameRun >= PRODUCTIVE_PERIOD_1_CEILING) {
                 return 1
             }
+        }
+
+        // Surface package ping-pong guard (e.g. lark -> home -> lark -> home) resilient to bin/axDigest jitter
+        if (hasPackagePingPong()) {
+            return 2
         }
 
         // Period 2..3: alternating oscillations (e.g., open -> close -> open -> close)
@@ -135,10 +183,16 @@ class FastBurstCycleDetector(
         }
 
         fun signature(action: Action): String = when (action) {
-            is Action.Click -> "click:${action.button.lowercase()}:${action.count}@${bin20(action.x)},${bin20(action.y)}"
-            is Action.LongPress -> "long_press@${bin20(action.x)},${bin20(action.y)}"
-            is Action.Move -> "move@${bin20(action.x)},${bin20(action.y)}"
-            is Action.Scroll -> "scroll@${bin20(action.x)},${bin20(action.y)}:${if (action.dy >= 0) "up" else "dn"}"
+            is Action.Click -> "click:${action.button.lowercase()}:${action.count}@${bin40(action.x)},${bin40(action.y)}"
+            is Action.LongPress -> "long_press@${bin40(action.x)},${bin40(action.y)}"
+            is Action.Move -> "move@${bin40(action.x)},${bin40(action.y)}"
+            is Action.Scroll -> {
+                if (kotlin.math.abs(action.dy) >= kotlin.math.abs(action.dx)) {
+                    if (action.dy >= 0) "vscroll:up" else "vscroll:dn"
+                } else {
+                    if (action.dx >= 0) "hscroll:rt" else "hscroll:lt"
+                }
+            }
             is Action.ClickElement -> "click_element#${action.id}"
             is Action.Key -> "key:${action.keys.joinToString("+") { it.uppercase() }}"
             is Action.GlobalAction -> "global:${action.action.name}"
@@ -146,7 +200,19 @@ class FastBurstCycleDetector(
             is Action.Search -> "search:${action.scope ?: ""}:${CodePointUtil.takeCodePoints(action.text.trim(), 24)}"
             is Action.Activate -> "activate:${action.app.trim().lowercase()}"
             is Action.Close -> "close:${action.closeTarget}:${action.app ?: ""}"
-            is Action.Drag -> "drag:${bin20(action.from.x)},${bin20(action.from.y)}->${bin20(action.to.x)},${bin20(action.to.y)}"
+            is Action.Drag -> {
+                val dx = action.to.x - action.from.x
+                val dy = action.to.y - action.from.y
+                // Collapse scroll-like long drags onto the same directional signature as Action.Scroll
+                // so alternating `scroll` and `drag` at list bottom cannot escape loop detection.
+                if (kotlin.math.abs(dy) >= 150 && kotlin.math.abs(dx) * 2 <= kotlin.math.abs(dy)) {
+                    if (dy >= 0) "vscroll:up" else "vscroll:dn"
+                } else if (kotlin.math.abs(dx) >= 150 && kotlin.math.abs(dy) * 2 <= kotlin.math.abs(dx)) {
+                    if (dx >= 0) "hscroll:rt" else "hscroll:lt"
+                } else {
+                    "drag:${bin40(action.from.x)},${bin40(action.from.y)}->${bin40(action.to.x)},${bin40(action.to.y)}"
+                }
+            }
             is Action.Stroke -> {
                 val first = action.points.firstOrNull()
                 val last = action.points.lastOrNull()
@@ -155,7 +221,7 @@ class FastBurstCycleDetector(
             else -> action::class.simpleName ?: "unknown"
         }
 
-        private fun bin20(v: Int): Int = (v / 20) * 20
+        private fun bin40(v: Int): Int = (v / 40) * 40
 
         private val TIMER_PATTERN = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
         private fun looksLikeTimer(label: String): Boolean = TIMER_PATTERN.matches(label)

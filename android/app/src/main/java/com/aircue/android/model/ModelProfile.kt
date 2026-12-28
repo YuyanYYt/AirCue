@@ -23,9 +23,9 @@ enum class RealtimeVoiceTransport(val wireName: String, val label: String) {
 }
 
 enum class Pace(val wireName: String, val title: String, val imageLimit: Int, val jpegQuality: Int) {
-    FAST("fast", "快速", 1024, 64),
-    BALANCED("balanced", "均衡", 1280, 72),
-    PRECISE("precise", "精细", 1568, 80);
+    FAST("fast", "快速", 1280, 70),
+    BALANCED("balanced", "均衡", 1568, 80),
+    PRECISE("precise", "精细", 1960, 85);
 
     companion object {
         fun fromWireName(raw: String?): Pace = entries.firstOrNull { it.wireName == raw } ?: BALANCED
@@ -122,7 +122,10 @@ data class ProviderCapabilities(
             }
             if (lowerId.startsWith("volc") ||
                 lowerUrl.contains("volces.com") ||
-                lowerModel.contains("doubao")
+                lowerUrl.contains("bigmodel.cn") ||
+                lowerModel.contains("doubao") ||
+                lowerModel.startsWith("glm-4.5") ||
+                lowerModel.startsWith("glm-5")
             ) {
                 return ThinkingStyle.THINKING_OBJECT
             }
@@ -219,11 +222,19 @@ data class ModelProfile(
             ?: providers.firstOrNull()
             ?: ProviderPreset.defaults().first()
 
+    /** Effective HTTP vision/grounding provider (resolves Mode 2 Realtime -> Grounding cleanly). */
+    val effectiveVisionProvider: ProviderPreset
+        get() = if (apiProtocol.isRealtimeProtocol) {
+            activeGroundingProvider ?: activeProvider
+        } else {
+            activeProvider
+        }
+
     val activeEndpoint: String get() = activeProvider.baseUrl
     val model: String get() = activeProvider.model
     val fallbackModel: String get() = activeProvider.fallbackModel
     val apiProtocol: ApiProtocol get() = activeProvider.apiProtocol
-    val coordinateMode: CoordinateMode get() = activeProvider.capabilities.coordinateMode
+    val coordinateMode: CoordinateMode get() = effectiveVisionProvider.capabilities.coordinateMode
 
     val activeGroundingProvider: ProviderPreset?
         get() {

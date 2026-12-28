@@ -151,12 +151,85 @@ object TextSecurity {
         return true
     }
 
-    fun stripLineBreaksForSingleLine(s: String): String {
-        val sb = StringBuilder(s.length)
+    /** Variant for multiline text inputs allowing `\n`/`\r`/`\t` while keeping secret/bidi/control/surrogate rejection. */
+    fun cleanMultiline(s: String, maxCodePoints: Int): Boolean {
+        if (s.isBlank()) return false
+        if (codePointCount(s) > maxCodePoints) return false
         var i = 0
         while (i < s.length) {
             val cp = s.codePointAt(i)
-            if (!isLineBreak(cp) && !isControlOrLineSep(cp) && !isBidiControl(cp)) {
+            val isAllowedWhitespace = cp == '\n'.code || cp == '\r'.code || cp == '\t'.code
+            if ((!isAllowedWhitespace && isControlOrLineSep(cp)) || isBidiControl(cp)) return false
+            if (Character.isSurrogate(s[i]) && Character.charCount(cp) == 1) return false
+            i += Character.charCount(cp)
+        }
+        return true
+    }
+
+    /** Folds line breaks/tabs into single spaces so multi-line summaries/questions pass strict validation. */
+    fun foldLineBreaksToSpace(s: String): String {
+        val sb = StringBuilder(s.length)
+        var i = 0
+        var lastWasSpace = false
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            if (isLineBreak(cp) || cp == '\t'.code) {
+                if (!lastWasSpace) {
+                    sb.append(' ')
+                    lastWasSpace = true
+                }
+            } else {
+                sb.appendCodePoint(cp)
+                lastWasSpace = cp == ' '.code
+            }
+            i += Character.charCount(cp)
+        }
+        return sb.toString().trim()
+    }
+
+    fun containsSecretAcrossLineBreaks(s: String): Boolean {
+        if (containsSecret(s)) return true
+        var hasBreak = false
+        for (i in s.indices) {
+            val c = s[i]
+            if (c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029') {
+                hasBreak = true
+                break
+            }
+        }
+        if (!hasBreak) return false
+        val joined = buildString(s.length) {
+            for (i in s.indices) {
+                val c = s[i]
+                if (c != '\n' && c != '\r' && c != '\u0085' && c != '\u2028' && c != '\u2029') append(c)
+            }
+        }
+        return containsSecret(joined)
+    }
+
+    /**
+     * Normalizes line breaks for single-line inputs WITHOUT removing non-linebreak control chars or BiDi controls
+     * (so `TextSecurity.clean()` still strictly rejects `\u0000`, `\u001B`, `\u202E`, etc.).
+     * Leading/trailing line breaks are trimmed; internal line breaks/tabs fold to a single space `' '`
+     * to preserve token boundaries for secret detection and avoid gluing words together.
+     */
+    fun stripLineBreaksForSingleLine(s: String): String {
+        val sb = StringBuilder(s.length)
+        var i = 0
+        var pendingSpace = false
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            if (isLineBreak(cp) || cp == '\t'.code) {
+                if (sb.isNotEmpty()) {
+                    pendingSpace = true
+                }
+            } else {
+                if (pendingSpace) {
+                    if (cp != ' '.code && sb.last() != ' ') {
+                        sb.append(' ')
+                    }
+                    pendingSpace = false
+                }
                 sb.appendCodePoint(cp)
             }
             i += Character.charCount(cp)

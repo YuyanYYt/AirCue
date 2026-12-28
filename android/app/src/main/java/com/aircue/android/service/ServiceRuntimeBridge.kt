@@ -64,6 +64,12 @@ object ServiceRuntimeBridge {
     @Volatile
     var onStopRequested: (() -> Unit)? = null
 
+    @Volatile
+    var onOverlayCloseRequested: (() -> Unit)? = null
+
+    @Volatile
+    var onToggleMuteRequested: (() -> Unit)? = null
+
     fun attachAccessibility(service: AirCueAccessibilityService) {
         accessibilityRef.set(WeakReference(service))
         _accessibilityConnected.value = true

@@ -120,7 +120,12 @@ class MainActivity : ComponentActivity() {
     private fun requestMediaProjectionOnce() {
         val mgr = getSystemService(MediaProjectionManager::class.java) ?: return
         runCatching {
-            mediaProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mgr.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mgr.createScreenCaptureIntent()
+            }
+            mediaProjectionLauncher.launch(intent)
         }
     }
 }

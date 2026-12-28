@@ -83,11 +83,10 @@ class ActionBatch private constructor(
             return null
         }
 
-        // Circuit Breaker 2: app / window / title jump
+        // Circuit Breaker 2: app / window / title jump (do NOT invalidate on node-text signature changes during typing)
         if (freshSnapshot.packageName != packageName ||
             freshSnapshot.windowId != windowId ||
-            freshSnapshot.title != windowTitle ||
-            freshSnapshot.signature != windowSignature
+            freshSnapshot.title != windowTitle
         ) {
             invalidate()
             return null

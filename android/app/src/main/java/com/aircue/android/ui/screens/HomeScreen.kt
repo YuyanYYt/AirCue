@@ -81,6 +81,7 @@ fun HomeScreen(
     onSubmitInstruction: (String) -> Unit,
     onSetGuideMode: (Boolean) -> Unit,
     onSetOverlayEnabled: (Boolean) -> Unit,
+    onSetMuted: (Boolean) -> Unit,
     onClearAnnotations: () -> Unit,
     onSwitchProfile: (String) -> Unit,
     onOpenModels: () -> Unit,
@@ -319,6 +320,12 @@ fun HomeScreen(
                 label = if (state.overlayEnabled) "悬浮控制条：开" else "悬浮控制条：关",
                 active = state.overlayEnabled,
                 onClick = { onSetOverlayEnabled(!state.overlayEnabled) }
+            )
+            ToggleChipPill(
+                iconRes = if (state.isMuted) R.drawable.ic_volume_off else R.drawable.ic_volume_up,
+                label = if (state.isMuted) "静音：开" else "静音：关",
+                active = state.isMuted,
+                onClick = { onSetMuted(!state.isMuted) }
             )
             if (state.activeAnnotationsCount > 0) {
                 ToggleChipPill(

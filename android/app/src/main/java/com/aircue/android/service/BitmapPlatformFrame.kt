@@ -166,10 +166,11 @@ class BitmapPlatformFrame(
         val sy = dstH.toFloat() / srcH.toFloat()
         val cx = (spec.xPx * sx).coerceIn(0f, (dstW - 1).toFloat())
         val cy = (spec.yPx * sy).coerceIn(0f, (dstH - 1).toFloat())
-        val radius = (spec.radiusPx * ((sx + sy) * 0.5f)).coerceAtLeast(6f)
-        val arm = (spec.armPx * ((sx + sy) * 0.5f)).coerceAtLeast(radius + 3f)
+        // Draw hollow marker directly in output JPEG pixel space so downsampling never shrinks it to a dot.
+        val radius = spec.radiusPx.coerceIn(10, 20).toFloat()
+        val arm = spec.armPx.coerceIn(radius.toInt() + 6, 30).toFloat()
+        val gap = (radius * 0.48f).coerceAtLeast(5f)
 
-        // Outer white halo for contrast on dark backgrounds
         val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
@@ -182,8 +183,10 @@ class BitmapPlatformFrame(
         }
         for (p in arrayOf(haloPaint, redPaint)) {
             canvas.drawCircle(cx, cy, radius, p)
-            canvas.drawLine(cx - arm, cy, cx + arm, cy, p)
-            canvas.drawLine(cx, cy - arm, cx, cy + arm, p)
+            canvas.drawLine(cx - arm, cy, cx - gap, cy, p)
+            canvas.drawLine(cx + gap, cy, cx + arm, cy, p)
+            canvas.drawLine(cx, cy - arm, cx, cy - gap, p)
+            canvas.drawLine(cx, cy + gap, cx, cy + arm, p)
         }
     }
 }

@@ -20,8 +20,8 @@ object ModelPromptBuilder {
     const val TOOL_NAME = "operate"
 
     private val STANDARD_KINDS = listOf(
-        "click", "long_press", "move", "drag", "stroke", "scroll",
-        "inspect", "key", "global_action", "text", "search",
+        "click", "long_press", "drag", "stroke", "scroll",
+        "key", "global_action", "text",
         "activate", "close", "wait", "done", "ask", "release"
     )
 
@@ -53,14 +53,18 @@ object ModelPromptBuilder {
             } else {
                 append("所有坐标字段（x/y/w/h/from/to/points）均为相对当前画面的 0 到 1000 整数（0..1000）。")
             }
-            append("\n向下滚动 dy 为负，向上滚动 dy 为正。")
-            append("\n参数约束：仅填写当前 kind 必需字段，不要附带无关字段（例如 click 只需 kind/x/y，不要在非 done 动作中传 summary 或 completion）；scroll 使用 x/y/dx/dy，两点滑动请使用 drag 的 from/to。")
-            append("\n若用户只是提问、打招呼或确认是否听得到（无需操作界面），请直接用 done(summary=\"简短自然中文回答\") 或 ask(question=\"...\") 回复，不要空等 wait。")
+            append("\n滚动规则：页面滚动/翻页一律使用 scroll（x/y 为起点锚点，dx/dy 为千分比幅度，如向下看内容 dy=-500，向上看内容 dy=500，向右看内容 dx=-500，向左看内容 dx=500），切勿传 -1..-10 之类小数值，也不要用 drag 翻页。若用户仅要求向下/向上滑动而未指定查找目标，完成 1~2 次有效滚动后即可调用 done；若滚动后画面内容无变化说明已到达顶部/底部，禁止继续空滚。")
+            append("\n应用启动：打开或切换已安装应用时，优先调用 activate(app=\"应用名\")，不要退回桌面翻页找图标。")
+            append("\n点击与输入：若 <screen_context> 中目标唯一明确且标为 clickable/editable，可优先用 click_element(id)；否则用视觉中心 click(x,y)。若输入框已标为 focused，直接调用 text 输入，不要重复点击输入框。")
+            append("\n搜索/提交：输入文字后可调用 key([\"RETURN\"]) 触发输入法回车/搜索，或直接点击界面/键盘上的「搜索/发送/确认」按钮；若 RETURN 未生效，请直接点击按钮。")
+            append("\n参数约束：仅填写当前 kind 必需字段，不要附带无关字段（例如 click 只需 kind/x/y，可带简短 target 说明目标名；不要在非 done 动作中传 summary 或 completion）。")
+            append("\n闭环自纠：留意上一步执行回执与画面变化；若图片出现红十字标记且上步无变化，说明上一步点偏或未生效，请修正坐标或换用 click_element/activate；切勿重复点击开关或已选中项，不要在应用与桌面之间反复 BACK。")
             append("\n可用系统全局动作：BACK、HOME、RECENTS、NOTIFICATIONS、QUICK_SETTINGS（不含锁屏）。")
-            append("\n可用按键：RETURN、TAB、SHIFT+TAB、ESC、SPACE、BACKSPACE、FORWARD_DELETE、UP、DOWN、LEFT、RIGHT、CTRL+A、CTRL+Z、CTRL+L、CTRL+F（禁用 CTRL+C/X/V）。")
-            append("\nclose 仅支持 window（映射返回）；不支持强杀应用进程（app）。")
+            append("\n可用按键：RETURN、BACKSPACE、FORWARD_DELETE、CTRL+A（禁用剪贴板快捷键）。")
+            append("\nclose 仅支持 window（映射返回）；不支持强杀应用进程（app）或 tab。")
+            append("\n若用户只是提问、打招呼或确认是否听得到（无需操作界面），请直接用 done(summary=\"简短自然中文回答\") 或 ask(question=\"...\") 回复，不要空等 wait。")
             if (withElements && !guideMode) {
-                append("\n若当前画面已提供明确且唯一的无障碍节点 id，可优先使用 click_element。")
+                append("\n提示：若画面与节点列表冲突，以当前最新画面视觉位置为准。")
             }
             if (guideMode) {
                 append("\n当前为只标不点引导模式：严禁执行任何点击/输入/滚动动作，仅使用 annotate 或 clear_annotations 在屏幕上标记位置，并用 done/ask 说明。")
@@ -191,17 +195,19 @@ object ModelPromptBuilder {
         val props = LinkedHashMap<String, JsonValue>()
         props["kind"] = StrictJson.objOf(
             "type" to JsonValue.Str("string"),
-            "enum" to JsonValue.Arr(kinds.map { JsonValue.Str(it) })
+            "enum" to JsonValue.Arr(kinds.map { JsonValue.Str(it) }),
+            "description" to JsonValue.Str("要执行的动作类型。")
         )
         props["x"] = coordProp()
         props["y"] = coordProp()
         props["ms"] = StrictJson.objOf(
             "type" to JsonValue.Str("integer"),
             "minimum" to JsonValue.NumInt(0),
-            "maximum" to JsonValue.NumInt(10_000)
+            "maximum" to JsonValue.NumInt(10_000),
+            "description" to JsonValue.Str("仅用于 wait：等待毫秒数。")
         )
-        props["summary"] = StrictJson.objOf("type" to JsonValue.Str("string"))
-        props["question"] = StrictJson.objOf("type" to JsonValue.Str("string"))
+        props["summary"] = StrictJson.objOf("type" to JsonValue.Str("string"), "description" to JsonValue.Str("仅用于 done：简短中文结果或回答。"))
+        props["question"] = StrictJson.objOf("type" to JsonValue.Str("string"), "description" to JsonValue.Str("仅用于 ask：向用户确认的问题。"))
         props["decision_required"] = StrictJson.objOf("type" to JsonValue.Str("boolean"))
         props["completion"] = StrictJson.objOf(
             "type" to JsonValue.Str("string"),
@@ -217,7 +223,7 @@ object ModelPromptBuilder {
         props["remaining"] = StrictJson.objOf("type" to JsonValue.Str("string"))
         props["intent"] = StrictJson.objOf("type" to JsonValue.Str("string"))
         props["thought"] = StrictJson.objOf("type" to JsonValue.Str("string"))
-        props["target"] = StrictJson.objOf("type" to JsonValue.Str("string"))
+        props["target"] = StrictJson.objOf("type" to JsonValue.Str("string"), "description" to JsonValue.Str("目标控件简短名称（如按钮文字），辅助定位校准。"))
 
         if (guideMode) {
             props["w"] = coordProp()
@@ -246,23 +252,26 @@ object ModelPromptBuilder {
                 "minimum" to JsonValue.NumInt(0),
                 "maximum" to JsonValue.NumInt(5_000)
             )
-            props["dx"] = StrictJson.objOf("type" to JsonValue.Str("integer"))
-            props["dy"] = StrictJson.objOf("type" to JsonValue.Str("integer"))
+            props["dx"] = StrictJson.objOf("type" to JsonValue.Str("integer"), "description" to JsonValue.Str("scroll 水平千分比幅度（负数向右看内容）。"))
+            props["dy"] = StrictJson.objOf("type" to JsonValue.Str("integer"), "description" to JsonValue.Str("scroll 垂直千分比幅度（负数向下看内容，如 -500；正数向上看）。"))
             props["from"] = pointSchema
             props["to"] = pointSchema
-            props["text"] = StrictJson.objOf("type" to JsonValue.Str("string"))
+            props["text"] = StrictJson.objOf("type" to JsonValue.Str("string"), "description" to JsonValue.Str("仅用于 text：要输入的文本。"))
             props["keys"] = StrictJson.objOf(
                 "type" to JsonValue.Str("array"),
-                "items" to StrictJson.objOf("type" to JsonValue.Str("string"))
+                "items" to StrictJson.objOf("type" to JsonValue.Str("string")),
+                "description" to JsonValue.Str("仅用于 key：RETURN、BACKSPACE、FORWARD_DELETE 或 [\"CTRL\",\"A\"]。")
             )
             props["action"] = StrictJson.objOf(
                 "type" to JsonValue.Str("string"),
-                "enum" to JsonValue.Arr(GlobalActionType.entries.map { JsonValue.Str(it.name) })
+                "enum" to JsonValue.Arr(GlobalActionType.entries.map { JsonValue.Str(it.name) }),
+                "description" to JsonValue.Str("仅用于 global_action。")
             )
-            props["app"] = StrictJson.objOf("type" to JsonValue.Str("string"))
+            props["app"] = StrictJson.objOf("type" to JsonValue.Str("string"), "description" to JsonValue.Str("仅用于 activate：应用名称或包名。"))
             props["close_target"] = StrictJson.objOf(
                 "type" to JsonValue.Str("string"),
-                "enum" to StrictJson.arrOf(JsonValue.Str("window"), JsonValue.Str("tab"))
+                "enum" to StrictJson.arrOf(JsonValue.Str("window")),
+                "description" to JsonValue.Str("仅支持 window（映射返回键）。")
             )
             if (!realtimeOnly) {
                 props["points"] = StrictJson.objOf(

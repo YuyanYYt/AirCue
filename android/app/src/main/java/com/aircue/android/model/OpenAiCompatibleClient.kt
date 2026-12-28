@@ -57,6 +57,7 @@ class OpenAiCompatibleClient(
     )
 
     private val streamOptionsRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val parallelToolCallsRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
 
     /**
      * Single-pass resize + optional offscreen red-cross + JPEG encode helper timed under T5.
@@ -110,27 +111,23 @@ class OpenAiCompatibleClient(
             !envelope.isReflection && preset.thinking == ThinkingMode.OFF
         val includeStreamOptions = preset.apiProtocol == ApiProtocol.CHAT &&
             normalizedEndpoint !in streamOptionsRejectedEndpoints
+        val includeParallelField = normalizedEndpoint !in parallelToolCallsRejectedEndpoints
 
         return budgetGate.withForeground(normalizedEndpoint) {
             var usedStreamOptions = includeStreamOptions
-            var initial = try {
-                executeWithRetry(
-                    url = targetUrl,
-                    apiKey = cleanKey,
-                    endpointKey = normalizedEndpoint,
-                    preset = preset,
-                    envelope = envelope,
-                    useTools = useTools,
-                    enableParallel = enableParallel,
-                    includeStreamOptions = usedStreamOptions,
-                    onEvent = onEvent
-                )
-            } catch (e: HttpStatusRejectedException) {
-                if (e.httpStatus == 400 && usedStreamOptions) {
-                    // Some strict OpenAI-compatible relays reject `stream_options.include_usage`.
-                    streamOptionsRejectedEndpoints.add(normalizedEndpoint)
-                    usedStreamOptions = false
-                    executeWithRetry(
+            var usedParallelField = includeParallelField
+            var downgradedStreamOptions = false
+            var downgradedParallelField = false
+            var attemptsLeft = 2
+            var initial: StreamResult
+            while (true) {
+                val sentParallelField = useTools && usedParallelField && (
+                    enableParallel ||
+                        envelope.isReflection ||
+                        !(preset.thinking == ThinkingMode.OFF && preset.capabilities.forcedToolChoiceSupported)
+                    )
+                try {
+                    initial = executeWithRetry(
                         url = targetUrl,
                         apiKey = cleanKey,
                         endpointKey = normalizedEndpoint,
@@ -138,11 +135,38 @@ class OpenAiCompatibleClient(
                         envelope = envelope,
                         useTools = useTools,
                         enableParallel = enableParallel,
-                        includeStreamOptions = false,
+                        includeStreamOptions = usedStreamOptions,
+                        includeParallelToolCalls = usedParallelField,
                         onEvent = onEvent
                     )
-                } else {
-                    throw e
+                    // Only persist endpoint capability downgrades AFTER the downgraded request actually succeeds,
+                    // preventing unrelated HTTP 400s from permanently poisoning endpoint caches.
+                    if (downgradedStreamOptions) streamOptionsRejectedEndpoints.add(normalizedEndpoint)
+                    if (downgradedParallelField) parallelToolCallsRejectedEndpoints.add(normalizedEndpoint)
+                    break
+                } catch (e: HttpStatusRejectedException) {
+                    if (e.httpStatus != 400 || attemptsLeft <= 0) throw e
+                    val msg = e.message.orEmpty().lowercase(Locale.ROOT)
+                    when {
+                        usedStreamOptions && ("stream_options" in msg || "include_usage" in msg) -> {
+                            usedStreamOptions = false
+                            downgradedStreamOptions = true
+                        }
+                        sentParallelField && "parallel_tool_calls" in msg -> {
+                            usedParallelField = false
+                            downgradedParallelField = true
+                        }
+                        usedStreamOptions -> {
+                            usedStreamOptions = false
+                            downgradedStreamOptions = true
+                        }
+                        sentParallelField -> {
+                            usedParallelField = false
+                            downgradedParallelField = true
+                        }
+                        else -> throw e
+                    }
+                    attemptsLeft--
                 }
             }
 
@@ -163,6 +187,7 @@ class OpenAiCompatibleClient(
                     useTools = useTools,
                     enableParallel = false,
                     includeStreamOptions = usedStreamOptions,
+                    includeParallelToolCalls = usedParallelField,
                     rescueReasoningText = initial.reasoningText,
                     onEvent = onEvent
                 )
@@ -210,11 +235,16 @@ class OpenAiCompatibleClient(
         useTools: Boolean,
         enableParallel: Boolean,
         includeStreamOptions: Boolean,
-        rescueReasoningText: String? = null
+        rescueReasoningText: String? = null,
+        includeParallelToolCalls: Boolean = true,
     ): String {
         val obj = when (preset.apiProtocol) {
-            ApiProtocol.CHAT -> buildChatBody(preset, envelope, useTools, enableParallel, includeStreamOptions, rescueReasoningText)
-            ApiProtocol.RESPONSES -> buildResponsesBody(preset, envelope, useTools, enableParallel, rescueReasoningText)
+            ApiProtocol.CHAT -> buildChatBody(
+                preset, envelope, useTools, enableParallel, includeStreamOptions, includeParallelToolCalls, rescueReasoningText
+            )
+            ApiProtocol.RESPONSES -> buildResponsesBody(
+                preset, envelope, useTools, enableParallel, includeParallelToolCalls, rescueReasoningText
+            )
             ApiProtocol.REALTIME, ApiProtocol.WEBRTC -> throw IllegalArgumentException("实时协议不走 HTTP 请求。")
         }
         return StrictJson.stringify(obj, sortObjectKeys = true)
@@ -226,6 +256,7 @@ class OpenAiCompatibleClient(
         useTools: Boolean,
         enableParallel: Boolean,
         includeStreamOptions: Boolean,
+        includeParallelToolCalls: Boolean,
         rescueReasoningText: String?
     ): JsonValue.Obj {
         val messages = mutableListOf<JsonValue>()
@@ -248,7 +279,7 @@ class OpenAiCompatibleClient(
             messages.add(
                 StrictJson.objOf(
                     "role" to JsonValue.Str("assistant"),
-                    "content" to JsonValue.Str("（已完成的推理草稿）\n${rescueReasoningText.take(4000)}")
+                    "content" to JsonValue.Str("（已完成的推理草稿）\n${rescueReasoningText.takeLast(1800)}")
                 )
             )
             messages.add(
@@ -277,9 +308,12 @@ class OpenAiCompatibleClient(
             )
             fields["tools"] = toolsArr
             when {
-                envelope.isReflection -> fields["tool_choice"] = JsonValue.Str("none")
+                envelope.isReflection -> {
+                    if (includeParallelToolCalls) fields["parallel_tool_calls"] = JsonValue.Bool(false)
+                    fields["tool_choice"] = JsonValue.Str("auto")
+                }
                 enableParallel -> {
-                    fields["parallel_tool_calls"] = JsonValue.Bool(true)
+                    if (includeParallelToolCalls) fields["parallel_tool_calls"] = JsonValue.Bool(true)
                     fields["tool_choice"] = JsonValue.Str("auto")
                 }
                 preset.thinking == ThinkingMode.OFF && preset.capabilities.forcedToolChoiceSupported -> {
@@ -288,7 +322,10 @@ class OpenAiCompatibleClient(
                         "function" to StrictJson.objOf("name" to JsonValue.Str(ModelPromptBuilder.TOOL_NAME))
                     )
                 }
-                else -> fields["tool_choice"] = JsonValue.Str("auto")
+                else -> {
+                    if (includeParallelToolCalls) fields["parallel_tool_calls"] = JsonValue.Bool(false)
+                    fields["tool_choice"] = JsonValue.Str("auto")
+                }
             }
         } else if (envelope.requireStructuredJsonOutput || !envelope.useTools) {
             fields["response_format"] = StrictJson.objOf("type" to JsonValue.Str("json_object"))
@@ -301,6 +338,7 @@ class OpenAiCompatibleClient(
         envelope: ModelRequestEnvelope,
         useTools: Boolean,
         enableParallel: Boolean,
+        includeParallelToolCalls: Boolean,
         rescueReasoningText: String?
     ): JsonValue.Obj {
         val input = mutableListOf<JsonValue>()
@@ -317,7 +355,7 @@ class OpenAiCompatibleClient(
             input.add(
                 StrictJson.objOf(
                     "role" to JsonValue.Str("assistant"),
-                    "content" to JsonValue.Str("（已完成的推理草稿）\n${rescueReasoningText.take(4000)}")
+                    "content" to JsonValue.Str("（已完成的推理草稿）\n${rescueReasoningText.takeLast(1800)}")
                 )
             )
             input.add(
@@ -343,9 +381,12 @@ class OpenAiCompatibleClient(
                 envelope = envelope
             )
             when {
-                envelope.isReflection -> fields["tool_choice"] = JsonValue.Str("none")
+                envelope.isReflection -> {
+                    if (includeParallelToolCalls) fields["parallel_tool_calls"] = JsonValue.Bool(false)
+                    fields["tool_choice"] = JsonValue.Str("auto")
+                }
                 enableParallel -> {
-                    fields["parallel_tool_calls"] = JsonValue.Bool(true)
+                    if (includeParallelToolCalls) fields["parallel_tool_calls"] = JsonValue.Bool(true)
                     fields["tool_choice"] = JsonValue.Str("auto")
                 }
                 preset.thinking == ThinkingMode.OFF && preset.capabilities.forcedToolChoiceSupported -> {
@@ -354,7 +395,10 @@ class OpenAiCompatibleClient(
                         "name" to JsonValue.Str(ModelPromptBuilder.TOOL_NAME)
                     )
                 }
-                else -> fields["tool_choice"] = JsonValue.Str("auto")
+                else -> {
+                    if (includeParallelToolCalls) fields["parallel_tool_calls"] = JsonValue.Bool(false)
+                    fields["tool_choice"] = JsonValue.Str("auto")
+                }
             }
         } else {
             fields["text"] = StrictJson.objOf(
@@ -541,6 +585,7 @@ class OpenAiCompatibleClient(
         useTools: Boolean,
         enableParallel: Boolean,
         includeStreamOptions: Boolean,
+        includeParallelToolCalls: Boolean = true,
         rescueReasoningText: String? = null,
         onEvent: suspend (ModelStreamEvent) -> Unit
     ): StreamResult {
@@ -556,7 +601,8 @@ class OpenAiCompatibleClient(
                 useTools = useTools,
                 enableParallel = enableParallel,
                 includeStreamOptions = includeStreamOptions,
-                rescueReasoningText = rescueReasoningText
+                rescueReasoningText = rescueReasoningText,
+                includeParallelToolCalls = includeParallelToolCalls,
             )
             executeSingleStream(
                 url = url,

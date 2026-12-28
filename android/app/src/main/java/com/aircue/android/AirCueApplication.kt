@@ -184,7 +184,8 @@ class AirCueApplication : Application() {
         val memoryStore = LocalMemoryStore(File(filesDir, "memories.json"))
         val modelClient = OpenAiCompatibleClient(
             httpClient = AirCueHttpClient.shared,
-            telemetry = telemetry,
+            // Telemetry (T6 + token usage) is recorded once with full runId/step in AirCueSession.
+            telemetry = null,
             nanoClock = nanoClock,
         )
         val localActionPlanner = LocalActionPlanner(nanoClock = nanoClock)
@@ -204,8 +205,10 @@ class AirCueApplication : Application() {
         val profilePort = AndroidProfilePort(
             store = profileStore,
             memoryStore = memoryStore,
+            prefsFile = File(filesDir, "profiles/app_prefs.json"),
             telemetry = telemetry,
             onRouteLabelProvider = { audioRouteLabelRef.get() },
+            installedAppsProvider = { loadInstalledAppsCached().map { it.label }.distinct() },
         )
 
         lifecycleGuard = SystemLifecycleGuard(
@@ -227,7 +230,9 @@ class AirCueApplication : Application() {
                 systemGuard.refreshPermissions()
             },
             onGeometryChanged = { _, _ ->
-                // ScreenGeometry epoch already incremented inside SystemLifecycleGuard.
+                if (::captureManager.isInitialized) {
+                    captureManager.resizeProjectionIfNeeded()
+                }
             },
         )
 
@@ -365,6 +370,10 @@ class AirCueApplication : Application() {
             override fun stopSpeaking() {
                 ttsManager.stopSpeaking()
             }
+
+            override fun setOutputMuted(muted: Boolean) {
+                ttsManager.setMuted(muted)
+            }
         }
 
         val permissionNavigator = object : PermissionNavigator {
@@ -443,6 +452,12 @@ class AirCueApplication : Application() {
         }
         ServiceRuntimeBridge.onSteeringTextSubmitted = { text ->
             session.onSubmitTextInstruction(text)
+        }
+        ServiceRuntimeBridge.onOverlayCloseRequested = {
+            session.onSetOverlayEnabled(false)
+        }
+        ServiceRuntimeBridge.onToggleMuteRequested = {
+            session.onSetMuted(!session.homeState.value.isMuted)
         }
 
         AirCueAccessibilityService.windowSecurityCallback = { pkg, activity, title, isPwd, isSecure ->
@@ -528,6 +543,13 @@ class AirCueApplication : Application() {
         mainThreadRunner: MainThreadRunner,
     ): StreamingAsrClient {
         val profile = store.loadSnapshot().activeProfile
+        if (profile.recognition == SpeechSource.SYSTEM) {
+            return AndroidSpeechRecognizerAdapter(
+                backend = AndroidPlatformSpeechRecognizerBackend(this),
+                mainRunner = mainThreadRunner,
+                config = config,
+            )
+        }
         val endpoint = profile.effectiveVoiceEndpoint.trim()
         val voiceModel = profile.effectiveVoiceModel.trim()
         val endpointHost = runCatching { java.net.URI(endpoint).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -543,7 +565,7 @@ class AirCueApplication : Application() {
             voiceModel.contains("seedasr", ignoreCase = true) ||
             voiceModel.contains("sauc", ignoreCase = true)
 
-        if (endpoint.isBlank() || (profile.recognition == SpeechSource.SYSTEM && !wantsBailianByModel && !wantsArkSeed)) {
+        if (endpoint.isBlank()) {
             return AndroidSpeechRecognizerAdapter(
                 backend = AndroidPlatformSpeechRecognizerBackend(this),
                 mainRunner = mainThreadRunner,
@@ -709,13 +731,15 @@ class AirCueApplication : Application() {
         val completed = client.streamTurn(profile = profile, apiKey = key, envelope = envelope)
         val rawActions = mutableListOf<Action>()
         var rejectedKind: String? = null
+        var extractedTarget: String? = null
         if (completed.finishReason != "length") {
             if (completed.toolCalls.isNotEmpty()) {
                 for (tc in completed.toolCalls) {
                     val parsedAction = parseRawModelActionToNormalized(
-                        tc.argumentsJson, request.coordinateMode, request.geometry,
+                        tc.argumentsJson, request.coordinateMode, request.geometry, request.isFocusedMultiLine,
                     )
                     if (parsedAction != null) {
+                        if (extractedTarget == null) extractedTarget = extractSafeTarget(tc.argumentsJson)
                         rawActions += parsedAction
                     } else {
                         val meta = extractSafeActionMeta(tc.argumentsJson)
@@ -739,10 +763,15 @@ class AirCueApplication : Application() {
                 }
             } else if (completed.text.isNotBlank()) {
                 val trimmed = ReplyAccumulator.stripCodeFence(completed.text.trim())
-                if (trimmed.startsWith('{')) {
-                    parseRawModelActionToNormalized(
-                        trimmed, request.coordinateMode, request.geometry,
-                    )?.let { rawActions += it }
+                for (candidateJson in extractBalancedJsonObjects(trimmed)) {
+                    val parsed = parseRawModelActionToNormalized(
+                        candidateJson, request.coordinateMode, request.geometry, request.isFocusedMultiLine,
+                    )
+                    if (parsed != null) {
+                        extractedTarget = extractSafeTarget(candidateJson)
+                        rawActions += parsed
+                        break
+                    }
                 }
                 if (rawActions.isEmpty()) {
                     when (val dr = DrawingDslParser.parse(trimmed)) {
@@ -752,7 +781,13 @@ class AirCueApplication : Application() {
                                     val norm = CoordinateMapper.normalizeModelAction(
                                         cmd.action, request.coordinateMode, request.geometry,
                                     ).getOrNull() ?: continue
-                                    val validated = ActionValidator.validate(norm)
+                                    val prepared = if (!request.isFocusedMultiLine && norm is Action.Text) {
+                                        if (TextSecurity.containsSecretAcrossLineBreaks(norm.text)) continue
+                                        Action.Text(TextSecurity.stripLineBreaksForSingleLine(norm.text))
+                                    } else {
+                                        norm
+                                    }
+                                    val validated = ActionValidator.validate(prepared, allowMultilineText = request.isFocusedMultiLine)
                                     if (validated is ValidationResult.Valid) {
                                         rawActions += validated.action
                                     }
@@ -781,6 +816,7 @@ class AirCueApplication : Application() {
             usageAvailable = completed.usage.usageAvailable,
             ttftMs = completed.ttftMs,
             isVoiceChannel = false,
+            targetLabel = extractedTarget,
         )
     }
 
@@ -793,11 +829,63 @@ class AirCueApplication : Application() {
         rawJson: String,
         coordinateMode: CoordinateMode,
         geometry: com.aircue.android.safety.ScreenGeometry,
+        allowMultilineText: Boolean = false,
     ): Action? {
-        val result = ActionValidator.validateModelJson(rawJson) { raw ->
-            CoordinateMapper.normalizeModelAction(raw, coordinateMode, geometry).getOrNull()
-        }
+        val result = ActionValidator.validateModelJson(
+            raw = rawJson,
+            normalizer = { raw -> CoordinateMapper.normalizeModelAction(raw, coordinateMode, geometry).getOrNull() },
+            allowMultilineText = allowMultilineText,
+        )
         return (result as? ValidationResult.Valid)?.action
+    }
+
+    private fun extractSafeTarget(rawJson: String): String? {
+        val obj = (StrictJson.parse(rawJson, repairCommas = true) as? StrictJsonResult.Success)
+            ?.value?.asObjOrNull() ?: return null
+        return obj["target"]?.asStringOrNull()?.trim()?.takeIf { it.isNotEmpty() && !TextSecurity.containsSecret(it) }?.take(32)
+    }
+
+    private fun extractBalancedJsonObjects(raw: String, maxCandidates: Int = 16, maxAttempts: Int = 32): List<String> {
+        val results = ArrayList<String>(2)
+        var i = 0
+        var attempts = 0
+        while (i < raw.length && results.size < maxCandidates && attempts < maxAttempts) {
+            val start = raw.indexOf('{', i)
+            if (start < 0) break
+            attempts++
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var end = -1
+            for (j in start until raw.length) {
+                val c = raw[j]
+                if (inString) {
+                    if (escaped) escaped = false
+                    else if (c == '\\') escaped = true
+                    else if (c == '"') inString = false
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                end = j
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (end < 0) {
+                // Skip orphan unclosed '{' and keep scanning for valid JSON objects later in text.
+                i = start + 1
+                continue
+            }
+            results.add(raw.substring(start, end + 1))
+            i = end + 1
+        }
+        return results
     }
 
     /** Extracts only action kind and sorted field names (never values/text/secrets) for diagnostics. */
@@ -842,12 +930,16 @@ class AirCueApplication : Application() {
             val pm = packageManager
             val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
-            val list = resolved.map { info ->
-                InstalledAppInfo(
-                    packageName = info.activityInfo.packageName,
-                    label = info.loadLabel(pm).toString(),
-                )
-            }
+            val list = resolved
+                .map { info ->
+                    Triple(
+                        (info.activityInfo.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0,
+                        info.loadLabel(pm).toString(),
+                        info.activityInfo.packageName,
+                    )
+                }
+                .sortedWith(compareBy<Triple<Boolean, String, String>>({ it.first }, { it.second.lowercase() }))
+                .map { (_, label, pkg) -> InstalledAppInfo(packageName = pkg, label = label) }
             cachedInstalledApps = list
             cachedAppsAtMs = now
             return list
@@ -919,28 +1011,85 @@ private class LocalMemoryStore(private val file: File) {
 private class AndroidProfilePort(
     private val store: ProfileStore,
     private val memoryStore: LocalMemoryStore,
+    private val prefsFile: File,
     private val telemetry: LatencyTimeline,
     private val onRouteLabelProvider: () -> String,
+    private val installedAppsProvider: () -> List<String> = { emptyList() },
 ) : SessionProfilePort {
 
     @Volatile private var strictModeFlag = false
     @Volatile private var controlledPasteFlag = false
     @Volatile private var experimentalAecFlag = false
+    @Volatile private var outputMutedFlag = false
+
+    init {
+        loadAppPrefs()
+    }
+
+    private fun loadAppPrefs() {
+        if (!prefsFile.exists() || java.nio.file.Files.isSymbolicLink(prefsFile.toPath())) return
+        val raw = runCatching { prefsFile.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return
+        val obj = (StrictJson.parse(raw, maxBytes = 8_192) as? StrictJsonResult.Success)?.value?.asObjOrNull() ?: return
+        strictModeFlag = obj["strictMode"]?.asBoolOrNull() ?: false
+        controlledPasteFlag = obj["controlledPasteEnabled"]?.asBoolOrNull() ?: false
+        experimentalAecFlag = obj["experimentalHardwareAec"]?.asBoolOrNull() ?: false
+        outputMutedFlag = obj["outputMuted"]?.asBoolOrNull() ?: false
+    }
+
+    private fun saveAppPrefs() {
+        val targetPath = prefsFile.toPath()
+        if (java.nio.file.Files.isSymbolicLink(targetPath)) return
+        var tmp: File? = null
+        try {
+            val parent = prefsFile.parentFile ?: return
+            if (!parent.exists()) parent.mkdirs()
+            val payload = StrictJson.stringify(
+                StrictJson.objOf(
+                    "strictMode" to JsonValue.Bool(strictModeFlag),
+                    "controlledPasteEnabled" to JsonValue.Bool(controlledPasteFlag),
+                    "experimentalHardwareAec" to JsonValue.Bool(experimentalAecFlag),
+                    "outputMuted" to JsonValue.Bool(outputMutedFlag),
+                ),
+                sortObjectKeys = true,
+            ).toByteArray(StandardCharsets.UTF_8)
+            val createdTmp = File(parent, "${prefsFile.name}.${UUID.randomUUID()}.tmp")
+            tmp = createdTmp
+            val perms = java.util.EnumSet.of(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            )
+            java.nio.file.Files.createFile(createdTmp.toPath(), java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms))
+            java.io.FileOutputStream(createdTmp).use { out ->
+                out.write(payload)
+                out.fd.sync()
+            }
+            try {
+                java.nio.file.Files.move(createdTmp.toPath(), targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                java.nio.file.Files.move(createdTmp.toPath(), targetPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            tmp = null
+        } catch (_: Exception) {
+            tmp?.delete()
+        }
+    }
 
     override fun loadUiState(): ModelConfigUiState = buildUiState()
 
-    override fun activeCoordinateMode(): CoordinateMode = store.loadSnapshot().activeProfile.coordinateMode
+    override fun activeCoordinateMode(): CoordinateMode =
+        store.loadSnapshot().activeProfile.effectiveVisionProvider.capabilities.coordinateMode
 
     override fun activeModelSignature(): SharedVisionKVSession.KvSignature {
         val p = store.loadSnapshot().activeProfile
-        val preset = p.activeProvider
+        val preset = p.effectiveVisionProvider
+        val coordMode = preset.capabilities.coordinateMode
         val toolsStr = if (preset.useToolCalls) {
             ModelPromptBuilder.deterministicToolsString(
                 apiProtocol = preset.apiProtocol,
                 guideMode = false,
                 withElements = true,
                 siteEvidence = false,
-                coordinateMode = p.coordinateMode,
+                coordinateMode = coordMode,
             )
         } else {
             ""
@@ -953,14 +1102,21 @@ private class AndroidProfilePort(
             guideMode = false,
             useToolCalls = preset.useToolCalls,
             withElements = true,
-            coordinateMode = p.coordinateMode.name,
+            coordinateMode = coordMode.name,
             toolsJsonHash = hash,
         )
     }
 
+    override fun installedAppLabels(): List<String> = installedAppsProvider()
+
     override fun isStrictMode(): Boolean = strictModeFlag
     override fun isControlledPasteEnabled(): Boolean = controlledPasteFlag
     override fun isDualBrainEnabled(): Boolean = store.loadSnapshot().activeProfile.dualBrainEnabled
+    override fun isOutputMuted(): Boolean = outputMutedFlag
+    override fun setOutputMutedPref(muted: Boolean) {
+        outputMutedFlag = muted
+        saveAppPrefs()
+    }
     fun isExperimentalHardwareAecEnabled(): Boolean = experimentalAecFlag
     override fun maxImageEdge(): Int = store.loadSnapshot().activeProfile.pace.imageLimit
     override fun jpegQuality(): Int = store.loadSnapshot().activeProfile.pace.jpegQuality
@@ -1038,6 +1194,7 @@ private class AndroidProfilePort(
             strictModeFlag = draft.strictMode
             controlledPasteFlag = draft.controlledPasteEnabled
             experimentalAecFlag = draft.experimentalHardwareAec
+            saveAppPrefs()
 
             if (draft.clearPrimaryApiKey) {
                 store.clearKey(saved.activeEndpoint)
@@ -1082,7 +1239,7 @@ private class AndroidProfilePort(
 
     override fun toggleCoordinateMode(mode: CoordinateMode): ModelConfigUiState {
         val current = store.loadSnapshot().activeProfile
-        val preset = current.activeProvider
+        val preset = current.effectiveVisionProvider
         val updatedPreset = preset.copy(capabilities = preset.capabilities.copy(coordinateMode = mode))
         val updatedList = current.providers.map { if (it.id == preset.id) updatedPreset else it }
         store.saveActiveProfile(current.copy(providers = updatedList))

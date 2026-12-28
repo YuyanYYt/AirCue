@@ -267,14 +267,24 @@ object DestructiveGuard {
             )
         }
 
-        // 7. System Settings changes require confirmation.
+        // 7. System Settings mutations require confirmation; vertical read-only scroll and navigation back/home stay usable.
         if (PasswordManagerBlocklist.isSystemSettingsPackage(ctx.packageName)) {
-            return confirmOrAllow(
-                ctx = ctx,
-                risk = RiskLevel.HIGH,
-                reason = "系统设置变更需要人工确认。",
-                ruleName = "system_settings_confirm",
-            )
+            val isSafeVerticalScroll = action is Action.Scroll &&
+                kotlin.math.abs(action.dy) >= kotlin.math.abs(action.dx) * 2
+            val isSafeNavigation = isSafeVerticalScroll ||
+                (action is Action.GlobalAction && action.action in setOf(
+                    GlobalActionType.BACK,
+                    GlobalActionType.HOME,
+                    GlobalActionType.RECENTS,
+                ))
+            if (!isSafeNavigation) {
+                return confirmOrAllow(
+                    ctx = ctx,
+                    risk = RiskLevel.HIGH,
+                    reason = "系统设置变更需要人工确认。",
+                    ruleName = "system_settings_confirm",
+                )
+            }
         }
 
         // 8. Global actions: QUICK_SETTINGS rated MEDIUM; all respect strictMode.

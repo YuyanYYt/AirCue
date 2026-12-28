@@ -162,6 +162,16 @@ class EndpointAndProfileTest {
         assertEquals(CompositionMode.REALTIME_PLUS_VISION, hybrid.compositionMode)
         assertTrue(LiveModelRouting.hasDedicatedGroundingVL(hybrid))
         assertNotNull(hybrid.activeGroundingProvider)
+        assertEquals(CoordinateMode.NORMALIZED_1000, hybrid.coordinateMode)
+
+        // Mode 2 coordinateMode must delegate to effectiveVisionProvider (grounding provider), not realtime provider.
+        val hybridPixelGrounding = hybrid.copy(
+            providers = hybrid.providers.map { p ->
+                if (p.id == "vl") p.copy(capabilities = p.capabilities.copy(coordinateMode = CoordinateMode.IMAGE_PIXELS))
+                else p.copy(capabilities = p.capabilities.copy(coordinateMode = CoordinateMode.NORMALIZED_1000))
+            }
+        )
+        assertEquals(CoordinateMode.IMAGE_PIXELS, hybridPixelGrounding.coordinateMode)
     }
 
     @Test

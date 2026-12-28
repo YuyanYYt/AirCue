@@ -171,6 +171,7 @@ data class SteeringPillState(
     val privacyLevel: PrivacyLevel = PrivacyLevel.NONE,
     val privacyBadge: String = "",
     val guideMode: Boolean = false,
+    val isMuted: Boolean = false,
     val isTextInputActive: Boolean = false,
     val micPreemptedWarning: Boolean = false,
     val audioRouteLabel: String = "P2 外放半双工",
@@ -187,6 +188,7 @@ data class HomeUiState(
     val profiles: List<ProfileSummaryUi> = emptyList(),
     val guideMode: Boolean = false,
     val overlayEnabled: Boolean = true,
+    val isMuted: Boolean = false,
     val activeAnnotationsCount: Int = 0,
     val lastActionSummary: LastActionSummaryUi? = null,
     val permissions: PermissionHealthState = PermissionHealthState(),
@@ -270,6 +272,7 @@ interface EngineUiController {
     fun onSubmitTextInstruction(text: String)
     fun onSetGuideMode(enabled: Boolean)
     fun onSetOverlayEnabled(enabled: Boolean)
+    fun onSetMuted(muted: Boolean)
     fun onClearAnnotations()
     fun onSwitchProfile(name: String)
     fun onSetPillTextInputActive(active: Boolean)

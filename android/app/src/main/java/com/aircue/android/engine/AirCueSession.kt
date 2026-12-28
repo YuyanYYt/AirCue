@@ -70,7 +70,8 @@ data class PlannedModelStep(
     val cacheMissTokens: Long? = null,
     val usageAvailable: Boolean = false,
     val ttftMs: Long = 0L,
-    val isVoiceChannel: Boolean = false
+    val isVoiceChannel: Boolean = false,
+    val targetLabel: String? = null,
 )
 
 data class ModelStepRequest(
@@ -79,7 +80,8 @@ data class ModelStepRequest(
     val coordinateMode: CoordinateMode,
     val isReflection: Boolean,
     val guideMode: Boolean,
-    val hasWindowElements: Boolean
+    val hasWindowElements: Boolean,
+    val isFocusedMultiLine: Boolean = false,
 )
 
 fun interface SessionModelPlanner {
@@ -101,6 +103,7 @@ interface SessionVoicePort {
     fun setHardMuted(muted: Boolean, reason: String)
     fun speakFeedback(text: String)
     fun stopSpeaking()
+    fun setOutputMuted(muted: Boolean) {}
 }
 
 interface SessionProfilePort {
@@ -111,6 +114,8 @@ interface SessionProfilePort {
     fun isStrictMode(): Boolean
     fun isControlledPasteEnabled(): Boolean
     fun isDualBrainEnabled(): Boolean
+    fun isOutputMuted(): Boolean = false
+    fun setOutputMutedPref(muted: Boolean) {}
     fun maxImageEdge(): Int
     fun jpegQuality(): Int
     fun saveProfile(draft: ProfileEditDraft): ModelConfigUiState
@@ -123,6 +128,7 @@ interface SessionProfilePort {
     fun deleteMemory(id: String): ModelConfigUiState
     fun clearMemories(): ModelConfigUiState
     fun memoryPromptSummary(): String = ""
+    fun installedAppLabels(): List<String> = emptyList()
 }
 
 /**
@@ -177,12 +183,13 @@ class AirCueSession(
     private val isBusyOrQueued = AtomicBoolean(false)
     private val dictationProtected = AtomicBoolean(false)
     private val runLock = Any()
+    private val pillLock = Any()
     private var activeRunJob: Job? = null
     private var pendingConfirmDeferred: CompletableDeferred<Boolean>? = null
     @Volatile private var activeGoalText: String? = null
     @Volatile private var lastNonWaitActionNanos: Long? = null
     @Volatile private var lastObservedGeometry: ScreenGeometry? = null
-    @Volatile private var lastActionRedCross: RedCrossSpec? = null
+    @Volatile private var lastActionRedCross: com.aircue.android.safety.RedCrossAnchor? = null
     @Volatile private var lastStepProgressed: Boolean = true
     @Volatile private var previousFrameJpeg: ByteArray? = null
     @Volatile private var pendingVoiceWindow: PendingVoiceWindow? = null
@@ -192,7 +199,7 @@ class AirCueSession(
     private val closeGuard = CloseIdempotencyGuard()
     private val cycleDetector = FastBurstCycleDetector()
 
-    private val _homeState = MutableStateFlow(HomeUiState())
+    private val _homeState = MutableStateFlow(HomeUiState(isMuted = profilePort?.isOutputMuted() == true))
     override val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
 
     private val _permissionsState = MutableStateFlow(PermissionHealthState())
@@ -204,7 +211,7 @@ class AirCueSession(
     private val _diagnosticsState = MutableStateFlow(DiagnosticsUiState())
     override val diagnosticsState: StateFlow<DiagnosticsUiState> = _diagnosticsState.asStateFlow()
 
-    private val _steeringPillState = MutableStateFlow(SteeringPillState())
+    private val _steeringPillState = MutableStateFlow(SteeringPillState(isMuted = profilePort?.isOutputMuted() == true))
     override val steeringPillState: StateFlow<SteeringPillState> = _steeringPillState.asStateFlow()
 
     private val _pendingConfirm = MutableStateFlow<SafetyConfirmCardUi?>(null)
@@ -219,6 +226,7 @@ class AirCueSession(
     private val metricsJob: Job
 
     init {
+        voicePort?.setOutputMuted(_homeState.value.isMuted)
         syncProfileState(_modelConfigState.value)
         observerJob = scope.launch {
             systemGuard.state.collect { snap ->
@@ -318,6 +326,16 @@ class AirCueSession(
     ) {
         val clean = rawUtterance.trim()
         if (clean.isEmpty()) return
+
+        // Intercept final-only stop utterances ("停", "取消", "等等", "先别") before launching a VLM turn.
+        if (!dictationProtected.get() && com.aircue.android.voice.SpeechBargeIn.isStop(clean, partial = false)) {
+            if (isBusyOrQueued.get()) {
+                val anchor = telemetry.startAnchor()
+                bumpEpochAndAbortLocked(SessionPhase.EMERGENCY_STOP, "已急停（$clean），继续聆听", keepListening = _homeState.value.isListening)
+                telemetry.record(LatencyStage.T3_BARGE_IN_STOP, anchor, outcome = "final_stop")
+            }
+            return
+        }
 
         val snap = systemGuard.state.value
         val userAskedHome = isExplicitHomeEscape(clean)
@@ -481,6 +499,14 @@ class AirCueSession(
         val guideMode = _homeState.value.guideMode
         var activeBatch: ActionBatch? = null
         var lastFrameLuma = ByteArray(0)
+        var lastStepFeedback: String? = null
+        var lastStepWasMutating = false
+        var lastStepHadDomOrFocusChange = false
+        var lastStepWasScrollLike = false
+        var lastStepBeforeAxDigest = 0
+        var consecutiveCycleHits = 0
+        var lastDispatchedAction: Action? = null
+        var lastActionBeforePkg = ""
 
         for (step in 1..maxStepsPerRun) {
             ensureEpoch(runEpoch)
@@ -543,7 +569,16 @@ class AirCueSession(
                     )
                     if (!outcome.executed) {
                         activeBatch?.invalidate()
-                        return
+                        if (outcome.terminalMessage != null) {
+                            finishRun(outcome.terminalPhase ?: SessionPhase.IDLE, outcome.terminalMessage, expectedEpoch = runEpoch)
+                            return
+                        }
+                        ineffectiveSteps++
+                        lastStepProgressed = false
+                        lastStepWasMutating = false
+                        lastActionRedCross = null
+                        lastStepFeedback = "第${step}步「${describeAction(batchedAction)}」批执行失败：${outcome.feedbackNote ?: "未生效"}"
+                        continue
                     }
                     // Wait for UI/IME/focus settlement between batched steps before re-snapshotting.
                     val batchSettleAnchor = telemetry.startAnchor()
@@ -565,11 +600,27 @@ class AirCueSession(
                     val afterSnap = captureProvider.snapshotWindow(ReadBudget())
                     val moved = afterSnap != null && afterSnap.signature != lastWindowSig
                     val focusMoved = focusChanged(lastSnapshot, afterSnap)
+                    val batchProgressed = outcome.changed || batchSettle.changed || moved || focusMoved
                     activeBatch?.recordFeedback(
                         batchedAction,
-                        changed = outcome.changed || batchSettle.changed || moved,
+                        changed = batchProgressed,
                         focusMoved = focusMoved
                     )
+                    lastStepWasMutating = false
+                    lastStepProgressed = batchProgressed
+                    if (batchProgressed) {
+                        ineffectiveSteps = 0
+                        consecutiveCycleHits = 0
+                    }
+                    if (batchedAction !is Action.Click && batchedAction !is Action.LongPress) {
+                        lastActionRedCross = null
+                    }
+                    lastStepFeedback = buildString {
+                        append("第").append(step).append("步「").append(describeAction(batchedAction)).append("」已批执行")
+                        if (!outcome.feedbackNote.isNullOrBlank()) {
+                            append("（").append(TextSecurity.redactSensitive(outcome.feedbackNote)).append("）")
+                        }
+                    }
                     lastSnapshot = afterSnap ?: lastSnapshot
                     lastWindowSig = afterSnap?.signature ?: lastWindowSig
                     continue
@@ -630,9 +681,10 @@ class AirCueSession(
             val windowSnapshot: WindowSnapshot?
             val geometry: ScreenGeometry
             val latestJpeg: ByteArray
+            val cleanLatestJpeg: ByteArray
             val currentLuma: ByteArray
-            val redCrossForFrame: RedCrossSpec? = if (!lastStepProgressed) lastActionRedCross else null
-            val encodeAnchor = telemetry.startAnchor()
+            var redCrossForFrame: RedCrossSpec? = null
+            var encodeDurationNanos = 0L
             val frameData = frameResult.frame.use { frame ->
                 ensureEpoch(runEpoch)
                 val a11yAnchor = telemetry.startAnchor()
@@ -670,6 +722,66 @@ class AirCueSession(
                 }
 
                 val luma = frame.computeDownsampledLuma(64, 64)
+
+                // Reconcile actual post-action visual progress using before/after luma delta (zero extra capture!).
+                if (lastStepWasMutating && lastFrameLuma.isNotEmpty() && luma.size == lastFrameLuma.size) {
+                    val delta = computeMeanAbsLumaDelta(lastFrameLuma, luma)
+                    val trulyProgressed = if (lastStepWasScrollLike) {
+                        // Use structural axDigest + slightly stricter luma delta so MIUI overscroll
+                        // rubber-band jitter (1-3px) does not falsely reset ineffectiveSteps.
+                        val axChanged = snap != null && (
+                            snap.packageName != lastActionBeforePkg ||
+                                FastBurstCycleDetector.axDigest(snap) != lastStepBeforeAxDigest
+                            )
+                        axChanged || delta >= SCROLL_PROGRESS_LUMA_DELTA_THRESHOLD
+                    } else {
+                        lastStepHadDomOrFocusChange || delta >= PROGRESS_LUMA_DELTA_THRESHOLD
+                    }
+                    lastStepProgressed = trulyProgressed
+                    if (trulyProgressed) {
+                        ineffectiveSteps = 0
+                    } else {
+                        ineffectiveSteps++
+                        val missHint = if (lastStepWasScrollLike) {
+                            "；滚动后列表内容无变化，可能已到达顶部或底部边界，请勿继续同向空滚；如任务已完成请直接调用 done"
+                        } else {
+                            "；画面与控件无明显变化，疑似未点中或未生效"
+                        }
+                        lastStepFeedback = (lastStepFeedback.orEmpty() + missHint).trimStart('；')
+                    }
+                    val prevAct = lastDispatchedAction
+                    if (prevAct != null && snap != null) {
+                        val cycleLen = cycleDetector.record(
+                            action = prevAct,
+                            progressed = trulyProgressed,
+                            windowKey = FastBurstCycleDetector.windowKey(snap),
+                            axDigest = FastBurstCycleDetector.axDigest(snap),
+                            packageName = pkg,
+                        )
+                        if (cycleLen > 0) {
+                            consecutiveCycleHits++
+                            ineffectiveSteps = maxOf(ineffectiveSteps, 2)
+                        } else {
+                            consecutiveCycleHits = 0
+                        }
+                    }
+                    lastStepWasMutating = false
+                }
+
+                // Only draw red crosshair when last action had NO progress AND window/geometry still match.
+                val anchor = lastActionRedCross
+                redCrossForFrame = if (!lastStepProgressed && anchor != null &&
+                    anchor.packageName == pkg &&
+                    anchor.windowId == (snap?.windowId ?: -1) &&
+                    anchor.geometryEpoch == geom.geometryEpoch &&
+                    anchor.sourceWidth == frame.width &&
+                    anchor.sourceHeight == frame.height
+                ) {
+                    anchor.spec
+                } else {
+                    null
+                }
+
                 voiceOnsetTimeline.recordFrame(
                     frame = frame,
                     packageName = pkg,
@@ -684,8 +796,16 @@ class AirCueSession(
 
                 val maxEdge = profilePort?.maxImageEdge() ?: DEFAULT_MAX_IMAGE_EDGE
                 val quality = profilePort?.jpegQuality() ?: DEFAULT_JPEG_QUALITY
+                val encodeStartNs = nanoClock.nowNanos()
                 val jpeg = frame.cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = redCrossForFrame)
-                Triple(snap, geom, luma to jpeg)
+                // Keep an unannotated JPEG copy for next reflection's previousImageJpeg comparison.
+                val cleanJpeg = if (redCrossForFrame != null) {
+                    frame.cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = null)
+                } else {
+                    jpeg
+                }
+                encodeDurationNanos = (nanoClock.nowNanos() - encodeStartNs).coerceAtLeast(0L)
+                Triple(snap, geom, Triple(luma, jpeg, cleanJpeg))
             }
             if (frameData == null) {
                 if (userRequestedHomeEscape) {
@@ -700,13 +820,20 @@ class AirCueSession(
             geometry = frameData.second
             currentLuma = frameData.third.first
             latestJpeg = frameData.third.second
-            telemetry.record(
+            cleanLatestJpeg = frameData.third.third
+            telemetry.recordDurationNanos(
                 stage = LatencyStage.T5_RESIZE_ANNOTATE_ENCODE,
-                anchor = encodeAnchor,
+                durationNanos = encodeDurationNanos,
                 runId = runId,
                 step = step,
                 captureSource = src
             )
+
+            // Bail out gracefully after repeated unresolved cycles instead of looping forever.
+            if (consecutiveCycleHits >= MAX_CONSECUTIVE_CYCLES) {
+                finishRun(SessionPhase.IDLE, "检测到反复循环卡顿（已尝试纠偏），请告诉我下一步或手动协助一下。", expectedEpoch = runEpoch)
+                return
+            }
 
             ensureEpoch(runEpoch)
 
@@ -727,6 +854,7 @@ class AirCueSession(
             val shouldReflect = ineffectiveSteps >= 2 || cycleDetector.detectCycleLength() > 0
             updatePhase(if (shouldReflect) SessionPhase.REFLECTING else SessionPhase.THINKING, if (shouldReflect) "反思校准中…" else "规划下一步…", expectedEpoch = runEpoch)
 
+            val cycleHint = cycleDetector.lastForbiddenHint()
             val probeText = buildProbeUserText(
                 goal = goal,
                 step = step,
@@ -735,7 +863,9 @@ class AirCueSession(
                 coordinateMode = coordMode,
                 temporalHeader = temporalWindow?.promptHeader,
                 hasRedCross = redCrossForFrame != null,
-                isReflection = shouldReflect
+                isReflection = shouldReflect,
+                lastStepFeedback = lastStepFeedback,
+                cycleHint = cycleHint,
             )
             val lockedWithElements = !guideMode
             val kvSig = buildKvSignature(coordMode, guideMode, withElements = lockedWithElements)
@@ -759,6 +889,7 @@ class AirCueSession(
             } else {
                 null
             }
+            val includePrevImage = (!lastStepProgressed || shouldReflect) && previousFrameJpeg != null
             val kvSnapshot = sharedKv.buildProbeSnapshot(
                 signature = kvSig,
                 immutableSystemPrompt = immutableSysPrompt,
@@ -766,7 +897,7 @@ class AirCueSession(
                 probe = SharedVisionKVSession.ProbeTurn(
                     text = probeText,
                     latestImageJpeg = latestJpeg,
-                    previousImageJpeg = if (shouldReflect) previousFrameJpeg else null,
+                    previousImageJpeg = if (includePrevImage) previousFrameJpeg else null,
                     extraImages = temporalWindow?.toLabeledImages().orEmpty()
                 )
             )
@@ -775,7 +906,8 @@ class AirCueSession(
                 telemetry.recordKvReset("kv_compacted_or_reset")
             }
 
-            // 4. Call planner (L1 fast or L2/reflection low-thinking)
+            // 4. Call planner (L1 fast or reflection with tools enabled!)
+            val focusedMultiLine = windowSnapshot?.nodes?.firstOrNull { it.focused }?.isMultiLine == true
             val modelAnchor = telemetry.startAnchor()
             val planned = modelPlanner.planStep(
                 ModelStepRequest(
@@ -784,7 +916,8 @@ class AirCueSession(
                     coordinateMode = coordMode,
                     isReflection = shouldReflect,
                     guideMode = guideMode,
-                    hasWindowElements = lockedWithElements
+                    hasWindowElements = lockedWithElements,
+                    isFocusedMultiLine = focusedMultiLine,
                 )
             )
             if (planned.ttftMs > 0L) {
@@ -820,6 +953,7 @@ class AirCueSession(
             }
 
             // 5. Coordinate normalization + validation + safety + dispatch
+            lastActionBeforePkg = windowSnapshot?.packageName ?: systemGuard.state.value.activePackage
             val stepResult = dispatchWithSafetyAndConfirm(
                 action = firstActionRaw,
                 snapshot = windowSnapshot,
@@ -830,7 +964,8 @@ class AirCueSession(
                 runEpoch = runEpoch,
                 speechStartedNanos = speechStartedNanos,
                 userRequestedHomeEscape = userRequestedHomeEscape,
-                alreadyApprovedInBatch = false
+                alreadyApprovedInBatch = false,
+                targetLabelHint = planned.targetLabel,
             )
 
             if (stepResult.terminalMessage != null) {
@@ -838,7 +973,7 @@ class AirCueSession(
                 if (!stepResult.skipKvCommit) {
                     val safeReply = TextSecurity.redactSensitive(planned.rawAssistantReply)
                     sharedKv.commitTurn(
-                        userText = probeText,
+                        userText = "第${step}步（${windowSnapshot?.packageName.orEmpty()}）",
                         assistantReply = safeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
@@ -852,23 +987,142 @@ class AirCueSession(
             if (!stepResult.executed) {
                 ineffectiveSteps++
                 lastStepProgressed = false
+                lastActionRedCross = null
+                lastStepFeedback = "第${step}步「${describeAction(firstActionRaw)}」执行失败：${stepResult.feedbackNote ?: "未生效"}"
+                if (FastBurstCycleDetector.hasSideEffect(firstActionRaw) && windowSnapshot != null) {
+                    val failCycleLen = cycleDetector.record(
+                        action = firstActionRaw,
+                        progressed = false,
+                        windowKey = FastBurstCycleDetector.windowKey(windowSnapshot),
+                        axDigest = FastBurstCycleDetector.axDigest(windowSnapshot),
+                        packageName = lastActionBeforePkg,
+                    )
+                    if (failCycleLen > 0) {
+                        consecutiveCycleHits++
+                        ineffectiveSteps = maxOf(ineffectiveSteps, 2)
+                    } else {
+                        consecutiveCycleHits = 0
+                    }
+                }
+                // Record compact failure note so model stops blindly repeating failed action!
+                if (!stepResult.skipKvCommit) {
+                    sharedKv.commitTurn(
+                        userText = "第${step}步（${windowSnapshot?.packageName.orEmpty()}）",
+                        assistantReply = "${TextSecurity.redactSensitive(planned.rawAssistantReply)} [执行失败: ${TextSecurity.redactSensitive(stepResult.feedbackNote ?: "未生效")}]",
+                        stepTag = "step_$step",
+                        expectedGeneration = kvSnapshot.generation,
+                        timestampNanos = nanoClock.nowNanos()
+                    )
+                }
+                previousFrameJpeg = cleanLatestJpeg
+                lastFrameLuma = currentLuma
                 continue
             }
 
-            // Commit text-only redacted turn onto SharedKV append-only tail.
+            val dispatchedAction = stepResult.normalizedAction ?: firstActionRaw
+            val isWaitAction = dispatchedAction is Action.Wait
+            val isMutatingAction = FastBurstCycleDetector.hasSideEffect(dispatchedAction)
+            val isScrollLikeAction = dispatchedAction is Action.Scroll || (
+                dispatchedAction is Action.Drag &&
+                    kotlin.math.abs(dispatchedAction.to.y - dispatchedAction.from.y) >= 150 &&
+                    kotlin.math.abs(dispatchedAction.to.x - dispatchedAction.from.x) * 2 <=
+                    kotlin.math.abs(dispatchedAction.to.y - dispatchedAction.from.y)
+                )
+            val beforeAxDigest = windowSnapshot?.let { FastBurstCycleDetector.axDigest(it) } ?: 0
+
+            // Wait already performed its own bounded awaitSettle inside dispatchWithSafetyAndConfirm!
+            val settleOutcome = if (isWaitAction) {
+                SettleOutcome(SettleExitReason.QUIET, dispatchedAction.let { (it as Action.Wait).ms.toLong() }, 0, false, 0.0)
+            } else {
+                val settleAnchor = telemetry.startAnchor()
+                val earlyPred: (suspend () -> Boolean)? = if (dispatchedAction is Action.Activate) {
+                    {
+                        val curPkg = systemGuard.state.value.activePackage
+                        curPkg.isNotEmpty() && curPkg != lastActionBeforePkg
+                    }
+                } else null
+                val initWait = if (dispatchedAction is Action.Activate) 260L else initialDwellFor(dispatchedAction)
+                idleWaiter.awaitSettle(
+                    uiChangeCount = systemGuard.uiChangeCount,
+                    minInitialWaitMs = initWait,
+                    isCancelled = { sessionEpoch.get() != runEpoch },
+                    earlyExitPredicate = earlyPred,
+                    animCapOverrideMs = if (isScrollLikeAction) 450L else null,
+                ).also { outcome ->
+                    telemetry.record(
+                        stage = LatencyStage.T9_IDLE_SETTLE,
+                        anchor = settleAnchor,
+                        runId = runId,
+                        step = step,
+                        exitReason = outcome.exitReason.code
+                    )
+                    if (outcome.exitReason == SettleExitReason.CANCELLED) {
+                        throw CancellationException("Epoch changed during settle")
+                    }
+                }
+            }
+
+            // Commit compact step summary + execution feedback (never bloat KV history with stale 5000-char A11y trees!).
+            val afterSnap = captureProvider.snapshotWindow(ReadBudget())
+            val afterAxDigest = afterSnap?.let { FastBurstCycleDetector.axDigest(it) } ?: beforeAxDigest
+            val scrollContentChanged = afterSnap != null && afterAxDigest != beforeAxDigest
+            val windowChanged = afterSnap != null && afterSnap.signature != lastWindowSig
+            val focusMoved = focusChanged(windowSnapshot, afterSnap)
+            val domOrFocusChanged = if (isScrollLikeAction) {
+                scrollContentChanged || focusMoved ||
+                    (afterSnap != null && afterSnap.packageName != lastActionBeforePkg)
+            } else {
+                stepResult.changed || windowChanged || focusMoved ||
+                    (dispatchedAction is Action.Activate && afterSnap?.packageName != lastActionBeforePkg)
+            }
+            val feedbackNote = buildString {
+                append("第").append(step).append("步「").append(describeAction(dispatchedAction)).append("」已派发")
+                if (!stepResult.feedbackNote.isNullOrBlank()) {
+                    append("（").append(TextSecurity.redactSensitive(stepResult.feedbackNote)).append("）")
+                }
+                if (afterSnap != null && afterSnap.packageName != lastActionBeforePkg) {
+                    append("，页面切换至 ").append(afterSnap.packageName)
+                } else if (focusMoved) {
+                    append("，焦点已移动")
+                } else if (if (isScrollLikeAction) scrollContentChanged else windowChanged) {
+                    append("，控件树已更新")
+                }
+            }
+            lastStepFeedback = feedbackNote
             sharedKv.commitTurn(
-                userText = probeText,
-                assistantReply = TextSecurity.redactSensitive(planned.rawAssistantReply),
+                userText = "第${step}步（${windowSnapshot?.packageName.orEmpty()}）",
+                assistantReply = "${TextSecurity.redactSensitive(planned.rawAssistantReply)} [$feedbackNote]",
                 stepTag = "step_$step",
                 expectedGeneration = kvSnapshot.generation,
                 timestampNanos = nanoClock.nowNanos()
             )
 
-            val dispatchedAction = stepResult.normalizedAction ?: firstActionRaw
-            if (dispatchedAction !is Action.Wait && dispatchedAction !is Action.Annotate && dispatchedAction !is Action.ClearAnnotations) {
+            if (isMutatingAction) {
                 lastNonWaitActionNanos = nanoClock.nowNanos()
                 pendingVoiceWindow = null
-                lastActionRedCross = redCrossPointFor(dispatchedAction, geometry)
+                lastActionRedCross = redCrossPointFor(dispatchedAction, geometry)?.let { spec ->
+                    com.aircue.android.safety.RedCrossAnchor(
+                        spec = spec,
+                        packageName = windowSnapshot?.packageName ?: systemGuard.state.value.activePackage,
+                        windowId = windowSnapshot?.windowId ?: -1,
+                        geometryEpoch = geometry.geometryEpoch,
+                        sourceWidth = geometry.sourceWidth,
+                        sourceHeight = geometry.sourceHeight,
+                    )
+                }
+                lastStepWasMutating = true
+                lastStepHadDomOrFocusChange = domOrFocusChanged
+                lastStepWasScrollLike = isScrollLikeAction
+                lastStepBeforeAxDigest = beforeAxDigest
+                lastDispatchedAction = dispatchedAction
+            } else {
+                // Non-mutating Wait/Annotate must NOT reset ineffectiveSteps, but clear stale red cross if UI changed.
+                lastStepWasMutating = false
+                lastStepHadDomOrFocusChange = false
+                lastStepWasScrollLike = false
+                if (domOrFocusChanged) {
+                    lastActionRedCross = null
+                }
             }
 
             // 6. Queue remaining actions ONLY as a strict bounded ActionBatch (re-reviewed per step!).
@@ -876,47 +1130,14 @@ class AirCueSession(
                 activeBatch = ActionBatch.tryCreate(planned.actions, windowSnapshot, runEpoch)
             }
 
-            // 7. Event-driven IdleWaiter settle
-            val settleAnchor = telemetry.startAnchor()
-            val settleOutcome = idleWaiter.awaitSettle(
-                uiChangeCount = systemGuard.uiChangeCount,
-                minInitialWaitMs = initialDwellFor(dispatchedAction),
-                isCancelled = { sessionEpoch.get() != runEpoch }
-            )
-            telemetry.record(
-                stage = LatencyStage.T9_IDLE_SETTLE,
-                anchor = settleAnchor,
-                runId = runId,
-                step = step,
-                exitReason = settleOutcome.exitReason.code
-            )
-            if (settleOutcome.exitReason == SettleExitReason.CANCELLED) {
-                throw CancellationException("Epoch changed during settle")
-            }
-
-            val afterSnap = captureProvider.snapshotWindow(ReadBudget())
-            val windowChanged = afterSnap != null && afterSnap.signature != lastWindowSig
-            val progressed = stepResult.changed || settleOutcome.changed || windowChanged
-            lastStepProgressed = progressed
-            previousFrameJpeg = latestJpeg
-            if (progressed) {
-                ineffectiveSteps = 0
-            } else {
-                ineffectiveSteps++
-            }
             if (afterSnap != null) {
-                val cycleLen = cycleDetector.record(
-                    action = dispatchedAction,
-                    progressed = progressed,
-                    windowKey = FastBurstCycleDetector.windowKey(afterSnap),
-                    axDigest = FastBurstCycleDetector.axDigest(afterSnap)
-                )
-                if (cycleLen > 0) {
-                    ineffectiveSteps = maxOf(ineffectiveSteps, 2)
-                }
                 lastWindowSig = afterSnap.signature
             }
-            activeBatch?.recordFeedback(dispatchedAction, changed = progressed, focusMoved = focusChanged(windowSnapshot, afterSnap))
+            if (isMutatingAction) {
+                activeBatch?.recordFeedback(dispatchedAction, changed = domOrFocusChanged, focusMoved = focusMoved)
+            }
+            lastStepProgressed = if (isMutatingAction) domOrFocusChanged else lastStepProgressed
+            previousFrameJpeg = cleanLatestJpeg
             lastFrameLuma = currentLuma
         }
 
@@ -974,7 +1195,8 @@ class AirCueSession(
         val normalizedAction: Action? = null,
         val terminalPhase: SessionPhase? = null,
         val terminalMessage: String? = null,
-        val skipKvCommit: Boolean = false
+        val skipKvCommit: Boolean = false,
+        val feedbackNote: String? = null,
     )
 
     private suspend fun dispatchWithSafetyAndConfirm(
@@ -987,30 +1209,33 @@ class AirCueSession(
         runEpoch: Long,
         speechStartedNanos: Long,
         userRequestedHomeEscape: Boolean,
-        alreadyApprovedInBatch: Boolean
+        alreadyApprovedInBatch: Boolean,
+        targetLabelHint: String? = null,
     ): DispatchStepResult {
         val safetyAnchor = telemetry.startAnchor()
 
         // Single-line text sanitization MUST run before ActionValidator.validate (which rejects raw \r/\n).
         // Coordinate normalization is performed strictly once at the model/planner boundary (RFC-v2 §4.1).
         val focusedNode = snapshot?.nodes?.firstOrNull { it.focused }
-        val isSingleLine = focusedNode != null && focusedNode.editable &&
-            !focusedNode.className.contains("MultiAutoComplete", ignoreCase = true)
+        val isSingleLine = focusedNode != null && focusedNode.editable && !focusedNode.isMultiLine
         val preSanitizedAction = if (action is Action.Text && isSingleLine) {
+            if (TextSecurity.containsSecretAcrossLineBreaks(action.text)) {
+                return DispatchStepResult(false, feedbackNote = "检测到疑似密钥或令牌，已拦截输入", skipKvCommit = true)
+            }
             val stripped = TextSecurity.stripLineBreaksForSingleLine(action.text)
             if (stripped.isBlank()) {
-                return DispatchStepResult(false, terminalMessage = "单行输入内容为空", skipKvCommit = true)
+                return DispatchStepResult(false, feedbackNote = "单行输入内容为空", skipKvCommit = true)
             }
             Action.Text(stripped)
         } else {
             action
         }
 
-        val validated = when (val vr = ActionValidator.validate(preSanitizedAction)) {
+        val validated = when (val vr = ActionValidator.validate(preSanitizedAction, allowMultilineText = !isSingleLine)) {
             is ValidationResult.Valid -> vr.action
             is ValidationResult.Invalid -> {
                 telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "invalid")
-                return DispatchStepResult(false, terminalMessage = vr.error, skipKvCommit = true)
+                return DispatchStepResult(false, feedbackNote = vr.error, skipKvCommit = true)
             }
         }
 
@@ -1024,20 +1249,23 @@ class AirCueSession(
             return DispatchStepResult(false, terminalPhase = SessionPhase.IDLE, terminalMessage = validated.question)
         }
         if (validated is Action.Release) {
+            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "release")
             actionExecutor.cancelActiveGestures()
             return DispatchStepResult(true, changed = false, normalizedAction = validated)
         }
         if (validated is Action.Wait) {
+            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "wait")
             val outcome = idleWaiter.awaitSettle(
                 uiChangeCount = systemGuard.uiChangeCount,
                 minInitialWaitMs = validated.ms.toLong().coerceIn(0L, 10_000L),
                 isCancelled = { sessionEpoch.get() != runEpoch }
             )
             if (outcome.exitReason == SettleExitReason.CANCELLED) throw CancellationException("Epoch changed")
-            return DispatchStepResult(true, changed = outcome.changed, normalizedAction = validated)
+            return DispatchStepResult(true, changed = false, normalizedAction = validated, feedbackNote = "等待 ${validated.ms}ms")
         }
 
-        val safeAction = validated
+        // Conservative zero-OCR local ClickAlignment using model-supplied `target` label.
+        val safeAction = alignClickToUniqueTarget(validated, targetLabelHint, snapshot, geometry)
         val targetNode = resolveTargetNode(safeAction, snapshot, geometry)
         var reviewCtx = buildReviewContext(
             snapshot = snapshot,
@@ -1148,9 +1376,9 @@ class AirCueSession(
                 !reviewCtx.isPasswordField &&
                 !reviewCtx.isSecureWindow &&
                 !reviewCtx.isKeyguardLocked &&
-                !PasswordManagerBlocklist.shouldDisableTimelineCache(
+                PasswordManagerBlocklist.evaluate(
                     reviewCtx.packageName, reviewCtx.activityName, reviewCtx.windowTitle, customHardBlockPackages
-                )
+                ) != RiskPolicy.HARD_BLOCK
             actionExecutor.execute(
                 action = safeAction,
                 snapshot = execSnapshot,
@@ -1178,11 +1406,18 @@ class AirCueSession(
         pushSteeringPill { it.copy(bubbleReply = feedbackText, lastLatencyMs = outcome.latencyMs) }
         telemetry.record(LatencyStage.T10_FEEDBACK_RENDER, feedbackAnchor, runId = runId, step = step)
 
+        // NEVER treat gesture `dispatched == true` as proof that the UI actually changed!
+        val verifiedLocalChange = when (safeAction) {
+            is Action.Text -> outcome.dispatched && !outcome.readbackText.isNullOrEmpty()
+            is Action.Annotate, is Action.ClearAnnotations -> outcome.dispatched
+            else -> false
+        }
         return DispatchStepResult(
             executed = outcome.dispatched,
-            changed = outcome.dispatched && !outcome.unsupported,
+            changed = verifiedLocalChange,
             normalizedAction = safeAction,
-            terminalMessage = if (outcome.unsupported) outcome.errorMessage else null
+            terminalMessage = null,
+            feedbackNote = outcome.errorMessage ?: outcome.readbackText?.take(80),
         )
     }
 
@@ -1248,7 +1483,15 @@ class AirCueSession(
             if (_pendingConfirm.value?.cardId == card.cardId) {
                 _pendingConfirm.value = null
             }
-            pushSteeringPill { if (it.pendingConfirm?.cardId == card.cardId) it.copy(pendingConfirm = null) else it }
+            // Only clear pill confirm from worker finally if this epoch is still active;
+            // aborted epochs are atomically updated to EMERGENCY_STOP/IDLE before waking confirmToCancel.
+            if (sessionEpoch.get() == runEpoch) {
+                pushSteeringPill {
+                    if (it.pendingConfirm?.cardId == card.cardId) {
+                        it.copy(pendingConfirm = null, visible = _homeState.value.overlayEnabled)
+                    } else it
+                }
+            }
         }
     }
 
@@ -1358,6 +1601,7 @@ class AirCueSession(
                 it.copy(
                     phase = nextPhase,
                     bubbleReply = message,
+                    heardPartial = "",
                     pendingConfirm = null,
                     visible = it.visible
                 )
@@ -1370,9 +1614,11 @@ class AirCueSession(
         val handles = synchronized(runLock) {
             detachForAbortLocked().also { abortEpoch = sessionEpoch.get() }
         }
+        // Publish EMERGENCY_STOP/abort UI state BEFORE waking confirmToCancel/job cancellation so
+        // no worker finally can ever race ahead and post a stale THINKING state over EMERGENCY_STOP.
+        performAbortSideEffects(nextPhase, message, keepListening, expectedEpoch = abortEpoch)
         handles.confirmToCancel?.complete(false)
         handles.jobToCancel?.cancel()
-        performAbortSideEffects(nextPhase, message, keepListening, expectedEpoch = abortEpoch)
     }
 
     // -----------------------------------------------------------------------
@@ -1424,7 +1670,20 @@ class AirCueSession(
 
     override fun onSetOverlayEnabled(enabled: Boolean) {
         _homeState.update { it.copy(overlayEnabled = enabled) }
-        pushSteeringPill { it.copy(visible = enabled) }
+        if (!enabled) {
+            dictationProtected.set(false)
+            pushSteeringPill { it.copy(visible = false, isTextInputActive = false) }
+        } else {
+            pushSteeringPill { it.copy(visible = true) }
+        }
+    }
+
+    override fun onSetMuted(muted: Boolean) {
+        profilePort?.setOutputMutedPref(muted)
+        voicePort?.setOutputMuted(muted)
+        val msg = if (muted) "已静音（仅关闭语音播报）" else "已恢复语音播报"
+        _homeState.update { it.copy(isMuted = muted, flashMessage = msg) }
+        pushSteeringPill { it.copy(isMuted = muted) }
     }
 
     override fun onClearAnnotations() {
@@ -1596,13 +1855,10 @@ class AirCueSession(
     }
 
     private fun updatePhase(phase: SessionPhase, status: String, expectedEpoch: Long? = null) {
-        val applied = synchronized(runLock) {
-            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return@synchronized false
+        synchronized(runLock) {
+            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return
             _homeState.update { it.copy(sessionPhase = phase, bubbleReply = status) }
-            true
-        }
-        if (applied) {
-            pushSteeringPill { it.copy(phase = phase, bubbleReply = status) }
+            pushSteeringPill { it.copy(phase = phase, bubbleReply = status, heardPartial = "") }
         }
     }
 
@@ -1623,18 +1879,19 @@ class AirCueSession(
     }
 
     private fun finishRun(phase: SessionPhase, message: String, expectedEpoch: Long? = null) {
-        val nextPhase = synchronized(runLock) {
-            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return@synchronized null
+        synchronized(runLock) {
+            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return
             val resolved = if (phase == SessionPhase.IDLE && _homeState.value.isListening) SessionPhase.LISTENING else phase
             _homeState.update { it.copy(sessionPhase = resolved, bubbleReply = message) }
-            resolved
-        } ?: return
-        pushSteeringPill { it.copy(phase = nextPhase, bubbleReply = message) }
+            pushSteeringPill { it.copy(phase = resolved, bubbleReply = message, heardPartial = "") }
+        }
     }
 
     private fun pushSteeringPill(transform: (SteeringPillState) -> SteeringPillState) {
-        val updated = _steeringPillState.updateAndGet(transform)
-        overlayController.updateSteeringPill(updated)
+        synchronized(pillLock) {
+            val updated = _steeringPillState.updateAndGet(transform)
+            overlayController.updateSteeringPill(updated)
+        }
     }
 
     private fun makePendingWindow(utterance: String, onsetNanos: Long, endNanos: Long, snap: SystemGuardSnapshot): PendingVoiceWindow? {
@@ -1732,35 +1989,133 @@ class AirCueSession(
         coordinateMode: CoordinateMode,
         temporalHeader: String?,
         hasRedCross: Boolean,
-        isReflection: Boolean
+        isReflection: Boolean,
+        lastStepFeedback: String? = null,
+        cycleHint: String? = null,
     ): String {
         val sb = StringBuilder()
         if (isReflection) {
-            sb.appendLine("【按需低思考反思】连续步骤无明显进展或出现重复循环，请仔细核对当前最新画面与历史操作，避免重复。")
+            sb.appendLine("【反思校准】连续步骤无明显进展或出现重复循环，请结合红十字与上一帧修正操作，不要重复无效动作，请直接调用 operate 工具。")
+        }
+        if (!cycleHint.isNullOrBlank()) {
+            sb.appendLine("【禁止重复动作】$cycleHint")
         }
         if (hasRedCross) {
-            sb.appendLine("【落点标定】当前图片已用红十字标出上一步指针位置，若偏离目标请修正坐标。")
+            sb.appendLine("【落点标定】当前图片已用红十字空心环标出上一步未生效点击位置，若偏离目标请修正坐标或改用 click_element。")
+        }
+        if (!lastStepFeedback.isNullOrBlank()) {
+            sb.appendLine("【上一步回执】${PromptSanitizer.sanitizeInline(lastStepFeedback, 240)}")
         }
         if (!temporalHeader.isNullOrBlank()) {
             sb.appendLine(temporalHeader)
         }
         sb.appendLine("当前目标：${PromptSanitizer.sanitizeInline(goal, 300)}（第 $step 步）")
-        sb.appendLine("当前图片坐标系：${coordinateMode.name}，图片尺寸=${geometry.captureWidth}x${geometry.captureHeight}（动态参数，仅在末尾探针携带）。")
+        if (coordinateMode == CoordinateMode.NORMALIZED_1000) {
+            sb.appendLine("当前坐标系：0..1000 归一化整数坐标（以下节点坐标已统一换算为 0..1000）。")
+        } else {
+            sb.appendLine("当前坐标系：输入截图真实像素整数坐标（以下节点坐标已统一换算至当前输入图片尺寸）。")
+        }
         val mem = profilePort?.memoryPromptSummary().orEmpty()
         if (mem.isNotBlank()) {
             sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("user_preferences", mem, 500))
         }
-        if (windowSnapshot != null) {
-            val nodesSummary = windowSnapshot.nodes.take(120).joinToString("\n") { n ->
-                val label = PromptSanitizer.sanitizeInline(n.text.ifBlank { n.contentDescription }, 60)
-                "[${n.id}] ${n.className.substringAfterLast('.')} \"$label\" (${n.bounds.left},${n.bounds.top},${n.bounds.right},${n.bounds.bottom})" +
-                    (if (n.clickable) " clickable" else "") +
-                    (if (n.editable) " editable" else "") +
-                    (if (n.focused) " focused" else "")
+        val pkg = windowSnapshot?.packageName.orEmpty()
+        val isLauncher = pkg.contains("home", ignoreCase = true) || pkg.contains("launcher", ignoreCase = true)
+        if (step == 1 || isLauncher) {
+            val apps = profilePort?.installedAppLabels().orEmpty().take(60)
+            if (apps.isNotEmpty()) {
+                sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("installed_apps", "打开应用优先使用 activate(app)：" + apps.joinToString("、"), 500))
             }
-            sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("screen_context", "${windowSnapshot.packageName} / ${windowSnapshot.title}\n$nodesSummary", 2000))
+        }
+        if (windowSnapshot != null) {
+            val focusedEditable = windowSnapshot.nodes.firstOrNull { it.focused && it.editable && !it.isPassword }
+            if (focusedEditable != null) {
+                val ft = PromptSanitizer.sanitizeInline(focusedEditable.text.ifBlank { focusedEditable.hintText }, 60)
+                val imeHint = if (focusedEditable.supportsImeEnter) "支持回车" else "提交请点按钮"
+                sb.appendLine("【当前已聚焦输入框】[#${focusedEditable.id}] \"$ft\"（已聚焦，需输入请直接调用 text；$imeHint）")
+            }
+            val nodesSummary = windowSnapshot.nodes.take(160).mapNotNull { n ->
+                if (!n.isEnabled && !n.editable && !n.focused) return@mapNotNull null
+                val rawLabel = n.text.ifBlank { n.contentDescription }.ifBlank { n.hintText }
+                val label = PromptSanitizer.sanitizeInline(rawLabel, 48)
+                val mr = CoordinateMapper.physicalRectToModelRect(n.bounds, coordinateMode, geometry)
+                    ?: return@mapNotNull null
+                val cx = mr.centerX
+                val cy = mr.centerY
+                val shortCls = n.className.substringAfterLast('.').take(16)
+                val flags = buildString {
+                    if (n.clickable) append(" clk")
+                    if (n.editable) append(" edt")
+                    if (n.scrollable) append(" scr")
+                    if (n.focused) append(" foc")
+                    if (n.isMultiLine) append(" ml")
+                    if (n.supportsImeEnter) append(" enter")
+                }
+                "[${n.id}] $shortCls \"$label\" @$cx,$cy [${mr.left},${mr.top},${mr.right},${mr.bottom}]$flags"
+            }.joinToString("\n")
+            sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("screen_context", "${windowSnapshot.packageName} / ${windowSnapshot.title}\n$nodesSummary", 5000))
         }
         return sb.toString().trim()
+    }
+
+    private fun alignClickToUniqueTarget(
+        action: Action,
+        targetHint: String?,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+    ): Action {
+        if (action !is Action.Click || action.count != 1 || targetHint.isNullOrBlank() || snapshot == null) {
+            return action
+        }
+        val cleanHint = targetHint.trim().lowercase()
+        if (cleanHint.length < 1 || cleanHint.length > 24) return action
+        val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry) ?: return action
+        val radiusX = (geometry.screenWidth / 8).coerceAtLeast(80)
+        val radiusY = (geometry.screenHeight / 8).coerceAtLeast(100)
+        val maxNodeW = (geometry.screenWidth * 3 / 4).coerceAtLeast(240)
+        val maxNodeH = (geometry.screenHeight / 4).coerceAtLeast(120)
+        // If visual click already sits inside any non-password clickable/editable control (not a giant container),
+        // keep exact point rather than snapping off an icon button onto a nearby text label.
+        val alreadyInside = snapshot.nodes.any { n ->
+            !n.isPassword && n.isEnabled && (n.clickable || n.editable) &&
+                n.bounds.width in 1..maxNodeW &&
+                n.bounds.height in 1..maxNodeH &&
+                n.bounds.contains(pt.x, pt.y)
+        }
+        if (alreadyInside) return action
+        val candidates = snapshot.nodes.filter { n ->
+            !n.isPassword && n.isEnabled && (n.clickable || n.editable) &&
+                n.bounds.width in 1..maxNodeW &&
+                n.bounds.height in 1..maxNodeH &&
+                kotlin.math.abs(n.bounds.centerX - pt.x) <= radiusX &&
+                kotlin.math.abs(n.bounds.centerY - pt.y) <= radiusY &&
+                nodeLabelMatches(n, cleanHint)
+        }
+        if (candidates.size != 1) return action
+        val snapped = CoordinateMapper.physicalToUnit(
+            com.aircue.android.safety.PhysicalPoint(candidates[0].bounds.centerX, candidates[0].bounds.centerY),
+            geometry,
+        ) ?: return action
+        return action.copy(x = snapped.x, y = snapped.y)
+    }
+
+    private fun nodeLabelMatches(n: com.aircue.android.safety.ScreenNode, lowerHint: String): Boolean {
+        val t = n.text.trim().lowercase()
+        val d = n.contentDescription.trim().lowercase()
+        val h = n.hintText.trim().lowercase()
+        return (t.isNotEmpty() && t == lowerHint) ||
+            (d.isNotEmpty() && d == lowerHint) ||
+            (h.isNotEmpty() && h == lowerHint)
+    }
+
+    private fun computeMeanAbsLumaDelta(a: ByteArray, b: ByteArray): Double {
+        val len = minOf(a.size, b.size)
+        if (len == 0) return 0.0
+        var sum = 0L
+        for (i in 0 until len) {
+            sum += kotlin.math.abs((a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF))
+        }
+        return sum.toDouble() / (len.toDouble() * 255.0)
     }
 
     private fun redCrossPointFor(action: Action, geometry: ScreenGeometry): RedCrossSpec? {
@@ -1853,8 +2208,11 @@ class AirCueSession(
     companion object {
         const val DEFAULT_MAX_STEPS = 12
         const val DEFAULT_CONFIRM_TIMEOUT_MS = 30_000L
-        const val DEFAULT_MAX_IMAGE_EDGE = 1280
-        const val DEFAULT_JPEG_QUALITY = 72
+        const val DEFAULT_MAX_IMAGE_EDGE = 1568
+        const val DEFAULT_JPEG_QUALITY = 80
+        private const val PROGRESS_LUMA_DELTA_THRESHOLD = 0.012
+        private const val SCROLL_PROGRESS_LUMA_DELTA_THRESHOLD = 0.025
+        private const val MAX_CONSECUTIVE_CYCLES = 2
 
         /**
          * Strictly immutable Message 0 prefix (RFC-v2 SharedKV invariant).

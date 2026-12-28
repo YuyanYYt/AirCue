@@ -142,7 +142,7 @@ class ReplyAccumulator(
         if (finish != null) {
             finishReason = finish
             when (finish) {
-                "stop", "tool_calls" -> {
+                "stop", "tool_calls", "function_call", "end_turn" -> {
                     finishThinkStream()
                     spokenFilter.finish()
                     ended = true

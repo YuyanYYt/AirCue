@@ -289,9 +289,18 @@ class EchoAwareTtsManager(
     private val seq = AtomicLong(0L)
     @Volatile private var currentVolume = 1.0f
     @Volatile private var speaking = false
+    @Volatile private var muted = false
     @Volatile private var routeMode: AudioRouteMode = AudioRouteMode.P2_SPEAKER_ECHO_GATE
 
     val isSpeaking: Boolean get() = speaking
+    val isMuted: Boolean get() = muted
+
+    fun setMuted(muted: Boolean) {
+        this.muted = muted
+        if (muted) {
+            stopSpeaking()
+        }
+    }
 
     init {
         engine.setListener(object : TtsEngine.Listener {
@@ -326,7 +335,7 @@ class EchoAwareTtsManager(
     }
 
     fun appendDelta(delta: String) {
-        if (delta.isEmpty()) return
+        if (delta.isEmpty() || muted) return
         val clauses = mutableListOf<String>()
         synchronized(lock) {
             pendingBuffer.append(delta)
@@ -338,6 +347,10 @@ class EchoAwareTtsManager(
     }
 
     fun flush() {
+        if (muted) {
+            synchronized(lock) { pendingBuffer.clear() }
+            return
+        }
         val remainder = synchronized(lock) {
             val s = pendingBuffer.toString().trim()
             pendingBuffer.clear()
@@ -349,10 +362,12 @@ class EchoAwareTtsManager(
     }
 
     fun speak(text: String, flushQueue: Boolean = false) {
+        if (muted) return
         val clean = sanitizer.redactSensitive(text).trim()
         if (clean.isEmpty() || clean == "［已隐藏］" || clean == "[REDACTED]") return
         val id = "aircue_tts_${seq.incrementAndGet()}"
         val changed = synchronized(lock) {
+            if (muted) return
             if (flushQueue) {
                 activeUtterances.clear()
             }
@@ -364,6 +379,8 @@ class EchoAwareTtsManager(
         val accepted = engine.speak(id, clean, flushQueue, currentVolume)
         if (!accepted) {
             handleRejected(id)
+        } else if (muted) {
+            stopSpeaking()
         }
     }
 

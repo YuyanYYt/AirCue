@@ -64,9 +64,18 @@ class CoordinateAddressRedCrossTest {
         ).getOrThrow() as Action.Click
         assertTrue(normOk.x in 498..502 && normOk.y in 498..502)
 
+        // Slight edge overshoot (px == captureWidth, within +40px tolerance) clamps safely to 1000.
+        val edgeClamped = CoordinateMapper.normalizeModelAction(
+            Action.Click(574, 10),
+            CoordinateMode.IMAGE_PIXELS,
+            splitGeo,
+        ).getOrThrow() as Action.Click
+        assertEquals(1000, edgeClamped.x)
+
+        // Far out-of-bounds pixels (> captureWidth + 40) still fail closed.
         assertTrue(
             CoordinateMapper.normalizeModelAction(
-                Action.Click(574, 10),
+                Action.Click(615, 10),
                 CoordinateMode.IMAGE_PIXELS,
                 splitGeo,
             ).isFailure,

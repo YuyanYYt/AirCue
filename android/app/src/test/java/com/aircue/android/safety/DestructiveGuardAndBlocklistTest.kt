@@ -312,4 +312,19 @@ class DestructiveGuardAndBlocklistTest {
         assertEquals("关掉这个页面", CloseIdempotencyGuard.collapseStutteredVerbs("关掉，呃关掉这个页面"))
         assertEquals("关闭“关闭关闭”", CloseIdempotencyGuard.collapseStutteredVerbs("关闭“关闭关闭”"))
     }
+
+    @Test
+    fun systemSettingsAllowsNavigationWhileStillGuardingSensitiveClicks() {
+        val secCtx = normalCtx(pkg = "com.miui.securitycenter", title = "应用管理")
+        assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.Scroll(500, 500, dy = -300), secCtx).verdict)
+        assertEquals(ReviewVerdict.CONFIRM, DestructiveGuard.review(Action.Scroll(500, 500, dx = 400, dy = 0), secCtx).verdict)
+        assertEquals(
+            ReviewVerdict.CONFIRM,
+            DestructiveGuard.review(Action.Drag(ActionPoint(500, 800), ActionPoint(500, 300)), secCtx).verdict,
+        )
+        assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.GlobalAction(GlobalActionType.BACK), secCtx).verdict)
+        assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.GlobalAction(GlobalActionType.HOME), secCtx).verdict)
+        assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.GlobalAction(GlobalActionType.RECENTS), secCtx).verdict)
+        assertEquals(ReviewVerdict.CONFIRM, DestructiveGuard.review(Action.Click(500, 500), secCtx).verdict)
+    }
 }

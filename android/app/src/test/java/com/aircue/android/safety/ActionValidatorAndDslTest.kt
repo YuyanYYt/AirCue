@@ -57,8 +57,7 @@ class ActionValidatorAndDslTest {
             """{"kind":"key","keys":["CTRL","CTRL","A"]}""",
             // LOCK_SCREEN forbidden in global_action
             """{"kind":"global_action","action":"lock_screen"}""",
-            // Bad bounds & float coords in strict mode
-            """{"kind":"click","x":50.3,"y":50}""",
+            // Bad bounds in strict mode (finite floats are rounded in compat mode by council design)
             """{"kind":"click","x":50,"y":1001}""",
             """{"kind":"long_press","x":50,"y":50,"duration_ms":399}""",
             """{"kind":"long_press","x":50,"y":50,"duration_ms":2501}""",
@@ -189,12 +188,12 @@ class ActionValidatorAndDslTest {
             """{"kind":"scroll","from":{"x":287,"y":800},"to":{"x":287,"y":400},"summary":"向下滑动屏幕"}""",
             normFn,
         ) as ValidationResult.Valid
-        assertTrue(scrollSwipeRes.action is Action.Drag)
-        val drag = scrollSwipeRes.action as Action.Drag
-        assertEquals(501, drag.from.x)
-        assertEquals(501, drag.to.x)
-        assertTrue("Swipe up (content down) expects to.y < from.y", drag.to.y < drag.from.y)
-        assertEquals(300, drag.durationMs)
+        assertTrue(scrollSwipeRes.action is Action.Scroll)
+        val scroll = scrollSwipeRes.action as Action.Scroll
+        assertEquals(501, scroll.x)
+        assertEquals(628, scroll.y)
+        assertEquals(0, scroll.dx)
+        assertTrue("Swipe up (content down) expects dy < 0", scroll.dy < 0)
 
         val activateRes = ActionValidator.validateModelJson(
             """{"kind":"activate","app":"微信","summary":"打开微信"}""",
@@ -202,12 +201,88 @@ class ActionValidatorAndDslTest {
         ) as ValidationResult.Valid
         assertEquals(Action.Activate("微信"), activateRes.action)
 
-        // Security invariants remain strict
+        // Float coords, 4-element bbox, id+x,y cleanup, multiline done/ask folding, edge clamp
+        val floatRes = ActionValidator.validateModelJson(
+            """{"kind":"click","x":287.4,"y":637.6}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(501, 501), floatRes.action)
+
+        val bboxRes = ActionValidator.validateModelJson(
+            """{"kind":"click","bbox":[200,600,374,674]}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(501, 500), bboxRes.action)
+
+        val idAndXyRes = ActionValidator.validateModelJson(
+            """{"kind":"click","id":5,"x":287,"y":637}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(501, 500), idAndXyRes.action)
+
+        val doneMultiline = ActionValidator.validateModelJson(
+            """{"kind":"done","summary":"已完成\n已打开设置"}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals("已完成 已打开设置", (doneMultiline.action as Action.Done).summary)
+
+        val edgeClamp = ActionValidator.validateModelJson(
+            """{"kind":"click","x":574,"y":1275}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(1000, 1000), edgeClamp.action)
+
+        val multiLineText = ActionValidator.validateModelJson(
+            """{"kind":"text","text":"第一行\n第二行"}""",
+            allowMultilineText = true,
+            normalizer = normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Text("第一行\n第二行"), multiLineText.action)
+
+        // Single-line Action.Text trims edge line breaks and folds internal breaks to space (R3-N04 / R4-SECRET-STRIP)
+        val singleLineText = ActionValidator.validateModelJson(
+            """{"kind":"text","text":"咖啡\n"}""",
+            allowMultilineText = false,
+            normalizer = normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Text("咖啡"), singleLineText.action)
+
+        val internalBreakText = ActionValidator.validateModelJson(
+            """{"kind":"text","text":"hello\nworld"}""",
+            allowMultilineText = false,
+            normalizer = normFn,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Text("hello world"), internalBreakText.action)
+
+        // Doubao packed string coordinates {"x":"842 935"} unpacked cleanly when y is omitted (R3-LIVE-DOUBAO)
+        val unitNorm: (Action) -> Action? = { it }
+        val doubaoSpace = ActionValidator.validateModelJson(
+            """{"kind":"click","x":"842 935","target":"诊断"}""",
+            unitNorm,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(842, 935), doubaoSpace.action)
+
+        val doubaoComma = ActionValidator.validateModelJson(
+            """{"kind":"click","x":"810, 501"}""",
+            unitNorm,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(810, 501), doubaoComma.action)
+
+        // Security invariants remain strict (including malformed packed coords & bbox overflow)
         val rejected = listOf(
             """{"kind":"click","x":287,"y":637,"confirmed":true}""",
             """{"kind":"click","x":287,"y":637,"userConfirmed":true}""",
             """{"kind":"click","x":287,"y":637,"risk":"low"}""",
             """{"kind":"click","x":9999,"y":637}""",
+            """{"kind":"click","x":"842 935","y":100}""",
+            """{"kind":"click","x":"842 935 111"}""",
+            """{"kind":"click","x":"1200 935"}""",
+            """{"kind":"click","x":"842 935","point":[100,200]}""",
+            """{"kind":"click","bbox":[2000000000,0,2000000010,10]}""",
+            """{"kind":"text","text":"a\nsk-1234567890abcdef"}""",
+            """{"kind":"text","text":"sk-\n1234567890abcdef"}""",
+            """{"kind":"text","text":"hello\u0000world"}""",
+            """{"kind":"text","text":"hello\u202Eworld"}""",
             """{"kind":"click","x":287,"\u0078":1,"y":637}""",
             """{"kind":"scroll","from":{"x":287,"y":800},"to":{"x":287,"y":400},"dy":-300}""",
             """{"kind":"scroll","from":{"x":287,"y":1500},"to":{"x":287,"y":400}}""",

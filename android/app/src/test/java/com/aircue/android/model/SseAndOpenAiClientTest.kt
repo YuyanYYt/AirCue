@@ -247,7 +247,7 @@ class SseAndOpenAiClientTest {
             coordinateMode = CoordinateMode.IMAGE_PIXELS
         )
         assertFalse("close_target must exclude unsupported app kill", toolsJson.contains("\"enum\":[\"window\",\"tab\",\"app\"]"))
-        assertTrue(toolsJson.contains("\"enum\":[\"window\",\"tab\"]"))
+        assertTrue("close_target must only advertise supported window close", toolsJson.contains("\"enum\":[\"window\"]"))
 
         val hint = ModelPromptBuilder.probeDimensionHint(1080, 2400, CoordinateMode.IMAGE_PIXELS)!!
         val client = OpenAiCompatibleClient()
@@ -281,5 +281,22 @@ class SseAndOpenAiClientTest {
         val respFirst = respBody.indexOf(hint)
         assertTrue(respFirst >= 0)
         assertEquals("responses dimension hint must not be duplicated", -1, respBody.indexOf(hint, respFirst + hint.length))
+
+        // Reflection and thinking-enabled auto tool_choice must emit parallel_tool_calls:false when supported.
+        val reflectEnv = env.copy(isReflection = true)
+        val reflectBody = client.buildRequestBodyJson(preset, reflectEnv, useTools = true, enableParallel = false, includeStreamOptions = true)
+        assertTrue(reflectBody.contains("\"parallel_tool_calls\":false"))
+        assertTrue(reflectBody.contains("\"tool_choice\":\"auto\""))
+
+        val thinkingPreset = preset.copy(thinking = ThinkingMode.MEDIUM)
+        val thinkingBody = client.buildRequestBodyJson(thinkingPreset, env, useTools = true, enableParallel = false, includeStreamOptions = true)
+        assertTrue(thinkingBody.contains("\"parallel_tool_calls\":false"))
+        assertTrue(thinkingBody.contains("\"tool_choice\":\"auto\""))
+
+        // When endpoint rejects parallel_tool_calls, omitting it keeps payload valid.
+        val fallbackBody = client.buildRequestBodyJson(
+            thinkingPreset, env, useTools = true, enableParallel = false, includeStreamOptions = true, includeParallelToolCalls = false
+        )
+        assertFalse(fallbackBody.contains("\"parallel_tool_calls\""))
     }
 }

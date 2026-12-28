@@ -105,7 +105,11 @@ class VoiceSessionController(
         lastWordNanos.set(now)
 
         val queue = if (!useExternalRealtimeConsumer) {
-            Channel<ByteArray>(capacity = config.maxBackpressureChunks)
+            // Drop oldest buffered frames during slow TLS+WS handshakes instead of killing the session.
+            Channel<ByteArray>(
+                capacity = config.maxBackpressureChunks,
+                onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+            )
         } else {
             null
         }
@@ -153,7 +157,10 @@ class VoiceSessionController(
                             if (generation.get() != gen || activeClient != null) {
                                 null
                             } else {
-                                Channel<ByteArray>(capacity = config.maxBackpressureChunks).also {
+                                Channel<ByteArray>(
+                                    capacity = config.maxBackpressureChunks,
+                                    onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+                                ).also {
                                     audioQueue = it
                                 }
                             }
@@ -291,7 +298,8 @@ class VoiceSessionController(
         if (packet.text.isEmpty() && packet.parts.isEmpty()) return
         if (didHear.compareAndSet(false, true)) {
             reconnectAttempts.set(0L)
-            telemetry.recordDurationNanos("t2.asr_partial", (now - sessionStartedNanos.get()).coerceAtLeast(0L))
+            val onsetRef = lastOnsetNanos.get().takeIf { it > 0L } ?: sessionStartedNanos.get()
+            telemetry.recordDurationNanos("t2.asr_partial", (now - onsetRef).coerceAtLeast(0L))
         }
         lastWordNanos.set(now)
 

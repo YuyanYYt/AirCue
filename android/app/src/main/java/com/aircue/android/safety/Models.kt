@@ -79,6 +79,11 @@ data class ScreenNode(
     val scrollable: Boolean,
     val focused: Boolean,
     val isPassword: Boolean,
+    val windowId: Int = 0,
+    val isEnabled: Boolean = true,
+    val hintText: String = "",
+    val isMultiLine: Boolean = false,
+    val supportsImeEnter: Boolean = false,
 )
 
 data class WindowSnapshot(
@@ -105,6 +110,16 @@ data class RedCrossSpec(
     val yPx: Int,
     val radiusPx: Int = 14,
     val armPx: Int = 21,
+)
+
+/** Binds a red crosshair marker to its originating window and geometry epoch so it never drifts across windows. */
+data class RedCrossAnchor(
+    val spec: RedCrossSpec,
+    val packageName: String,
+    val windowId: Int,
+    val geometryEpoch: Long,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
 )
 
 /**

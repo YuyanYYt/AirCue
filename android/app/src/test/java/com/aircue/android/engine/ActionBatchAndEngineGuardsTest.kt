@@ -240,4 +240,97 @@ class ActionBatchAndEngineGuardsTest {
         assertEquals(0, det.record(Action.Click(100, 100), progressed = true, windowKey = "A", axDigest = 1))
         assertEquals(2, det.record(Action.GlobalAction(com.aircue.android.safety.GlobalActionType.BACK), progressed = true, windowKey = "B", axDigest = 2))
     }
+
+    @Test
+    fun packagePingPongClearsAfterStayingInTargetApp() {
+        val det = FastBurstCycleDetector()
+        assertEquals(0, det.record(Action.Click(100, 200), progressed = true, windowKey = "com.lark|1|Lark", axDigest = 1, packageName = "com.lark"))
+        assertEquals(0, det.record(Action.GlobalAction(com.aircue.android.safety.GlobalActionType.BACK), progressed = true, windowKey = "com.home|1|Home", axDigest = 2, packageName = "com.home"))
+        assertEquals(0, det.record(Action.Click(120, 210), progressed = true, windowKey = "com.lark|2|Lark", axDigest = 3, packageName = "com.lark"))
+        // Bounced back to com.home -> ping-pong detected even with shifted coordinates & digest.
+        assertEquals(2, det.record(Action.GlobalAction(com.aircue.android.safety.GlobalActionType.BACK), progressed = true, windowKey = "com.home|2|Home", axDigest = 4, packageName = "com.home"))
+        // Staying in com.home and performing a distinct follow-up action MUST clear ping-pong immediately.
+        assertEquals(0, det.record(Action.Scroll(500, 600, dy = -300), progressed = true, windowKey = "com.home|2|Home", axDigest = 5, packageName = "com.home"))
+    }
+
+    @Test
+    fun packagePingPongExemptsFirstActivateRecoveryButCatchesOscillatingActivates() {
+        val det = FastBurstCycleDetector()
+        assertEquals(0, det.record(Action.Click(100, 200), progressed = true, windowKey = "com.lark|1|Lark", axDigest = 1, packageName = "com.lark"))
+        assertEquals(0, det.record(Action.GlobalAction(com.aircue.android.safety.GlobalActionType.BACK), progressed = true, windowKey = "com.home|1|Home", axDigest = 2, packageName = "com.home"))
+        assertEquals(0, det.record(Action.Click(120, 210), progressed = true, windowKey = "com.lark|2|Lark", axDigest = 3, packageName = "com.lark"))
+        assertEquals(2, det.record(Action.GlobalAction(com.aircue.android.safety.GlobalActionType.BACK), progressed = true, windowKey = "com.home|2|Home", axDigest = 4, packageName = "com.home"))
+        // First recommended activate("飞书") recovery MUST NOT kill the task.
+        assertEquals(0, det.record(Action.Activate("飞书"), progressed = true, windowKey = "com.lark|3|Lark", axDigest = 5, packageName = "com.lark"))
+        // Returning BACK again to com.home MUST re-trigger ping-pong.
+        assertEquals(2, det.record(Action.GlobalAction(com.aircue.android.safety.GlobalActionType.BACK), progressed = true, windowKey = "com.home|3|Home", axDigest = 6, packageName = "com.home"))
+        // Repeated activate oscillation within last 4 steps MUST NOT be exempted.
+        assertEquals(2, det.record(Action.Activate("飞书"), progressed = true, windowKey = "com.lark|4|Lark", axDigest = 7, packageName = "com.lark"))
+    }
+
+    @Test
+    fun actionBatchSurvivesNodeTextChangeOnStepOne() {
+        val field = node(1, label = "", focused = true)
+        val s1 = snap(nodes = listOf(field))
+        val batch = ActionBatch.tryCreate(
+            listOf(Action.Click(100, 200), Action.Text("咖啡"), Action.Key(listOf("RETURN"))),
+            s1,
+            epoch = 3L,
+        )!!
+        // Step 1 clicked field; text changed slightly inside same window & package.
+        val s2 = snap(sig = "sig-2", nodes = listOf(field.copy(text = "咖")))
+        batch.recordFeedback(Action.Click(100, 200), changed = true, focusMoved = true)
+        assertEquals(Action.Text("咖啡"), batch.next(s2, currentEpoch = 3L, baseReviewContext = baseCtx(), safetyReview = DestructiveGuard::review))
+    }
+
+    @Test
+    fun idleWaiterEventMovedTriggersAnimCap() = runBlocking {
+        val mono = AtomicLong(0L)
+        val uiCount = MutableStateFlow(0L)
+        val waiter = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 500L,
+            hardCapMs = 1500L,
+            pollIntervalMs = 40L,
+            nanoClock = { mono.get() },
+            sleeper = { ms ->
+                mono.addAndGet(ms * 1_000_000L)
+                uiCount.value = uiCount.value + 1L
+            },
+        )
+        val outcome = waiter.awaitSettle(uiChangeCount = uiCount)
+        assertEquals(SettleExitReason.ANIM_CAP, outcome.exitReason)
+
+        val mono2 = AtomicLong(0L)
+        val uiCount2 = MutableStateFlow(0L)
+        val waiter2 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            pollIntervalMs = 40L,
+            nanoClock = { mono2.get() },
+            sleeper = { ms ->
+                mono2.addAndGet(ms * 1_000_000L)
+                uiCount2.value = uiCount2.value + 1L
+            },
+        )
+        val shortCap = waiter2.awaitSettle(uiChangeCount = uiCount2, animCapOverrideMs = 450L)
+        assertEquals(SettleExitReason.ANIM_CAP, shortCap.exitReason)
+        assertTrue("animCapOverrideMs should cap near 450ms, got ${shortCap.elapsedMs}", shortCap.elapsedMs <= 520L)
+    }
+
+    @Test
+    fun alternatingScrollAndVerticalDragShareCycleSignature() {
+        val det = FastBurstCycleDetector()
+        assertEquals(0, det.record(Action.Scroll(500, 600, dy = -400), progressed = false, windowKey = "settings", axDigest = 1))
+        assertEquals(
+            1,
+            det.record(
+                Action.Drag(com.aircue.android.safety.ActionPoint(540, 750), com.aircue.android.safety.ActionPoint(540, 300)),
+                progressed = false,
+                windowKey = "settings",
+                axDigest = 1,
+            ),
+        )
+    }
 }

@@ -61,6 +61,7 @@ class ScreenCaptureManager(
     private var projectionWidth = 0
     private var projectionHeight = 0
     private val nextFrameSignal = AtomicReference<CompletableDeferred<Unit>?>(null)
+    @Volatile private var lastSecureProbeNanos = 0L
 
     private val lastSourceRef = AtomicReference("none")
 
@@ -141,6 +142,18 @@ class ScreenCaptureManager(
         }
     }
 
+    /** Fallback resize for rotation on API <34 or OEMs where onCapturedContentResize does not fire. */
+    fun resizeProjectionIfNeeded() {
+        val geom = currentScreenGeometry() ?: return
+        synchronized(lock) {
+            val vd = virtualDisplay ?: return
+            if (geom.screenWidth == projectionWidth && geom.screenHeight == projectionHeight) return
+            projectionWidth = geom.screenWidth
+            projectionHeight = geom.screenHeight
+            recreateImageReaderLocked(geom.screenWidth, geom.screenHeight, vd)
+        }
+    }
+
     fun release() {
         if (!closed.compareAndSet(false, true)) return
         detachProjection()
@@ -209,7 +222,13 @@ class ScreenCaptureManager(
         }
         val a11y = ServiceRuntimeBridge.getAccessibility()
         if (a11y?.isCurrentWindowLikelySecure() == true) {
-            return CaptureResult.SecureBlocked
+            // Allow a bounded re-probe after cooldown so a stale secure flag can never permanently deadlock capture.
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            val canReprobe = nowNs - lastSecureProbeNanos >= 1_200_000_000L
+            if (!canReprobe) {
+                return CaptureResult.SecureBlocked
+            }
+            lastSecureProbeNanos = nowNs
         }
 
         // Prefer active MediaProjection high-frequency buffer when available.
@@ -230,13 +249,12 @@ class ScreenCaptureManager(
             return CaptureResult.Failed(-1, "no_image_reader")
         }
         val frame = overlayManager.withHiddenForCapture(hideAnnotations = true, hidePillPixels = true) {
-            // Drain stale pre-hide buffered images, arm fresh-frame signal, and pre-check once so
-            // a frame arriving during the arming window doesn't wait the full 180ms timeout.
-            drainStaleImages()
-            val signal = CompletableDeferred<Unit>()
-            nextFrameSignal.getAndSet(signal)?.complete(Unit)
+            // withHiddenForCapture already waited 2 frames if any annotation or pill pixels were visible.
+            // Acquire the latest clean frame directly; only block waiting up to 180ms if the buffer is empty.
             acquireLatestFrameSafely(startGen, SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs))
                 ?: run {
+                    val signal = CompletableDeferred<Unit>()
+                    nextFrameSignal.getAndSet(signal)?.complete(Unit)
                     withTimeoutOrNull(180L) { signal.await() }
                     acquireLatestFrameSafely(startGen, SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs))
                 }
@@ -254,26 +272,11 @@ class ScreenCaptureManager(
             frame.close()
             return CaptureResult.SecureBlocked
         }
+        a11y?.markSecureWindowDetected(false)
 
         frameDeltaGate.recordCaptureSuccess(CaptureSource.MEDIA_PROJECTION, SystemClock.elapsedRealtimeNanos())
         lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)
         return CaptureResult.Success(frame)
-    }
-
-    private fun drainStaleImages() {
-        synchronized(readerLock) {
-            val reader = imageReader ?: return
-            var guard = 0
-            while (guard < 4) {
-                val img = try {
-                    reader.acquireLatestImage()
-                } catch (_: IllegalStateException) {
-                    null
-                } ?: break
-                runCatching { img.close() }
-                guard++
-            }
-        }
     }
 
     private fun acquireLatestFrameSafely(

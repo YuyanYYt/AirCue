@@ -69,8 +69,10 @@ class IdleWaiter(
         minInitialWaitMs: Long = 0L,
         sampleDelta: (suspend () -> Double)? = null,
         isCancelled: () -> Boolean = { false },
-        earlyExitPredicate: (suspend () -> Boolean)? = null
+        earlyExitPredicate: (suspend () -> Boolean)? = null,
+        animCapOverrideMs: Long? = null,
     ): SettleOutcome {
+        val effectiveAnimCapMs = (animCapOverrideMs ?: animCapMs).coerceIn(quietMs, hardCapMs)
         val startNs = nanoClock()
         var lastActivityNs = startNs
         var sawChange = false
@@ -110,7 +112,9 @@ class IdleWaiter(
                 if (eventMoved) {
                     lastSeenEvent = nowEvent
                     sawChange = true
-                    lastActivityNs = nanoClock()
+                    val evNs = nanoClock()
+                    lastActivityNs = evNs
+                    if (animatingSinceNs == null) animatingSinceNs = evNs
                 }
 
                 var deltaMoved = false
@@ -126,7 +130,12 @@ class IdleWaiter(
                         val nowNs = nanoClock()
                         lastActivityNs = nowNs
                         if (animatingSinceNs == null) animatingSinceNs = nowNs
-                    } else {
+                    } else if (!eventMoved) {
+                        animatingSinceNs = null
+                    }
+                } else if (!eventMoved) {
+                    val quietSoFar = (nanoClock() - lastActivityNs) / 1_000_000L
+                    if (quietSoFar >= quietMs) {
                         animatingSinceNs = null
                     }
                 }
@@ -140,7 +149,7 @@ class IdleWaiter(
                 }
 
                 val animStart = animatingSinceNs
-                if (animStart != null && ((nowNs - animStart) / 1_000_000L) >= animCapMs) {
+                if (animStart != null && ((nowNs - animStart) / 1_000_000L) >= effectiveAnimCapMs) {
                     return SettleOutcome(SettleExitReason.ANIM_CAP, elapsedMs, samples, sawChange, lastDelta)
                 }
 
