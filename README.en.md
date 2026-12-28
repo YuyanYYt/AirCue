@@ -15,7 +15,10 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.6.3-007AFF?style=flat-square" alt="Release v0.6.3" />
+    <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square" alt="macOS Release v0.6.3" />
+  </a>
+  <a href="#android-preview">
+    <img src="https://img.shields.io/badge/Android%20Preview-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
   </a>
   <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D1D1F?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon" />
   <img src="https://img.shields.io/badge/Stack-Swift%205%20%2B%20Rust-F05138?style=flat-square" alt="Swift 5 + Rust" />
@@ -32,6 +35,7 @@
   <a href="#benchmarks-skydive-arena">Benchmarks</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#model-configuration">Configuration</a> ·
+  <a href="#android-preview">Android Preview</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#build-from-source">Build</a> ·
   <a href="#license">License</a>
@@ -198,6 +202,28 @@ Open **AirCue menu bar icon → Model Profiles** to create, duplicate, and hot-s
 - **Coordinate Space**: Choose `0..1000` normalized coordinates (e.g., Doubao / Qwen) or native `W×H` image pixels (e.g., DeepSeek / GLM / OpenAI) per visual provider.
 - **Shortcuts**: `⌥ Space` toggles continuous listening (hold `> 0.5 s` in ASR mode for push-to-talk); `⌃⌥ Space` opens the mid-run text steering bar; `Esc` stops execution immediately.
 - **Status CLI**: Run `/Applications/AirCue.app/Contents/MacOS/AirCue --status` to inspect active configuration and permissions.
+
+---
+
+## Android Preview
+
+> **Pre-release notice**: Android builds are published as pre-releases from the [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) branch (commit `f16d1ff`) and keep macOS `v0.6.3` as `Latest`.
+
+- **Release page**: [AirCue Android v0.1.0-preview.2](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0-preview.2)
+- **Direct APK download**: [AirCue-Android-v0.1.0-preview.2.apk](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk) (`28,793,499` bytes, ~`27.5 MB`)
+- **Checksum file**: [AirCue-Android-v0.1.0-preview.2.apk.sha256](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk.sha256)
+- **SHA-256**: `653283b77277e83a3321ee8f295dc56ecd369717c79b2eb2dddfae5711e9a9bc`
+- **Requirements**: **Android 11–16** (`minSdk=30`, `targetSdk=35`). HarmonyOS 4.x / EMUI supported; **HarmonyOS NEXT 5.0+ is not supported**.
+- **Install**: Download directly on-device (on Android 13+, unlock sideloaded Accessibility via **App info → ⋮ → Allow restricted settings**), or verify and install via ADB:
+
+```bash
+shasum -a 256 -c AirCue-Android-v0.1.0-preview.2.apk.sha256
+adb install -r AirCue-Android-v0.1.0-preview.2.apk
+```
+
+- **Permissions (`权限` tab)**: Enable **Notifications**, **Microphone**, **Display over other apps**, **Accessibility Service (required)**, and set **Battery** to Unrestricted (**MediaProjection** is single-use per session). On Xiaomi/HyperOS, OPPO, vivo, Huawei, and Samsung, lock AirCue in Recents and enable Autostart / Lock-screen whitelist to prevent Accessibility from being force-stopped by OEM cleaners. Reinstalling an APK resets Accessibility once.
+- **Model Setup (`模型方案` tab)**: Supports `Omni / Realtime 共用`, `Realtime 语音 + 独立视觉`, and `ASR + 兼容视觉模型`, with built-in presets for DeepSeek V4, Bailian Qwen-VL, Volcengine Doubao, Zhipu GLM, OpenAI, and local Ollama (`http://127.0.0.1:11434/v1`). Match coordinates (`0..1000` vs native `W×H` pixels) if taps are offset. API keys are write-only and encrypted locally with AES-256-GCM.
+- **Controls & Floating Pill**: Toggle **Guide Annotations**, **Floating Control Bar**, and persistent **Mute** (TTS off while keeping bubble replies active) from `控制台`. The draggable single-row pill shows a status dot, one-line reply bubble, and a single button (**Stop** while active / **Hide** when idle without killing the app or unbinding Accessibility). See [README.md](README.md#安卓版下载与配置) for the full Chinese walkthrough.
 
 ---
 
