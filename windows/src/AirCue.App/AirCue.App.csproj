@@ -72,7 +72,6 @@
 
   <ItemGroup>
     <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
-    <PRIResource Include="Strings\**\*.resw" />
   </ItemGroup>
 
   <!-- Copy native Rust core DLL when cross-compiled or built into artifacts/native. -->
