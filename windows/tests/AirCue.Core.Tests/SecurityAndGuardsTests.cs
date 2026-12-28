@@ -596,8 +596,8 @@ public sealed class SecurityAndGuardsTests
 
         // SEC-015: ComboBox with null FocusedIsEditable fails closed; DPI scales IsSearchStripPoint.
         Assert.False(TextInputGate.IsEditableFocus(obs));
-        Assert.True(TextInputGate.IsSearchStripPoint(new ScreenPoint(400, 100), win, dpiScale: 2.0));
-        Assert.False(TextInputGate.IsSearchStripPoint(new ScreenPoint(400, 100), win, dpiScale: 1.0));
+        Assert.True(VisualCaretGate.IsSearchStripPoint(new ScreenPoint(400, 100), win, dpiScale: 2.0));
+        Assert.False(VisualCaretGate.IsSearchStripPoint(new ScreenPoint(400, 100), win, dpiScale: 1.0));
 
         // SEC-014: Windows UIA roles, evasion chars, negation disclaimers, and case-insensitive AppId.
         var delKey = new CoreAction { Kind = ActionKind.Key, Keys = ["FORWARD_DELETE"] };

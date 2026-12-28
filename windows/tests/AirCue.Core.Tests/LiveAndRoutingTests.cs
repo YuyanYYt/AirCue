@@ -485,7 +485,7 @@ public sealed class LiveAndRoutingTests
     {
         Assert.Equal("打开浏览器", SpokenPrefix.Clean("你好，请帮我打开浏览器"));
         Assert.NotNull(ScrollRequest.Parse("向下滚动"));
-        Assert.Equal(MediaTransportIntent.PlayPause, MediaIntent.Parse("暂停"));
+        Assert.Equal(MediaTransportIntent.Pause, MediaIntent.Parse("暂停"));
         Assert.Single(CommandTokenizer.ExtractTopLevelJsonObjects("{\"kind\":\"wait\",\"ms\":100}"));
 
         // BUG-001: "按加号" must not corrupt "加号" into "+号".

@@ -441,7 +441,7 @@ public sealed class V065FusionTests
     public void TextInputGateAndR2DraftStateEnforceTriplePrintableGate()
     {
         Observation secureObs = SyntheticFrameBuilder.CreateObservation(
-            accessibility: new AccessibilityContext("Prompt", new ScreenRect(0, 0, 800, 600), [], ControlRole.SecureTextField, Secure: true));
+            accessibility: new AccessibilityContext("Prompt", new ScreenRect(0, 0, 800, 600), [], ControlRole.SecureTextField, Secure: true, FocusedFrame: null));
         Assert.Equal(TextInputDenyReason.SecureInput, TextInputGate.Evaluate("a", secureObs, null).DenyReason);
         Assert.Equal(TextInputDenyReason.SecureInput, TextInputGate.Evaluate("a", SyntheticFrameBuilder.CreateObservation(), null, secureEventInput: true).DenyReason);
 
@@ -1075,7 +1075,7 @@ public sealed class V065FusionTests
             });
         var planner1 = new ScriptedPlanner(req => new PlannerResponse(
         [
-            new CoreAction { Kind = ActionKind.Follow, X = 460 + req.Step * 5, Y = 500, Hold = false, DurationMs = 250 },
+            new CoreAction { Kind = ActionKind.Follow, X = (ushort)(460 + req.Step * 5), Y = 500, Hold = false, DurationMs = 250 },
         ]));
         await using (var session1 = new AirCueSession(
             cap1,
@@ -1124,7 +1124,7 @@ public sealed class V065FusionTests
             perStepProbe2 = 0;
             return new PlannerResponse(
             [
-                new CoreAction { Kind = ActionKind.Follow, X = 460 + req.Step * 5, Y = 500, Hold = false, DurationMs = 500 },
+                new CoreAction { Kind = ActionKind.Follow, X = (ushort)(460 + req.Step * 5), Y = 500, Hold = false, DurationMs = 500 },
             ]);
         });
         await using (var session2 = new AirCueSession(
@@ -1174,7 +1174,7 @@ public sealed class V065FusionTests
             perStepProbe3 = 0;
             return new PlannerResponse(
             [
-                new CoreAction { Kind = ActionKind.Follow, X = 460 + req.Step * 5, Y = 500, Hold = false, DurationMs = 500 },
+                new CoreAction { Kind = ActionKind.Follow, X = (ushort)(460 + req.Step * 5), Y = 500, Hold = false, DurationMs = 500 },
             ]);
         });
         await using (var session3 = new AirCueSession(
@@ -1231,7 +1231,7 @@ public sealed class V065FusionTests
         var ax = new DynamicAxTree(() => new AccessibilityContext(
             "PowerShell",
             bounds,
-            [new AccessibilityItem(1, ControlRole.Button, $"row-{gen}", new ScreenRect(10, 10, 100, 24))],
+            [new AccessibilityItem(1, ControlRole.Button, $"row-{gen}", new ScreenRect(10, 10, 100, 24), CanPress: true)],
             ControlRole.TextField,
             Secure: false,
             FocusedFrame: null));

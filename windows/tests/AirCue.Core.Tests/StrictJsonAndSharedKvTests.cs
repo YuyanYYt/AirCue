@@ -323,7 +323,7 @@ public sealed class StrictJsonAndSharedKvTests
         Assert.Equal("http://192.168.1.10:8080/v1", EndpointValidator.Normalize("http://192.168.1.10:8080/v1", allowPlaintextLan: true));
 
         // F7: SanitizeDslPayload preserves array elements & multi-object payloads.
-        string arr = ModelClient.SanitizeDslPayload(
+        string arr = ReplyStream.SanitizeDslPayload(
             "[{\"kind\":\"click\",\"x\":644,\"y\":364},{\"kind\":\"click\",\"x\":322,\"y\":182}]",
             CoordinateSpace.ImagePixels,
             new ScreenSize(1288, 728));
@@ -333,6 +333,6 @@ public sealed class StrictJsonAndSharedKvTests
         Assert.Equal(500, arrDoc.RootElement[0].GetProperty("x").GetInt32());
 
         string multi = "{\"kind\":\"click\",\"x\":1,\"y\":2} {\"kind\":\"wait\",\"ms\":100}";
-        Assert.Equal(multi, ModelClient.SanitizeDslPayload(multi, CoordinateSpace.Norm1000, null));
+        Assert.Equal(multi, ReplyStream.SanitizeDslPayload(multi, CoordinateSpace.Norm1000, null));
     }
 }

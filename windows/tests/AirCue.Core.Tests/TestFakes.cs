@@ -499,7 +499,7 @@ internal sealed class FakeInputInjector : IInputInjector
             }
         }
 
-        INanoClock clock = Clock ?? SystemNanoClock.Shared;
+        INanoClock clock = (INanoClock?)Clock ?? SystemNanoClock.Shared;
         ulong? gateGen = LiveDispatchGate.Current?.Generation;
         long deadlineNs = clock.NowUptimeNs + holdMs * 1_000_000L;
         do
