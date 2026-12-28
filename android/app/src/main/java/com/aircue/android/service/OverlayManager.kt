@@ -19,10 +19,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.aircue.android.engine.PrivacyLevel
@@ -84,15 +81,11 @@ class OverlayManager(
     // Pill child references
     private var pillStatusDot: View? = null
     private var pillTitleView: TextView? = null
-    private var pillSubView: TextView? = null
-    private var pillBadgeView: TextView? = null
-    private var pillInputRow: LinearLayout? = null
-    private var pillEditText: EditText? = null
+    private var pillStopBtn: Button? = null
     private var pillConfirmRow: LinearLayout? = null
     private var pillConfirmTitle: TextView? = null
     private var pillAllowBtn: Button? = null
     private var pillDenyBtn: Button? = null
-    private var pillMuteBtn: Button? = null
     @Volatile private var activeConfirmId: String? = null
     @Volatile private var lastRenderedPill: SteeringPillState = SteeringPillState()
 
@@ -162,26 +155,8 @@ class OverlayManager(
     }
 
     fun setPillTextInputActive(active: Boolean) {
-        runOnMain {
-            val wm = pillWindowManager ?: return@runOnMain
-            val root = pillRoot ?: return@runOnMain
-            val params = pillParams ?: return@runOnMain
-            if (!pillAttached) return@runOnMain
-            if (active) {
-                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-                pillInputRow?.visibility = View.VISIBLE
-                runCatching { wm.updateViewLayout(root, params) }
-                pillEditText?.requestFocus()
-                val imm = appContext.getSystemService(InputMethodManager::class.java)
-                imm?.showSoftInput(pillEditText, InputMethodManager.SHOW_IMPLICIT)
-            } else {
-                val imm = appContext.getSystemService(InputMethodManager::class.java)
-                pillEditText?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
-                pillInputRow?.visibility = View.GONE
-                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                runCatching { wm.updateViewLayout(root, params) }
-            }
-        }
+        // Inline steering input was removed to keep the floating pill ultra-compact;
+        // steering text is submitted from the main AirCue console.
     }
 
     /**
@@ -361,10 +336,10 @@ class OverlayManager(
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            // Avoid covering top-center app search bars / navigation headers.
+            // Tuck ultra-compact pill into top-right header margin so it stays out of the way.
             gravity = Gravity.TOP or Gravity.END
             x = dp(context, 10)
-            y = dp(context, 112)
+            y = dp(context, 46)
         }
         // Allow user to drag the pill vertically/horizontally out of the way.
         var downRawX = 0f
@@ -427,8 +402,6 @@ class OverlayManager(
         val wm = pillWindowManager
         val root = pillRoot
         if (pillAttached && wm != null && root != null) {
-            val imm = appContext.getSystemService(InputMethodManager::class.java)
-            pillEditText?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
             runCatching { wm.removeViewImmediate(root) }
         }
         pillAttached = false
@@ -438,28 +411,24 @@ class OverlayManager(
         touchThroughRefCount = 0
         pillStatusDot = null
         pillTitleView = null
-        pillSubView = null
-        pillBadgeView = null
-        pillInputRow = null
-        pillEditText = null
+        pillStopBtn = null
         pillConfirmRow = null
         pillConfirmTitle = null
         pillAllowBtn = null
         pillDenyBtn = null
-        pillMuteBtn = null
         activeConfirmId = null
     }
 
     private fun buildPillView(context: Context): LinearLayout {
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(context, 10), dp(context, 8), dp(context, 10), dp(context, 8))
+            setPadding(dp(context, 10), dp(context, 5), dp(context, 6), dp(context, 5))
             background = GradientDrawable().apply {
-                setColor(Color.argb(232, 24, 24, 28))
-                cornerRadius = dp(context, 22).toFloat()
-                setStroke(dp(context, 1), Color.argb(80, 255, 255, 255))
+                setColor(Color.argb(220, 22, 22, 26))
+                cornerRadius = dp(context, 20).toFloat()
+                setStroke(dp(context, 1), Color.argb(65, 255, 255, 255))
             }
-            elevation = dp(context, 8).toFloat()
+            elevation = dp(context, 6).toFloat()
         }
 
         val topRow = LinearLayout(context).apply {
@@ -468,8 +437,8 @@ class OverlayManager(
         }
 
         val dot = View(context).apply {
-            val sz = dp(context, 10)
-            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = dp(context, 8) }
+            val sz = dp(context, 8)
+            layoutParams = LinearLayout.LayoutParams(sz, sz).apply { marginEnd = dp(context, 6) }
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.rgb(10, 132, 255))
@@ -477,237 +446,96 @@ class OverlayManager(
         }
         pillStatusDot = dot
 
-        val textCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(context, 6)
-            }
-            minimumWidth = dp(context, 64)
-        }
-        val title = TextView(context).apply {
+        val bubble = TextView(context).apply {
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(context, 152)
             text = "AirCue"
-        }
-        val sub = TextView(context).apply {
-            setTextColor(Color.argb(200, 220, 224, 232))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            visibility = View.GONE
-        }
-        val badge = TextView(context).apply {
-            setTextColor(Color.rgb(255, 214, 10))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            maxLines = 1
-            visibility = View.GONE
-        }
-        pillTitleView = title
-        pillSubView = sub
-        pillBadgeView = badge
-        textCol.addView(title)
-        textCol.addView(sub)
-        textCol.addView(badge)
-
-        val muteBtn = Button(context).apply {
-            text = "静音"
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.WHITE)
-            minWidth = 0
-            minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 42)
-            setPadding(dp(context, 9), 0, dp(context, 9), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(context, 32),
-            ).apply { marginEnd = dp(context, 5) }
-            background = GradientDrawable().apply {
-                setColor(Color.argb(75, 255, 255, 255))
-                cornerRadius = dp(context, 14).toFloat()
-            }
-            contentDescription = "静音切换"
-            setOnClickListener {
-                ServiceRuntimeBridge.onToggleMuteRequested?.invoke()
-            }
-        }
-        pillMuteBtn = muteBtn
-
-        val steerBtn = Button(context).apply {
-            text = "插话"
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.WHITE)
-            minWidth = 0
-            minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 42)
-            setPadding(dp(context, 9), 0, dp(context, 9), 0)
-            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(context, 32),
-            )
-            background = GradientDrawable().apply {
-                setColor(Color.argb(90, 255, 255, 255))
-                cornerRadius = dp(context, 14).toFloat()
-            }
-            setOnClickListener {
-                setPillTextInputActive(pillInputRow?.visibility != View.VISIBLE)
-            }
+            ).apply { marginEnd = dp(context, 7) }
         }
+        pillTitleView = bubble
 
         val stopBtn = Button(context).apply {
-            text = "急停"
+            text = "终止"
             isAllCaps = false
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(Color.WHITE)
             minWidth = 0
             minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 42)
-            setPadding(dp(context, 10), 0, dp(context, 10), 0)
+            minimumHeight = dp(context, 26)
+            minimumWidth = dp(context, 40)
+            setPadding(dp(context, 9), 0, dp(context, 9), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(context, 32),
-            ).apply { marginStart = dp(context, 5) }
+                dp(context, 26),
+            )
             background = GradientDrawable().apply {
                 setColor(Color.rgb(255, 59, 48))
-                cornerRadius = dp(context, 14).toFloat()
+                cornerRadius = dp(context, 13).toFloat()
             }
             setOnClickListener {
-                ServiceRuntimeBridge.emitEmergencyStop(android.os.SystemClock.elapsedRealtimeNanos())
+                val cur = lastRenderedPill
+                val active = cur.pendingConfirm != null || cur.phase in setOf(
+                    SessionPhase.LISTENING,
+                    SessionPhase.THINKING,
+                    SessionPhase.EXECUTING,
+                    SessionPhase.REFLECTING,
+                )
+                if (active) {
+                    ServiceRuntimeBridge.emitEmergencyStop(android.os.SystemClock.elapsedRealtimeNanos())
+                } else {
+                    ServiceRuntimeBridge.onOverlayCloseRequested?.invoke()
+                }
             }
         }
-
-        val closeBtn = Button(context).apply {
-            text = "×"
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTextColor(Color.argb(230, 255, 255, 255))
-            minWidth = 0
-            minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 30)
-            setPadding(0, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(
-                dp(context, 30),
-                dp(context, 32),
-            ).apply { marginStart = dp(context, 5) }
-            background = GradientDrawable().apply {
-                setColor(Color.argb(65, 255, 255, 255))
-                cornerRadius = dp(context, 16).toFloat()
-            }
-            contentDescription = "隐藏悬浮窗"
-            setOnClickListener {
-                ServiceRuntimeBridge.onOverlayCloseRequested?.invoke()
-            }
-        }
+        pillStopBtn = stopBtn
 
         topRow.addView(dot)
-        topRow.addView(textCol)
-        topRow.addView(muteBtn)
-        topRow.addView(steerBtn)
+        topRow.addView(bubble)
         topRow.addView(stopBtn)
-        topRow.addView(closeBtn)
         container.addView(topRow)
 
-        // Inline steering text input row (focusable flag toggled dynamically)
-        val inputRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(context, 6), 0, 0)
-        }
-        val edit = EditText(context).apply {
-            hint = "输入补充要求或纠正指令"
-            setHintTextColor(Color.argb(150, 200, 200, 210))
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_SEND
-            layoutParams = LinearLayout.LayoutParams(dp(context, 200), LinearLayout.LayoutParams.WRAP_CONTENT)
-            setOnEditorActionListener { v, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
-                    val txt = v.text?.toString()?.trim().orEmpty()
-                    v.text = ""
-                    setPillTextInputActive(false)
-                    if (txt.isNotEmpty()) {
-                        ServiceRuntimeBridge.onSteeringTextSubmitted?.invoke(txt)
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-        val sendBtn = Button(context).apply {
-            text = "发送"
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Color.WHITE)
-            minWidth = 0
-            minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 46)
-            setPadding(dp(context, 10), 0, dp(context, 10), 0)
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(10, 132, 255))
-                cornerRadius = dp(context, 14).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(context, 32),
-            ).apply { marginStart = dp(context, 6) }
-            setOnClickListener {
-                val txt = edit.text?.toString()?.trim().orEmpty()
-                edit.setText("")
-                setPillTextInputActive(false)
-                if (txt.isNotEmpty()) {
-                    ServiceRuntimeBridge.onSteeringTextSubmitted?.invoke(txt)
-                }
-            }
-        }
-        pillInputRow = inputRow
-        pillEditText = edit
-        inputRow.addView(edit)
-        inputRow.addView(sendBtn)
-        container.addView(inputRow)
-
-        // Inline safety confirmation row (fallback when OEM blocks background Activity popup, e.g. MIUI 10021)
+        // Inline safety confirmation row (hidden 0px unless a confirmation prompt is actually active).
         val confirmRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(0, dp(context, 6), 0, 0)
+            setPadding(0, dp(context, 5), 0, dp(context, 1))
         }
         val confirmTitle = TextView(context).apply {
             setTextColor(Color.rgb(255, 214, 10))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(dp(context, 160), LinearLayout.LayoutParams.WRAP_CONTENT)
+            maxWidth = dp(context, 140)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
         }
         val allowBtn = Button(context).apply {
             text = "允许"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(Color.WHITE)
             minWidth = 0
             minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 46)
-            setPadding(dp(context, 10), 0, dp(context, 10), 0)
+            minimumHeight = dp(context, 26)
+            minimumWidth = dp(context, 38)
+            setPadding(dp(context, 8), 0, dp(context, 8), 0)
             background = GradientDrawable().apply {
                 setColor(Color.rgb(52, 199, 89))
                 cornerRadius = dp(context, 12).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(context, 32),
-            ).apply { marginStart = dp(context, 6) }
+                dp(context, 26),
+            ).apply { marginStart = dp(context, 5) }
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
                 ServiceRuntimeBridge.onOverlayConfirmDecision?.invoke(id, true)
@@ -716,21 +544,21 @@ class OverlayManager(
         val denyBtn = Button(context).apply {
             text = "取消"
             isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTextColor(Color.WHITE)
             minWidth = 0
             minHeight = 0
-            minimumHeight = dp(context, 32)
-            minimumWidth = dp(context, 46)
-            setPadding(dp(context, 10), 0, dp(context, 10), 0)
+            minimumHeight = dp(context, 26)
+            minimumWidth = dp(context, 38)
+            setPadding(dp(context, 8), 0, dp(context, 8), 0)
             background = GradientDrawable().apply {
                 setColor(Color.argb(110, 255, 255, 255))
                 cornerRadius = dp(context, 12).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(context, 32),
-            ).apply { marginStart = dp(context, 6) }
+                dp(context, 26),
+            ).apply { marginStart = dp(context, 5) }
             setOnClickListener {
                 val id = activeConfirmId ?: return@setOnClickListener
                 ServiceRuntimeBridge.onOverlayConfirmDecision?.invoke(id, false)
@@ -760,31 +588,27 @@ class OverlayManager(
         }
         (pillStatusDot?.background as? GradientDrawable)?.setColor(dotColor)
 
-        val suffix = if (state.guideMode) " · 引导模式" else ""
-        pillTitleView?.text = "${state.phase.displayLabel}$suffix"
-
-        val subText = state.heardPartial.ifBlank { state.bubbleReply }
-        if (subText.isNotBlank()) {
-            pillSubView?.text = subText
-            pillSubView?.visibility = View.VISIBLE
-        } else {
-            pillSubView?.visibility = View.GONE
+        val bubbleText = when {
+            state.heardPartial.isNotBlank() -> state.heardPartial
+            state.privacyLevel != PrivacyLevel.NONE && state.privacyBadge.isNotBlank() -> state.privacyBadge
+            state.bubbleReply.isNotBlank() -> state.bubbleReply
+            state.micPreemptedWarning -> "麦克风被抢占"
+            else -> state.phase.displayLabel
         }
+        pillTitleView?.text = bubbleText
 
-        val badgeText = when {
-            state.privacyBadge.isNotBlank() -> state.privacyBadge
-            state.micPreemptedWarning -> "麦克风被其他应用抢占"
-            else -> ""
-        }
-        if (badgeText.isNotBlank()) {
-            pillBadgeView?.text = badgeText
-            pillBadgeView?.setTextColor(
-                if (state.privacyLevel == PrivacyLevel.HARD_BLOCK_RED) Color.rgb(255, 69, 58)
-                else Color.rgb(255, 214, 10),
+        val isActive = state.pendingConfirm != null || state.phase in setOf(
+            SessionPhase.LISTENING,
+            SessionPhase.THINKING,
+            SessionPhase.EXECUTING,
+            SessionPhase.REFLECTING,
+        )
+        pillStopBtn?.let { btn ->
+            btn.text = if (isActive) "终止" else "收起"
+            (btn.background as? GradientDrawable)?.setColor(
+                if (isActive) Color.rgb(255, 59, 48) else Color.argb(95, 255, 255, 255),
             )
-            pillBadgeView?.visibility = View.VISIBLE
-        } else {
-            pillBadgeView?.visibility = View.GONE
+            btn.contentDescription = if (isActive) "终止当前任务" else "收起悬浮窗"
         }
 
         val confirm: SafetyConfirmCardUi? = state.pendingConfirm
@@ -817,17 +641,6 @@ class OverlayManager(
             pillConfirmRow?.visibility = View.GONE
         }
 
-        pillMuteBtn?.let { btn ->
-            btn.text = if (state.isMuted) "已静" else "静音"
-            (btn.background as? GradientDrawable)?.setColor(
-                if (state.isMuted) Color.argb(200, 255, 159, 10) else Color.argb(75, 255, 255, 255),
-            )
-            btn.contentDescription = if (state.isMuted) "已静音，点击取消静音" else "点击静音语音播报"
-        }
-
-        if (state.isTextInputActive != (pillInputRow?.visibility == View.VISIBLE)) {
-            setPillTextInputActive(state.isTextInputActive)
-        }
         root.invalidate()
     }
 
