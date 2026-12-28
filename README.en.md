@@ -23,7 +23,7 @@
     <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-818.5-34C759?style=flat-square" alt="Skydive-Arena Core 4: 818.5" />
   </a>
   <a href="#license">
-    <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" />
+    <img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0" />
   </a>
 </p>
 
@@ -244,7 +244,4 @@ codesign --verify --strict --verbose=2 dist/AirCue.app
 
 ## License
 
-Dual-licensed under **MIT** or **Apache License, Version 2.0** (`MIT OR Apache-2.0`):
-
-- [MIT License](LICENSE-MIT)
-- [Apache License, Version 2.0](LICENSE-APACHE)
+AirCue is licensed under the [Apache License, Version 2.0](LICENSE). Third-party components remain under their respective licenses.
