@@ -155,6 +155,8 @@ public static class EndpointValidator
                 : "请填写 HTTPS 服务地址。HTTP 仅支持本机（或显式允许的局域网）服务。");
         }
 
+        string rawPath = ExtractRawPath(trimmed);
+        ValidateSafePath(rawPath, "服务地址路径无效。");
         string path = parsed.AbsolutePath;
         ValidateSafePath(path, "服务地址路径无效。");
 
@@ -272,6 +274,7 @@ public static class EndpointValidator
                 : "自定义实时流地址需为 WSS/HTTPS，WS/HTTP 仅支持本机（或显式允许的局域网）。");
         }
 
+        ValidateSafePath(ExtractRawPath(trimmed), "自定义实时流地址路径无效。");
         ValidateSafePath(parsed.AbsolutePath, "自定义实时流地址路径无效。");
 
         var builder = new UriBuilder(parsed)
@@ -703,6 +706,19 @@ public static class EndpointValidator
         {
             builder.Port = -1;
         }
+    }
+
+    private static string ExtractRawPath(string rawUrl)
+    {
+        int schemeSep = rawUrl.IndexOf("://", StringComparison.Ordinal);
+        int authorityStart = schemeSep >= 0 ? schemeSep + 3 : 0;
+        int pathStart = rawUrl.IndexOfAny(['/', '\\'], authorityStart);
+        if (pathStart < 0)
+        {
+            return string.Empty;
+        }
+        int end = rawUrl.IndexOfAny(['?', '#'], pathStart);
+        return end >= 0 ? rawUrl[pathStart..end] : rawUrl[pathStart..];
     }
 
     private static void ValidateSafePath(string path, string errorMessage)
