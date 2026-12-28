@@ -139,12 +139,19 @@ jobs:
       - name: Build AirCue.App (WinUI 3 unpackaged x64)
         shell: pwsh
         run: |
+          $buildExit = 0
           dotnet build windows/src/AirCue.App/AirCue.App.csproj `
             -c Release `
             -p:Platform=x64 `
             -p:RuntimeIdentifier=win-x64 `
             -p:WindowsPackageType=None `
-            --no-restore
+            --no-restore `
+            -v:normal
+          if ($LASTEXITCODE -ne 0) {
+            Get-ChildItem -Path windows/src/AirCue.App/obj -Filter output.json -Recurse -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "=== $($_.FullName) ==="; Get-Content $_.FullName }
+            exit 1
+          }
           $appOut = Get-ChildItem -Path windows/src/AirCue.App/bin -Directory -Recurse |
             Where-Object { $_.FullName -match 'Release\\net9\.0-windows10\.0\.22621\.0\\win-x64$' } |
             Select-Object -First 1
