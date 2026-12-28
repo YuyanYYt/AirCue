@@ -139,18 +139,36 @@ jobs:
       - name: Build AirCue.App (WinUI 3 unpackaged x64)
         shell: pwsh
         run: |
-          $buildExit = 0
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           dotnet build windows/src/AirCue.App/AirCue.App.csproj `
             -c Release `
             -p:Platform=x64 `
             -p:RuntimeIdentifier=win-x64 `
             -p:WindowsPackageType=None `
             --no-restore `
-            -v:normal
-          if ($LASTEXITCODE -ne 0) {
-            Get-ChildItem -Path windows/src/AirCue.App/obj -Filter output.json -Recurse -ErrorAction SilentlyContinue |
-              ForEach-Object { Write-Host "=== $($_.FullName) ==="; Get-Content $_.FullName }
-            exit 1
+            -v:minimal
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Write-Host "=== dotnet build exit code: $rc ==="
+            $xc = Get-ChildItem -Path "$env:USERPROFILE\.nuget\packages\microsoft.windowsappsdk" -Filter XamlCompiler.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            $inFile = Get-ChildItem -Path windows/src/AirCue.App/obj -Filter input.json -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $inFile) {
+              $outFile = Join-Path $inFile.DirectoryName "output.json"
+              Write-Host "=== Found input.json: $($inFile.FullName) ==="
+              if (Test-Path $outFile) { Write-Host "=== Existing output.json ==="; Get-Content $outFile }
+              if ($null -ne $xc) {
+                Write-Host "=== Re-running $($xc.FullName) ==="
+                & $xc.FullName $inFile.FullName $outFile
+                Write-Host "=== XamlCompiler exit: $LASTEXITCODE ==="
+                if (Test-Path $outFile) { Write-Host "=== output.json ==="; Get-Content $outFile }
+              }
+              Write-Host "=== input.json XamlPages ==="
+              (Get-Content $inFile.FullName | ConvertFrom-Json).XamlPages | ForEach-Object { Write-Host $_.ItemSpec }
+            } else {
+              Write-Host "=== No input.json found under windows/src/AirCue.App/obj ==="
+            }
+            exit $rc
           }
           $appOut = Get-ChildItem -Path windows/src/AirCue.App/bin -Directory -Recurse |
             Where-Object { $_.FullName -match 'Release\\net9\.0-windows10\.0\.22621\.0\\win-x64$' } |
