@@ -219,6 +219,7 @@ class AirCueSession(
     private val metricsJob: Job
 
     init {
+        syncProfileState(_modelConfigState.value)
         observerJob = scope.launch {
             systemGuard.state.collect { snap ->
                 handleSystemGuardUpdate(snap)
