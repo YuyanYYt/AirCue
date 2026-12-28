@@ -26,7 +26,7 @@
     <img src="https://img.shields.io/badge/Skydive--Arena%20Core%204-818.5-34C759?style=flat-square" alt="Skydive-Arena Core 4: 818.5" />
   </a>
   <a href="#开源协议">
-    <img src="https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" />
+    <img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0" />
   </a>
 </p>
 
@@ -424,7 +424,4 @@ cd android
 
 ## 开源协议
 
-本项目基于 **MIT** 与 **Apache License 2.0** 双重开源协议（`MIT OR Apache-2.0`）发布：
-
-- [MIT License](LICENSE-MIT)
-- [Apache License, Version 2.0](LICENSE-APACHE)
+AirCue 采用 [Apache License 2.0](LICENSE)。第三方组件遵循各自的许可证。
