@@ -1,26 +1,41 @@
 import Foundation
 import CoreGraphics
 
+typealias VisualLine = VisualSearch.Line
+
 /// Per-frame, best-effort local geometry. The operator supplies the label and
 /// coordinates together. No secondary model request or wait for OCR is allowed.
 @MainActor
 final class ClickAlignment {
     private(set) var lines: [VisualSearch.Line]?
     private var scan: Task<Void, Never>?
+    var onLinesReady: (@Sendable ([VisualLine]) -> Void)?
 
-    init(frame: Observation) {
+    /// Synchronous, non-blocking read of already-finished OCR lines; returns `nil` if
+    /// OCR is still running, was cancelled, or returned no lines.
+    var completedLines: [VisualLine]? {
+        guard let lines, !lines.isEmpty else { return nil }
+        return lines
+    }
+
+    init(frame: Observation, onLinesReady: (@Sendable ([VisualLine]) -> Void)? = nil) {
+        self.onLinesReady = onLinesReady
         let region = frame.effectiveWindowBounds.intersection(frame.bounds)
         guard !frame.limitedSharing, !frame.ax.secure, !region.isEmpty else { return }
         scan = Task { @MainActor [weak self] in
             let result = await VisualSearch.lines(in: frame, region: region, timeout: 1200)
-            guard !Task.isCancelled else { return }
-            self?.lines = result
+            guard !Task.isCancelled, let self else { return }
+            self.lines = result
+            if !result.isEmpty {
+                self.onLinesReady?(result)
+            }
         }
     }
 
     func stop() {
         scan?.cancel()
         scan = nil
+        onLinesReady = nil
     }
 
     enum Result: Equatable {

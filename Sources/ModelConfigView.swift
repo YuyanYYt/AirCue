@@ -368,7 +368,7 @@ struct ModelConfigView: View {
                     ))
                 }
                 if !form.apiProtocol.isRealtimeProtocol && form.activeGroundingProvider == nil {
-                    coordinateSpaceFields($viewModel.form.activeProvider.capabilities.coordinateSpace)
+                    coordinateSpaceFields(coordinateSpaceBinding(for: .primary))
                 }
                 Button("编辑实时模型") { viewModel.channelTab = .speech }.buttonStyle(Soft(emphasis: true))
             }
@@ -383,7 +383,7 @@ struct ModelConfigView: View {
                 serviceFields(.primary)
                 if !form.apiProtocol.isRealtimeProtocol {
                     labeledField("备用模型") { input("选填，同一接口的模型 ID", text: $viewModel.form.activeProvider.fallbackModel) }
-                    coordinateSpaceFields($viewModel.form.activeProvider.capabilities.coordinateSpace)
+                    coordinateSpaceFields(coordinateSpaceBinding(for: .primary))
                 }
                 hint(form.apiProtocol.isRealtimeProtocol
                      ? "需要支持实时图像输入与工具调用的 WebSocket 服务。"
@@ -441,21 +441,46 @@ struct ModelConfigView: View {
                     Text("Responses").tag(APIProtocol.responses)
                 }.labelsHidden().pickerStyle(.segmented)
                 serviceFields(.grounding)
-                coordinateSpaceFields(Binding(
-                    get: { gp.capabilities.coordinateSpace },
-                    set: { space in
-                        viewModel.updateProvider(.grounding) { $0.capabilities.coordinateSpace = space }
-                    }
-                ))
+                coordinateSpaceFields(coordinateSpaceBinding(for: .grounding))
             } else {
-                labeledField("定位模型") { input("选填，留空由实时模型定位", text: $viewModel.form.activeProvider.fallbackModel) }
+                labeledField("定位模型") {
+                    input("选填，留空由实时模型定位", text: Binding(
+                        get: { form.activeProvider.fallbackModel },
+                        set: { text in
+                            viewModel.form.activeProvider.fallbackModel = text
+                            if !viewModel.form.activeProvider.capabilities.coordinateSpaceOverridden {
+                                let clean = text.trimmed
+                                if !clean.isEmpty && !DiscoveredModel.isRealtimeVision(clean) {
+                                    viewModel.form.activeProvider.capabilities.coordinateSpace = ProviderCapabilities.inferredCoordinateSpace(model: clean)
+                                } else {
+                                    viewModel.form.activeProvider.capabilities.coordinateSpace = .norm1000
+                                }
+                            }
+                        }
+                    ))
+                }
                 if !form.activeProvider.fallbackModel.trimmed.isEmpty &&
                     !DiscoveredModel.isRealtimeVision(form.activeProvider.fallbackModel) {
-                    coordinateSpaceFields($viewModel.form.activeProvider.capabilities.coordinateSpace)
+                    coordinateSpaceFields(coordinateSpaceBinding(for: .primary))
                 }
                 hint("可用同一接口的非实时模型辅助定位，也可另选服务。")
             }
         }
+    }
+
+    private func coordinateSpaceBinding(for slot: ModelSlot) -> Binding<ProviderCapabilities.CoordinateSpace> {
+        Binding(
+            get: {
+                let provider = slot == .grounding ? (form.activeGroundingProvider ?? form.activeProvider) : form.activeProvider
+                return provider.capabilities.coordinateSpace
+            },
+            set: { space in
+                viewModel.updateProvider(slot) {
+                    $0.capabilities.coordinateSpace = space
+                    $0.capabilities.coordinateSpaceOverridden = true
+                }
+            }
+        )
     }
 
     @ViewBuilder private func coordinateSpaceFields(_ selection: Binding<ProviderCapabilities.CoordinateSpace>) -> some View {
@@ -474,14 +499,24 @@ struct ModelConfigView: View {
 
     private func providerText(_ slot: ModelSlot, _ path: WritableKeyPath<ProviderPreset, String>) -> Binding<String> {
         Binding(get: {
-            let provider = slot == .grounding ? form.activeGroundingProvider ?? form.activeProvider : form.activeProvider
-            return provider[keyPath: path]
+            if slot == .grounding, let gp = form.activeGroundingProvider {
+                let value = gp[keyPath: path]
+                if path == \.model && value.isEmpty {
+                    return form.activeProvider.fallbackModel
+                }
+                return value
+            }
+            return form.activeProvider[keyPath: path]
         }, set: { text in
             viewModel.updateProvider(slot) { provider in
+                let previousModel = provider.model
                 provider[keyPath: path] = text
                 if path == \.model {
-                    ModelConfigViewModel.refreshInferredCapabilities(of: &provider)
+                    ModelConfigViewModel.refreshInferredCapabilities(of: &provider, previousModel: previousModel)
                 }
+            }
+            if slot == .grounding && path == \.model && form.activeGroundingProvider != nil {
+                viewModel.form.activeProvider.fallbackModel = text
             }
         })
     }
@@ -495,7 +530,10 @@ struct ModelConfigView: View {
         let live = speech ? form.speechRoute != .http : slot == .primary && form.apiProtocol.isRealtimeProtocol
         let sdp = rtc && !usesRealtimeWS && (speech || viewModel.linked)
         let model = speech ? $viewModel.form.customSpeechModel : (
-            slot == .grounding ? $viewModel.form.activeProvider.fallbackModel : providerText(.primary, \.model))
+            slot == .grounding
+                ? (form.activeGroundingProvider != nil ? providerText(.grounding, \.model) : $viewModel.form.activeProvider.fallbackModel)
+                : providerText(.primary, \.model)
+        )
         labeledField("服务地址") {
             input(speech && !form.activeEndpoint.trimmed.isEmpty ? "留空复用视觉服务地址" : "https://…/v1", text: address)
                 .accessibilityLabel("服务地址")
@@ -645,8 +683,7 @@ struct ModelConfigView: View {
                             ForEach(results) { item in
                                 HStack {
                                     Button {
-                                        if slot == .primary { viewModel.setDiscoveredAsMainModel(item) }
-                                        else { model.wrappedValue = item.id }
+                                        viewModel.applyQuickPickModel(item, for: slot)
                                     } label: {
                                         HStack {
                                             Text(item.id).lineLimit(1).truncationMode(.middle)

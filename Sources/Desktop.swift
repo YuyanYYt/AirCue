@@ -716,10 +716,53 @@ struct DesktopCapture: Sendable {
     func setAmbientFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
         frameSlot.setFrameObserver(handler)
     }
+    private func fetchShareableContent(
+        onScreenWindowsOnly: Bool,
+        retryOnEmptyDisplays: Bool
+    ) async throws -> (content: SCShareableContent, ownApps: [SCRunningApplication]) {
+        if !onScreenWindowsOnly, let cached = shareableCache.get(), !cached.displays.isEmpty {
+            let ownApps = await WindowFrames.ownApplications(in: cached)
+            if !ownApps.isEmpty {
+                return (cached, ownApps)
+            }
+            // Cached snapshot is missing AirCue's own SCRunningApplication; invalidate immediately
+            // and fetch a fresh SCShareableContent snapshot before ever falling back to excludingWindows.
+            shareableCache.invalidate()
+        }
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenWindowsOnly)
+        if retryOnEmptyDisplays {
+            for delayMs in [120, 240] where content.displays.isEmpty {
+                try await Task.sleep(for: .milliseconds(delayMs))
+                content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenWindowsOnly)
+            }
+        }
+        if onScreenWindowsOnly {
+            return (content, [])
+        }
+        let ownApps = await WindowFrames.ownApplications(in: content)
+        if !content.displays.isEmpty && !ownApps.isEmpty {
+            shareableCache.set(content, ttlMs: 400)
+        }
+        return (content, ownApps)
+    }
+
     // AX reads can wait for the foreground app. Keep them off the UI actor
     // so the display link and emergency stop keep working during preflight.
     func focusCheck(pid:pid_t) async -> (role:String, frame:CGRect?, secure:Bool, title:String?, readable:Bool) {
         inspector.focusInfo(pid:pid)
+    }
+    /// Runs `AXInspector.isDisabledControl` off `@MainActor` so pre-click settle checks never stall the UI actor.
+    func isDisabledControlAsync(pid: pid_t, at point: CGPoint) async -> Bool {
+        let inspector = self.inspector
+        let probe = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return false }
+            return inspector.isDisabledControl(pid: pid, at: point)
+        }
+        return await withTaskCancellationHandler {
+            await probe.value
+        } onCancel: {
+            probe.cancel()
+        }
     }
     func observe(pid:pid_t,limit:Int,quality:Double=0.72,notBeforeNs:UInt64=0,slot:FrameSlot?=nil) async throws -> Observation {
         _ = notBeforeNs
@@ -776,19 +819,10 @@ struct DesktopCapture: Sendable {
         } else {
             frontWin = effectivePID > 0 ? Self.window(for:effectivePID) : nil
         }
-        var available: SCShareableContent
-        if !ownMenu, let cached = shareableCache.get(), !cached.displays.isEmpty {
-            available = cached
-        } else {
-            available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
-            for delayMs in [120, 240] where available.displays.isEmpty {
-                try await Task.sleep(for: .milliseconds(delayMs))
-                available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu)
-            }
-            if !ownMenu && !available.displays.isEmpty {
-                shareableCache.set(available, ttlMs: 400)
-            }
-        }
+        let (available, ownApps) = try await fetchShareableContent(
+            onScreenWindowsOnly: ownMenu,
+            retryOnEmptyDisplays: true
+        )
         let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
         let display = available.displays.first(where: { $0.frame.contains(refPoint) })
             ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
@@ -815,7 +849,7 @@ struct DesktopCapture: Sendable {
         let size = Self.dimensions(displayBounds, limit: limit)
         let captureTicks = DispatchTime.now().uptimeNanoseconds
         let (cg, route, limited) = try await WindowFrames.captureDesktop(display:display, available:available,
-            excludedWindows:excluded, onlyWindow:included, size:size) {
+            excludedWindows:excluded, onlyWindow:included, ownApps:ownMenu ? nil : ownApps, size:size) {
             try Task.checkCancellation()
             guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
                 throw WindowTransition.changing
@@ -856,11 +890,12 @@ struct DesktopCapture: Sendable {
               !AudioInputGuard.shared.isScreenLocked else {
             return nil
         }
+        let rows = Self.windows()
         let frontApp = NSWorkspace.shared.frontmostApplication
         let effectivePID: pid_t
         let targetWin: Window
         let bundle: String
-        let title: String
+        let appTitle: String
 
         if let frontApp, frontApp.processIdentifier != ownPID {
             let fPID = frontApp.processIdentifier
@@ -870,7 +905,7 @@ struct DesktopCapture: Sendable {
             guard let frontWin = Self.window(for: fPID),
                   frontWin.id != 0,
                   !frontWin.reportedUnshared,
-                  let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: ownPID),
+                  let top = Self.topWindow(in: rows, owner: nil, excluding: ownPID),
                   top.shared,
                   top.pid == fPID,
                   top.window.id == frontWin.id else {
@@ -879,7 +914,7 @@ struct DesktopCapture: Sendable {
             effectivePID = fPID
             targetWin = frontWin
             bundle = frontApp.bundleIdentifier ?? ""
-            title = frontApp.localizedName ?? ""
+            appTitle = frontApp.localizedName ?? ""
         } else {
             // Own process is frontmost (or no front app): only allow explicit requestedPID whose top window is shared.
             guard requestedPID > 0, requestedPID != ownPID,
@@ -887,7 +922,7 @@ struct DesktopCapture: Sendable {
                   let reqApp = NSRunningApplication(processIdentifier: requestedPID),
                   reqApp.activationPolicy == .regular,
                   !reqApp.isHidden,
-                  let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: ownPID),
+                  let top = Self.topWindow(in: rows, owner: nil, excluding: ownPID),
                   top.shared,
                   top.pid == requestedPID,
                   top.window.id != 0,
@@ -897,7 +932,7 @@ struct DesktopCapture: Sendable {
             effectivePID = requestedPID
             targetWin = top.window
             bundle = reqApp.bundleIdentifier ?? ""
-            title = reqApp.localizedName ?? ""
+            appTitle = reqApp.localizedName ?? ""
         }
 
         guard !bundle.isEmpty,
@@ -906,12 +941,39 @@ struct DesktopCapture: Sendable {
             return nil
         }
         // Fail-closed protection check (must be `.clear`, never `.unavailable` or `.protected`) + window-root AXProtectedContent.
+        let focus = inspector.focusInfo(pid: effectivePID)
         guard inspector.focusProtection(pid: effectivePID) == .clear,
               inspector.focusProtection(pid: 0) != .protected,
-              !inspector.focusInfo(pid: effectivePID).secure else {
+              !focus.secure else {
             return nil
         }
-        return (effectivePID, targetWin, bundle, title)
+        let cgWindowTitle = (rows.first(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == targetWin.id })?[kCGWindowName as String] as? String ?? "").trimmed
+        let axWindowTitle = focus.title?.trimmed ?? ""
+        let resolvedTitle = !axWindowTitle.isEmpty ? axWindowTitle : (!cgWindowTitle.isEmpty ? cgWindowTitle : appTitle)
+        // Enforce all 6 layers of PrivacySurfacePolicy (Incognito/Private windows, 2FA/OTP/password titles,
+        // system auth daemons, password vaults, secure text fields, live Secure Event Input) so background/planning
+        // probes never capture ephemeral-only privacy surfaces.
+        guard !PrivacySurfacePolicy.isEphemeralOnly(
+                  bundle: bundle,
+                  windowTitle: resolvedTitle,
+                  axSecure: focus.secure,
+                  focusedRole: focus.role,
+                  limitedSharing: false,
+                  focusProtected: false,
+                  checkLiveSecureInput: true
+              ),
+              cgWindowTitle.isEmpty || cgWindowTitle == resolvedTitle || !PrivacySurfacePolicy.isEphemeralOnly(
+                  bundle: bundle,
+                  windowTitle: cgWindowTitle,
+                  axSecure: focus.secure,
+                  focusedRole: focus.role,
+                  limitedSharing: false,
+                  focusProtected: false,
+                  checkLiveSecureInput: true
+              ) else {
+            return nil
+        }
+        return (effectivePID, targetWin, bundle, resolvedTitle)
     }
 
     /// Lightweight, read-only pixel luma probe for thinking-phase drift monitoring.
@@ -935,16 +997,10 @@ struct DesktopCapture: Sendable {
             return nil
         }
 
-        let available: SCShareableContent
-        if #available(macOS 14.4, *), let cached = shareableCache.get(), !cached.displays.isEmpty {
-            available = cached
-        } else if let fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
-                  !fetched.displays.isEmpty {
-            if #available(macOS 14.4, *) {
-                shareableCache.set(fetched, ttlMs: 400)
-            }
-            available = fetched
-        } else {
+        guard let (available, ownApps) = try? await fetchShareableContent(
+            onScreenWindowsOnly: false,
+            retryOnEmptyDisplays: false
+        ), !available.displays.isEmpty else {
             return nil
         }
         let refPoint = preSurface.window.bounds.center
@@ -964,6 +1020,7 @@ struct DesktopCapture: Sendable {
             available: available,
             excludedWindows: excluded,
             onlyWindow: nil,
+            ownApps: ownApps,
             size: size,
             validate: {
                 try Task.checkCancellation()
@@ -1063,16 +1120,10 @@ struct DesktopCapture: Sendable {
             guard inspector.focusProtection(pid: 0) != .protected else { return nil }
         }
 
-        let available: SCShareableContent
-        if !ownMenu, let cached = shareableCache.get(), !cached.displays.isEmpty {
-            available = cached
-        } else if let fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: ownMenu),
-                  !fetched.displays.isEmpty {
-            if !ownMenu {
-                shareableCache.set(fetched, ttlMs: 400)
-            }
-            available = fetched
-        } else {
+        guard let (available, ownApps) = try? await fetchShareableContent(
+            onScreenWindowsOnly: ownMenu,
+            retryOnEmptyDisplays: false
+        ), !available.displays.isEmpty else {
             return nil
         }
 
@@ -1119,6 +1170,7 @@ struct DesktopCapture: Sendable {
             available: available,
             onlyWindow: matchedWindow,
             excludedWindows: excluded,
+            ownApps: matchedWindow != nil ? nil : ownApps,
             roiInDisplayPoints: roiInDisplay,
             backingScale: scale,
             ignoreBlankValidation: true,

@@ -598,7 +598,8 @@ final class AnnotationOverlayController {
             )
             p.level = .screenSaver
             p.ignoresMouseEvents = true
-            p.sharingType = .none
+            // Visible to external screen recording / OBS; AI's own SCContentFilter excludes ownApps.
+            p.sharingType = .readOnly
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = false

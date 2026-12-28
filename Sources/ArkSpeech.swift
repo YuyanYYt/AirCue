@@ -28,8 +28,10 @@ final class ArkSpeech: @unchecked Sendable {
     static let modelName="bigmodel"
     private let session:URLSession
     private let socket:URLSessionWebSocketTask
-    init(key:String) throws {
+    private let hotwords:[String]
+    init(key:String, hotwords:[String] = []) throws {
         guard !key.isEmpty,!key.contains(where:\.isWhitespace),let url=URL(string:Self.endpoint) else {throw DiveError("没有可用的火山套餐密钥。")}
+        self.hotwords = VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)
         let config=URLSessionConfiguration.ephemeral
         config.httpCookieStorage=nil
         config.urlCredentialStorage=nil
@@ -94,11 +96,36 @@ final class ArkSpeech: @unchecked Sendable {
         }
         return SpeechPacket(text:result["text"] as? String ?? "",parts:parts,last:flags&2 != 0)
     }
+    static func connectMetadata(hotwords: [String] = []) -> [String: Any] {
+        var request: [String: Any] = [
+            "model_name": Self.modelName,
+            "enable_itn": true,
+            "enable_punc": true,
+            "show_utterances": true,
+            "enable_nonstream": true,
+            "end_window_size": 320,
+            "result_type": "full"
+        ]
+        let cleanHotwords = VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)
+        if !cleanHotwords.isEmpty {
+            let contextObj: [String: Any] = [
+                "hotwords": cleanHotwords.prefix(32).map { ["word": $0] }
+            ]
+            if let contextData = try? JSONSerialization.data(withJSONObject: contextObj),
+               let contextJSON = String(data: contextData, encoding: .utf8) {
+                request["corpus"] = [
+                    "context": contextJSON
+                ]
+            }
+        }
+        return [
+            "user": ["uid": "AirCue"],
+            "audio": ["format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1],
+            "request": request
+        ]
+    }
     func connect() async throws {
-        let meta:[String:Any]=["user":["uid":"AirCue"],
-            "audio":["format":"pcm","codec":"raw","rate":16000,"bits":16,"channel":1],
-            "request":["model_name":Self.modelName,"enable_itn":true,"enable_punc":true,"show_utterances":true,
-                       "enable_nonstream":true,"end_window_size":320,"result_type":"full"]]
+        let meta = Self.connectMetadata(hotwords: hotwords)
         socket.resume()
         try await socket.send(.data(Self.packet(0x10,data:try JSONSerialization.data(withJSONObject:meta))))
     }

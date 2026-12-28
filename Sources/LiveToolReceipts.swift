@@ -7,6 +7,11 @@ import Foundation
     typealias Report = (String, Timeline.Anchor, String, [String: String]) -> Void
     var report: Report?
 
+    static let maxDowngradedResults = 3
+    private static let downgradableTerminalStatuses: Set<String> = [
+        "completed", "failed", "blocked", "stopped", "question", "needs_user"
+    ]
+
     private struct Pending {
         let event: String
         let call: String
@@ -21,6 +26,7 @@ import Foundation
         let tags: [String: String]
         var confirmed = false
         var result: Event?
+        var downgraded = false
     }
     private var pending = [Pending]()
     private var jobs = [Job]()
@@ -31,6 +37,10 @@ import Foundation
     // Retain consumed IDs even after acknowledgement or delivery failure.
     // An acknowledgement arriving twice never reopens a function.
     private var consumed = Set<String>()
+
+    var pendingDowngradedCount: Int {
+        jobs.reduce(0) { $0 + ($1.downgraded ? 1 : 0) }
+    }
 
     private func number(_ id: String) -> String {
         if let n = numbers[id] { return String(n) }
@@ -93,12 +103,12 @@ import Foundation
     }
 
     func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int,
-                     effects: Int? = nil, inAppEffects: Int? = nil) {
+                     effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil) {
         guard let i = jobs.firstIndex(where: {
-            $0.id == request.id && $0.epoch == request.epoch && $0.callID == request.callID
+            $0.id == request.id && $0.epoch == request.epoch && $0.callID == request.callID && !$0.downgraded
         }), jobs[i].result == nil,
               let result = request.receipt(state: state, outcome: outcome, steps: steps, background: true,
-                                           effects: effects, inAppEffects: inAppEffects)
+                                           effects: effects, inAppEffects: inAppEffects, memoryDelta: memoryDelta)
         else { return }
         jobs[i].result = result
         var fields = jobs[i].tags
@@ -109,8 +119,10 @@ import Foundation
     /// Never hold up an action, interrupt a VAD turn, or issue response.create.
     /// The ordered channel must have confirmed the acceptance and settled any
     /// newer tool receipt first. A failed sync is local only and never retried.
-    func flushJobSummaries(ifIdle idle: Bool, turn: Int, via transmit: (Event) throws -> Void) {
-        guard idle, !jobs.isEmpty, !pending.contains(where: { $0.tags["turn"] == String(turn) }) else { return }
+    func flushJobSummaries(ifIdle idle: Bool, turn: Int, isSpeechOpen: Bool = false,
+                           responseInFlight: Bool = false, via transmit: (Event) throws -> Void) {
+        guard idle, !isSpeechOpen, !responseInFlight, !jobs.isEmpty,
+              !pending.contains(where: { $0.tags["turn"] == String(turn) }) else { return }
         while let i = jobs.firstIndex(where: { $0.confirmed && $0.result != nil }) {
             let job = jobs.remove(at: i)
             guard var event = job.result else { continue }
@@ -126,24 +138,112 @@ import Foundation
     }
 
     private func settle(_ entry: Pending, accepted: Bool) {
-        guard let id = entry.job, let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        guard let id = entry.job, let index = jobs.firstIndex(where: { $0.id == id && !$0.downgraded }) else { return }
         if accepted { jobs[index].confirmed = true }
         else { jobs.remove(at: index) }
+    }
+
+    /// Downgrades a retired terminal receipt (`turn_changed`) into a `background: true`, `confirmed: true`
+    /// assistant `job_result` summary (never a delayed `function_call_output`), capped strictly to the latest 3.
+    @discardableResult
+    private func stageDowngradedTurnChangedSummary(
+        from packet: Event,
+        for request: LiveRequest,
+        status: String,
+        memoryDelta: String?
+    ) -> Bool {
+        guard Self.downgradableTerminalStatuses.contains(status.lowercased()) else { return false }
+        guard let item = packet["item"] as? Event else { return false }
+
+        let rawJSON: String? = {
+            if item["type"] as? String == "function_call_output" {
+                return item["output"] as? String
+            }
+            if item["type"] as? String == "message",
+               let content = item["content"] as? [Event] {
+                return content.first?["text"] as? String
+            }
+            return nil
+        }()
+        guard let rawJSON,
+              var record = (try? JSONSerialization.jsonObject(with: Data(rawJSON.utf8))) as? [String: Any] else {
+            return false
+        }
+
+        // Convert to a background assistant job_result (never a delayed function_call_output).
+        record["type"] = "job_result"
+        if let rawDelta = memoryDelta {
+            let cleanDelta = String(rawDelta.redacted.singleLine.prefix(240))
+            if !cleanDelta.isEmpty {
+                record["session_memory_delta"] = cleanDelta
+            }
+        }
+        guard let bytes = try? JSONSerialization.data(withJSONObject: record) else { return false }
+        let encoded = String(decoding: bytes, as: UTF8.self)
+        let summaryEvent: Event = [
+            "type": "conversation.item.create",
+            "item": [
+                "type": "message",
+                "role": "assistant",
+                "content": [["type": "text", "text": encoded]]
+            ]
+        ]
+
+        // Deduplicate by (id, epoch) if already staged as a downgraded entry.
+        if let existingIdx = jobs.firstIndex(where: { $0.downgraded && $0.id == request.id && $0.epoch == request.epoch }) {
+            jobs[existingIdx].result = summaryEvent
+            return true
+        }
+
+        // Enforce strict cap of latest 3 downgraded entries so rapid VAD bursts never flood idle flushes.
+        while pendingDowngradedCount >= Self.maxDowngradedResults,
+              let oldestDowngraded = jobs.firstIndex(where: { $0.downgraded }) {
+            jobs.remove(at: oldestDowngraded)
+        }
+        if jobs.count >= 64 {
+            let oldest = jobs.removeFirst()
+            report?("live.job.skipped", .init(), "超过待同步任务上限，结果仅保留在本机", oldest.tags)
+        }
+        var jobTags = tags(request)
+        jobTags["downgraded"] = "true"
+        jobs.append(Job(
+            id: request.id,
+            epoch: request.epoch,
+            callID: nil,
+            tags: jobTags,
+            confirmed: true,
+            result: summaryEvent,
+            downgraded: true
+        ))
+        return true
     }
 
     /// Queueing a packet does not imply acceptance by the server. Never add
     /// a round trip to the action path or retry an already delivered action.
     @discardableResult func send(_ packet: Event, for request: LiveRequest, status: String, current: Bool,
-                                 job: UUID? = nil, via transmit: (Event) throws -> Void) throws -> Bool {
+                                 job: UUID? = nil, memoryDelta: String? = nil,
+                                 via transmit: (Event) throws -> Void) throws -> Bool {
         let start = Timeline.Anchor()
         var fields = tags(request)
         fields["current"] = String(current)
         fields["status"] = status
         // Server VAD can retire a call as soon as the next utterance starts,
-        // even before a new transcript exists. A late completion is local only.
+        // even before a new transcript exists. Never transmit a delayed function_call_output;
+        // downgrade terminal completions to a bounded (<=3) idle assistant job_result summary.
         guard current else {
             fields["reason"] = "turn_changed"
-            report?("live.receipt.skipped", start, "语音轮次已改变，旧结果仅保留在本机", fields)
+            let downgraded = (job == nil) && stageDowngradedTurnChangedSummary(
+                from: packet,
+                for: request,
+                status: status,
+                memoryDelta: memoryDelta
+            )
+            if downgraded {
+                fields["downgraded"] = "true"
+                report?("live.receipt.skipped", start, "语音轮次已改变，已降级为空闲摘要待同步", fields)
+            } else {
+                report?("live.receipt.skipped", start, "语音轮次已改变，旧结果仅保留在本机", fields)
+            }
             return false
         }
         let item = packet["item"] as? Event

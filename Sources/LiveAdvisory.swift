@@ -2,12 +2,20 @@ import Foundation
 import CoreGraphics
 
 /// A strategy may outlive one capture. It never supplies executable input.
-/// Barge-in, a goal change or a new stage retires even a pixel-identical view.
-struct AdvisoryPhase {
-    struct Version: Equatable {
+/// Barge-in, a goal/constraint change, a modal sheet/dialog, or a new stage retires even a pixel-identical view.
+struct AdvisoryPhase: Sendable {
+    struct Version: Equatable, Sendable {
         let owner: UUID
         let generation: UInt64
         let progress: Int
+        let constraintEpoch: UInt64
+
+        init(owner: UUID, generation: UInt64, progress: Int, constraintEpoch: UInt64 = 0) {
+            self.owner = owner
+            self.generation = generation
+            self.progress = progress
+            self.constraintEpoch = constraintEpoch
+        }
     }
 
     let version: Version
@@ -16,29 +24,53 @@ struct AdvisoryPhase {
     private let window: CGWindowID
     private let bounds: CGRect
     private let title: String
+    private let hasModalOrSheet: Bool
+    private let modalSignature: Int
     private let focus: CGRect?
     private let role: String
     private let sample: [UInt8]
 
-    init?(_ frame: Observation, version: Version) {
-        guard !frame.limitedSharing, !frame.ax.secure, !frame.picture.sample.isEmpty else { return nil }
+    init?(_ frame: Observation, version: Version, isEphemeral: Bool = false) {
+        guard !isEphemeral, !frame.limitedSharing, !frame.ax.secure, !frame.picture.sample.isEmpty else { return nil }
         self.version = version
         pid = frame.pid
         bundle = frame.bundle
         window = frame.windowID
         bounds = frame.effectiveWindowBounds
         title = frame.ax.windowTitle
+        hasModalOrSheet = frame.ax.hasModalOrSheet
+        modalSignature = frame.ax.modalSignature
         focus = frame.ax.focusedFrame
         role = frame.ax.focusedRole
         sample = frame.picture.sample
     }
 
-    func matches(_ frame: Observation, version: Version) -> Bool {
-        self.version == version && !frame.limitedSharing && !frame.ax.secure &&
+    /// Strategic `.execute` phase match: enforces all 9 task/surface/modal invariants while
+    /// tolerating toolbar/popover pixel drift and focus shifts inside the same work surface.
+    func matchesStrategic(_ frame: Observation, version: Version, isEphemeral: Bool = false) -> Bool {
+        self.version.owner == version.owner &&
+            self.version.constraintEpoch == version.constraintEpoch &&
+            self.version.generation == version.generation &&
+            !isEphemeral && !frame.limitedSharing && !frame.ax.secure &&
             pid == frame.pid && bundle == frame.bundle && window == frame.windowID &&
-            bounds == frame.effectiveWindowBounds && title == frame.ax.windowTitle &&
+            bounds.close(to: frame.effectiveWindowBounds, tolerance: 4) &&
+            title == frame.ax.windowTitle &&
+            hasModalOrSheet == frame.ax.hasModalOrSheet &&
+            modalSignature == frame.ax.modalSignature &&
+            self.version.progress == version.progress
+    }
+
+    /// Strict terminal frame-lock reserved for `.complete` / `done_audit` / `.ask` verdicts:
+    /// requires all 9 strategic invariants plus identical focus geometry/role and `Core.change < 0.18`.
+    func matchesTerminal(_ frame: Observation, version: Version, isEphemeral: Bool = false) -> Bool {
+        matchesStrategic(frame, version: version, isEphemeral: isEphemeral) &&
             focus == frame.ax.focusedFrame && role == frame.ax.focusedRole &&
             sample.count == frame.picture.sample.count && Core.change(sample, frame.picture.sample) < 0.18
+    }
+
+    /// Legacy alias delegating strictly to `matchesTerminal` for backward compatibility.
+    func matches(_ frame: Observation, version: Version) -> Bool {
+        matchesTerminal(frame, version: version)
     }
 }
 

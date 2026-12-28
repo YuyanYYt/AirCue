@@ -458,9 +458,9 @@ struct LiveRequest: Sendable {
         return decision.text
     }
 
-    func feedback(outcome: String, steps: Int) -> [String: Any]? {
+    func feedback(outcome: String, steps: Int, memoryDelta: String? = nil) -> [String: Any]? {
         guard callID != nil, decision.isDirect || decision.kind == .observe else { return nil }
-        return record(status: "observed", outcome: outcome, steps: steps)
+        return record(status: "observed", outcome: outcome, steps: steps, memoryDelta: memoryDelta)
     }
 
     /// Only a queued background tool can release its function ID early.
@@ -474,7 +474,7 @@ struct LiveRequest: Sendable {
     }
 
     func receipt(state: RunState, outcome: String, steps: Int, background: Bool = false,
-                 effects: Int? = nil, inAppEffects: Int? = nil) -> [String: Any]? {
+                 effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil) -> [String: Any]? {
         let status: String
         switch state {
         case .completed: status = "completed"
@@ -484,11 +484,11 @@ struct LiveRequest: Sendable {
         case .running: return nil
         }
         return record(status: status, outcome: outcome, steps: steps, background: background,
-                      effects: effects, inAppEffects: inAppEffects)
+                      effects: effects, inAppEffects: inAppEffects, memoryDelta: memoryDelta)
     }
 
     private func record(status: String, outcome: String, steps: Int, background: Bool = false,
-                        effects: Int? = nil, inAppEffects: Int? = nil) -> [String: Any]? {
+                        effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil) -> [String: Any]? {
         var record: [String: Any] = [
             "job_id":id.uuidString, "epoch":epoch, "status":status,
             "observed_state":String(outcome.redacted.compact.prefix(240)), "steps":max(0,steps),
@@ -497,6 +497,12 @@ struct LiveRequest: Sendable {
         if let effects {
             record["effects"] = max(0, effects)
             record["in_app_effects"] = max(0, inAppEffects ?? effects)
+        }
+        if let rawDelta = memoryDelta {
+            let cleanDelta = String(rawDelta.redacted.singleLine.prefix(240))
+            if !cleanDelta.isEmpty {
+                record["session_memory_delta"] = cleanDelta
+            }
         }
         // Never re-open an accepted function or impersonate a new user turn.
         if background { record["type"] = "job_result" }

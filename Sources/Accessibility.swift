@@ -229,6 +229,71 @@ struct AXContext: Sendable {
     var focusedEditableAncestor: Bool = false
     /// Count of collected window-chrome controls (close/minimize/zoom/fullscreen buttons).
     var windowControlCount: Int = 0
+    /// True when the focused window or any visible descendant is a modal sheet/dialog (excluding `AXPopover`).
+    var hasModalOrSheet: Bool = false
+    /// Lightweight structural signature of visible modal/sheet nodes (`0` when `!hasModalOrSheet`).
+    var modalSignature: Int = 0
+    /// Count of collected non-window-chrome controls (`!item.windowControl`).
+    var nonWindowControlCount: Int = 0
+
+    init(
+        windowTitle: String,
+        windowFrame: CGRect?,
+        items: [AXItem],
+        focusedRole: String,
+        secure: Bool,
+        focusedFrame: CGRect?,
+        scrollAreas: [CGRect] = [],
+        focusedIsEmpty: Bool? = nil,
+        focusedIsEditable: Bool? = nil,
+        textRegions: [CGRect] = [],
+        readouts: [AXReadout] = [],
+        axReadable: Bool = true,
+        axTraversalComplete: Bool = true,
+        axFocusQueryClean: Bool = true,
+        hasNonShellAXNode: Bool = false,
+        focusedEditableAncestor: Bool = false,
+        windowControlCount: Int = 0,
+        hasModalOrSheet: Bool = false,
+        modalSignature: Int = 0,
+        nonWindowControlCount: Int? = nil
+    ) {
+        self.windowTitle = windowTitle
+        self.windowFrame = windowFrame
+        self.items = items
+        self.focusedRole = focusedRole
+        self.secure = secure
+        self.focusedFrame = focusedFrame
+        self.scrollAreas = scrollAreas
+        self.focusedIsEmpty = focusedIsEmpty
+        self.focusedIsEditable = focusedIsEditable
+        self.textRegions = textRegions
+        self.readouts = readouts
+        self.axReadable = axReadable
+        self.axTraversalComplete = axTraversalComplete
+        self.axFocusQueryClean = axFocusQueryClean
+        self.hasNonShellAXNode = hasNonShellAXNode
+        self.focusedEditableAncestor = focusedEditableAncestor
+        self.windowControlCount = windowControlCount
+        self.hasModalOrSheet = hasModalOrSheet
+        self.modalSignature = modalSignature
+        self.nonWindowControlCount = nonWindowControlCount ?? items.reduce(0) { $0 + ($1.windowControl ? 0 : 1) }
+    }
+
+    /// Detects genuine modal sheets/dialogs while explicitly excluding `AXPopover`
+    /// so normal tool/color popovers never falsely invalidate strategic advice.
+    static func isModalNode(role: String, subrole: String, isRootWindow: Bool = false) -> Bool {
+        guard role != "AXPopover", subrole != "AXPopover" else { return false }
+        if role == "AXSheet" || role == "AXDialog" ||
+           subrole == "AXSheet" || subrole == "AXDialog" || subrole == "AXSystemDialog" {
+            return true
+        }
+        if isRootWindow && subrole != "AXStandardWindow" &&
+           (subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXSheet") {
+            return true
+        }
+        return false
+    }
 }
 
 /// AX reads are synchronous IPC. Run these methods off the main thread.
@@ -363,6 +428,8 @@ final class AXInspector: Sendable {
         let visible = windowFrame.intersection(bounds)
         var traversalIncomplete = false
         var hasNonShellAXNode = false
+        var hasModalOrSheet = false
+        var modalHasher = Hasher()
         var result = [AXItem]()
         var scrollAreas = [CGRect]()
         var textRegions = [CGRect]()
@@ -384,6 +451,16 @@ final class AXInspector: Sendable {
                 hasNonShellAXNode = true
             }
             if let frame = node.frame, !visible.intersects(frame) { continue }
+            if AXContext.isModalNode(role: node.role, subrole: node.subrole, isRootWindow: depth == 0) {
+                hasModalOrSheet = true
+                modalHasher.combine(node.role)
+                modalHasher.combine(node.subrole)
+                if let frame = node.frame {
+                    modalHasher.combine(Int((frame.width / 8).rounded()) * 8)
+                    modalHasher.combine(Int((frame.height / 8).rounded()) * 8)
+                }
+                modalHasher.combine(node.label)
+            }
             // Preserve the existing traversal budget and numbering of actionable elements.
             // Collect static text readouts only (exclude editable inputs so rotating search placeholders/carets never false-credit `.output`).
             if textRegions.count < 24, let frame = node.frame, visible.contains(frame),
@@ -496,6 +573,8 @@ final class AXInspector: Sendable {
             }
         }
         let windowControlCount = result.filter(\.windowControl).count
+        let nonWindowControlCount = result.reduce(0) { $0 + ($1.windowControl ? 0 : 1) }
+        let modalSignature = hasModalOrSheet ? modalHasher.finalize() : 0
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
                          scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty, focusedIsEditable: focusEditable,
@@ -503,7 +582,10 @@ final class AXInspector: Sendable {
                          axReadable: true, axTraversalComplete: !traversalIncomplete,
                          axFocusQueryClean: axFocusQueryClean, hasNonShellAXNode: hasNonShellAXNode,
                          focusedEditableAncestor: focusedEditableAncestor,
-                         windowControlCount: windowControlCount)
+                         windowControlCount: windowControlCount,
+                         hasModalOrSheet: hasModalOrSheet,
+                         modalSignature: modalSignature,
+                         nonWindowControlCount: nonWindowControlCount)
     }
 
     func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {
@@ -523,9 +605,10 @@ final class AXInspector: Sendable {
     /// Returns `true` ONLY when an actionable UI control explicitly reports `kAXEnabledAttribute == false`.
     func isDisabledControl(pid: pid_t, at point: CGPoint) -> Bool {
         guard canRead(pid), !IsSecureEventInputEnabled(),
+              pid != getpid(),
               point.x.isFinite, point.y.isFinite,
               let window = focusedWindow(pid: pid),
-              var current = topmost(at: point, pid: pid) else { return false }
+              var current = topmost(at: point, pid: pid, allowSystemWideFallback: false) else { return false }
         let deadline = DispatchTime.now() + .milliseconds(35)
         for _ in 0..<4 {
             guard DispatchTime.now() < deadline, !Task.isCancelled, !CFEqual(current, window) else { return false }
@@ -895,30 +978,36 @@ final class AXInspector: Sendable {
         return false
     }
 
-    private func topmost(at point: CGPoint, pid: pid_t) -> AXUIElement? {
-        if !Thread.isMainThread {
-            return DispatchQueue.main.sync {self.topmost(at:point,pid:pid)}
-        }
+    private func topmost(at point: CGPoint, pid: pid_t, allowSystemWideFallback: Bool = true) -> AXUIElement? {
         let x = Float(point.x), y = Float(point.y)
         guard x.isFinite, y.isFinite else { return nil }
         // Check third-party window occlusion directly via CGWindowList, completely ignoring our own
         // floating HUD capsule / pointer / overlay panels (`getpid()`) so `Panel.accessibilityHitTest -> nil`
         // can never return `kAXErrorNoValue` and flip `none -> AXTextField` when `hud` moves aside.
         guard !Self.thirdPartyOccludes(point: point, expectedPID: pid) else { return nil }
-        var local: AXUIElement?
-        if AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local) == .success,
-           let local, let resolved = element(local, pid: pid) {
-            return resolved
-        }
-        var hit: AXUIElement?
-        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
-           let hit {
-            var owner: pid_t = 0
-            if AXUIElementGetPid(hit, &owner) == .success, owner == pid {
-                return element(hit, pid: pid)
+        if pid != getpid() {
+            var local: AXUIElement?
+            if AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local) == .success,
+               let local, let resolved = element(local, pid: pid) {
+                return resolved
             }
         }
-        return nil
+        guard allowSystemWideFallback else { return nil }
+        let querySystemWide: () -> AXUIElement? = {
+            var hit: AXUIElement?
+            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
+               let hit {
+                var owner: pid_t = 0
+                if AXUIElementGetPid(hit, &owner) == .success, owner == pid {
+                    return self.element(hit, pid: pid)
+                }
+            }
+            return nil
+        }
+        if Thread.isMainThread {
+            return querySystemWide()
+        }
+        return DispatchQueue.main.sync(execute: querySystemWide)
     }
 
     private func isTarget(_ element: AXUIElement, hit: AXUIElement, pid: pid_t,

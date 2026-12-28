@@ -765,7 +765,9 @@ struct Observation: Sendable {
             textRegions:ax.textRegions,readouts:ax.readouts,
             axReadable:ax.axReadable,axTraversalComplete:ax.axTraversalComplete,
             axFocusQueryClean:ax.axFocusQueryClean,hasNonShellAXNode:ax.hasNonShellAXNode,
-            focusedEditableAncestor:ax.focusedEditableAncestor,windowControlCount:ax.windowControlCount)
+            focusedEditableAncestor:ax.focusedEditableAncestor,windowControlCount:ax.windowControlCount,
+            hasModalOrSheet:ax.hasModalOrSheet,modalSignature:ax.modalSignature,
+            nonWindowControlCount:ax.nonWindowControlCount)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
                     isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds,
@@ -946,6 +948,49 @@ struct TargetRefreshBudget {
     }
 }
 
+struct ProgressCarryover: Equatable, Sendable {
+    struct Spot: Equatable, Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let point: CGPoint
+        let unit: UnitPoint
+        let hitFrame: CGRect?
+        let riskLevel: RiskLevel
+        let isHighRiskOrToggle: Bool
+        let role: String
+        let label: String
+        let recordedStateRevision: Int
+        let triggerPoint: CGPoint?
+        var actualClicks: Int
+        var failedAfterNonClickContextCount: Int
+    }
+
+    struct Pair: Equatable, Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let triggerPoint: CGPoint
+        let stagnantPoint: CGPoint
+    }
+
+    struct LockedPoint: Equatable, Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let point: CGPoint
+        let lockedAtRevision: Int?
+    }
+
+    var interactionStateRevision: Int = 0
+    var stagnantClicks: [Spot] = []
+    var protectedStagnantClicks: [Spot] = []
+    var pingPongPairs: [Pair] = []
+    var pingPongLockedPoints: [LockedPoint] = []
+
+    var isEmpty: Bool {
+        stagnantClicks.isEmpty && protectedStagnantClicks.isEmpty &&
+            pingPongPairs.isEmpty && pingPongLockedPoints.isEmpty
+    }
+}
+
 struct ProgressGuard {
     private static let repeatableEditChords: Set<String> = [
         "LEFT", "RIGHT", "UP", "DOWN", "SPACE",
@@ -993,10 +1038,36 @@ struct ProgressGuard {
         let triggerPoint: CGPoint
         let stagnantPoint: CGPoint
     }
-    private struct BlockedProposalEntry: Sendable {
+    private struct BlockedProposalEntry: Equatable, Sendable {
         let pid: pid_t
         let window: CGWindowID
         let point: CGPoint
+        /// Non-nil for cycle locks (`lockOscillatingCycle`) that survive until a genuine
+        /// `.substantive` step advances `interactionStateRevision > lockedAtRevision`.
+        /// `nil` for permanent A<->B pair locks recorded by `recordBlockedRepeat`.
+        var lockedAtRevision: Int? = nil
+    }
+    private struct CooldownSpotKey: Hashable, Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let qx: Int
+        let qy: Int
+
+        static let quantizationPt: CGFloat = 24.0
+
+        init(pid: pid_t, window: CGWindowID, qx: Int, qy: Int) {
+            self.pid = pid
+            self.window = window
+            self.qx = qx
+            self.qy = qy
+        }
+
+        init(pid: pid_t, window: CGWindowID, point: CGPoint) {
+            self.pid = pid
+            self.window = window
+            self.qx = Int((point.x / Self.quantizationPt).rounded())
+            self.qy = Int((point.y / Self.quantizationPt).rounded())
+        }
     }
     private static let maxStagnantSpots = 6
     private static let maxConsecutiveSameRun = 12
@@ -1276,13 +1347,20 @@ struct ProgressGuard {
 
     private var previous: Action?
     private var previousPID: pid_t?
+    private var previousWasConditionalWait = false
     private var same = 0
     private var consecutiveSameRun = 0
     private(set) var ineffective = 0
     private(set) var actualClickCount = 0
     private(set) var blockedRepeatCount = 0
     private(set) var consecutiveBlockedRepeats = 0
-    private(set) var interactionStateRevision = 0
+    private(set) var interactionStateRevision = 0 {
+        didSet {
+            if interactionStateRevision != oldValue {
+                exemptedCooldownSpots.removeAll()
+            }
+        }
+    }
     var conditionalWaitBudget = ConditionalWaitBudget()
     var conditionalWaitPolls: Int { conditionalWaitBudget.polls }
     var conditionalWaitStartedAt: ContinuousClock.Instant? { conditionalWaitBudget.startedAt }
@@ -1292,6 +1370,8 @@ struct ProgressGuard {
     private var lastEndPoint: CGPoint?
     private var lastEffectiveInteractionPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
     private(set) var lastClickWasCooldownTransient: Bool = false
+    private(set) var lastStepExemptedCooldown: Bool = false
+    private var exemptedCooldownSpots: [CooldownSpotKey: CGPoint] = [:]
     private var lastAdvanceWasNonClick = false
     private var lastBlockedPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
     private var stagnantClicks: [StagnantSpot] = []
@@ -1299,6 +1379,38 @@ struct ProgressGuard {
     private var pingPongPairs: [PingPongPair] = []
     private var recentBlockedProposals: [BlockedProposalEntry] = []
     private var pingPongLockedPoints: [BlockedProposalEntry] = []
+
+    func hasExemptedCooldownSpot(at point: CGPoint, in frame: Observation) -> Bool {
+        guard point.x.isFinite, point.y.isFinite else { return false }
+        let key = CooldownSpotKey(pid: frame.pid, window: frame.windowID, point: point)
+        if exemptedCooldownSpots[key] != nil {
+            return true
+        }
+        for dx in -1...1 {
+            for dy in -1...1 {
+                if dx == 0 && dy == 0 { continue }
+                let neighbor = CooldownSpotKey(pid: frame.pid, window: frame.windowID, qx: key.qx + dx, qy: key.qy + dy)
+                if let prev = exemptedCooldownSpots[neighbor],
+                   hypot(prev.x - point.x, prev.y - point.y) < CooldownSpotKey.quantizationPt {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private mutating func recordExemptedCooldownSpot(at point: CGPoint, in frame: Observation) {
+        guard point.x.isFinite, point.y.isFinite else { return }
+        if exemptedCooldownSpots.count >= 64 {
+            exemptedCooldownSpots.removeAll()
+        }
+        let key = CooldownSpotKey(pid: frame.pid, window: frame.windowID, point: point)
+        exemptedCooldownSpots[key] = point
+    }
+
+    mutating func reset() {
+        self = Self()
+    }
 
     mutating func resetForModelEscalation() {
         // A new planner gets a fresh budget. The last ineffective clicks still
@@ -1309,6 +1421,8 @@ struct ProgressGuard {
         consecutiveBlockedRepeats = 0
         lastBlockedPoint = nil
         lastClickWasCooldownTransient = false
+        lastStepExemptedCooldown = false
+        exemptedCooldownSpots.removeAll()
     }
 
     private static func matchesSpot(_ spot: StagnantSpot, at point: CGPoint, in frame: Observation) -> Bool {
@@ -1331,10 +1445,129 @@ struct ProgressGuard {
     func isBlockedPingPong(_ a: Action, in frame: Observation) -> Bool {
         guard [.click, .clickElement].contains(a.kind),
               let point = try? a.target(in: frame) else { return false }
-        return pingPongLockedPoints.contains {
-            $0.pid == frame.pid &&
-            $0.window == frame.windowID &&
-            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        return pingPongLockedPoints.contains { entry in
+            entry.pid == frame.pid &&
+            entry.window == frame.windowID &&
+            (entry.lockedAtRevision == nil || interactionStateRevision <= entry.lockedAtRevision!) &&
+            hypot(entry.point.x - point.x, entry.point.y - point.y) < 15
+        }
+    }
+
+    /// Locks all endpoints of a detected oscillating control cycle at the current
+    /// `interactionStateRevision` so neither endpoint can self-unlock via `.controlOnly`
+    /// clicks; survives until a genuine `.substantive` step advances `interactionStateRevision`.
+    mutating func lockOscillatingCycle(points: [CGPoint], in frame: Observation) {
+        guard !points.isEmpty else { return }
+        for pt in points {
+            guard pt.x.isFinite, pt.y.isFinite else { continue }
+            let hits = frame.ax.items.filter { $0.frame.contains(pt) && !$0.windowControl }
+            let bestHit = hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
+            if let idx = stagnantClicks.firstIndex(where: {
+                $0.pid == frame.pid &&
+                $0.window == frame.windowID &&
+                hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15
+            }) {
+                let prev = stagnantClicks[idx]
+                stagnantClicks[idx] = StagnantSpot(
+                    pid: prev.pid,
+                    window: prev.window,
+                    point: prev.point,
+                    unit: prev.unit,
+                    hitFrame: prev.hitFrame ?? bestHit?.frame,
+                    riskLevel: prev.riskLevel,
+                    isHighRiskOrToggle: prev.isHighRiskOrToggle,
+                    role: prev.role.isEmpty ? (bestHit?.role ?? "") : prev.role,
+                    label: prev.label.isEmpty ? (bestHit?.label ?? "") : prev.label,
+                    recordedStateRevision: interactionStateRevision,
+                    triggerPoint: prev.triggerPoint,
+                    actualClicks: prev.actualClicks + 1,
+                    failedAfterNonClickContextCount: prev.failedAfterNonClickContextCount
+                )
+            } else {
+                stagnantClicks.append(StagnantSpot(
+                    pid: frame.pid,
+                    window: frame.windowID,
+                    point: pt,
+                    unit: UnitPoint(pt, in: frame.bounds),
+                    hitFrame: bestHit?.frame,
+                    riskLevel: .low,
+                    isHighRiskOrToggle: false,
+                    role: bestHit?.role ?? "",
+                    label: bestHit?.label ?? "",
+                    recordedStateRevision: interactionStateRevision,
+                    triggerPoint: nil,
+                    actualClicks: 1,
+                    failedAfterNonClickContextCount: 0
+                ))
+                if stagnantClicks.count > Self.maxStagnantSpots {
+                    if let supersededIdx = stagnantClicks.firstIndex(where: { $0.recordedStateRevision < interactionStateRevision }) {
+                        stagnantClicks.remove(at: supersededIdx)
+                    } else if stagnantClicks.count > Self.maxStagnantSpots {
+                        stagnantClicks.removeFirst(stagnantClicks.count - Self.maxStagnantSpots)
+                    }
+                }
+            }
+
+            if let lockIdx = pingPongLockedPoints.firstIndex(where: {
+                $0.pid == frame.pid &&
+                $0.window == frame.windowID &&
+                hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15
+            }) {
+                if pingPongLockedPoints[lockIdx].lockedAtRevision != nil {
+                    pingPongLockedPoints[lockIdx].lockedAtRevision = interactionStateRevision
+                }
+            } else {
+                pingPongLockedPoints.append(BlockedProposalEntry(
+                    pid: frame.pid,
+                    window: frame.windowID,
+                    point: pt,
+                    lockedAtRevision: interactionStateRevision
+                ))
+            }
+        }
+    }
+
+    func exportCarryover() -> ProgressCarryover {
+        func mapSpot(_ s: StagnantSpot) -> ProgressCarryover.Spot {
+            ProgressCarryover.Spot(
+                pid: s.pid, window: s.window, point: s.point, unit: s.unit,
+                hitFrame: s.hitFrame, riskLevel: s.riskLevel, isHighRiskOrToggle: s.isHighRiskOrToggle,
+                role: s.role, label: s.label, recordedStateRevision: s.recordedStateRevision,
+                triggerPoint: s.triggerPoint, actualClicks: s.actualClicks,
+                failedAfterNonClickContextCount: s.failedAfterNonClickContextCount
+            )
+        }
+        return ProgressCarryover(
+            interactionStateRevision: interactionStateRevision,
+            stagnantClicks: stagnantClicks.map(mapSpot),
+            protectedStagnantClicks: protectedStagnantClicks.map(mapSpot),
+            pingPongPairs: pingPongPairs.map {
+                ProgressCarryover.Pair(pid: $0.pid, window: $0.window, triggerPoint: $0.triggerPoint, stagnantPoint: $0.stagnantPoint)
+            },
+            pingPongLockedPoints: pingPongLockedPoints.map {
+                ProgressCarryover.LockedPoint(pid: $0.pid, window: $0.window, point: $0.point, lockedAtRevision: $0.lockedAtRevision)
+            }
+        )
+    }
+
+    mutating func hydrate(from carryover: ProgressCarryover) {
+        func unmapSpot(_ s: ProgressCarryover.Spot) -> StagnantSpot {
+            StagnantSpot(
+                pid: s.pid, window: s.window, point: s.point, unit: s.unit,
+                hitFrame: s.hitFrame, riskLevel: s.riskLevel, isHighRiskOrToggle: s.isHighRiskOrToggle,
+                role: s.role, label: s.label, recordedStateRevision: s.recordedStateRevision,
+                triggerPoint: s.triggerPoint, actualClicks: s.actualClicks,
+                failedAfterNonClickContextCount: s.failedAfterNonClickContextCount
+            )
+        }
+        interactionStateRevision = max(interactionStateRevision, carryover.interactionStateRevision)
+        stagnantClicks = carryover.stagnantClicks.map(unmapSpot)
+        protectedStagnantClicks = carryover.protectedStagnantClicks.map(unmapSpot)
+        pingPongPairs = carryover.pingPongPairs.map {
+            PingPongPair(pid: $0.pid, window: $0.window, triggerPoint: $0.triggerPoint, stagnantPoint: $0.stagnantPoint)
+        }
+        pingPongLockedPoints = carryover.pingPongLockedPoints.map {
+            BlockedProposalEntry(pid: $0.pid, window: $0.window, point: $0.point, lockedAtRevision: $0.lockedAtRevision)
         }
     }
 
@@ -1444,7 +1677,11 @@ struct ProgressGuard {
             spot.pid == frame.pid && spot.window == frame.windowID &&
             (spot.recordedStateRevision >= interactionStateRevision ||
              (lastAdvanceWasNonClick && spot.failedAfterNonClickContextCount >= 2) ||
-             pingPongLockedPoints.contains { $0.pid == spot.pid && $0.window == spot.window && hypot($0.point.x - spot.point.x, $0.point.y - spot.point.y) < 15 })
+             pingPongLockedPoints.contains {
+                 $0.pid == spot.pid && $0.window == spot.window &&
+                 ($0.lockedAtRevision == nil || interactionStateRevision <= $0.lockedAtRevision!) &&
+                 hypot($0.point.x - spot.point.x, $0.point.y - spot.point.y) < 15
+             })
         }
         let matches = protectedMatches + lowRiskMatches
         guard !matches.isEmpty else { return nil }
@@ -1590,10 +1827,12 @@ struct ProgressGuard {
         before old: Observation,
         point: CGPoint?,
         evidence: ActionFeedback.Evidence?,
-        isWindowControlHit: Bool
+        isWindowControlHit: Bool,
+        progressTier: ProgressTier = .substantive
     ) {
-        // Passive background/loading, scroll, wait, or window-chrome controls NEVER advance interactive context.
-        guard action.effect, action.kind != .scroll else { return }
+        // Only genuine `.substantive` progress may advance `interactionStateRevision`.
+        // Passive background/loading, scroll, wait, control-only toggles, or window-chrome controls NEVER advance interactive context.
+        guard progressTier == .substantive, action.effect, action.kind != .scroll else { return }
         if let evidence, [.background, .loading, .unchanged].contains(evidence) { return }
         if let pt = point, [.click, .clickElement].contains(action.kind) {
             let isWindowChrome = isWindowControlHit || old.ax.items.contains { $0.windowControl && $0.frame.contains(pt) }
@@ -1646,6 +1885,9 @@ struct ProgressGuard {
             }
             pendingConditionalWaitPollFromBefore = true
             previous = action
+            previousWasConditionalWait = true
+            same = 0
+            consecutiveSameRun = 0
             lastPoint = nil
             lastEndPoint = nil
             previousPID = frame.pid
@@ -1658,6 +1900,7 @@ struct ProgressGuard {
         let nearEnd = endP.flatMap { new in lastEndPoint.map { old in hypot(old.x-new.x,old.y-new.y) < 8 } } ?? false
         let click = [Kind.click,.clickElement]
         let repeatClick = near && click.contains(action.kind) && previous.map { click.contains($0.kind) } == true
+        let repeatWait = action.kind == .wait && !isConditionalWait && previous?.kind == .wait && !previousWasConditionalWait
         let repeatDrag: Bool = {
             if action.kind == .drag && previous?.kind == .drag {
                 return near && nearEnd
@@ -1673,7 +1916,7 @@ struct ProgressGuard {
             }
             return false
         }()
-        if previousPID == frame.pid && (action == previous || repeatClick || repeatDrag) {
+        if previousPID == frame.pid && (action == previous || repeatClick || repeatDrag || repeatWait) {
             same += 1
             consecutiveSameRun += 1
         } else {
@@ -1688,6 +1931,7 @@ struct ProgressGuard {
             throw DiveError(isItemDelete ? "检测到重复删除操作，已停下，避免连续误删。" : "检测到重复操作，已停下，避免重复输入或发送。")
         }
         previous=action
+        previousWasConditionalWait = false
         lastPoint=p
         lastEndPoint=endP
         previousPID=frame.pid
@@ -1696,6 +1940,7 @@ struct ProgressGuard {
     mutating func recordShell(exitCode: Int) throws -> Bool {
         let succeeded = (exitCode == 0)
         lastClickWasCooldownTransient = false
+        lastStepExemptedCooldown = false
         if succeeded {
             stagnantClicks.removeAll()
             pingPongLockedPoints.removeAll()
@@ -1729,22 +1974,33 @@ struct ProgressGuard {
         now: ContinuousClock.Instant = .now
     ) throws -> Bool {
         var changed: Bool
+        var structuralChanged = false
         if action.kind == .shell, let shellExitCode {
             changed = (shellExitCode == 0)
+            structuralChanged = changed
         } else {
             changed = old.pid != next.pid || old.windowID != next.windowID ||
                 old.ax.focusedRole != next.ax.focusedRole || old.ax.focusedFrame != next.ax.focusedFrame ||
                 old.ax.windowTitle != next.ax.windowTitle
+            structuralChanged = changed
             if !changed,old.limitedSharing || next.limitedSharing {
                 changed=old.ax.items.map(\.label) != next.ax.items.map(\.label)
+                structuralChanged = changed
             } else if !changed,let target=try? action.target(in:old), [.click,.clickElement,.scroll].contains(action.kind) {
                 let p=old.picture.patch(target,in:old.bounds)
                 let n=next.picture.patch(target,in:next.bounds)
                 let total=Core.change(old.picture.sample,next.picture.sample)
+                let labelsChanged = old.ax.items.map(\.label) != next.ax.items.map(\.label)
+                structuralChanged = labelsChanged
                 changed = !Picture.samePatch(p,n,strict:false) || (total<0.055 && total>0.00012) ||
-                    old.ax.items.map(\.label) != next.ax.items.map(\.label)
+                    labelsChanged
             } else if !changed {
-                changed=Core.change(old.picture.sample,next.picture.sample)>0.00012
+                if action.kind == .wait || action.kind == .inspect {
+                    structuralChanged = old.ax.items.map(\.label) != next.ax.items.map(\.label)
+                    changed = structuralChanged || Core.change(old.picture.sample,next.picture.sample)>0.00012
+                } else {
+                    changed=Core.change(old.picture.sample,next.picture.sample)>0.00012
+                }
             }
         }
         if action.kind != .wait && changed {
@@ -1761,6 +2017,7 @@ struct ProgressGuard {
             if [.click,.clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 if changed {
                     lastClickWasCooldownTransient = false
+                    lastStepExemptedCooldown = false
                     releaseStagnantClicks(near: point, in: old)
                     recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: nil, isWindowControlHit: isWindowControlHit)
                 } else {
@@ -1771,16 +2028,20 @@ struct ProgressGuard {
                         Self.isDeleteOrSendingClick(action, in: old, explicitLabel: resolvedLabel) ||
                         Self.isToggleOrProtectedControl(role: resolvedRole, label: resolvedLabel) ||
                         isWindowChrome
-                    if !isHighRiskOrProtected && !lastClickWasCooldownTransient && axTargetDisabled {
+                    if !isHighRiskOrProtected && !lastClickWasCooldownTransient && axTargetDisabled && !hasExemptedCooldownSpot(at: point, in: old) {
                         lastClickWasCooldownTransient = true
+                        lastStepExemptedCooldown = true
+                        recordExemptedCooldownSpot(at: point, in: old)
                         cooldownTransientMiss = true
                     } else {
                         lastClickWasCooldownTransient = false
+                        lastStepExemptedCooldown = false
                         recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
                     }
                 }
             } else {
                 lastClickWasCooldownTransient = false
+                lastStepExemptedCooldown = false
                 if changed {
                     recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: nil, isWindowControlHit: false)
                 }
@@ -1797,7 +2058,7 @@ struct ProgressGuard {
             let stagnantLimit = [.scroll, .drag, .stroke, .follow, .key, .shell].contains(action.kind) ? 5 : 3
             if ineffective >= stagnantLimit { throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。") }
         } else if action.kind == .wait && isConditionalWait {
-            lastClickWasCooldownTransient = false
+            lastStepExemptedCooldown = false
             let alreadyCounted = pendingConditionalWaitPollFromBefore
             pendingConditionalWaitPollFromBefore = false
             if !alreadyCounted {
@@ -1809,17 +2070,21 @@ struct ProgressGuard {
                 throw DiveError("已持续等待观察 \(conditionalWaitBudget.polls) 次（约 \(elapsedSec) 秒），目标条件仍未出现，已暂停等待。请告知是否继续或更换操作。")
             }
         } else if action.kind == .wait || action.kind == .inspect {
-            lastClickWasCooldownTransient = false
+            lastStepExemptedCooldown = false
             pendingConditionalWaitPollFromBefore = false
+            let isPassiveWaitMotion = action.kind == .wait && !structuralChanged
             if changed {
-                same = 0
-                ineffective = 0
+                if !isPassiveWaitMotion {
+                    same = 0
+                    ineffective = 0
+                }
             } else {
                 ineffective += 1
                 if ineffective >= 3 { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
             }
         } else {
             lastClickWasCooldownTransient = false
+            lastStepExemptedCooldown = false
         }
         return changed
     }
@@ -1835,6 +2100,7 @@ struct ProgressGuard {
         isWindowControlHit: Bool = false,
         isConditionalWait: Bool = false,
         axTargetDisabled: Bool = false,
+        progressTier: ProgressTier = .substantive,
         now: ContinuousClock.Instant = .now
     ) throws -> Bool {
         let changed: Bool = (action.kind == .shell && shellExitCode != nil) ? (shellExitCode == 0) : feedback.changed
@@ -1852,8 +2118,18 @@ struct ProgressGuard {
             if [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 if changed {
                     lastClickWasCooldownTransient = false
-                    releaseStagnantClicks(near: point, in: old)
-                    recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: feedback.evidence, isWindowControlHit: isWindowControlHit)
+                    lastStepExemptedCooldown = false
+                    if progressTier == .substantive {
+                        releaseStagnantClicks(near: point, in: old)
+                        recordSubstantiveStateAdvance(
+                            after: action,
+                            before: old,
+                            point: point,
+                            evidence: feedback.evidence,
+                            isWindowControlHit: isWindowControlHit,
+                            progressTier: progressTier
+                        )
+                    }
                 } else {
                     let resolvedRole = Self.hitRole(for: action, in: old, explicitRole: targetRole)
                     let resolvedLabel = Self.hitLabel(for: action, in: old, explicitLabel: targetLabel)
@@ -1862,21 +2138,33 @@ struct ProgressGuard {
                         Self.isDeleteOrSendingClick(action, in: old, explicitLabel: resolvedLabel) ||
                         Self.isToggleOrProtectedControl(role: resolvedRole, label: resolvedLabel) ||
                         isWindowChrome
-                    if !isHighRiskOrProtected && !lastClickWasCooldownTransient && axTargetDisabled {
+                    if !isHighRiskOrProtected && !lastClickWasCooldownTransient && axTargetDisabled && !hasExemptedCooldownSpot(at: point, in: old) {
                         lastClickWasCooldownTransient = true
+                        lastStepExemptedCooldown = true
+                        recordExemptedCooldownSpot(at: point, in: old)
                         cooldownTransientMiss = true
                     } else {
                         lastClickWasCooldownTransient = false
+                        lastStepExemptedCooldown = false
                         recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
                     }
                 }
             } else {
                 lastClickWasCooldownTransient = false
-                if changed {
-                    recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: feedback.evidence, isWindowControlHit: false)
+                lastStepExemptedCooldown = false
+                if changed && progressTier == .substantive {
+                    recordSubstantiveStateAdvance(
+                        after: action,
+                        before: old,
+                        point: nil,
+                        evidence: feedback.evidence,
+                        isWindowControlHit: false,
+                        progressTier: progressTier
+                    )
                 }
             }
             let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
+                (progressTier == .substantive || (progressTier == .controlOnly && !feedback.wasCompactPopoverToggle)) &&
                 [.output, .content, .viewport, .editor, .title].contains(feedback.evidence) &&
                 !Self.isDeleteOrSendingClick(action, in: old, explicitLabel: targetLabel)
             if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
@@ -1890,7 +2178,7 @@ struct ProgressGuard {
                 throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。")
             }
         } else if action.kind == .wait && isConditionalWait {
-            lastClickWasCooldownTransient = false
+            lastStepExemptedCooldown = false
             let alreadyCounted = pendingConditionalWaitPollFromBefore
             pendingConditionalWaitPollFromBefore = false
             if !alreadyCounted {
@@ -1902,11 +2190,16 @@ struct ProgressGuard {
                 throw DiveError("已持续等待观察 \(conditionalWaitBudget.polls) 次（约 \(elapsedSec) 秒），目标条件仍未出现，已暂停等待。请告知是否继续或更换操作。")
             }
         } else if action.kind == .wait || action.kind == .inspect {
-            lastClickWasCooldownTransient = false
+            lastStepExemptedCooldown = false
             pendingConditionalWaitPollFromBefore = false
+            let isPassiveAmbientMotion = feedback.evidence == .screen ||
+                feedback.progressTier == .dispatchedOnly ||
+                progressTier == .dispatchedOnly
             if changed {
-                same = 0
-                ineffective = 0
+                if !isPassiveAmbientMotion {
+                    same = 0
+                    ineffective = 0
+                }
             } else {
                 ineffective += 1
                 if ineffective >= 3 {
@@ -1915,6 +2208,7 @@ struct ProgressGuard {
             }
         } else {
             lastClickWasCooldownTransient = false
+            lastStepExemptedCooldown = false
         }
         return changed
     }

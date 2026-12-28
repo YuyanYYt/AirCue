@@ -664,43 +664,80 @@ final class ActiveShellController: @unchecked Sendable {
 struct ArchivedFrame: Equatable, Sendable {
     let seq: Int
     let step: Int
+    let turnIndex: Int
+    let threadID: UUID?
     let timestamp: Date
     let bundle: String
     let windowTitle: String
     let label: String
     let note: String
     let jpegData: Data
+
+    init(
+        seq: Int,
+        step: Int,
+        turnIndex: Int = 0,
+        threadID: UUID? = nil,
+        timestamp: Date,
+        bundle: String,
+        windowTitle: String,
+        label: String,
+        note: String,
+        jpegData: Data
+    ) {
+        self.seq = seq
+        self.step = step
+        self.turnIndex = turnIndex
+        self.threadID = threadID
+        self.timestamp = timestamp
+        self.bundle = bundle
+        self.windowTitle = windowTitle
+        self.label = label
+        self.note = note
+        self.jpegData = jpegData
+    }
+}
+
+enum RecallScope: Equatable, Sendable {
+    case currentThread(UUID)
+    case session
 }
 
 final class EpisodicFrameArchive: @unchecked Sendable {
-    static let defaultMaxFrames = 48
+    typealias Scope = RecallScope
+
+    static let defaultMaxFrames = 24
+    static let defaultMaxBytes = 3_000_000
     private static let credentialVaultMarkers = [
         "keychainaccess", "com.apple.passwords", "1password", "bitwarden",
         "keepass", "lastpass", "dashlane", "enpass", "nordpass", "protonpass"
     ]
 
     let maxFrames: Int
+    let maxBytes: Int
     private let lock = NSLock()
     private let encodeQueue = DispatchQueue(label: "com.aircue.episodic-archive", qos: .utility)
     private var frames: [ArchivedFrame] = []
+    private var totalBytes: Int = 0
     private var nextSeq: Int = 1
     private var generation: UInt64 = 0
 
-    init(maxFrames: Int = defaultMaxFrames) {
+    init(maxFrames: Int = defaultMaxFrames, maxBytes: Int = defaultMaxBytes) {
         self.maxFrames = max(1, maxFrames)
+        self.maxBytes = max(1, maxBytes)
     }
 
     var currentGeneration: UInt64 { lock.withLock { generation } }
     var count: Int { lock.withLock { frames.count } }
     var allFrames: [ArchivedFrame] { lock.withLock { frames } }
     var latestFrame: ArchivedFrame? { lock.withLock { frames.last } }
-    var estimatedMemoryBytes: Int {
-        lock.withLock { frames.reduce(0) { $0 + $1.jpegData.count } }
-    }
+    var estimatedBytes: Int { lock.withLock { totalBytes } }
+    var estimatedMemoryBytes: Int { lock.withLock { totalBytes } }
 
     func reset() {
         lock.withLock {
             frames.removeAll()
+            totalBytes = 0
             nextSeq = 1
             generation &+= 1
         }
@@ -721,25 +758,42 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         note: String = "",
         jpegData: Data,
         timestamp: Date = Date(),
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        turnIndex: Int = 0,
+        threadID: UUID? = nil
     ) -> ArchivedFrame? {
-        guard !Self.isProtectedVaultBundle(bundle) else { return nil }
+        guard !PrivacySurfacePolicy.isEphemeralOnly(
+            bundle: bundle,
+            windowTitle: windowTitle,
+            axSecure: false,
+            focusedRole: "",
+            limitedSharing: false,
+            focusProtected: false,
+            checkLiveSecureInput: false
+        ) else { return nil }
+        let incomingBytes = jpegData.count
+        guard incomingBytes <= maxBytes else { return nil }
         return lock.withLock {
             if let expectedGeneration, expectedGeneration != generation {
                 return nil
             }
-            while frames.count >= maxFrames {
-                if let evictIndex = frames.firstIndex(where: { $0.seq != 1 }) {
-                    frames.remove(at: evictIndex)
+            while !frames.isEmpty && (frames.count >= maxFrames || totalBytes + incomingBytes > maxBytes) {
+                let evictIndex: Int
+                if let nonFirst = frames.firstIndex(where: { $0.seq != 1 }) {
+                    evictIndex = nonFirst
                 } else {
-                    frames.removeFirst()
+                    evictIndex = 0
                 }
+                let removed = frames.remove(at: evictIndex)
+                totalBytes = max(0, totalBytes - removed.jpegData.count)
             }
             let seq = nextSeq
             nextSeq += 1
             let entry = ArchivedFrame(
                 seq: seq,
                 step: step,
+                turnIndex: turnIndex,
+                threadID: threadID,
                 timestamp: timestamp,
                 bundle: bundle.trimmed.redacted,
                 windowTitle: String(windowTitle.trimmed.redacted.prefix(120)),
@@ -748,6 +802,7 @@ final class EpisodicFrameArchive: @unchecked Sendable {
                 jpegData: jpegData
             )
             frames.append(entry)
+            totalBytes += incomingBytes
             return entry
         }
     }
@@ -761,9 +816,19 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         note: String = "",
         image: CGImage,
         timestamp: Date = Date(),
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        turnIndex: Int = 0,
+        threadID: UUID? = nil
     ) -> ArchivedFrame? {
-        guard !Self.isProtectedVaultBundle(bundle), !IsSecureEventInputEnabled() else { return nil }
+        guard !PrivacySurfacePolicy.isEphemeralOnly(
+            bundle: bundle,
+            windowTitle: windowTitle,
+            axSecure: false,
+            focusedRole: "",
+            limitedSharing: false,
+            focusProtected: false,
+            checkLiveSecureInput: true
+        ) else { return nil }
         if let expectedGeneration, expectedGeneration != currentGeneration { return nil }
         guard let data = Self.compactJPEG(from: image) else { return nil }
         return append(
@@ -774,7 +839,9 @@ final class EpisodicFrameArchive: @unchecked Sendable {
             note: note,
             jpegData: data,
             timestamp: timestamp,
-            expectedGeneration: expectedGeneration
+            expectedGeneration: expectedGeneration,
+            turnIndex: turnIndex,
+            threadID: threadID
         )
     }
 
@@ -784,12 +851,11 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         observation: Observation,
         label: String,
         note: String = "",
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        turnIndex: Int = 0,
+        threadID: UUID? = nil
     ) -> ArchivedFrame? {
-        guard !observation.ax.secure,
-              !observation.limitedSharing,
-              !IsSecureEventInputEnabled(),
-              !Self.isProtectedVaultBundle(observation.bundle) else {
+        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: observation) else {
             return nil
         }
         return append(
@@ -800,7 +866,9 @@ final class EpisodicFrameArchive: @unchecked Sendable {
             note: note,
             image: observation.picture.image,
             timestamp: observation.captured,
-            expectedGeneration: expectedGeneration
+            expectedGeneration: expectedGeneration,
+            turnIndex: turnIndex,
+            threadID: threadID
         )
     }
 
@@ -811,12 +879,11 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         observation: Observation,
         label: String,
         note: String = "",
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        turnIndex: Int = 0,
+        threadID: UUID? = nil
     ) {
-        guard !observation.ax.secure,
-              !observation.limitedSharing,
-              !IsSecureEventInputEnabled(),
-              !Self.isProtectedVaultBundle(observation.bundle) else {
+        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: observation) else {
             return
         }
         let gen = expectedGeneration ?? currentGeneration
@@ -835,19 +902,38 @@ final class EpisodicFrameArchive: @unchecked Sendable {
                 note: note,
                 jpegData: data,
                 timestamp: ts,
-                expectedGeneration: gen
+                expectedGeneration: gen,
+                turnIndex: turnIndex,
+                threadID: threadID
             )
         }
+    }
+
+    func recall(
+        stepRange: ClosedRange<Int>? = nil,
+        lastN: Int? = nil,
+        keyword: String? = nil,
+        maxImages: Int = 4,
+        scope: RecallScope = .session
+    ) -> (summary: String, frames: [ArchivedFrame]) {
+        recallFrames(stepRange: stepRange, lastN: lastN, keyword: keyword, maxImages: maxImages, scope: scope)
     }
 
     func recallFrames(
         stepRange: ClosedRange<Int>? = nil,
         lastN: Int? = nil,
         keyword: String? = nil,
-        maxImages: Int = 4
+        maxImages: Int = 4,
+        scope: RecallScope = .session
     ) -> (summary: String, frames: [ArchivedFrame]) {
         let snapshot = lock.withLock { frames }
         var candidates = snapshot
+        switch scope {
+        case .currentThread(let tid):
+            candidates = candidates.filter { $0.threadID == tid }
+        case .session:
+            break
+        }
         if let stepRange {
             candidates = candidates.filter { stepRange.contains($0.step) }
         }
@@ -871,7 +957,8 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         for (idx, frame) in sampled.enumerated() {
             let notePart = frame.note.isEmpty ? "" : " · \(frame.note)"
             let titlePart = frame.windowTitle.isEmpty ? frame.bundle : frame.windowTitle
-            lines.append("\(idx + 1). [seq=\(frame.seq), step=\(frame.step), \(frame.label)] \(titlePart)\(notePart)")
+            let turnTag = frame.turnIndex > 0 ? ", turn=\(frame.turnIndex)" : ""
+            lines.append("\(idx + 1). [seq=\(frame.seq)\(turnTag), step=\(frame.step), \(frame.label)] \(titlePart)\(notePart)")
         }
         return (lines.joined(separator: "\n"), sampled)
     }

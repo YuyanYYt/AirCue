@@ -189,7 +189,8 @@ enum WindowFrames {
         }
     }
     static func captureDesktop(display:SCDisplay,available:SCShareableContent,excludedWindows:[SCWindow],
-                               onlyWindow:SCWindow?=nil,size:(width:Int,height:Int),
+                               onlyWindow:SCWindow?=nil,ownApps precomputedOwnApps:[SCRunningApplication]?=nil,
+                               size:(width:Int,height:Int),
                                validate:() throws -> Void) async throws -> (CGImage,String,Bool) {
         func configuration()->SCStreamConfiguration {
             let config=SCStreamConfiguration()
@@ -207,7 +208,12 @@ enum WindowFrames {
         if let onlyWindow {
             filter=SCContentFilter(display:display,including:[onlyWindow])
         } else {
-            let ownApps=await ownApplications(in:available)
+            let ownApps: [SCRunningApplication]
+            if let precomputedOwnApps {
+                ownApps = precomputedOwnApps
+            } else {
+                ownApps = await ownApplications(in: available)
+            }
             filter = !ownApps.isEmpty
                 ? SCContentFilter(display:display,excludingApplications:ownApps,exceptingWindows:[])
                 : SCContentFilter(display:display,excludingWindows:excludedWindows)
@@ -233,6 +239,7 @@ enum WindowFrames {
         available: SCShareableContent,
         onlyWindow: SCWindow? = nil,
         excludedWindows: [SCWindow],
+        ownApps precomputedOwnApps: [SCRunningApplication]? = nil,
         roiInDisplayPoints: CGRect,
         backingScale: CGFloat,
         ignoreBlankValidation: Bool = true,
@@ -262,7 +269,12 @@ enum WindowFrames {
         if let onlyWindow {
             filter = SCContentFilter(display: display, including: [onlyWindow])
         } else {
-            let ownApps = await ownApplications(in: available)
+            let ownApps: [SCRunningApplication]
+            if let precomputedOwnApps {
+                ownApps = precomputedOwnApps
+            } else {
+                ownApps = await ownApplications(in: available)
+            }
             filter = !ownApps.isEmpty
                 ? SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
                 : SCContentFilter(display: display, excludingWindows: excludedWindows)

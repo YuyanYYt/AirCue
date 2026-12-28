@@ -430,6 +430,9 @@ final class SkydiveRealtimeCoordinator {
     var onLiveStop: (() -> Void)?
     var onLiveMouseRelease: ((String, Bool) -> Bool)?
     var onLiveRequest: ((LiveRequest) -> Void)?
+    /// Dynamic session-memory summary provider consulted on Turn-13+ idle WS rollover so
+    /// rebuilt connections carry fresh working memory instead of the frozen t=0 snapshot.
+    var memorySummaryProvider: (() -> String)?
     private var eventLoopTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
     private var actionTask: Task<Void, Never>?
@@ -478,7 +481,6 @@ final class SkydiveRealtimeCoordinator {
     var onHighlight: ((CGPoint) -> Void)?
     var onPulse: (() -> Void)?
     var onUnhighlight: (() -> Void)?
-    var onOwnWindowIDs: (() -> Set<CGWindowID>)?
 
     private var cursorPosition: CGPoint?
     private var activeAnnotations = [AnnotationItem]()
@@ -759,7 +761,8 @@ final class SkydiveRealtimeCoordinator {
         clearTurnSlots()
 
         let connectAnchor = Timeline.Anchor()
-        let normalizedMemory = String(memorySummary.redacted.compact.trimmed.prefix(640))
+        let effectiveMemory = memorySummary.trimmed.isEmpty ? (memorySummaryProvider?() ?? "") : memorySummary
+        let normalizedMemory = String(effectiveMemory.redacted.compact.trimmed.prefix(640))
         let requestedTransport = validated.realtimeVoiceTransport
 
         if requestedTransport == .realtimeWS {
@@ -1010,7 +1013,7 @@ final class SkydiveRealtimeCoordinator {
                    !self.liveRouter.waiting,
                    !self.liveRouter.isSpeechOpen,
                    !self.responseInFlight,
-                   let cfg = self.lastSessionConfig,
+                   let cfg = self.buildRolloverSessionConfig(),
                    freshWS.shouldRolloverWhenIdle(maxTurns: 12, minIdleSeconds: 3.0) {
                     let key = self.lastWSAPIKey
                     self.rolloverGeneration &+= 1
@@ -1022,8 +1025,9 @@ final class SkydiveRealtimeCoordinator {
                             }
                         }
                         guard let self, let freshWS, self.wsPeer === freshWS else { return }
+                        let freshCfg = self.buildRolloverSessionConfig(fallback: cfg) ?? cfg
                         do {
-                            try await freshWS.rolloverIfIdle(apiKey: key, sessionConfig: cfg)
+                            try await freshWS.rolloverIfIdle(apiKey: key, sessionConfig: freshCfg)
                             guard !Task.isCancelled, self.wsPeer === freshWS, self.rolloverGeneration == myToken else { return }
                             self.nextRolloverAttemptAt = .distantPast
                             self.onMetric?("ws.rollover_idle", .init(), "Realtime WS idle rollover completed")
@@ -1282,31 +1286,60 @@ final class SkydiveRealtimeCoordinator {
         try? liveReceipts.accept(latest, current: liveRouter.isCurrent(latest), via: sendTransportEvent)
     }
 
+    /// Rebuilds the WS rollover `session.update` payload with fresh `memorySummaryProvider?()`
+    /// while preserving the active route, directPolicy, cached app list, and PCM16 input format.
+    func buildRolloverSessionConfig(fallback baseConfig: [String: Any]? = nil) -> [String: Any]? {
+        guard let activeRoute = route else { return baseConfig ?? lastSessionConfig }
+        if activeRoute.live, let provider = memorySummaryProvider {
+            let freshMemory = String(provider().redacted.singleLine.prefix(640))
+            var cfg = WebRTCReservationPool.sessionConfig(
+                guideMode: currentGuideMode,
+                voiceReply: currentVoiceReply,
+                apps: cachedApps,
+                route: activeRoute,
+                memorySummary: freshMemory,
+                directPolicy: currentDirectPolicy
+            )
+            cfg["input_audio_format"] = "pcm16"
+            lastSessionConfig = cfg
+            return cfg
+        }
+        return baseConfig ?? lastSessionConfig
+    }
+
     private func flushJobSummariesIfIdle() {
         guard hasActiveTransport, isConnected, route?.live == true, !capturePaused else { return }
         let idle = !liveRouter.waiting && pendingFollowUp == nil &&
             !awaitingReceipt.values.contains(where: { $0.epoch == liveRouter.epoch })
-        liveReceipts.flushJobSummaries(ifIdle: idle, turn: liveRouter.epoch, via: sendTransportEvent)
+        liveReceipts.flushJobSummaries(
+            ifIdle: idle,
+            turn: liveRouter.epoch,
+            isSpeechOpen: liveRouter.isSpeechOpen,
+            responseInFlight: responseInFlight,
+            via: sendTransportEvent
+        )
     }
 
     func complete(_ request: LiveRequest, state: RunState, outcome: String, steps: Int,
-                  effects: Int? = nil, inAppEffects: Int? = nil) {
+                  effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil) {
         guard hasActiveTransport, isConnected, route?.live == true else { return }
         defer { flushJobSummariesIfIdle() }
         guard let latest = awaitingReceipt[request.id] else {
             liveReceipts.stageResult(request, state: state, outcome: outcome, steps: steps,
-                                     effects: effects, inAppEffects: inAppEffects)
+                                     effects: effects, inAppEffects: inAppEffects, memoryDelta: memoryDelta)
             return
         }
         guard latest.sameCall(as: request),
               let item = latest.receipt(state: state, outcome: outcome, steps: steps,
-                                        effects: effects, inAppEffects: inAppEffects) else { return }
+                                        effects: effects, inAppEffects: inAppEffects, memoryDelta: memoryDelta) else { return }
         awaitingReceipt[request.id] = nil
         do {
             // Append context only. No response.create, extra inference or
             // follow-up action can be triggered by a local completion.
             try liveReceipts.send(item, for:latest, status:state.rawValue,
-                                  current:liveRouter.isCurrent(latest), via:sendTransportEvent)
+                                  current:liveRouter.isCurrent(latest),
+                                  memoryDelta: memoryDelta,
+                                  via:sendTransportEvent)
         } catch {
             // Already logged at the transport boundary. A retry could duplicate an action.
             return

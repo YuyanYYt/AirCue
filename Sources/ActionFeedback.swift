@@ -15,6 +15,161 @@ extension Observation {
     }
 }
 
+/// Three-tier execution outcome separating dispatch-only no-ops, local control/popover
+/// mutations, and genuine substantive workspace progress.
+enum ProgressTier: String, Equatable, Sendable {
+    case dispatchedOnly
+    case controlOnly
+    case substantive
+}
+
+/// Pure, zero-heap-allocation (`< 0.05ms`) spatial classifier on `Picture.sample` (`320x200`)
+/// distinguishing compact tool/color popovers adjacent to a click from broad workspace progress.
+enum PopoverSpatialMask {
+    static let gridCols = 20
+    static let gridRows = 10
+    static let cellWidth = Picture.sampleWidth / gridCols   // 16
+    static let cellHeight = Picture.sampleHeight / gridRows // 20
+    static let cellPixels = cellWidth * cellHeight          // 320
+
+    /// Returns `true` iff pixel changes between `before` and `after` (`320x200` luma samples)
+    /// are localized within a compact popover rectangle (`width <= 38%`, `height <= 45%`,
+    /// `0.015 <= globalChange < 0.35`) adjacent (within `0.05` normalized margin) to at least
+    /// one point in `anchorPointsNorm`, while `>= 80%` of the screen outside the box has
+    /// pixel change rate `< 0.004`.
+    static func isCompactPopoverChange(
+        before: [UInt8],
+        after: [UInt8],
+        anchorPointsNorm: [CGPoint]
+    ) -> Bool {
+        let width = Picture.sampleWidth
+        let height = Picture.sampleHeight
+        let expectedCount = width * height
+        guard before.count == expectedCount,
+              after.count == expectedCount,
+              !anchorPointsNorm.isEmpty else {
+            return false
+        }
+
+        let globalChange = Core.change(before, after)
+        guard globalChange >= 0.015, globalChange < 0.35 else {
+            return false
+        }
+
+        let cols = gridCols
+        let rows = gridRows
+        let cw = cellWidth
+        let ch = cellHeight
+        let cellTotal = cellPixels
+        // Threshold: >= 4% of 320 pixels -> >= 12.8 -> >= 13 pixels
+        let changedCellPixelFloor = (cellTotal * 4 + 99) / 100
+
+        return withUnsafeTemporaryAllocation(of: UInt16.self, capacity: cols * rows) { cellCounts in
+            var minCol = cols
+            var maxCol = -1
+            var minRow = rows
+            var maxRow = -1
+            var pxMinX = width
+            var pxMaxX = -1
+            var pxMinY = height
+            var pxMaxY = -1
+            var changedCells = 0
+
+            before.withUnsafeBufferPointer { a in
+                after.withUnsafeBufferPointer { b in
+                    for row in 0..<rows {
+                        let yStart = row * ch
+                        let yEnd = yStart + ch
+                        for col in 0..<cols {
+                            let xStart = col * cw
+                            let xEnd = xStart + cw
+                            var changed = 0
+                            var cMinX = xEnd
+                            var cMaxX = -1
+                            var cMinY = yEnd
+                            var cMaxY = -1
+                            for y in yStart..<yEnd {
+                                let rowOffset = y * width
+                                for x in xStart..<xEnd {
+                                    let idx = rowOffset + x
+                                    if abs(Int(a[idx]) - Int(b[idx])) > 20 {
+                                        changed += 1
+                                        if x < cMinX { cMinX = x }
+                                        if x > cMaxX { cMaxX = x }
+                                        if y < cMinY { cMinY = y }
+                                        if y > cMaxY { cMaxY = y }
+                                    }
+                                }
+                            }
+                            cellCounts[row * cols + col] = UInt16(changed)
+                            if changed >= changedCellPixelFloor {
+                                changedCells += 1
+                                if col < minCol { minCol = col }
+                                if col > maxCol { maxCol = col }
+                                if row < minRow { minRow = row }
+                                if row > maxRow { maxRow = row }
+                                if cMinX < pxMinX { pxMinX = cMinX }
+                                if cMaxX > pxMaxX { pxMaxX = cMaxX }
+                                if cMinY < pxMinY { pxMinY = cMinY }
+                                if cMaxY > pxMaxY { pxMaxY = cMaxY }
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard changedCells > 0, maxCol >= minCol, maxRow >= minRow,
+                  pxMaxX >= pxMinX, pxMaxY >= pxMinY else {
+                return false
+            }
+
+            let bboxPxWidth = pxMaxX - pxMinX + 1
+            let bboxPxHeight = pxMaxY - pxMinY + 1
+            let widthFrac = Double(bboxPxWidth) / Double(width)
+            let heightFrac = Double(bboxPxHeight) / Double(height)
+            guard widthFrac <= 0.38, heightFrac <= 0.45 else {
+                return false
+            }
+
+            let outsidePxAreaFrac = Double(expectedCount - bboxPxWidth * bboxPxHeight) / Double(expectedCount)
+            guard outsidePxAreaFrac >= 0.80 else {
+                return false
+            }
+
+            // Require at least one anchor point within normalized 0.05 margin (~48pt) of the changed bbox.
+            let boxMinX = CGFloat(pxMinX) / CGFloat(width)
+            let boxMaxX = CGFloat(pxMaxX + 1) / CGFloat(width)
+            let boxMinY = CGFloat(pxMinY) / CGFloat(height)
+            let boxMaxY = CGFloat(pxMaxY + 1) / CGFloat(height)
+            let margin: CGFloat = 0.05
+            let adjacent = anchorPointsNorm.contains { pt in
+                pt.x.isFinite && pt.y.isFinite &&
+                pt.x >= boxMinX - margin && pt.x <= boxMaxX + margin &&
+                pt.y >= boxMinY - margin && pt.y <= boxMaxY + margin
+            }
+            guard adjacent else {
+                return false
+            }
+
+            // Verify outside-box pixel change rate < 0.004 across all grid cells outside the bbox.
+            var outsideChangedPx = 0
+            var outsideCells = 0
+            for row in 0..<rows {
+                for col in 0..<cols {
+                    if row >= minRow && row <= maxRow && col >= minCol && col <= maxCol {
+                        continue
+                    }
+                    outsideCells += 1
+                    outsideChangedPx += Int(cellCounts[row * cols + col])
+                }
+            }
+            guard outsideCells > 0 else { return false }
+            let outsideTotalPx = outsideCells * cellTotal
+            return Double(outsideChangedPx) / Double(outsideTotalPx) < 0.004
+        }
+    }
+}
+
 /// Regional post-action evidence collector with adaptive early-exit settling.
 /// Isolates target/editor/viewport changes from unrelated background video playback.
 struct ActionFeedback: Sendable {
@@ -39,6 +194,8 @@ struct ActionFeedback: Sendable {
     let evidence: Evidence
     let samples: Int
     let change: Double
+    var progressTier: ProgressTier
+    var wasCompactPopoverToggle: Bool = false
     private let kind: Kind
     private let editingKey: Bool
 
@@ -50,6 +207,16 @@ struct ActionFeedback: Sendable {
         "AXWindow", "AXGroup", "AXUnknown", "AXApplication", "AXWebArea"
     ]
 
+    private static let contentBearingRoles: Set<String> = [
+        "AXRow", "AXCell", "AXLink", "AXStaticText", "AXTextField", "AXTextArea",
+        "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXList", "AXOutline"
+    ]
+
+    private static let navigationOnlyKeyTokens: Set<String> = [
+        "TAB", "ESC", "ESCAPE", "LEFT", "RIGHT", "UP", "DOWN",
+        "HOME", "END", "PAGE_UP", "PAGE_DOWN", "PAGEUP", "PAGEDOWN"
+    ]
+
     private static func isEditorEditingKey(_ action: Action, in frame: Observation) -> Bool {
         guard editableRoles.contains(frame.ax.focusedRole),
               action.kind == .key, let keys = action.keys else { return false }
@@ -57,11 +224,196 @@ struct ActionFeedback: Sendable {
             keys == ["CMD", "A"] || keys == ["CMD", "X"] || keys == ["CMD", "BACKSPACE"]
     }
 
+    private static func isNavigationOnlyKey(_ action: Action) -> Bool {
+        guard action.kind == .key, let keys = action.keys, !keys.isEmpty else { return false }
+        let norm = keys.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+        guard let main = norm.last else { return false }
+        return navigationOnlyKeyTokens.contains(main)
+    }
+
+    private static func normalizeWorkAXLabel(_ raw: String) -> String {
+        let tokens = raw.split(whereSeparator: \.isWhitespace).compactMap { part -> String? in
+            let s = String(part)
+            guard !AXReadout.looksLikeTimer(s) else { return nil }
+            return s.lowercased()
+        }
+        return tokens.joined(separator: " ")
+    }
+
+    /// Order-invariant set of non-window-control AX signatures `(role + "|" + normalizedLabel)`
+    /// across `ax.items.prefix(48)`, filtering out live timers/clocks.
+    static func workAXSet(from ax: AXContext) -> Set<String> {
+        var out = Set<String>()
+        out.reserveCapacity(min(ax.items.count, 48))
+        for item in ax.items.prefix(48) where !item.windowControl {
+            let clean = item.label.trimmed
+            guard !clean.isEmpty, !AXReadout.looksLikeTimer(clean) else { continue }
+            let normalized = normalizeWorkAXLabel(clean)
+            guard !normalized.isEmpty else { continue }
+            out.insert("\(item.role)|\(normalized)")
+        }
+        return out
+    }
+
+    /// Order-invariant set of content-bearing AX signatures (`AXRow`, `AXCell`, `AXLink`, etc.)
+    /// excluding static toolbar `AXButton`s so dense toolbars cannot dilute content-change Jaccard.
+    static func contentRoleAXSet(from ax: AXContext) -> Set<String> {
+        var out = Set<String>()
+        out.reserveCapacity(min(ax.items.count, 48))
+        for item in ax.items where !item.windowControl && contentBearingRoles.contains(item.role) {
+            let clean = item.label.trimmed
+            guard !clean.isEmpty, !AXReadout.looksLikeTimer(clean) else { continue }
+            let normalized = normalizeWorkAXLabel(clean)
+            guard !normalized.isEmpty else { continue }
+            out.insert("\(item.role)|\(normalized)")
+            if out.count >= 48 { break }
+        }
+        return out
+    }
+
+    /// Order-invariant Jaccard similarity (`0.0...1.0`). Returns `0.0` when either set is empty
+    /// so `Jaccard(∅, ∅)` NEVER falsely returns `1.0` to demote zero-AX workspace clicks.
+    static func jaccard(_ a: Set<String>, _ b: Set<String>) -> Double {
+        guard !a.isEmpty, !b.isEmpty else { return 0.0 }
+        let inter = a.intersection(b).count
+        let union = a.count + b.count - inter
+        guard union > 0 else { return 0.0 }
+        return Double(inter) / Double(union)
+    }
+
+    private static func classifyProgressTier(
+        evidence: Evidence,
+        kind: Kind,
+        navOnlyKey: Bool,
+        totalChange: Double,
+        before: Observation,
+        after: Observation,
+        clickNormPoint: CGPoint?,
+        beforeContentTextDigest: Int?,
+        afterContentTextDigest: Int?
+    ) -> (tier: ProgressTier, wasCompactPopoverToggle: Bool) {
+        func classifyClickVisualChange() -> (tier: ProgressTier, wasCompactPopoverToggle: Bool) {
+            if totalChange < 0.015 {
+                return (.controlOnly, false)
+            }
+            let popoverDemotes = clickNormPoint.map {
+                PopoverSpatialMask.isCompactPopoverChange(
+                    before: before.picture.sample,
+                    after: after.picture.sample,
+                    anchorPointsNorm: [$0]
+                )
+            } ?? false
+            if popoverDemotes {
+                return (.controlOnly, true)
+            }
+            let hasNonTrivialAX = before.ax.nonWindowControlCount >= 3 && after.ax.nonWindowControlCount >= 3
+            let hasValidOCR = beforeContentTextDigest != nil && afterContentTextDigest != nil
+            let ocrInvariant = hasValidOCR && beforeContentTextDigest == afterContentTextDigest
+            let axInvariant = hasNonTrivialAX && jaccard(workAXSet(from: before.ax), workAXSet(from: after.ax)) >= 0.85
+
+            // Broad non-popover workspace change without OCR contradiction is substantive
+            // regardless of static toolbar AX (e.g. Chrome/Electron/Figma view switches).
+            if totalChange >= 0.15 && !hasValidOCR {
+                return (.substantive, false)
+            }
+            let axDemotes = axInvariant && ((totalChange < 0.15 && !hasValidOCR) || (hasValidOCR && ocrInvariant))
+            let ocrDemotes = ocrInvariant && (!hasNonTrivialAX || axInvariant)
+            if axDemotes || ocrDemotes {
+                return (.controlOnly, false)
+            }
+            if totalChange >= 0.15 || (hasValidOCR && !ocrInvariant) {
+                return (.substantive, false)
+            }
+            return (.controlOnly, false)
+        }
+
+        switch evidence {
+        case .unchanged, .background, .loading:
+            return (.dispatchedOnly, false)
+        case .window, .title, .viewport, .output, .editor:
+            return (.substantive, false)
+        case .focus, .focusReady:
+            return (.controlOnly, false)
+        case .controls:
+            let popoverToggle: Bool
+            if (kind == .click || kind == .clickElement), let anchor = clickNormPoint {
+                popoverToggle = PopoverSpatialMask.isCompactPopoverChange(
+                    before: before.picture.sample,
+                    after: after.picture.sample,
+                    anchorPointsNorm: [anchor]
+                )
+            } else {
+                popoverToggle = false
+            }
+            return (.controlOnly, popoverToggle)
+        case .screen:
+            if [.wait, .move, .inspect].contains(kind) {
+                return (.dispatchedOnly, false)
+            }
+            if [.stroke, .drag, .text].contains(kind) {
+                return (.substantive, false)
+            }
+            if kind == .key {
+                return (navOnlyKey ? .controlOnly : .substantive, false)
+            }
+            if kind == .click || kind == .clickElement {
+                return classifyClickVisualChange()
+            }
+            return (.substantive, false)
+        case .target:
+            if [.stroke, .drag, .text].contains(kind) {
+                return (.substantive, false)
+            }
+            guard kind == .click || kind == .clickElement else {
+                return (.controlOnly, false)
+            }
+            return classifyClickVisualChange()
+        case .content:
+            if [.stroke, .drag, .text].contains(kind) {
+                return (.substantive, false)
+            }
+            guard kind == .click || kind == .clickElement else {
+                return (.substantive, false)
+            }
+            let popoverDemotes = clickNormPoint.map {
+                PopoverSpatialMask.isCompactPopoverChange(
+                    before: before.picture.sample,
+                    after: after.picture.sample,
+                    anchorPointsNorm: [$0]
+                )
+            } ?? false
+            if popoverDemotes {
+                return (.controlOnly, true)
+            }
+            let beforeContentAX = contentRoleAXSet(from: before.ax)
+            let afterContentAX = contentRoleAXSet(from: after.ax)
+            let hasContentAX = beforeContentAX.count >= 2 && afterContentAX.count >= 2
+            let contentAXInvariant = hasContentAX && jaccard(beforeContentAX, afterContentAX) >= 0.85
+            let hasValidOCR = beforeContentTextDigest != nil && afterContentTextDigest != nil
+            let ocrInvariant = hasValidOCR && beforeContentTextDigest == afterContentTextDigest
+            let axDemotes = contentAXInvariant && (!hasValidOCR || ocrInvariant)
+            let ocrDemotes = ocrInvariant && (!hasContentAX || contentAXInvariant)
+            if axDemotes || ocrDemotes {
+                return (.controlOnly, false)
+            }
+            return (.substantive, false)
+        }
+    }
+
     var changed: Bool { evidence != .unchanged && evidence != .background && evidence != .loading }
     var route: String { "feedback.\(evidence.rawValue).\(samples)" }
 
     func upgradedToFocusReady() -> ActionFeedback {
-        ActionFeedback(frame: frame, evidence: .focusReady, samples: samples, change: change, kind: kind, editingKey: editingKey)
+        ActionFeedback(
+            frame: frame,
+            evidence: .focusReady,
+            samples: samples,
+            change: change,
+            progressTier: .controlOnly,
+            wasCompactPopoverToggle: wasCompactPopoverToggle,
+            kind: kind,
+            editingKey: editingKey
+        )
     }
     var summary: String {
         switch evidence {
@@ -109,6 +461,8 @@ struct ActionFeedback: Sendable {
         clickTiming: ClickTiming? = nil,
         hit: AXItem? = nil,
         editorBand: CGRect? = nil,
+        beforeContentTextDigest: Int? = nil,
+        afterContentTextDigest: Int? = nil,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
         observe: () async throws -> Observation
@@ -132,6 +486,7 @@ struct ActionFeedback: Sendable {
         var due = single ? 0 : max(0, first - releaseWait)
         let region = Region(action, in: before, editorBand: editorBand)
         let editingKey = isEditorEditingKey(action, in: before)
+        let navOnlyKey = isNavigationOnlyKey(action)
         var prior: Self?
         var samples = 0
         while true {
@@ -142,7 +497,18 @@ struct ActionFeedback: Sendable {
             let frame = try await observe()
             try Task.checkCancellation()
             samples += 1
-            let result = compare(before: before, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: samples, practice: practice)
+            let result = compare(
+                before: before,
+                after: frame,
+                kind: action.kind,
+                editingKey: editingKey,
+                navOnlyKey: navOnlyKey,
+                region: region,
+                samples: samples,
+                practice: practice,
+                beforeContentTextDigest: beforeContentTextDigest,
+                afterContentTextDigest: afterContentTextDigest
+            )
             // Reuse the normally scheduled probes. Only upgrade inconclusive clicks,
             // keeping ordinary local feedback, loading, and window transitions untouched.
             if !single, let prior, case .point(let rawPoint) = region,
@@ -153,14 +519,25 @@ struct ActionFeedback: Sendable {
                             at: clickTiming?.resolvedClickPoint ?? rawPoint,
                             hit: clickTiming?.resolvedClickHit ?? hit) {
                 return Self(frame: frame, evidence: .output, samples: samples, change: result.change,
-                            kind: action.kind, editingKey: editingKey)
+                            progressTier: .substantive, wasCompactPopoverToggle: false, kind: action.kind, editingKey: editingKey)
             }
             if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
                 return result
             }
 
             if result.changed, let prior, prior.evidence == result.evidence {
-                let movement = compare(before: prior.frame, after: frame, kind: action.kind, editingKey: editingKey, region: region, samples: 1, practice: practice)
+                let movement = compare(
+                    before: prior.frame,
+                    after: frame,
+                    kind: action.kind,
+                    editingKey: editingKey,
+                    navOnlyKey: navOnlyKey,
+                    region: region,
+                    samples: 1,
+                    practice: practice,
+                    beforeContentTextDigest: beforeContentTextDigest,
+                    afterContentTextDigest: afterContentTextDigest
+                )
                 if !movement.changed { return result }
             }
 
@@ -180,14 +557,72 @@ struct ActionFeedback: Sendable {
         }
     }
 
-    static func compare(before: Observation, after: Observation, action: Action, practice: Bool = false, editorBand: CGRect? = nil) -> Self {
-        compare(before: before, after: after, kind: action.kind, editingKey: isEditorEditingKey(action, in: before), region: Region(action, in: before, editorBand: editorBand), samples: 1, practice: practice)
+    static func compare(
+        before: Observation,
+        after: Observation,
+        action: Action,
+        practice: Bool = false,
+        editorBand: CGRect? = nil,
+        beforeContentTextDigest: Int? = nil,
+        afterContentTextDigest: Int? = nil
+    ) -> Self {
+        compare(
+            before: before,
+            after: after,
+            kind: action.kind,
+            editingKey: isEditorEditingKey(action, in: before),
+            navOnlyKey: isNavigationOnlyKey(action),
+            region: Region(action, in: before, editorBand: editorBand),
+            samples: 1,
+            practice: practice,
+            beforeContentTextDigest: beforeContentTextDigest,
+            afterContentTextDigest: afterContentTextDigest
+        )
     }
 
-    private static func compare(before: Observation, after: Observation, kind: Kind, editingKey: Bool, region: Region, samples: Int, practice: Bool = false) -> Self {
+    private static func compare(
+        before: Observation,
+        after: Observation,
+        kind: Kind,
+        editingKey: Bool,
+        navOnlyKey: Bool,
+        region: Region,
+        samples: Int,
+        practice: Bool = false,
+        beforeContentTextDigest: Int? = nil,
+        afterContentTextDigest: Int? = nil
+    ) -> Self {
         let total = Core.change(before.picture.sample, after.picture.sample)
+        let clickNormPoint: CGPoint? = {
+            guard case .point(let pt) = region,
+                  before.bounds.width > 0, before.bounds.height > 0 else { return nil }
+            let nx = (pt.x - before.bounds.minX) / before.bounds.width
+            let ny = (pt.y - before.bounds.minY) / before.bounds.height
+            guard nx.isFinite, ny.isFinite else { return nil }
+            return CGPoint(x: min(1.0, max(0.0, nx)), y: min(1.0, max(0.0, ny)))
+        }()
         func result(_ evidence: Evidence) -> Self {
-            Self(frame: after, evidence: evidence, samples: samples, change: total, kind: kind, editingKey: editingKey)
+            let classified = classifyProgressTier(
+                evidence: evidence,
+                kind: kind,
+                navOnlyKey: navOnlyKey,
+                totalChange: total,
+                before: before,
+                after: after,
+                clickNormPoint: clickNormPoint,
+                beforeContentTextDigest: beforeContentTextDigest,
+                afterContentTextDigest: afterContentTextDigest
+            )
+            return Self(
+                frame: after,
+                evidence: evidence,
+                samples: samples,
+                change: total,
+                progressTier: classified.tier,
+                wasCompactPopoverToggle: classified.wasCompactPopoverToggle,
+                kind: kind,
+                editingKey: editingKey
+            )
         }
         let visual = !before.limitedSharing && !after.limitedSharing
         if visual, after.contentControls == 0, !after.hasStructure, before.hasStructure { return result(.loading) }

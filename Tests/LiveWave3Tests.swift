@@ -170,34 +170,201 @@ enum LiveWave3Tests {
     }
 
     private static func testUniversalCoordinateSpaceAndPixelConsistency() throws {
-        for m in ["deepseek-v4.1-flash", "glm-5.4", "doubao-seed-2.1-lite", "gpt-5", "custom-vlm"] {
-            try check(ProviderCapabilities.inferredCoordinateSpace(model: m) == .norm1000,
-                      "\(m) must default to .norm1000 without model-name hardcoding")
+        for m in ["deepseek-v4.1-flash", "deepseek-v4-pro", "ep/deepseek-v4.1-flash"] {
+            try check(ProviderCapabilities.inferredCoordinateSpace(model: m) == .imagePixels,
+                      "\(m) should default to .imagePixels")
+            try check(ProviderCapabilities.defaults(for: .chat, model: m).coordinateSpace == .imagePixels,
+                      "ProviderCapabilities.defaults for \(m) initializes .imagePixels")
         }
+        for m in ["glm-5.4", "doubao-seed-2.1-lite", "gpt-5", "custom-vlm"] {
+            try check(ProviderCapabilities.inferredCoordinateSpace(model: m) == .norm1000,
+                      "\(m) must default to .norm1000")
+        }
+
+        // Switching from a norm1000 model to deepseek-v4.1-flash follows inferred default,
+        // while an explicit user override is preserved across model switches.
+        var autoSwitch = ProviderPreset(
+            id: "auto-sw", name: "Auto", baseURL: "https://example.com/v1",
+            apiProtocol: .chat, model: "doubao-seed-2.1-lite", fallbackModel: "",
+            useToolCalls: true, thinking: .off, builtIn: false
+        )
+        let prevM = autoSwitch.model
+        autoSwitch.model = "deepseek-v4.1-flash"
+        ModelConfigViewModel.refreshInferredCapabilities(of: &autoSwitch, previousModel: prevM)
+        try check(autoSwitch.capabilities.coordinateSpace == .imagePixels,
+                  "Switching unoverridden model to deepseek-v4.1-flash switches coordinateSpace to .imagePixels")
+
+        autoSwitch.capabilities.coordinateSpace = .norm1000 // explicit user override on deepseek-v4.1-flash
+        autoSwitch.capabilities.coordinateSpaceOverridden = true
+        ModelConfigViewModel.refreshInferredCapabilities(of: &autoSwitch, previousModel: "deepseek-v4.1-flash")
+        try check(autoSwitch.capabilities.coordinateSpace == .norm1000 && autoSwitch.capabilities.coordinateSpaceOverridden,
+                  "Explicit user override (.norm1000 on deepseek-v4.1-flash) is preserved")
+        // Multi-hop model switch through a model whose inferred space matches the override still preserves override!
+        autoSwitch.model = "doubao-seed-2.1-lite"
+        ModelConfigViewModel.refreshInferredCapabilities(of: &autoSwitch, previousModel: "deepseek-v4.1-flash")
+        autoSwitch.model = "deepseek-v4.1-flash"
+        ModelConfigViewModel.refreshInferredCapabilities(of: &autoSwitch, previousModel: "doubao-seed-2.1-lite")
+        try check(autoSwitch.capabilities.coordinateSpace == .norm1000 && autoSwitch.capabilities.coordinateSpaceOverridden,
+                  "Explicit user override (.norm1000) survives multi-hop model switches when coordinateSpaceOverridden == true")
+
+        // Unoverridden switch from deepseek-v4.1-flash to doubao-seed-2.1-lite infers .norm1000
+        var unoverriddenDS = ProviderPreset(
+            id: "ds-auto", name: "DS Auto", baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
+            apiProtocol: .chat, model: "deepseek-v4.1-flash", fallbackModel: "doubao-seed-2.1-lite",
+            useToolCalls: true, thinking: .off, builtIn: false
+        )
+        try check(unoverriddenDS.capabilities.coordinateSpace == .imagePixels && !unoverriddenDS.capabilities.coordinateSpaceOverridden,
+                  "New deepseek-v4.1-flash preset infers .imagePixels with coordinateSpaceOverridden == false")
+        unoverriddenDS.model = "doubao-seed-2.1-lite"
+        ModelConfigViewModel.refreshInferredCapabilities(of: &unoverriddenDS, previousModel: "deepseek-v4.1-flash")
+        try check(unoverriddenDS.capabilities.coordinateSpace == .norm1000 && !unoverriddenDS.capabilities.coordinateSpaceOverridden,
+                  "Switching unoverridden deepseek-v4.1-flash to doubao-seed-2.1-lite infers .norm1000")
+
+        // Legacy pre-v0.6.6 profile auto-migration (missing `coordinateSpaceOverridden` key):
+        // (a) deepseek-v4* saved with legacy default "norm1000" auto-migrates to .imagePixels
+        let legacyDeepSeekJSON = """
+        {
+          "id": "legacy-ds",
+          "name": "Legacy DS",
+          "baseURL": "https://ark.cn-beijing.volces.com/api/v3",
+          "apiProtocol": "chat_completions",
+          "model": "deepseek-v4.1-flash",
+          "fallbackModel": "doubao-seed-2.1-lite",
+          "useToolCalls": true,
+          "thinking": "off",
+          "builtIn": false,
+          "capabilities": {
+            "supportsToolCalls": true,
+            "forcedToolChoiceSupported": true,
+            "supportsThinking": true,
+            "thinkingParameterStyle": "thinkingObject",
+            "supportsVision": true,
+            "supportsTextActionDSL": true,
+            "audioOutputSupported": true,
+            "supportsThinkingDisable": true,
+            "coordinateSpace": "norm1000"
+          }
+        }
+        """.data(using: .utf8)!
+        let migratedDS = try JSONDecoder().decode(ProviderPreset.self, from: legacyDeepSeekJSON)
+        try check(migratedDS.capabilities.coordinateSpace == .imagePixels && !migratedDS.capabilities.coordinateSpaceOverridden,
+                  "Legacy pre-v0.6.6 deepseek-v4* profile auto-migrates from norm1000 to .imagePixels")
+
+        // (b) non-pixel model saved with legacy explicit "imagePixels" preserves override flag
+        let legacyExplicitPixelJSON = """
+        {
+          "id": "legacy-gpt-px",
+          "name": "Legacy GPT Pixel",
+          "baseURL": "https://api.example.com/v1",
+          "apiProtocol": "chat_completions",
+          "model": "gpt-5",
+          "fallbackModel": "",
+          "useToolCalls": true,
+          "thinking": "off",
+          "builtIn": false,
+          "capabilities": {
+            "coordinateSpace": "imagePixels"
+          }
+        }
+        """.data(using: .utf8)!
+        let migratedExplicit = try JSONDecoder().decode(ProviderPreset.self, from: legacyExplicitPixelJSON)
+        try check(migratedExplicit.capabilities.coordinateSpace == .imagePixels && migratedExplicit.capabilities.coordinateSpaceOverridden,
+                  "Legacy explicit .imagePixels on norm1000 model sets coordinateSpaceOverridden == true")
+
+        // (c) v0.6.6 explicit user override on deepseek-v4* (coordinateSpaceOverridden == true) stays .norm1000
+        let explicitNormOnDSJSON = """
+        {
+          "id": "explicit-ds-norm",
+          "name": "Explicit DS Norm",
+          "baseURL": "https://ark.cn-beijing.volces.com/api/v3",
+          "apiProtocol": "chat_completions",
+          "model": "deepseek-v4.1-flash",
+          "fallbackModel": "",
+          "useToolCalls": true,
+          "thinking": "off",
+          "builtIn": false,
+          "capabilities": {
+            "coordinateSpace": "norm1000",
+            "coordinateSpaceOverridden": true
+          }
+        }
+        """.data(using: .utf8)!
+        let decodedExplicitNorm = try JSONDecoder().decode(ProviderPreset.self, from: explicitNormOnDSJSON)
+        try check(decodedExplicitNorm.capabilities.coordinateSpace == .norm1000 && decodedExplicitNorm.capabilities.coordinateSpaceOverridden,
+                  "Explicit coordinateSpaceOverridden == true (.norm1000 on deepseek-v4*) is respected on decode")
 
         var prefs = Preferences()
         prefs.activeProvider = ProviderPreset(
             id: "px-main", name: "Main", baseURL: "https://ark.cn-beijing.volces.com/api/plan/v3",
             apiProtocol: .chat, model: "deepseek-v4.1-flash", fallbackModel: "doubao-seed-2.1-lite",
             useToolCalls: true, thinking: .off, builtIn: false,
-            capabilities: ProviderCapabilities(thinkingParameterStyle: .thinkingObject, coordinateSpace: .imagePixels)
+            capabilities: ProviderCapabilities(
+                thinkingParameterStyle: .thinkingObject,
+                coordinateSpace: .imagePixels,
+                coordinateSpaceOverridden: true
+            )
         )
         var copy = prefs.activeProvider
         copy.capabilities.applyInferredDefaults(baseURL: copy.baseURL, model: "other-model", id: copy.id)
-        try check(copy.capabilities.coordinateSpace == .imagePixels, "applyInferredDefaults preserves explicit .imagePixels")
+        try check(copy.capabilities.coordinateSpace == .imagePixels && copy.capabilities.coordinateSpaceOverridden,
+                  "applyInferredDefaults preserves explicit coordinateSpaceOverridden == true")
 
-        let overridden = prefs.withModelOverride("another-model")
-        try check(overridden.activeProvider.capabilities.coordinateSpace == .imagePixels, "withModelOverride preserves explicit .imagePixels")
-
-        let grounded = prefs.groundingPreferences(overrideModel: "doubao-seed-2.1-lite")
-        try check(grounded.activeProvider.capabilities.coordinateSpace == .imagePixels, "groundingPreferences preserves explicit .imagePixels")
+        // Switching to a different model via withModelOverride / groundingPreferences infers target model's coordinateSpace
+        let overriddenDiff = prefs.withModelOverride("doubao-seed-2.1-lite")
+        try check(overriddenDiff.activeProvider.capabilities.coordinateSpace == .norm1000 && !overriddenDiff.activeProvider.capabilities.coordinateSpaceOverridden,
+                  "withModelOverride to different model (doubao-seed-2.1-lite) infers .norm1000")
+        let overriddenSame = prefs.withModelOverride("deepseek-v4.1-flash")
+        try check(overriddenSame.activeProvider.capabilities.coordinateSpace == .imagePixels && overriddenSame.activeProvider.capabilities.coordinateSpaceOverridden,
+                  "withModelOverride keeping same model preserves explicit coordinateSpaceOverridden")
+        let groundedDiff = prefs.groundingPreferences(overrideModel: "doubao-seed-2.1-lite")
+        try check(groundedDiff.activeProvider.capabilities.coordinateSpace == .norm1000,
+                  "groundingPreferences to different model (doubao-seed-2.1-lite) infers .norm1000")
 
         let profile = ModelProfile(prefs)
         let data = try JSONEncoder().encode(profile)
         let restored = try JSONDecoder().decode(ModelProfile.self, from: data)
         var applied = Preferences()
         restored.apply(to: &applied)
-        try check(applied.activeProvider.capabilities.coordinateSpace == .imagePixels, "ModelProfile preserves explicit .imagePixels")
+        try check(applied.activeProvider.capabilities.coordinateSpace == .imagePixels && applied.activeProvider.capabilities.coordinateSpaceOverridden,
+                  "ModelProfile round-trip preserves explicit .imagePixels + coordinateSpaceOverridden == true")
+
+        // Realtime primary + same-provider HTTP grounding fallbackModel (`deepseek-v4*`) round-trip
+        let realtimeFallbackPreset = ProviderPreset(
+            id: "rt-fallback-deepseek",
+            name: "Realtime + DeepSeek Grounding",
+            baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            apiProtocol: .realtime,
+            model: "qwen3.8-omni-flash-realtime",
+            fallbackModel: "deepseek-v4.1-flash"
+        )
+        try check(realtimeFallbackPreset.capabilities.coordinateSpace == .imagePixels && !realtimeFallbackPreset.capabilities.coordinateSpaceOverridden,
+                  "Realtime preset with same-provider deepseek-v4* fallbackModel infers .imagePixels on init")
+        let rtEncoded = try JSONEncoder().encode(realtimeFallbackPreset)
+        let rtDecoded = try JSONDecoder().decode(ProviderPreset.self, from: rtEncoded)
+        try check(rtDecoded.capabilities.coordinateSpace == .imagePixels && !rtDecoded.capabilities.coordinateSpaceOverridden,
+                  "Realtime preset with same-provider deepseek-v4* fallbackModel preserves .imagePixels on JSON round-trip")
+
+        // Connection.swift -> Session.swift `.imagePixels` follow(w, h) round-trip produces exact unshrunk targetBoxGlobal
+        var followPxStream = ReplyStream(coordinateSpace: .imagePixels, imagePixelSize: CGSize(width: 1280, height: 800))
+        let followPxPayload = try JSONSerialization.data(withJSONObject: [
+            "choices": [[
+                "message": [
+                    "content": #"{"kind":"follow","x":640,"y":400,"w":256,"h":160,"hold":true,"label":"移动滑块"}"#
+                ],
+                "finish_reason": "stop"
+            ]]
+        ])
+        try followPxStream.add(followPxPayload)
+        let followAct = try followPxStream.action()
+        try check(followAct.kind == .follow && followAct.x == 500 && followAct.y == 500 && followAct.w == 200 && followAct.h == 200,
+                  "Connection.swift normalizes .imagePixels follow(x=640,y=400,w=256,h=160 on 1280x800) -> norm1000 (500,500,200,200): got (\(String(describing: followAct.x)),\(String(describing: followAct.y)),\(String(describing: followAct.w)),\(String(describing: followAct.h)))")
+        let logicalBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetBoxGlobal = CGSize(
+            width: CGFloat(followAct.w!) / 1000.0 * logicalBounds.width,
+            height: CGFloat(followAct.h!) / 1000.0 * logicalBounds.height
+        )
+        try check(abs(targetBoxGlobal.width - 288.0) <= 1.0 && abs(targetBoxGlobal.height - 180.0) <= 1.0,
+                  "Session.swift targetBoxGlobal (/1000.0 * frame.bounds) yields exact unshrunk 20% box (288x180), got \(targetBoxGlobal)")
 
         // Prompt coordinate consistency: .imagePixels must NEVER state 0..1000 / 0 到 1000
         let pxSys = ModelClient.directive(coordinateSpace: .imagePixels)

@@ -1911,10 +1911,10 @@ private extension SkydiveParityTests {
             lastThought: "将「交付产物」拖入「交付产物 2」文件夹。"
         )
         let finderCtx = cleanMem.contextLines(currentGoal: "帮我把它拖出来吧").joined(separator: "\n")
-        try check(cleanMem.keyEntities.contains("交付产物") &&
-                  cleanMem.keyEntities.contains("交付产物 2") &&
+        try check(!cleanMem.keyEntities.contains("交付产物") &&
+                  !cleanMem.keyEntities.contains("交付产物 2") &&
                   finderCtx.contains("意图:将「交付产物」拖入「交付产物 2」文件夹"),
-                  "WorkingMemory extracts entities & step thought so pronoun follow-up ('把它拖出来吧') resolves target accurately")
+                  "WorkingMemory refuses to scrape model thought/outcome quotes into Tier-1 keyEntities (anti-indirect-prompt-injection) while preserving step receipt context")
 
         // 12. Ad Slogan Rejection ("请你安心" / "给你安心") & Prepositional "我想在" Split-Clause Holding
         try check(!SpeechCommands.isInstruction("请你安心") &&

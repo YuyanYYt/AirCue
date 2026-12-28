@@ -196,6 +196,7 @@ import Foundation
         try testTrackerEarlyEvictionAndWideBootstrapVelocityReset()
         try testControllerOwnerFencedWatchdogAndAlreadyHeldAdoption()
         try testReplyStreamFollowBoxBboxNormalization()
+        try testDefaultStallThresholdAndRejectUnlockedMetrics()
         try await testExecutorNonTCCHeldPrimitivesMouseUpGlideAndZeroMsReleaseAbort()
         try await testExecutorPerformKeyHoldNormalAndCancelledUnwind()
         try await testExecutorPerformDragStrokeWhenTrusted()
@@ -1027,6 +1028,91 @@ import Foundation
             bboxAct.hold == false,
             "follow pixel 'bbox' normalized to norm-1000: x=\(String(describing: bboxAct.x)), y=\(String(describing: bboxAct.y)), w=\(String(describing: bboxAct.w)), h=\(String(describing: bboxAct.h))"
         )
+    }
+
+    // MARK: - 8H. Plan v2.1: 0.50s Default Stall Threshold, Buffer Sizing & rejectUnlocked() Metric Preservation
+
+    static func testDefaultStallThresholdAndRejectUnlockedMetrics() throws {
+        // 1. Default stall threshold is 0.50s (never prematurely triggers at 0.45s, fires at >= 0.50s)
+        try check(VisualFollowSession.defaultStallThresholdSeconds == 0.50,
+                  "VisualFollowSession.defaultStallThresholdSeconds must be 0.50 (got \(VisualFollowSession.defaultStallThresholdSeconds))")
+        let bounds = CGRect(x: 0, y: 0, width: 640, height: 400)
+        var s0 = SyntheticScene(width: 320, height: 200, bounds: bounds)
+        s0.drawTargetBadge(cx: 160, cy: 100, w: 40, h: 32)
+        let f0 = s0.makeTrackerFrame(timestamp: 500.0)
+        let quietSession = VisualFollowSession()
+        let started = quietSession.start(
+            referenceFrame: f0,
+            anchorGlobal: CGPoint(x: 320, y: 200),
+            targetBoxGlobal: CGSize(width: 80, height: 64),
+            hold: true,
+            now: 500.02
+        )
+        try check(started.accepted && quietSession.stallThresholdSeconds == 0.50,
+                  "VisualFollowSession defaults to 0.50s stallThresholdSeconds")
+        try check(quietSession.checkWatchdog(now: 500.45) == nil && quietSession.active,
+                  "watchdog stays quiet at 0.45s (< 0.50s)")
+        let stallStop = quietSession.checkWatchdog(now: 500.51)
+        try check(stallStop?.stopped == true && stallStop?.reason == VisualFollowSession.EndReason.stall.rawValue,
+                  "watchdog fires at 0.51s (>= 0.50s): \(String(describing: stallStop))")
+
+        // 2. rejectUnlocked() preserves catchUpSteps, score, and secondPeakScore on catch-up ambiguity rejection
+        do {
+            let buffer = TargetFrameBuffer(maxFrames: 20, maxBytes: 24 * 1024 * 1024, maxAgeSeconds: 2.2)
+            try check(buffer.totalBytes == 0 && !buffer.isArmed, "planning ring buffer starts disarmed at 0 bytes")
+            buffer.arm()
+            var ambScene = SyntheticScene(width: 320, height: 200, bounds: bounds)
+            ambScene.fillRect(x: 0, y: 0, w: 320, h: 200, r: 30, g: 34, b: 42)
+            for row in 0..<5 {
+                ambScene.drawIdenticalTile(cx: 160, cy: 40 + row * 20, w: 44, h: 16)
+            }
+            let refF = ambScene.makeTrackerFrame(timestamp: 600.0)
+            let liveF = ambScene.makeTrackerFrame(timestamp: 600.09)
+            try check(buffer.push(liveF), "push ambiguous catch-up frame")
+
+            let session = VisualFollowSession(frameBuffer: buffer)
+            let outcome = session.start(
+                referenceFrame: refF,
+                anchorGlobal: CGPoint(x: 320, y: 160),
+                targetBoxGlobal: CGSize(width: 88, height: 32),
+                hold: true,
+                now: 600.12
+            )
+            try check(
+                !outcome.accepted &&
+                outcome.rejectReason == VisualFollowSession.EndReason.ambiguous.rawValue &&
+                outcome.catchUpSteps >= 1 &&
+                outcome.score > 0.25 &&
+                outcome.secondPeakScore >= AdaptiveVisualTracker.ambiguityMinSecondPeak &&
+                buffer.totalBytes == 0 && !buffer.isArmed,
+                "rejectUnlocked() on catch-up ambiguity preserves catchUpSteps=\(outcome.catchUpSteps), score=\(outcome.score), secondPeakScore=\(outcome.secondPeakScore) and disarms buffer"
+            )
+        }
+
+        // 3. rejectUnlocked() preserves catchUpSteps and score on multi-frame catch-up scene-cut loss
+        do {
+            let buffer = TargetFrameBuffer(maxFrames: 20, maxBytes: 24 * 1024 * 1024, maxAgeSeconds: 2.2)
+            buffer.arm()
+            let cutScene = SyntheticScene(width: 320, height: 200, bounds: bounds, bg: (220, 235, 250))
+            try check(buffer.push(cutScene.makeTrackerFrame(timestamp: 700.09)), "push scene-cut frame 1")
+            try check(buffer.push(cutScene.makeTrackerFrame(timestamp: 700.18)), "push scene-cut frame 2")
+
+            let session = VisualFollowSession(frameBuffer: buffer)
+            let outcome = session.start(
+                referenceFrame: s0.makeTrackerFrame(timestamp: 700.0),
+                anchorGlobal: CGPoint(x: 320, y: 200),
+                targetBoxGlobal: CGSize(width: 80, height: 64),
+                hold: true,
+                now: 700.20
+            )
+            try check(
+                !outcome.accepted &&
+                outcome.rejectReason == VisualFollowSession.EndReason.lost.rawValue &&
+                outcome.catchUpSteps == 2 &&
+                buffer.totalBytes == 0 && !buffer.isArmed,
+                "rejectUnlocked() on catch-up loss preserves catchUpSteps=\(outcome.catchUpSteps) and disarms buffer (outcome=\(outcome))"
+            )
+        }
     }
 
     // MARK: - 9. InputExecutor Mock VirtualInput: Non-TCC Held Primitives, Dynamic Right-Button mouseUp Glide & onGlide 0ms Release Abort

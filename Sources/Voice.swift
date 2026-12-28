@@ -757,7 +757,69 @@ final class VoiceInput:ObservableObject {
     private var reconnectAttempts=0
     var isFinishing:Bool {finishing != nil}
     private var lastAudio=Date()
+    /// On-device-only hotwords (may include foreground screen terms ONLY when running strictly locally).
     var dynamicHotwords: [String] = []
+    /// Privacy-walled cloud ASR hotwords: ONLY installed app catalog names, redacted user-utterance nouns,
+    /// and `.userConfirmed` session aliases (<= 32 words, 2...16 chars, no pure numbers, ZERO screen/AX/OCR text).
+    var cloudSafeHotwords: [String] = []
+
+    /// Sanitizes and caps cloud-approved ASR hotwords (<= 32 words, 2...16 chars, `.redacted`, no pure numbers).
+    /// NEVER pass raw screen, AX, OCR, or window title text into this method.
+    nonisolated static func sanitizeCloudSafeHotwords(_ raw: [String], limit: Int = 32) -> [String] {
+        let cap = max(0, min(32, limit))
+        guard cap > 0 else { return [] }
+        var seen = Set<String>()
+        var out = [String]()
+        for item in raw {
+            let trimmed = item.trimmed
+            let redacted = trimmed.redacted
+            guard redacted == trimmed, (2...16).contains(redacted.count) else { continue }
+            guard !redacted.contains("［已隐藏］") else { continue }
+            guard redacted.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { continue }
+            let hasLetterOrHan = redacted.unicodeScalars.contains { scalar in
+                scalar.properties.isIdeographic || CharacterSet.letters.contains(scalar)
+            }
+            guard hasLetterOrHan else { continue }
+            let allNumericOrPunct = redacted.unicodeScalars.allSatisfy { scalar in
+                CharacterSet.decimalDigits.contains(scalar) ||
+                CharacterSet.punctuationCharacters.contains(scalar) ||
+                CharacterSet.symbols.contains(scalar) ||
+                CharacterSet.whitespaces.contains(scalar)
+            }
+            guard !allNumericOrPunct else { continue }
+            let key = redacted.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            out.append(redacted)
+            if out.count >= cap { break }
+        }
+        return out
+    }
+
+    /// Updates `cloudSafeHotwords` from vetted non-screen sources only (never reconnects active ASR mid-session).
+    func updateCloudSafeHotwords(
+        installedAppNames: [String] = [],
+        userUtteranceNouns: [String] = [],
+        userConfirmedAliases: [String] = []
+    ) {
+        cloudSafeHotwords = Self.sanitizeCloudSafeHotwords(
+            userConfirmedAliases + userUtteranceNouns + installedAppNames,
+            limit: 32
+        )
+    }
+
+    /// Selects Apple `SFSpeechRecognizer` contextualStrings under strict on-device privacy isolation:
+    /// local `dynamicHotwords` are permitted ONLY when `supportsOnDevice == true`; otherwise falls back
+    /// strictly to `cloudSafeHotwords` so zero screen text ever leaves the device.
+    nonisolated static func appleContextualHotwords(
+        supportsOnDevice: Bool,
+        localDynamicHotwords: [String],
+        cloudSafeHotwords: [String]
+    ) -> [String] {
+        if supportsOnDevice {
+            return localDynamicHotwords
+        }
+        return sanitizeCloudSafeHotwords(cloudSafeHotwords, limit: 32)
+    }
 
     /// Extracts up to `limit` clean, deduplicated screen terms from foreground AX controls
     /// and window title (0ms cloud latency, zero app hardcoding) for ASR hotwords & VLM homophone repair.
@@ -847,25 +909,26 @@ final class VoiceInput:ObservableObject {
                     key = try Vault.speechKey(for:account)
                 }
                 onTiming?("asr.credentials",lookup,"语音凭据读取完成")
+                let cloudHotwords = Self.sanitizeCloudSafeHotwords(cloudSafeHotwords, limit: 32)
                 let transport:any SpeechTransport
                 switch prefs.recognition {
                 case .ark:
-                    transport = try ArkSpeech(key: key)
+                    transport = try ArkSpeech(key: key, hotwords: cloudHotwords)
                 case .custom:
                     let customModel = prefs.effectiveCustomSpeechModel
                     switch prefs.customSpeechProtocol {
                     case .openaiAudio:
-                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: customModel)
+                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: customModel, hotwords: cloudHotwords)
                     case .realtimeWS:
                         let lowerModel = customModel.lowercased()
                         let automatic = prefs.customSpeechRealtimeURL.trimmed.isEmpty && prefs.customTranscriptionModel.trimmed.isEmpty
                         let bailian = automatic && (try? BailianSpeech.host(from: account)) != nil
                         if prefs.usesArkPlanASR {
-                            transport = try ArkSpeech(key: key)
+                            transport = try ArkSpeech(key: key, hotwords: cloudHotwords)
                         } else if bailian && lowerModel == SpeechSource.qwen.rawValue {
-                            transport = try BailianSpeech(endpoint: account, key: key, model: .qwen)
+                            transport = try BailianSpeech(endpoint: account, key: key, model: .qwen, hotwords: cloudHotwords)
                         } else if bailian && lowerModel == SpeechSource.fun.rawValue {
-                            transport = try BailianSpeech(endpoint: account, key: key, model: .fun)
+                            transport = try BailianSpeech(endpoint: account, key: key, model: .fun, hotwords: cloudHotwords)
                         } else {
                             let override = prefs.customSpeechRealtimeURL.trimmed.isEmpty ? nil : prefs.customSpeechRealtimeURL.trimmed
                             transport = try CustomRealtimeWSSpeech(baseURL: account, key: key, model: customModel, overrideURL: override, transcriptionModel: prefs.customTranscriptionModel)
@@ -874,7 +937,7 @@ final class VoiceInput:ObservableObject {
                         throw DiveError("自定义 WebRTC 实时语音由 WebRTC 协调器直接接管。")
                     }
                 case .qwen, .fun, .system:
-                    transport = try BailianSpeech(endpoint: account, key: key, model: prefs.recognition)
+                    transport = try BailianSpeech(endpoint: account, key: key, model: prefs.recognition, hotwords: cloudHotwords)
                 }
                 socket=transport
                 connect(transport,frames:pair.stream,session:current)
@@ -890,7 +953,12 @@ final class VoiceInput:ObservableObject {
                 req.addsPunctuation=true
                 let baseHotwords = ["浏览器","点击","发送","切换到","关闭窗口","搜索","打开","输入"]
                 var combinedHotwords = baseHotwords
-                for word in dynamicHotwords where !combinedHotwords.contains(word) {
+                let contextualSource = Self.appleContextualHotwords(
+                    supportsOnDevice: recognizer.supportsOnDeviceRecognition,
+                    localDynamicHotwords: dynamicHotwords,
+                    cloudSafeHotwords: cloudSafeHotwords
+                )
+                for word in contextualSource where !combinedHotwords.contains(word) {
                     combinedHotwords.append(word)
                     if combinedHotwords.count >= 40 { break }
                 }

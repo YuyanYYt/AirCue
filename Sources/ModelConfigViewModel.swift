@@ -285,7 +285,8 @@ final class ModelConfigViewModel: ObservableObject {
                 ProviderPreset(name: "实时音视频", baseURL: "", apiProtocol: .webrtc, useToolCalls: true)
             let service = p.effectiveCustomSpeechEndpoint
             if p.activeProviderID == "manual-default" && p.activeEndpoint.isEmpty && p.model.isEmpty &&
-                p.activeProvider.capabilities.coordinateSpace == .norm1000 {
+                p.activeProvider.capabilities.coordinateSpace == .norm1000 &&
+                !p.activeProvider.capabilities.coordinateSpaceOverridden {
                 p.providers.removeAll { $0.id == "manual-default" }
                 independentProviderID = nil
             }
@@ -301,6 +302,7 @@ final class ModelConfigViewModel: ObservableObject {
             p.customSpeechRealtimeURL = ""
         } else {
             let savedCoordinateSpace = p.activeProvider.capabilities.coordinateSpace
+            let savedCoordinateSpaceOverridden = p.activeProvider.capabilities.coordinateSpaceOverridden
             sharedProviderID = p.activeProviderID
             p.recognition = .custom
             p.customSpeechProtocol = .webrtcRealtime
@@ -309,26 +311,37 @@ final class ModelConfigViewModel: ObservableObject {
             p.customSpeechRealtimeURL = p.activeProvider.realtimeURLOverride ?? ""
             if let earlier = p.providers.first(where: {
                 $0.id == independentProviderID && $0.apiProtocol != .webrtc &&
-                (!$0.baseURL.isEmpty || !$0.model.isEmpty || $0.capabilities.coordinateSpace != .norm1000)
+                (!$0.baseURL.isEmpty || !$0.model.isEmpty ||
+                 $0.capabilities.coordinateSpace != .norm1000 || $0.capabilities.coordinateSpaceOverridden)
             }) {
                 p.activeProvider = earlier
             } else if let ground = p.activeGroundingProvider, !ground.apiProtocol.isRealtimeProtocol {
                 let model = p.effectiveGroundingModel
                 p.activeProvider = ground
-                p.activeProvider.model = model
+                let previousModel = p.activeProvider.model
+                if !model.isEmpty {
+                    p.activeProvider.model = model
+                    if model.trimmed.caseInsensitiveCompare(previousModel.trimmed) != .orderedSame {
+                        p.activeProvider.capabilities.coordinateSpaceOverridden = false
+                    }
+                }
+                Self.refreshInferredCapabilities(of: &p.activeProvider, previousModel: previousModel)
             } else if !p.fallbackModel.trimmed.isEmpty && !DiscoveredModel.isRealtimeVision(p.fallbackModel) {
                 var vision = p.groundingPreferences(overrideModel: p.fallbackModel).activeProvider
                 vision.id = UUID().uuidString
                 vision.name = "视觉定位"
                 vision.fallbackModel = ""
                 vision.realtimeURLOverride = nil
-                vision.capabilities.coordinateSpace = savedCoordinateSpace
                 p.activeProvider = vision
             } else {
                 var vision = p.providers.first { $0.apiProtocol == .chat && $0.baseURL.isEmpty && $0.model.isEmpty }
                     ?? ProviderPreset(name: "独立视觉", baseURL: "", useToolCalls: true)
-                if vision.capabilities.coordinateSpace == .norm1000 && savedCoordinateSpace != .norm1000 {
+                if !vision.capabilities.coordinateSpaceOverridden &&
+                    (savedCoordinateSpaceOverridden || (vision.capabilities.coordinateSpace == .norm1000 && savedCoordinateSpace != .norm1000)) {
                     vision.capabilities.coordinateSpace = savedCoordinateSpace
+                    if savedCoordinateSpaceOverridden {
+                        vision.capabilities.coordinateSpaceOverridden = true
+                    }
                 }
                 p.activeProvider = vision
             }
@@ -432,12 +445,12 @@ final class ModelConfigViewModel: ObservableObject {
         }
     }
 
-    /// Refresh endpoint/model-inferred capability defaults without overwriting
-    /// the user's explicit coordinate space selection.
-    nonisolated static func refreshInferredCapabilities(of preset: inout ProviderPreset) {
-        let coordinateSpace = preset.capabilities.coordinateSpace
+    /// Refresh endpoint/model-inferred capability defaults. When `coordinateSpaceOverridden` is false,
+    /// always follow the model's inferred coordinate space; preserve explicit user overrides even across
+    /// switches through models whose inferred coordinate space happens to match the override.
+    nonisolated static func refreshInferredCapabilities(of preset: inout ProviderPreset, previousModel: String? = nil) {
+        _ = previousModel
         preset.capabilities.applyInferredDefaults(baseURL: preset.baseURL, model: preset.model, id: preset.id)
-        preset.capabilities.coordinateSpace = coordinateSpace
     }
 
     func updateProvider(_ slot: ModelSlot, _ change: (inout ProviderPreset) -> Void) {
@@ -452,8 +465,9 @@ final class ModelConfigViewModel: ObservableObject {
 
     func setDiscoveredAsMainModel(_ item: DiscoveredModel) {
         updateProvider(.primary) { preset in
+            let previousModel = preset.model
             preset.model = item.id
-            Self.refreshInferredCapabilities(of: &preset)
+            Self.refreshInferredCapabilities(of: &preset, previousModel: previousModel)
         }
     }
 
@@ -465,9 +479,12 @@ final class ModelConfigViewModel: ObservableObject {
             form.activeProvider.fallbackModel = item.id
             if form.activeGroundingProvider != nil {
                 updateProvider(.grounding) { preset in
+                    let previousModel = preset.model
                     preset.model = item.id
-                    Self.refreshInferredCapabilities(of: &preset)
+                    Self.refreshInferredCapabilities(of: &preset, previousModel: previousModel)
                 }
+            } else if form.apiProtocol.isRealtimeProtocol && !form.activeProvider.capabilities.coordinateSpaceOverridden {
+                form.activeProvider.capabilities.coordinateSpace = ProviderCapabilities.inferredCoordinateSpace(model: item.id)
             }
         case .speech:
             form.customSpeechModel = item.id
@@ -484,6 +501,9 @@ final class ModelConfigViewModel: ObservableObject {
     func setDiscoveredAsFallbackModel(_ item: DiscoveredModel) {
         form.activeProvider.fallbackModel = item.id
         form.activeProvider.groundingProviderID = nil
+        if form.apiProtocol.isRealtimeProtocol && !form.activeProvider.capabilities.coordinateSpaceOverridden {
+            form.activeProvider.capabilities.coordinateSpace = ProviderCapabilities.inferredCoordinateSpace(model: item.id)
+        }
     }
 
     func endpoint(_ slot: ModelSlot) -> String {

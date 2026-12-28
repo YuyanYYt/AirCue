@@ -76,8 +76,15 @@ final class SharedVisionKVSession: @unchecked Sendable {
     private var archivedSnippets: [String] = []
     private var generation: UInt64 = 0
     private(set) var prefixEpoch: Int = 0
+    private var syncedMemoryEpochStorage: UInt64 = 0
+    private var compactionAnchorProviderStorage: (() -> String)?
 
     var currentGeneration: UInt64 { lock.withLock { generation } }
+    var lastSyncedMemoryEpoch: UInt64 { lock.withLock { syncedMemoryEpochStorage } }
+    var compactionAnchorProvider: (() -> String)? {
+        get { lock.withLock { compactionAnchorProviderStorage } }
+        set { lock.withLock { compactionAnchorProviderStorage = newValue } }
+    }
     var turnCount: Int { lock.withLock { turns.count } }
     var archivedSnippetCount: Int { lock.withLock { archivedSnippets.count } }
     var archivedSnippetEntries: [String] { lock.withLock { archivedSnippets } }
@@ -89,15 +96,70 @@ final class SharedVisionKVSession: @unchecked Sendable {
         }
     }
 
+    func markSyncedMemoryEpoch(_ epoch: UInt64) {
+        lock.withLock {
+            if epoch > syncedMemoryEpochStorage {
+                syncedMemoryEpochStorage = epoch
+            }
+        }
+    }
+
     func reset() {
         lock.withLock {
             signature = nil
             systemPrompt = ""
             turns.removeAll()
             archivedSnippets.removeAll()
+            syncedMemoryEpochStorage = 0
             generation &+= 1
             prefixEpoch += 1
         }
+    }
+
+    /// Strips ephemeral per-frame screen-OCR / homophone observation hints before committing
+    /// a user turn into the rolling KV prefix so stale screen text never accumulates.
+    nonisolated static func stripEphemeralObservations(from text: String) -> String {
+        guard text.contains("[OBSERVATION_ONLY") ||
+              text.contains("[/OBSERVATION_ONLY]") ||
+              text.contains("【当前画面同音候选") ||
+              text.contains("【当前屏幕可见词条") else {
+            return text
+        }
+        var result = text
+        while let start = result.range(of: "[OBSERVATION_ONLY") {
+            let removeEnd: String.Index
+            if let close = result.range(of: "[/OBSERVATION_ONLY]", range: start.upperBound..<result.endIndex) {
+                removeEnd = close.upperBound
+            } else {
+                removeEnd = result.endIndex
+            }
+            var removeStart = start.lowerBound
+            if removeStart > result.startIndex {
+                let before = result.index(before: removeStart)
+                if result[before] == "\n" {
+                    removeStart = before
+                }
+            }
+            result.removeSubrange(removeStart..<removeEnd)
+        }
+        let lines = result.split(separator: "\n", omittingEmptySubsequences: false)
+        var kept: [Substring] = []
+        kept.reserveCapacity(lines.count)
+        for line in lines {
+            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix("[OBSERVATION_ONLY") ||
+               trimmedLine.hasPrefix("[/OBSERVATION_ONLY]") ||
+               trimmedLine.hasPrefix("【当前画面同音候选") ||
+               trimmedLine.hasPrefix("【当前屏幕可见词条") {
+                continue
+            }
+            kept.append(line)
+        }
+        var cleaned = kept.joined(separator: "\n")
+        while cleaned.contains("\n\n\n") {
+            cleaned = cleaned.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return cleaned.trimmed
     }
 
     static func stripThinkingBlocks(_ raw: String) -> String {
@@ -126,6 +188,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             self.turns.removeAll()
             self.archivedSnippets.removeAll()
             if wasInitialized {
+                self.syncedMemoryEpochStorage = 0
                 self.generation &+= 1
             }
             self.prefixEpoch += 1
@@ -257,7 +320,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         assistantReply: String,
         stepTag: String = "",
         expectedGeneration: UInt64? = nil,
-        commitImages: Bool = false
+        commitImages: Bool = false,
+        syncedMemoryEpoch: UInt64? = nil
     ) -> Bool {
         lock.withLock {
             if let expectedGeneration, expectedGeneration != generation {
@@ -267,13 +331,14 @@ final class SharedVisionKVSession: @unchecked Sendable {
                 turns.append(Turn(role: .assistant, text: "(interrupted before reply)", imageDataURL: nil, previousImageDataURL: nil, stepTag: "interrupted", timestamp: Date()))
             }
             let now = Date()
+            let cleanUserText = Self.stripEphemeralObservations(from: userText)
             let cleanReply = Self.stripThinkingBlocks(assistantReply)
             let committedImageURL = commitImages
                 ? image.map { "data:image/jpeg;base64," + $0.base64EncodedString() }
                 : nil
             turns.append(Turn(
                 role: .user,
-                text: userText,
+                text: cleanUserText,
                 imageDataURL: committedImageURL,
                 previousImageDataURL: nil,
                 stepTag: stepTag,
@@ -287,6 +352,9 @@ final class SharedVisionKVSession: @unchecked Sendable {
                 stepTag: stepTag,
                 timestamp: now
             ))
+            if let syncedMemoryEpoch, syncedMemoryEpoch > syncedMemoryEpochStorage {
+                syncedMemoryEpochStorage = syncedMemoryEpoch
+            }
             compactIfNeededLocked()
             return true
         }
@@ -385,7 +453,11 @@ final class SharedVisionKVSession: @unchecked Sendable {
         if archivedSnippets.count > Self.maxArchivedSnippets {
             archivedSnippets = Array(archivedSnippets.suffix(Self.maxArchivedSnippets))
         }
-        let summaryText = "[较早步骤压缩摘要]\n" + archivedSnippets.joined(separator: "\n")
+        let anchor = (compactionAnchorProviderStorage?() ?? "").trimmed
+        let header = anchor.isEmpty
+            ? "[较早步骤压缩摘要]\n"
+            : "[核心任务锚点]\n\(anchor)\n[较早步骤压缩摘要]\n"
+        let summaryText = header + archivedSnippets.joined(separator: "\n")
         let now = Date()
         turns.insert(contentsOf: [
             Turn(role: .user, text: summaryText, imageDataURL: nil, previousImageDataURL: nil, stepTag: "compaction_summary_user", timestamp: now),
@@ -522,10 +594,58 @@ enum PointerMarkerAnnotation {
 
 // MARK: - Fast-Burst Repeating Cycle Detector (Progress- & Reversion-Aware)
 
-/// Detects 1-step, 2-step, or 3-step stuck repeating action loops during fast bursts while
+/// Carryover snapshot preserving prep-oscillation and cycle history across `voice.steer`
+/// continuations (`.confirmContinue` / `.refineConstraint` / `.correctionFeedback`) without
+/// retaining raw pixel samples.
+struct CycleDetectorCarryover: Equatable, Sendable {
+    struct PrepCluster: Equatable, Sendable {
+        let windowIdentity: String
+        let point: CGPoint
+        let isGlobal: Bool
+    }
+
+    struct EntrySnapshot: Equatable, Sendable {
+        let sig: String
+        let progressed: Bool
+        let windowKey: String
+        let axDigest: Int
+        let isHighRisk: Bool
+        let point: CGPoint?
+        let pointNorm: CGPoint?
+        let workAXSet: Set<String>
+        let hasNonTrivialAX: Bool
+        let contentTextDigest: Int?
+        let progressTier: ProgressTier
+        let isEditorLocalMutation: Bool
+        let isCanvasStrokeOrDrag: Bool
+        let hasWindowTitleEffect: Bool
+        let hasOutputEffect: Bool
+        let hasExplicitV2Signals: Bool
+        var textPayload: String? = nil
+    }
+
+    var entries: [EntrySnapshot] = []
+    var prepOscillationCount: Int = 0
+    var distinctPrepStreak: Int = 0
+    var visitedPrepClusters: [PrepCluster] = []
+    var lastPrepClusterPoint: CGPoint? = nil
+
+    var isEmpty: Bool {
+        entries.isEmpty && prepOscillationCount == 0 && distinctPrepStreak == 0 &&
+        visitedPrepClusters.isEmpty && lastPrepClusterPoint == nil
+    }
+}
+
+/// Detects 1-step through 4-step stuck repeating action loops during fast bursts while
 /// exempting legitimate productive repeats (e.g. Calculator digit clicks `"1" -> "11"`, steppers,
-/// or scrolling where `ActionFeedback` confirms real state progress).
+/// canvas strokes, or scrolling where `ActionFeedback` confirms real state progress).
 struct FastBurstCycleDetector: Sendable {
+    struct VisitedPrepCluster: Sendable {
+        let windowKey: String
+        let point: CGPoint
+        var visualSample: [UInt8]
+    }
+
     private struct Entry: Sendable {
         let sig: String
         let progressed: Bool
@@ -533,18 +653,39 @@ struct FastBurstCycleDetector: Sendable {
         let axDigest: Int
         var visualSample: [UInt8]?
         let isHighRisk: Bool
+        let point: CGPoint?
+        let pointNorm: CGPoint?
+        let workAXSet: Set<String>
+        let hasNonTrivialAX: Bool
+        let contentTextDigest: Int?
+        let progressTier: ProgressTier
+        let isEditorLocalMutation: Bool
+        let isCanvasStrokeOrDrag: Bool
+        let hasWindowTitleEffect: Bool
+        let hasOutputEffect: Bool
+        let hasExplicitV2Signals: Bool
+        let textPayload: String?
     }
 
     private var entries: [Entry] = []
-    private let maxHistory = 8
+    private let maxHistory = 10
     private var consecutiveProductiveSig: String?
     private var consecutiveProductiveWindowKey: String = ""
     private var consecutiveProductiveCount: Int = 0
+    private(set) var prepOscillationCount: Int = 0
+    private(set) var distinctPrepStreak: Int = 0
+    private(set) var didRevisitPrepClusterThisStep: Bool = false
+    private(set) var lastRevisitedPoint: CGPoint? = nil
+    private var lastPrepClusterPoint: CGPoint? = nil
+    private var lastObservedWindowIdentity: String? = nil
+    private var visitedPrepClusters: [VisitedPrepCluster] = []
+
     static let productivePeriod1Ceiling = 5
     static let productiveNonHighRiskCeiling = 12
 
     var retainedVisualSampleCount: Int {
         entries.reduce(0) { $0 + ($1.visualSample != nil ? 1 : 0) }
+            + visitedPrepClusters.reduce(0) { $0 + ($1.visualSample.isEmpty ? 0 : 1) }
     }
 
     mutating func reset() {
@@ -552,6 +693,150 @@ struct FastBurstCycleDetector: Sendable {
         consecutiveProductiveSig = nil
         consecutiveProductiveWindowKey = ""
         consecutiveProductiveCount = 0
+        prepOscillationCount = 0
+        distinctPrepStreak = 0
+        didRevisitPrepClusterThisStep = false
+        lastRevisitedPoint = nil
+        lastPrepClusterPoint = nil
+        lastObservedWindowIdentity = nil
+        visitedPrepClusters.removeAll()
+    }
+
+    /// Resets the repeating action ring after breaking a loop while preserving prep-streak
+    /// and visited control cluster memory until a genuine `.substantive` step occurs.
+    mutating func resetCycleRingKeepingPrepState() {
+        entries.removeAll()
+        consecutiveProductiveSig = nil
+        consecutiveProductiveWindowKey = ""
+        consecutiveProductiveCount = 0
+    }
+
+    func exportCarryover() -> CycleDetectorCarryover {
+        CycleDetectorCarryover(
+            entries: entries.map {
+                CycleDetectorCarryover.EntrySnapshot(
+                    sig: $0.sig,
+                    progressed: $0.progressed,
+                    windowKey: $0.windowKey,
+                    axDigest: $0.axDigest,
+                    isHighRisk: $0.isHighRisk,
+                    point: $0.point,
+                    pointNorm: $0.pointNorm,
+                    workAXSet: $0.workAXSet,
+                    hasNonTrivialAX: $0.hasNonTrivialAX,
+                    contentTextDigest: $0.contentTextDigest,
+                    progressTier: $0.progressTier,
+                    isEditorLocalMutation: $0.isEditorLocalMutation,
+                    isCanvasStrokeOrDrag: $0.isCanvasStrokeOrDrag,
+                    hasWindowTitleEffect: $0.hasWindowTitleEffect,
+                    hasOutputEffect: $0.hasOutputEffect,
+                    hasExplicitV2Signals: $0.hasExplicitV2Signals,
+                    textPayload: $0.textPayload
+                )
+            },
+            prepOscillationCount: prepOscillationCount,
+            distinctPrepStreak: distinctPrepStreak,
+            visitedPrepClusters: visitedPrepClusters.map {
+                CycleDetectorCarryover.PrepCluster(
+                    windowIdentity: $0.windowKey,
+                    point: $0.point,
+                    isGlobal: true
+                )
+            },
+            lastPrepClusterPoint: lastPrepClusterPoint
+        )
+    }
+
+    mutating func hydrate(from carryover: CycleDetectorCarryover) {
+        entries = carryover.entries.suffix(maxHistory).map {
+            Entry(
+                sig: $0.sig,
+                progressed: $0.progressed,
+                windowKey: $0.windowKey,
+                axDigest: $0.axDigest,
+                visualSample: nil,
+                isHighRisk: $0.isHighRisk,
+                point: $0.point,
+                pointNorm: $0.pointNorm,
+                workAXSet: $0.workAXSet,
+                hasNonTrivialAX: $0.hasNonTrivialAX,
+                contentTextDigest: $0.contentTextDigest,
+                progressTier: $0.progressTier,
+                isEditorLocalMutation: $0.isEditorLocalMutation,
+                isCanvasStrokeOrDrag: $0.isCanvasStrokeOrDrag,
+                hasWindowTitleEffect: $0.hasWindowTitleEffect,
+                hasOutputEffect: $0.hasOutputEffect,
+                hasExplicitV2Signals: $0.hasExplicitV2Signals,
+                textPayload: $0.textPayload
+            )
+        }
+        prepOscillationCount = carryover.prepOscillationCount
+        distinctPrepStreak = carryover.distinctPrepStreak
+        didRevisitPrepClusterThisStep = false
+        lastRevisitedPoint = nil
+        lastPrepClusterPoint = carryover.lastPrepClusterPoint
+        visitedPrepClusters = carryover.visitedPrepClusters.map {
+            VisitedPrepCluster(windowKey: $0.windowIdentity, point: $0.point, visualSample: [])
+        }
+        lastObservedWindowIdentity = entries.last.map { Self.windowIdentity(from: $0.windowKey) }
+            ?? visitedPrepClusters.last?.windowKey
+        consecutiveProductiveSig = nil
+        consecutiveProductiveWindowKey = ""
+        consecutiveProductiveCount = 0
+    }
+
+    /// Returns deduplicated non-empty normalized `.text` payloads from the recent cycle window
+    /// so `Session` can record dead-end search queries on `S026` blind search loops.
+    func recentTextPayloads(period: Int) -> [String] {
+        guard !entries.isEmpty else { return [] }
+        let span = min(entries.count, max(period * 2, 4))
+        let slice = entries[(entries.count - span)..<entries.count]
+        var seen = Set<String>()
+        var out: [String] = []
+        for entry in slice {
+            guard let payload = entry.textPayload?.trimmed, !payload.isEmpty else { continue }
+            let key = payload.lowercased()
+            if seen.insert(key).inserted {
+                out.append(payload)
+            }
+        }
+        return out
+    }
+
+    /// Returns unique clicked points from the detected repeating cycle so `Session` can lock
+    /// oscillating toolbar/control endpoints via `ProgressGuard.lockOscillatingCycle(points:in:)`.
+    func oscillatingPoints(period: Int, in bounds: CGRect? = nil) -> [CGPoint] {
+        guard period > 0, !entries.isEmpty else { return [] }
+        let span = min(entries.count, period * 2)
+        let slice = entries[(entries.count - span)..<entries.count]
+        var unique: [(point: CGPoint, isGlobal: Bool)] = []
+        for entry in slice {
+            let candidate: (CGPoint, Bool)? = {
+                if let pt = entry.point, pt.x.isFinite, pt.y.isFinite {
+                    return (pt, true)
+                }
+                if let norm = entry.pointNorm, norm.x.isFinite, norm.y.isFinite {
+                    if let bounds, bounds.width > 0, bounds.height > 0 {
+                        let mapped = CGPoint(
+                            x: bounds.minX + norm.x * bounds.width,
+                            y: bounds.minY + norm.y * bounds.height
+                        )
+                        return (mapped, true)
+                    }
+                    return (norm, false)
+                }
+                return nil
+            }()
+            guard let (pt, isGlobal) = candidate else { continue }
+            let threshold: CGFloat = isGlobal ? 15.0 : 0.015
+            let exists = unique.contains {
+                $0.isGlobal == isGlobal && hypot($0.point.x - pt.x, $0.point.y - pt.y) < threshold
+            }
+            if !exists {
+                unique.append((pt, isGlobal))
+            }
+        }
+        return unique.map(\.point)
     }
 
     /// Computes a timer-filtered structural digest of an `AXContext` so 1-Hz clocks/playback timers
@@ -574,7 +859,34 @@ struct FastBurstCycleDetector: Sendable {
         return "\(frame.pid)|\(frame.windowID)|\(frame.ax.windowTitle)|\(frame.ax.focusedRole)|\(fx)"
     }
 
-    /// Records a dispatched action signature and returns the detected repeating cycle length (`1`, `2`, or `3`), or `0`.
+    private static func windowIdentity(from windowKey: String) -> String {
+        let parts = windowKey.split(separator: "|", omittingEmptySubsequences: false)
+        if parts.count >= 3 {
+            return "\(parts[0])|\(parts[1])|\(parts[2])"
+        }
+        return windowKey
+    }
+
+    private static func isEditorLocalAction(
+        _ action: Action,
+        evidence: ActionFeedback.Evidence?
+    ) -> Bool {
+        if action.kind == .stroke || action.kind == .drag { return false }
+        if let ev = evidence, [.window, .title, .output].contains(ev) { return false }
+        if action.kind == .text { return true }
+        if action.kind == .key {
+            if evidence == .editor { return true }
+            let norm = (action.keys ?? []).map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }.sorted()
+            if norm == ["BACKSPACE"] || norm == ["DELETE"] || norm == ["FORWARD_DELETE"] ||
+               norm == ["A", "CMD"] || norm == ["CMD", "X"] || norm == ["BACKSPACE", "CMD"] ||
+               norm == ["RETURN"] || norm == ["ENTER"] {
+                return evidence == nil || evidence == .editor || evidence == .screen || evidence == .target
+            }
+        }
+        return false
+    }
+
+    /// Records a dispatched action signature and returns the detected repeating cycle length (`1...4`), or `0`.
     /// Default `progressed = false` preserves strict 2-repeat detection when callers omit feedback context.
     mutating func record(
         _ action: Action,
@@ -582,21 +894,127 @@ struct FastBurstCycleDetector: Sendable {
         windowKey: String = "",
         axDigest: Int = 0,
         visualSample: [UInt8]? = nil,
-        isHighRisk: Bool = false
+        isHighRisk: Bool = false,
+        progressTier: ProgressTier? = nil,
+        workAXSet: Set<String> = [],
+        hasNonTrivialAX: Bool = false,
+        contentTextDigest: Int? = nil,
+        point: CGPoint? = nil,
+        pointNorm: CGPoint? = nil,
+        evidence: ActionFeedback.Evidence? = nil
     ) -> Int {
+        didRevisitPrepClusterThisStep = false
+        lastRevisitedPoint = nil
         guard action.effect else { return 0 }
         let sig = Self.signature(of: action)
-        // Carbon Security Invariant: scrub retained visual samples whenever windowKey changes,
-        // and never retain empty/nil samples.
-        if let prevKey = entries.last?.windowKey, prevKey != windowKey {
+        let currentWindowID = Self.windowIdentity(from: windowKey)
+        // Carbon Security Invariant: scrub retained visual samples whenever the window or title changes
+        // (preserving samples across same-window focus moves between toolbar controls).
+        let prevWindowID = entries.last.map { Self.windowIdentity(from: $0.windowKey) } ?? lastObservedWindowIdentity
+        if let prevWindowID, prevWindowID != currentWindowID {
             for i in entries.indices {
                 entries[i].visualSample = nil
             }
+            for i in visitedPrepClusters.indices {
+                visitedPrepClusters[i].visualSample.removeAll(keepingCapacity: false)
+            }
+            lastPrepClusterPoint = nil
         }
+        lastObservedWindowIdentity = currentWindowID
         let retainedSample: [UInt8]? = {
             guard let sample = visualSample, !sample.isEmpty else { return nil }
             return sample
         }()
+        let resolvedTier: ProgressTier = progressTier ?? (progressed ? .substantive : .dispatchedOnly)
+        let effectiveNonTrivialAX = hasNonTrivialAX || workAXSet.count >= 3
+        let resolvedPointNorm: CGPoint? = pointNorm ?? action.point.map {
+            CGPoint(x: Double($0.x) / 1000.0, y: Double($0.y) / 1000.0)
+        }
+        let isEditorLocal = Self.isEditorLocalAction(action, evidence: evidence)
+        let isCanvasStrokeOrDrag = (action.kind == .stroke || action.kind == .drag) && resolvedTier == .substantive
+        let hasWindowTitleEffect = evidence.map { $0 == .window || $0 == .title } ?? false
+        let hasOutputEffect = (evidence == .output)
+        let hasExplicitV2Signals = progressTier != nil || !workAXSet.isEmpty || effectiveNonTrivialAX ||
+            contentTextDigest != nil || evidence != nil
+        let normalizedTextPayload: String? = {
+            guard action.kind == .text, let raw = action.text else { return nil }
+            let clean = String(raw.redacted.singleLine.trimmed.prefix(64))
+            return clean.isEmpty ? nil : clean
+        }()
+
+        // Dual Prep-Streak Tracking (resets ONLY on genuine `.substantive` progress).
+        if resolvedTier == .substantive {
+            prepOscillationCount = 0
+            distinctPrepStreak = 0
+            visitedPrepClusters.removeAll()
+            lastPrepClusterPoint = nil
+        } else if action.kind == .click || action.kind == .clickElement {
+            distinctPrepStreak += 1
+            if resolvedTier == .controlOnly, let pt = point, pt.x.isFinite, pt.y.isFinite {
+                let isSameClusterConsecutively = lastPrepClusterPoint.map {
+                    hypot(pt.x - $0.x, pt.y - $0.y) <= 24.0
+                } ?? false
+                let matchedIdx = visitedPrepClusters.firstIndex { existing in
+                    existing.windowKey == currentWindowID &&
+                    hypot(existing.point.x - pt.x, existing.point.y - pt.y) <= 24.0
+                }
+                if isSameClusterConsecutively {
+                    // Period-1 same-cluster repeat belongs exclusively to `productiveNonHighRiskCeiling = 12`:
+                    // NEVER increment `prepOscillationCount` here.
+                    if let idx = matchedIdx, let sample = retainedSample {
+                        visitedPrepClusters[idx].visualSample = sample
+                    } else if matchedIdx == nil {
+                        visitedPrepClusters.append(VisitedPrepCluster(
+                            windowKey: currentWindowID,
+                            point: pt,
+                            visualSample: retainedSample ?? []
+                        ))
+                        if visitedPrepClusters.count > 24 {
+                            visitedPrepClusters.removeFirst(visitedPrepClusters.count - 24)
+                        }
+                    }
+                } else if let idx = matchedIdx {
+                    // Returned to previously visited cluster A after visiting a distinct cluster B.
+                    let priorSample = visitedPrepClusters[idx].visualSample
+                    let visualDidNotAdvance: Bool = {
+                        guard let sample = retainedSample, !sample.isEmpty,
+                              !priorSample.isEmpty, sample.count == priorSample.count else {
+                            return false
+                        }
+                        if Core.change(sample, priorSample) < 0.015 {
+                            return true
+                        }
+                        if let norm = resolvedPointNorm, norm.x.isFinite, norm.y.isFinite,
+                           PopoverSpatialMask.isCompactPopoverChange(
+                               before: priorSample,
+                               after: sample,
+                               anchorPointsNorm: [norm]
+                           ) {
+                            return true
+                        }
+                        return false
+                    }()
+                    if visualDidNotAdvance {
+                        prepOscillationCount += 1
+                        didRevisitPrepClusterThisStep = true
+                        lastRevisitedPoint = pt
+                    } else if let sample = retainedSample {
+                        visitedPrepClusters[idx].visualSample = sample
+                    }
+                } else {
+                    visitedPrepClusters.append(VisitedPrepCluster(
+                        windowKey: currentWindowID,
+                        point: pt,
+                        visualSample: retainedSample ?? []
+                    ))
+                    if visitedPrepClusters.count > 24 {
+                        visitedPrepClusters.removeFirst(visitedPrepClusters.count - 24)
+                    }
+                }
+                lastPrepClusterPoint = pt
+            }
+        }
+
         if sig == consecutiveProductiveSig && progressed && !isHighRisk && windowKey == consecutiveProductiveWindowKey {
             consecutiveProductiveCount += 1
         } else if progressed && !isHighRisk {
@@ -614,7 +1032,19 @@ struct FastBurstCycleDetector: Sendable {
             windowKey: windowKey,
             axDigest: axDigest,
             visualSample: retainedSample,
-            isHighRisk: isHighRisk
+            isHighRisk: isHighRisk,
+            point: point,
+            pointNorm: resolvedPointNorm,
+            workAXSet: workAXSet,
+            hasNonTrivialAX: effectiveNonTrivialAX,
+            contentTextDigest: contentTextDigest,
+            progressTier: resolvedTier,
+            isEditorLocalMutation: isEditorLocal,
+            isCanvasStrokeOrDrag: isCanvasStrokeOrDrag,
+            hasWindowTitleEffect: hasWindowTitleEffect,
+            hasOutputEffect: hasOutputEffect,
+            hasExplicitV2Signals: hasExplicitV2Signals,
+            textPayload: normalizedTextPayload
         ))
         if entries.count > maxHistory {
             entries.removeFirst(entries.count - maxHistory)
@@ -626,7 +1056,7 @@ struct FastBurstCycleDetector: Sendable {
         let n = entries.count
         guard n >= 2 else { return 0 }
 
-        // Period 1: repeated identical action.
+        // Period 1: repeated identical action (strictly untouched ceilings: 5 high-risk, 12 non-high-risk).
         if entries[n - 1].sig == entries[n - 2].sig {
             // Rule 1A: 2 consecutive non-progressing repeats -> immediate cycle.
             if !entries[n - 1].progressed && !entries[n - 2].progressed {
@@ -654,7 +1084,7 @@ struct FastBurstCycleDetector: Sendable {
                 }
             }
             // Rule 1C: runaway ceiling — 5 for high-risk or any run containing !progressed;
-            // 12 for strictly non-high-risk monotonically progressing runs (tracked independently of maxHistory = 8).
+            // 12 for strictly non-high-risk monotonically progressing runs (tracked independently of maxHistory).
             var sameRun = 1
             var anyUnprogressedOrHighRisk = !entries[n - 1].progressed || entries[n - 1].isHighRisk
             for idx in stride(from: n - 2, through: 0, by: -1) {
@@ -681,19 +1111,103 @@ struct FastBurstCycleDetector: Sendable {
             }
         }
 
-        // Period 2..3: alternating oscillations (e.g. open->close->open->close or click->TAB->click->TAB).
-        for period in 2...3 {
+        // Period 2...4: alternating / multi-step oscillations (e.g. A<->B toolbar loops, S026 blind search loops).
+        for period in 2...4 {
             guard n >= period * 2 else { continue }
-            let recent = entries[(n - period)..<n].map(\.sig)
-            let prior = entries[(n - period * 2)..<(n - period)].map(\.sig)
+            let recentSlice = entries[(n - period)..<n]
+            let priorSlice = entries[(n - period * 2)..<(n - period)]
+            let recent = recentSlice.map(\.sig)
+            let prior = priorSlice.map(\.sig)
             guard recent == prior, Set(recent).count > 1 else { continue }
-            // Exempt only when BOTH recent & prior period ends progressed AND real AX state advanced (no reversion).
-            let hasStateContext = !entries[n - 1].windowKey.isEmpty && !entries[n - 1 - period].windowKey.isEmpty
-            let reverted = hasStateContext &&
-                entries[n - 1].windowKey == entries[n - 1 - period].windowKey &&
-                entries[n - 1].axDigest == entries[n - 1 - period].axDigest
-            if !entries[n - 1].progressed || !entries[n - 1 - period].progressed || reverted || !hasStateContext {
+
+            let eCur = entries[n - 1]
+            let ePrev = entries[n - 1 - period]
+
+            // Exemption: canvas stroke/drag in cycle is genuine substantive output, never falsely flagged.
+            if recentSlice.contains(where: \.isCanvasStrokeOrDrag) {
+                continue
+            }
+
+            // Check whether any non-editor substantive workspace effect occurred in this cycle.
+            let hasNonEditorSubstantive = recentSlice.contains {
+                $0.progressTier == .substantive && !$0.isEditorLocalMutation
+            }
+
+            let bothHaveValidOCR = eCur.contentTextDigest != nil && ePrev.contentTextDigest != nil
+            let ocrEqual = bothHaveValidOCR && eCur.contentTextDigest == ePrev.contentTextDigest
+
+            // If window/title genuinely advanced without reverting back to the same window identity, exempt.
+            let sameWindowIdentity = !eCur.windowKey.isEmpty &&
+                Self.windowIdentity(from: eCur.windowKey) == Self.windowIdentity(from: ePrev.windowKey)
+            if recentSlice.contains(where: \.hasWindowTitleEffect) && !sameWindowIdentity {
+                continue
+            }
+
+            // If monotonic `.output` progressed (e.g. Calculator "23" -> "2323"), exempt unless readout reverted.
+            if recentSlice.contains(where: \.hasOutputEffect) {
+                let outputAdvancedByAX = !eCur.windowKey.isEmpty && eCur.axDigest != 0 && ePrev.axDigest != 0 && eCur.axDigest != ePrev.axDigest
+                let outputAdvancedByWorkAX = eCur.hasNonTrivialAX && ePrev.hasNonTrivialAX &&
+                    ActionFeedback.jaccard(eCur.workAXSet, ePrev.workAXSet) < 0.85
+                let outputAdvancedByOCR = bothHaveValidOCR && !ocrEqual
+                if outputAdvancedByAX || outputAdvancedByWorkAX || outputAdvancedByOCR {
+                    continue
+                }
+            }
+
+            // Condition 1: Full-frame same-phase visual reversion (`Core.change < 0.015`, and equal OCR if both valid).
+            let fullFrameReverted: Bool = {
+                guard let sCur = eCur.visualSample, let sPrev = ePrev.visualSample,
+                      !sCur.isEmpty, sCur.count == sPrev.count else {
+                    return false
+                }
+                guard Core.change(sCur, sPrev) < 0.015 else { return false }
+                return !bothHaveValidOCR || ocrEqual
+            }()
+            if fullFrameReverted {
                 return period
+            }
+
+            // Condition 2: Asymmetric compact popover reversion (when 0 non-editor substantive effects in cycle).
+            if !hasNonEditorSubstantive,
+               let sCur = eCur.visualSample, let sPrev = ePrev.visualSample,
+               sCur.count == Picture.sampleWidth * Picture.sampleHeight,
+               sPrev.count == sCur.count {
+                let cyclePointsNorm = entries[(n - period * 2)..<n].compactMap(\.pointNorm)
+                if !cyclePointsNorm.isEmpty,
+                   PopoverSpatialMask.isCompactPopoverChange(
+                       before: sPrev,
+                       after: sCur,
+                       anchorPointsNorm: cyclePointsNorm
+                   ) {
+                    return period
+                }
+            }
+
+            // Condition 3: Non-trivial workspace invariance (endpoints not substantive, or editor-local).
+            let endpointsEligibleForInvariance =
+                (eCur.progressTier != .substantive || eCur.isEditorLocalMutation) &&
+                (ePrev.progressTier != .substantive || ePrev.isEditorLocalMutation)
+            if endpointsEligibleForInvariance && !hasNonEditorSubstantive {
+                let axInvariant = eCur.hasNonTrivialAX && ePrev.hasNonTrivialAX &&
+                    ActionFeedback.jaccard(eCur.workAXSet, ePrev.workAXSet) >= 0.85
+                if axInvariant || ocrEqual {
+                    return period
+                }
+            }
+
+            // Backward-compatible state-reversion / no-progress check for callers supplying windowKey+axDigest only.
+            let hasStateContext = !eCur.windowKey.isEmpty && !ePrev.windowKey.isEmpty
+            let axDigestReverted = hasStateContext &&
+                eCur.windowKey == ePrev.windowKey &&
+                eCur.axDigest == ePrev.axDigest
+            if !eCur.progressed || !ePrev.progressed {
+                return period
+            }
+            if (!eCur.hasExplicitV2Signals && !ePrev.hasExplicitV2Signals) ||
+               (eCur.visualSample == nil && !eCur.hasNonTrivialAX && !bothHaveValidOCR) {
+                if axDigestReverted || !hasStateContext {
+                    return period
+                }
             }
         }
         return 0
@@ -715,9 +1229,18 @@ struct FastBurstCycleDetector: Sendable {
         case .clickElement:
             return "click_element#\(action.id ?? -1)"
         case .key:
-            return "key:\((action.keys ?? []).map { $0.uppercased() }.joined(separator: "+"))"
+            let sortedKeys = (action.keys ?? [])
+                .map { $0.trimmed.uppercased() }
+                .filter { !$0.isEmpty }
+                .sorted()
+            return "key:\(sortedKeys.joined(separator: "+"))"
         case .text:
-            return "text:\((action.text ?? "").trimmed.prefix(24))"
+            let normalized = (action.text ?? "")
+                .trimmed
+                .lowercased()
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+            return "text:\(normalized.prefix(40))"
         case .activate:
             return "activate:\((action.app ?? "").trimmed.lowercased())"
         case .close:

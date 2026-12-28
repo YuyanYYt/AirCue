@@ -89,7 +89,8 @@ import Foundation
         try testWave6BExtendedConditionalsPoliteStopsNegationAndSecurity()
         try testProgressGuardCooldownTransientAndHighRiskExclusions()
         try await testShortWaitAnchorAndLocalROIReadyWake()
-        print("PASS LiveWave6BTests (399 non-Live ASR early split, dangling condition hold & merge, pure exclamation filter, soft-pause escalation, 0ms semantic mouse release & negative/trailing-stop/poison guards, conditional wait 15-poll/60s budget & dynamic elapsed, 2nd-click toggle warning, cooldown-transient exemption, short-wait anchor & local ROI ready-wake, pre-click disabled settle, & terminal taint/goal security)")
+        try testContinuousMotionWaitSpinPreventionAndCooldownCap()
+        print("PASS LiveWave6BTests (399 non-Live ASR early split, dangling condition hold & merge, pure exclamation filter, soft-pause escalation, 0ms semantic mouse release & negative/trailing-stop/poison guards, conditional wait 15-poll/60s budget & dynamic elapsed, 2nd-click toggle warning, cooldown-transient exemption & per-spot cap across wait, short-wait anchor & local ROI ready-wake, continuous-motion wait spin prevention, pre-click disabled settle, & terminal taint/goal security)")
     }
 
     // MARK: - 1. Non-Live ASR Early Clause Splitting (399 + Safety Guards)
@@ -1000,5 +1001,178 @@ import Foundation
         } else {
             throw DiveError("expected .timedOut, got \(outTimedOut)")
         }
+    }
+
+    // MARK: - 11. Continuous-Motion .wait Spin Prevention & Per-Spot Cooldown Cap Across .wait
+
+    private static func testContinuousMotionWaitSpinPreventionAndCooldownCap() throws {
+        // 1. Session.evaluateShortWait: unanchored global motion NEVER triggers 0ms wake and enforces min(budgetMs, 180) floor
+        let staticSample = [UInt8](repeating: 80, count: Picture.sampleWidth * Picture.sampleHeight)
+        var ambientMovedSample = staticSample
+        // Mutate 12% of screen (> 0.03 and > 0.08) to simulate continuous ambient motion
+        for i in 0..<(ambientMovedSample.count / 8) {
+            ambientMovedSample[i] = 210
+        }
+        let unanchoredWait = Session.evaluateShortWait(
+            beforeSample: staticSample,
+            probeSample: ambientMovedSample,
+            targetNormPt: nil,
+            budgetMs: 350,
+            elapsedSinceShotMs: 310,
+            ambientMotionActive: false,
+            isConditionalWait: false
+        )
+        try check(!unanchoredWait.changedDuringRTT && unanchoredWait.ambientMotionDetected && unanchoredWait.remainingMs == 180,
+                  "unanchored global motion never triggers 0ms early wake and enforces 180ms floor (got \(unanchoredWait))")
+
+        let expiredRTTAmbient = Session.evaluateShortWait(
+            beforeSample: staticSample,
+            probeSample: nil,
+            targetNormPt: nil,
+            budgetMs: 350,
+            elapsedSinceShotMs: 900,
+            ambientMotionActive: true,
+            isConditionalWait: false
+        )
+        try check(!expiredRTTAmbient.changedDuringRTT && expiredRTTAmbient.remainingMs == 180,
+                  "ambientMotionActive enforces 180ms floor even when elapsedSinceShotMs >= budgetMs (got \(expiredRTTAmbient))")
+
+        let smallBudgetAmbient = Session.evaluateShortWait(
+            beforeSample: staticSample,
+            probeSample: nil,
+            targetNormPt: nil,
+            budgetMs: 120,
+            elapsedSinceShotMs: 500,
+            ambientMotionActive: true,
+            isConditionalWait: false
+        )
+        try check(smallBudgetAmbient.remainingMs == 120,
+                  "ambient floor caps at min(budgetMs, 180) = 120ms (got \(smallBudgetAmbient.remainingMs))")
+
+        // Localized dimmed->lit button WITH quiet outer screen (<0.08) wakes at 0ms
+        let btnCenterNorm = CGPoint(x: 0.78, y: 0.22)
+        let btnRect = CGRect(x: 242, y: 39, width: 16, height: 10)
+        let dimmedCG = try makeImageWithLocalizedButton(buttonRect: btnRect, buttonLuma: 95)
+        let litCG = try makeImageWithLocalizedButton(buttonRect: btnRect, buttonLuma: 205)
+        let beforeBtnSample = try Picture.luma(dimmedCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
+        let afterBtnSample = try Picture.luma(litCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
+        let anchoredQuietWake = Session.evaluateShortWait(
+            beforeSample: beforeBtnSample,
+            probeSample: afterBtnSample,
+            targetNormPt: btnCenterNorm,
+            budgetMs: 600,
+            elapsedSinceShotMs: 120,
+            ambientMotionActive: false,
+            isConditionalWait: false
+        )
+        try check(anchoredQuietWake.changedDuringRTT && anchoredQuietWake.remainingMs == 0,
+                  "anchored local ROI change on quiet outer display triggers 0ms ready-wake (got \(anchoredQuietWake))")
+
+        // Anchored local ROI change WHILE outer display is in heavy ambient motion (>= 0.08) MUST NOT wake at 0ms
+        var heavyOuterPlusBtnSample = afterBtnSample
+        for i in 0..<(heavyOuterPlusBtnSample.count / 5) {
+            heavyOuterPlusBtnSample[i] = 220
+        }
+        let anchoredHeavyOuter = Session.evaluateShortWait(
+            beforeSample: beforeBtnSample,
+            probeSample: heavyOuterPlusBtnSample,
+            targetNormPt: btnCenterNorm,
+            budgetMs: 600,
+            elapsedSinceShotMs: 500,
+            ambientMotionActive: false,
+            isConditionalWait: false
+        )
+        try check(!anchoredHeavyOuter.changedDuringRTT && anchoredHeavyOuter.ambientMotionDetected && anchoredHeavyOuter.remainingMs == 180,
+                  "heavy outer ambient motion (>=0.08) blocks false local ready-wake and enforces 180ms floor (got \(anchoredHeavyOuter))")
+
+        // 2. ActionFeedback.classifyProgressTier: .wait + .screen -> .dispatchedOnly, while .stroke/.drag/.text/non-nav .key stay .substantive
+        let obsA = try makeObs(bundle: "com.apple.Safari", name: "Safari", windowTitle: "动画页", luma: 220)
+        let obsB = try makeObs(bundle: "com.apple.Safari", name: "Safari", windowTitle: "动画页", luma: 120)
+        let waitAction = Action(kind: .wait, ms: 350)
+        let waitFB = ActionFeedback.compare(before: obsA, after: obsB, action: waitAction)
+        try check(waitFB.evidence == .screen && waitFB.progressTier == .dispatchedOnly,
+                  ".wait + .screen classifies as .dispatchedOnly (got ev=\(waitFB.evidence), tier=\(waitFB.progressTier))")
+
+        let strokeAction = Action(kind: .stroke, points: [UnitPoint(200, 200), UnitPoint(400, 400)])
+        let strokeFB = ActionFeedback.compare(before: obsA, after: obsB, action: strokeAction)
+        try check(strokeFB.progressTier == .substantive,
+                  ".stroke with visual change stays .substantive (got ev=\(strokeFB.evidence), tier=\(strokeFB.progressTier))")
+
+        let dragAction = Action(kind: .drag, from: UnitPoint(200, 200), to: UnitPoint(400, 400))
+        let dragFB = ActionFeedback.compare(before: obsA, after: obsB, action: dragAction)
+        try check(dragFB.progressTier == .substantive,
+                  ".drag with visual change stays .substantive (got ev=\(dragFB.evidence), tier=\(dragFB.progressTier))")
+
+        let textAction = Action(kind: .text, text: "hello")
+        let textFB = ActionFeedback.compare(before: obsA, after: obsB, action: textAction)
+        try check(textFB.progressTier == .substantive,
+                  ".text with screen change stays .substantive (got ev=\(textFB.evidence), tier=\(textFB.progressTier))")
+
+        let nonNavKeyAction = Action(kind: .key, keys: ["A"])
+        let nonNavKeyFB = ActionFeedback.compare(before: obsA, after: obsB, action: nonNavKeyAction)
+        try check(nonNavKeyFB.evidence == .screen && nonNavKeyFB.progressTier == .substantive,
+                  "non-nav .key + .screen stays .substantive (got ev=\(nonNavKeyFB.evidence), tier=\(nonNavKeyFB.progressTier))")
+
+        let navKeyAction = Action(kind: .key, keys: ["TAB"])
+        let navKeyFB = ActionFeedback.compare(before: obsA, after: obsB, action: navKeyAction)
+        try check(navKeyFB.evidence == .screen && navKeyFB.progressTier == .controlOnly,
+                  "nav-only .key (TAB) + .screen classifies as .controlOnly (got ev=\(navKeyFB.evidence), tier=\(navKeyFB.progressTier))")
+
+        // 3. ProgressGuard: passive .screen .wait NEVER resets `same` or `ineffective`
+        var spinGuard = ProgressGuard()
+        let t0 = ContinuousClock.now
+        let noopClick = Action(kind: .click, x: 500, y: 500, count: 1, button: "left")
+        let unchangedClickFB = ActionFeedback.compare(before: obsA, after: obsA, action: noopClick)
+        try spinGuard.before(noopClick, in: obsA, now: t0)
+        _ = try spinGuard.accept(unchangedClickFB, before: obsA, action: noopClick, axTargetDisabled: false, progressTier: unchangedClickFB.progressTier, now: t0)
+        try check(spinGuard.ineffective == 1, "baseline ineffective == 1 before passive wait")
+        for i in 1...3 {
+            let ti = t0 + .milliseconds(300 * i)
+            try spinGuard.before(waitAction, in: obsA, now: ti)
+            _ = try spinGuard.accept(waitFB, before: obsA, action: waitAction, progressTier: waitFB.progressTier, now: ti)
+            try check(spinGuard.ineffective == 1,
+                      "passive .screen .wait #\(i) must NOT reset ineffective (got \(spinGuard.ineffective))")
+        }
+        var blockedFourthWait = false
+        do {
+            try spinGuard.before(waitAction, in: obsA, now: t0 + .milliseconds(1200))
+        } catch {
+            blockedFourthWait = true
+        }
+        try check(blockedFourthWait, "4th consecutive passive-motion .wait is stopped by ProgressGuard.same repeatLimit")
+
+        // 4. Per-spot cooldown exemption is capped at 1 EVEN across an intervening .wait
+        var capGuard = ProgressGuard()
+        let disabledClick = Action(kind: .click, x: 600, y: 400, count: 1, button: "left")
+        let disabledPt = try disabledClick.target(in: obsA)!
+        let disabledUnchanged = ActionFeedback.compare(before: obsA, after: obsA, action: disabledClick)
+
+        try capGuard.before(disabledClick, in: obsA, now: t0)
+        _ = try capGuard.accept(
+            disabledUnchanged, before: obsA, action: disabledClick,
+            riskLevel: .low, targetRole: "AXButton", targetLabel: "刷新",
+            axTargetDisabled: true, progressTier: disabledUnchanged.progressTier, now: t0
+        )
+        try check(capGuard.lastStepExemptedCooldown && capGuard.lastClickWasCooldownTransient &&
+                  capGuard.hasExemptedCooldownSpot(at: disabledPt, in: obsA) && capGuard.ineffective == 0,
+                  "1st disabled click receives 1-shot cooldown exemption")
+
+        // Intervening .wait clears `lastStepExemptedCooldown` (no duplicate hint) while preserving `lastClickWasCooldownTransient` & spot cap
+        try capGuard.before(waitAction, in: obsA, now: t0 + .milliseconds(300))
+        _ = try capGuard.accept(waitFB, before: obsA, action: waitAction, progressTier: waitFB.progressTier, now: t0 + .milliseconds(300))
+        try check(!capGuard.lastStepExemptedCooldown && capGuard.lastClickWasCooldownTransient &&
+                  capGuard.hasExemptedCooldownSpot(at: disabledPt, in: obsA),
+                  "intervening .wait clears lastStepExemptedCooldown while preserving per-spot cooldown cap")
+
+        // 2nd disabled click at the same spot MUST NOT receive another cooldown exemption
+        try capGuard.before(disabledClick, in: obsA, now: t0 + .milliseconds(600))
+        _ = try capGuard.accept(
+            disabledUnchanged, before: obsA, action: disabledClick,
+            riskLevel: .low, targetRole: "AXButton", targetLabel: "刷新",
+            axTargetDisabled: true, progressTier: disabledUnchanged.progressTier, now: t0 + .milliseconds(600)
+        )
+        try check(!capGuard.lastStepExemptedCooldown && !capGuard.lastClickWasCooldownTransient &&
+                  capGuard.ineffective == 1 && capGuard.uselessRepeat(disabledClick, in: obsA),
+                  "2nd disabled click at same spot after .wait gets zero exemption, increments ineffective, and marks spot stagnant")
     }
 }

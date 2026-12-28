@@ -230,7 +230,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var priorApp: NSRunningApplication?
     private let annotationOverlay = AnnotationOverlayController()
     private let capsuleVisibility = CapsuleVisibilityController.shared
-    private var screenSharingMonitor: ScreenSharingMonitor?
     private var deferredHUDVisible = false
     private var screenObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
@@ -243,12 +242,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var phaseCancellable: AnyCancellable?
     private var clampedPointerQuartz: CGPoint?
 
-    /// Keep the top conversational capsule visible on the user's physical display during
-    /// WebRTC streaming and screen capture (`panel.sharingType = .none` + `SCContentFilter`
-    /// already exclude it from captured frames); only hide locally during OS-wide screen sharing.
-    private var shouldHideCapsuleLocally: Bool {
-        capsuleVisibility.hideReasons.contains(.osScreenSharing)
-    }
+    /// External screen recording and screen sharing always see AirCue's UI (`sharingType = .readOnly`),
+    /// while AirCue's own AI capture excludes the entire AirCue process via `SCContentFilter(excludingApplications: ownApps)`.
+    private var shouldHideCapsuleLocally: Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
@@ -298,11 +294,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         launcher.onCancel = { [weak self] in self?.cancelLauncher() }
 
         capsuleVisibility.onVisibilityChanged = { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.shouldHideCapsuleLocally || self.deferredHUDVisible else { return }
             self.applyCapsuleVisibility(hidden: self.shouldHideCapsuleLocally)
         }
-        screenSharingMonitor = ScreenSharingMonitor(visibility: capsuleVisibility)
-        screenSharingMonitor?.start()
 
         state.onMain = { [weak self] in self?.openMain() }
         state.onHideMain = { [weak self] in
@@ -386,20 +380,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
         state.onCapsuleVisibilityHint = { reason, active in
             CapsuleVisibilityController.shared.setReason(reason, active: active)
-        }
-        state.onOwnWindowIDs = { [weak self] in
-            guard let self else { return [] }
-            let overlayNumbers = Set(NSApp.windows.filter { w in
-                w.sharingType == .none && w.ignoresMouseEvents && w !== self.pointer
-            }.map(\.windowNumber))
-            let keepOverlay = self.state.prefs.guideMode
-            return Set(NSApp.windows.compactMap { w -> CGWindowID? in
-                let num = w.windowNumber
-                // macOS 26/27 AppKit synthetic windows can report windowNumber == 0x1_0000_0000 (> UInt32.max).
-                guard let wid = CGWindowID(exactly: num), wid > 0 else { return nil }
-                if keepOverlay && overlayNumbers.contains(num) { return nil }
-                return wid
-            })
         }
         state.toggleComposer = { [weak self] in self?.toggle() }
 
@@ -527,8 +507,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
     private func panel() -> Panel {
         let p = Panel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
-        // Exclude HUD capsule, launcher, review panel, and pointer from all screen capture and video transmission.
-        p.sharingType = .none
+        // Visible to external screen recording / sharing; AI's own capture excludes AirCue via SCContentFilter(excludingApplications: ownApps).
+        p.sharingType = .readOnly
         p.backgroundColor = .clear
         p.isOpaque = false
         p.level = .floating
@@ -581,7 +561,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
-        popover.contentViewController?.view.window?.sharingType = .none
+        popover.contentViewController?.view.window?.sharingType = .readOnly
         popover.contentViewController?.view.window?.makeKey()
     }
 
@@ -612,6 +592,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     func windowDidResignKey(_ notification: Notification) {
         guard (notification.object as? NSWindow) === launcher, launcher.isVisible else { return }
         closeLauncher(restoreFocus: false)
+        if state.listening || state.busy {
+            displayStatus()
+        }
     }
 
     @objc func toggle() {
@@ -674,6 +657,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 launcher.orderOut(nil)
             }
         } else {
+            guard !launcher.isVisible else { return }
             hud.alphaValue = 1
             launcher.alphaValue = 1
             if deferredHUDVisible || state.busy || state.listening {
@@ -711,6 +695,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private func displayStatus() {
+        guard !launcher.isVisible else { return }
         dismiss?.cancel()
         syncReviewPanel()
 
@@ -879,7 +864,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         pendingCancellable?.cancel()
         residentCancellable?.cancel()
         phaseCancellable?.cancel()
-        screenSharingMonitor?.stop()
         annotationOverlay.clear()
         displayCursor?.stopAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
@@ -1005,7 +989,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
         defer {
             capsuleVisibility.reset()
-            screenSharingMonitor?.start()
             state.pending = nil
             state.listening = false
             state.clearAnnotations()
@@ -1047,48 +1030,35 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             try checkTest(!launcher.isVisible, "Launcher did not close")
             logTest("[1/4] Apple-Native Frosted MenuPopoverView (400x504) & QuickMenu OK")
 
-            // 2. CapsuleVisibilityController Local Screen-Sharing Auto-Hide & WebRTC User-Visible Capsule
-            screenSharingMonitor?.stop()
+            // 2. External Screen-Recording Visibility (.readOnly panels) & Launcher/HUD Non-Overlap
             capsuleVisibility.reset()
             displayStatus()
             try? await Task.sleep(for: .milliseconds(100))
-            try checkTest(hud.isVisible, "HUD did not open before hide test")
-
-            // During WebRTC video transmission, capsule remains visible on user's monitor (excluded from capture via sharingType = .none)
+            try checkTest(hud.isVisible && hud.sharingType == .readOnly && pointer.sharingType == .readOnly && launcher.sharingType == .readOnly,
+                          "HUD, pointer, and launcher should remain .readOnly for external screen recording/sharing")
             capsuleVisibility.setReason(.webrtcVideoTransmission, active: true)
             try? await Task.sleep(for: .milliseconds(60))
-            try checkTest(hud.isVisible && hud.sharingType == .none, "HUD should stay visible locally during WebRTC while sharingType == .none")
+            try checkTest(hud.isVisible && hud.sharingType == .readOnly && hud.alphaValue == 1,
+                          "HUD stays visible (.readOnly) locally during WebRTC")
             capsuleVisibility.setReason(.webrtcVideoTransmission, active: false)
 
             capsuleVisibility.setReason(.osScreenSharing, active: true)
-            try? await Task.sleep(for: .milliseconds(80))
-            try checkTest(!hud.isVisible && hud.alphaValue == 0, "HUD stayed visible during osScreenSharing")
-            toggle()
-            try checkTest(!launcher.isVisible, "Launcher opened while capsule hidden")
-
-            // ReviewPanel must remain visible even while top capsule is hidden
-            state.pending = ReviewCard(
-                title: "自检确认",
-                detail: "验证独立审批面板隔离",
-                reason: "高风险确认不被顶栏隐藏阻塞",
-                app: "AirCue",
-                action: try Core.parse(#"{"kind":"done","summary":"ok"}"#),
-                point: nil,
-                picture: nil,
-                localOnly: true,
-                risk: .high
-            )
-            try? await Task.sleep(for: .milliseconds(100))
-            try checkTest(reviewPanel.isVisible && !hud.isVisible, "ReviewPanel isolation failed while capsule hidden")
-            state.pending = nil
-            try? await Task.sleep(for: .milliseconds(80))
-            try checkTest(!reviewPanel.isVisible, "ReviewPanel did not close when pending cleared")
-
+            try? await Task.sleep(for: .milliseconds(60))
+            try checkTest(hud.isVisible && hud.alphaValue == 1,
+                          "HUD stays visible during screen recording and screen sharing")
             capsuleVisibility.setReason(.osScreenSharing, active: false)
-            try? await Task.sleep(for: .milliseconds(100))
-            try checkTest(hud.isVisible && hud.alphaValue == 1, "HUD did not restore after hide reason cleared")
+
+            // Verify Launcher blocks HUD pop-over while typing
+            toggle()
+            try? await Task.sleep(for: .milliseconds(80))
+            displayStatus()
+            try checkTest(launcher.isVisible && !hud.isVisible,
+                          "HUD must never pop over an active Launcher")
+            cancelLauncher()
+            try? await Task.sleep(for: .milliseconds(80))
+
             state.onCloseHUD?()
-            logTest("[2/4] CapsuleVisibilityController & ReviewPanel Isolation OK")
+            logTest("[2/4] Recording-Visible HUD (.readOnly) OK")
 
             // 3. Globally Resident Voice Pointer & Screen Clamping
             state.listening = true

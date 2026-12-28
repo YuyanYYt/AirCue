@@ -9,6 +9,8 @@ import Carbon
     var onFrame: ((CGImage) -> Bool)?
     var onMetric: ((String, Timeline.Anchor, String) -> Void)?
     var onSamplingChanged: ((Bool) -> Void)?
+    /// Zero-blocking callback invoked when background `ClickAlignment` OCR finishes on a sampled frame.
+    var onOCRHarvested: ((Observation, [VisualLine]) -> Void)?
     private var activeSamples = 0
 
     struct Surface: Equatable {
@@ -304,6 +306,14 @@ import Carbon
         enqueue(.speech, surface:surface, anchor:.init())
     }
 
+    private func makeAlignment(for frame: Observation) -> ClickAlignment {
+        ClickAlignment(frame: frame) { [weak self] lines in
+            Task { @MainActor [weak self] in
+                self?.onOCRHarvested?(frame, lines)
+            }
+        }
+    }
+
     private func enqueue(_ reason: Reason, surface: Surface, anchor: Timeline.Anchor) {
         revision &+= 1
         if reason != .speechEnd { discardEvidence() }
@@ -378,7 +388,7 @@ import Carbon
                 Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
                 if event.includesSpeechStart {
                     keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
-                                  supplement: nil, scan: ClickAlignment(frame: frame), expires: start + .seconds(5)))
+                                  supplement: nil, scan: makeAlignment(for: frame), expires: start + .seconds(5)))
                 }
                 onMetric?("prefetch.frame", anchor, "\(reason) · \(frame.picture.image.width)×\(frame.picture.image.height)")
                 continue
@@ -411,7 +421,7 @@ import Carbon
                 previous = (event.surface, frame.picture.sample)
                 lastFrameSubmittedAt = start
             }
-            let scan: ClickAlignment? = directClicksEnabled ? ClickAlignment(frame: frame) : nil
+            let scan: ClickAlignment? = directClicksEnabled ? makeAlignment(for: frame) : nil
             if event.includesSpeechStart {
                 keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
                               supplement: nil, scan: scan, expires: start + .seconds(5)))
@@ -472,7 +482,7 @@ import Carbon
         onMetric?("live.frame", start, "feedback · \(preview.width)×\(preview.height)")
         guard token == revision else { return nil }
         return Evidence(surface: surface, owner: self, revision: token, source: frame,
-                        supplement: nil, scan: directClicksEnabled ? ClickAlignment(frame: frame) : nil,
+                        supplement: nil, scan: directClicksEnabled ? makeAlignment(for: frame) : nil,
                         expires: .now + .seconds(5))
     }
 

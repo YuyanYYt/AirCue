@@ -45,6 +45,7 @@ final class BailianSpeech: SpeechTransport, @unchecked Sendable {
     private let session:URLSession
     private let socket:URLSessionWebSocketTask
     let model:SpeechSource
+    private let hotwords:[String]
     let id=UUID().uuidString.lowercased()
     private static func isValidMaasHost(_ host: String) -> Bool {
         guard host.hasPrefix("ws-") else { return false }
@@ -123,11 +124,12 @@ final class BailianSpeech: SpeechTransport, @unchecked Sendable {
         }
         return url
     }
-    init(endpoint:String,key:String,model:SpeechSource) throws {
+    init(endpoint:String,key:String,model:SpeechSource,hotwords:[String] = []) throws {
         guard model.isBailian,!key.isEmpty,!key.contains(where:\.isWhitespace) else {
             throw DiveError("百炼语音连接配置无效。")
         }
         self.model=model
+        self.hotwords=VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)
         let url=try Self.address(endpoint)
         let conf=URLSessionConfiguration.ephemeral
         conf.urlCache=nil
@@ -146,13 +148,26 @@ final class BailianSpeech: SpeechTransport, @unchecked Sendable {
         session.invalidateAndCancel()
     }
     deinit {close()}
-    static func command(_ model:SpeechSource,id:String,finish:Bool) throws -> String {
+    static func command(_ model:SpeechSource,id:String,finish:Bool,hotwords:[String] = []) throws -> String {
         let header=["action":finish ? "finish-task":"run-task","task_id":id,"streaming":"duplex"]
         var payload:[String:Any]=["input":[String:String]()]
         if !finish {
             var parameters:[String:Any]=["format":"pcm","sample_rate":16000,
                 "max_sentence_silence":320,"language_hints":["zh"],"heartbeat":true]
-            if model == .qwen {parameters["vad_model"]="near_meeting_16k"}
+            if model == .qwen {
+                // Strictly gate inline vocabulary OFF for `.qwen` to avoid `task-failed`.
+                parameters["vad_model"]="near_meeting_16k"
+            } else if model == .fun {
+                let cleanHotwords = VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)
+                if !cleanHotwords.isEmpty {
+                    var vocab = [String: Int]()
+                    vocab.reserveCapacity(cleanHotwords.count)
+                    for word in cleanHotwords.prefix(32) {
+                        vocab[word] = 4
+                    }
+                    parameters["vocabulary"] = vocab
+                }
+            }
             payload["task_group"]="audio"
             payload["task"]="asr"
             payload["function"]="recognition"
@@ -199,7 +214,7 @@ final class BailianSpeech: SpeechTransport, @unchecked Sendable {
     }
     func connect() async throws {
         socket.resume()
-        try await socket.send(.string(Self.command(model,id:id,finish:false)))
+        try await socket.send(.string(Self.command(model,id:id,finish:false,hotwords:hotwords)))
         guard case .started=try await next() else {throw DiveError("百炼未确认语音任务。")}
     }
     func push(_ bytes:Data,last:Bool=false) async throws {

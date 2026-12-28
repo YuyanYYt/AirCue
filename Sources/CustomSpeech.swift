@@ -38,6 +38,7 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
     private let transcriptionURL: URL
     private let apiKey: String
     private let model: String
+    private let promptHint: String?
     private let session: URLSession
     private let packetsStream: AsyncStream<SpeechPacket>
     private let packetsCont: AsyncStream<SpeechPacket>.Continuation
@@ -52,6 +53,7 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
     private var pendingRequests = 0
     private var closed = false
     private var lastHTTPStatus = 0
+    private var promptRejectedByServer = false
     private var inFlightTasks = [UUID: Task<Void, Never>]()
 
     var status: Int {
@@ -69,7 +71,19 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         return url
     }
 
-    init(baseURL: String, key: String, model: String) throws {
+    static func formatPromptHint(from hotwords: [String], maxChars: Int = 180) -> String? {
+        let clean = VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)
+        guard !clean.isEmpty, maxChars > 0 else { return nil }
+        var out = ""
+        for word in clean {
+            let addition = out.isEmpty ? word : "、\(word)"
+            if out.count + addition.count > maxChars { break }
+            out += addition
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    init(baseURL: String, key: String, model: String, hotwords: [String] = []) throws {
         let cleanModel = model.trimmed
         guard !cleanModel.isEmpty, cleanModel.count <= 180, cleanModel == cleanModel.redacted else {
             throw DiveError("请先在语音通道中手动填写或导入语音模型名称。")
@@ -81,6 +95,7 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         self.transcriptionURL = try Self.endpointURL(baseURL: baseURL)
         self.apiKey = cleanKey
         self.model = cleanModel
+        self.promptHint = Self.formatPromptHint(from: hotwords, maxChars: 180)
 
         let conf = URLSessionConfiguration.ephemeral
         conf.timeoutIntervalForRequest = 18
@@ -208,16 +223,29 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
             }
             do {
                 let wav = Self.makeWAV(pcm16Mono16k: pcm)
-                let boundary = "AirCueSTT-\(UUID().uuidString)"
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-                if !key.isEmpty {
-                    req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                let activePrompt: String? = self.stateLock.withLock {
+                    self.promptRejectedByServer ? nil : self.promptHint
                 }
-                req.httpBody = Self.buildMultipartBody(wav: wav, model: modelName, boundary: boundary)
+                func sendRequest(prompt: String?) async throws -> (Data, URLResponse) {
+                    let boundary = "AirCueSTT-\(UUID().uuidString)"
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+                    if !key.isEmpty {
+                        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+                    }
+                    req.httpBody = Self.buildMultipartBody(wav: wav, model: modelName, boundary: boundary, prompt: prompt)
+                    return try await urlSession.data(for: req)
+                }
 
-                let (data, resp) = try await urlSession.data(for: req)
+                var (data, resp) = try await sendRequest(prompt: activePrompt)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 400, activePrompt != nil {
+                    self.stateLock.withLock {
+                        self.promptRejectedByServer = true
+                        self.lastHTTPStatus = http.statusCode
+                    }
+                    (data, resp) = try await sendRequest(prompt: nil)
+                }
                 if let http = resp as? HTTPURLResponse {
                     self.stateLock.withLock { self.lastHTTPStatus = http.statusCode }
                     guard (200..<300).contains(http.statusCode) else {
@@ -316,7 +344,7 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         return out
     }
 
-    static func buildMultipartBody(wav: Data, model: String, boundary: String) -> Data {
+    static func buildMultipartBody(wav: Data, model: String, boundary: String, prompt: String? = nil) -> Data {
         var body = Data()
         func appendUTF8(_ s: String) { body.append(Data(s.utf8)) }
         appendUTF8("--\(boundary)\r\n")
@@ -332,6 +360,12 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         appendUTF8("--\(boundary)\r\n")
         appendUTF8("Content-Disposition: form-data; name=\"response_format\"\r\n\r\n")
         appendUTF8("json\r\n")
+        if let rawPrompt = prompt?.trimmed, !rawPrompt.isEmpty {
+            let bounded = String(rawPrompt.prefix(180))
+            appendUTF8("--\(boundary)\r\n")
+            appendUTF8("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n")
+            appendUTF8("\(bounded)\r\n")
+        }
         appendUTF8("--\(boundary)--\r\n")
         return body
     }

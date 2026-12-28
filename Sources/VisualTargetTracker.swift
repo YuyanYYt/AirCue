@@ -2804,7 +2804,7 @@ final class AdaptiveVisualTracker {
     @discardableResult
     func catchUp(
         through frames: [TrackerFrame],
-        maxFrameGapSeconds: Double = 0.35,
+        maxFrameGapSeconds: Double = VisualFollowSession.defaultStallThresholdSeconds,
         pointerGlobal: CGPoint? = nil
     ) -> CatchUpResult {
         catchUpWithCarrierAnchor(
@@ -2816,7 +2816,7 @@ final class AdaptiveVisualTracker {
 
     func catchUpWithCarrierAnchor(
         through frames: [TrackerFrame],
-        maxFrameGapSeconds: Double = 0.35,
+        maxFrameGapSeconds: Double = VisualFollowSession.defaultStallThresholdSeconds,
         pointerGlobal: CGPoint? = nil
     ) -> (
         result: CatchUpResult,
@@ -2979,7 +2979,28 @@ final class VisualFollowSession: @unchecked Sendable {
         let initialGlobalPoint: CGPoint?
         let catchUpSteps: Int
         let score: Double
+        let secondPeakScore: Double
         let rejectReason: String?
+
+        init(
+            accepted: Bool,
+            owner: UUID?,
+            epoch: UInt64,
+            initialGlobalPoint: CGPoint?,
+            catchUpSteps: Int,
+            score: Double,
+            secondPeakScore: Double = 0.0,
+            rejectReason: String?
+        ) {
+            self.accepted = accepted
+            self.owner = owner
+            self.epoch = epoch
+            self.initialGlobalPoint = initialGlobalPoint
+            self.catchUpSteps = catchUpSteps
+            self.score = score
+            self.secondPeakScore = secondPeakScore
+            self.rejectReason = rejectReason
+        }
     }
 
     struct ObserveOutcome: Sendable, Equatable {
@@ -3007,7 +3028,7 @@ final class VisualFollowSession: @unchecked Sendable {
     static let defaultDurationMs: Int = 15_000
     static let maxDurationMs: Int = 30_000
     static let minDurationMs: Int = 250
-    static let defaultStallThresholdSeconds: Double = 0.350
+    static let defaultStallThresholdSeconds: Double = 0.50
     static let defaultMaxLeadMs: Double = AdaptiveVisualTracker.defaultMaxLeadMs
     static let maxReferenceAgeSeconds: Double = 4.0
 
@@ -3108,7 +3129,13 @@ final class VisualFollowSession: @unchecked Sendable {
         expectedEpoch: UInt64? = nil,
         now: Double = TrackerFrame.monotonicNow()
     ) -> StartOutcome {
-        func rejectLocked(_ reason: EndReason, epoch: UInt64) -> StartOutcome {
+        func rejectLocked(
+            _ reason: EndReason,
+            epoch: UInt64,
+            catchUpSteps: Int = 0,
+            score: Double = 0.0,
+            secondPeakScore: Double = 0.0
+        ) -> StartOutcome {
             if !_active {
                 frameBuffer.disarm()
             }
@@ -3117,13 +3144,20 @@ final class VisualFollowSession: @unchecked Sendable {
                 owner: nil,
                 epoch: epoch,
                 initialGlobalPoint: nil,
-                catchUpSteps: 0,
-                score: 0,
+                catchUpSteps: catchUpSteps,
+                score: score,
+                secondPeakScore: secondPeakScore,
                 rejectReason: reason.rawValue
             )
         }
 
-        func rejectUnlocked(_ reason: EndReason, epoch: UInt64) -> StartOutcome {
+        func rejectUnlocked(
+            _ reason: EndReason,
+            epoch: UInt64,
+            catchUpSteps: Int = 0,
+            score: Double = 0.0,
+            secondPeakScore: Double = 0.0
+        ) -> StartOutcome {
             lock.withLock {
                 if !_active {
                     frameBuffer.disarm()
@@ -3134,8 +3168,9 @@ final class VisualFollowSession: @unchecked Sendable {
                 owner: nil,
                 epoch: epoch,
                 initialGlobalPoint: nil,
-                catchUpSteps: 0,
-                score: 0,
+                catchUpSteps: catchUpSteps,
+                score: score,
+                secondPeakScore: secondPeakScore,
                 rejectReason: reason.rawValue
             )
         }
@@ -3189,13 +3224,31 @@ final class VisualFollowSession: @unchecked Sendable {
                 let boot = newTracker.bootstrapStep(first)
                 catchUpSteps += 1
                 if boot.geometryChanged {
-                    return rejectUnlocked(.geometryChanged, epoch: initialEpoch)
+                    return rejectUnlocked(
+                        .geometryChanged,
+                        epoch: initialEpoch,
+                        catchUpSteps: catchUpSteps,
+                        score: boot.score,
+                        secondPeakScore: boot.secondPeakScore
+                    )
                 }
                 if boot.ambiguous {
-                    return rejectUnlocked(.ambiguous, epoch: initialEpoch)
+                    return rejectUnlocked(
+                        .ambiguous,
+                        epoch: initialEpoch,
+                        catchUpSteps: catchUpSteps,
+                        score: boot.score,
+                        secondPeakScore: boot.secondPeakScore
+                    )
                 }
                 if boot.lost || boot.weak {
-                    return rejectUnlocked(.lost, epoch: initialEpoch)
+                    return rejectUnlocked(
+                        .lost,
+                        epoch: initialEpoch,
+                        catchUpSteps: catchUpSteps,
+                        score: boot.score,
+                        secondPeakScore: boot.secondPeakScore
+                    )
                 }
                 newTracker.resetVelocityAndTrail(at: first.timestamp)
                 let bootDisp = Double(hypot(
@@ -3215,7 +3268,15 @@ final class VisualFollowSession: @unchecked Sendable {
                     catchUpSteps += catchUp.stepsReplayed
                     guard catchUp.succeeded else {
                         let failReason = EndReason(rawValue: catchUp.failureReason ?? "") ?? .lost
-                        return rejectUnlocked(failReason, epoch: initialEpoch)
+                        let failScore = catchUp.lastStep?.score ?? newTracker.lastScore
+                        let failSecondPeak = catchUp.lastStep?.secondPeakScore ?? newTracker.lastSecondPeakScore
+                        return rejectUnlocked(
+                            failReason,
+                            epoch: initialEpoch,
+                            catchUpSteps: catchUpSteps,
+                            score: failScore,
+                            secondPeakScore: failSecondPeak
+                        )
                     }
                     if let mf = catchUpInfo.maxMovedFrame, let mp = catchUpInfo.maxMovedPoint, catchUpInfo.maxDisplacement > maxMovedDisp {
                         maxMovedFrame = mf
@@ -3240,7 +3301,15 @@ final class VisualFollowSession: @unchecked Sendable {
                 catchUpSteps = catchUp.stepsReplayed
                 guard catchUp.succeeded else {
                     let failReason = EndReason(rawValue: catchUp.failureReason ?? "") ?? .lost
-                    return rejectUnlocked(failReason, epoch: initialEpoch)
+                    let failScore = catchUp.lastStep?.score ?? (catchUpSteps > 0 ? newTracker.lastScore : 0.0)
+                    let failSecondPeak = catchUp.lastStep?.secondPeakScore ?? (catchUpSteps > 0 ? newTracker.lastSecondPeakScore : 0.0)
+                    return rejectUnlocked(
+                        failReason,
+                        epoch: initialEpoch,
+                        catchUpSteps: catchUpSteps,
+                        score: failScore,
+                        secondPeakScore: failSecondPeak
+                    )
                 }
                 maxMovedFrame = catchUpInfo.maxMovedFrame
                 maxMovedPoint = catchUpInfo.maxMovedPoint
@@ -3277,7 +3346,13 @@ final class VisualFollowSession: @unchecked Sendable {
 
         let unclampedInitial = newTracker.unclampedProjectedGlobalPoint(at: now, maxLeadMs: maxLeadMs)
         guard referenceFrame.frameBounds.insetBy(dx: -8, dy: -8).contains(unclampedInitial) else {
-            return rejectUnlocked(.outOfBounds, epoch: initialEpoch)
+            return rejectUnlocked(
+                .outOfBounds,
+                epoch: initialEpoch,
+                catchUpSteps: catchUpSteps,
+                score: newTracker.lastScore,
+                secondPeakScore: newTracker.lastSecondPeakScore
+            )
         }
         let clampedInitial = DisplayGeometry.clampQuartzPoint(unclampedInitial, to: referenceFrame.frameBounds)
 
@@ -3288,7 +3363,13 @@ final class VisualFollowSession: @unchecked Sendable {
 
         return lock.withLock {
             if let expectedEpoch, expectedEpoch != _epoch {
-                return rejectLocked(.superseded, epoch: _epoch)
+                return rejectLocked(
+                    .superseded,
+                    epoch: _epoch,
+                    catchUpSteps: catchUpSteps,
+                    score: newTracker.lastScore,
+                    secondPeakScore: newTracker.lastSecondPeakScore
+                )
             }
             frameBuffer.arm()
             _epoch &+= 1
@@ -3315,6 +3396,7 @@ final class VisualFollowSession: @unchecked Sendable {
                 initialGlobalPoint: clampedInitial,
                 catchUpSteps: catchUpSteps,
                 score: newTracker.lastScore,
+                secondPeakScore: newTracker.lastSecondPeakScore,
                 rejectReason: nil
             )
         }
@@ -3450,7 +3532,7 @@ final class VisualFollowSession: @unchecked Sendable {
             if now - _startedAt >= _maxDurationSeconds {
                 return .timeout
             }
-            if now - _lastFrameTimestamp > stallThresholdSeconds {
+            if now - _lastFrameTimestamp >= stallThresholdSeconds {
                 return .stall
             }
             return nil
@@ -3659,6 +3741,7 @@ final class VisualFollowController: @unchecked Sendable {
                     initialGlobalPoint: nil,
                     catchUpSteps: outcome.catchUpSteps,
                     score: outcome.score,
+                    secondPeakScore: outcome.secondPeakScore,
                     rejectReason: VisualFollowSession.EndReason.superseded.rawValue
                 )
             }
