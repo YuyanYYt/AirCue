@@ -11,6 +11,7 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
+using OcrResult = AirCue.Core.Domain.OcrResult;
 
 namespace AirCue.Platform.Windows.Accessibility;
 

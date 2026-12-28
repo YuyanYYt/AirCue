@@ -54,8 +54,8 @@ public sealed class JobObjectShellExecutor : IShellExecutor, IDisposable
     private const uint JobObjectUiLimitDesktop = 0x00000040;
     private const uint JobObjectUiLimitExitWindows = 0x00000080;
     private const uint MaxActiveProcesses = 16;
-    private const nuint MaxProcessMemoryBytes = 512UL * 1024 * 1024;
-    private const nuint MaxJobMemoryBytes = 1024UL * 1024 * 1024;
+    private const nuint MaxProcessMemoryBytes = 512U * 1024U * 1024U;
+    private const nuint MaxJobMemoryBytes = 1024U * 1024U * 1024U;
 
     private static readonly HashSet<string> ReservedDosDeviceNames = new(StringComparer.OrdinalIgnoreCase)
     {
