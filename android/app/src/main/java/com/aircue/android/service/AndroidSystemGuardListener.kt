@@ -25,6 +25,15 @@ class AndroidSystemGuardListener(
 
     private val powerManager = context.getSystemService(PowerManager::class.java)
 
+    @Volatile
+    private var activePackage: String = ""
+
+    @Volatile
+    private var activeActivity: String = ""
+
+    @Volatile
+    private var activeWindowTitle: String = ""
+
     private val _state = MutableStateFlow(buildSnapshot())
     override val state: StateFlow<SystemGuardSnapshot> = _state.asStateFlow()
 
@@ -36,6 +45,9 @@ class AndroidSystemGuardListener(
     }
 
     fun updateActiveWindow(packageName: String, activityName: String, windowTitle: String) {
+        activePackage = packageName
+        activeActivity = activityName
+        activeWindowTitle = windowTitle
         _state.value = _state.value.copy(
             activePackage = packageName,
             activeActivity = activityName,
@@ -84,9 +96,9 @@ class AndroidSystemGuardListener(
         return SystemGuardSnapshot(
             isScreenLocked = lifecycleGuard.isKeyguardLocked,
             isScreenOff = powerManager?.isInteractive == false,
-            activePackage = _state.value.activePackage,
-            activeActivity = _state.value.activeActivity,
-            activeWindowTitle = _state.value.activeWindowTitle,
+            activePackage = activePackage,
+            activeActivity = activeActivity,
+            activeWindowTitle = activeWindowTitle,
             isAccessibilitySettingOn = a11yOn,
             isAccessibilityConnected = a11yConnected,
             isProjectionActive = ServiceRuntimeBridge.projectionActive.value,

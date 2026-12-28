@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,7 +100,11 @@ class LatencyTimeline(
     private val queuedSeq = AtomicLong(0L)
 
     private val writerRef = AtomicReference<RotatingJsonlWriter?>(null)
-    private val writerScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val writerExceptionHandler = CoroutineExceptionHandler { _, _ ->
+        // Never crash the app process due to diagnostic log disk/SELinux errors.
+        writerRef.set(null)
+    }
+    private val writerScope = CoroutineScope(SupervisorJob() + ioDispatcher + writerExceptionHandler)
     private val writerJob: Job?
 
     private val _snapshot = MutableStateFlow(
@@ -650,7 +655,11 @@ class LatencyTimeline(
                 return
             }
             setPosixPermissionsSafe(dirPath, OWNER_DIR_PERMS)
-            realDirPath = dirPath.toRealPath(LinkOption.NOFOLLOW_LINKS)
+            realDirPath = try {
+                dirPath.toRealPath(LinkOption.NOFOLLOW_LINKS)
+            } catch (_: Exception) {
+                dirPath.toAbsolutePath().normalize()
+            }
             if (rotateLocked()) {
                 pruneLocked(reservingBytes = 0L)
                 ready = true

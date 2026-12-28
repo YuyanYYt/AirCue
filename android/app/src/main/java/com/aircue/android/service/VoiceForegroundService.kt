@@ -95,6 +95,11 @@ class VoiceForegroundService : Service() {
         const val ACTION_EMERGENCY_STOP = "com.aircue.android.action.EMERGENCY_STOP"
 
         fun start(context: Context): Boolean {
+            if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                ServiceRuntimeBridge.reportServiceError("缺少麦克风权限，无法启动语音监听服务")
+                ServiceRuntimeBridge.setVoiceServiceRunning(false)
+                return false
+            }
             val intent = Intent(context, VoiceForegroundService::class.java).apply {
                 action = ACTION_START
             }

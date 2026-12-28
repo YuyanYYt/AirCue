@@ -37,6 +37,8 @@ class AndroidKeystoreSecretCipher(
             throw SecretStorageException.KeyInvalidated(cause = e)
         } catch (e: GeneralSecurityException) {
             throw SecretStorageException.IoError("凭据加密失败", e)
+        } catch (e: RuntimeException) {
+            throw SecretStorageException.IoError("本地加密服务异常", e)
         }
     }
 
@@ -58,6 +60,8 @@ class AndroidKeystoreSecretCipher(
             throw SecretStorageException.CorruptData("本地凭据校验失败，可能已损坏或密钥已变更。", e)
         } catch (e: GeneralSecurityException) {
             throw SecretStorageException.CorruptData("本地凭据解密失败，请重新输入 API 密钥。", e)
+        } catch (e: RuntimeException) {
+            throw SecretStorageException.IoError("本地解密服务异常", e)
         }
     }
 
@@ -85,6 +89,8 @@ class AndroidKeystoreSecretCipher(
             throw SecretStorageException.KeyInvalidated(cause = e)
         } catch (e: GeneralSecurityException) {
             throw SecretStorageException.IoError("无法读取本地加密密钥", e)
+        } catch (e: RuntimeException) {
+            throw SecretStorageException.IoError("本地加密密钥库异常", e)
         }
     }
 
@@ -106,11 +112,17 @@ class AndroidKeystoreSecretCipher(
             generator.generateKey()
         } catch (e: GeneralSecurityException) {
             throw SecretStorageException.IoError("无法创建本地加密密钥", e)
+        } catch (e: RuntimeException) {
+            throw SecretStorageException.IoError("本地加密密钥库创建异常", e)
         }
     }
 
     private fun loadKeyStore(): KeyStore {
-        return KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        return try {
+            KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        } catch (e: Exception) {
+            throw SecretStorageException.IoError("无法打开 Android Keystore", e)
+        }
     }
 
     companion object {

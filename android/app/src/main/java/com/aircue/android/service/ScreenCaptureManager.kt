@@ -150,18 +150,28 @@ class ScreenCaptureManager(
     override fun currentGeometry(): ScreenGeometry? = currentScreenGeometry()
 
     fun currentScreenGeometry(sourceW: Int? = null, sourceH: Int? = null): ScreenGeometry? {
-        val wm = context.getSystemService(WindowManager::class.java) ?: return null
         val dm = context.getSystemService(DisplayManager::class.java)
-        val metrics = wm.maximumWindowMetrics
-        val bounds = metrics.bounds
-        val screenW = bounds.width()
-        val screenH = bounds.height()
+        val visualCtx = ServiceRuntimeBridge.getAccessibility() ?: context
+        val wm = visualCtx.getSystemService(WindowManager::class.java)
+            ?: context.getSystemService(WindowManager::class.java)
+        val metricsPair = runCatching {
+            val metrics = wm?.maximumWindowMetrics ?: return@runCatching null
+            val b = metrics.bounds
+            val ins = metrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout(),
+            )
+            Pair(intArrayOf(b.width(), b.height()), intArrayOf(ins.left, ins.top, ins.right, ins.bottom))
+        }.getOrNull()
+        val displayFallback = context.resources.displayMetrics
+        val screenW = metricsPair?.first?.get(0) ?: displayFallback.widthPixels
+        val screenH = metricsPair?.first?.get(1) ?: displayFallback.heightPixels
         if (screenW <= 0 || screenH <= 0) return null
 
-        val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
-            WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout(),
-        )
-        val rotation = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0
+        val insetLeft = metricsPair?.second?.get(0) ?: 0
+        val insetTop = metricsPair?.second?.get(1) ?: 0
+        val insetRight = metricsPair?.second?.get(2) ?: 0
+        val insetBottom = metricsPair?.second?.get(3) ?: 0
+        val rotation = runCatching { dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0 }.getOrDefault(0)
         val srcW = sourceW ?: screenW
         val srcH = sourceH ?: screenH
         val (capW, capH) = CoordinateMapper.scaledDimensions(
@@ -181,10 +191,10 @@ class ScreenCaptureManager(
             contentRect = IntRect(0, 0, screenW, screenH),
             rotation = rotation,
             geometryEpoch = lifecycleGuard.geometryEpoch,
-            insetLeft = insets.left,
-            insetTop = insets.top,
-            insetRight = insets.right,
-            insetBottom = insets.bottom,
+            insetLeft = insetLeft,
+            insetTop = insetTop,
+            insetRight = insetRight,
+            insetBottom = insetBottom,
         )
     }
 
