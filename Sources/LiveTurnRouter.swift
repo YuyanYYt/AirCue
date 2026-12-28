@@ -1,5 +1,107 @@
 import Foundation
 
+/// Safe streaming early-clause classifier for Live mode ("边说边做").
+/// Allows ONLY linguistically complete, non-conditional, strictly low-risk & reversible
+/// leading clauses (e.g. "帮我播放这个视频" followed by "，然后盯着画面...") to start
+/// visual execution in parallel while the user finishes speaking, while blocking ALL
+/// conditional, negated, ambiguous, or irreversible actions until the full turn settles.
+enum LiveEarlyClauseGate {
+    // Strictly sequential multi-character forward connectors (never conditional/deferred "如果"/"当"/"等下"
+    // or bare single-char "再" which collides with "再见"/"再点赞").
+    private static let continuationConnectors = [
+        "然后", "接着", "并且", "同时", "之后"
+    ]
+    private static let conditionalOrNegationMarkers = [
+        "如果", "当", "等", "要是", "假如", "先别", "不要", "别", "除非", "或者", "还是",
+        "不是", "不对", "错了", "算了", "取消", "停", "撤回", "一旦", "只要", "先不", "不行", "否则", "没登录"
+    ]
+    private static let irreversibleOrSideEffectMarkers = [
+        "发送", "发给", "发出去", "发消息", "回复", "评论", "删", "删除", "移到废纸篓", "清空",
+        "提交", "发布", "支付", "付款", "结算", "下单", "购买", "转账", "转给", "转钱", "汇款",
+        "确认", "批准", "点赞", "收藏", "关注", "拉黑", "举报",
+        "关闭", "关掉", "退出", "卸载", "格式化", "输入", "打字", "写", "重命名", "改名",
+        "send", "delete", "remove", "submit", "publish", "pay", "purchase", "close", "quit"
+    ]
+    private static let reversibleActionPrefixes = [
+        "播放", "开始播放", "继续播放", "点播放", "帮我播放", "给我播放", "把视频播放", "把这个视频播放",
+        "打开", "帮我打开", "切到", "切换到", "帮我切到", "帮我切换到",
+        "往上滑", "往下滑", "向上滑", "向下滑", "往上滚", "往下滚", "向上滚", "向下滚",
+        "翻到下一页", "翻下一页", "返回上一页"
+    ]
+    // Multi-word unambiguous additive/status prefixes ONLY (never bare 2-char "等下"/"然后" which could precede "别点了!").
+    private static let additivePrefixes = [
+        "你在干嘛", "你在找什么", "做到哪了", "好了吗", "到哪了", "进度怎么样",
+        "然后你帮我", "然后帮我盯", "然后盯着", "然后看到", "然后出现", "然后当出现",
+        "接着帮我盯", "顺便看一下", "顺便帮我看"
+    ]
+    private static let correctionMarkers = [
+        "不对", "错了", "不是", "别", "不要", "换", "改", "停下", "停一下", "停止", "先停", "快停", "等一下", "等下", "重来", "撤销", "取消", "算了", "搞错了", "不行"
+    ]
+
+    /// Extracts a strictly safe, reversible, single-action completed leading clause from an open partial transcript
+    /// ONLY when followed by the earliest sequential forward connector + >=4 non-negated trailing characters.
+    static func safeLeadingClause(from partial: String) -> String? {
+        let trimmed = partial.trimmed
+        guard trimmed.count >= 8 else { return nil }
+        // Pick the EARLIEST sequential connector occurrence in `partial` (not array order) to avoid multi-verb leads.
+        var earliestRange: Range<String.Index>?
+        for connector in continuationConnectors {
+            if let range = trimmed.range(of: connector) {
+                if earliestRange == nil || range.lowerBound < earliestRange!.lowerBound {
+                    earliestRange = range
+                }
+            }
+        }
+        guard let range = earliestRange else { return nil }
+        let lead = String(trimmed[..<range.lowerBound])
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。；;、")))
+        let tail = String(trimmed[range.upperBound...])
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。；;、")))
+        // Require enough non-negated tail (>=4 chars) so trailing corrections/conditions ("然后算了", "然后如果...") are caught.
+        guard lead.count >= 3, lead.count <= 14, tail.count >= 4 else { return nil }
+        let lowerTail = tail.lowercased()
+        let unsafeTailMarkers = ["如果", "要是", "假如", "除非", "算了", "不要", "先别", "别", "不对", "错了", "取消", "不行", "没登录", "否则", "停下", "停止"]
+        if unsafeTailMarkers.contains(where: { lowerTail.contains($0) }) { return nil }
+        guard isSafeReversibleClause(lead) else { return nil }
+        return lead
+    }
+
+    static func isSafeReversibleClause(_ clause: String) -> Bool {
+        let clean = clause.trimmed
+        guard clean.count >= 3, clean.count <= 14 else { return false }
+        let lower = clean.lowercased()
+        if conditionalOrNegationMarkers.contains(where: { lower.contains($0) }) { return false }
+        if irreversibleOrSideEffectMarkers.contains(where: { lower.contains($0) }) { return false }
+        // Reject compound/multi-verb clauses inside the lead (only single-action reversible commands allowed).
+        let exactPlayAllowed = ["把视频播放", "把这个视频播放", "点播放"]
+        let isExactPlay = exactPlayAllowed.contains(where: { clean.hasSuffix($0) })
+        if !isExactPlay {
+            let compoundLeadMarkers = ["把", "给", "再", "并", "和", "搜", "买", "付", "转", "填", "写", "输", "发", "删", "关", "改", "点"]
+            // Strip polite "帮我"/"给我" first so polite prefix "给我播放" isn't rejected for "给"
+            var body = clean
+            for prefix in ["请", "你", "帮我", "给我", "先", "现在", "先帮我", "你帮我", "请你", "麻烦"] {
+                if body.hasPrefix(prefix) {
+                    body = String(body.dropFirst(prefix.count)).trimmed
+                }
+            }
+            if compoundLeadMarkers.contains(where: { body.contains($0) }) { return false }
+            return reversibleActionPrefixes.contains(where: { body.hasPrefix($0) || clean.hasPrefix($0) })
+        }
+        return true
+    }
+
+    /// True ONLY when an incoming speech partial during an active low-risk task is an unmistakable
+    /// multi-word additive continuation or status inquiry (never bare 2-char prefixes like "等下"/"然后").
+    static func isAdditiveOrStatusPartial(_ partial: String) -> Bool {
+        let clean = partial.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "，,。；;、呃嗯啊那个"))
+        guard clean.count >= 3 else { return false }
+        if SpeechBargeIn.isStop(clean, partial: true) { return false }
+        if correctionMarkers.contains(where: { clean.contains($0) }) { return false }
+        if irreversibleOrSideEffectMarkers.contains(where: { clean.lowercased().contains($0) }) { return false }
+        return additivePrefixes.contains(where: { clean.hasPrefix($0) })
+    }
+}
+
 /// One server-VAD item owns at most one terminal model response. The response
 /// and the final transcript may arrive in either order. Do not run deltas.
 @MainActor final class LiveTurnRouter {
@@ -8,6 +110,7 @@ import Foundation
     var onSpeechEnd: (() -> Void)?
     var onPrepare: (() -> Void)?
     var onSpeechPartial: ((Int, String) -> Void)?
+    var onEarlyClause: ((Int, String, Timeline.Anchor) -> Void)?
     var onSettled: (() -> Void)?
     var onStop: (() -> Void)?
     var onCancelResponse: (() -> Void)?
@@ -25,6 +128,7 @@ import Foundation
         var partial = ""
         var transcript: String?
         var stopSent = false
+        var earlyClauseDispatched = false
         var responseID: String?
         var stream = RealtimeEventAccumulator()
         var invalidStream = false
@@ -208,10 +312,16 @@ import Foundation
                 active.stopSent = true
                 onStop?()
             } else if !active.stopSent, active.end == nil, !active.partial.trimmed.isEmpty {
-                // Partial text never triggers desktop input; only safe non-input app pre-launch may inspect it.
+                // Keep cross-turn response isolation intact (`active.end != nil` on `response.created`).
+                // Safe non-input app pre-launch AND strictly verified reversible leading clauses may start early.
                 onPrepare?()
                 if active.parent == nil, active.transcript == nil {
                     onSpeechPartial?(active.epoch, active.partial)
+                    if !active.earlyClauseDispatched,
+                       let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
+                        active.earlyClauseDispatched = true
+                        onEarlyClause?(active.epoch, safeClause, active.start)
+                    }
                 }
             }
         case "conversation.item.input_audio_transcription.failed",

@@ -189,6 +189,7 @@ final class Session: ObservableObject {
     private var lastCompletedStatusEcho = ""
     private var liveDispatchGate: LiveDispatchGate?
     private var earlyLaunchState: (epoch: Int, app: AppTarget, task: Task<pid_t?, Never>)?
+    private var earlyDispatchedLiveTurn: (epoch: Int, clause: String, requestID: UUID)?
     private var canUseLivePrefetch = false
     private var usesLiveDelegation: Bool { liveJob != nil }
     private var liveClickGoal: Bool { liveJob?.decision.isDirect == true }
@@ -609,6 +610,7 @@ final class Session: ObservableObject {
             }
             self.voiceOnsetTimeline.noteVoiceActivity(ticks: speechNow)
             self.cancelEarlyLaunch()
+            self.earlyDispatchedLiveTurn = nil
             // Never violently break an active drag/stroke on unconfirmed speech onset;
             // defer soft-freeze until mouseUp finishes, otherwise pause gate immediately.
             if self.heldInput.hasHeldInput {
@@ -647,6 +649,9 @@ final class Session: ObservableObject {
         webrtc.onLiveEarlyPartial = { [weak self] epoch, partial in
             self?.handleLiveEarlyPartial(epoch: epoch, partial: partial)
         }
+        webrtc.onLiveEarlyClause = { [weak self] epoch, clause, anchor in
+            self?.handleLiveEarlyClause(epoch: epoch, clause: clause, anchor: anchor)
+        }
         webrtc.onLiveSettled = { [weak self] in
             guard let self, self.listening else { return }
             if !self.webrtc.awaitingLiveDecision {
@@ -665,6 +670,7 @@ final class Session: ObservableObject {
             guard let self, self.listening else { return }
             self.lastSpeechOnset = nil
             self.cancelEarlyLaunch()
+            self.earlyDispatchedLiveTurn = nil
             self.liveDispatchGate?.cancel()
             self.interruptSpeech(replacing: false, partial: true)
         }
@@ -676,6 +682,47 @@ final class Session: ObservableObject {
     private func cancelEarlyLaunch() {
         earlyLaunchState?.task.cancel()
         earlyLaunchState = nil
+    }
+
+    private func handleLiveEarlyClause(epoch: Int, clause: String, anchor: Timeline.Anchor) {
+        guard listening, webrtc.route?.live == true, !busy, liveJob == nil, liveQueue.isEmpty,
+              pending == nil, !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
+              access, screen else { return }
+        guard earlyDispatchedLiveTurn?.epoch != epoch else { return }
+        let earlyReq = LiveRequest(
+            epoch: epoch,
+            utterance: clause,
+            decision: LiveDecision(kind: .delegate, text: clause, strategy: .direct),
+            callID: nil,
+            anchor: anchor
+        )
+        earlyDispatchedLiveTurn = (epoch: epoch, clause: clause, requestID: earlyReq.id)
+        timeline.record("live.early_clause", since: anchor, run: earlyReq.id.uuidString, step: step, app: "",
+                        effect: "边说边执行安全前置子句：\(clause.redacted.compact)", mode: "voice", voiceRun: voiceSession.uuidString)
+        guard liveQueue.enqueue(earlyReq, replacing: false) else { return }
+        if let vw = makePendingVoiceWindow(utterance: clause, anchor: anchor) {
+            liveVoiceWindows[earlyReq.id] = vw
+        }
+        // Start executing the safe reversible leading clause immediately while speech remains open.
+        if let next = liveQueue.next() {
+            let attachedVoiceWindow = liveVoiceWindows.removeValue(forKey: next.id)
+            liveJob = next
+            pendingVoiceWindow = attachedVoiceWindow
+            canUseLivePrefetch = true
+            instruction = next.executionGoal
+            oneShotGuideForRun = false
+            fromSpeech = true
+            start()
+            fromSpeech = false
+            if busy {
+                measure("live.begin", next.anchor, "边说边做前置子句已启动", details: ["request_id": next.id.uuidString, "early_clause": "true"])
+            } else if liveJob?.id == next.id {
+                liveJob = nil
+                pendingVoiceWindow = nil
+                canUseLivePrefetch = false
+                earlyDispatchedLiveTurn = nil
+            }
+        }
     }
 
     /// Keep the early Task reachable while awaiting it. Cancellation of the
@@ -708,9 +755,21 @@ final class Session: ObservableObject {
     }
 
     /// Safe streaming early pre-launch ("边说边干"): activates only an explicitly named installed
-    /// app once per speech epoch when followed by a positive forward continuation (zero irreversible input).
+    /// app once per speech epoch when followed by a positive forward continuation (zero irreversible input),
+    /// and unfreezes an active low-risk visual task when incoming speech is clearly an additive continuation
+    /// or status question rather than a stop/correction interruption.
     private func handleLiveEarlyPartial(epoch: Int, partial: String) {
-        guard listening, webrtc.route?.live == true, !busy, liveJob == nil, liveQueue.isEmpty,
+        guard listening, webrtc.route?.live == true else { return }
+        // If we are running a low-risk non-confirming task and the user's ongoing speech is clearly an
+        // additive continuation ("然后看到399就暂停") or status check ("你在找什么"), resume immediately
+        // instead of freezing execution for 5+ seconds until speech_stopped.
+        if busy, pending == nil, !strictForRun, liveDispatchGate?.isPaused == true,
+           LiveEarlyClauseGate.isAdditiveOrStatusPartial(partial) {
+            softFreeze.clearFreezeOnCommand()
+            liveDispatchGate?.resume()
+            voiceEvent("live.gate.resume_additive", "识别为追加或询问语流，低风险任务继续推进")
+        }
+        guard !busy, liveJob == nil, liveQueue.isEmpty,
               pending == nil, !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
               access, screen, SymbolicHotKeys.canSendSystemShortcut() else { return }
         guard earlyLaunchState?.epoch != epoch else { return }
@@ -1044,6 +1103,13 @@ final class Session: ObservableObject {
         case .pause: return
         case .ignore:
             cancelEarlyLaunch()
+            if let early = earlyDispatchedLiveTurn, early.epoch == request.epoch {
+                earlyDispatchedLiveTurn = nil
+                if liveJob?.id == early.requestID {
+                    liveDispatchGate?.cancel()
+                    interruptSpeech(replacing: false)
+                }
+            }
             webrtc.complete(request, state: .completed, outcome: "已静默忽略", steps: 0)
             if !webrtc.awaitingLiveDecision {
                 softFreeze.clearFreezeOnCommand()
@@ -1055,6 +1121,13 @@ final class Session: ObservableObject {
             return
         case .answer, .ask, .status:
             cancelEarlyLaunch()
+            if let early = earlyDispatchedLiveTurn, early.epoch == request.epoch {
+                earlyDispatchedLiveTurn = nil
+                if liveJob?.id == early.requestID {
+                    liveDispatchGate?.cancel()
+                    interruptSpeech(replacing: false)
+                }
+            }
             var replyText = request.reply(in: liveState, queued: liveQueue.count)
             let isStatusOverride = request.decision.kind == .status ||
                 (request.decision.kind == .answer && request.decision.topic == .status)
@@ -1118,6 +1191,13 @@ final class Session: ObservableObject {
             recordLiveDialog(request)
         case .finish, .observe:
             cancelEarlyLaunch()
+            if let early = earlyDispatchedLiveTurn, early.epoch == request.epoch {
+                earlyDispatchedLiveTurn = nil
+                if liveJob?.id == early.requestID {
+                    liveDispatchGate?.cancel()
+                    interruptSpeech(replacing: false)
+                }
+            }
             lastSpeechOnset = nil
             webrtc.complete(request, state: .question, outcome: "没有对应的操作回执", steps: 0)
             recordLiveDialog(request)
@@ -1128,11 +1208,43 @@ final class Session: ObservableObject {
                 longTermMemories = longTermMemory.items
             }
             let replaces = request.decision.kind == .steer || request.decision.relation == .correct
+            let sameEpochEarly = (earlyDispatchedLiveTurn?.epoch == request.epoch) ? earlyDispatchedLiveTurn : nil
+            if sameEpochEarly != nil { earlyDispatchedLiveTurn = nil }
             let hasBusyWork = busy || pending != nil || !liveQueue.isEmpty
             let hasActiveWork = hasBusyWork || earlyLaunchState != nil
             var queuedRequest = request
             var effectiveReplacing = replaces
-            if hasBusyWork, request.decision.isDirect {
+            // If a safe leading clause from THIS same speech epoch already launched early ("边说边做"),
+            // preserve it without re-triggering or cancelling it unless the user explicitly corrected/stopped.
+            var receiptHandledByTakeOver = false
+            if let early = sameEpochEarly, !replaces {
+                let fullGoal = request.decision.text.trimmed.isEmpty ? request.utterance : request.decision.text
+                let stitchedGoal = "【衔接本轮已提前启动的前置子句「\(early.clause)」】请先核对最新画面：若「\(early.clause)」已在执行或已生效，切勿重复触发该动作（如不要把已播放的视频再次点成暂停），直接无缝完成剩余目标：\(fullGoal)"
+                if request.decision.isDirect {
+                    // Use `webrtc.takeOver` so `awaitingReceipt` & `"accepted"` `function_call_output` stay balanced!
+                    queuedRequest = webrtc.takeOver(request, goal: stitchedGoal)
+                    receiptHandledByTakeOver = true
+                } else {
+                    let stitchedDecision = LiveDecision(
+                        kind: .delegate,
+                        text: stitchedGoal,
+                        query: request.decision.query,
+                        detail: request.decision.detail,
+                        scope: request.decision.scope,
+                        relation: .followUp,
+                        strategy: request.decision.strategy
+                    )
+                    queuedRequest = LiveRequest(
+                        id: request.id,
+                        epoch: request.epoch,
+                        utterance: request.utterance,
+                        decision: stitchedDecision,
+                        callID: request.callID,
+                        anchor: request.anchor,
+                        resumeFrom: request.resumeFrom
+                    )
+                }
+            } else if hasBusyWork, request.decision.isDirect {
                 // Single-Writer Iron Rule: never queue or inject direct GUI/key actions while
                 // Channel 2 owns active work; fold into steer/delegate via takeOver so receipts stay valid.
                 guard webrtc.ownsLiveTurn(request) else {
@@ -1170,7 +1282,7 @@ final class Session: ObservableObject {
             if let vw = makePendingVoiceWindow(utterance: queuedRequest.utterance, anchor: queuedRequest.anchor) {
                 liveVoiceWindows[queuedRequest.id] = vw
             }
-            if queuedRequest.decision.kind == request.decision.kind {
+            if !receiptHandledByTakeOver && queuedRequest.decision.kind == request.decision.kind {
                 webrtc.acceptQueued(queuedRequest)
             }
             timeline.record("live.queued", since: .init(), run: queuedRequest.id.uuidString, step: step, app: "",
@@ -2228,6 +2340,7 @@ final class Session: ObservableObject {
     private func interruptSpeech(replacing:Bool,partial:Bool=false,preserveQueue:Bool=false,note:String?=nil) {
         let start=Timeline.Anchor()
         cancelEarlyLaunch()
+        earlyDispatchedLiveTurn = nil
         noiseCheckTask?.cancel()
         noiseCheckTask = nil
         parkedArbitrationTask?.cancel()
@@ -2732,6 +2845,7 @@ final class Session: ObservableObject {
         listening=false
         pttDraining=false
         cancelEarlyLaunch()
+        earlyDispatchedLiveTurn = nil
         speechQueue=[]
         updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
         updateCapsuleVisibility(.activeScreenCapture, active: false)
@@ -4650,7 +4764,17 @@ extension Session {
         var baseProvider: Provider?
         var groundingHasPlanned = false
         var unverifiedTypedCommand=false
-        var editorActivatedInRun=false
+        var textInputLicense: TextInputLicense? = TextInputGate.isEditableFocus(in: frame)
+            ? TextInputLicense(
+                pid: frame.pid,
+                windowID: frame.windowID,
+                windowTitle: frame.ax.windowTitle,
+                focusedRole: frame.ax.focusedRole,
+                focusedFrame: frame.ax.focusedFrame,
+                source: .editableFocus,
+                numericOnly: false
+            )
+            : nil
         var pendingStepActions=[Action]()
         var previousStepJPEG: Data?
         var pendingKVCommit: (session: SharedVisionKVSession, userText: String, assistantReply: String, expectedGen: UInt64)?
@@ -4663,6 +4787,9 @@ extension Session {
         var stale=TargetRefreshBudget()
         var fence=StepFence()
         var rejected=0
+        var arithmeticVetoes=0
+        var repeatRescueReflectionsUsed=0
+        var lastObservedGateGeneration: UInt64? = LiveDispatchGate.current?.generation
         var consecutiveDeadScrolls=0
         var ordinalHint=false
         var phaseBoundary=false
@@ -4688,10 +4815,12 @@ extension Session {
         var lastPointerMarker: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect)? = nil
         var shouldAnnotateNextFrame = false
         var lastPointerWasIneffective = false
+        var lastPointerWasBlocked = false
         func clearPointerMarker() {
             lastPointerMarker = nil
             shouldAnnotateNextFrame = false
             lastPointerWasIneffective = false
+            lastPointerWasBlocked = false
         }
         var activeCoordSpace: ProviderCapabilities.CoordinateSpace {
             activeProvider?.preferences.activeProvider.capabilities.coordinateSpace ?? .norm1000
@@ -4821,7 +4950,10 @@ extension Session {
         func runPostBurstReflector(
             reason: String,
             doneClaim: String? = nil,
-            view: Observation
+            view: Observation,
+            singleNetworkCall: Bool = false,
+            forBlockedAction: Bool = false,
+            expectedTurnGen: UInt64? = nil
         ) async throws -> PostBurstReflection? {
             guard !practiceMode, !guide, let prov = activeProvider,
                   !prov.preferences.apiProtocol.isRealtimeProtocol else { return nil }
@@ -4836,26 +4968,36 @@ extension Session {
                 }
                 return PointerMarkerAnnotation.annotate(image: view.picture.image, point: marker.point, in: view.bounds)
             }
+            let blockedGuidance = forBlockedAction
+                ? "\n重要约束：本次质检由重复点击被本地拦截（BLOCKED，未实际执行）触发。严禁将未执行/被拦截的操作认定为已完成，且禁止请求 recall 回溯；请仅根据当前画面给出下一步纠偏方案（判断是否其实已处于目标态、换目标坐标、或改用键盘/快捷键），或明确说明阻塞原因。"
+                : ""
             let basePrompt = PostBurstReflection.buildPrompt(
                 goal: effectivePlanningGoal(for: actionGoal), step: step, stepBudget: stepBudget,
                 inAppEffects: completion.inAppEffects, appName: view.name, windowTitle: view.ax.windowTitle,
                 reason: reason, doneClaim: doneClaim, checklistContext: checklist.promptContext(), recentHistory: history)
-                + (annotatedReflectJPEG != nil ? "\n注：最新画面中的红十字标记即为上一步指针实际落点，请结合该位置核实是否命中目标或点偏。" : "")
+                + (annotatedReflectJPEG != nil ? "\n注：最新画面中的红十字标记即为此前实际点击的落点，请结合该位置核实是否命中目标或点偏。" : "")
+                + blockedGuidance
             let previousTag = capsuleIntentTag
             capsuleIntentTag = "阶段质检中"
             defer { if capsuleIntentTag == "阶段质检中" { capsuleIntentTag = previousTag } }
             measure("model.call", reflectStart, "阶段质检调用", route: prov.preferences.model,
-                    details: ["role": "review", "images": "1"])
+                    details: ["role": "review", "images": "1", "single_call": singleNetworkCall ? "true" : "false"])
             var reflectRes = try await client.reflectPostBurst(
                 provider: prov,
                 prompt: basePrompt,
                 frame: view,
                 extraImages: [],
                 kvSession: kvForReflect,
-                annotatedImage: annotatedReflectJPEG
+                annotatedImage: annotatedReflectJPEG,
+                singleNetworkCall: singleNetworkCall
             )
             try guardCurrent(id)
-            if let first = reflectRes.reflection,
+            if let expectedTurnGen, let gate = LiveDispatchGate.current, gate.generation != expectedTurnGen || gate.isPaused {
+                measure("reflect.post_burst.discarded", reflectStart, "质检期间检测到用户语音打断，已立即废弃旧反思结果", frame: view)
+                return nil
+            }
+            if !singleNetworkCall,
+               let first = reflectRes.reflection,
                (first.recallRange != nil || first.recallLastN != nil || first.recallKeyword != nil) {
                 let recalled = episodicArchive.recallFrames(
                     stepRange: first.recallRange,
@@ -4877,9 +5019,14 @@ extension Session {
                         frame: view,
                         extraImages: recalled.frames.map(\.jpegData),
                         kvSession: kvForReflect,
-                        annotatedImage: annotatedReflectJPEG
+                        annotatedImage: annotatedReflectJPEG,
+                        singleNetworkCall: true
                     )
                     try guardCurrent(id)
+                    if let expectedTurnGen, let gate = LiveDispatchGate.current, gate.generation != expectedTurnGen || gate.isPaused {
+                        measure("reflect.post_burst.discarded", reflectStart, "回溯质检期间检测到用户语音打断，已立即废弃旧反思结果", frame: view)
+                        return nil
+                    }
                 }
             }
             guard let reflection = reflectRes.reflection else {
@@ -4889,7 +5036,7 @@ extension Session {
             checklist.pinIfEmpty(from: reflection.goalReport)
             if !reflection.missingOrDefect.trimmed.isEmpty && !reflection.taskCompleted {
                 checklist.updateRemaining(reflection.missingOrDefect)
-            } else if reflection.taskCompleted && verifyChecklistCompletion(reflection).completed {
+            } else if reflection.taskCompleted && !forBlockedAction && verifyChecklistCompletion(reflection).completed {
                 checklist.updateRemaining("")
             }
             if let request = liveJob, !isDualBrainStage, id == attempt {
@@ -4899,7 +5046,7 @@ extension Session {
                 let defectSuffix = (reflection.nextActionPlan.trimmed.isEmpty && !reflection.missingOrDefect.trimmed.isEmpty)
                     ? ", defect=\(reflection.missingOrDefect.trimmed)"
                     : ""
-                let compactSummary = "[阶段质检结论:\(reason)] completed=\(reflection.taskCompleted), progress=\(reflection.goalProgressPct)%, next=\(reflection.nextActionPlan)\(defectSuffix)"
+                let compactSummary = "[阶段质检结论:\(reason)] completed=\(forBlockedAction ? false : reflection.taskCompleted), progress=\(reflection.goalProgressPct)%, next=\(reflection.nextActionPlan)\(defectSuffix)"
                 kvForReflect.commitTurn(
                     userText: "[MODE: POST_BURST_REFLECT] \(reason)",
                     image: nil,
@@ -4924,26 +5071,46 @@ extension Session {
                     "completed": String(reflection.taskCompleted),
                     "continue": String(reflection.shouldContinue),
                     "progress_made": String(reflection.progressMade),
-                    "progress_pct": String(reflection.goalProgressPct)
+                    "progress_pct": String(reflection.goalProgressPct),
+                    "single_call": singleNetworkCall ? "true" : "false"
                 ]
             )
             return reflection
         }
 
         enum MidReflectOutcome { case proceed(vetoed: Bool), continueLoop, finish(String) }
-        func applyMidTaskReflection(_ reflection: PostBurstReflection, planNote: String, turnGen: UInt64?) async throws -> MidReflectOutcome {
+        func applyMidTaskReflection(
+            _ reflection: PostBurstReflection,
+            planNote: String,
+            turnGen: UInt64?,
+            allowFinishOnComplete: Bool = true
+        ) async throws -> MidReflectOutcome {
+            if let gate = LiveDispatchGate.current, gate.generation != turnGen || gate.isPaused {
+                clearPointerMarker()
+                textInputLicense = nil
+                try await gate.wait()
+                try guardCurrent(id)
+                frame = try await observe(pid, id: id)
+                try guardCurrent(id)
+                return .continueLoop
+            }
             let check = verifyChecklistCompletion(reflection)
-            if check.completed && !reflection.shouldContinue {
-                if let gate = LiveDispatchGate.current, gate.generation != turnGen || gate.isPaused {
-                    clearPointerMarker()
-                    try await gate.wait()
-                    try guardCurrent(id)
-                    frame = try await observe(pid, id: id)
-                    try guardCurrent(id)
-                    return .continueLoop
+            if allowFinishOnComplete && check.completed && !reflection.shouldContinue {
+                if case .mismatch(let mismatchReason, _, _) = ArithmeticVerificationGuard.verify(
+                    goal: effectivePlanningGoal(for: actionGoal),
+                    evidence: reflection.verifiedEvidence,
+                    summary: reflection.verifiedEvidence
+                ) {
+                    history.append("【结果核验拦截】\(mismatchReason)")
+                    return .proceed(vetoed: true)
                 }
                 try DesktopCapture.ensure(frame)
                 return .finish(reflection.verifiedEvidence.isEmpty ? "已完成目标任务。" : reflection.verifiedEvidence)
+            }
+            if !allowFinishOnComplete && reflection.taskCompleted && !reflection.shouldContinue {
+                let obsNote = reflection.verifiedEvidence.trimmed.isEmpty ? "当前画面可能已处于目标状态" : reflection.verifiedEvidence.trimmed
+                history.append("【重复拦截纠错提示】质检未将未执行操作直接判完成；提示：\(obsNote)。请亲自对照最新截图核实：若全部目标确实已达成请返回 done(completion=verified) 并写出画面依据，否则请更换目标或操作方式。")
+                return .proceed(vetoed: false)
             }
             if let veto = check.vetoReason {
                 checklist.updateRemaining(veto)
@@ -4962,10 +5129,20 @@ extension Session {
         func runPostBurstReflectorSafe(
             reason: String,
             doneClaim: String? = nil,
-            view: Observation
+            view: Observation,
+            singleNetworkCall: Bool = false,
+            forBlockedAction: Bool = false,
+            expectedTurnGen: UInt64? = nil
         ) async throws -> PostBurstReflection? {
             do {
-                return try await runPostBurstReflector(reason: reason, doneClaim: doneClaim, view: view)
+                return try await runPostBurstReflector(
+                    reason: reason,
+                    doneClaim: doneClaim,
+                    view: view,
+                    singleNetworkCall: singleNetworkCall,
+                    forBlockedAction: forBlockedAction,
+                    expectedTurnGen: expectedTurnGen
+                )
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -5123,12 +5300,20 @@ extension Session {
                     activeBatch = nil
                 }
             }
-            if let gate = LiveDispatchGate.current, try await gate.wait() {
-                try guardCurrent(id)
-                clearPointerMarker()
-                pendingStepActions.removeAll()
-                frame = try await observe(pid, id: id)
-                try guardCurrent(id)
+            if let gate = LiveDispatchGate.current {
+                let waited = try await gate.wait()
+                let curGen = gate.generation
+                if waited || curGen != lastObservedGateGeneration {
+                    try guardCurrent(id)
+                    lastObservedGateGeneration = curGen
+                    textInputLicense = nil
+                    if waited {
+                        clearPointerMarker()
+                        pendingStepActions.removeAll()
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                    }
+                }
             }
             if let owner = liveJob, liveFirst, !webrtc.ownsLiveTurn(owner) {
                 pendingLive = nil
@@ -5331,7 +5516,7 @@ extension Session {
             }
             let stepThoughtBox = StepThoughtBox()
             var alignment: ClickAlignment?
-            func runPlan(_ prov: Provider, planHistory: [String]) async throws -> Action? {
+            func runPlan(_ prov: Provider, planHistory: [String], maxOutputTokensOverride: Int? = nil) async throws -> Action? {
                 activeBatch?.invalidate()
                 activeBatch = nil
                 if prov.preferences.apiProtocol.isRealtimeProtocol {
@@ -5389,7 +5574,9 @@ extension Session {
                    marker.bounds.close(to: planningFrame.bounds, tolerance: 2),
                    let marked = PointerMarkerAnnotation.annotate(image: planningFrame.picture.image, point: marker.point, in: planningFrame.bounds) {
                     annotatedJPEG = marked
-                    if lastPointerWasIneffective {
+                    if lastPointerWasBlocked {
+                        context.append("【红十字落点标记（上次实际点击，本次重复提议已被拦截未执行）】图中红十字仅标示之前实际点击过的无效落点，你刚才重复提议的点击已被本机拦截未派发。请核对最新画面是否其实已处于目标态（若是请直接推进或 done），否则请换坐标、换目标控件或改用快捷键。")
+                    } else if lastPointerWasIneffective {
                         context.append("【红十字落点自纠】图中红十字准星标出了上一步未生效动作的实际落点。请肉眼核对偏差方向，重新校准坐标或改用快捷键/其他路径，切勿重复点击完全相同坐标。")
                     } else {
                         context.append("【红十字落点标记】图中红十字标出了上一步鼠标实际落点，请核对是否命中预期目标，若偏离到邻近按钮或表头请按肉眼偏差修正坐标。")
@@ -5481,6 +5668,7 @@ extension Session {
                     kvSession: kvForTurn,
                     ephemeral: false,
                     allowMicroBatch: allowMicroBatch,
+                    maxOutputTokensOverride: maxOutputTokensOverride,
                     history: context,
                     apps: practiceMode ? ["练习会话"] : offeredApps.plannerLines
                 ) { [weak self] event in
@@ -5577,10 +5765,33 @@ extension Session {
             }
             func planWithRecovery() async throws -> Action? {
                 var retries = 0
+                var truncationRetries = 0
+                var outputBudgetOverride: Int? = nil
                 var context = history
                 while let provider = activeProvider {
                     do {
-                        return try await runPlan(provider, planHistory:context)
+                        return try await runPlan(provider, planHistory: context, maxOutputTokensOverride: outputBudgetOverride)
+                    } catch let truncErr as OutputTruncatedError {
+                        try guardCurrent(id)
+                        guard truncationRetries < 2,
+                              let nextBudget = OutputTokenBudget.nextEscalatedBudget(after: truncErr.usedBudget) else {
+                            throw truncErr
+                        }
+                        truncationRetries += 1
+                        outputBudgetOverride = nextBudget
+                        // Discard incomplete truncated turn cleanly; preserve all already-completed steps.
+                        pendingKVCommit = nil
+                        pendingStepActions.removeAll()
+                        activeBatch?.invalidate()
+                        activeBatch = nil
+                        streamingDrawings.removeAll()
+                        measure("model.retry", modelStart,
+                                "输出触及上限（\(truncErr.usedBudget) tokens）被截断且未执行，已扩容至 \(nextBudget) tokens 重试当前步骤。",
+                                frame: frame, route: activeProvider?.preferences.model,
+                                details: ["reason": truncErr.reason, "from_tokens": String(truncErr.usedBudget), "to_tokens": String(nextBudget)])
+                        context = history + [
+                            "【输出截断自动恢复】上一步回复因触及输出长度上限（\(truncErr.usedBudget) tokens）被截断且未执行任何操作。已自动将输出上限提升至 \(nextBudget) tokens，请仅针对当前这一步返回完整、精简的可执行动作（勿重复已完成步骤；大段表格/文件写入请用简洁的 Python/shell 脚本一次性生成）。"
+                        ]
                     } catch let rateErr as RateLimitError {
                         try guardCurrent(id)
                         guard retries < 2,
@@ -5668,6 +5879,7 @@ extension Session {
             try guardCurrent(id)
             if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
                 clearPointerMarker()
+                textInputLicense = nil
                 try await gate.wait()
                 try guardCurrent(id)
                 pendingStepActions.removeAll()
@@ -5891,6 +6103,37 @@ extension Session {
                     }
                 }
 
+                // P0 local deterministic arithmetic verification BEFORE expensive done_audit LLM calls
+                // (never commits false completed=true into sharedKV or wipes checklist on mismatch).
+                if !practiceMode && !guide {
+                    let arithGoal = effectivePlanningGoal(for: actionGoal)
+                    let arithEvidence = a.evidence ?? ""
+                    let arithSummary = a.summary ?? a.desc
+                    if case .mismatch(let mismatchReason, let expectedExpr, let expectedVal) = ArithmeticVerificationGuard.verify(
+                        goal: arithGoal,
+                        evidence: arithEvidence,
+                        summary: arithSummary
+                    ) {
+                        pendingKVCommit = nil
+                        arithmeticVetoes += 1
+                        measure("goal.arithmetic_mismatch", .init(), mismatchReason, frame: frame, details: [
+                            "expected_expr": expectedExpr,
+                            "expected_val": ArithmeticVerificationGuard.formatNumber(expectedVal),
+                            "veto": String(arithmeticVetoes)
+                        ])
+                        if arithmeticVetoes >= 2 {
+                            finish(.question, mismatchReason)
+                            return nil
+                        }
+                        history.append("【结果核验拦截】\(mismatchReason)")
+                        clearPointerMarker()
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        completion.reobserved()
+                        continue
+                    }
+                }
+
                 // Same-model low-thinking Post-Burst Quality Reflector: eliminates premature `done`
                 // on complex/multi-step tasks (even when `inAppEffects >= 1`), while skipping at 0ms
                 // for simple 1-2 step clicks!
@@ -5904,7 +6147,7 @@ extension Session {
                        doneAudits: postBurstDoneAudits,
                        hasUnresolvedChecklist: !checklist.outcomes.isEmpty && !checklist.remaining.trimmed.isEmpty
                    ),
-                   let reflection = try await runPostBurstReflectorSafe(reason: "done_audit", doneClaim: a.desc, view: frame) {
+                   let reflection = try await runPostBurstReflectorSafe(reason: "done_audit", doneClaim: a.desc, view: frame, expectedTurnGen: turnGeneration) {
                     try guardCurrent(id)
                     lastReflectedDoneStep = step
                     let check = verifyChecklistCompletion(reflection)
@@ -5992,6 +6235,7 @@ extension Session {
                 // A stale terminal claim cannot seal a newer observation.
                 if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
                     clearPointerMarker()
+                    textInputLicense = nil
                     try await gate.wait()
                     try guardCurrent(id)
                     pendingStepActions.removeAll()
@@ -6238,55 +6482,82 @@ extension Session {
                     if activeSiteReview==nil {pendingQuery=nil}
                 }
             }
-            let hasFocusedInputRole = ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(frame.ax.focusedRole)
-            if hasFocusedInputRole { editorActivatedInRun = true }
-            if a.kind == .text, !practiceMode, !strictForRun, !editorActivatedInRun, !hasFocusedInputRole {
-                let candidateInputs = frame.ax.items.filter { item in
-                    !item.windowControl && item.isEditableInput &&
-                    SearchEvidence.eligibleEditor(role: item.role, label: item.label, identifier: "", rect: item.frame, webPage: true)
-                }
-                if candidateInputs.count == 1, let soleInput = candidateInputs.first {
-                    let focusPt = soleInput.frame.center
-                    let focusExec = makeExecutor()
-                    let focusAct = Action(kind: .click, x: UnitPoint(focusPt, in: frame.bounds).x, y: UnitPoint(focusPt, in: frame.bounds).y, count: 1, button: "left")
-                    if (try? await focusExec.perform(focusAct, frame: frame, hit: soleInput, preferAX: false, currentCursor: cursorPosition)) != nil {
-                        clearRecentScrollMemory()
-                        editorActivatedInRun = true
-                        measure("input.autofocus", .init(), "输入前自动点击唯一搜索框获取焦点", frame: frame, target: focusPt, route: "autofocus.single")
-                        try? await Task.sleep(for: .milliseconds(95))
-                        frame = try await observe(pid, id: id)
+            if let curGen = LiveDispatchGate.current?.generation, curGen != lastObservedGateGeneration {
+                lastObservedGateGeneration = curGen
+                textInputLicense = nil
+            }
+            if let lic = textInputLicense, !lic.matches(frame) {
+                textInputLicense = nil
+            }
+            var textGateDecision: TextInputGate.Decision? = nil
+            if a.kind == .text, !practiceMode {
+                var decision = TextInputGate.evaluate(text: a.text ?? "", in: frame, license: textInputLicense)
+                if !strictForRun, !decision.allowed, case .deny(.noVerifiedTextTarget) = decision {
+                    let candidateInputs = frame.ax.items.filter { item in
+                        !item.windowControl && item.isEditableInput &&
+                        SearchEvidence.eligibleEditor(role: item.role, label: item.label, identifier: "", rect: item.frame, webPage: true)
+                    }
+                    if candidateInputs.count == 1, let soleInput = candidateInputs.first {
+                        let focusPt = soleInput.frame.center
+                        let focusExec = makeExecutor()
+                        let focusAct = Action(kind: .click, x: UnitPoint(focusPt, in: frame.bounds).x, y: UnitPoint(focusPt, in: frame.bounds).y, count: 1, button: "left")
+                        if (try? await focusExec.perform(focusAct, frame: frame, hit: soleInput, preferAX: false, currentCursor: cursorPosition)) != nil {
+                            clearRecentScrollMemory()
+                            measure("input.autofocus", .init(), "输入前自动点击唯一输入框获取焦点", frame: frame, target: focusPt, route: "autofocus.single")
+                            try? await Task.sleep(for: .milliseconds(95))
+                            frame = try await observe(pid, id: id)
+                            if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                                textInputLicense = nil
+                                lastObservedGateGeneration = gate.generation
+                                try await gate.wait()
+                                try guardCurrent(id)
+                                frame = try await observe(pid, id: id)
+                                continue
+                            }
+                            if TextInputGate.isEditableFocus(in: frame) {
+                                textInputLicense = TextInputLicense(
+                                    pid: frame.pid,
+                                    windowID: frame.windowID,
+                                    windowTitle: frame.ax.windowTitle,
+                                    focusedRole: frame.ax.focusedRole,
+                                    focusedFrame: frame.ax.focusedFrame,
+                                    source: .clickedEditableControl,
+                                    numericOnly: false
+                                )
+                            }
+                            decision = TextInputGate.evaluate(text: a.text ?? "", in: frame, license: textInputLicense)
+                        }
                     }
                 }
-                if !editorActivatedInRun && !["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(frame.ax.focusedRole) {
+                textGateDecision = decision
+                if case .deny(let denyReason) = decision {
                     rejected += 1
-                    guard rejected <= 2 else { throw DiveError("未聚焦任何输入框，未执行盲输。") }
+                    guard rejected <= 2 else { throw DiveError("未确认可安全输入的目标，未执行盲输（\(denyReason.rawValue)）。") }
                     clearPointerMarker()
-                    measure("input.skipped", .init(), "当前未聚焦输入框，拦截无焦点输入", frame: frame)
+                    measure("input.skipped", .init(), "拦截无确认输入目标的 text（\(denyReason.rawValue)）", frame: frame,
+                            details: ["deny_reason": denyReason.rawValue, "focused_role": frame.ax.focusedRole])
                     if config.apiProtocol.isRealtimeProtocol { await client.resetSession() }
-                    history.append("当前没有聚焦任何输入框（焦点仍在 \(frame.ax.focusedRole.isEmpty ? "窗口背景" : frame.ax.focusedRole)，刚才的文字未输入）！必须先用 click 准确点击搜索框或输入框内部获取光标焦点，下一轮再发送 text。")
+                    let reasonMsg: String = {
+                        switch denyReason {
+                        case .secureInput:
+                            return "[BLOCKED · 未执行] 当前处于受保护/密码输入区域，已拦截键入。"
+                        case .axUnavailable:
+                            return "[BLOCKED · 未执行] 当前窗口控件信息尚未就绪（AX 未返回），禁止盲输。请先等待或点击具体输入框后再输入。"
+                        case .nonEditableContainer, .nonEditableCell:
+                            return "[BLOCKED · 未执行] 当前焦点（\(frame.ax.focusedRole)）属于列表或不可编辑单元格，未执行键入！请先 click 或双击可编辑输入框/编辑区域，确认可输入后再发送 text。"
+                        case .numericPayloadRequired:
+                            return "[BLOCKED · 未执行] 当前仅检测到数字/运算按键面板，仅允许键入标准数值或算式字符（如 363*178），未执行非数值键入。"
+                        case .noVerifiedTextTarget:
+                            return "[BLOCKED · 未执行] 当前没有聚焦可编辑输入框（焦点在 \(frame.ax.focusedRole.isEmpty ? "窗口背景" : frame.ax.focusedRole)，刚才的文字未输入）！请先用 click 准确点击输入框获取光标焦点，下一轮再发送 text。"
+                        }
+                    }()
+                    history.append(reasonMsg)
                     frame = try await observe(pid, id: id)
                     continue
                 }
             }
-            if policy.uselessRepeat(a,in:frame) || priorLiveTap?.repeats(a, in: frame) == true {
-                pendingStepActions.removeAll()
-                clearPointerMarker()
-                measure("input.skipped",.init(),"该位置上一次点击无效，不重复点击",frame:frame,target:point)
-                rejected+=1
-                if rejected > 2 {
-                    if !practiceMode { finish(.question, "多次点击该位置均未生效，请确认目标位置或提示我换一种操作方式。"); return nil }
-                    throw DiveError("未找到有效控件，已跳过重复点击。")
-                }
-                if let deadZone = policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace) { history.append(deadZone) }
-                history.append("该位置刚才已点击过，没有可靠的生效证据。请重新核对目标，不要重复点击，未确认焦点时禁止输入。")
-                frame=try await observe(pid,id:id)
-                continue
-            }
             var hit:AXItem?
             if let point {
-                if !practiceMode {
-                    onClearTarget?(point, CGRect(x: point.x - 42, y: point.y - 26, width: 84, height: 52))
-                }
                 if practiceMode {hit=practice.hit(point,in:frame)}
                 else {hit=await desktop.hit(point,in:frame)}
             }
@@ -6294,6 +6565,113 @@ extension Session {
             let item = frame.ax.items.first(where:{$0.id==a.id}) ?? hit
             guard hit?.isProtectedInput != true, item?.isProtectedInput != true else {
                 throw DiveError("目标是受保护的输入区域，未派发操作。")
+            }
+            if policy.uselessRepeat(a, in: frame, currentHit: item) || priorLiveTap?.repeats(a, in: frame) == true {
+                pendingStepActions.removeAll()
+                pendingKVCommit = nil
+                activeBatch?.invalidate()
+                activeBatch = nil
+                let verdict = policy.recordBlockedRepeat(a, in: frame, currentHit: item, maxConsecutiveLimit: 3)
+                let blockedCoord = point.map { pt -> String in
+                    let up = UnitPoint(pt, in: frame.bounds)
+                    return formatCoordPair(up.x, up.y, in: frame, space: activeCoordSpace)
+                } ?? a.desc(coordinateSpace: activeCoordSpace, imageSize: CGSize(width: frame.picture.image.width, height: frame.picture.image.height))
+                // Preserve previous real pointer marker & visual reference (marked explicitly as BLOCKED, NOT executed).
+                if lastPointerMarker != nil {
+                    shouldAnnotateNextFrame = true
+                    lastPointerWasIneffective = true
+                    lastPointerWasBlocked = true
+                }
+                let actualClicks: Int
+                let blockedRepeats: Int
+                let isPingPong: Bool
+                let isExhausted: Bool
+                switch verdict {
+                case .firstIntercept(let ac, let br):
+                    actualClicks = ac; blockedRepeats = br; isPingPong = false; isExhausted = false
+                case .repeatedIntercept(let ac, let br):
+                    actualClicks = ac; blockedRepeats = br; isPingPong = false; isExhausted = false
+                case .pingPongDetected(let ac, let br):
+                    actualClicks = ac; blockedRepeats = br; isPingPong = true; isExhausted = false
+                case .exhausted(let ac, let br):
+                    actualClicks = ac; blockedRepeats = br; isPingPong = policy.isBlockedPingPong(a, in: frame); isExhausted = true
+                }
+                measure("input.skipped", .init(),
+                        "拦截重复点击提议（该区已实际点击 \(actualClicks) 次，已拦截重复提议 \(blockedRepeats) 次）",
+                        frame: frame, target: point,
+                        details: [
+                            "actual_clicks_at_spot": String(actualClicks),
+                            "actual_clicks_total": String(policy.actualClickCount),
+                            "blocked_repeats_consecutive": String(blockedRepeats),
+                            "blocked_repeats_total": String(policy.blockedRepeatCount),
+                            "ping_pong": isPingPong ? "true" : "false"
+                        ])
+                if let deadZone = policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace) {
+                    history.append(deadZone)
+                }
+                let pingPongTag = isPingPong ? "（检测到 A↔B 往返循环）" : ""
+                history.append("[BLOCKED · 未执行] 你刚才提议 click \(blockedCoord) 已被本机拦截未点击\(pingPongTag)（该位置已实际点击 \(actualClicks) 次，连续拦截重复提议 \(blockedRepeats) 次）。请严格区分：本次没有执行点击！请对照最新画面核实：1) 目标是否其实已处于预期状态（若是请直接推进下一步或 done）；2) 若未生效请更换目标坐标、改用快捷键/键盘输入或换操作方式；3) 若确实阻塞请 ask 说明具体原因。")
+
+                // P1: Trigger at most ONE single-network-call bounded reflection when repeated proposals persist
+                // (or ping-pong detected), strictly cancellable on voice barge-in and forbidden from auto-finishing.
+                let shouldRunBoundedRescue = !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil &&
+                    repeatRescueReflectionsUsed < 1 &&
+                    (isPingPong || blockedRepeats == 2)
+                if shouldRunBoundedRescue {
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                        clearPointerMarker()
+                        textInputLicense = nil
+                        lastObservedGateGeneration = gate.generation
+                        try await gate.wait()
+                        try guardCurrent(id)
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        continue
+                    }
+                    repeatRescueReflectionsUsed += 1
+                    if let reflection = try await runPostBurstReflectorSafe(
+                        reason: isPingPong ? "blocked_ping_pong" : "blocked_repeat",
+                        view: frame,
+                        singleNetworkCall: true,
+                        forBlockedAction: true,
+                        expectedTurnGen: turnGeneration
+                    ) {
+                        try guardCurrent(id)
+                        switch try await applyMidTaskReflection(
+                            reflection,
+                            planNote: "【重复拦截纠错建议】\(reflection.nextActionPlan)",
+                            turnGen: turnGeneration,
+                            allowFinishOnComplete: false
+                        ) {
+                        case .continueLoop: continue
+                        case .finish(let text): return text
+                        case .proceed: break
+                        }
+                        continue
+                    } else if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                        clearPointerMarker()
+                        textInputLicense = nil
+                        try await gate.wait()
+                        try guardCurrent(id)
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        continue
+                    }
+                }
+                if isExhausted {
+                    let honestMsg = actualClicks <= 1
+                        ? "该位置上次实际点击 1 次未确认生效，后续 \(blockedRepeats) 次重复点击提议已被拦截；请确认目标位置或提示我换一种操作方式。"
+                        : "该位置已实际点击 \(actualClicks) 次均未确认生效（另拦截 \(blockedRepeats) 次重复点击提议），请确认目标位置或提示我换一种操作方式。"
+                    if !practiceMode { finish(.question, honestMsg); return nil }
+                    throw DiveError("未找到有效控件，已跳过重复点击。")
+                }
+                frame = try await observe(pid, id: id)
+                continue
+            }
+            if let point, !practiceMode {
+                onClearTarget?(point, CGRect(x: point.x - 42, y: point.y - 26, width: 84, height: 52))
             }
             if liveTap != nil, let proposal, proposal.request.decision.kind == .click, let point,
                !proposal.source.supports(proposal.request.decision.text, at: point, in: frame, hit: hit) {
@@ -6562,7 +6940,7 @@ extension Session {
                 burstStepsSinceReflect += 1
                 if let err = shellStagnationErr {
                     if !isDualBrainStage && midTaskSoftRescues < 2,
-                       let reflection = try await runPostBurstReflectorSafe(reason: "shell_stagnation_rescue", view: frame) {
+                       let reflection = try await runPostBurstReflectorSafe(reason: "shell_stagnation_rescue", view: frame, expectedTurnGen: turnGeneration) {
                         try guardCurrent(id)
                         midTaskSoftRescues += 1
                         lastMidTaskReflectStep = step
@@ -6574,6 +6952,15 @@ extension Session {
                         case .finish(let text): return text
                         case .proceed: break
                         }
+                    } else if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                        clearPointerMarker()
+                        textInputLicense = nil
+                        lastObservedGateGeneration = gate.generation
+                        try await gate.wait()
+                        try guardCurrent(id)
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        continue
                     } else {
                         throw err
                     }
@@ -6591,7 +6978,7 @@ extension Session {
                         lastMidTaskReflectStep = step
                         lastMidTaskReflectAt = .now
                     }
-                    if let reflection = try await runPostBurstReflectorSafe(reason: shellRes.succeeded ? "burst_checkpoint" : "shell_error", view: frame) {
+                    if let reflection = try await runPostBurstReflectorSafe(reason: shellRes.succeeded ? "burst_checkpoint" : "shell_error", view: frame, expectedTurnGen: turnGeneration) {
                         try guardCurrent(id)
                         if !reflection.nextActionPlan.isEmpty {
                             history.append("【阶段质检建议】\(reflection.nextActionPlan)")
@@ -7135,6 +7522,8 @@ extension Session {
                     // another action, never retry a partially delivered drag.
                     try guardCurrent(id)
                     clearPointerMarker()
+                    textInputLicense = nil
+                    lastObservedGateGeneration = LiveDispatchGate.current?.generation
                     clearRecentScrollMemory()
                     fence.finish(for: stepKey)
                     desktop.markActionCompleted()
@@ -7171,6 +7560,8 @@ extension Session {
                 } catch TargetMoved.beforeDispatch where LiveDispatchGate.current != nil && (!LiveDispatchGate.mayCommit || LiveDispatchGate.current?.generation != gateGeneration) {
                     try guardCurrent(id)
                     clearPointerMarker()
+                    textInputLicense = nil
+                    lastObservedGateGeneration = LiveDispatchGate.current?.generation
                     policy = previousPolicy
                     try await LiveDispatchGate.beforeInput()
                     try guardCurrent(id)
@@ -7212,10 +7603,6 @@ extension Session {
             driftExemptions = 0
             if ![.wait, .inspect, .done, .ask].contains(a.kind) {
                 markInteractiveActionDispatched()
-            }
-            if [.click, .clickElement, .search].contains(a.kind) ||
-               (a.kind == .key && a.keys?.contains(where: { ["L", "F", "K", "P", "SPACE", "TAB"].contains($0) }) == true) {
-                editorActivatedInRun = true
             }
             if a.effect {rejected=0}
             if a.kind == .text {
@@ -7259,11 +7646,29 @@ extension Session {
                 episodicArchive.appendAsync(step: step, observation: frame, label: "post_action", note: "\(a.kind.rawValue) -> \(postFeedback.evidence.rawValue)", expectedGeneration: archiveGen)
             }
             activeBatch?.observed(postFeedback, action: a)
+            textInputLicense = TextInputGate.updatedLicense(
+                previous: textInputLicense,
+                after: a,
+                before: previous,
+                after: frame,
+                feedback: postFeedback,
+                hit: item,
+                priorDecision: textGateDecision
+            )
             burstStepsSinceReflect += 1
             var changed: Bool = false
             var hitStagnationError: Error? = nil
             do {
-                changed = try policy.accept(postFeedback, before: previous, action: a)
+                changed = try policy.accept(
+                    postFeedback,
+                    before: previous,
+                    action: a,
+                    riskLevel: local.effectiveRisk,
+                    targetRole: role,
+                    targetLabel: reviewLabel,
+                    hitFrame: item?.frame ?? hit?.frame,
+                    isWindowControlHit: item?.windowControl == true || hit?.windowControl == true
+                )
             } catch {
                 hitStagnationError = error
             }
@@ -7292,13 +7697,14 @@ extension Session {
                 lastPointerMarker = (point: markerPt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds)
                 shouldAnnotateNextFrame = true
                 lastPointerWasIneffective = (!changed && postFeedback.evidence != .focusReady) || cycleLen > 0
+                lastPointerWasBlocked = false
             } else {
                 clearPointerMarker()
             }
             var reflectedThisStep = false
             if let stagnationErr = hitStagnationError {
                 if !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && midTaskSoftRescues < 2,
-                   let reflection = try await runPostBurstReflectorSafe(reason: "stagnation_rescue", view: frame) {
+                   let reflection = try await runPostBurstReflectorSafe(reason: "stagnation_rescue", view: frame, expectedTurnGen: turnGeneration) {
                     try guardCurrent(id)
                     reflectedThisStep = true
                     midTaskSoftRescues += 1
@@ -7315,6 +7721,15 @@ extension Session {
                     case .finish(let text): return text
                     case .proceed: break
                     }
+                } else if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
+                    clearPointerMarker()
+                    textInputLicense = nil
+                    lastObservedGateGeneration = gate.generation
+                    try await gate.wait()
+                    try guardCurrent(id)
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
                 } else {
                     measure("verify.failed", verifyStart, stagnationErr.localizedDescription.redacted.compact, frame: frame, target: point,
                             change: postFeedback.change, route: postFeedback.route)
@@ -7332,7 +7747,7 @@ extension Session {
                     burstStepsSinceReflect = 0; if cycleLen > 0 { cycleDetector.reset() }
                     lastMidTaskReflectStep = step; lastMidTaskReflectAt = .now; activeBatch?.invalidate(); activeBatch = nil
                 }
-                if let reflection = try await runPostBurstReflectorSafe(reason: cycleLen > 0 ? "cycle_\(cycleLen)" : "ineffective", view: frame) {
+                if let reflection = try await runPostBurstReflectorSafe(reason: cycleLen > 0 ? "cycle_\(cycleLen)" : "ineffective", view: frame, expectedTurnGen: turnGeneration) {
                     try guardCurrent(id)
                     reflectedThisStep = true
                     let vetoed: Bool
@@ -7368,7 +7783,19 @@ extension Session {
             measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:postFeedback.change,route:postFeedback.route)
             let thoughtNote = stepThoughtBox.text.isEmpty ? "" : "（该步意图：\(String(stepThoughtBox.text.redacted.compact.prefix(72)))）"
             let stepEvidence = a.evidence(in: previous, coordinateSpace: activeCoordSpace)
-            history.append("第\(step)步：\(previous.name) / \(stepEvidence)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
+            let statusTag: String = {
+                if changed || postFeedback.evidence == .focusReady {
+                    return "[EXECUTED · 已确认生效]"
+                }
+                if postFeedback.evidence == .loading {
+                    return "[EXECUTED · 暂时无法确认（画面仍在加载切换）]"
+                }
+                if postFeedback.evidence == .background {
+                    return "[EXECUTED · 暂时无法确认（页面他处有变化，未自动判生效，请结合前后图自行核实）]"
+                }
+                return "[EXECUTED · 未检测到变化（可能是点偏，也可能是目标已处于预期状态）]"
+            }()
+            history.append("第\(step)步 \(statusTag)：\(previous.name) / \(stepEvidence)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
             if let hint = postFeedback.plannerHint {
                 history.append(hint)
             }

@@ -211,6 +211,8 @@ struct AXContext: Sendable {
     var scrollAreas: [CGRect] = []
     /// Safe non-content boolean for non-secure editable inputs (read via kAXNumberOfCharactersAttribute only).
     var focusedIsEmpty: Bool? = nil
+    /// Safe non-content boolean indicating whether the focused AX element reports settable `kAXValueAttribute`.
+    var focusedIsEditable: Bool? = nil
     /// Local verification only. Store geometry, never text or AX values.
     var textRegions: [CGRect] = []
     /// Local-only fingerprints of non-editable labels in the focused window.
@@ -330,9 +332,25 @@ final class AXInspector: Sendable {
             }
             return nil
         }()
+        let focusEditable: Bool? = {
+            guard let focusElem, let focus, !focus.secure else { return nil }
+            // Only query kAXValueAttribute settability on text-capable roles & AXCell.
+            // Never query non-text AppKit controls (AXCheckBox, AXSwitch, AXRadioButton, AXSlider,
+            // AXDisclosureTriangle, AXScrollBar) whose boolean/numeric AXValue is also settable.
+            let textOrCellRoles: Set<String> = [
+                "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+                "AXDateField", "AXTimeField", "AXCell"
+            ]
+            guard textOrCellRoles.contains(focus.role) else { return false }
+            var settable = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(focusElem, kAXValueAttribute as CFString, &settable) == .success else {
+                return nil
+            }
+            return settable.boolValue
+        }()
         return AXContext(windowTitle: root.label, windowFrame: windowFrame, items: result,
                          focusedRole: focus?.role ?? "", secure: false, focusedFrame: focusFrame,
-                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty,
+                         scrollAreas: scrollAreas, focusedIsEmpty: focusEmpty, focusedIsEditable: focusEditable,
                          textRegions: textRegions, readouts: readouts)
     }
 

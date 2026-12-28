@@ -811,15 +811,43 @@ struct ProgressGuard {
         }
         return repeatableEditChords.contains(normalized.joined(separator: "+"))
     }
+    enum BlockedRepeatVerdict: Equatable, Sendable {
+        case firstIntercept(actualClicks: Int, blockedRepeats: Int)
+        case repeatedIntercept(actualClicks: Int, blockedRepeats: Int)
+        case pingPongDetected(actualClicks: Int, blockedRepeats: Int)
+        case exhausted(actualClicks: Int, blockedRepeats: Int)
+    }
+
     private struct StagnantSpot: Sendable {
         let pid: pid_t
         let window: CGWindowID
         let point: CGPoint
         let unit: UnitPoint
+        let hitFrame: CGRect?
+        let riskLevel: RiskLevel
+        let isHighRiskOrToggle: Bool
+        let role: String
+        let label: String
+        let recordedStateRevision: Int
+        let triggerPoint: CGPoint?
+        var actualClicks: Int
+        var failedAfterNonClickContextCount: Int
+    }
+    private struct PingPongPair: Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let triggerPoint: CGPoint
+        let stagnantPoint: CGPoint
+    }
+    private struct BlockedProposalEntry: Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let point: CGPoint
     }
     private static let maxStagnantSpots = 6
     private static let maxConsecutiveSameRun = 12
-    private static func hitLabel(for action: Action, in frame: Observation) -> String {
+    private static func hitLabel(for action: Action, in frame: Observation, explicitLabel: String = "") -> String {
+        if !explicitLabel.trimmed.isEmpty { return explicitLabel.trimmed }
         guard [.click, .clickElement].contains(action.kind) else { return "" }
         if let id = action.id {
             return frame.ax.items.first(where: { $0.id == id })?.label ?? ""
@@ -828,46 +856,203 @@ struct ProgressGuard {
         let hits = frame.ax.items.filter { $0.frame.contains(point) && !$0.label.trimmed.isEmpty }
         return hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })?.label ?? ""
     }
-    private static func isDeleteOrSendingClick(_ action: Action, in frame: Observation) -> Bool {
+    private static func hitRole(for action: Action, in frame: Observation, explicitRole: String = "") -> String {
+        if !explicitRole.trimmed.isEmpty { return explicitRole.trimmed }
+        guard [.click, .clickElement].contains(action.kind) else { return "" }
+        if let id = action.id {
+            return frame.ax.items.first(where: { $0.id == id })?.role ?? ""
+        }
+        guard let point = try? action.target(in: frame) else { return "" }
+        let hits = frame.ax.items.filter { $0.frame.contains(point) }
+        return hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })?.role ?? ""
+    }
+    private static func isDeleteOrSendingClick(_ action: Action, in frame: Observation, explicitLabel: String = "") -> Bool {
         guard [.click, .clickElement].contains(action.kind) else { return false }
-        let label = hitLabel(for: action, in: frame)
+        let label = hitLabel(for: action, in: frame, explicitLabel: explicitLabel)
         if DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: label) {
             return true
         }
         let lower = label.trimmed.lowercased()
         guard !lower.isEmpty, lower.count <= 40 else { return false }
-        let sendTerms = ["发送", "send", "提交", "发布", "回复", "submit", "publish"]
+        let sendTerms = [
+            "发送", "send", "提交", "发布", "回复", "submit", "publish",
+            "支付", "付款", "结算", "下单", "确认订单", "pay", "checkout", "place order", "purchase"
+        ]
         return sendTerms.contains(where: lower.contains)
+    }
+    private static func isToggleOrProtectedControl(role: String, label: String) -> Bool {
+        if ["AXSwitch", "AXCheckBox"].contains(role) { return true }
+        let lower = label.trimmed.lowercased()
+        guard !lower.isEmpty, lower.count <= 40 else { return false }
+        let toggleTerms = ["播放", "暂停", "静音", "取消静音", "play", "pause", "mute", "unmute", "toggle"]
+        return toggleTerms.contains(where: lower.contains)
     }
     private var previous: Action?
     private var previousPID: pid_t?
     private var same = 0
     private var consecutiveSameRun = 0
     private(set) var ineffective = 0
+    private(set) var actualClickCount = 0
+    private(set) var blockedRepeatCount = 0
+    private(set) var consecutiveBlockedRepeats = 0
+    private(set) var interactionStateRevision = 0
     private var lastPoint: CGPoint?
     private var lastEndPoint: CGPoint?
+    private var lastEffectiveInteractionPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
+    private var lastAdvanceWasNonClick = false
+    private var lastBlockedPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
     private var stagnantClicks: [StagnantSpot] = []
+    private var protectedStagnantClicks: [StagnantSpot] = []
+    private var pingPongPairs: [PingPongPair] = []
+    private var recentBlockedProposals: [BlockedProposalEntry] = []
+    private var pingPongLockedPoints: [BlockedProposalEntry] = []
+
     mutating func resetForModelEscalation() {
         // A new planner gets a fresh budget. The last ineffective clicks still
         // belong to this window, regardless of which planner proposed them.
         ineffective = 0
         same = 0
         consecutiveSameRun = 0
+        consecutiveBlockedRepeats = 0
+        lastBlockedPoint = nil
     }
-    func uselessRepeat(_ a:Action,in frame:Observation) -> Bool {
-        guard [.click,.clickElement].contains(a.kind),
+
+    private static func matchesSpot(_ spot: StagnantSpot, at point: CGPoint, in frame: Observation) -> Bool {
+        guard spot.pid == frame.pid && spot.window == frame.windowID else { return false }
+        if hypot(spot.point.x - point.x, spot.point.y - point.y) < 15 { return true }
+        if spot.isHighRiskOrToggle || spot.riskLevel == .high,
+           let rect = spot.hitFrame, !rect.isEmpty, rect.contains(point) {
+            return true
+        }
+        return false
+    }
+
+    func actualClicks(near point: CGPoint, in frame: Observation) -> Int {
+        if let hit = protectedStagnantClicks.first(where: { Self.matchesSpot($0, at: point, in: frame) }) {
+            return hit.actualClicks
+        }
+        return stagnantClicks.first(where: { Self.matchesSpot($0, at: point, in: frame) })?.actualClicks ?? 1
+    }
+
+    func isBlockedPingPong(_ a: Action, in frame: Observation) -> Bool {
+        guard [.click, .clickElement].contains(a.kind),
               let point = try? a.target(in: frame) else { return false }
-        return stagnantClicks.contains {
+        return pingPongLockedPoints.contains {
             $0.pid == frame.pid &&
             $0.window == frame.windowID &&
             hypot($0.point.x - point.x, $0.point.y - point.y) < 15
         }
     }
+
+    func uselessRepeat(_ a: Action, in frame: Observation, currentHit: AXItem? = nil) -> Bool {
+        guard [.click, .clickElement].contains(a.kind),
+              let point = try? a.target(in: frame) else { return false }
+        // Protected high-risk / send / submit / pay / delete / toggle spots NEVER auto-release and NEVER evict.
+        if protectedStagnantClicks.contains(where: { Self.matchesSpot($0, at: point, in: frame) }) {
+            return true
+        }
+        guard let spot = stagnantClicks.first(where: { Self.matchesSpot($0, at: point, in: frame) }) else {
+            return false
+        }
+        let currentRole = currentHit?.role ?? spot.role
+        let currentLabel = currentHit?.label ?? spot.label
+        let isProtectedNow = spot.isHighRiskOrToggle ||
+            spot.riskLevel == .high ||
+            Self.isDeleteOrSendingClick(a, in: frame, explicitLabel: currentLabel) ||
+            Self.isToggleOrProtectedControl(role: currentRole, label: currentLabel)
+        if isProtectedNow {
+            return true
+        }
+        if isBlockedPingPong(a, in: frame) {
+            return true
+        }
+        // Prevent non-click oscillation bypass (e.g. Click B fails <-> Key DOWN succeeds endlessly):
+        // after >=2 failed attempts at the same spot immediately following non-click actions, keep blocked.
+        if lastAdvanceWasNonClick && spot.failedAfterNonClickContextCount >= 2 {
+            return true
+        }
+        // Only allow reusing a previously stagnant low-risk spot if our own substantive interaction
+        // on a DIFFERENT target object advanced `interactionStateRevision` since this spot failed.
+        if interactionStateRevision > spot.recordedStateRevision {
+            // Guard against A<->B ping-pong scoped strictly to the exact (A, B) pair so unrelated tools stay free.
+            if let lastEff = lastEffectiveInteractionPoint,
+               lastEff.pid == frame.pid && lastEff.window == frame.windowID {
+                let repeatsPingPong = pingPongPairs.contains { pair in
+                    pair.pid == frame.pid &&
+                    pair.window == frame.windowID &&
+                    hypot(pair.triggerPoint.x - lastEff.point.x, pair.triggerPoint.y - lastEff.point.y) < 24 &&
+                    hypot(pair.stagnantPoint.x - point.x, pair.stagnantPoint.y - point.y) < 15
+                }
+                if repeatsPingPong {
+                    return true
+                }
+            }
+            return false
+        }
+        return true
+    }
+
+    mutating func recordBlockedRepeat(_ a: Action, in frame: Observation, currentHit: AXItem? = nil, maxConsecutiveLimit: Int = 3) -> BlockedRepeatVerdict {
+        blockedRepeatCount += 1
+        let pt = (try? a.target(in: frame)) ?? frame.bounds.center
+        // Track consecutive repeats per-spot so obeying [BLOCKED] and moving to a different spot starts fresh.
+        let sameAsLastBlocked = lastBlockedPoint.map {
+            $0.pid == frame.pid && $0.window == frame.windowID && hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15
+        } ?? false
+        consecutiveBlockedRepeats = sameAsLastBlocked ? (consecutiveBlockedRepeats + 1) : 1
+        lastBlockedPoint = (pid: frame.pid, window: frame.windowID, point: pt)
+
+        let clicksAtSpot = actualClicks(near: pt, in: frame)
+        recentBlockedProposals.append(BlockedProposalEntry(pid: frame.pid, window: frame.windowID, point: pt))
+        if recentBlockedProposals.count > 12 {
+            recentBlockedProposals.removeFirst(recentBlockedProposals.count - 12)
+        }
+        // Detect A (effective) -> B (blocked) -> A (effective) -> B (blocked) ping-pong
+        if let lastEff = lastEffectiveInteractionPoint,
+           lastEff.pid == frame.pid && lastEff.window == frame.windowID {
+            let matchesPriorPair = pingPongPairs.contains { pair in
+                pair.pid == frame.pid &&
+                pair.window == frame.windowID &&
+                hypot(pair.triggerPoint.x - lastEff.point.x, pair.triggerPoint.y - lastEff.point.y) < 24 &&
+                hypot(pair.stagnantPoint.x - pt.x, pair.stagnantPoint.y - pt.y) < 15
+            }
+            if matchesPriorPair {
+                if !pingPongLockedPoints.contains(where: { $0.pid == frame.pid && $0.window == frame.windowID && hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15 }) {
+                    pingPongLockedPoints.append(BlockedProposalEntry(pid: frame.pid, window: frame.windowID, point: pt))
+                }
+                if consecutiveBlockedRepeats >= maxConsecutiveLimit {
+                    return .exhausted(actualClicks: clicksAtSpot, blockedRepeats: consecutiveBlockedRepeats)
+                }
+                return .pingPongDetected(actualClicks: clicksAtSpot, blockedRepeats: consecutiveBlockedRepeats)
+            }
+        }
+        _ = currentHit
+        if consecutiveBlockedRepeats >= maxConsecutiveLimit {
+            return .exhausted(actualClicks: clicksAtSpot, blockedRepeats: consecutiveBlockedRepeats)
+        }
+        if consecutiveBlockedRepeats == 1 {
+            return .firstIntercept(actualClicks: clicksAtSpot, blockedRepeats: consecutiveBlockedRepeats)
+        }
+        return .repeatedIntercept(actualClicks: clicksAtSpot, blockedRepeats: consecutiveBlockedRepeats)
+    }
+
+    mutating func resetConsecutiveBlockedRepeats() {
+        consecutiveBlockedRepeats = 0
+        lastBlockedPoint = nil
+    }
+
     func deadZoneSummary(for frame: Observation) -> String? {
         deadZoneSummary(for: frame, coordinateSpace: .norm1000)
     }
     func deadZoneSummary(for frame: Observation, coordinateSpace: ProviderCapabilities.CoordinateSpace) -> String? {
-        let matches = stagnantClicks.filter { $0.pid == frame.pid && $0.window == frame.windowID }
+        let protectedMatches = protectedStagnantClicks.filter { $0.pid == frame.pid && $0.window == frame.windowID }
+        let lowRiskMatches = stagnantClicks.filter { spot in
+            spot.pid == frame.pid && spot.window == frame.windowID &&
+            (spot.recordedStateRevision >= interactionStateRevision ||
+             (lastAdvanceWasNonClick && spot.failedAfterNonClickContextCount >= 2) ||
+             pingPongLockedPoints.contains { $0.pid == spot.pid && $0.window == spot.window && hypot($0.point.x - spot.point.x, $0.point.y - spot.point.y) < 15 })
+        }
+        let matches = protectedMatches + lowRiskMatches
         guard !matches.isEmpty else { return nil }
         let pw = frame.picture.image.width
         let ph = frame.picture.image.height
@@ -880,23 +1065,117 @@ struct ProgressGuard {
             }
             return "(\(spot.unit.x),\(spot.unit.y))"
         }.joined(separator: "、")
-        return "【无效落点禁区】本窗口以下坐标已验证点击无效，严禁再次点击：\(coords)"
+        return "【无效落点禁区】本窗口以下坐标在当前状态下已验证点击未生效，严禁重复点击：\(coords)"
     }
-    private mutating func recordStagnantClick(_ point: CGPoint, in frame: Observation) {
-        let duplicate = stagnantClicks.contains {
+    private mutating func recordStagnantClick(
+        _ point: CGPoint,
+        in frame: Observation,
+        action: Action,
+        riskLevel: RiskLevel,
+        targetRole: String,
+        targetLabel: String,
+        hitFrame: CGRect?
+    ) {
+        let resolvedRole = Self.hitRole(for: action, in: frame, explicitRole: targetRole)
+        let resolvedLabel = Self.hitLabel(for: action, in: frame, explicitLabel: targetLabel)
+        let resolvedFrame: CGRect? = hitFrame ?? {
+            if let id = action.id {
+                return frame.ax.items.first(where: { $0.id == id })?.frame
+            }
+            let hits = frame.ax.items.filter { $0.frame.contains(point) && !$0.windowControl }
+            return hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })?.frame
+        }()
+        let highRiskOrToggle = riskLevel == .high ||
+            Self.isDeleteOrSendingClick(action, in: frame, explicitLabel: resolvedLabel) ||
+            Self.isToggleOrProtectedControl(role: resolvedRole, label: resolvedLabel)
+        let triggerPt: CGPoint? = {
+            guard let lastEff = lastEffectiveInteractionPoint,
+                  lastEff.pid == frame.pid && lastEff.window == frame.windowID,
+                  hypot(lastEff.point.x - point.x, lastEff.point.y - point.y) >= 24 else { return nil }
+            return lastEff.point
+        }()
+        if let triggerPt {
+            let pairExists = pingPongPairs.contains {
+                $0.pid == frame.pid && $0.window == frame.windowID &&
+                hypot($0.triggerPoint.x - triggerPt.x, $0.triggerPoint.y - triggerPt.y) < 24 &&
+                hypot($0.stagnantPoint.x - point.x, $0.stagnantPoint.y - point.y) < 15
+            }
+            if !pairExists {
+                pingPongPairs.append(PingPongPair(pid: frame.pid, window: frame.windowID, triggerPoint: triggerPt, stagnantPoint: point))
+                if pingPongPairs.count > 12 { pingPongPairs.removeFirst(pingPongPairs.count - 12) }
+            }
+        }
+        if highRiskOrToggle {
+            if let idx = protectedStagnantClicks.firstIndex(where: { Self.matchesSpot($0, at: point, in: frame) }) {
+                let prev = protectedStagnantClicks[idx]
+                protectedStagnantClicks[idx] = StagnantSpot(
+                    pid: prev.pid, window: prev.window, point: prev.point, unit: prev.unit,
+                    hitFrame: prev.hitFrame ?? resolvedFrame,
+                    riskLevel: .high, isHighRiskOrToggle: true,
+                    role: resolvedRole.isEmpty ? prev.role : resolvedRole,
+                    label: resolvedLabel.isEmpty ? prev.label : resolvedLabel,
+                    recordedStateRevision: interactionStateRevision,
+                    triggerPoint: triggerPt ?? prev.triggerPoint,
+                    actualClicks: prev.actualClicks + 1,
+                    failedAfterNonClickContextCount: prev.failedAfterNonClickContextCount
+                )
+            } else {
+                protectedStagnantClicks.append(StagnantSpot(
+                    pid: frame.pid, window: frame.windowID, point: point, unit: UnitPoint(point, in: frame.bounds),
+                    hitFrame: resolvedFrame, riskLevel: riskLevel, isHighRiskOrToggle: true,
+                    role: resolvedRole, label: resolvedLabel,
+                    recordedStateRevision: interactionStateRevision, triggerPoint: triggerPt,
+                    actualClicks: 1, failedAfterNonClickContextCount: 0
+                ))
+            }
+            return
+        }
+        if let idx = stagnantClicks.firstIndex(where: {
             $0.pid == frame.pid &&
             $0.window == frame.windowID &&
             hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        }) {
+            let prev = stagnantClicks[idx]
+            stagnantClicks[idx] = StagnantSpot(
+                pid: prev.pid,
+                window: prev.window,
+                point: prev.point,
+                unit: prev.unit,
+                hitFrame: prev.hitFrame ?? resolvedFrame,
+                riskLevel: riskLevel,
+                isHighRiskOrToggle: false,
+                role: resolvedRole.isEmpty ? prev.role : resolvedRole,
+                label: resolvedLabel.isEmpty ? prev.label : resolvedLabel,
+                recordedStateRevision: interactionStateRevision,
+                triggerPoint: triggerPt ?? prev.triggerPoint,
+                actualClicks: prev.actualClicks + 1,
+                failedAfterNonClickContextCount: prev.failedAfterNonClickContextCount + (lastAdvanceWasNonClick ? 1 : 0)
+            )
+            return
         }
-        guard !duplicate else { return }
         stagnantClicks.append(StagnantSpot(
             pid: frame.pid,
             window: frame.windowID,
             point: point,
-            unit: UnitPoint(point, in: frame.bounds)
+            unit: UnitPoint(point, in: frame.bounds),
+            hitFrame: resolvedFrame,
+            riskLevel: riskLevel,
+            isHighRiskOrToggle: false,
+            role: resolvedRole,
+            label: resolvedLabel,
+            recordedStateRevision: interactionStateRevision,
+            triggerPoint: triggerPt,
+            actualClicks: 1,
+            failedAfterNonClickContextCount: lastAdvanceWasNonClick ? 1 : 0
         ))
+        // Evict superseded low-risk spots first, then oldest low-risk spot; protected spots live separately and never evict.
         if stagnantClicks.count > Self.maxStagnantSpots {
-            stagnantClicks.removeFirst(stagnantClicks.count - Self.maxStagnantSpots)
+            if let supersededIdx = stagnantClicks.firstIndex(where: { $0.recordedStateRevision < interactionStateRevision }) {
+                stagnantClicks.remove(at: supersededIdx)
+            }
+            if stagnantClicks.count > Self.maxStagnantSpots {
+                stagnantClicks.removeFirst(stagnantClicks.count - Self.maxStagnantSpots)
+            }
         }
     }
     private mutating func releaseStagnantClicks(near point: CGPoint, in frame: Observation) {
@@ -904,6 +1183,61 @@ struct ProgressGuard {
             $0.pid == frame.pid &&
             $0.window == frame.windowID &&
             hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        }
+        protectedStagnantClicks.removeAll { Self.matchesSpot($0, at: point, in: frame) }
+        pingPongLockedPoints.removeAll {
+            $0.pid == frame.pid &&
+            $0.window == frame.windowID &&
+            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
+        }
+    }
+    private mutating func recordSubstantiveStateAdvance(
+        after action: Action,
+        before old: Observation,
+        point: CGPoint?,
+        evidence: ActionFeedback.Evidence?,
+        isWindowControlHit: Bool
+    ) {
+        // Passive background/loading, scroll, wait, or window-chrome controls NEVER advance interactive context.
+        guard action.effect, action.kind != .scroll else { return }
+        if let evidence, [.background, .loading, .unchanged].contains(evidence) { return }
+        if let pt = point, [.click, .clickElement].contains(action.kind) {
+            let isWindowChrome = isWindowControlHit || old.ax.items.contains { $0.windowControl && $0.frame.contains(pt) }
+            if isWindowChrome { return }
+            let hitToolbarHighlightOnly: Bool = {
+                if let ev = evidence, ev == .focus || ev == .focusReady || ev == .editor ||
+                    ev == .target || ev == .content || ev == .controls || ev == .window || ev == .title || ev == .output {
+                    return false
+                }
+                return evidence != nil
+            }()
+            if hitToolbarHighlightOnly { return }
+            let distinctFromStagnant = stagnantClicks.isEmpty || stagnantClicks.allSatisfy {
+                $0.pid != old.pid || $0.window != old.windowID || hypot($0.point.x - pt.x, $0.point.y - pt.y) >= 24
+            }
+            if distinctFromStagnant {
+                // Always advance state revision for distinct effective target clicks; exact (A, B) ping-pong
+                // is checked per-pair inside `uselessRepeat` so P1 never poisons unrelated tools C.
+                lastEffectiveInteractionPoint = (pid: old.pid, window: old.windowID, point: pt)
+                lastAdvanceWasNonClick = false
+                interactionStateRevision += 1
+            }
+        } else if [.text, .drag, .stroke, .key, .search, .activate, .shell].contains(action.kind) {
+            // Exclude passive full-window `.screen` noise on non-editable `.key`/`.drag`/`.stroke`
+            // (e.g. background video motion or distant web notification).
+            if let ev = evidence, ev == .screen, [.key, .drag, .stroke].contains(action.kind) {
+                if action.kind == .key && !TextInputGate.isEditableFocus(in: old) {
+                    return
+                }
+                // For drag/stroke, `.target` proves local stroke area changed; pure `.screen` outside stroke box is passive.
+                if [.drag, .stroke].contains(action.kind) {
+                    return
+                }
+            }
+            // Clear stale click trigger point so an older click A does not falsely trigger A<->B ping-pong after typing/keys.
+            lastEffectiveInteractionPoint = nil
+            lastAdvanceWasNonClick = true
+            interactionStateRevision += 1
         }
     }
     mutating func before(_ action: Action, in frame: Observation) throws {
@@ -950,9 +1284,14 @@ struct ProgressGuard {
     @discardableResult
     mutating func recordShell(exitCode: Int) throws -> Bool {
         let succeeded = (exitCode == 0)
-        stagnantClicks.removeAll()
         if succeeded {
+            stagnantClicks.removeAll()
+            pingPongLockedPoints.removeAll()
             ineffective = 0
+            resetConsecutiveBlockedRepeats()
+            lastEffectiveInteractionPoint = nil
+            lastAdvanceWasNonClick = true
+            interactionStateRevision += 1
         } else {
             ineffective += 1
             if ineffective >= 5 {
@@ -961,7 +1300,17 @@ struct ProgressGuard {
         }
         return succeeded
     }
-    mutating func observed(_ old: Observation, _ next: Observation, action: Action, shellExitCode: Int? = nil) throws -> Bool {
+    mutating func observed(
+        _ old: Observation,
+        _ next: Observation,
+        action: Action,
+        shellExitCode: Int? = nil,
+        riskLevel: RiskLevel = .low,
+        targetRole: String = "",
+        targetLabel: String = "",
+        hitFrame: CGRect? = nil,
+        isWindowControlHit: Bool = false
+    ) throws -> Bool {
         var changed: Bool
         if action.kind == .shell, let shellExitCode {
             changed = (shellExitCode == 0)
@@ -982,16 +1331,23 @@ struct ProgressGuard {
             }
         }
         if action.effect {
+            resetConsecutiveBlockedRepeats()
+            if [.click,.clickElement].contains(action.kind) {
+                actualClickCount += 1
+            }
             if [.click,.clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 if changed {
                     releaseStagnantClicks(near: point, in: old)
+                    recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: nil, isWindowControlHit: isWindowControlHit)
                 } else {
-                    recordStagnantClick(point, in: old)
+                    recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
                 }
+            } else if changed {
+                recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: nil, isWindowControlHit: false)
             }
             let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
                 old.pid == next.pid &&
-                !Self.isDeleteOrSendingClick(action, in: old)
+                !Self.isDeleteOrSendingClick(action, in: old, explicitLabel: targetLabel)
             if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
                 same = 0
             }
@@ -1009,19 +1365,36 @@ struct ProgressGuard {
         }
         return changed
     }
-    mutating func accept(_ feedback: ActionFeedback, before old: Observation, action: Action, shellExitCode: Int? = nil) throws -> Bool {
+    mutating func accept(
+        _ feedback: ActionFeedback,
+        before old: Observation,
+        action: Action,
+        shellExitCode: Int? = nil,
+        riskLevel: RiskLevel = .low,
+        targetRole: String = "",
+        targetLabel: String = "",
+        hitFrame: CGRect? = nil,
+        isWindowControlHit: Bool = false
+    ) throws -> Bool {
         let changed: Bool = (action.kind == .shell && shellExitCode != nil) ? (shellExitCode == 0) : feedback.changed
         if action.effect {
+            resetConsecutiveBlockedRepeats()
+            if [.click, .clickElement].contains(action.kind) {
+                actualClickCount += 1
+            }
             if [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 if changed {
                     releaseStagnantClicks(near: point, in: old)
+                    recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: feedback.evidence, isWindowControlHit: isWindowControlHit)
                 } else {
-                    recordStagnantClick(point, in: old)
+                    recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
                 }
+            } else if changed {
+                recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: feedback.evidence, isWindowControlHit: false)
             }
             let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
                 [.output, .content, .viewport, .editor, .title].contains(feedback.evidence) &&
-                !Self.isDeleteOrSendingClick(action, in: old)
+                !Self.isDeleteOrSendingClick(action, in: old, explicitLabel: targetLabel)
             if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
                 same = 0
             }

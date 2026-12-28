@@ -3241,6 +3241,7 @@ protocol ActionPlanner: Sendable {
         kvSession: SharedVisionKVSession?,
         ephemeral: Bool,
         allowMicroBatch: Bool,
+        maxOutputTokensOverride: Int?,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
@@ -3251,7 +3252,8 @@ protocol ActionPlanner: Sendable {
         frame: Observation,
         extraImages: [Data],
         kvSession: SharedVisionKVSession?,
-        annotatedImage: Data?
+        annotatedImage: Data?,
+        singleNetworkCall: Bool
     ) async throws -> (reflection: PostBurstReflection?, rawJSON: String)
     func arbitrateParked(provider: Provider, prompt: String, image: Data) async throws -> String
     func resetSession() async
@@ -3357,12 +3359,14 @@ extension ActionPlanner {
         kvSession: SharedVisionKVSession? = nil,
         ephemeral: Bool = false,
         allowMicroBatch: Bool,
+        maxOutputTokensOverride: Int? = nil,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String) {
         _ = extraImages
         _ = extraImageLabels
+        _ = maxOutputTokensOverride
         return try await planStreamingWithReply(
             provider: provider,
             goal: goal,
@@ -3410,9 +3414,10 @@ extension ActionPlanner {
         frame: Observation,
         extraImages: [Data] = [],
         kvSession: SharedVisionKVSession? = nil,
-        annotatedImage: Data? = nil
+        annotatedImage: Data? = nil,
+        singleNetworkCall: Bool = false
     ) async throws -> (reflection: PostBurstReflection?, rawJSON: String) {
-        _ = provider; _ = prompt; _ = frame; _ = extraImages; _ = kvSession; _ = annotatedImage
+        _ = provider; _ = prompt; _ = frame; _ = extraImages; _ = kvSession; _ = annotatedImage; _ = singleNetworkCall
         return (nil, "")
     }
     func arbitrateParked(provider: Provider, prompt: String, image: Data) async throws -> String {
@@ -3436,6 +3441,78 @@ struct RateLimitError: LocalizedError, Equatable, Sendable {
 
     var errorDescription: String? {
         "服务限流或额度不足，请稍后重试。"
+    }
+}
+
+struct OutputTruncatedError: LocalizedError, Equatable, Sendable {
+    let reason: String
+    let usedBudget: Int
+
+    var errorDescription: String? {
+        "模型响应未完成（\(reason.redacted.compact)），已阻止执行。"
+    }
+}
+
+/// Decouples output token budgets from thinking mode:
+/// - Ordinary clicks/typing stay at 1024 tokens for low latency.
+/// - Structured content/script/table-generation tasks start at 4096 tokens even with `thinking == .off`.
+/// - Truncated steps escalate deterministically: 1024 -> 4096 -> 8192 (hard ceiling 8192).
+enum OutputTokenBudget {
+    static let standardFast = 1024
+    static let structuredFast = 4096
+    static let thinkingDefault = 4096
+    static let thinkRescueDefault = 600
+    static let maxEscalated = 8192
+
+    private static let structuredContentHints: [String] = [
+        "openpyxl", "pandas", "xlsx", ".csv", "excel", "电子表格", "搬到", "搬运",
+        "导入表格", "导出表格", "生成表格", "批量写入", "写入表格", "整理成表",
+        "python3", "写脚本", "生成脚本", "生成文件", "完整代码", "原封不动"
+    ]
+
+    static func isStructuredContentInput(_ input: String) -> Bool {
+        let lower = input.lowercased()
+        return structuredContentHints.contains(where: { lower.contains($0) })
+    }
+
+    static func resolve(
+        thinking: ThinkingMode,
+        input: String,
+        override: Int? = nil
+    ) -> Int {
+        if let override, override > 0 {
+            return min(maxEscalated, max(standardFast, override))
+        }
+        if thinking != .off {
+            return thinkingDefault
+        }
+        if isStructuredContentInput(input) {
+            return structuredFast
+        }
+        return standardFast
+    }
+
+    /// ThinkRescue turns thinking OFF, so ordinary GUI steps stay compact at 600 tokens
+    /// (preserving fast single-tool emission and token-budget invariants), while structured
+    /// script/table tasks or escalated retries receive the full output budget up to 8192.
+    static func resolveThinkRescue(
+        input: String,
+        override: Int? = nil
+    ) -> Int {
+        if let override, override > 0 {
+            return min(maxEscalated, max(thinkRescueDefault, override))
+        }
+        if isStructuredContentInput(input) {
+            return structuredFast
+        }
+        return thinkRescueDefault
+    }
+
+    static func nextEscalatedBudget(after usedBudget: Int) -> Int? {
+        let effective = usedBudget > 0 ? usedBudget : standardFast
+        if effective < structuredFast { return structuredFast }
+        if effective < maxEscalated { return maxEscalated }
+        return nil
     }
 }
 
@@ -3653,7 +3730,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
        - 同一句中的口吃叠词（如「关闭关闭这个窗口」「删掉删掉这个」）只表示一次操作；单次删除/关闭后绝不重复执行导致连续误关或误删。结合最新画面与最近关闭回执判断：若原目标仍在屏幕上未关闭且用户催促，立即重试 close；若原目标刚刚已关闭、当前露出新页面，切勿误关新页面。
     7) 极简输出提速：调用 operate 工具时，intent 保持 2 到 5 字（如「点销量」「搜袜子」）；常规明确步骤可省略 thought 或控制在 12 字以内，仅在纠偏/疑难场景写简短推理，以压低首字与总响应耗时。
     8) 外放视频台词与环境杂音静默规则：语音转写可能偶发混入外放视频台词、歌词或与当前桌面无关的旁白。若话语既无针对当前界面的操作/提问诉求，也非对前序任务的指代纠偏，严禁强行猜测点击目标，必须直接返回 {"kind":"done","completion":"ambient_ignored","summary":""}（静默忽略，零点击、零打扰）。
-    9) 键盘优先与受控微批准则：切框/全选/返回优先用快捷键（TAB、CMD+A、CMD+T、CMD+[ 等）；允许并行工具调用时，仅限单一聚焦输入框的键盘/表单微批（≤4步，如 click→text→RETURN、click→CMD+A→text→RETURN、单行框 text→TAB→text，同批最多 1 次 click 且仅首步，TAB 禁与 RETURN 同批）。严禁把点击 UI 控件（工具/色板/开关/选项）与提交/确认/done 串在同一轮——必须先等下一帧截图核实前一步控件点击已明显生效。
+    9) 键盘优先与受控微批准则：根据当前应用、界面状态与目标，优先选择可靠且步骤最少的操作方式。凡是能通过键盘直接完成的连续输入（数学表达式、数字、日期、文本、参数值），优先一次性调用 text 键入完整内容，避免逐字符点击屏幕按钮（在支持表达式的计算界面中运算符用标准 ASCII `* / + - =`，文档/聊天原文则严格按用户原样输入）；优先使用应用支持的原生快捷键（TAB、CMD+A、CMD+T、CMD+[ 等）与键盘导航；对无标准输入框但支持键盘输入的界面，结合当前窗口状态判断是否可直接键入，操作后核验实际结果。跨应用搬运表格或大段数据时，先在一轮提取并整理源数据结构，优先用 shell 脚本生成文件（如 openpyxl/CSV）或批量写入，避免在两个窗口间反复切回重读。若用户明确要求逐个点击或指定某种操作方式，严格遵循用户要求。允许并行工具调用时，仅限单一聚焦输入框的键盘/表单微批（≤4步，如 click→text→RETURN、click→CMD+A→text→RETURN、单行框 text→TAB→text，同批最多 1 次 click 且仅首步，TAB 禁与 RETURN 同批）。严禁把点击 UI 控件（工具/色板/开关/选项）与提交/确认/done 串在同一轮——必须先等下一帧截图核实前一步控件点击已明显生效。
     用户明确要求全网搜索或浏览器是空白新标签页，才使用地址栏。用户要求在某个页面里搜索，或者刚进入网站后继续说搜索时，必须在该网站正文内找搜索框，不能切到浏览器地址栏、新建标签页或用页面查找快捷键。先看到所需网站的结果区，再按顺序点选条目。输入框已经显示目标文字时，不重复输入也不点击清除按钮；需要提交搜索请直接按 RETURN。已提交搜索后，若结果还未加载请等待，不要再次按回车或重复点搜索。搜索框里的文字、最近搜索、历史记录、热搜和联想下拉不能证明搜索成功。看到实际结果区、明确的无匹配提示或实时筛选列表才可报告完成，在 summary 简述看到的结果。用户只要求搜索时，不要打开某个条目。若用户在和你对话、提问（如数学计算、询问当前屏幕内容、闲聊或确认状态）且不需要点击或键入，请直接一步返回 {"kind":"done","summary":"直接自然友好的中文回答"}（若需反问用户则用 ask），不要点击任何屏幕位置。
     可以使用的 macOS 原生按键包括 RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[、CMD+]、CMD+=、CMD+-、CMD+0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D、CMD+SHIFT+RETURN、CMD+LEFT、CMD+RIGHT。组合键要拆成数组。滚轮单位为像素，往上看前文 dy 为正，往下看后文 dy 为负。
     """
@@ -3961,6 +4038,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         kvSession: SharedVisionKVSession?,
         isReflection: Bool,
         allowMicroBatch: Bool = false,
+        maxOutputTokensOverride: Int? = nil,
         imagePixelSize: CGSize? = nil
     ) throws -> PreparedRequestPayload {
         let preset = provider.preferences.activeProvider
@@ -4064,12 +4142,15 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 }
                 messagesOrInput = [["role": "system", "content": sys], ["role": "user", "content": items]]
             }
+            let chatMaxTokens = isReflection
+                ? (preset.thinking != .off ? 4096 : 1024)
+                : OutputTokenBudget.resolve(thinking: preset.thinking, input: effectiveInput, override: maxOutputTokensOverride)
             var chatPayload: [String: Any] = [
                 "model": preset.model,
                 "messages": messagesOrInput,
                 "stream": true,
                 "temperature": Self.effectiveTemperature(for: preset, fallback: 0.0),
-                "max_tokens": preset.thinking != .off ? 4096 : 1024
+                "max_tokens": chatMaxTokens
             ]
             attachChatThinking(preset, to: &chatPayload)
             if useTools {
@@ -4144,13 +4225,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 instructionsText = sys
                 messagesOrInput = [["role": "user", "content": content]]
             }
+            let respMaxTokens = isReflection
+                ? (preset.thinking != .off ? 4096 : 1024)
+                : OutputTokenBudget.resolve(thinking: preset.thinking, input: effectiveInput, override: maxOutputTokensOverride)
             var respPayload: [String: Any] = [
                 "model": preset.model,
                 "instructions": instructionsText,
                 "input": messagesOrInput,
                 "stream": true,
                 "temperature": Self.effectiveTemperature(for: preset, fallback: 0.0),
-                "max_output_tokens": preset.thinking != .off ? 4096 : 1024
+                "max_output_tokens": respMaxTokens
             ]
             attachResponsesThinking(preset, to: &respPayload)
             if useTools {
@@ -4257,10 +4341,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     private func buildThinkRescueRequest(
         from payload: PreparedRequestPayload,
         reasoningText: String,
-        isReflection: Bool
+        isReflection: Bool,
+        maxOutputTokens: Int = 600
     ) throws -> URLRequest {
         var rescuePreset = payload.preset
         rescuePreset.thinking = .off
+        let rescueBudget = isReflection ? 600 : max(600, min(OutputTokenBudget.maxEscalated, maxOutputTokens))
         var body: [String: Any]
         switch payload.preset.apiProtocol {
         case .chat:
@@ -4273,7 +4359,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "messages": rescueMessages,
                 "stream": true,
                 "temperature": Self.effectiveTemperature(for: rescuePreset, fallback: 0.0),
-                "max_tokens": 600
+                "max_tokens": rescueBudget
             ]
             attachChatThinking(rescuePreset, to: &body)
             if payload.useTools {
@@ -4299,7 +4385,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 "input": rescueInput,
                 "stream": true,
                 "temperature": Self.effectiveTemperature(for: rescuePreset, fallback: 0.0),
-                "max_output_tokens": 600
+                "max_output_tokens": rescueBudget
             ]
             attachResponsesThinking(rescuePreset, to: &body)
             if payload.useTools {
@@ -4561,10 +4647,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         ephemeral: Bool = false,
         commitKV: Bool = false,
         allowMicroBatch: Bool = false,
+        maxOutputTokensOverride: Int? = nil,
         imagePixelSize: CGSize? = nil,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, effectiveUserInput: String, isAmbientIgnored: Bool) {
         let startKVGeneration = kvSession?.currentGeneration
+        let effectiveBudget = OutputTokenBudget.resolve(
+            thinking: provider.preferences.activeProvider.thinking,
+            input: input,
+            override: maxOutputTokensOverride
+        )
         let payload = try prepareRequestPayload(
             provider: provider,
             input: input,
@@ -4576,45 +4668,73 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             kvSession: kvSession,
             isReflection: false,
             allowMicroBatch: allowMicroBatch,
+            maxOutputTokensOverride: effectiveBudget,
             imagePixelSize: imagePixelSize
         )
         let req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
         let endpoint = payload.preset.baseURL
-        var reply = try await withForegroundBudget(endpoint: endpoint) {
-            var initial = try await self.withForeground429Retry {
-                try await self.streamReply(
-                    for: req,
-                    endpointURL: endpoint,
-                    speakWhileExecuting: provider.preferences.speakWhileExecuting,
-                    allowMicroBatch: payload.enableParallelToolCalls,
-                    coordinateSpace: payload.coordinateSpace,
-                    imagePixelSize: payload.imagePixelSize,
-                    onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
-                    onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
-                )
-            }
-            let needsThinkRescue = !initial.reasoningText.trimmed.isEmpty &&
-                (initial.finishReason == "length" || !initial.hasVisibleActionOrText)
-            if needsThinkRescue {
-                let rescueReq = try self.buildThinkRescueRequest(
-                    from: payload,
-                    reasoningText: initial.reasoningText,
-                    isReflection: false
-                )
-                initial = try await self.withForeground429Retry {
+        let rescueBudget = OutputTokenBudget.resolveThinkRescue(
+            input: input,
+            override: maxOutputTokensOverride
+        )
+        var reply: ReplyStream
+        var finalAttemptBudget = effectiveBudget
+        do {
+            let outcome: (reply: ReplyStream, budget: Int) = try await withForegroundBudget(endpoint: endpoint) {
+                var initial = try await self.withForeground429Retry {
                     try await self.streamReply(
-                        for: rescueReq,
+                        for: req,
                         endpointURL: endpoint,
                         speakWhileExecuting: provider.preferences.speakWhileExecuting,
-                        allowMicroBatch: false,
+                        allowMicroBatch: payload.enableParallelToolCalls,
                         coordinateSpace: payload.coordinateSpace,
                         imagePixelSize: payload.imagePixelSize,
                         onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
                         onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
                     )
                 }
+                let needsThinkRescue = !initial.reasoningText.trimmed.isEmpty &&
+                    (initial.finishReason == "length" || !initial.hasVisibleActionOrText)
+                if needsThinkRescue {
+                    let rescueReq = try self.buildThinkRescueRequest(
+                        from: payload,
+                        reasoningText: initial.reasoningText,
+                        isReflection: false,
+                        maxOutputTokens: rescueBudget
+                    )
+                    do {
+                        initial = try await self.withForeground429Retry {
+                            try await self.streamReply(
+                                for: rescueReq,
+                                endpointURL: endpoint,
+                                speakWhileExecuting: provider.preferences.speakWhileExecuting,
+                                allowMicroBatch: false,
+                                coordinateSpace: payload.coordinateSpace,
+                                imagePixelSize: payload.imagePixelSize,
+                                onSpokenDelta: { delta in onEvent(.spokenDelta(delta)) },
+                                onEarlyClick: { x, y in onEvent(.earlyClickPreview(x: x, y: y)) }
+                            )
+                        }
+                    } catch let dive as DiveError where dive.message.contains("max_output_tokens") || dive.message.contains("max_tokens") {
+                        let reason = dive.message.contains("max_output_tokens") ? "max_output_tokens" : "max_tokens"
+                        throw OutputTruncatedError(reason: reason, usedBudget: rescueBudget)
+                    }
+                    return (initial, rescueBudget)
+                }
+                return (initial, effectiveBudget)
             }
-            return initial
+            reply = outcome.reply
+            finalAttemptBudget = outcome.budget
+        } catch let truncated as OutputTruncatedError {
+            throw OutputTruncatedError(reason: truncated.reason, usedBudget: truncated.usedBudget > 0 ? truncated.usedBudget : effectiveBudget)
+        } catch let dive as DiveError where dive.message.contains("max_output_tokens") || dive.message.contains("max_tokens") {
+            let reason = dive.message.contains("max_output_tokens") ? "max_output_tokens" : "max_tokens"
+            throw OutputTruncatedError(reason: reason, usedBudget: effectiveBudget)
+        }
+        // Any reply still truncated on `length` (even after ThinkRescue with residual reasoning) must trigger
+        // OutputTokenBudget escalation rather than falling through to an unrecoverable DiveError.
+        if reply.finishReason == "length" {
+            throw OutputTruncatedError(reason: "max_output_tokens", usedBudget: finalAttemptBudget)
         }
         if provider.requiresSiteEvidence, let status = reply.siteStatus() {
             await onEvent(.siteStatus(status))
@@ -4762,13 +4882,13 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         )
     }
 
-    private static func incrementalKVContext(from history: [String]) -> [String] {
+    static func incrementalKVContext(from history: [String]) -> [String] {
         let clean = history.map(\.trimmed).filter { !$0.isEmpty }
         guard !clean.isEmpty else { return [] }
         // Keep everything from the latest execution step (plus any immediately preceding reflection/dead-zone
         // directives) through all trailing feedback, dead-zone bans, reflections, and crosshair guidance.
-        let executionPrefixes = ["第", "执行前", "控件", "上次", "已执行", "已提交"]
-        let reflectionPrefixes = ["【阶段质检", "【停滞破局", "【命令连败破局质检", "【质检建议", "【逐项清单", "【无效落点禁区"]
+        let executionPrefixes = ["第", "执行前", "控件", "上次", "已执行", "已提交", "[EXECUTED"]
+        let reflectionPrefixes = ["【阶段质检", "【停滞破局", "【命令连败破局质检", "【质检建议", "【逐项清单", "【无效落点禁区", "【重复拦截", "【结果核验", "[BLOCKED"]
         if let anchor = clean.lastIndex(where: { line in executionPrefixes.contains { line.hasPrefix($0) } })
             ?? clean.lastIndex(where: { line in reflectionPrefixes.contains { line.hasPrefix($0) } })
             ?? clean.lastIndex(where: { $0.hasPrefix("【点击后视觉自检") }) {
@@ -4865,6 +4985,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             kvSession: kvSession,
             ephemeral: ephemeral,
             allowMicroBatch: allowMicroBatch,
+            maxOutputTokensOverride: nil,
             history: history,
             apps: apps,
             onEvent: onEvent
@@ -4882,6 +5003,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         kvSession: SharedVisionKVSession? = nil,
         ephemeral: Bool = false,
         allowMicroBatch: Bool,
+        maxOutputTokensOverride: Int? = nil,
         history: [String],
         apps: [String],
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
@@ -4936,6 +5058,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             ephemeral: ephemeral,
             commitKV: false,
             allowMicroBatch: allowMicroBatch,
+            maxOutputTokensOverride: maxOutputTokensOverride,
             imagePixelSize: pixelSize,
             onEvent: onEvent
         )
@@ -4951,7 +5074,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         frame: Observation,
         extraImages: [Data] = [],
         kvSession: SharedVisionKVSession? = nil,
-        annotatedImage: Data? = nil
+        annotatedImage: Data? = nil,
+        singleNetworkCall: Bool = false
     ) async throws -> (reflection: PostBurstReflection?, rawJSON: String) {
         try frame.requireVisualContent()
         var reflectPrefs = provider.preferences
@@ -4990,9 +5114,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 imagePixelSize: pixelSize
             )
             var req = try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
-            let allowThinkRescue = thinking != .off
+            let allowThinkRescue = thinking != .off && !singleNetworkCall
             if !allowThinkRescue {
-                req.timeoutInterval = 8
+                req.timeoutInterval = singleNetworkCall ? 12 : 8
             }
             var current = try await self.streamReply(
                 for: req,
@@ -5025,7 +5149,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             do {
                 return try await performAttempt(thinking: initialThinking)
             } catch let rejected as HTTPStatusRejectedError {
-                if initialThinking != .off && (rejected.statusCode == 400 || rejected.statusCode == 422) {
+                if !singleNetworkCall && initialThinking != .off && (rejected.statusCode == 400 || rejected.statusCode == 422) {
                     do {
                         return try await performAttempt(thinking: .off)
                     } catch let retryRejected as HTTPStatusRejectedError {

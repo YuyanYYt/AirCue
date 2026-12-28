@@ -212,7 +212,7 @@ struct ActionBatch: Sendable {
             }
             pendingPostTabCheck = false
         } else if candidate.kind == .text {
-            let focusedEditable = Self.editableRoles.contains(frame.ax.focusedRole)
+            let focusedEditable = TextInputGate.isEditableFocus(in: frame, secureEventInput: secureEventInput)
             let focusConfirmed: Bool
             switch lastDispatchedKind {
             case .click, .clickElement:
@@ -220,10 +220,14 @@ struct ActionBatch: Sendable {
             case .key:
                 focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
                     lastFeedbackEvidence == .focusReady || lastFeedbackChanged
+            case .text:
+                focusConfirmed = lastFeedbackChanged
             default:
                 focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
             }
-            guard focusedEditable && focusConfirmed else {
+            let positiveKeypadOK = !focusedEditable &&
+                TextInputGate.evaluate(text: candidate.text ?? "", in: frame, license: nil, secureEventInput: secureEventInput).allowed
+            guard (focusedEditable && focusConfirmed) || positiveKeypadOK else {
                 invalidate()
                 return nil
             }
