@@ -18,7 +18,7 @@
     <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.6.3" />
   </a>
   <a href="#android-preview">
-    <img src="https://img.shields.io/badge/Android-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
+    <img src="https://img.shields.io/badge/Android-v0.1.0-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Release v0.1.0" />
   </a>
   <img src="https://img.shields.io/badge/Platforms-macOS%2014%2B%20%7C%20Android%2011--16-1D1D1F?style=flat-square" alt="macOS 14+ and Android 11-16" />
   <img src="https://img.shields.io/badge/Stack-Swift%2FRust%20%7C%20Kotlin%2FCompose-F05138?style=flat-square" alt="Swift/Rust and Kotlin/Compose" />
@@ -43,7 +43,7 @@
 
 ---
 
-**AirCue** is an open multimodal voice and screen-control agent available on both **macOS** (stable `v0.6.3`) and **Android** (pre-release `android-v0.1.0-preview.2`). Speak naturally and AirCue observes your screen, plans actions, and performs taps/clicks, typing, scrolling, multi-step workflows, or read-only visual annotations—while staying interruptible at any moment.
+**AirCue** is an open multimodal voice and screen-control agent available on both **macOS** (stable `v0.6.3`) and **Android** (stable `android-v0.1.0`). Speak naturally and AirCue observes your screen, plans actions, and performs taps/clicks, typing, scrolling, multi-step workflows, or read-only visual annotations—while staying interruptible at any moment.
 
 Both clients share an open, pluggable model design supporting Realtime audio/WebSocket APIs, streaming ASR, and OpenAI-compatible vision models. All profiles and API keys remain strictly local (`0600` files on macOS, `AES-256-GCM` encryption on Android).
 
@@ -52,7 +52,7 @@ Both clients share an open, pluggable model design supporting Realtime audio/Web
 | Platform | Version | Requirements | Stack | Download & Guide |
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS Desktop** (Stable) | `v0.6.3` (`Latest`) | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [Download DMG / ZIP](https://github.com/YuyanYYt/AirCue/releases/latest) · [Setup](#macos-installation) |
-| **Android Mobile** (Preview) | `android-v0.1.0-preview.2` (`Pre-release`) | Android 11–16 (HarmonyOS 4.x / EMUI; no NEXT 5.0+) | Kotlin · Jetpack Compose · AccessibilityService | [Direct APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk) · [Setup](#android-preview) |
+| **Android Mobile** (Stable) | `android-v0.1.0` | Android 11–16 (HarmonyOS 4.x / EMUI; no NEXT 5.0+) | Kotlin · Jetpack Compose · AccessibilityService | [Direct APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk) · [Setup](#android-preview) |
 
 ---
 
@@ -76,7 +76,7 @@ Both clients share an open, pluggable model design supporting Realtime audio/Web
 - **Sub-Millisecond Rust Policy Engine**: Validates action schemas and enforces two-tier irreversible risk gating (`< 1 ms`) against password managers, destructive shell commands, payments, and deletions—including Unicode variation-selector evasion defense—with tiered confirmation dialogs.
 - **Read-Only Screen Guide & Floating Notes**: Click-through transparent overlay supporting boxes, circles, arcs, arrows, polylines, and labels excluded from subsequent screenshots, plus persistent frosted-glass notes.
 
-### Android Mobile (Preview `android-v0.1.0-preview.2`)
+### Android Mobile (Stable `android-v0.1.0`)
 
 - **Fast Accessibility Execution**: Measured on Redmi K60 Ultra (HyperOS OS3.0): `t4.a11y_tree` `4.8–26 ms` and `t5` dispatch `13.2–25.2 ms`, with honest end-of-list detection to prevent rubber-band scroll loops.
 - **Compact Draggable Floating Pill**: Single-row status dot, one-line reply bubble, and a single button (**Stop** while running / **Hide** when idle without killing the app or unbinding Accessibility).
@@ -87,7 +87,7 @@ Both clients share an open, pluggable model design supporting Realtime audio/Web
 
 ## Benchmarks (Skydive-Arena)
 
-> **Scope note**: The Skydive-Arena benchmark results below evaluate the **macOS desktop architecture (`v0.6.3`)**. See [Android Preview](#android-preview) for on-device Android details.
+> **Scope note**: The Skydive-Arena benchmark results below evaluate the **macOS desktop architecture (`v0.6.3`)**. See [Android Release](#android-preview) for on-device Android details.
 
 ### Benchmark Attribution
 
@@ -223,20 +223,22 @@ Open **AirCue menu bar icon → Model Profiles** to create, duplicate, and hot-s
 
 ---
 
-## Android Preview
+<a id="android-preview"></a>
 
-> **Pre-release notice**: Android builds are published as pre-releases from the [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) branch (commit `f16d1ff`) and keep macOS `v0.6.3` as `Latest`.
+## Android Release
 
-- **Release page**: [AirCue Android v0.1.0-preview.2](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0-preview.2)
-- **Direct APK download**: [AirCue-Android-v0.1.0-preview.2.apk](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk) (`28,793,499` bytes, ~`27.5 MB`)
-- **Checksum file**: [AirCue-Android-v0.1.0-preview.2.apk.sha256](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk.sha256)
-- **SHA-256**: `653283b77277e83a3321ee8f295dc56ecd369717c79b2eb2dddfae5711e9a9bc`
+> **Release notice**: Android `v0.1.0` (`versionCode=2`, `debuggable=false`) is published from the [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) branch (commit `93cb507`) while keeping macOS `v0.6.3` as GitHub `Latest`. Signed with the same certificate as `preview.1`/`preview.2` for seamless in-place upgrades (open-source distribution key, not a Play Store certificate).
+
+- **Release page**: [AirCue Android v0.1.0](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0)
+- **Direct APK download**: [AirCue-Android-v0.1.0.apk](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk) (`21,298,182` bytes, ~`20.3 MB`)
+- **Checksum file**: [AirCue-Android-v0.1.0.apk.sha256](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk.sha256)
+- **SHA-256**: `5211dc4ff1a64b6518d08d729992c478ee191f59577f48162d2c70105f21668d`
 - **Requirements**: **Android 11–16** (`minSdk=30`, `targetSdk=35`). HarmonyOS 4.x / EMUI supported; **HarmonyOS NEXT 5.0+ is not supported**.
 - **Install**: Download directly on-device (on Android 13+, unlock sideloaded Accessibility via **App info → ⋮ → Allow restricted settings**), or verify and install via ADB:
 
 ```bash
-shasum -a 256 -c AirCue-Android-v0.1.0-preview.2.apk.sha256
-adb install -r AirCue-Android-v0.1.0-preview.2.apk
+shasum -a 256 -c AirCue-Android-v0.1.0.apk.sha256
+adb install -r AirCue-Android-v0.1.0.apk
 ```
 
 - **Permissions (`权限` tab)**: Enable **Notifications**, **Microphone**, **Display over other apps**, **Accessibility Service (required)**, and set **Battery** to Unrestricted (**MediaProjection** is single-use per session). On Xiaomi/HyperOS, OPPO, vivo, Huawei, and Samsung, lock AirCue in Recents and enable Autostart / Lock-screen whitelist to prevent Accessibility from being force-stopped by OEM cleaners. Reinstalling an APK resets Accessibility once.
