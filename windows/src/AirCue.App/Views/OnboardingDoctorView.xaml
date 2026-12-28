@@ -8,7 +8,6 @@
         3-step wizard + 5-check Windows Doctor card + 10s annotate-only first run.
     -->
     <Grid
-        FontFamily="{StaticResource AirCueFontFamily}"
         Padding="24"
         RowSpacing="16">
         <Grid.RowDefinitions>

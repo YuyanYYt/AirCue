@@ -10,6 +10,7 @@
 
             <!-- Canonical Fluent Design 2 + CJK typography stack -->
             <FontFamily x:Key="AirCueFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
+            <FontFamily x:Key="ContentControlThemeFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
             <FontFamily x:Key="AirCueIconFontFamily">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
             <CornerRadius x:Key="AirCueCardRadius">10</CornerRadius>
             <CornerRadius x:Key="AirCuePillRadius">18</CornerRadius>

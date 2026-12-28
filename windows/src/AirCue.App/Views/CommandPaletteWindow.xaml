@@ -9,7 +9,6 @@
     -->
     <Border
         x:Name="PaletteRoot"
-        FontFamily="{StaticResource AirCueFontFamily}"
         CornerRadius="12"
         Padding="12,0"
         BorderBrush="{ThemeResource AirCueCardBorderBrush}"

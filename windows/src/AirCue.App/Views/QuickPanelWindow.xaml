@@ -6,7 +6,6 @@
     <!-- Surface #1: Bottom-right Desktop Acrylic QuickPanelWindow (380x468 dip) -->
     <Grid
         x:Name="RootGrid"
-        FontFamily="{StaticResource AirCueFontFamily}"
         Padding="16"
         RowSpacing="12"
         RightTapped="OnRootRightTapped"

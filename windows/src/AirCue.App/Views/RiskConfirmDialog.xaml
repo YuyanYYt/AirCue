@@ -11,7 +11,6 @@
     -->
     <Grid
         x:Name="DialogRoot"
-        FontFamily="{StaticResource AirCueFontFamily}"
         Padding="20"
         RowSpacing="14"
         PreviewKeyDown="OnDialogPreviewKeyDown"

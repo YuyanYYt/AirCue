@@ -11,7 +11,6 @@
     -->
     <Grid
         x:Name="RootGrid"
-        FontFamily="{StaticResource AirCueFontFamily}"
         VerticalAlignment="Bottom"
         Background="Transparent"
         RowSpacing="6">
