@@ -1,0 +1,139 @@
+<Window
+    x:Class="AirCue.App.Views.VoiceCapsuleWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Surface #2: Bottom-center VoiceCapsuleWindow
+        Compact: 228x38 dip | Expanded: 356x40 dip | 12 dip above taskbar
+        Upward-stacked reply bubble and HUD banner + drag-snap + click-target avoidance.
+        Always excluded from capture via WDA_EXCLUDEFROMCAPTURE.
+    -->
+    <Grid
+        x:Name="RootGrid"
+        FontFamily="{StaticResource AirCueFontFamily}"
+        VerticalAlignment="Bottom"
+        Background="Transparent"
+        RowSpacing="6">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Upward-stacked HUD Banner -->
+        <Border
+            x:Name="HudBannerBorder"
+            Grid.Row="0"
+            Visibility="Collapsed"
+            CornerRadius="12"
+            Padding="10,6"
+            HorizontalAlignment="Center"
+            MaxWidth="356"
+            Background="{ThemeResource AirCueSurfaceTintBrush}"
+            BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+            BorderThickness="1">
+            <TextBlock
+                x:Name="HudBannerText"
+                FontSize="11"
+                TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Upward-stacked Reply Bubble -->
+        <Border
+            x:Name="ReplyBubbleBorder"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            CornerRadius="14"
+            Padding="12,8"
+            HorizontalAlignment="Center"
+            MaxWidth="356"
+            Background="{ThemeResource AirCueSurfaceTintBrush}"
+            BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+            BorderThickness="1">
+            <TextBlock
+                x:Name="ReplyBubbleText"
+                FontSize="12"
+                TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Main Pill Capsule (228x38 compact / 356x40 expanded) -->
+        <Border
+            x:Name="CapsulePillBorder"
+            Grid.Row="2"
+            Width="228"
+            Height="38"
+            CornerRadius="19"
+            Padding="10,0"
+            HorizontalAlignment="Center"
+            Background="{ThemeResource AirCueSurfaceTintBrush}"
+            BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+            BorderThickness="1"
+            PointerPressed="OnCapsulePointerPressed"
+            PointerMoved="OnCapsulePointerMoved"
+            PointerReleased="OnCapsulePointerReleased"
+            Tapped="OnCapsuleTapped">
+            <Grid ColumnSpacing="8" VerticalAlignment="Center">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Mini Status Indicator / Mic Glyph -->
+                <FontIcon
+                    x:Name="CapsuleIcon"
+                    Grid.Column="0"
+                    Glyph="&#xE720;"
+                    FontSize="14"
+                    FontFamily="{StaticResource AirCueIconFontFamily}"
+                    VerticalAlignment="Center" />
+
+                <!-- 6-bar Waveform -->
+                <StackPanel
+                    x:Name="WaveformPanel"
+                    Grid.Column="1"
+                    Orientation="Horizontal"
+                    Spacing="2"
+                    VerticalAlignment="Center"
+                    Height="18">
+                    <Rectangle x:Name="WaveBar0" Width="2.5" Height="6" RadiusX="1.2" RadiusY="1.2" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                    <Rectangle x:Name="WaveBar1" Width="2.5" Height="10" RadiusX="1.2" RadiusY="1.2" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                    <Rectangle x:Name="WaveBar2" Width="2.5" Height="14" RadiusX="1.2" RadiusY="1.2" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                    <Rectangle x:Name="WaveBar3" Width="2.5" Height="8" RadiusX="1.2" RadiusY="1.2" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                    <Rectangle x:Name="WaveBar4" Width="2.5" Height="12" RadiusX="1.2" RadiusY="1.2" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                    <Rectangle x:Name="WaveBar5" Width="2.5" Height="6" RadiusX="1.2" RadiusY="1.2" Fill="{ThemeResource AccentFillColorDefaultBrush}" VerticalAlignment="Center" />
+                </StackPanel>
+
+                <!-- Status / Live Transcript Tail -->
+                <TextBlock
+                    x:Name="TranscriptTailText"
+                    Grid.Column="2"
+                    Text="AirCue · 就绪"
+                    FontSize="12"
+                    TextTrimming="CharacterEllipsis"
+                    MaxLines="1"
+                    VerticalAlignment="Center" />
+
+                <!-- [+N] Backlog Badge -->
+                <Border
+                    x:Name="BacklogBadgeBorder"
+                    Grid.Column="3"
+                    Visibility="Collapsed"
+                    CornerRadius="8"
+                    Padding="6,1"
+                    Background="{ThemeResource AirCueAccentPillBrush}"
+                    BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+                    BorderThickness="1"
+                    VerticalAlignment="Center">
+                    <TextBlock
+                        x:Name="BacklogBadgeText"
+                        Text="+0"
+                        FontSize="10"
+                        FontWeight="SemiBold" />
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

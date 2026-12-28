@@ -1,0 +1,51 @@
+<Application
+    x:Class="AirCue.App.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- Canonical Fluent Design 2 + CJK typography stack -->
+            <FontFamily x:Key="AirCueFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
+            <FontFamily x:Key="AirCueIconFontFamily">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+            <CornerRadius x:Key="AirCueCardRadius">10</CornerRadius>
+            <CornerRadius x:Key="AirCuePillRadius">18</CornerRadius>
+
+            <!-- Theme-aware semantic palettes (Light / Dark / HighContrast) -->
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="AirCueCardBorderBrush" Color="#26FFFFFF" />
+                    <SolidColorBrush x:Key="AirCueSurfaceTintBrush" Color="#B8202020" />
+                    <SolidColorBrush x:Key="AirCueRiskLowBrush" Color="#FF22C55E" />
+                    <SolidColorBrush x:Key="AirCueRiskMediumBrush" Color="#FFF59E0B" />
+                    <SolidColorBrush x:Key="AirCueRiskHighBrush" Color="#FFEF4444" />
+                    <SolidColorBrush x:Key="AirCueAccentPillBrush" Color="#330078D4" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="AirCueCardBorderBrush" Color="#1F000000" />
+                    <SolidColorBrush x:Key="AirCueSurfaceTintBrush" Color="#CCF7F7F7" />
+                    <SolidColorBrush x:Key="AirCueRiskLowBrush" Color="#FF16A34A" />
+                    <SolidColorBrush x:Key="AirCueRiskMediumBrush" Color="#FFD97706" />
+                    <SolidColorBrush x:Key="AirCueRiskHighBrush" Color="#FFDC2626" />
+                    <SolidColorBrush x:Key="AirCueAccentPillBrush" Color="#220067C0" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="AirCueCardBorderBrush" Color="{ThemeResource SystemColorButtonTextColor}" />
+                    <SolidColorBrush x:Key="AirCueSurfaceTintBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                    <SolidColorBrush x:Key="AirCueRiskLowBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AirCueRiskMediumBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AirCueRiskHighBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                    <SolidColorBrush x:Key="AirCueAccentPillBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+
+            <Style x:Key="AirCuePrimaryTextStyle" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource AirCueFontFamily}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

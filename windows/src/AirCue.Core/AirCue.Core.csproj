@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <LangVersion>13.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>AirCue.Core</RootNamespace>
+    <AssemblyName>AirCue.Core</AssemblyName>
+    <Deterministic>true</Deterministic>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- Pure BCL + Microsoft.Data.Sqlite only; zero Windows SDK or WinUI dependencies. -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Directory.Build.props disables CPM; pin explicit version and verify/lock on Windows dotnet restore. -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="AirCue.Core.Tests" />
+  </ItemGroup>
+
+</Project>

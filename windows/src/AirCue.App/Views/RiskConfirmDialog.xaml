@@ -1,0 +1,151 @@
+<Window
+    x:Class="AirCue.App.Views.RiskConfirmDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Surface #4: Centered Desktop Acrylic RiskConfirmDialog (428 dip wide).
+        Aligned strictly with Rust Core/ RiskLevel (Low / Medium / High).
+        CRITICAL: High-risk defaults focus to Cancel (Esc) and strictly requires Ctrl+Enter
+        to approve — plain Enter CANNOT approve high-risk operations.
+    -->
+    <Grid
+        x:Name="DialogRoot"
+        FontFamily="{StaticResource AirCueFontFamily}"
+        Padding="20"
+        RowSpacing="14"
+        PreviewKeyDown="OnDialogPreviewKeyDown"
+        Background="{ThemeResource AirCueSurfaceTintBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header + Risk Level Badge -->
+        <Grid Grid.Row="0" ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border
+                x:Name="RiskBadgeBorder"
+                Grid.Column="0"
+                CornerRadius="6"
+                Padding="8,3"
+                Background="{ThemeResource AirCueRiskMediumBrush}"
+                VerticalAlignment="Center">
+                <TextBlock
+                    x:Name="RiskBadgeText"
+                    Text="中风险"
+                    Foreground="White"
+                    FontSize="11"
+                    FontWeight="SemiBold" />
+            </Border>
+
+            <TextBlock
+                x:Name="HeaderTitleText"
+                Grid.Column="1"
+                Text="中风险操作确认"
+                FontSize="16"
+                FontWeight="SemiBold"
+                VerticalAlignment="Center" />
+        </Grid>
+
+        <!-- Target Summary & Rust Core Reason -->
+        <Border
+            Grid.Row="1"
+            CornerRadius="{StaticResource AirCueCardRadius}"
+            BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+            BorderThickness="1"
+            Padding="12">
+            <StackPanel Spacing="6">
+                <TextBlock x:Name="TargetAppText" Text="目标应用" FontSize="12" Opacity="0.72" />
+                <TextBlock x:Name="ActionDescText" Text="" FontSize="14" FontWeight="Medium" TextWrapping="Wrap" />
+                <TextBlock x:Name="ReasonText" Text="" FontSize="12" Opacity="0.85" TextWrapping="Wrap" />
+            </StackPanel>
+        </Border>
+
+        <!-- 16:10 Target Crosshair Preview (388x242 dip) -->
+        <Border
+            Grid.Row="2"
+            Width="388"
+            Height="242"
+            CornerRadius="8"
+            BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+            BorderThickness="1"
+            Background="#18000000"
+            HorizontalAlignment="Center">
+            <Grid>
+                <TextBlock
+                    x:Name="PreviewPlaceholderText"
+                    Text="16:10 目标位置预览"
+                    FontSize="11"
+                    Opacity="0.55"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center" />
+                <Canvas x:Name="CrosshairCanvas" Width="388" Height="242">
+                    <Line
+                        x:Name="CrosshairVertical"
+                        Stroke="{ThemeResource AirCueRiskHighBrush}"
+                        StrokeThickness="1.5"
+                        X1="194"
+                        X2="194"
+                        Y1="0"
+                        Y2="242"
+                        Opacity="0.65" />
+                    <Line
+                        x:Name="CrosshairHorizontal"
+                        Stroke="{ThemeResource AirCueRiskHighBrush}"
+                        StrokeThickness="1.5"
+                        X1="0"
+                        X2="388"
+                        Y1="121"
+                        Y2="121"
+                        Opacity="0.65" />
+                    <Ellipse
+                        x:Name="CrosshairRing"
+                        Width="24"
+                        Height="24"
+                        Stroke="{ThemeResource AirCueRiskHighBrush}"
+                        StrokeThickness="2"
+                        Canvas.Left="182"
+                        Canvas.Top="109" />
+                </Canvas>
+            </Grid>
+        </Border>
+
+        <!-- Safety Keyboard Hint -->
+        <TextBlock
+            x:Name="KeyboardHintText"
+            Grid.Row="3"
+            FontSize="11.5"
+            Opacity="0.82"
+            TextWrapping="Wrap" />
+
+        <!-- Action Buttons (High-risk defaults focus to Cancel!) -->
+        <Grid Grid.Row="4" ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Button
+                x:Name="CancelButton"
+                Grid.Column="0"
+                Content="取消任务 (Esc)"
+                HorizontalAlignment="Stretch"
+                Click="OnCancelClick" />
+
+            <Button
+                x:Name="ApproveButton"
+                Grid.Column="1"
+                Content="批准执行"
+                HorizontalAlignment="Stretch"
+                Click="OnApproveClick" />
+        </Grid>
+    </Grid>
+</Window>

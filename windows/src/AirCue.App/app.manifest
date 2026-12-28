@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AirCue.App default application manifest (Debug, Release dev, and MSIX builds).
+
+  IMPORTANT — RFC-v2 uiAccess Resolution:
+  - This default manifest uses level="asInvoker" uiAccess="false".
+  - uiAccess="true" applies ONLY to the unpackaged Authenticode-signed installer
+    build installed under a trusted location (%ProgramFiles%\AirCue\). That build
+    selects ..\..\packaging\app.manifest.uiaccess via `-p:AirCueEnableUiAccess=true`.
+  - Debug builds and MSIX packages MUST stay asInvoker / uiAccess="false".
+-->
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <assemblyIdentity version="0.6.5.0" name="AirCue.App" />
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
+        <!--
+          Use asInvoker / uiAccess="false" for Debug and MSIX builds.
+          Unpackaged signed Program Files installer switches to app.manifest.uiaccess
+          (uiAccess="true") to interact with elevated windows across UIPI boundaries.
+        -->
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!-- PerMonitorV2 is mandatory for accurate virtual-screen capture and mixed-DPI overlays. -->
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>

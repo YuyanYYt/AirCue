@@ -1,0 +1,270 @@
+<Window
+    x:Class="AirCue.App.Views.SettingsWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Surface #7: Independent Mica Alt SettingsWindow (880x620 dip).
+        5-item left NavigationView:
+          1. Overview
+          2. Vision & Grounding (NO confusing coordinate dropdown — clean 自动（...） capsule + hover error stats!)
+          3. Voice Channel
+          4. Hotkeys & Doctor
+          5. Advanced (manual coordinate override + [重新校准] tucked here!)
+        Persistent DPAPI security footer + Reset / Save & Enable buttons.
+    -->
+    <Grid
+        x:Name="SettingsRoot"
+        FontFamily="{StaticResource AirCueFontFamily}"
+        Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <NavigationView
+            x:Name="MainNavView"
+            Grid.Row="0"
+            IsBackButtonVisible="Collapsed"
+            IsSettingsVisible="False"
+            PaneDisplayMode="Left"
+            OpenPaneLength="210"
+            SelectionChanged="OnNavSelectionChanged">
+            <NavigationView.MenuItems>
+                <NavigationViewItem Content="方案总览" Tag="overview">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE80F;" FontFamily="{StaticResource AirCueIconFontFamily}" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="视觉与定位" Tag="vision">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE7B3;" FontFamily="{StaticResource AirCueIconFontFamily}" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="语音通道" Tag="voice">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE720;" FontFamily="{StaticResource AirCueIconFontFamily}" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="快捷键与环境自检" Tag="hotkeys_doctor">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9D9;" FontFamily="{StaticResource AirCueIconFontFamily}" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem Content="高级设置" Tag="advanced">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE713;" FontFamily="{StaticResource AirCueIconFontFamily}" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+            </NavigationView.MenuItems>
+
+            <ScrollViewer Padding="24,20">
+                <StackPanel Spacing="16" MaxWidth="620">
+
+                    <!-- 1. Overview -->
+                    <StackPanel x:Name="OverviewPanel" Spacing="14" Visibility="Visible">
+                        <TextBlock Text="方案总览" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="管理当前模型接口与本地安全凭据。所有 API 密钥均通过 Windows DPAPI（CurrentUser）加密，不写入 preferences.json。" FontSize="12.5" Opacity="0.78" TextWrapping="Wrap" />
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="接口 Base URL" FontSize="12.5" FontWeight="Medium" />
+                                <TextBox x:Name="BaseUrlTextBox" PlaceholderText="https://api.example.com/v1" TextChanged="OnTextFieldChanged" />
+
+                                <TextBlock Text="API 密钥（留空表示保持已加密凭据不变）" FontSize="12.5" FontWeight="Medium" />
+                                <PasswordBox x:Name="ApiKeyPasswordBox" PlaceholderText="输入新密钥以写入 DPAPI…" PasswordChanged="OnPasswordChanged" />
+
+                                <TextBlock Text="安全提示：默认不内置任何厂商端点或密钥。" FontSize="11" Opacity="0.65" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="8">
+                                <ToggleSwitch x:Name="HighRiskConfirmSwitch" Header="高风险操作人工复核（强制开启，Ctrl+Enter 放行）" IsOn="True" IsEnabled="False" />
+                                <TextBlock Text="安全策略要求：高风险操作始终需要人工复核，无法在设置中关闭。" FontSize="11" Opacity="0.72" TextWrapping="Wrap" />
+                                <ToggleSwitch x:Name="StrictModeSwitch" Header="严格确认模式" IsOn="False" Toggled="OnSwitchToggled" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 2. Vision & Grounding (NO confusing coordinate dropdown — clean auto capsule only!) -->
+                    <StackPanel x:Name="VisionPanel" Spacing="14" Visibility="Collapsed">
+                        <TextBlock Text="视觉与定位" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="只需填写模型名称，AirCue 会在保存后后台自动完成 2 阶段并行 A/B 坐标校准（常规任务 0ms 额外开销）。" FontSize="12.5" Opacity="0.78" TextWrapping="Wrap" />
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="主视觉/规划模型" FontSize="12.5" FontWeight="Medium" />
+                                <TextBox x:Name="PrimaryModelTextBox" PlaceholderText="输入视觉模型 ID" TextChanged="OnTextFieldChanged" />
+
+                                <TextBlock Text="备用/定位模型（可选）" FontSize="12.5" FontWeight="Medium" />
+                                <TextBox x:Name="FallbackModelTextBox" PlaceholderText="可选：独立定位模型 ID" TextChanged="OnTextFieldChanged" />
+
+                                <!-- Clean v0.6.3 auto-calibration capsule with hover error stats (NO dropdown here!) -->
+                                <StackPanel Spacing="6" Margin="0,6,0,0">
+                                    <TextBlock Text="坐标系校准状态" FontSize="12" Opacity="0.75" />
+                                    <Border
+                                        x:Name="VisionCalibrationCapsule"
+                                        CornerRadius="14"
+                                        Padding="12,6"
+                                        HorizontalAlignment="Left"
+                                        Background="{ThemeResource AirCueAccentPillBrush}"
+                                        BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+                                        BorderThickness="1">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <FontIcon Glyph="&#xE73E;" FontSize="13" FontFamily="{StaticResource AirCueIconFontFamily}" />
+                                            <TextBlock
+                                                x:Name="VisionCalibrationText"
+                                                Text="自动（默认 0..1000）"
+                                                FontSize="12.5"
+                                                FontWeight="Medium" />
+                                        </StackPanel>
+                                    </Border>
+                                    <TextBlock Text="悬停上方胶囊可查看 1288×728 合成桌面图实测误差统计。" FontSize="11" Opacity="0.62" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 3. Voice Channel -->
+                    <StackPanel x:Name="VoicePanel" Spacing="14" Visibility="Collapsed">
+                        <TextBlock Text="语音通道" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="Phase 1 优先使用 Realtime WebSocket 全双工与 WASAPI 共享模式采集（自动防 1.25s 物理敲击误触）。" FontSize="12.5" Opacity="0.78" TextWrapping="Wrap" />
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="语音识别来源" FontSize="12.5" FontWeight="Medium" />
+                                <ComboBox x:Name="SpeechSourceCombo" HorizontalAlignment="Stretch" SelectionChanged="OnVoiceComboChanged">
+                                    <ComboBoxItem Content="Qwen Audio 3.1 Realtime ASR" />
+                                    <ComboBoxItem Content="Fun-ASR Realtime" />
+                                    <ComboBoxItem Content="本地系统语音识别" />
+                                    <ComboBoxItem Content="Ark 流式语音识别 2.0" />
+                                    <ComboBoxItem Content="自定义语音接口" />
+                                </ComboBox>
+
+                                <TextBlock Text="实时语音传输通道" FontSize="12.5" FontWeight="Medium" />
+                                <ComboBox x:Name="VoiceTransportCombo" HorizontalAlignment="Stretch" SelectionChanged="OnVoiceComboChanged">
+                                    <ComboBoxItem Content="自动（WebRTC 可用时优先，否则 WS）" />
+                                    <ComboBoxItem Content="WebRTC 1:1（Phase 2 原生库）" />
+                                    <ComboBoxItem Content="Realtime WebSocket（Phase 1 推荐）" />
+                                </ComboBox>
+
+                                <TextBlock Text="自定义语音端点（可选）" FontSize="12.5" FontWeight="Medium" />
+                                <TextBox x:Name="CustomSpeechEndpointBox" PlaceholderText="留空则沿用主接口地址" TextChanged="OnTextFieldChanged" />
+
+                                <TextBlock Text="自定义语音模型（可选）" FontSize="12.5" FontWeight="Medium" />
+                                <TextBox x:Name="CustomSpeechModelBox" PlaceholderText="输入语音模型 ID" TextChanged="OnTextFieldChanged" />
+
+                                <ToggleSwitch x:Name="SpeakWhileExecutingSwitch" Header="执行动作期间允许语音播报" IsOn="True" Toggled="OnSwitchToggled" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 4. Hotkeys & Doctor -->
+                    <StackPanel x:Name="HotkeysDoctorPanel" Spacing="14" Visibility="Collapsed">
+                        <TextBlock Text="快捷键与环境自检" FontSize="22" FontWeight="SemiBold" />
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="全局快捷键" FontSize="14" FontWeight="SemiBold" />
+                                <TextBlock Text="• Ctrl + Alt + Space：呼出指令条 / 执行中自动切换纠偏模式" FontSize="12.5" />
+                                <TextBlock Text="• Ctrl + Shift + Space：按住对讲（WH_KEYBOARD_LL 物理按键追踪）" FontSize="12.5" />
+                                <TextBlock Text="• Ctrl + Alt + G：切换只标不点模式（Guide Mode）" FontSize="12.5" />
+                                <TextBlock Text="• Ctrl + Alt + C：清除屏幕标注" FontSize="12.5" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Windows Doctor 5 项环境自检" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Button Grid.Column="1" Content="重新检测" Click="OnRefreshDoctorClick" />
+                                </Grid>
+                                <TextBlock x:Name="DoctorSummaryText" Text="点击「重新检测」扫描麦克风、WGC 自隐身、UIPI 边界、全局热键与代理探针。" FontSize="12" Opacity="0.82" TextWrapping="Wrap" />
+                                <StackPanel x:Name="DoctorResultsHost" Spacing="8" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- 5. Advanced (manual coordinate override + [重新校准] tucked strictly here!) -->
+                    <StackPanel x:Name="AdvancedPanel" Spacing="14" Visibility="Collapsed">
+                        <TextBlock Text="高级设置" FontSize="22" FontWeight="SemiBold" />
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="坐标系手动覆盖（仅排查问题时使用）" FontSize="14" FontWeight="SemiBold" />
+                                <TextBlock Text="默认情况下请保持「自动探测」。手动修改将覆盖 v0.6.3 实测结果。" FontSize="12" Opacity="0.72" TextWrapping="Wrap" />
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="CoordinateOverrideCombo" Grid.Column="0" HorizontalAlignment="Stretch" SelectionChanged="OnCoordinateOverrideChanged">
+                                        <ComboBoxItem Content="自动探测（推荐）" />
+                                        <ComboBoxItem Content="强制 0..1000 归一化" />
+                                        <ComboBoxItem Content="强制原图像素坐标" />
+                                    </ComboBox>
+                                    <Button x:Name="RecalibrateButton" Grid.Column="1" Content="重新校准" Click="OnRecalibrateClick" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                            <StackPanel Spacing="10">
+                                <ToggleSwitch x:Name="PrivatePointerSwitch" Header="优先使用 120Hz 虚拟 AI 光标叠加层" IsOn="True" Toggled="OnSwitchToggled" />
+                                <ToggleSwitch x:Name="KeepHistorySwitch" Header="本地 SQLite 保存任务历史记录" IsOn="True" Toggled="OnSwitchToggled" />
+                                <ToggleSwitch x:Name="LongTermMemorySwitch" Header="启用本地长期偏好记忆" IsOn="True" Toggled="OnSwitchToggled" />
+                                <NumberBox x:Name="MaxStepsNumberBox" Header="单次任务最大步数" Minimum="1" Maximum="100" Value="14" SpinButtonPlacementMode="Inline" ValueChanged="OnMaxStepsChanged" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </NavigationView>
+
+        <!-- Persistent DPAPI Security Footer + Reset / Save & Enable -->
+        <Border
+            Grid.Row="1"
+            BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+            BorderThickness="0,1,0,0"
+            Padding="20,12"
+            Background="{ThemeResource AirCueSurfaceTintBrush}">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <FontIcon Grid.Column="0" Glyph="&#xE72E;" FontSize="14" FontFamily="{StaticResource AirCueIconFontFamily}" VerticalAlignment="Center" />
+
+                <TextBlock
+                    x:Name="FooterStatusText"
+                    Grid.Column="1"
+                    Text="API 密钥仅使用 Windows DPAPI（CurrentUser）加密保存在本机，无明文回退。"
+                    FontSize="11.5"
+                    Opacity="0.82"
+                    VerticalAlignment="Center"
+                    TextWrapping="Wrap" />
+
+                <Button
+                    x:Name="ResetButton"
+                    Grid.Column="2"
+                    Content="还原"
+                    Click="OnResetClick" />
+
+                <Button
+                    x:Name="SaveEnableButton"
+                    Grid.Column="3"
+                    Content="保存并启用"
+                    Style="{StaticResource AccentButtonStyle}"
+                    Click="OnSaveEnableClick" />
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

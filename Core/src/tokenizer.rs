@@ -1,13 +1,17 @@
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-use crate::{Action, Point, clean, normalize_keys, parse_color, secret, validated};
+use crate::{Action, Platform, Point, clean, normalize_keys_for_platform, parse_color, secret, validated_for_platform};
 
 const DEFAULT_COLOR: &str = "red";
 const DEFAULT_SIZE: f64 = 3.0;
 const DEFAULT_BG_COLOR: &str = "black";
 
 pub fn parse_dsl(bytes: &[u8]) -> Value {
+    parse_dsl_for_platform(bytes, Platform::MacOs)
+}
+
+pub(crate) fn parse_dsl_for_platform(bytes: &[u8], platform: Platform) -> Value {
     let Ok(raw) = std::str::from_utf8(bytes) else {
         return err_json("输入不是有效的 UTF-8 文本。");
     };
@@ -17,15 +21,15 @@ pub fn parse_dsl(bytes: &[u8]) -> Value {
     }
 
     if trimmed.starts_with('{') {
-        return parse_json_object(trimmed.as_bytes());
+        return parse_json_object(trimmed.as_bytes(), platform);
     }
     if trimmed.starts_with('[') {
-        return parse_json_array(trimmed);
+        return parse_json_array(trimmed, platform);
     }
 
-    let line_res = parse_line_dsl(trimmed);
+    let line_res = parse_line_dsl(trimmed, platform);
     if line_res.get("error").is_some() {
-        if let Some(recovered) = try_extract_prose_plus_json_object(trimmed) {
+        if let Some(recovered) = try_extract_prose_plus_json_object(trimmed, platform) {
             return recovered;
         }
     }
@@ -54,7 +58,7 @@ fn strip_markdown_fence(s: &str) -> &str {
     }
 }
 
-fn parse_json_object(bytes: &[u8]) -> Value {
+fn parse_json_object(bytes: &[u8], platform: Platform) -> Value {
     let cleaned = crate::sanitize_json_commas(bytes);
     let effective = cleaned.as_deref().unwrap_or(bytes);
     let comma_repaired = cleaned.is_some();
@@ -67,7 +71,7 @@ fn parse_json_object(bytes: &[u8]) -> Value {
             Err(msg) => err_json(&msg),
         };
     }
-    let val = validated(effective);
+    let val = validated_for_platform(effective, platform);
     if let Some(action) = val.get("action") {
         let repaired = comma_repaired || val.get("repaired").and_then(|v| v.as_bool()).unwrap_or(false);
         return json!({
@@ -78,7 +82,7 @@ fn parse_json_object(bytes: &[u8]) -> Value {
     val
 }
 
-fn try_extract_prose_plus_json_object(s: &str) -> Option<Value> {
+fn try_extract_prose_plus_json_object(s: &str, platform: Platform) -> Option<Value> {
     let (narration, json_candidate) = if let Some(fence_idx) = s.find("```") {
         let prefix = s[..fence_idx].trim();
         let fenced = strip_markdown_fence(s[fence_idx..].trim());
@@ -96,7 +100,7 @@ fn try_extract_prose_plus_json_object(s: &str) -> Option<Value> {
     if narration.contains('{') || narration.contains('}') || narration.contains('[') || narration.contains(']') {
         return None;
     }
-    let parsed = parse_json_object(json_candidate.as_bytes());
+    let parsed = parse_json_object(json_candidate.as_bytes(), platform);
     if parsed.get("error").is_some() {
         return None;
     }
@@ -113,7 +117,7 @@ fn try_extract_prose_plus_json_object(s: &str) -> Option<Value> {
     Some(json!({ "commands": combined, "repaired": true }))
 }
 
-fn validate_no_duplicate_json_keys(bytes: &[u8]) -> bool {
+pub(crate) fn validate_no_duplicate_json_keys(bytes: &[u8]) -> bool {
     struct Scanner<'a> {
         b: &'a [u8],
         i: usize,
@@ -193,10 +197,21 @@ fn validate_no_duplicate_json_keys(bytes: &[u8]) -> bool {
                     }
                     continue;
                 }
-                let s = std::str::from_utf8(&self.b[self.i..]).ok()?;
+                let width = match byte {
+                    0x20..=0x7F => 1,
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => return None,
+                };
+                let end = self.i.checked_add(width)?;
+                if end > self.b.len() {
+                    return None;
+                }
+                let s = std::str::from_utf8(&self.b[self.i..end]).ok()?;
                 let ch = s.chars().next()?;
                 out.push(ch);
-                self.i += ch.len_utf8();
+                self.i = end;
             }
             None
         }
@@ -328,7 +343,7 @@ fn validate_no_duplicate_json_keys(bytes: &[u8]) -> bool {
     scanner.i == bytes.len()
 }
 
-fn parse_json_array(s: &str) -> Value {
+fn parse_json_array(s: &str, platform: Platform) -> Value {
     let Some(elements) = split_top_level_json_array(s) else {
         return err_json("JSON 数组格式无效。");
     };
@@ -342,7 +357,7 @@ fn parse_json_array(s: &str) -> Value {
         if !elem_trimmed.starts_with('{') {
             return err_json("JSON 数组元素必须是对象。");
         }
-        let parsed = parse_json_object(elem_trimmed.as_bytes());
+        let parsed = parse_json_object(elem_trimmed.as_bytes(), platform);
         if parsed.get("error").is_some() {
             return parsed;
         }
@@ -931,7 +946,7 @@ fn parse_angle_val(v: &Value) -> Option<f64> {
     }
 }
 
-fn parse_line_dsl(s: &str) -> Value {
+fn parse_line_dsl(s: &str, platform: Platform) -> Value {
     let mut commands = Vec::new();
     let mut repaired = false;
     let mut saw_executable = false;
@@ -952,7 +967,7 @@ fn parse_line_dsl(s: &str) -> Value {
                 buf.push('\n');
                 buf.push_str(next_trimmed);
             }
-            let one = parse_json_object(buf.as_bytes());
+            let one = parse_json_object(buf.as_bytes(), platform);
             if one.get("error").is_some() {
                 return one;
             }
@@ -969,7 +984,7 @@ fn parse_line_dsl(s: &str) -> Value {
             }
             continue;
         }
-        match parse_single_dsl_line(line) {
+        match parse_single_dsl_line(line, platform) {
             Ok(cmd) => {
                 saw_executable = true;
                 commands.push(cmd);
@@ -1046,7 +1061,7 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
-fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
+fn parse_single_dsl_line(line: &str, platform: Platform) -> Result<Value, String> {
     let mut cur = line.trim();
     let mut forced_draw = false;
     if let Some(rest) = strip_prefix_ignore_ascii_case(cur, "computer.") {
@@ -1111,43 +1126,43 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
 
     match verb.as_str() {
         // --- Command DSL ---
-        "move" => parse_move(rest),
-        "click" => parse_click(rest),
-        "click_element" => parse_click_element(rest),
-        "double_click" => parse_simple_click(rest, "left", 2),
-        "triple_click" => parse_simple_click(rest, "left", 3),
-        "right_click" => parse_simple_click(rest, "right", 1),
-        "middle_click" => parse_simple_click(rest, "middle", 1),
-        "mouse_down" | "mousedown" => parse_mouse_button_event(rest, true),
-        "mouse_up" | "mouseup" => parse_mouse_button_event(rest, false),
-        "confirm" => parse_confirm(rest),
+        "move" => parse_move(rest, platform),
+        "click" => parse_click(rest, platform),
+        "click_element" => parse_click_element(rest, platform),
+        "double_click" => parse_simple_click(rest, "left", 2, platform),
+        "triple_click" => parse_simple_click(rest, "left", 3, platform),
+        "right_click" => parse_simple_click(rest, "right", 1, platform),
+        "middle_click" => parse_simple_click(rest, "middle", 1, platform),
+        "mouse_down" | "mousedown" => parse_mouse_button_event(rest, true, platform),
+        "mouse_up" | "mouseup" => parse_mouse_button_event(rest, false, platform),
+        "confirm" => parse_confirm(rest, platform),
         "release" => {
             if !rest.is_empty() {
                 return Err("release 不接受任何参数。".into());
             }
-            wrap_action(Action::Release)
+            wrap_action(Action::Release, platform)
         }
-        "drag" => parse_drag(rest),
-        "scroll" => parse_scroll(rest),
+        "drag" => parse_drag(rest, platform),
+        "scroll" => parse_scroll(rest, platform),
         "type" | "text" => {
             if !clean(rest, 4096) || secret(rest) {
                 return Err("text 内容不符合安全或长度限制。".into());
             }
             wrap_action(Action::Text {
                 text: rest.to_string(),
-            })
+            }, platform)
         }
-        "key" | "hotkey" => parse_key_combo(rest),
-        "sleep" => parse_sleep(rest),
-        "wait" => parse_wait(rest),
-        "inspect" => parse_inspect(rest),
+        "key" | "hotkey" => parse_key_combo(rest, platform),
+        "sleep" => parse_sleep(rest, platform),
+        "wait" => parse_wait(rest, platform),
+        "inspect" => parse_inspect(rest, platform),
         "open" | "activate" => {
             if rest.is_empty() {
                 return Err("activate 需要应用名称。".into());
             }
             wrap_action(Action::Activate {
                 app: rest.to_string(),
-            })
+            }, platform)
         }
         "search" => {
             if rest.is_empty() {
@@ -1157,7 +1172,7 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
                 text: rest.to_string(),
                 scope: None,
                 site: None,
-            })
+            }, platform)
         }
         "done" => {
             let summary = if rest.is_empty() {
@@ -1165,7 +1180,7 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
             } else {
                 rest.to_string()
             };
-            wrap_action(Action::Done { summary, completion: None, evidence: None, remaining: None })
+            wrap_action(Action::Done { summary, completion: None, evidence: None, remaining: None }, platform)
         }
         "ask" => {
             if rest.is_empty() {
@@ -1174,7 +1189,7 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
             wrap_action(Action::Ask {
                 question: rest.to_string(),
                 decision_required: None,
-            })
+            }, platform)
         }
         "speak" => {
             if !valid_text(rest, 2000) {
@@ -1204,8 +1219,8 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
     }
 }
 
-fn wrap_action(mut action: Action) -> Result<Value, String> {
-    action.validate().map_err(|e| e.to_string())?;
+fn wrap_action(mut action: Action, platform: Platform) -> Result<Value, String> {
+    action.validate_for_platform(platform).map_err(|e| e.to_string())?;
     Ok(json!({ "type": "action", "action": action }))
 }
 
@@ -1257,7 +1272,7 @@ fn parse_speed_token(tok: &str) -> Result<f64, String> {
     Ok(val)
 }
 
-fn parse_move(rest: &str) -> Result<Value, String> {
+fn parse_move(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.is_empty() || toks.len() > 2 {
         return Err("move 格式应为 move X,Y [SPEED]".into());
@@ -1286,7 +1301,7 @@ fn parse_move(rest: &str) -> Result<Value, String> {
             dx: Some(dx),
             dy: Some(dy),
             speed,
-        })
+        }, platform)
     } else {
         let x = parse_u16_coord(parts[0])?;
         let y = parse_u16_coord(parts[1])?;
@@ -1297,7 +1312,7 @@ fn parse_move(rest: &str) -> Result<Value, String> {
             dx: None,
             dy: None,
             speed,
-        })
+        }, platform)
     }
 }
 
@@ -1309,7 +1324,7 @@ fn parse_button_token(s: &str) -> Option<String> {
     }
 }
 
-fn parse_click(rest: &str) -> Result<Value, String> {
+fn parse_click(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.is_empty() || toks.len() > 3 {
         return Err("click 格式应为 click [left|right|middle] [count] X,Y".into());
@@ -1341,10 +1356,10 @@ fn parse_click(rest: &str) -> Result<Value, String> {
         y,
         count,
         button,
-    })
+    }, platform)
 }
 
-fn parse_click_element(rest: &str) -> Result<Value, String> {
+fn parse_click_element(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.len() != 1 {
         return Err("click_element 需要单个控件编号 ID。".into());
@@ -1352,10 +1367,10 @@ fn parse_click_element(rest: &str) -> Result<Value, String> {
     let id = toks[0]
         .parse::<u16>()
         .map_err(|_| format!("无效控件编号: {}", toks[0]))?;
-    wrap_action(Action::ClickElement { id })
+    wrap_action(Action::ClickElement { id }, platform)
 }
 
-fn parse_simple_click(rest: &str, button: &str, count: u8) -> Result<Value, String> {
+fn parse_simple_click(rest: &str, button: &str, count: u8, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.len() != 1 {
         return Err("点击指令必须提供单个 X,Y 坐标。".into());
@@ -1366,10 +1381,10 @@ fn parse_simple_click(rest: &str, button: &str, count: u8) -> Result<Value, Stri
         y,
         count,
         button: button.to_string(),
-    })
+    }, platform)
 }
 
-fn parse_mouse_button_event(rest: &str, is_down: bool) -> Result<Value, String> {
+fn parse_mouse_button_event(rest: &str, is_down: bool, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.is_empty() || toks.len() > 2 {
         return Err("mouse_down/mouse_up 格式应为 [left|right|middle] X,Y".into());
@@ -1384,13 +1399,13 @@ fn parse_mouse_button_event(rest: &str, is_down: bool) -> Result<Value, String> 
     };
     let (x, y) = parse_abs_point_token(pt_tok)?;
     if is_down {
-        wrap_action(Action::MouseDown { x, y, button })
+        wrap_action(Action::MouseDown { x, y, button }, platform)
     } else {
-        wrap_action(Action::MouseUp { x, y, button })
+        wrap_action(Action::MouseUp { x, y, button }, platform)
     }
 }
 
-fn parse_confirm(rest: &str) -> Result<Value, String> {
+fn parse_confirm(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.len() < 2 || toks.len() > 3 {
         return Err("confirm 格式应为 confirm [left|right|middle] MS X,Y".into());
@@ -1408,10 +1423,10 @@ fn parse_confirm(rest: &str) -> Result<Value, String> {
         .parse::<u32>()
         .map_err(|_| format!("无效按住时长 MS: {}", toks[idx]))?;
     let (x, y) = parse_abs_point_token(toks[idx + 1])?;
-    wrap_action(Action::Confirm { x, y, ms, button })
+    wrap_action(Action::Confirm { x, y, ms, button }, platform)
 }
 
-fn parse_drag(rest: &str) -> Result<Value, String> {
+fn parse_drag(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.len() < 2 || toks.len() > 3 {
         return Err("drag 格式应为 drag X1,Y1 X2,Y2 [DURATION_MS]".into());
@@ -1429,10 +1444,10 @@ fn parse_drag(rest: &str) -> Result<Value, String> {
         from: Point { x: x1, y: y1 },
         to: Point { x: x2, y: y2 },
         duration_ms,
-    })
+    }, platform)
 }
 
-fn parse_scroll(rest: &str) -> Result<Value, String> {
+fn parse_scroll(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.is_empty() || toks.len() > 3 {
         return Err("scroll 格式应为 scroll DY[,DX] [at X,Y]".into());
@@ -1464,10 +1479,10 @@ fn parse_scroll(rest: &str) -> Result<Value, String> {
         }
         _ => unreachable!(),
     };
-    wrap_action(Action::Scroll { x, y, dx, dy })
+    wrap_action(Action::Scroll { x, y, dx, dy }, platform)
 }
 
-fn parse_key_combo(rest: &str) -> Result<Value, String> {
+fn parse_key_combo(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.len() != 1 {
         return Err("key/hotkey 格式应为单一组合键，如 CMD+F".into());
@@ -1480,15 +1495,15 @@ fn parse_key_combo(rest: &str) -> Result<Value, String> {
     } else {
         vec![raw.to_string()]
     };
-    if !normalize_keys(&mut keys) {
+    if !normalize_keys_for_platform(&mut keys, platform) {
         return Err(format!("不支持或受限的快捷键: {raw}"));
     }
-    wrap_action(Action::Key { keys })
+    wrap_action(Action::Key { keys, hold_ms: None }, platform)
 }
 
-fn parse_sleep(rest: &str) -> Result<Value, String> {
+fn parse_sleep(rest: &str, platform: Platform) -> Result<Value, String> {
     if rest.is_empty() {
-        return wrap_action(Action::Wait { ms: 250 });
+        return wrap_action(Action::Wait { ms: 250 }, platform);
     }
     let toks = tokenize_ws(rest);
     if toks.len() != 1 {
@@ -1501,13 +1516,13 @@ fn parse_sleep(rest: &str) -> Result<Value, String> {
         return Err("等待时长不能为负数。".into());
     }
     let ms = raw.round().clamp(10.0, 10000.0) as u16;
-    wrap_action(Action::Wait { ms })
+    wrap_action(Action::Wait { ms }, platform)
 }
 
-fn parse_wait(rest: &str) -> Result<Value, String> {
+fn parse_wait(rest: &str, platform: Platform) -> Result<Value, String> {
     let toks = tokenize_ws(rest);
     if toks.is_empty() {
-        return wrap_action(Action::Wait { ms: 400 });
+        return wrap_action(Action::Wait { ms: 400 }, platform);
     }
     if toks.len() != 1 {
         return Err("wait 最多接受一个毫秒数参数。".into());
@@ -1518,19 +1533,19 @@ fn parse_wait(rest: &str) -> Result<Value, String> {
     if !raw.is_finite() || raw < 0.0 || raw > 10000.0 || raw.fract() != 0.0 {
         return Err("wait 时长必须在 0...10000 毫秒之间。".into());
     }
-    wrap_action(Action::Wait { ms: raw as u16 })
+    wrap_action(Action::Wait { ms: raw as u16 }, platform)
 }
 
-fn parse_inspect(rest: &str) -> Result<Value, String> {
+fn parse_inspect(rest: &str, platform: Platform) -> Result<Value, String> {
     if rest.is_empty() {
-        return wrap_action(Action::Inspect { x: 500, y: 500 });
+        return wrap_action(Action::Inspect { x: 500, y: 500 }, platform);
     }
     let toks = tokenize_ws(rest);
     if toks.len() != 1 {
         return Err("inspect 格式应为 inspect [X,Y]".into());
     }
     let (x, y) = parse_abs_point_token(toks[0])?;
-    wrap_action(Action::Inspect { x, y })
+    wrap_action(Action::Inspect { x, y }, platform)
 }
 
 // --- Drawing DSL Helpers ---

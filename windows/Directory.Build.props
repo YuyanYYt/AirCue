@@ -1,0 +1,47 @@
+<Project>
+  <!--
+    Shared MSBuild defaults for the AirCue Windows solution (.NET 9 / C# 13).
+    Frozen architecture reference: ../docs/windows-research/01-rfc-v2-windows-aircue.md
+
+    Package Version Management Policy:
+    - Central Package Management (Directory.Packages.props) is intentionally disabled so each
+      .csproj declares explicit pinned NuGet package versions directly, while still generating
+      reproducible lockfiles (RestorePackagesWithLockFile=true).
+    - Expected package families per project (verify exact patch versions and commit
+      packages.lock.json after the first successful Windows `dotnet restore`):
+        * AirCue.Core (net9.0):
+            - Microsoft.Data.Sqlite (SQLite WAL 7-table RunStore)
+        * AirCue.Platform.Windows (net9.0-windows10.0.22621.0):
+            - System.Security.Cryptography.ProtectedData (DPAPI CurrentUser vault)
+            - Microsoft.ML.OnnxRuntime (optional RapidOCR PP-OCRv4 / Sherpa-ONNX; Authenticode checked)
+        * AirCue.App (net9.0-windows10.0.22621.0, WinUI 3, WindowsPackageType=None):
+            - Microsoft.WindowsAppSDK
+            - Microsoft.Windows.SDK.BuildTools
+        * AirCue.Core.Tests (net9.0, references AirCue.Core ONLY + fakes):
+            - Microsoft.NET.Test.Sdk
+            - xunit
+            - xunit.runner.visualstudio
+  -->
+  <PropertyGroup>
+    <LangVersion>13.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <Deterministic>true</Deterministic>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+
+    <Authors>AirCue Contributors</Authors>
+    <Company>AirCue</Company>
+    <Product>AirCue for Windows</Product>
+    <Copyright>Apache-2.0</Copyright>
+    <Version>0.6.5-win.0</Version>
+
+    <AirCueCoreTargetFramework>net9.0</AirCueCoreTargetFramework>
+    <AirCueWindowsTargetFramework>net9.0-windows10.0.22621.0</AirCueWindowsTargetFramework>
+    <AirCueSupportedOSPlatformVersion>10.0.19041.0</AirCueSupportedOSPlatformVersion>
+    <AirCueNativeCoreDir Condition="'$(AirCueNativeCoreDir)' == ''">$(MSBuildThisFileDirectory)artifacts\native\x86_64-pc-windows-msvc</AirCueNativeCoreDir>
+  </PropertyGroup>
+</Project>

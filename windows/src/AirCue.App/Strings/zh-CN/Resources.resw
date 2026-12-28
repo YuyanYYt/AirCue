@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+
+  <data name="AppTitle" xml:space="preserve">
+    <value>AirCue</value>
+  </data>
+  <data name="TrayTooltipIdle" xml:space="preserve">
+    <value>AirCue — 就绪（左键打开快捷面板，Ctrl+Alt+Space 呼出指令条）</value>
+  </data>
+  <data name="QuickPanelTitle" xml:space="preserve">
+    <value>AirCue 快捷控制</value>
+  </data>
+  <data name="QuickInputPlaceholder" xml:space="preserve">
+    <value>输入指令，Enter 发送…</value>
+  </data>
+  <data name="QuickGuideMode" xml:space="preserve">
+    <value>只标不点</value>
+  </data>
+  <data name="QuickNotes" xml:space="preserve">
+    <value>便签</value>
+  </data>
+  <data name="QuickClearAnnotations" xml:space="preserve">
+    <value>清标注</value>
+  </data>
+  <data name="QuickCalibrationAutoPrefix" xml:space="preserve">
+    <value>自动</value>
+  </data>
+  <data name="PalettePlaceholderNormal" xml:space="preserve">
+    <value>告诉 AirCue 下一步要做什么…</value>
+  </data>
+  <data name="PalettePlaceholderSteer" xml:space="preserve">
+    <value>⚡ 纠偏当前任务方向，Enter 立即生效…</value>
+  </data>
+  <data name="RiskTitleLow" xml:space="preserve">
+    <value>低风险操作确认</value>
+  </data>
+  <data name="RiskTitleMedium" xml:space="preserve">
+    <value>中风险操作确认</value>
+  </data>
+  <data name="RiskTitleHigh" xml:space="preserve">
+    <value>高风险操作 · 需手动复核</value>
+  </data>
+  <data name="RiskCancelButton" xml:space="preserve">
+    <value>取消任务 (Esc)</value>
+  </data>
+  <data name="RiskApproveButton" xml:space="preserve">
+    <value>批准执行</value>
+  </data>
+  <data name="RiskApproveHighHint" xml:space="preserve">
+    <value>高风险操作禁用纯 Enter 确认，请按 Ctrl+Enter 放行或 Esc 取消。</value>
+  </data>
+  <data name="NotesTitle" xml:space="preserve">
+    <value>桌面便签</value>
+  </data>
+  <data name="NotesSecretWarning" xml:space="preserve">
+    <value>检测到疑似密钥或密码，已提示脱敏。请勿在便签中明文存放凭据。</value>
+  </data>
+  <data name="SettingsTitle" xml:space="preserve">
+    <value>AirCue 设置</value>
+  </data>
+  <data name="SettingsNavOverview" xml:space="preserve">
+    <value>方案总览</value>
+  </data>
+  <data name="SettingsNavVision" xml:space="preserve">
+    <value>视觉与定位</value>
+  </data>
+  <data name="SettingsNavVoice" xml:space="preserve">
+    <value>语音通道</value>
+  </data>
+  <data name="SettingsNavHotkeysDoctor" xml:space="preserve">
+    <value>快捷键与环境自检</value>
+  </data>
+  <data name="SettingsNavAdvanced" xml:space="preserve">
+    <value>高级设置</value>
+  </data>
+  <data name="SettingsDpapiFooter" xml:space="preserve">
+    <value>API 密钥仅使用 Windows DPAPI（CurrentUser）加密保存在本机，无明文回退。</value>
+  </data>
+  <data name="SettingsResetButton" xml:space="preserve">
+    <value>还原</value>
+  </data>
+  <data name="SettingsSaveButton" xml:space="preserve">
+    <value>保存并启用</value>
+  </data>
+  <data name="OnboardingTitle" xml:space="preserve">
+    <value>欢迎使用 AirCue for Windows</value>
+  </data>
+  <data name="OnboardingFirstRunButton" xml:space="preserve">
+    <value>开始 10 秒「只标不点」安全初体验</value>
+  </data>
+</root>

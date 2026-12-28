@@ -1,0 +1,59 @@
+<Window
+    x:Class="AirCue.App.Views.CommandPaletteWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Surface #3: CommandPaletteWindow (520x52 dip, 28% screen height, Desktop Acrylic,
+        Ctrl+Alt+Space, auto-switches to steering mode during active run, restores prior HWND on Esc).
+    -->
+    <Border
+        x:Name="PaletteRoot"
+        FontFamily="{StaticResource AirCueFontFamily}"
+        CornerRadius="12"
+        Padding="12,0"
+        BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+        BorderThickness="1"
+        Background="{ThemeResource AirCueSurfaceTintBrush}">
+        <Grid ColumnSpacing="10" VerticalAlignment="Center">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Border
+                x:Name="ModeBadgeBorder"
+                Grid.Column="0"
+                CornerRadius="8"
+                Padding="8,3"
+                Background="{ThemeResource AirCueAccentPillBrush}"
+                BorderBrush="{ThemeResource AirCueCardBorderBrush}"
+                BorderThickness="1"
+                VerticalAlignment="Center">
+                <TextBlock
+                    x:Name="ModeBadgeText"
+                    Text="AirCue"
+                    FontSize="12"
+                    FontWeight="SemiBold" />
+            </Border>
+
+            <TextBox
+                x:Name="QueryTextBox"
+                Grid.Column="1"
+                BorderThickness="0"
+                Background="Transparent"
+                FontSize="15"
+                VerticalAlignment="Center"
+                PlaceholderText="告诉 AirCue 下一步要做什么（Ctrl+Alt+Space 呼出 / Esc 取消）…"
+                KeyDown="OnQueryKeyDown" />
+
+            <TextBlock
+                Grid.Column="2"
+                Text="Enter ↵  |  Esc"
+                FontSize="11"
+                Opacity="0.65"
+                VerticalAlignment="Center" />
+        </Grid>
+    </Border>
+</Window>

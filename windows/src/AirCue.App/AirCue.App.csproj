@@ -1,0 +1,83 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    AirCue.App — WinUI 3 composition root for AirCue for Windows (.NET 9 / C# 13).
+    Frozen architecture reference: ../../../docs/windows-research/01-rfc-v2-windows-aircue.md
+
+    Dependency DAG:
+      Core (cptdive_core.dll) <- AirCue.Core <- AirCue.Platform.Windows <- AirCue.App
+
+    IMPORTANT — uiAccess Policy (RFC-v2 resolution):
+    - Default (Debug, Release, and ANY MSIX package): app.manifest uses
+      requestedExecutionLevel level="asInvoker" uiAccess="false".
+    - Unpackaged Authenticode-signed installer build installed under Program Files ONLY:
+      pass `-p:AirCueEnableUiAccess=true` so MSBuild selects
+      ..\..\packaging\app.manifest.uiaccess (level="asInvoker" uiAccess="true").
+      Windows enforces that uiAccess="true" binaries MUST be Authenticode-signed AND
+      reside in a secure directory (e.g., %ProgramFiles%\AirCue\). Never enable it
+      for Debug builds or MSIX packages.
+  -->
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows10.0.22621.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>AirCue.App</RootNamespace>
+    <AssemblyName>AirCue.App</AssemblyName>
+    <LangVersion>13.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+
+    <!-- Primary delivery mode: unpackaged WinUI 3 (required for uiAccess="true" installer builds). -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained Condition="'$(SelfContained)' == ''">false</SelfContained>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <Platforms>x64;ARM64</Platforms>
+    <Platform Condition="'$(Platform)' == '' or '$(Platform)' == 'AnyCPU'">x64</Platform>
+
+    <!-- Application manifest selection (asInvoker by default; uiAccess ONLY for signed Program Files installer). -->
+    <AirCueEnableUiAccess Condition="'$(AirCueEnableUiAccess)' == ''">false</AirCueEnableUiAccess>
+    <ApplicationManifest Condition="'$(AirCueEnableUiAccess)' != 'true'">app.manifest</ApplicationManifest>
+    <ApplicationManifest Condition="'$(AirCueEnableUiAccess)' == 'true'">..\..\packaging\app.manifest.uiaccess</ApplicationManifest>
+
+    <DefineConstants Condition="'$(AirCueEnableUiAccess)' == 'true'">$(DefineConstants);AIRCUE_UIACCESS</DefineConstants>
+    <DefineConstants Condition="'$(WindowsPackageType)' == 'MSIX'">$(DefineConstants);AIRCUE_MSIX</DefineConstants>
+  </PropertyGroup>
+
+  <!-- Guard against accidental invalid combination: MSIX packages cannot run with uiAccess="true". -->
+  <Target Name="ValidateUiAccessPackaging" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(AirCueEnableUiAccess)' == 'true' and '$(WindowsPackageType)' == 'MSIX'"
+           Text="AirCueEnableUiAccess=true is forbidden for MSIX builds. Use an unpackaged Authenticode-signed installer installed in Program Files." />
+    <Error Condition="'$(AirCueEnableUiAccess)' == 'true' and '$(Configuration)' == 'Debug'"
+           Text="AirCueEnableUiAccess=true must NOT be used for Debug builds. Keep asInvoker for local debugging." />
+  </Target>
+
+  <ItemGroup>
+    <!--
+      Directory.Build.props disables Central Package Management (ManagePackageVersionsCentrally=false).
+      Pin explicit versions here and verify/commit packages.lock.json after the first Windows `dotnet restore`.
+    -->
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.250108002" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AirCue.Core\AirCue.Core.csproj" />
+    <ProjectReference Include="..\AirCue.Platform.Windows\AirCue.Platform.Windows.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\**" CopyToOutputDirectory="PreserveNewest" />
+    <PRIResource Include="Strings\**\*.resw" />
+  </ItemGroup>
+
+  <!-- Copy native Rust core DLL when cross-compiled or built into artifacts/native. -->
+  <ItemGroup Condition="Exists('$(AirCueNativeCoreDir)\cptdive_core.dll')">
+    <Content Include="$(AirCueNativeCoreDir)\cptdive_core.dll" Link="cptdive_core.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

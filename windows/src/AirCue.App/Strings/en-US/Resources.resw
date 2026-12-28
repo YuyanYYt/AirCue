@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+
+  <data name="AppTitle" xml:space="preserve">
+    <value>AirCue</value>
+  </data>
+  <data name="TrayTooltipIdle" xml:space="preserve">
+    <value>AirCue — Ready (click to open Quick Panel, Ctrl+Alt+Space for Command Palette)</value>
+  </data>
+  <data name="QuickPanelTitle" xml:space="preserve">
+    <value>AirCue Quick Panel</value>
+  </data>
+  <data name="QuickInputPlaceholder" xml:space="preserve">
+    <value>Type an instruction, Enter to send…</value>
+  </data>
+  <data name="QuickGuideMode" xml:space="preserve">
+    <value>Guide Mode</value>
+  </data>
+  <data name="QuickNotes" xml:space="preserve">
+    <value>Notes</value>
+  </data>
+  <data name="QuickClearAnnotations" xml:space="preserve">
+    <value>Clear Marks</value>
+  </data>
+  <data name="QuickCalibrationAutoPrefix" xml:space="preserve">
+    <value>Auto</value>
+  </data>
+  <data name="PalettePlaceholderNormal" xml:space="preserve">
+    <value>Tell AirCue what to do next…</value>
+  </data>
+  <data name="PalettePlaceholderSteer" xml:space="preserve">
+    <value>Steer the active task, Enter applies immediately…</value>
+  </data>
+  <data name="RiskTitleLow" xml:space="preserve">
+    <value>Low-Risk Confirmation</value>
+  </data>
+  <data name="RiskTitleMedium" xml:space="preserve">
+    <value>Medium-Risk Confirmation</value>
+  </data>
+  <data name="RiskTitleHigh" xml:space="preserve">
+    <value>High-Risk Action — Manual Review Required</value>
+  </data>
+  <data name="RiskCancelButton" xml:space="preserve">
+    <value>Cancel Task (Esc)</value>
+  </data>
+  <data name="RiskApproveButton" xml:space="preserve">
+    <value>Approve</value>
+  </data>
+  <data name="RiskApproveHighHint" xml:space="preserve">
+    <value>Plain Enter cannot approve high-risk actions. Press Ctrl+Enter to approve or Esc to cancel.</value>
+  </data>
+  <data name="NotesTitle" xml:space="preserve">
+    <value>Floating Notes</value>
+  </data>
+  <data name="NotesSecretWarning" xml:space="preserve">
+    <value>Possible secret or password detected. Avoid storing raw credentials in notes.</value>
+  </data>
+  <data name="SettingsTitle" xml:space="preserve">
+    <value>AirCue Settings</value>
+  </data>
+  <data name="SettingsNavOverview" xml:space="preserve">
+    <value>Overview</value>
+  </data>
+  <data name="SettingsNavVision" xml:space="preserve">
+    <value>Vision &amp; Grounding</value>
+  </data>
+  <data name="SettingsNavVoice" xml:space="preserve">
+    <value>Voice Channel</value>
+  </data>
+  <data name="SettingsNavHotkeysDoctor" xml:space="preserve">
+    <value>Hotkeys &amp; Doctor</value>
+  </data>
+  <data name="SettingsNavAdvanced" xml:space="preserve">
+    <value>Advanced</value>
+  </data>
+  <data name="SettingsDpapiFooter" xml:space="preserve">
+    <value>API keys are stored locally using Windows DPAPI (CurrentUser) with no plaintext fallback.</value>
+  </data>
+  <data name="SettingsResetButton" xml:space="preserve">
+    <value>Reset</value>
+  </data>
+  <data name="SettingsSaveButton" xml:space="preserve">
+    <value>Save &amp; Enable</value>
+  </data>
+  <data name="OnboardingTitle" xml:space="preserve">
+    <value>Welcome to AirCue for Windows</value>
+  </data>
+  <data name="OnboardingFirstRunButton" xml:space="preserve">
+    <value>Start 10s Annotate-Only First Run</value>
+  </data>
+</root>

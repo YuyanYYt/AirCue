@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OPTIONAL MSIX packaging template for AirCue for Windows.
+
+  Packaging Note (RFC-v2 resolution):
+  - The PRIMARY distribution mode of AirCue.App is UNPACKAGED
+    (WindowsPackageType=None) so the Authenticode-signed installer deployed to
+    %ProgramFiles%\AirCue\ can enable uiAccess="true" (via packaging/app.manifest.uiaccess)
+    to interact with elevated administrator windows across UIPI boundaries.
+  - This Package.appxmanifest template is provided ONLY for optional MSIX Store /
+    sideload evaluation builds (e.g., `-p:WindowsPackageType=MSIX`).
+  - MSIX builds run as standard Medium IL (`asInvoker`, uiAccess="false") and CANNOT
+    bypass UIPI to inject input into elevated windows; Doctor card Check #3 will
+    report this boundary clearly at runtime.
+  - Before building an MSIX package on Windows, replace Publisher CN placeholder with
+    your Authenticode signing certificate subject and supply PNG files documented in Assets/README.md.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap mp">
+
+  <Identity
+    Name="AirCue.Windows"
+    Publisher="CN=AirCue Contributors"
+    Version="0.6.5.0" />
+
+  <mp:PhoneIdentity
+    PhoneProductId="00000000-0000-4000-8000-000000000604"
+    PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+
+  <Properties>
+    <DisplayName>AirCue</DisplayName>
+    <PublisherDisplayName>AirCue</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>AirCue desktop assistant for Windows 11 (Fluent Design 2).</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-CN" />
+    <Resource Language="en-US" />
+  </Resources>
+
+  <Applications>
+    <Application
+      Id="AirCueApp"
+      Executable="$targetnametoken$.exe"
+      EntryPoint="$targetentrypoint$">
+      <uap:VisualElements
+        DisplayName="AirCue"
+        Description="AirCue for Windows 11"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <Capability Name="internetClient" />
+    <DeviceCapability Name="microphone" />
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

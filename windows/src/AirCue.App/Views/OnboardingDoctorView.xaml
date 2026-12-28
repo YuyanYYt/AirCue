@@ -1,0 +1,101 @@
+<UserControl
+    x:Class="AirCue.App.Views.OnboardingDoctorView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!--
+        Surface #8: OnboardingDoctorView
+        3-step wizard + 5-check Windows Doctor card + 10s annotate-only first run.
+    -->
+    <Grid
+        FontFamily="{StaticResource AirCueFontFamily}"
+        Padding="24"
+        RowSpacing="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Step Header -->
+        <StackPanel Grid.Row="0" Spacing="6">
+            <TextBlock Text="AirCue for Windows 快速上手" FontSize="22" FontWeight="SemiBold" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Border x:Name="Step0Chip" CornerRadius="10" Padding="10,3" Background="{ThemeResource AirCueAccentPillBrush}">
+                    <TextBlock Text="1. 欢迎与隐私" FontSize="11.5" />
+                </Border>
+                <Border x:Name="Step1Chip" CornerRadius="10" Padding="10,3" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1">
+                    <TextBlock Text="2. Doctor 5 项自检" FontSize="11.5" />
+                </Border>
+                <Border x:Name="Step2Chip" CornerRadius="10" Padding="10,3" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1">
+                    <TextBlock Text="3. 10 秒安全初体验" FontSize="11.5" />
+                </Border>
+            </StackPanel>
+        </StackPanel>
+
+        <!-- Step Body -->
+        <ScrollViewer Grid.Row="1">
+            <StackPanel Spacing="14">
+                <!-- Step 1: Welcome & Privacy -->
+                <StackPanel x:Name="Step0Panel" Spacing="12" Visibility="Visible">
+                    <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                        <StackPanel Spacing="8">
+                            <TextBlock Text="本机安全与隐私承诺" FontSize="15" FontWeight="SemiBold" />
+                            <TextBlock Text="• API 密钥仅通过 Windows DPAPI（CurrentUser）加密存放，无明文回退。" FontSize="12.5" TextWrapping="Wrap" />
+                            <TextBlock Text="• 所有悬浮叠加层、语音胶囊与便签默认启用 WDA_EXCLUDEFROMCAPTURE，不污染屏幕截图。" FontSize="12.5" TextWrapping="Wrap" />
+                            <TextBlock Text="• 高风险动作经共享 Rust Core 内核复核，强制默认聚焦取消且禁用纯 Enter 放行。" FontSize="12.5" TextWrapping="Wrap" />
+                            <TextBlock Text="• 未打包签名安装到 Program Files 的发布版才启用 uiAccess=&quot;true&quot;；Debug/MSIX 保持 asInvoker。" FontSize="12.5" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Step 2: 5-Check Windows Doctor Card -->
+                <StackPanel x:Name="Step1Panel" Spacing="12" Visibility="Collapsed">
+                    <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                        <StackPanel Spacing="10">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Windows Doctor 5 项环境自检" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <Button x:Name="RunDoctorButton" Grid.Column="1" Content="运行自检" Click="OnRunDoctorClick" />
+                            </Grid>
+                            <TextBlock x:Name="DoctorStatusText" Text="将检测：麦克风权限、WGC 采集与自隐身、UIPI 管理员边界、全局热键冲突、系统代理与 v0.6.3 坐标首测。" FontSize="12" Opacity="0.78" TextWrapping="Wrap" />
+                            <StackPanel x:Name="DoctorItemsPanel" Spacing="8" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Step 3: 10s Annotate-Only First Run -->
+                <StackPanel x:Name="Step2Panel" Spacing="12" Visibility="Collapsed">
+                    <Border CornerRadius="{StaticResource AirCueCardRadius}" BorderBrush="{ThemeResource AirCueCardBorderBrush}" BorderThickness="1" Padding="16">
+                        <StackPanel Spacing="12">
+                            <TextBlock Text="10 秒「只标不点」安全初体验" FontSize="15" FontWeight="SemiBold" />
+                            <TextBlock Text="将在 Direct2D 穿透叠加层上展示一个示例标注框（10 秒后自动清除），期间不会派发任何真实点击或键盘输入。" FontSize="12.5" TextWrapping="Wrap" />
+                            <TextBlock x:Name="FirstRunCountdownText" Text="10 秒安全初体验（不执行任何真实点击）" FontSize="13" FontWeight="SemiBold" />
+                            <Button
+                                x:Name="StartFirstRunButton"
+                                Content="开始 10 秒「只标不点」安全初体验"
+                                Style="{StaticResource AccentButtonStyle}"
+                                Click="OnStartFirstRunClick" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- Wizard Footer -->
+        <Grid Grid.Row="2" ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <TextBlock x:Name="WizardStatusText" Grid.Column="0" Text="随时开始 3 步快速检查。" FontSize="11.5" Opacity="0.78" VerticalAlignment="Center" TextWrapping="Wrap" />
+            <Button x:Name="BackButton" Grid.Column="1" Content="上一步" IsEnabled="False" Click="OnBackClick" />
+            <Button x:Name="NextButton" Grid.Column="2" Content="下一步：环境自检" Style="{StaticResource AccentButtonStyle}" Click="OnNextClick" />
+        </Grid>
+    </Grid>
+</UserControl>
