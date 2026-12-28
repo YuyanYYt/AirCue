@@ -8,13 +8,6 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
 
-            <!-- Canonical Fluent Design 2 + CJK typography stack -->
-            <FontFamily x:Key="AirCueFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
-            <FontFamily x:Key="ContentControlThemeFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
-            <FontFamily x:Key="AirCueIconFontFamily">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
-            <CornerRadius x:Key="AirCueCardRadius">10</CornerRadius>
-            <CornerRadius x:Key="AirCuePillRadius">18</CornerRadius>
-
             <!-- Theme-aware semantic palettes (Light / Dark / HighContrast) -->
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
@@ -42,6 +35,13 @@
                     <SolidColorBrush x:Key="AirCueAccentPillBrush" Color="{ThemeResource SystemColorWindowColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
+
+            <!-- Canonical Fluent Design 2 + CJK typography stack -->
+            <FontFamily x:Key="AirCueFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
+            <FontFamily x:Key="ContentControlThemeFontFamily">Segoe UI Variable, Microsoft YaHei UI</FontFamily>
+            <FontFamily x:Key="AirCueIconFontFamily">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+            <CornerRadius x:Key="AirCueCardRadius">10</CornerRadius>
+            <CornerRadius x:Key="AirCuePillRadius">18</CornerRadius>
 
             <Style x:Key="AirCuePrimaryTextStyle" TargetType="TextBlock">
                 <Setter Property="FontFamily" Value="{StaticResource AirCueFontFamily}" />

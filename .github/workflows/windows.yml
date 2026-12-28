@@ -139,177 +139,26 @@ jobs:
       - name: Build AirCue.App (WinUI 3 unpackaged x64)
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
-          dotnet build windows/src/AirCue.App/AirCue.App.csproj `
-            -c Release `
-            -p:Platform=x64 `
-            -p:RuntimeIdentifier=win-x64 `
-            -p:WindowsPackageType=None `
-            --no-restore `
-            -v:minimal
-          $rc = $LASTEXITCODE
-          if ($rc -ne 0) {
-            Write-Host "=== dotnet build exit code: $rc ==="
-            Write-Host "=== OS / dotnet / net472 / VS ==="
-            Write-Host "OS: $([System.Environment]::OSVersion.VersionString)"
-            dotnet --version
-            dotnet --list-sdks
-            reg query "HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" /v Release 2>&1 | ForEach-Object { Write-Host $_ }
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $msbuildExe = $null
-            if (Test-Path $vswhere) {
-              & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" 2>&1 | ForEach-Object {
-                Write-Host "MSBUILD: $_"
-                if (-not $msbuildExe -and $_ -notmatch '\\amd64\\') { $msbuildExe = $_ }
-              }
-            }
-            $xc = Get-ChildItem -Path "$env:USERPROFILE\.nuget\packages\microsoft.windowsappsdk\1.7.250310001" -Filter XamlCompiler.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            Write-Host "XC=$($xc.FullName)"
-            if ($xc) {
-              Write-Host "XC dir contents: $((Get-ChildItem $xc.DirectoryName | Select-Object -ExpandProperty Name) -join ', ')"
-              Get-ChildItem "$env:USERPROFILE\.nuget\packages\microsoft.windowsappsdk\1.7.250310001\tools" -Recurse -Filter "GenXbf.dll" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "GENXBF: $($_.FullName)" }
-            }
-            $targets = "$env:USERPROFILE\.nuget\packages\microsoft.windowsappsdk\1.7.250310001\buildTransitive\Microsoft.UI.Xaml.Markup.Compiler.interop.targets"
-            if (Test-Path $targets) {
-              Write-Host "=== interop.targets 565-620 ==="
-              $tlines = Get-Content $targets
-              for ($i = 564; $i -lt [Math]::Min(620, $tlines.Count); $i++) {
-                Write-Host ("{0}: {1}" -f ($i + 1), $tlines[$i])
-              }
-            }
-            $inFile = Get-ChildItem -Path windows/src/AirCue.App/obj -Filter input.json -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($null -ne $inFile) {
-              Write-Host "=== Found input.json: $($inFile.FullName) ($($inFile.Length) bytes) ==="
-              New-Item -ItemType Directory -Force -Path windows/artifacts/diag | Out-Null
-              Copy-Item -Force $inFile.FullName windows/artifacts/diag/input.json
-              $rawText = Get-Content $inFile.FullName -Raw
-              $rawIn = $rawText | ConvertFrom-Json
-              Write-Host "=== input.json top-level fields ==="
-              foreach ($prop in $rawIn.PSObject.Properties) {
-                $val = $prop.Value
-                if ($val -is [System.Array]) {
-                  Write-Host "  $($prop.Name): [Array len=$($val.Count)]"
-                } elseif ($val -is [System.Management.Automation.PSCustomObject]) {
-                  Write-Host "  $($prop.Name): [Object]"
-                } else {
-                  Write-Host "  $($prop.Name): $val"
-                }
-              }
-              $missingRefs = @($rawIn.ReferenceAssemblies) | Where-Object { -not (Test-Path $_.ItemSpec) } | ForEach-Object { $_.ItemSpec }
-              Write-Host "MissingRefsCount=$($missingRefs.Count) $($missingRefs -join '; ')"
-              if ($rawIn.GenXbfPath) { Write-Host "GenXbfPath exists=$(Test-Path $rawIn.GenXbfPath)" }
-              if ($rawIn.VCInstallDir) { Write-Host "VCInstallDir exists=$(Test-Path $rawIn.VCInstallDir)" }
-              if ($rawIn.WindowsMetadata) { Write-Host "WindowsMetadata exists=$(Test-Path $rawIn.WindowsMetadata)" }
-
-              function Invoke-XcDiag($label, $inPath, $outPath, $cwd) {
-                Remove-Item $outPath -ErrorAction SilentlyContinue
-                $psi = [System.Diagnostics.ProcessStartInfo]::new($xc.FullName)
-                $psi.Arguments = "`"$inPath`" `"$outPath`""
-                $psi.WorkingDirectory = $cwd
-                $psi.UseShellExecute = $false
-                $psi.RedirectStandardOutput = $true
-                $psi.RedirectStandardError = $true
-                $psi.CreateNoWindow = $true
-                $p = [System.Diagnostics.Process]::Start($psi)
-                $stdout = $p.StandardOutput.ReadToEnd()
-                $stderr = $p.StandardError.ReadToEnd()
-                $p.WaitForExit()
-                $hasOut = Test-Path $outPath
-                Write-Host "[DIAG $label] exit=$($p.ExitCode) out=$hasOut stdout='$stdout' stderr='$stderr'"
-                if ($hasOut) {
-                  $otxt = Get-Content $outPath -Raw
-                  Write-Host "[DIAG $label out] $($otxt.Substring(0, [Math]::Min(1200, $otxt.Length)))"
-                }
-              }
-
-              if ($xc) {
-                $appDir = (Resolve-Path "windows/src/AirCue.App").Path
-                $tempIn = Join-Path $inFile.DirectoryName "diag_in.json"
-                $tempOut = Join-Path $inFile.DirectoryName "diag_out.json"
-
-                # A: Exact unmodified input.json with full paths
-                Invoke-XcDiag "Exact" $inFile.FullName $tempOut $appDir
-
-                # B: Raw copy without NonSdkRefs (AirCue.Core / AirCue.Platform.Windows)
-                $c = $rawText | ConvertFrom-Json
-                $c.ReferenceAssemblies = @($c.ReferenceAssemblies | Where-Object { $_.ItemSpec -notmatch 'AirCue\.(Core|Platform\.Windows)\.dll' })
-                $c | ConvertTo-Json -Depth 20 -Compress | Set-Content -Encoding utf8NoBOM $tempIn
-                Invoke-XcDiag "NoNonSdkRefs" $tempIn $tempOut $appDir
-
-                # C: Empty Xaml + Empty ReferenceAssemblies + Empty LocalAssembly
-                $c = $rawText | ConvertFrom-Json
-                $c.XamlApplications = @()
-                $c.XamlPages = @()
-                $c.ReferenceAssemblies = @()
-                $c.LocalAssembly = @()
-                $c | ConvertTo-Json -Depth 20 -Compress | Set-Content -Encoding utf8NoBOM $tempIn
-                Invoke-XcDiag "EmptyNoRefs" $tempIn $tempOut $appDir
-
-                # D: Exact except DisableXbfGeneration=true (if property exists or add)
-                $c = $rawText | ConvertFrom-Json
-                $c | Add-Member -NotePropertyName "DisableXbfGeneration" -NotePropertyValue $true -Force
-                $c | ConvertTo-Json -Depth 20 -Compress | Set-Content -Encoding utf8NoBOM $tempIn
-                Invoke-XcDiag "NoXbf" $tempIn $tempOut $appDir
-
-                # E: Try dotnet runtime XamlCompiler if any
-                $netDlls = Get-ChildItem "$env:USERPROFILE\.nuget\packages\microsoft.windowsappsdk\1.7.250310001\tools" -Filter "*Xaml*Compiler*" -Recurse -ErrorAction SilentlyContinue
-                Write-Host "CompilerTools=$($netDlls.FullName -join '; ')"
-
-                # F: Check Event Log (Application + Windows Error Reporting) for XamlCompiler
-                Get-WinEvent -LogName Application -MaxEvents 20 -ErrorAction SilentlyContinue |
-                  Where-Object { $_.Message -match 'XamlCompiler|GenXbf|KERNELBASE|clr\.dll|MSVCP|vcruntime' -or $_.Level -le 2 } |
-                  ForEach-Object { Write-Host "EVENT [$($_.Level)] $($_.ProviderName): $($_.Message.Substring(0, [Math]::Min(400, $_.Message.Length)))" }
-              }
-            } else {
-              Write-Host "=== No input.json found under windows/src/AirCue.App/obj ==="
-            }
-
-            Write-Host "=== Test 1: UseXamlCompilerExecutable=false on 1.7 ==="
-            dotnet build windows/src/AirCue.App/AirCue.App.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -p:WindowsPackageType=None -p:UseXamlCompilerExecutable=false --no-restore -v:minimal 2>&1 | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
-
-            Write-Host "=== Test 2: Full VS MSBuild.exe ==="
-            if ($msbuildExe) {
-              & $msbuildExe windows/src/AirCue.App/AirCue.App.csproj /t:Build /p:Configuration=Release /p:Platform=x64 /p:RuntimeIdentifier=win-x64 /p:WindowsPackageType=None /v:minimal 2>&1 | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
-              Write-Host "MSBuild.exe exit code: $LASTEXITCODE"
-            } else {
-              Write-Host "MSBuild.exe not found"
-            }
-
-            Write-Host "=== Test 3: Minimal synthetic WinUI 3 app in TEMP ==="
-            $synDir = Join-Path $env:RUNNER_TEMP "syn-winui"
-            Remove-Item -Recurse -Force $synDir -ErrorAction SilentlyContinue
-            New-Item -ItemType Directory -Force -Path $synDir | Out-Null
-            @'
-          <Project Sdk="Microsoft.NET.Sdk">
-            <PropertyGroup>
-              <OutputType>WinExe</OutputType>
-              <TargetFramework>net9.0-windows10.0.22621.0</TargetFramework>
-              <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
-              <UseWinUI>true</UseWinUI>
-              <WindowsPackageType>None</WindowsPackageType>
-              <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
-              <Platforms>x64</Platforms>
-              <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-            </PropertyGroup>
-            <ItemGroup>
-              <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250310001" />
-              <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
-            </ItemGroup>
-          </Project>
-          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $synDir "Syn.csproj")
-            @'
-          <Application x:Class="Syn.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" />
-          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $synDir "App.xaml")
-            @'
-          using Microsoft.UI.Xaml;
-          namespace Syn;
-          public partial class App : Application { public App() { InitializeComponent(); } }
-          '@ | Set-Content -Encoding utf8NoBOM (Join-Path $synDir "App.xaml.cs")
-            dotnet build (Join-Path $synDir "Syn.csproj") -c Release -p:Platform=x64 -v:minimal 2>&1 | Select-Object -Last 25 | ForEach-Object { Write-Host $_ }
-            Write-Host "Syn dotnet exit code: $LASTEXITCODE"
-
-            exit $rc
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found; Visual Studio MSBuild is required for WinUI 3 XamlCompiler & PRI packaging."
+          }
+          $msbuildExe = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" |
+            Where-Object { $_ -notmatch '\\amd64\\' } |
+            Select-Object -First 1
+          if (-not $msbuildExe) {
+            throw "Could not locate Visual Studio MSBuild.exe via vswhere.exe."
+          }
+          Write-Host "Using MSBuild: $msbuildExe"
+          & $msbuildExe windows/src/AirCue.App/AirCue.App.csproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:RuntimeIdentifier=win-x64 `
+            /p:WindowsPackageType=None `
+            /v:minimal
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
           }
           $appOut = Get-ChildItem -Path windows/src/AirCue.App/bin -Directory -Recurse |
             Where-Object { $_.FullName -match 'Release\\net9\.0-windows10\.0\.22621\.0\\win-x64$' } |
@@ -326,13 +175,18 @@ jobs:
       - name: Verify uiAccess=true manifest compilation (not uploaded unsigned)
         shell: pwsh
         run: |
-          dotnet build windows/src/AirCue.App/AirCue.App.csproj `
-            -c Release `
-            -p:Platform=x64 `
-            -p:RuntimeIdentifier=win-x64 `
-            -p:WindowsPackageType=None `
-            -p:AirCueEnableUiAccess=true `
-            --no-restore
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuildExe = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" |
+            Where-Object { $_ -notmatch '\\amd64\\' } |
+            Select-Object -First 1
+          & $msbuildExe windows/src/AirCue.App/AirCue.App.csproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:RuntimeIdentifier=win-x64 `
+            /p:WindowsPackageType=None `
+            /p:AirCueEnableUiAccess=true `
+            /v:minimal
 
       - name: Upload test results
         if: always()
@@ -342,15 +196,6 @@ jobs:
           path: windows/artifacts/test-results
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Upload XamlCompiler diag input.json
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xamlcompiler-diag
-          path: windows/artifacts/diag
-          if-no-files-found: ignore
-          retention-days: 7
 
       - name: Upload AirCue.App x64 build artifact
         uses: actions/upload-artifact@v4
