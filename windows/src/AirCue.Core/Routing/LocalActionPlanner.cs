@@ -1023,9 +1023,12 @@ public static class ArithmeticVerificationGuard
             while (right < lower.Length && char.IsAsciiDigit(lower[right])) right++;
             while (right < lower.Length && char.IsWhiteSpace(lower[right])) right++;
             ReadOnlySpan<char> after = lower.AsSpan(right);
-            if (UnitRangeSuffixes.Any(u => after.StartsWith(u, StringComparison.Ordinal)))
+            foreach (string u in UnitRangeSuffixes)
             {
-                return true;
+                if (after.StartsWith(u, StringComparison.Ordinal))
+                {
+                    return true;
+                }
             }
         }
         return false;

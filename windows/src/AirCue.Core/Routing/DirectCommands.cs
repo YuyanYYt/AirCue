@@ -183,19 +183,19 @@ public sealed record ScrollRequest(ScrollDirection Direction, bool Short)
             string? f = MatchPrefix(s, RepeatFillers);
             if (f is not null)
             {
-                s = s[f.Length..].TrimStart('，', ',');
+                s = s[f.Length..].TrimStart("，,");
                 advanced = true;
             }
             string? conn = MatchPrefix(s, RepeatConnectors);
             if (conn is not null)
             {
-                s = s[conn.Length..].TrimStart('，', ',');
+                s = s[conn.Length..].TrimStart("，,");
                 advanced = true;
             }
             string? p = MatchPrefix(s, RepeatCourtesy);
             if (p is not null)
             {
-                s = s[p.Length..].TrimStart('，', ',');
+                s = s[p.Length..].TrimStart("，,");
                 advanced = true;
             }
             if (!advanced)

@@ -461,7 +461,8 @@ public sealed class StreamingAsrClient : IAsyncDisposable
                     return (false, true, null);
                 }
 
-                bool hasSentenceId = sentence.TryGetProperty("sentence_id", out JsonElement sidEl) && sidEl.TryGetInt32(out int sidVal);
+                int sidVal = 0;
+                bool hasSentenceId = sentence.TryGetProperty("sentence_id", out JsonElement sidEl) && sidEl.TryGetInt32(out sidVal);
                 int number;
                 if (hasSentenceId)
                 {

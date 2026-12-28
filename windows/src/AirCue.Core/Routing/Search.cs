@@ -583,8 +583,14 @@ public static class ClickRequest
         if (r.StartsWith("窗口的", StringComparison.Ordinal)) r = r[3..];
         else if (r.StartsWith("窗口", StringComparison.Ordinal)) r = r[2..];
 
-        return new[] { "关闭按钮", "关闭窗口", "关闭当前窗口", "最小化", "最大化", "缩放窗口", "进入全屏", "退出全屏", "全屏", "close window", "minimise", "minimize", "maximise", "maximize", "full screen" }
-            .Any(t => r.StartsWith(t, StringComparison.Ordinal));
+        foreach (string t in new[] { "关闭按钮", "关闭窗口", "关闭当前窗口", "最小化", "最大化", "缩放窗口", "进入全屏", "退出全屏", "全屏", "close window", "minimise", "minimize", "maximise", "maximize", "full screen" })
+        {
+            if (r.StartsWith(t, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static bool IsSingleExplicitResultOrdinal(string s)
@@ -705,7 +711,15 @@ public static class SearchSyntax
         while (i < text.Length)
         {
             ReadOnlySpan<char> rest = text.AsSpan(i);
-            string? field = Nouns.FirstOrDefault(n => rest.StartsWith(n, StringComparison.Ordinal));
+            string? field = null;
+            foreach (string n in Nouns)
+            {
+                if (rest.StartsWith(n, StringComparison.Ordinal))
+                {
+                    field = n;
+                    break;
+                }
+            }
             if (field is not null)
             {
                 i += field.Length;
@@ -715,9 +729,12 @@ public static class SearchSyntax
             {
                 return -1;
             }
-            if (Verbs.Any(v => rest.StartsWith(v, StringComparison.OrdinalIgnoreCase)))
+            foreach (string v in Verbs)
             {
-                return i;
+                if (rest.StartsWith(v, StringComparison.OrdinalIgnoreCase))
+                {
+                    return i;
+                }
             }
             i++;
         }
@@ -1154,7 +1171,15 @@ public sealed record SearchSequence(SearchCommand Command, string? FollowUp)
             }
             else
             {
-                string? conn = SepConnectors.FirstOrDefault(c => sub.StartsWith(c, StringComparison.Ordinal));
+                string? conn = null;
+                foreach (string c in SepConnectors)
+                {
+                    if (sub.StartsWith(c, StringComparison.Ordinal))
+                    {
+                        conn = c;
+                        break;
+                    }
+                }
                 if (conn is not null)
                 {
                     endOffset = i + conn.Length;
@@ -1176,9 +1201,12 @@ public sealed record SearchSequence(SearchCommand Command, string? FollowUp)
                 {
                     check = check[2..];
                 }
-                if (SepFollowVerbs.Any(v => check.StartsWith(v, StringComparison.Ordinal)))
+                foreach (string v in SepFollowVerbs)
                 {
-                    return (i, endOffset);
+                    if (check.StartsWith(v, StringComparison.Ordinal))
+                    {
+                        return (i, endOffset);
+                    }
                 }
             }
         }

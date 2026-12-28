@@ -1924,7 +1924,7 @@ public sealed class SpeechCommands
         string[] connectors = ["然后", "现在", "接着", "接下来", "再"];
         for (int i = 0; i < 6; i++)
         {
-            string? c = connectors.FirstOrDefault(w => beginning.StartsWith(w, StringComparison.Ordinal));
+            string? c = MatchPrefix(beginning, connectors);
             if (c is null) break;
             beginning = beginning[c.Length..].TrimStart(" \t，,");
         }
@@ -1932,7 +1932,7 @@ public sealed class SpeechCommands
         string[] polite = ["请你帮我", "请帮我", "麻烦帮我", "你帮我", "能不能帮我", "麻烦你", "请你", "帮我", "给我", "替我", "麻烦", "请帮", "请给", "能不能", "能否", "请"];
         for (int i = 0; i < 6; i++)
         {
-            string? p = polite.FirstOrDefault(w => beginning.StartsWith(w, StringComparison.Ordinal));
+            string? p = MatchPrefix(beginning, polite);
             if (p is null) break;
             beginning = beginning[p.Length..].TrimStart(" \t，,");
         }
@@ -1949,9 +1949,18 @@ public sealed class SpeechCommands
         {
             ReadOnlySpan<char> obj = beginning[1..];
             string[] recActions = ["发", "回", "写", "打", "传", "转", "寄", "送", "分享", "留言", "私信", "看", "播", "点", "搜", "开", "关", "设", "加", "删", "读", "念"];
-            return !obj.IsEmpty
-                && obj[0] is not ('了' or '过' or '出' or '到')
-                && recActions.Any(a => obj.Contains(a, StringComparison.Ordinal));
+            if (obj.IsEmpty || obj[0] is '了' or '过' or '出' or '到')
+            {
+                return false;
+            }
+            foreach (string a in recActions)
+            {
+                if (obj.Contains(a, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
         if (beginning.StartsWith("继续", StringComparison.Ordinal))
         {
@@ -1969,7 +1978,7 @@ public sealed class SpeechCommands
             }
         }
 
-        return LeadWords.Any(w => beginning.StartsWith(w, StringComparison.Ordinal));
+        return MatchPrefix(beginning, LeadWords) is not null;
     }
 
     private string? GetHeld(DateTimeOffset now)
@@ -2003,11 +2012,23 @@ public sealed class SpeechCommands
         }
         for (int i = 0; i < 8; i++)
         {
-            string? word = Prefaces.FirstOrDefault(w => phrase.StartsWith(w, StringComparison.Ordinal));
+            string? word = MatchPrefix(phrase, Prefaces);
             if (word is null) break;
             phrase = phrase[word.Length..];
         }
         return phrase.IsEmpty;
+    }
+
+    private static string? MatchPrefix(ReadOnlySpan<char> span, string[] candidates)
+    {
+        foreach (string candidate in candidates)
+        {
+            if (span.StartsWith(candidate, StringComparison.Ordinal))
+            {
+                return candidate;
+            }
+        }
+        return null;
     }
 
     private static bool HasOpenQuote(string s)
@@ -2178,10 +2199,11 @@ public sealed class SpeechCommands
                 continue;
             }
             ReadOnlySpan<char> rest = s.AsSpan(i).TrimStart(" \t，,。；;");
-            string? link = links.FirstOrDefault(l => rest.StartsWith(l, StringComparison.Ordinal));
+            string? link = MatchPrefix(rest, links);
             if (link is not null)
             {
-                rest = rest[link.StartsWith('再') ? 1 : link.Length..];
+                int skipLen = link.StartsWith('再') ? 1 : link.Length;
+                rest = rest[skipLen..];
             }
             else
             {
@@ -2195,8 +2217,7 @@ public sealed class SpeechCommands
                         break;
                     }
                 }
-                if (!new[] { "搜", "检索", "查找", "播放", "点播", "我想看", "我要看", "我需要看", "想看", "要看", "看", "点击", "点开", "选择", "新建" }
-                    .Any(v => req.StartsWith(v, StringComparison.Ordinal)))
+                if (MatchPrefix(req, ["搜", "检索", "查找", "播放", "点播", "我想看", "我要看", "我需要看", "想看", "要看", "看", "点击", "点开", "选择", "新建"]) is null)
                 {
                     continue;
                 }

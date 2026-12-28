@@ -379,7 +379,7 @@ public sealed class LiveSceneSampler
     {
         private readonly LiveSceneSampler _owner;
         private readonly ulong _revision;
-        private readonly long _expiresUptimeNs;
+        internal readonly long _expiresUptimeNs;
         private readonly ClickAlignment? _scan;
 
         /// <summary>Target window surface.</summary>

@@ -947,7 +947,7 @@ internal static partial class StandalonePathSecurity
             FileMode.Open,
             FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete,
-            FileOptions.OpenForBackupIntent);
+            FileOptions.None);
         if (!GetFileInformationByHandle(handle, out ByHandleFileInformation info))
         {
             return;
