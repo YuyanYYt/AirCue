@@ -18,7 +18,7 @@
     <img src="https://img.shields.io/badge/macOS-v0.6.3-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.6.3" />
   </a>
   <a href="#安卓版下载与配置">
-    <img src="https://img.shields.io/badge/Android-v0.1.0--preview.2-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Preview v0.1.0-preview.2" />
+    <img src="https://img.shields.io/badge/Android-v0.1.0-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Release v0.1.0" />
   </a>
   <img src="https://img.shields.io/badge/Platforms-macOS%2014%2B%20%7C%20Android%2011--16-1D1D1F?style=flat-square" alt="macOS 14+ and Android 11-16" />
   <img src="https://img.shields.io/badge/Stack-Swift%2FRust%20%7C%20Kotlin%2FCompose-F05138?style=flat-square" alt="Swift/Rust and Kotlin/Compose" />
@@ -43,7 +43,7 @@
 
 ---
 
-**AirCue** 是一款开放的多模态实时语音与屏幕操作助手，同时提供 **macOS 原生桌面端**（正式版 `v0.6.3`）与 **Android 移动端**（预览版 `android-v0.1.0-preview.2`）。它通过语音与屏幕视觉理解当前界面，自主规划并执行点击、输入、滑动、多步任务编排或「只标不点」的屏幕标注引导，并支持随时打断与人工接管。
+**AirCue** 是一款开放的多模态实时语音与屏幕操作助手，同时提供 **macOS 原生桌面端**（正式版 `v0.6.3`）与 **Android 移动端**（正式版 `android-v0.1.0`）。它通过语音与屏幕视觉理解当前界面，自主规划并执行点击、输入、滑动、多步任务编排或「只标不点」的屏幕标注引导，并支持随时打断与人工接管。
 
 两个客户端均采用开放的多模型接入架构，可按需组合 Realtime 音视频 / WebSocket、流式语音识别与任意 OpenAI 兼容视觉模型；所有配置与 API 密钥均仅保存在本机（macOS 本地 `0600` 隔离文件，Android 本地 `AES-256-GCM` 加密保存）。
 
@@ -52,7 +52,7 @@
 | 平台 | 当前版本 | 系统要求 | 技术栈 | 下载与教程 |
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS 桌面端**（正式版） | `v0.6.3`（`Latest`） | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [下载 DMG / ZIP](https://github.com/YuyanYYt/AirCue/releases/latest) · [安装与配置](#macos-快速安装) |
-| **Android 移动端**（预览版） | `android-v0.1.0-preview.2`（`Pre-release`） | Android 11–16（兼容 HarmonyOS 4.x / EMUI，不支持 NEXT 5.0+） | Kotlin · Jetpack Compose · 无障碍服务 | [直链下载 APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk) · [下载与配置](#安卓版下载与配置) |
+| **Android 移动端**（正式版） | `android-v0.1.0` | Android 11–16（兼容 HarmonyOS 4.x / EMUI，不支持 NEXT 5.0+） | Kotlin · Jetpack Compose · 无障碍服务 | [直链下载 APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk) · [下载与配置](#安卓版下载与配置) |
 
 ---
 
@@ -76,7 +76,7 @@
 - **毫秒级 Rust 安全策略内核**：`< 1 ms` 完成动作 Schema 校验与两层不可逆操作识别，自动拦截密码管理器操作、高危终端命令及支付/删除类风险动作（防字符插入与变体选择符绕过），并提供低/中/高三级确认卡片。
 - **屏幕引导模式（只标不点）与浮动便签**：独立透明标注层支持矩形、圆、弧、箭头、折线与文本标注，鼠标可穿透且不会进入下一帧截屏；内置持久化磨砂玻璃便签浮窗。
 
-### Android 移动端（预览版 `android-v0.1.0-preview.2`）
+### Android 移动端（正式版 `android-v0.1.0`）
 
 - **低延迟无障碍操控与边界防死循环**：基于 `AccessibilityService` 实机优化（Redmi K60 Ultra / HyperOS OS3.0 实测 `t4.a11y_tree` `4.8~26ms`、`t5` 定位分发 `13.2~25.2ms`），支持列表底部边界诚实反馈与自动结束，避免空滑循环。
 - **超紧凑悬浮胶囊与不杀进程收起**：单行可拖动布局仅保留状态圆点、单行气泡回复与单颗按钮（执行中显示红色 `终止` 急停，空闲显示 `收起` 隐藏浮窗，不强退应用、不断开无障碍）。
@@ -235,26 +235,26 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 ## 安卓版下载与配置
 
-> **预览版说明**：安卓版当前以 **Pre-release** 形式发布，源码位于 [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) 分支（commit `f16d1ff`），不会替换 macOS 正式版（`v0.6.3` 保持 `Latest`）。
+> **正式版说明**：安卓版首个正式版 `android-v0.1.0` 已发布，源码位于 [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) 分支（commit `93cb507`），不替换 macOS 正式版（`v0.6.3` 保持 GitHub `Latest`）。
 
 ### 1. 下载链接与文件校验
 
 | 项目 | 信息 |
 | :--- | :--- |
-| **当前版本** | `android-v0.1.0-preview.2`（`com.aircue.android` `0.1.0`，`versionCode=1`） |
-| **发布页面** | [AirCue Android v0.1.0-preview.2（GitHub Releases）](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0-preview.2) |
-| **APK 直链下载** | [AirCue-Android-v0.1.0-preview.2.apk](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk)（`28,793,499` 字节，约 `27.5 MB`） |
-| **SHA-256 校验文件** | [AirCue-Android-v0.1.0-preview.2.apk.sha256](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk.sha256) |
-| **APK SHA-256** | `653283b77277e83a3321ee8f295dc56ecd369717c79b2eb2dddfae5711e9a9bc` |
+| **当前版本** | `android-v0.1.0`（`com.aircue.android` `0.1.0`，`versionCode=2`，`debuggable=false`） |
+| **发布页面** | [AirCue Android v0.1.0（GitHub Releases）](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0) |
+| **APK 直链下载** | [AirCue-Android-v0.1.0.apk](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk)（`21,298,182` 字节，约 `20.3 MB`） |
+| **SHA-256 校验文件** | [AirCue-Android-v0.1.0.apk.sha256](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk.sha256) |
+| **APK SHA-256** | `5211dc4ff1a64b6518d08d729992c478ee191f59577f48162d2c70105f21668d` |
 | **签名指纹（Debug v2）** | `ef289a0ee67b02611f76c73dea040751b7e995524cc00c8dcebbe3c9314b0008` |
 | **系统要求** | **Android 11–16**（`minSdk=30`，`targetSdk=35`）；兼容 HarmonyOS 4.x / EMUI，**不支持** HarmonyOS NEXT 5.0+ |
 
-> `preview.2` 主要改进：真机无障碍树读取 `t4.a11y_tree` 从 `152~363ms` 降至 `4.8~26ms`、动作定位分发 `t5` 从 `180~207ms` 降至 `13.2~25.2ms`；修复滑动误触发确认弹窗、列表底部橡皮筋回弹死循环、急停后状态回滚与跨换行密钥拦截；新增持久化静音开关与超紧凑单行悬浮胶囊（气泡回复 + `终止` / `收起`）。
+> `v0.1.0` 主要更新：完成两轮多 Agent 安全审计全部 P0/P1/P2 修复（语音密钥严格绑定最终域名、确认动作目标重绑定、麦克风生命周期与硬静音统一、跨应用确认详情展示）；真机实测 `t4` 抓帧与 BFS 读树并行化并消除步尾冗余读树（步间空隙 `112–194ms → 4–10ms`），设置页滚动本地耗时从 `1,442ms` 降至 `422–587ms/步`；默认静音且音轨改 `USAGE_MEDIA`、`ambient_ignored` 静默忽略杂音；QQ/微信等常用应用改为非阻断提示；红框十字准星坐标校准与豆包官方语音 WS 一键迁移；修复悬浮胶囊「收起」透底重影。
 
 ### 2. 下载与安装方式
 
 #### 方式一：手机浏览器直接下载安装
-1. 在手机浏览器点击上方 **[APK 直链下载](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0-preview.2/AirCue-Android-v0.1.0-preview.2.apk)**（如访问慢，可先打开 [发布页面](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0-preview.2) 下载）。
+1. 在手机浏览器点击上方 **[APK 直链下载](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk)**（如访问慢，可先打开 [发布页面](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0) 下载）。
 2. 下载完成后点击 APK 安装；若系统提示「未知来源应用」，请允许当前浏览器或文件管理器安装未知应用。
 3. **Android 13+ 侧载无障碍灰置解锁（「受限制的设置」）**：
    1. 先前往「系统设置 → 无障碍 → 已下载的应用 → AirCue」，点一次灰色开关触发系统提示后点确定。
@@ -266,18 +266,18 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 ```bash
 # 1. 下载后校验 SHA-256（需与下方哈希完全一致）
-shasum -a 256 -c AirCue-Android-v0.1.0-preview.2.apk.sha256
-# 预期输出：AirCue-Android-v0.1.0-preview.2.apk: OK
+shasum -a 256 -c AirCue-Android-v0.1.0.apk.sha256
+# 预期输出：AirCue-Android-v0.1.0.apk: OK
 
 # 2. 确认设备已连接
 adb devices
 
 # 3. 覆盖安装并启动（小米 / 红米若拦截安装，请同时开启「USB 安装」）
-adb install -r AirCue-Android-v0.1.0-preview.2.apk
+adb install -r AirCue-Android-v0.1.0.apk
 adb shell am start -n com.aircue.android/.MainActivity
 ```
 
-> **提示**：当前预览版使用本地 Android Debug v2 签名。如果你此前安装过其他开发者自编译的同名包导致签名冲突，需先卸载旧包再安装（卸载会清除旧包本地数据）。
+> **升级提示**：`v0.1.0` Release 包（`debuggable=false`）沿用与 `preview.1` / `preview.2` 相同的开源分发签名证书，可直接覆盖安装并保留已保存的配置与加密 API 密钥；覆盖升级后请在系统设置中重新确认开启一次无障碍服务。
 
 ### 3. 权限配置与防掉线（保活）指南
 
@@ -352,7 +352,7 @@ adb shell am start -n com.aircue.android/.MainActivity
 - **系统级隐藏悬浮窗**：Android 12+ 在部分敏感系统页面（如「设置」子页面）会由系统强制隐藏非系统悬浮窗（`mForceHideNonSystemOverlayWindow`），退出该子页后自动恢复显示。
 - **隐私与敏感页面保护**：进入银行、支付、密码管理器、锁屏或 `FLAG_SECURE` 页面时默认自动硬静音、拦截操作并清空画面缓存；跨换行或常见格式的 API 密钥在动作与文本校验层会被拦截。
 - **非 Root 限制**：无法像 macOS 一样强制停止（`force-stop`）其他第三方应用；`close` 仅支持返回桌面/关闭当前界面层。
-- **本地调试签名**：预览版 APK 为本地 Debug v2 签名，仅供测试体验；正式版上线后如需切换签名，需卸载预览版后重新安装。
+- **开源个人分发签名**：`v0.1.0` 沿用与 `preview.2` 相同的个人分发签名证书（非商业应用商店证书），可无缝覆盖 `preview.2` 升级；未来若切换为商业商店发布证书，需卸载旧包重装。
 
 ---
 
