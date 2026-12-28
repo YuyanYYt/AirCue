@@ -9,6 +9,7 @@ struct TranscriptCursor {
     private(set) var livePartial:String?
     private var partialPrefix=""
     private var consumedStopPrefix:String?
+    private var consumedReleasePrefix:String?
     private var rawCommitted:String?
     private var pendingText:String?
     private var candidate=""
@@ -18,10 +19,54 @@ struct TranscriptCursor {
     private var timestamp=false
     private var completedID:Int?
     private var completedTime:(start:Int,text:String)?
+    private var lastCommittedNegationAt:Date?
     private static let trim=CharacterSet(charactersIn:"，,。.!?！？；; \t\n")
+    private static let crossSegmentNegationWindowSeconds:TimeInterval=1.5
 
     static func normalized(_ s:String)->String {
         String(s.lowercased().filter { !$0.isWhitespace && !$0.isPunctuation })
+    }
+
+    /// True when a committed segment ends in a dangling negation token (e.g. "别", "不要", "先别",
+    /// "don't", "do not", "never") that would negate a release verb in the next segment.
+    static func endsWithDanglingNegation(_ text:String)->Bool {
+        let trimmed=text.trimmingCharacters(in:trim)
+            .replacingOccurrences(of:"’",with:"'")
+            .replacingOccurrences(of:"‘",with:"'")
+            .lowercased()
+        guard !trimmed.isEmpty else {return false}
+        let cjkSuffixes=["先不要","千万别","不要","先别","别再","不能","不可以","继续按","按住"]
+        if cjkSuffixes.contains(where:{ trimmed.hasSuffix($0) }) {return true}
+        if trimmed.hasSuffix("别") {
+            let before=trimmed.dropLast()
+            if let prev=before.last, "特区个告分识性级类".contains(prev) {
+                return false
+            }
+            return true
+        }
+        let asciiSuffixes=["don't","do not","dont","never","not yet","keep holding","hold on"]
+        for suffix in asciiSuffixes where trimmed.hasSuffix(suffix) {
+            let before=trimmed.dropLast(suffix.count)
+            if let prev=before.last, prev.isASCII && (prev.isLetter || prev.isNumber || prev=="_") {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    func hasRecentNegation(at now:Date=Date())->Bool {
+        guard let lastCommittedNegationAt else {return false}
+        let delta=now.timeIntervalSince(lastCommittedNegationAt)
+        return delta >= 0 && delta <= Self.crossSegmentNegationWindowSeconds
+    }
+
+    private mutating func recordCommittedSegment(_ text:String,at now:Date) {
+        if Self.endsWithDanglingNegation(text) {
+            lastCommittedNegationAt=now
+        } else {
+            lastCommittedNegationAt=nil
+        }
     }
 
     private mutating func begin(_ event:SpeechPacket)->Bool {
@@ -162,6 +207,18 @@ struct TranscriptCursor {
                 return phrase
             }
         }
+        // Mirror consumedStopPrefix for live semantic releases: an ASR final
+        // expansion like "就放这" -> "就放这儿，然后保存" or "放开" -> "放开鼠标"
+        // swallows the entire expanded release phrase and emits only real follow-ups.
+        if let prefix=consumedReleasePrefix,normalized.hasPrefix(prefix) {
+            let phrase=suffix(full,after:prefix.count)
+            if let release=SpeechBargeIn.splitRelease(phrase,partial:false) {return release.remainder}
+            if normalized.hasPrefix(committed) {
+                let rest=suffix(full,after:committed.count)
+                if ["然后","接着","接下来"].contains(where:rest.hasPrefix) {return rest}
+                return phrase
+            }
+        }
         if let count=boundary(in:normalized,settled:settled) {
             return suffix(full,after:count)
         }
@@ -174,16 +231,34 @@ struct TranscriptCursor {
         committed=prefix
         rawCommitted=raw
         consumedStopPrefix=nil
+        consumedReleasePrefix=nil
         candidate=""
         repeated=0
         livePartial=nil
+    }
+    mutating func reset() {
+        self = TranscriptCursor()
     }
     /// Invoked synchronously by the coordinator only when it used a live
     /// control phrase. The next cumulative final cannot execute it twice.
     mutating func commitLivePartial() {
         guard let livePartial else {return}
-        consume(partialPrefix+Self.normalized(livePartial))
-        if SpeechBargeIn.isStop(livePartial,partial:true) {consumedStopPrefix=partialPrefix}
+        let matchedPrefix=partialPrefix
+        let matchedPartial=livePartial
+        if SpeechBargeIn.isStop(matchedPartial,partial:true) {
+            consume(matchedPrefix+Self.normalized(matchedPartial))
+            consumedStopPrefix=matchedPrefix
+        } else if let rel=SpeechBargeIn.splitRelease(matchedPartial,partial:true) {
+            // Consume ONLY the leading release segment so any trailing clause in `livePartial`
+            // (e.g. "就放这儿，然后保存" or "松手，停下") survives untouched.
+            consume(matchedPrefix+Self.normalized(rel.release))
+            consumedReleasePrefix=matchedPrefix
+        } else {
+            consume(matchedPrefix+Self.normalized(matchedPartial))
+            if SpeechBargeIn.isRelease(matchedPartial,partial:true) {
+                consumedReleasePrefix=matchedPrefix
+            }
+        }
     }
     /// A terminal acknowledgement can be empty. Keep the last accepted
     /// partial in full so an early clause (or a live stop) is never replayed.
@@ -194,16 +269,45 @@ struct TranscriptCursor {
         consume(Self.normalized(text),raw:text)
         return tail.trimmed
     }
-    private static func earlyClause(_ tail:String)->String? {
+    private static func containsASCIIWord(_ text:String,words:[String])->Bool {
+        let lower=text.lowercased()
+        for word in words {
+            var searchStart=lower.startIndex
+            while let range=lower[searchStart...].range(of:word) {
+                let beforeOK = range.lowerBound == lower.startIndex || {
+                    let prev=lower[lower.index(before:range.lowerBound)]
+                    return !(prev.isASCII && (prev.isLetter || prev.isNumber || prev=="_"))
+                }()
+                let afterOK = range.upperBound == lower.endIndex || {
+                    let next=lower[range.upperBound]
+                    return !(next.isASCII && (next.isLetter || next.isNumber || next=="_"))
+                }()
+                if beforeOK && afterOK { return true }
+                searchStart=range.upperBound
+            }
+        }
+        return false
+    }
+    static func earlyClause(_ tail:String)->String? {
         let connectors=["然后","接着","再帮我","接下来","继续","打开","切换到","请帮我","再","并","帮我",
                         "在","我要","我想","去","用","搜","点","播","把","给","进入","进","选","看","找","切","关","退","新","按","滚","往","输"]
+        let conditionalOpeners=["等到","如果","画面","屏幕","出现","一旦","只要","当","等"]
         let joined=["然后打开","然后切换到","然后输入","接着打开","然后帮","然后播","然后搜","然后点","接着播","接着搜",
                     "然后我","然后去","然后在","然后用","然后把","接着我","接着去","接着在","接着点"]
         let unpunctuatedPostLaunch=["播放","搜索","搜一下","查找","点击","点开"]
         let unpunctuatedNounExclusions=["播放器","播放列表","搜索框","搜索引擎","搜索栏","搜索器","点击率","点击量"]
         let explicitLaunchLeads=["打开一下","帮我打开","请打开","给我打开","替我打开","切换到","切换至","启动","打开"]
         let corrections=["不对","不是","说错","不要","不用","别","取消","算了","停","改成","换成","纠正"]
-        let protected=["发送","输入","回复","提交","删除","转发","粘贴","内容","写下","写入","发给"]+corrections
+        let irreversibleCJK=[
+            "发送","发消息","发微信","发邮件","发短信","发出去","直接发","私信","群发","发给",
+            "输入","回复","提交","发布","发表","转发","粘贴","内容","写下","写入",
+            "删除","删掉","删了","清空","移除","移到废纸篓","废纸篓","清理","清除",
+            "支付","付款","付钱","付一下款","去付款","结账","结算","下单","购买","买单","充值",
+            "转账","转给","转钱","汇款","打款","提现",
+            "关闭","关掉","关上","退出","卸载","格式化","注销","关机","重启"
+        ]
+        let irreversibleASCII=["send","delete","remove","submit","publish","pay","purchase","close","quit","uninstall","transfer"]
+        let protected=irreversibleCJK+corrections
         let quotePairs:[Character:Character]=["“":"”","「":"」","『":"』","《":"》","‘":"’"]
         guard tail.count<=4000 else {return nil}
         var quoteStack=[Character]()
@@ -218,9 +322,16 @@ struct TranscriptCursor {
             if !quoteStack.isEmpty { continue }
             let followsPunctuation="，,。！？!?；;".contains(ch)
             let rest:Substring
+            var matchedConditionalOpener:String?=nil
             if followsPunctuation {
                 rest=tail[tail.index(after:i)...].drop(while:\.isWhitespace)
-                if !connectors.contains(where:rest.hasPrefix) {continue}
+                if connectors.contains(where:rest.hasPrefix) {
+                    // Standard forward connector or "在...的时候"
+                } else if let cond=conditionalOpeners.first(where:rest.hasPrefix) {
+                    matchedConditionalOpener=cond
+                } else {
+                    continue
+                }
             } else if (ch=="然" || ch=="接"), i != tail.startIndex {
                 rest=tail[i...]
                 if !joined.contains(where:rest.hasPrefix) {continue}
@@ -237,22 +348,62 @@ struct TranscriptCursor {
                 continue
             }
             let piece=String(tail[..<i]).trimmed
-            if protected.contains(where:piece.contains) {return nil}
-            // Do not abort at a leading greeting comma (e.g. "你好，帮我打开谷歌浏览器，搜索...");
-            // keep scanning forward to the first real actionable clause boundary!
+            // SAFETY GUARD: never early-split irreversible/high-risk or correction lead clauses.
+            if protected.contains(where:piece.contains) || containsASCIIWord(piece,words:irreversibleASCII) {return nil}
+            // NEGATIVE GUARD: do not abort at a leading greeting comma (keep scanning forward),
+            // and NEVER split a lead clause that is a dangling condition or dangling preposition/verb!
             let effectivePiece=normalized(SpokenPrefix.clean(piece))
             guard piece.count>=3, effectivePiece.count>=3,
-                  !SpeechCommands.isUnfinishedClause(piece) else {continue}
-            var following=normalized(String(rest))
+                  !SpeechCommands.isUnfinishedClause(piece),
+                  !SpeechCommands.isDanglingCondition(piece) else {continue}
+            let rawFollowing=String(rest).trimmed
+            guard !SpeechBargeIn.isStop(rawFollowing,partial:false),
+                  SpeechBargeIn.splitStop(rawFollowing,partial:false) == nil else {continue}
+            var following=normalized(rawFollowing)
             for word in ["然后","接着","接下来","再"] where following.hasPrefix(word) {
                 following=String(following.dropFirst(word.count))
                 break
             }
-            guard !following.isEmpty,!corrections.contains(where:following.hasPrefix) else {continue}
+            var followingCore=following
+            let followingCourtesy=["请你帮我","请帮我","麻烦帮我","麻烦你","请你","帮我","给我","替我","请","先","麻烦"]
+            for _ in 0..<3 {
+                var stripped=false
+                for prefix in followingCourtesy where followingCore.hasPrefix(prefix) {
+                    if prefix == "先", followingCore.hasPrefix("先别") { continue }
+                    let next=String(followingCore.dropFirst(prefix.count))
+                    if !next.isEmpty {
+                        followingCore=next
+                        stripped=true
+                        break
+                    }
+                }
+                if !stripped { break }
+            }
+            guard !following.isEmpty,
+                  !corrections.contains(where:following.hasPrefix),
+                  !corrections.contains(where:followingCore.hasPrefix),
+                  !SpeechBargeIn.isStop(followingCore,partial:false),
+                  SpeechBargeIn.splitStop(followingCore,partial:false) == nil else {continue}
+            if let cond=matchedConditionalOpener {
+                // Guard conditional openers against stop phrases ("等一下", "等一", "等我"),
+                // lexical compounds ("当然", "当前", "当时", ...), and negated conditions ("如果没登录就先别放").
+                if cond == "等" {
+                    guard following.count >= 2,
+                          following != "等一",
+                          !["等一下","等等","等会","等一会","等我"].contains(where:following.hasPrefix) else {continue}
+                } else if cond == "当" {
+                    guard following.count >= 2,
+                          !["当然","当作","当成","当做","当前","当时","当下","当心","当天","当地","当年","当场"].contains(where:following.hasPrefix) else {continue}
+                } else if cond == "如果" {
+                    guard following.count >= 3,
+                          !["如果没","如果不","如果别","如果无","如果不能","如果不行"].contains(where:following.hasPrefix),
+                          !["先别","算了","不要","取消","别放","别播"].contains(where:following.contains) else {continue}
+                }
+            }
             let first=normalized(piece)
             func stripPolite(_ s:String)->String {
                 var out=s
-                for p in ["你好呀","你好啊","您好","你好","嗨","喂","麻烦你","请你","帮我","给我","替我","麻烦","请"] {
+                for p in ["你好呀","你好啊","您好","你好","嗨","喂","麻烦你","请你","帮我","给我","替我","麻烦","请","先"] {
                     while out.hasPrefix(p) { out=String(out.dropFirst(p.count)) }
                 }
                 return out
@@ -271,11 +422,11 @@ struct TranscriptCursor {
 
     private var sentenceHasEmittedClause = false
 
-    /// Multi-clause wrapper around `update(_:settled:)` preserving `continuation` semantics
+    /// Multi-clause wrapper around `update(_:settled:now:)` preserving `continuation` semantics
     /// (true when a subsequent clause arrives within the same acoustic sentence).
-    mutating func clauses(_ event: SpeechPacket, settled: Bool = false) -> [Clause] {
+    mutating func clauses(_ event: SpeechPacket, settled: Bool = false, now: Date = Date()) -> [Clause] {
         let priorSentence = currentSentence
-        let lines = update(event, settled: settled)
+        let lines = update(event, settled: settled, now: now)
         if event.sentenceID != nil && priorSentence != event.sentenceID && priorSentence != nil {
             sentenceHasEmittedClause = false
         }
@@ -290,7 +441,7 @@ struct TranscriptCursor {
         return out
     }
 
-    mutating func update(_ event:SpeechPacket,settled:Bool=false)->[String] {
+    mutating func update(_ event:SpeechPacket,settled:Bool=false,now:Date=Date())->[String] {
         livePartial=nil
         guard begin(event) else {return []}
         pendingText=settled || event.last || event.sentenceEnded ? nil:event.text
@@ -300,12 +451,14 @@ struct TranscriptCursor {
             through+=part.text
             guard part.end>lastTime else {continue}
             lastTime=part.end
-            if consumedStopPrefix != nil,Self.normalized(through)==committed {
+            if (consumedStopPrefix != nil || consumedReleasePrefix != nil),Self.normalized(through)==committed {
                 // A separately finalized utterance is an explicit boundary
                 // even when the transport omits punctuation between parts.
                 consume(committed,raw:through)
             } else if let tail=uncommitted(through),!Self.normalized(tail).isEmpty {
-                output.append(tail.trimmed)
+                let cleanTail=tail.trimmed
+                output.append(cleanTail)
+                recordCommittedSegment(cleanTail,at:now)
                 consume(Self.normalized(through),raw:through)
             }
         }
@@ -313,7 +466,9 @@ struct TranscriptCursor {
         guard let tail=uncommitted(event.text,settled:isSettled),!Self.normalized(tail).isEmpty else {return output}
         let full=Self.normalized(event.text)
         if isSettled {
-            output.append(tail.trimmed)
+            let cleanTail=tail.trimmed
+            output.append(cleanTail)
+            recordCommittedSegment(cleanTail,at:now)
             consume(full,raw:event.text)
             return output
         }
@@ -325,12 +480,45 @@ struct TranscriptCursor {
             repeated=0
             return output
         }
+        if let release=SpeechBargeIn.splitRelease(tail,partial:true) {
+            // Suppress partial release when the immediately preceding committed segment ended
+            // in a dangling negation within 1.5s (e.g. "先别" -> "松手"), while still passing
+            // through any trailing emergency STOP in `release.remainder`.
+            if hasRecentNegation(at:now) {
+                if !release.remainder.isEmpty, let stop=SpeechBargeIn.splitStop(release.remainder,partial:true) {
+                    livePartial=stop.stop
+                } else {
+                    livePartial=nil
+                }
+            } else {
+                // Preserve full `tail` (do NOT truncate `release.remainder`) so `partialSpeech`
+                // can inspect trailing STOP/corrections ("松手，停下" / "放开，换成第二个")
+                // and isn't blinded when no mouse button is held.
+                livePartial=tail.trimmed
+            }
+            candidate=""
+            repeated=0
+            return output
+        }
         livePartial=tail.trimmed
         guard let piece=Self.earlyClause(tail) else {candidate="";repeated=0;return output}
         if candidate==piece {repeated+=1} else {candidate=piece;repeated=1}
         if repeated>=2 {
             consume(partialPrefix+Self.normalized(piece))
             output.append(piece)
+            recordCommittedSegment(piece,at:now)
+            // Preserve any uncommitted trailing text from the same speech packet in `livePartial`
+            // so `onUncommittedPartial` receives ONLY the uncommitted tail instead of losing it.
+            if let remaining=uncommitted(event.text),!Self.normalized(remaining).isEmpty {
+                partialPrefix=String(full.dropLast(Self.normalized(remaining).count))
+                if let stop=SpeechBargeIn.splitStop(remaining,partial:true) {
+                    livePartial=stop.stop
+                } else if SpeechBargeIn.splitRelease(remaining,partial:true) != nil {
+                    livePartial = hasRecentNegation(at:now) ? nil : remaining.trimmed
+                } else {
+                    livePartial=remaining.trimmed
+                }
+            }
         }
         return output
     }
@@ -609,6 +797,7 @@ final class VoiceInput:ObservableObject {
     /// The listener can consume only the suffix presented by the active
     /// callback. No microphone or transport state changes when it does so.
     func commitLivePartial() {cursor.commitLivePartial()}
+    func hasRecentNegation() -> Bool {cursor.hasRecentNegation()}
 
     func requestPermissions(cloud:Bool) async {
         if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {

@@ -531,14 +531,27 @@ struct FastBurstCycleDetector: Sendable {
         let progressed: Bool
         let windowKey: String
         let axDigest: Int
+        var visualSample: [UInt8]?
+        let isHighRisk: Bool
     }
 
     private var entries: [Entry] = []
     private let maxHistory = 8
+    private var consecutiveProductiveSig: String?
+    private var consecutiveProductiveWindowKey: String = ""
+    private var consecutiveProductiveCount: Int = 0
     static let productivePeriod1Ceiling = 5
+    static let productiveNonHighRiskCeiling = 12
+
+    var retainedVisualSampleCount: Int {
+        entries.reduce(0) { $0 + ($1.visualSample != nil ? 1 : 0) }
+    }
 
     mutating func reset() {
         entries.removeAll()
+        consecutiveProductiveSig = nil
+        consecutiveProductiveWindowKey = ""
+        consecutiveProductiveCount = 0
     }
 
     /// Computes a timer-filtered structural digest of an `AXContext` so 1-Hz clocks/playback timers
@@ -567,11 +580,42 @@ struct FastBurstCycleDetector: Sendable {
         _ action: Action,
         progressed: Bool = false,
         windowKey: String = "",
-        axDigest: Int = 0
+        axDigest: Int = 0,
+        visualSample: [UInt8]? = nil,
+        isHighRisk: Bool = false
     ) -> Int {
         guard action.effect else { return 0 }
         let sig = Self.signature(of: action)
-        entries.append(Entry(sig: sig, progressed: progressed, windowKey: windowKey, axDigest: axDigest))
+        // Carbon Security Invariant: scrub retained visual samples whenever windowKey changes,
+        // and never retain empty/nil samples.
+        if let prevKey = entries.last?.windowKey, prevKey != windowKey {
+            for i in entries.indices {
+                entries[i].visualSample = nil
+            }
+        }
+        let retainedSample: [UInt8]? = {
+            guard let sample = visualSample, !sample.isEmpty else { return nil }
+            return sample
+        }()
+        if sig == consecutiveProductiveSig && progressed && !isHighRisk && windowKey == consecutiveProductiveWindowKey {
+            consecutiveProductiveCount += 1
+        } else if progressed && !isHighRisk {
+            consecutiveProductiveSig = sig
+            consecutiveProductiveWindowKey = windowKey
+            consecutiveProductiveCount = 1
+        } else {
+            consecutiveProductiveSig = nil
+            consecutiveProductiveWindowKey = ""
+            consecutiveProductiveCount = 0
+        }
+        entries.append(Entry(
+            sig: sig,
+            progressed: progressed,
+            windowKey: windowKey,
+            axDigest: axDigest,
+            visualSample: retainedSample,
+            isHighRisk: isHighRisk
+        ))
         if entries.count > maxHistory {
             entries.removeFirst(entries.count - maxHistory)
         }
@@ -588,22 +632,52 @@ struct FastBurstCycleDetector: Sendable {
             if !entries[n - 1].progressed && !entries[n - 2].progressed {
                 return 1
             }
-            // Rule 1B: 3 consecutive identical actions that strictly revert UI state after an intermediate state change (e.g. toggle Play/Pause/Play).
+            // Rule 1B: 3 consecutive identical actions that strictly revert UI state after an intermediate state change
+            // (AX digest reversion OR zero-AX visual sample reversion such as Play/Pause/Play).
             if n >= 3,
                entries[n - 1].sig == entries[n - 3].sig,
-               !entries[n - 1].windowKey.isEmpty,
-               entries[n - 1].windowKey == entries[n - 3].windowKey,
-               entries[n - 1].axDigest == entries[n - 3].axDigest,
-               (entries[n - 1].windowKey != entries[n - 2].windowKey || entries[n - 1].axDigest != entries[n - 2].axDigest) {
-                return 1
+               entries[n - 1].windowKey == entries[n - 3].windowKey {
+                let axReverted = !entries[n - 1].windowKey.isEmpty &&
+                    entries[n - 1].axDigest == entries[n - 3].axDigest &&
+                    (entries[n - 1].windowKey != entries[n - 2].windowKey || entries[n - 1].axDigest != entries[n - 2].axDigest)
+                let visualReverted: Bool = {
+                    guard let s1 = entries[n - 1].visualSample,
+                          let s2 = entries[n - 2].visualSample,
+                          let s3 = entries[n - 3].visualSample,
+                          !s1.isEmpty, s1.count == s2.count, s1.count == s3.count else {
+                        return false
+                    }
+                    return Core.change(s1, s3) < 0.015 && Core.change(s1, s2) >= 0.015
+                }()
+                if axReverted || visualReverted {
+                    return 1
+                }
             }
-            // Rule 1C: runaway ceiling (allows up to 4 productive repeats like "10000" or 4 scrolls).
+            // Rule 1C: runaway ceiling — 5 for high-risk or any run containing !progressed;
+            // 12 for strictly non-high-risk monotonically progressing runs (tracked independently of maxHistory = 8).
             var sameRun = 1
+            var anyUnprogressedOrHighRisk = !entries[n - 1].progressed || entries[n - 1].isHighRisk
             for idx in stride(from: n - 2, through: 0, by: -1) {
-                if entries[idx].sig == entries[n - 1].sig { sameRun += 1 } else { break }
+                if entries[idx].sig == entries[n - 1].sig {
+                    sameRun += 1
+                    if !entries[idx].progressed || entries[idx].isHighRisk {
+                        anyUnprogressedOrHighRisk = true
+                    }
+                } else {
+                    break
+                }
             }
-            if sameRun >= Self.productivePeriod1Ceiling {
-                return 1
+            if anyUnprogressedOrHighRisk {
+                if sameRun >= Self.productivePeriod1Ceiling {
+                    return 1
+                }
+            } else {
+                let effectiveRun = (consecutiveProductiveSig == entries[n - 1].sig)
+                    ? max(sameRun, consecutiveProductiveCount)
+                    : sameRun
+                if effectiveRun >= Self.productiveNonHighRiskCeiling {
+                    return 1
+                }
             }
         }
 

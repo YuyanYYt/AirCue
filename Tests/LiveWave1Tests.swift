@@ -361,32 +361,59 @@ enum LiveWave1Tests {
             makeObs(windowTitle: title, items: items, picture: pic)
         }
 
-        // "1111": 4 productive clicks with changing AX digits -> 0; 5th -> 1 (productivePeriod1Ceiling)
-        var calcDetector = FastBurstCycleDetector()
-        let digitClick = Action(kind: .click, x: 240, y: 520, count: 1, button: "left")
+        // High-risk productive repeats (`isHighRisk: true`): 4 productive clicks -> 0; 5th -> 1 (productivePeriod1Ceiling)
+        var highRiskDetector = FastBurstCycleDetector()
+        let sendClick = Action(kind: .click, x: 240, y: 520, count: 1, button: "left")
         for step in 1...4 {
             let f = frame(items: [AXItem(id: 1, role: "AXStaticText", label: String(repeating: "1", count: step), frame: CGRect(x: 50, y: 50, width: 120, height: 30), canPress: false)])
-            let res = calcDetector.record(digitClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f), axDigest: FastBurstCycleDetector.axDigest(of: f.ax))
-            try check(res == 0, "productive repeat #\(step) allowed (got \(res))")
+            let res = highRiskDetector.record(sendClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f), axDigest: FastBurstCycleDetector.axDigest(of: f.ax), isHighRisk: true)
+            try check(res == 0, "high-risk productive repeat #\(step) allowed (got \(res))")
         }
-        let f5 = frame(items: [AXItem(id: 1, role: "AXStaticText", label: "11111", frame: CGRect(x: 50, y: 50, width: 120, height: 30), canPress: false)])
-        try check(calcDetector.record(digitClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f5), axDigest: FastBurstCycleDetector.axDigest(of: f5.ax)) == 1,
-                  "5th productive repeat hits productivePeriod1Ceiling")
+        let f5HighRisk = frame(items: [AXItem(id: 1, role: "AXStaticText", label: "11111", frame: CGRect(x: 50, y: 50, width: 120, height: 30), canPress: false)])
+        try check(highRiskDetector.record(sendClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f5HighRisk), axDigest: FastBurstCycleDetector.axDigest(of: f5HighRisk.ax), isHighRisk: true) == 1,
+                  "5th high-risk productive repeat hits productivePeriod1Ceiling")
 
-        // Static-AX visual progress: 4 consecutive scrolls with constant windowKey/axDigest -> 0; 5th -> 1
+        // Non-high-risk productive repeats (`isHighRisk: false`, e.g. calculator digits / steppers):
+        // allow up to 11 steps and hit 1 at step 12 (`productiveNonHighRiskCeiling`, verifying maxHistory=8 does not break step 12!)
+        var calcDetector = FastBurstCycleDetector()
+        let digitClick = Action(kind: .click, x: 240, y: 520, count: 1, button: "left")
+        for step in 1...11 {
+            let f = frame(items: [AXItem(id: 1, role: "AXStaticText", label: String(repeating: "1", count: step), frame: CGRect(x: 50, y: 50, width: 120, height: 30), canPress: false)])
+            let res = calcDetector.record(digitClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f), axDigest: FastBurstCycleDetector.axDigest(of: f.ax), isHighRisk: false)
+            try check(res == 0, "non-high-risk productive repeat #\(step) allowed (got \(res))")
+        }
+        let f12 = frame(items: [AXItem(id: 1, role: "AXStaticText", label: String(repeating: "1", count: 12), frame: CGRect(x: 50, y: 50, width: 120, height: 30), canPress: false)])
+        try check(calcDetector.record(digitClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f12), axDigest: FastBurstCycleDetector.axDigest(of: f12.ax), isHighRisk: false) == 1,
+                  "12th non-high-risk productive repeat hits productiveNonHighRiskCeiling despite maxHistory=8")
+
+        // Static-AX visual progress (`isHighRisk: false`): 11 consecutive scrolls -> 0; 12th -> 1
         var scrollDetector = FastBurstCycleDetector()
         let scrollAct = Action(kind: .scroll, x: 500, y: 400, dx: 0, dy: -320)
         let staticFrame = frame(title: "Canvas", items: [AXItem(id: 1, role: "AXGroup", label: "Viewport", frame: CGRect(x: 0, y: 0, width: 800, height: 600), canPress: false)])
         let staticKey = FastBurstCycleDetector.windowKey(of: staticFrame)
         let staticDigest = FastBurstCycleDetector.axDigest(of: staticFrame.ax)
-        for step in 1...4 {
-            let res = scrollDetector.record(scrollAct, progressed: true, windowKey: staticKey, axDigest: staticDigest)
+        for step in 1...11 {
+            let res = scrollDetector.record(scrollAct, progressed: true, windowKey: staticKey, axDigest: staticDigest, isHighRisk: false)
             try check(res == 0, "static-AX visual scroll #\(step) must not trigger cycle detection (got \(res))")
         }
-        try check(scrollDetector.record(scrollAct, progressed: true, windowKey: staticKey, axDigest: staticDigest) == 1,
-                  "5th static-AX visual scroll hits productivePeriod1Ceiling")
+        try check(scrollDetector.record(scrollAct, progressed: true, windowKey: staticKey, axDigest: staticDigest, isHighRisk: false) == 1,
+                  "12th static-AX visual scroll hits productiveNonHighRiskCeiling")
         try check(scrollDetector.record(Action(kind: .wait, ms: 200), progressed: false, windowKey: staticKey, axDigest: staticDigest) == 0,
                   "effect == false actions always return 0")
+
+        // Zero-AX visual frame reversion (t-1 vs t-3): catches Play/Pause toggle loop at step 3 even with constant windowKey & axDigest
+        var visualToggleDetector = FastBurstCycleDetector()
+        let zeroAXClick = Action(kind: .click, x: 500, y: 700, count: 1, button: "left")
+        let playSample = [UInt8](repeating: 40, count: 6400)
+        let pauseSample = [UInt8](repeating: 210, count: 6400)
+        try check(visualToggleDetector.record(zeroAXClick, progressed: true, windowKey: staticKey, axDigest: staticDigest, visualSample: playSample) == 0, "zero-AX visual step 1 (play)")
+        try check(visualToggleDetector.record(zeroAXClick, progressed: true, windowKey: staticKey, axDigest: staticDigest, visualSample: pauseSample) == 0, "zero-AX visual step 2 (pause)")
+        try check(visualToggleDetector.record(zeroAXClick, progressed: true, windowKey: staticKey, axDigest: staticDigest, visualSample: playSample) == 1,
+                  "zero-AX visual reversion (play -> pause -> play) caught at step 3")
+        // Security invariant: changing windowKey scrubs all prior retained visual samples
+        let otherWindow = frame(title: "Vault", items: [])
+        _ = visualToggleDetector.record(Action(kind: .click, x: 100, y: 100, count: 1, button: "left"), progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: otherWindow), axDigest: 0, visualSample: nil)
+        try check(visualToggleDetector.retainedVisualSampleCount == 0, "window switch scrubs retained visual samples to 0")
 
         // Toggle reversion: S1 -> S2 -> S1 triggers 1 on step 3
         var toggleDetector = FastBurstCycleDetector()

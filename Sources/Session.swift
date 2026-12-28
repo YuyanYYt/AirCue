@@ -12,7 +12,7 @@ struct R2DraftState: Equatable, Sendable {
     let editorBand: CGRect
     let draftDigest: Int
     let headerFingerprint: HeaderVisualFingerprint?
-    let echoVerified: Bool
+    var echoVerified: Bool
     let stepTyped: Int
     var observedPostDraftStep: Int?
 
@@ -442,6 +442,162 @@ final class Session: ObservableObject {
     private let clickPacing = ClickPacing()
     private let heldInput = HeldInputState()
     private let virtualInput = VirtualInput()
+    private var pendingVoiceReleaseReceipt: String?
+    private var voiceReleaseEpoch: UInt64 = 0
+    private var partialReleaseNegationPoisoned = false
+    private var danglingConditionStartedAt: Date?
+    private let visualFollowController = VisualFollowController()
+
+    /// Generic motion/tracking goal detector (100% app-agnostic) used solely to gate
+    /// the scoped zero-idle planning catch-up buffer during VLM RTT.
+    nonisolated static func isDynamicTrackingGoal(_ goal: String) -> Bool {
+        let lower = goal.trimmed.lowercased()
+        guard !lower.isEmpty else { return false }
+        let markers = [
+            "跟着", "跟随", "追踪", "跟住", "按住移动", "移动的目标", "follow", "track"
+        ]
+        return markers.contains(where: { lower.contains($0) })
+    }
+
+    enum PreClickDisabledSettleOutcome: Equatable, Sendable {
+        case notDisabled
+        case reenabled(waitedMs: Int)
+        case timedOut(waitedMs: Int)
+        case interrupted
+    }
+
+    /// Pure gate for pre-click disabled-control settling: returns `true` ONLY for a same-window,
+    /// same-spot (`<= maxDistancePt`) repeat click strictly within `< maxWindow` (2.5s) of the
+    /// previous click. First clicks and different targets return `false` with 0.0ms overhead.
+    nonisolated static func sameSpotRepeatClickWithinWindow(
+        point: CGPoint,
+        pid: pid_t,
+        windowID: CGWindowID,
+        bounds: CGRect,
+        previousPoint: CGPoint?,
+        previousPID: pid_t?,
+        previousWindowID: CGWindowID?,
+        previousBounds: CGRect?,
+        elapsed: Duration?,
+        maxDistancePt: CGFloat = 24,
+        maxWindow: Duration = .milliseconds(2500)
+    ) -> Bool {
+        guard let prevPt = previousPoint,
+              let prevPID = previousPID,
+              let prevWin = previousWindowID,
+              let prevBounds = previousBounds,
+              let elapsed else {
+            return false
+        }
+        guard pid > 0, pid == prevPID,
+              windowID == prevWin,
+              prevBounds.close(to: bounds, tolerance: 2),
+              point.x.isFinite, point.y.isFinite,
+              prevPt.x.isFinite, prevPt.y.isFinite,
+              elapsed >= .zero, elapsed < maxWindow else {
+            return false
+        }
+        let dx = point.x - prevPt.x
+        let dy = point.y - prevPt.y
+        return (dx * dx + dy * dy) <= (maxDistancePt * maxDistancePt)
+    }
+
+    /// Lightweight voice-interruptible pre-click settle for transiently disabled repeat-click targets.
+    /// Polls `isDisabled()` immediately (0ms fast-path when `false`); otherwise waits in `sliceMs` (40ms)
+    /// slices, re-polling every `pollIntervalMs` (~80ms) up to `maxCapMs` (450ms), breaking immediately
+    /// when re-enabled or interrupted by voice.
+    @MainActor static func settleWhileDisabledControl(
+        isDisabled: () -> Bool,
+        isInterrupted: () -> Bool,
+        checkCurrent: () throws -> Void,
+        maxCapMs: Int = 450,
+        sliceMs: Int = 40,
+        pollIntervalMs: Int = 80,
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) async throws -> PreClickDisabledSettleOutcome {
+        try checkCurrent()
+        if isInterrupted() { return .interrupted }
+        guard isDisabled() else { return .notDisabled }
+        let start = ContinuousClock.now
+        let deadline = start + .milliseconds(max(0, maxCapMs))
+        let slice = Duration.milliseconds(max(1, sliceMs))
+        let pollInterval = Duration.milliseconds(max(1, pollIntervalMs))
+        var nextPollAt = start + pollInterval
+        func elapsedMs() -> Int {
+            let d = start.duration(to: ContinuousClock.now)
+            return Int(d.components.seconds * 1000) + Int(d.components.attoseconds / 1_000_000_000_000_000)
+        }
+        while ContinuousClock.now < deadline {
+            try checkCurrent()
+            if isInterrupted() { return .interrupted }
+            let rem = ContinuousClock.now.duration(to: deadline)
+            if rem <= .zero { break }
+            try await sleep(min(rem, slice))
+            try checkCurrent()
+            if isInterrupted() { return .interrupted }
+            let now = ContinuousClock.now
+            if now >= nextPollAt || now >= deadline {
+                nextPollAt = now + pollInterval
+                if !isDisabled() {
+                    return .reenabled(waitedMs: elapsedMs())
+                }
+            }
+        }
+        try checkCurrent()
+        if isInterrupted() { return .interrupted }
+        return isDisabled() ? .timedOut(waitedMs: elapsedMs()) : .reenabled(waitedMs: elapsedMs())
+    }
+
+    /// Mirrors `Core/src/lib.rs::is_terminal_bundle` for 0ms in-memory terminal line-mutation tainting.
+    nonisolated static func isTerminalBundle(_ bundle: String) -> Bool {
+        let lower = bundle.trimmed.lowercased()
+        guard !lower.isEmpty else { return false }
+        let terminals = [
+            "com.apple.terminal",
+            "com.googlecode.iterm2",
+            "dev.warp.warp-stable",
+            "com.github.wez.wezterm",
+            "net.kovidgoyal.kitty",
+            "co.zeit.hyper",
+            "com.mitchellh.ghostty",
+            "org.alacritty",
+            "com.raphaelamorim.rio",
+            "org.tabby",
+            "org.xquartz.x11"
+        ]
+        return terminals.contains(where: { lower == $0 || lower.hasPrefix($0 + ".") })
+    }
+
+    /// Strictly low-risk, reversible browsing/media/navigation goals safe for soft-pause
+    /// and streaming additive-partial resumption (never high-risk/irreversible side effects).
+    nonisolated static func isLowRiskReversibleGoal(_ goal: String) -> Bool {
+        let trimmed = goal.trimmed
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let irreversibleMarkers = [
+            "发给", "发送", "发出去", "发消息", "发微信", "发邮件", "发短信", "直接发", "私信", "群发", "转发",
+            "回复", "评论", "删", "删除", "移除", "清空", "清理", "清除", "废纸篓",
+            "提交", "发布", "发表", "支付", "付款", "付钱", "去付款", "结账", "结算", "下单", "购买", "买单", "充值",
+            "转账", "转给", "转钱", "汇款", "打款", "提现",
+            "确认", "批准", "点赞", "收藏", "关注", "拉黑", "举报",
+            "关闭", "关掉", "退出", "卸载", "格式化", "注销", "关机", "重启",
+            "运行", "执行", "终端", "shell", "bash", "uninstall",
+            "输入", "打字", "写入", "写下", "重命名", "改名",
+            "保存", "导出", "下载", "上传", "修改", "编辑", "剪切", "粘贴", "拖动", "拖到",
+            "send", "delete", "remove", "submit", "publish", "pay", "purchase", "transfer",
+            "close", "quit", "type", "write", "edit", "rename"
+        ]
+        if irreversibleMarkers.contains(where: { lower.contains($0) }) { return false }
+        if LiveEarlyClauseGate.isSafeReversibleClause(trimmed) { return true }
+        let reversibleMarkers = [
+            "播放", "暂停", "继续播放", "开始播放", "打开", "切换", "切到", "切回",
+            "往上", "往下", "向上", "向下", "滚动", "翻页", "下一页", "上一页",
+            "返回", "后退", "前进", "查看", "看看", "看一下", "搜索", "搜一下", "查找",
+            "看第", "全屏", "放大", "缩小",
+            "play", "pause", "open", "scroll", "search", "view", "switch"
+        ]
+        return reversibleMarkers.contains(where: { lower.contains($0) })
+    }
     private let ephemeral: Bool
     private var files:LocalFiles?
     private var store:RunStore?
@@ -897,16 +1053,27 @@ final class Session: ObservableObject {
                 self.noiseCheckTask?.cancel()
                 self.noiseCheckTask = nil
                 if self.listening && !self.prefs.usesWebRTCVoiceSession && !self.practiceMode {
+                    let hasActiveHeld = self.heldInput.hasHeldInput || self.webrtc.hasHeldMouseButton || self.visualFollowController.isActive
                     if self.softFreeze.handlePartialText(
                         text,
                         busy: self.busy,
-                        hasHeldInput: self.heldInput.hasHeldInput,
+                        hasHeldInput: hasActiveHeld,
                         protectsDictation: self.speechCommands.protectsDictation
                     ) {
-                        self.activeBatch?.invalidate()
-                        self.activeBatch = nil
-                        if self.liveDispatchGate?.pause() == true {
-                            self.voiceEvent("ulb.gate.pause_partial", "L1 部分转写触发门禁冻结")
+                        if self.voiceWork && self.pending == nil && !self.strictForRun &&
+                           Self.isLowRiskReversibleGoal(self.activeGoal) &&
+                           !SpeechSteering.isIncompleteCorrectionPartial(text) &&
+                           !SpeechSteering.isCorrectionIntent(text) &&
+                           !SpeechBargeIn.isStop(text, partial: true) {
+                            if self.liveDispatchGate?.softPause() == true {
+                                self.voiceEvent("ulb.gate.soft_pause_partial", "L1 部分转写触发低风险软暂停")
+                            }
+                        } else {
+                            self.activeBatch?.invalidate()
+                            self.activeBatch = nil
+                            if self.liveDispatchGate?.pause() == true {
+                                self.voiceEvent("ulb.gate.pause_partial", "L1 部分转写触发门禁冻结")
+                            }
                         }
                     }
                     if self.liveDispatchGate?.isPaused == true {
@@ -964,7 +1131,35 @@ final class Session: ObservableObject {
     }
     private func releaseAllHeldInput() {
         clickPacing.cancel()
+        _ = visualFollowController.stop(reason: .closed, disarmBuffer: true)
         heldInput.releaseAllHeld(using: virtualInput, origin: CGEventSource(stateID: .privateState))
+        _ = webrtc.releaseHeldMouseButtons()
+    }
+    @discardableResult
+    private func releaseHeldMouseByVoice(phrase: String, partial: Bool, hasTrailingSpeech: Bool = false) -> Bool {
+        guard heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive else {
+            return false
+        }
+        voiceReleaseEpoch &+= 1
+        _ = visualFollowController.stop(reason: .speechRelease, disarmBuffer: true)
+        _ = heldInput.releaseHeldMouseButtons(
+            using: virtualInput,
+            origin: CGEventSource(stateID: .privateState)
+        )
+        _ = webrtc.releaseHeldMouseButtons()
+        noiseCheckTask?.cancel()
+        noiseCheckTask = nil
+        activeBatch?.invalidate()
+        activeBatch = nil
+        softFreeze.clearFreezeOnCommand()
+        if !(partial && hasTrailingSpeech), liveDispatchGate?.isPaused == true {
+            liveDispatchGate?.resume()
+        }
+        let cleanPhrase = phrase.trimmed.redacted.compact
+        voiceEvent("voice.release_mouse", "语音实时松开鼠标（\(partial ? "partial" : "final")）：\(cleanPhrase)")
+        showBanner("已松开鼠标")
+        pendingVoiceReleaseReceipt = "【语音实时松手】用户说「\(cleanPhrase)」，本机已立即松开鼠标，请结合最新画面核实并继续，无需重复松手。"
+        return true
     }
     private func wireLiveDelegation() {
         liveSampler.onSamplingChanged = { [weak self] active in
@@ -1006,9 +1201,10 @@ final class Session: ObservableObject {
             self.voiceOnsetTimeline.noteVoiceActivity(ticks: speechNow)
             self.cancelEarlyLaunch()
             self.earlyDispatchedLiveTurn = nil
-            // Never violently break an active drag/stroke on unconfirmed speech onset;
+            // Never violently break an active drag/stroke/follow on unconfirmed speech onset;
             // defer soft-freeze until mouseUp finishes, otherwise pause gate immediately.
-            if self.heldInput.hasHeldInput {
+            let hasActiveHeld = self.heldInput.hasHeldInput || self.webrtc.hasHeldMouseButton || self.visualFollowController.isActive
+            if hasActiveHeld {
                 _ = self.softFreeze.handleSpeechActivity(
                     active: true,
                     ticks: DispatchTime.now().uptimeNanoseconds,
@@ -1016,7 +1212,7 @@ final class Session: ObservableObject {
                     hasHeldInput: true,
                     protectsDictation: self.speechCommands.protectsDictation
                 )
-                self.voiceEvent("live.gate.defer_drag", "拖拽进行中，延迟冻结至松手后执行")
+                self.voiceEvent("live.gate.defer_drag", "拖拽或视觉跟随进行中，延迟冻结至松手后执行")
             } else if self.liveDispatchGate?.pause() == true {
                 self.activeBatch?.invalidate()
                 self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
@@ -1026,11 +1222,12 @@ final class Session: ObservableObject {
         }
         webrtc.onLiveSpeechEnd = { [weak self] in
             guard let self, self.listening else { return }
+            let hasActiveHeld = self.heldInput.hasHeldInput || self.webrtc.hasHeldMouseButton || self.visualFollowController.isActive
             _ = self.softFreeze.handleSpeechActivity(
                 active: false,
                 ticks: DispatchTime.now().uptimeNanoseconds,
                 busy: self.busy,
-                hasHeldInput: self.heldInput.hasHeldInput,
+                hasHeldInput: hasActiveHeld,
                 protectsDictation: self.speechCommands.protectsDictation
             )
             self.liveSampler.suppressSpeechCapture = self.busy
@@ -1068,6 +1265,9 @@ final class Session: ObservableObject {
             self.earlyDispatchedLiveTurn = nil
             self.liveDispatchGate?.cancel()
             self.interruptSpeech(replacing: false, partial: true)
+        }
+        webrtc.onLiveMouseRelease = { [weak self] phrase, partial in
+            self?.releaseHeldMouseByVoice(phrase: phrase, partial: partial) ?? false
         }
         webrtc.onLiveRequest = { [weak self] request in
             self?.receiveLive(request)
@@ -2600,6 +2800,7 @@ final class Session: ObservableObject {
     private func handleAcousticSpeechActivity(active: Bool, ticks: UInt64) {
         guard listening, !prefs.usesWebRTCVoiceSession, !practiceMode else { return }
         if active {
+            partialReleaseNegationPoisoned = false
             // Preserve zero-RTT local acoustic onset against remote cloud VAD arriving 300-600ms later.
             if lastSpeechOnset == nil ||
                ticks < lastSpeechOnset!.ticks ||
@@ -2608,11 +2809,12 @@ final class Session: ObservableObject {
             }
             voiceOnsetTimeline.noteVoiceActivity(ticks: ticks)
         }
+        let hasActiveHeld = heldInput.hasHeldInput || webrtc.hasHeldMouseButton || visualFollowController.isActive
         let decision = softFreeze.handleSpeechActivity(
             active: active,
             ticks: ticks,
             busy: busy,
-            hasHeldInput: heldInput.hasHeldInput,
+            hasHeldInput: hasActiveHeld,
             protectsDictation: speechCommands.protectsDictation
         )
         switch decision {
@@ -2620,12 +2822,19 @@ final class Session: ObservableObject {
             noiseCheckTask?.cancel()
             noiseCheckTask = nil
             noiseFreezeToken &+= 1
-            activeBatch?.invalidate()
-            activeBatch = nil
             // L0 acoustic soft-freeze only pauses future GUI dispatches; it NEVER kills
             // an in-flight Action::Shell subprocess (e.g., ffmpeg render).
-            if liveDispatchGate?.pause() == true {
-                voiceEvent("ulb.gate.soft_freeze", "L0 声学检测开口，软冻结待派发动作")
+            // Use non-invalidating softPause for low-risk reversible goals; keep hard pause for high-risk/pending approvals.
+            if voiceWork && pending == nil && !strictForRun && Self.isLowRiskReversibleGoal(activeGoal) {
+                if liveDispatchGate?.softPause() == true {
+                    voiceEvent("ulb.gate.soft_pause", "L0 声学检测开口，低风险任务软暂停待派发动作")
+                }
+            } else {
+                activeBatch?.invalidate()
+                activeBatch = nil
+                if liveDispatchGate?.pause() == true {
+                    voiceEvent("ulb.gate.soft_freeze", "L0 声学检测开口，软冻结待派发动作")
+                }
             }
         case .deferAfterGesture:
             voiceEvent("ulb.gate.defer_drag", "拖拽进行中，松手后自动冻结待派发动作")
@@ -2748,19 +2957,92 @@ final class Session: ObservableObject {
         if !text.trimmed.isEmpty {
             pendingSpeechFlushTask?.cancel()
         }
-        guard listening,voiceWork,!speechCommands.protectsDictation,
-              SpeechBargeIn.isStop(text,partial:true) else {return}
-        // Commit just the matched stop phrase. A command after the comma
-        // remains available when recognition completes this sentence.
-        if prefs.usesWebRTCVoiceSession {
-            webrtc.commitLivePartial()
-        } else {
-            voice.commitLivePartial()
+        guard listening, !speechCommands.protectsDictation else { return }
+        let hasHeldPointer = heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive
+        // 1. 0ms Stop ALWAYS wins over semantic mouse release and steering.
+        if (voiceWork || hasHeldPointer),
+           (SpeechBargeIn.isStop(text, partial: true) || SpeechBargeIn.splitStop(text, partial: true) != nil) {
+            // Commit just the matched stop phrase. A command after the comma
+            // remains available when recognition completes this sentence.
+            if prefs.usesWebRTCVoiceSession {
+                webrtc.commitLivePartial()
+            } else {
+                voice.commitLivePartial()
+            }
+            partialReleaseNegationPoisoned = false
+            interruptSpeech(replacing: false, partial: true)
+            return
         }
-        interruptSpeech(replacing:false,partial:true)
+        // 2. 0ms semantic mouse release (with utterance-scoped negation poison + trailing-stop check).
+        var evalText = text
+        if let rel = SpeechBargeIn.splitRelease(text, partial: true) {
+            let remainderIsStop = !rel.remainder.isEmpty && (
+                SpeechBargeIn.isStop(rel.remainder, partial: true) ||
+                SpeechBargeIn.splitStop(rel.remainder, partial: true) != nil
+            )
+            let remainderNegatesRelease = !rel.remainder.isEmpty &&
+                !remainderIsStop &&
+                SpeechBargeIn.containsReleaseNegation(rel.remainder)
+            if !prefs.usesWebRTCVoiceSession && remainderNegatesRelease {
+                partialReleaseNegationPoisoned = true
+            }
+            let recentNegation = !prefs.usesWebRTCVoiceSession &&
+                (partialReleaseNegationPoisoned || voice.hasRecentNegation())
+            if remainderIsStop {
+                if hasHeldPointer && !recentNegation {
+                    _ = releaseHeldMouseByVoice(phrase: rel.release, partial: true, hasTrailingSpeech: true)
+                }
+                if voiceWork || hasHeldPointer {
+                    if prefs.usesWebRTCVoiceSession {
+                        webrtc.commitLivePartial()
+                    } else {
+                        voice.commitLivePartial()
+                    }
+                    partialReleaseNegationPoisoned = false
+                    interruptSpeech(replacing: false, partial: true)
+                    return
+                }
+            } else if hasHeldPointer && !recentNegation {
+                if releaseHeldMouseByVoice(phrase: rel.release, partial: true, hasTrailingSpeech: !rel.remainder.isEmpty) {
+                    if prefs.usesWebRTCVoiceSession {
+                        webrtc.commitLivePartial()
+                    } else {
+                        voice.commitLivePartial()
+                    }
+                    if rel.remainder.isEmpty {
+                        return
+                    }
+                    evalText = rel.remainder
+                }
+            }
+            // When `hasHeldPointer == false`, NEVER short-circuit: fall through so step 3 evaluates `text`.
+        } else if !prefs.usesWebRTCVoiceSession && SpeechBargeIn.containsReleaseNegation(text) {
+            partialReleaseNegationPoisoned = true
+        }
+        // 3. Non-Live ASR uncommitted-tail streaming arbitration (`cursor.livePartial`).
+        guard !prefs.usesWebRTCVoiceSession, !practiceMode, busy else { return }
+        if SpeechSteering.isIncompleteCorrectionPartial(evalText) || SpeechSteering.isCorrectionIntent(evalText) {
+            activeBatch?.invalidate()
+            activeBatch = nil
+            if liveDispatchGate?.escalateSoftPauseToHardInvalidation() == true {
+                voiceEvent("ulb.gate.escalate_correction", "检测到改口片段，升级为硬冻结并作废待派发预案")
+            }
+        } else if SpeechSteering.isSafeAdditivePartial(evalText),
+                  pending == nil, !strictForRun,
+                  Self.isLowRiskReversibleGoal(activeGoal) {
+            if liveDispatchGate?.isSoftPaused == true {
+                softFreeze.clearFreezeOnCommand()
+                liveDispatchGate?.resumeSoftPause()
+                voiceEvent("ulb.gate.resume_additive_soft", "检测到安全追加条件片段，恢复低风险前置动作")
+            }
+        }
     }
     private func interruptSpeech(replacing:Bool,partial:Bool=false,preserveQueue:Bool=false,note:String?=nil) {
         let start=Timeline.Anchor()
+        _ = visualFollowController.stop(reason: .speechStop, disarmBuffer: true)
+        pendingVoiceReleaseReceipt = nil
+        partialReleaseNegationPoisoned = false
+        danglingConditionStartedAt = nil
         cancelEarlyLaunch()
         earlyDispatchedLiveTurn = nil
         noiseCheckTask?.cancel()
@@ -2819,7 +3101,12 @@ final class Session: ObservableObject {
         let lead = speechQueue.last?.text ?? activeGoal
         guard SpeechSteering.incompleteDialogInputLeadIn(lead) else { return false }
         if !prefs.usesWebRTCVoiceSession,
-           SpokenEdit.begins(content) || SpeechRevision.parse(content, previous: lead, target: currentTarget, apps: apps) != nil {
+           (SpokenEdit.begins(content) ||
+            SpeechRevision.parse(content, previous: lead, target: currentTarget, apps: apps) != nil ||
+            SpeechSteering.continuation(content) ||
+            SpeechSteering.isConditionalFollowUp(content) ||
+            SpeechCommands.isDanglingCondition(content) ||
+            (!busy && phase == .finished(.question))) {
             return false
         }
         let merged = SpeechSteering.mergeDialogInput(leadIn: lead, content: content)
@@ -2908,7 +3195,11 @@ final class Session: ObservableObject {
                 if mergeDialogContent(phrase, anchor: anchor) { continue }
                 if !busy, speechQueue.isEmpty, let lastTurn = steering.turns.last,
                    Date().timeIntervalSince(lastTurn.ended) < 12,
-                   SpeechSteering.incompleteDialogInputLeadIn(lastTurn.goal) {
+                   lastTurn.state != .question,
+                   SpeechSteering.incompleteDialogInputLeadIn(lastTurn.goal),
+                   !SpeechSteering.continuation(phrase),
+                   !SpeechSteering.isConditionalFollowUp(phrase),
+                   !SpeechCommands.isDanglingCondition(phrase) {
                     request = SpeechSteering.mergeDialogInput(leadIn: lastTurn.goal, content: phrase)
                     lastUserUtterance = request
                 } else if let lastQueued = speechQueue.last?.text,
@@ -2939,7 +3230,10 @@ final class Session: ObservableObject {
                           Date().timeIntervalSince(lastTurn.ended) < 45,
                           phrase.count <= 36,
                           AppTarget.requestedStart(phrase, apps: apps) == nil,
-                          !SpeechCommands.isInstruction(phrase) {
+                          !SpeechCommands.isInstruction(phrase),
+                          !SpeechSteering.continuation(phrase),
+                          !SpeechSteering.isConditionalFollowUp(phrase),
+                          !SpeechCommands.isDanglingCondition(phrase) {
                     request = "\(lastTurn.goal)（用户补充说明：\(phrase)）"
                     lastUserUtterance = request
                 }
@@ -3000,8 +3294,33 @@ final class Session: ObservableObject {
         }
         advanceSpeech()
     }
+    private func scheduleDanglingConditionTimeout(for pendingText: String) {
+        pendingSpeechFlushTask?.cancel()
+        let started = danglingConditionStartedAt ?? Date()
+        danglingConditionStartedAt = started
+        let remainingMs = max(800, Int(((5.5 - Date().timeIntervalSince(started)) * 1000.0).rounded()))
+        pendingSpeechFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(remainingMs))
+            guard let self, !Task.isCancelled, self.listening,
+                  self.speechCommands.pending == pendingText else { return }
+            self.speechCommands = SpeechCommands()
+            self.danglingConditionStartedAt = nil
+            self.softFreeze.clearFreezeOnCommand()
+            if self.liveDispatchGate?.isPaused == true {
+                self.liveDispatchGate?.resume()
+            }
+            self.lastSpeechOnset = nil
+            let prompt = "请补充「\(pendingText.redacted.compact)」之后要执行的操作"
+            self.voiceEvent("asr.condition.timeout", "条件从句超时未补全，已提示用户补充，未盲目执行")
+            self.showBanner(prompt)
+            if !self.busy {
+                self.presentConversationalBubble(prompt, autoFadeAfter: 5.0)
+            }
+        }
+    }
     private func receivedSpeech(_ text:String,anchor:Timeline.Anchor?=nil) {
         guard listening,!text.trimmed.isEmpty,text==text.redacted,text.count<=4000 else {return}
+        partialReleaseNegationPoisoned = false
         let startAttempt = attempt
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
@@ -3024,9 +3343,36 @@ final class Session: ObservableObject {
         }
         let literal=speechCommands.protectsDictation
         if !literal,let stop=SpeechBargeIn.splitStop(text) {
-            if voiceWork || speechCommands.pending != nil {interruptSpeech(replacing:false)}
+            if voiceWork || speechCommands.pending != nil || heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive {
+                interruptSpeech(replacing:false)
+            }
             guard !stop.remainder.isEmpty else { lastSpeechOnset = nil; return }
             input=stop.remainder
+        }
+        if !literal, let rel = SpeechBargeIn.splitRelease(input, partial: false) {
+            let hasHeldNow = heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive
+            if hasHeldNow, releaseHeldMouseByVoice(phrase: rel.release, partial: false) {
+                if rel.remainder.isEmpty {
+                    softFreeze.clearFreezeOnCommand()
+                    if liveDispatchGate?.isPaused == true { liveDispatchGate?.resume() }
+                    lastSpeechOnset = nil
+                    return
+                }
+                input = rel.remainder
+                if let trailingStop = SpeechBargeIn.splitStop(input) {
+                    if voiceWork || speechCommands.pending != nil || heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive {
+                        interruptSpeech(replacing: false)
+                    }
+                    guard !trailingStop.remainder.isEmpty else { lastSpeechOnset = nil; return }
+                    input = trailingStop.remainder
+                }
+            } else if !hasHeldNow, !rel.remainder.isEmpty, let trailingStop = SpeechBargeIn.splitStop(rel.remainder) {
+                if voiceWork || speechCommands.pending != nil {
+                    interruptSpeech(replacing: false)
+                }
+                guard !trailingStop.remainder.isEmpty else { lastSpeechOnset = nil; return }
+                input = trailingStop.remainder
+            }
         }
         // Attach the original payload before command parsing or busy routing can split it at an app
         // launch, handle a guide command, or reinterpret a question as an aside.
@@ -3053,10 +3399,65 @@ final class Session: ObservableObject {
                 return
             }
         }
+        let pendingDanglingCondition: String? = {
+            guard !literal, let pending = speechCommands.pending,
+                  SpeechCommands.isDanglingCondition(pending) else { return nil }
+            return pending
+        }()
+        let mergedDanglingCondition: String? = pendingDanglingCondition.flatMap {
+            SpeechSteering.mergeDanglingConditionIfNeeded(dangling: $0, followUp: input)
+        }
+        if let merged = mergedDanglingCondition {
+            // 0ms local merge of held dangling condition + consequent action (bypassing remote VLM BusyInterruptionRouter).
+            speechCommands = SpeechCommands()
+            danglingConditionStartedAt = nil
+            softFreeze.clearFreezeOnCommand()
+            lastUserUtterance = merged
+            voiceEvent("voice.condition.merge", "已拼合条件从句与后续动作 → \(merged)")
+            enqueueSpeechPhrases([merged], literal: false, anchor: anchor, route: .enqueue)
+            if !prefs.usesWebRTCVoiceSession && attempt == startAttempt && liveDispatchGate?.isPaused == true {
+                liveDispatchGate?.resume()
+            }
+            return
+        }
+        if let pendingText = pendingDanglingCondition {
+            if SpeechCommands.isPureExclamation(input) {
+                // Keep waiting for the consequent action: re-schedule remaining dangling timeout
+                // and unfreeze any soft-paused gate so ambient exclamations never deadlock execution.
+                softFreeze.recordAmbientIgnored(busy: busy)
+                if liveDispatchGate?.isSoftPaused == true {
+                    liveDispatchGate?.resumeSoftPause()
+                }
+                lastSpeechOnset = nil
+                scheduleDanglingConditionTimeout(for: pendingText)
+                voiceEvent("asr.ignored", "等待条件后续期间忽略纯感叹词，保持条件超时计时")
+                return
+            }
+            if !SpeechCommands.isDanglingCondition(input) {
+                // Follow-up was not a valid consequent (e.g. unrelated command/question/cancel); drop the abandoned condition.
+                speechCommands = SpeechCommands()
+                danglingConditionStartedAt = nil
+            }
+        }
+        // Ignore pure ambient exclamations locally while busy (before BusyInterruptionRouter can burn a remote VLM call).
+        if !literal, !prefs.usesWebRTCVoiceSession, busy, !plannerInFlight, pendingDanglingCondition == nil,
+           SpeechCommands.isPureExclamation(input) {
+            softFreeze.recordAmbientIgnored(busy: busy)
+            if liveDispatchGate?.isPaused == true {
+                liveDispatchGate?.resume()
+            }
+            lastSpeechOnset = nil
+            voiceEvent("asr.ignored", "任务执行中本地忽略纯感叹词，恢复派发门禁")
+            return
+        }
         let localContinuityHandled: Bool = {
             if continuityRoute == .enqueue { return true }
             if speechCommands.pending != nil { return true }
             if SpeechSteering.continuation(input) { return true }
+            if SpeechSteering.isConditionalFollowUp(input) { return true }
+            if SpeechCommands.isDanglingCondition(input) { return true }
+            if SpeechSteering.isIncompleteCorrectionPartial(input) { return true }
+            if SpeechCommands.isUnfinishedClause(input) { return true }
             if SpokenEdit.begins(input),
                (SpokenEdit.parse(input) != nil ||
                 SpeechRevision.parse(input, previous: activeGoal, target: currentTarget, apps: apps) != nil) {
@@ -3094,7 +3495,7 @@ final class Session: ObservableObject {
                 return
             case .parkedArbitration:
                 if LiveSpeechContinuity.isVisualVerificationQuestion(input, apps: apps),
-                   !heldInput.hasHeldInput,
+                   !(heldInput.hasHeldInput || webrtc.hasHeldMouseButton || visualFollowController.isActive),
                    let gate = liveDispatchGate, !gate.isPaused {
                     gate.pause()
                 }
@@ -3118,24 +3519,43 @@ final class Session: ObservableObject {
                                           allowVisualIntent: !voiceWork && !literal && configured)
         if phrases.isEmpty {
             let hold=speechCommands.pending != nil
-            // Never allow free-form non-instructional chat or background video dialogue
+            // Never allow free-form non-instructional chat, pure exclamations, or background video dialogue
             // to interrupt an active run or wipe queued `speechQueue` commands (`!voiceWork`).
-            if !hold, !voiceWork, (SpeechCommands.isConversationalSpeech(input) || (hotContext && configured && input.trimmed.count >= 2)) {
+            if !hold, !voiceWork, !SpeechCommands.isPureExclamation(input),
+               (SpeechCommands.isConversationalSpeech(input) || (hotContext && configured && input.trimmed.count >= 2)) {
                 let chatText = SpokenPrefix.clean(input.trimmed)
                 let effective = chatText.isEmpty ? input.trimmed : chatText
-                lastUserUtterance = effective
-                voiceEvent("voice.chat", effective)
-                enqueueSpeechPhrases([effective], literal: false, anchor: anchor, route: continuityRoute)
-                return
+                if !SpeechCommands.isPureExclamation(effective) {
+                    lastUserUtterance = effective
+                    voiceEvent("voice.chat", effective)
+                    enqueueSpeechPhrases([effective], literal: false, anchor: anchor, route: continuityRoute)
+                    return
+                }
             }
-            softFreeze.recordAmbientIgnored(busy: busy)
-            if liveDispatchGate?.isPaused == true {
-                liveDispatchGate?.resume()
-            }
-            if !hold { lastSpeechOnset = nil }
-            voiceEvent(hold ? "asr.hold":"asr.ignored",hold ? "等待下一段补全指令":"未识别到操作意图")
-            if !hold && !busy && input.trimmed.count >= 2 {
-                showBanner("未识别为指令，可继续直接对话")
+            if hold {
+                // On `hold == true`, NEVER call `softFreeze.recordAmbientIgnored(busy: busy)` and
+                // NEVER prematurely resume `liveDispatchGate` on incomplete corrections or high-risk tasks!
+                if let pendingText = speechCommands.pending, SpeechCommands.isDanglingCondition(pendingText) {
+                    showBanner("等待补充条件后的动作…")
+                    voiceEvent("asr.hold.condition", "等待补充条件后的动作：\(pendingText.redacted.compact)")
+                    if busy, pending == nil, !strictForRun, Self.isLowRiskReversibleGoal(activeGoal),
+                       liveDispatchGate?.isSoftPaused == true {
+                        softFreeze.clearFreezeOnCommand()
+                        liveDispatchGate?.resumeSoftPause()
+                    }
+                } else {
+                    voiceEvent("asr.hold", "等待下一段补全指令")
+                }
+            } else {
+                softFreeze.recordAmbientIgnored(busy: busy)
+                if liveDispatchGate?.isPaused == true {
+                    liveDispatchGate?.resume()
+                }
+                lastSpeechOnset = nil
+                voiceEvent("asr.ignored", "未识别到操作意图")
+                if !busy && input.trimmed.count >= 2 && !SpeechCommands.isPureExclamation(input) {
+                    showBanner("未识别为指令，可继续直接对话")
+                }
             }
         } else if let latest = phrases.last {
             softFreeze.clearFreezeOnCommand()
@@ -3149,7 +3569,13 @@ final class Session: ObservableObject {
             softFreeze.clearFreezeOnCommand()
             if liveDispatchGate?.isPaused == true { liveDispatchGate?.resume() }
         }
-        if speechCommands.pending != nil && !speechCommands.protectsDictation && !speechCommands.holdsIncompleteVerbStub {
+        if let pendingText = speechCommands.pending, !speechCommands.protectsDictation,
+           SpeechCommands.isDanglingCondition(pendingText) {
+            // Hold dangling conditions up to ~5.5s with HUD banner; on timeout show non-executing clarification
+            // and NEVER blind-execute the dangling fragment.
+            danglingConditionStartedAt = Date()
+            scheduleDanglingConditionTimeout(for: pendingText)
+        } else if speechCommands.pending != nil && !speechCommands.protectsDictation && !speechCommands.holdsIncompleteVerbStub {
             pendingSpeechFlushTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(1100))
                 guard let self, !Task.isCancelled, self.listening else { return }
@@ -3530,6 +3956,8 @@ final class Session: ObservableObject {
         dialogLeadHoldTask=nil
         blackboard.bumpEpoch()
         voice.stopSpeaking()
+        _ = visualFollowController.stop(reason: .speechStop, disarmBuffer: true)
+        pendingVoiceReleaseReceipt = nil
         releaseAllHeldInput()
         endListening()
         desktop.setAmbientFrameHandler(nil)
@@ -3571,6 +3999,7 @@ final class Session: ObservableObject {
         finishLive(state, message)
         measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redacted.compact : ""),finishedID:finishedID,
                 details:practiceMode ? [:] : ["result":String(message.redacted.compact.prefix(300)), "state":state.rawValue])
+        pendingVoiceReleaseReceipt = nil
         releaseAllHeldInput()
         if state == .stopped {
             voice.stopSpeaking()
@@ -5332,8 +5761,10 @@ extension Session {
             isComplexTask: !practiceMode && (episode != nil || isComplexTask || explicitParallel)
         )
         let fixedStepCap: Int? = stepLimitOverride
+        var conditionalWaitBudgetCredits = 0
+        var lastStepWasConditionalWait = false
         var stepBudget: Int {
-            fixedStepCap ?? dynamicBudget.currentBudget
+            (fixedStepCap ?? dynamicBudget.currentBudget) + conditionalWaitBudgetCredits
         }
         var cycleDetector = FastBurstCycleDetector()
         var burstStepsSinceReflect = 0
@@ -5343,6 +5774,7 @@ extension Session {
         var lastShellExitCode: Int32? = nil
         var activeMilestonePlan = ""
         var lastPointerMarker: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect)? = nil
+        var lastClickAnchor: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect, at: ContinuousClock.Instant)? = nil
         var shouldAnnotateNextFrame = false
         var lastPointerWasIneffective = false
         var lastPointerWasBlocked = false
@@ -5844,6 +6276,11 @@ extension Session {
                     }
                 }
             }
+            if let releaseReceipt = pendingVoiceReleaseReceipt {
+                pendingVoiceReleaseReceipt = nil
+                history.append(releaseReceipt)
+                measure("voice.release_mouse.receipt", .init(), "已将语音实时松手回执注入上下文", frame: frame)
+            }
             if let owner = liveJob, liveFirst, !webrtc.ownsLiveTurn(owner) {
                 pendingLive = nil
                 handOffToPlanner(closing: owner, reason: "语音轮次已变化，用新画面核对目标，不重复上一步。")
@@ -6007,9 +6444,13 @@ extension Session {
                 },
                 running: runningIDs
             )
+            let inHealthyConditionalWait = lastStepWasConditionalWait &&
+                policy.conditionalWaitPolls > 0 &&
+                policy.conditionalWaitPolls <= policy.conditionalWaitBudget.maxPolls
             // The fast planner never waits for advice when it can still act.
             // Pick up ready `.execute` advice at 0ms without consuming `.complete` or `.ask`.
-            if !hasLocalTarget, let dirPrefs = shadowDirectorPrefs,
+            // Suppress redundant DualBrain shadow calls during healthy conditional wait polls.
+            if !hasLocalTarget, !inHealthyConditionalWait, let dirPrefs = shadowDirectorPrefs,
                activeSiteReview == nil, confirmBeforeFollowUp == nil,
                (isComplexTask || disputedContinuation || episode != nil || modelRequestsDetail || step >= 5 || needsSelfCorrection || consecutiveDeadScrolls >= 1),
                !LiveModelRouting.sameEndpoint(dirPrefs.activeEndpoint, activeProvider?.preferences.activeEndpoint ?? config.activeEndpoint),
@@ -6122,6 +6563,20 @@ extension Session {
                         context.append("【红十字落点标记】图中红十字标出了上一步鼠标实际落点，请核对是否命中预期目标，若偏离到邻近按钮或表头请按肉眼偏差修正坐标。")
                     }
                 }
+                if !practiceMode, let heldButton = self.heldInput.primaryHeldButton {
+                    let buttonLabel: String = {
+                        switch heldButton {
+                        case .right: return "右键"
+                        case .center: return "中键"
+                        default: return "左键"
+                        }
+                    }()
+                    let heldPtDesc: String = self.heldInput.primaryHeldLocation.map { loc in
+                        let up = UnitPoint(loc, in: planningFrame.bounds)
+                        return "，当前位置 " + formatCoordPair(up.x, up.y, in: planningFrame, space: activeCoordSpace)
+                    } ?? ""
+                    context.append("【鼠标按住中】当前正按住鼠标\(buttonLabel)\(heldPtDesc)。继续拖动请用 move 或 drag；若需持续追踪移动目标请用 follow；原地松手请用 {\"kind\":\"release\"}；移到目标坐标并松手请用 {\"kind\":\"mouse_up\",\"x\":...,\"y\":...}。")
+                }
                 if !practiceMode && !guide && (isComplexTask || completion.effects > 1 || modelRequestsDetail || episode != nil) {
                     context.append("核对用户要求的整体结果。部分进展继续执行。结束必须给出 completion=verified 和最新画面可见的 evidence，不能仅复述动作。")
                 }
@@ -6132,11 +6587,12 @@ extension Session {
                 let kvForTurn: SharedVisionKVSession? = useSharedKV ? sharedKV : nil
                 let kvGenBeforeTurn = sharedKV.currentGeneration
 
-                // Lightweight zero-AX, zero-FrameSlot-invalidation luma drift monitor during multi-step / complex HTTP waits
+                // Lightweight zero-AX, zero-FrameSlot-invalidation luma drift monitor during multi-step / complex HTTP waits.
+                // Suppressed during healthy conditional wait polls so expected video/progress motion never burns drift budget.
                 let driftMonitor = ThinkingDriftMonitor()
                 driftMonitor.setBaseline(luma: frame.picture.sample)
                 let driftPID = pid
-                let driftTask: Task<Void, Never>? = (!practiceMode && !prov.preferences.apiProtocol.isRealtimeProtocol && driftPID > 0 && (step >= 2 || isComplexTask))
+                let driftTask: Task<Void, Never>? = (!practiceMode && !inHealthyConditionalWait && !prov.preferences.apiProtocol.isRealtimeProtocol && driftPID > 0 && (step >= 2 || isComplexTask))
                     ? Task.detached(priority: .utility) { [desktop, episodicArchive, step, archiveGen] in
                         while !Task.isCancelled {
                             try? await Task.sleep(for: .milliseconds(360))
@@ -6417,11 +6873,14 @@ extension Session {
                             if modelStage == 0 { baseProvider = alternate }
                             sharedKV.reset()
                         }
+                        let rawReason = error.localizedDescription.redacted.compact
+                        let sanitizedReason = rawReason.isEmpty ? "动作格式或参数不符合要求" : String(rawReason.prefix(220))
                         measure("model.retry", modelStart,
-                                invalid ? "上次返回格式不明确，未执行，重新规划。" : "实时连接中断，未执行，转交备用视觉模型。",
-                                frame:frame, route:activeProvider?.preferences.model)
+                                invalid ? "上次动作校验未通过（\(sanitizedReason)），未执行，重新规划。" : "实时连接中断，未执行，转交备用视觉模型。",
+                                frame:frame, route:activeProvider?.preferences.model,
+                                details: invalid ? ["reason": sanitizedReason] : [:])
                         if invalid {
-                            context = history + ["上次返回格式不正确，尚未执行。仅返回一个动作，只填所需字段，不混用坐标和控件编号；禁止通过 key 发送 CMD+W/CMD+Q（关闭标签/窗口/应用请改用 {\"kind\":\"close\",\"close_target\":\"tab|window|app\"}，关页内弹窗请用 click 或 ESC）。"]
+                            context = history + ["上次动作校验未通过（\(sanitizedReason)），尚未执行。请按提示修正参数后仅返回一个有效动作。"]
                         }
                     }
                 }
@@ -6435,6 +6894,7 @@ extension Session {
                ) == .r2VerifiedOpaqueZeroAX {
                 pendingStepActions.removeAll()
             }
+            let turnVoiceReleaseEpoch = voiceReleaseEpoch
             var dispatchedFromBatch = false
             var plannedFreshlyByVLM = false
             do {
@@ -6455,15 +6915,82 @@ extension Session {
                         return "第一项已显示暂停按钮，保持播放。"
                     }
                     a=Action(kind:.clickElement,id:row.id)
-                } else if let planned = try await planWithRecovery() {
-                    a = planned
-                    plannedFreshlyByVLM = true
                 } else {
-                    measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
-                    history.append("已在画面绘制标注。若已完成演示请返回 done。")
-                    continue
+                    // Layer-2 Zero-Idle-Overhead Planning Ring Buffer: armed ONLY during VLM RTT
+                    // on dynamic tracking goals or while a mouse button is already held.
+                    let shouldBufferForPlanning = !practiceMode && !guide &&
+                        !frame.limitedSharing && !frame.ax.secure && !IsSecureEventInputEnabled() &&
+                        pid > 0 &&
+                        (Self.isDynamicTrackingGoal(goal) || heldInput.hasHeldMouseButton)
+                    var planBufferTask: Task<Void, Never>? = nil
+                    if shouldBufferForPlanning {
+                        let planSrcW = frame.picture.image.width
+                        let planSrcH = frame.picture.image.height
+                        if planSrcW >= 16, planSrcH >= 16 {
+                            let planScale = min(1.0, 640.0 / Double(max(planSrcW, planSrcH)))
+                            let planExactSize = (
+                                width: max(16, Int((Double(planSrcW) * planScale).rounded())),
+                                height: max(16, Int((Double(planSrcH) * planScale).rounded()))
+                            )
+                            let followBuffer = visualFollowController.frameBuffer
+                            followBuffer.clear()
+                            followBuffer.arm()
+                            let probePID = pid
+                            let refTicks = frame.capturedTicks
+                            planBufferTask = Task.detached(priority: .utility) { [desktop, followBuffer, probePID, planExactSize, refTicks] in
+                                try? await Task.sleep(for: .milliseconds(50))
+                                while !Task.isCancelled {
+                                    let tickStart = ContinuousClock.now
+                                    if let probe = await desktop.sampleTimelineProbe(pid: probePID, exactSize: planExactSize) {
+                                        guard !Task.isCancelled else { break }
+                                        if probe.captureTicks > refTicks {
+                                            let ts = Double(probe.captureTicks) / 1_000_000_000.0
+                                            if let tf = TrackerFrame.from(
+                                                cgImage: probe.image,
+                                                timestamp: ts,
+                                                frameBounds: probe.displayBounds,
+                                                exactSize: planExactSize
+                                            ) {
+                                                _ = followBuffer.push(tf)
+                                            }
+                                        }
+                                    }
+                                    let elapsed = tickStart.duration(to: ContinuousClock.now)
+                                    let period = Duration.milliseconds(70)
+                                    if elapsed < period {
+                                        try? await Task.sleep(for: period - elapsed)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let planned: Action?
+                    do {
+                        defer { planBufferTask?.cancel() }
+                        planned = try await planWithRecovery()
+                    } catch {
+                        if shouldBufferForPlanning {
+                            visualFollowController.frameBuffer.disarm()
+                        }
+                        throw error
+                    }
+                    if let planned {
+                        if shouldBufferForPlanning && planned.kind != .follow {
+                            visualFollowController.frameBuffer.disarm()
+                        }
+                        a = planned
+                        plannedFreshlyByVLM = true
+                    } else {
+                        if shouldBufferForPlanning {
+                            visualFollowController.frameBuffer.disarm()
+                        }
+                        measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
+                        history.append("已在画面绘制标注。若已完成演示请返回 done。")
+                        continue
+                    }
                 }
             } catch {
+                visualFollowController.frameBuffer.disarm()
                 pendingStepActions.removeAll()
                 activeBatch?.invalidate()
                 activeBatch = nil
@@ -6471,9 +6998,22 @@ extension Session {
                 throw error
             }
             try guardCurrent(id)
+            if voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                clearPointerMarker()
+                textInputLicense = nil
+                visualFollowController.frameBuffer.disarm()
+                pendingStepActions.removeAll()
+                activeBatch?.invalidate()
+                activeBatch = nil
+                frame = try await observe(pid, id: id)
+                try guardCurrent(id)
+                measure("model.expired", modelStart, "规划期间收到语音实时松手，重新观察后再决定下一步", frame: frame)
+                continue
+            }
             if let gate = LiveDispatchGate.current, gate.generation != turnGeneration || gate.isPaused {
                 clearPointerMarker()
                 textInputLicense = nil
+                visualFollowController.frameBuffer.disarm()
                 try await gate.wait()
                 try guardCurrent(id)
                 pendingStepActions.removeAll()
@@ -7854,10 +8394,298 @@ extension Session {
                 }
                 continue
             }
+            if a.kind == .follow {
+                guard !practiceMode, !guide else {
+                    visualFollowController.frameBuffer.disarm()
+                    throw DiveError("当前模式不允许执行持续视觉跟随。")
+                }
+                guard !frame.limitedSharing, !frame.ax.secure, !IsSecureEventInputEnabled() else {
+                    visualFollowController.frameBuffer.disarm()
+                    throw DiveError("当前窗口受限或处于安全输入状态，无法执行持续跟随。")
+                }
+                guard let anchorUnit = a.point else {
+                    visualFollowController.frameBuffer.disarm()
+                    throw DiveError("视觉跟随缺少起始坐标。")
+                }
+                if voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                    clearPointerMarker()
+                    visualFollowController.frameBuffer.disarm()
+                    pendingStepActions.removeAll()
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                    measure("input.follow.skipped", .init(), "语音实时松手后取消旧视觉跟随指令，重新观察", frame: frame)
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
+                }
+                clearPointerMarker()
+                try fence.consume(for: stepKey, action: a)
+                try await LiveDispatchGate.beforeInput(frame)
+                try guardCurrent(id)
+                if voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                    visualFollowController.frameBuffer.disarm()
+                    fence.finish(for: stepKey)
+                    pendingStepActions.removeAll()
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                    measure("input.follow.skipped", .init(), "等待门禁期间收到语音实时松手，取消旧视觉跟随指令", frame: frame)
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
+                }
+                try policy.before(a, in: frame)
+                activeBatch?.invalidate()
+                activeBatch = nil
+                pendingStepActions.removeAll()
+                phase = .executing
+                capsuleIntentTag = (a.hold == false) ? "悬停跟随" : "视觉跟随"
+                let followStart = Timeline.Anchor()
+                let anchorGlobal = anchorUnit.global(in: frame.bounds)
+                let targetBoxGlobal: CGSize? = {
+                    guard let w = a.w, let h = a.h else { return nil }
+                    return CGSize(
+                        width: CGFloat(w) / 1000.0 * frame.bounds.width,
+                        height: CGFloat(h) / 1000.0 * frame.bounds.height
+                    )
+                }()
+                let holdButton = a.hold ?? true
+                let durationMs = max(
+                    VisualFollowSession.minDurationMs,
+                    min(VisualFollowSession.maxDurationMs, a.duration_ms ?? VisualFollowSession.defaultDurationMs)
+                )
+                let executor = makeExecutor()
+                defer {
+                    _ = visualFollowController.stop(reason: .closed, disarmBuffer: true)
+                }
+
+                let refTimestamp = Double(frame.capturedTicks) / 1_000_000_000.0
+                guard let referenceFrame = TrackerFrame.from(
+                    cgImage: frame.picture.image,
+                    timestamp: refTimestamp,
+                    frameBounds: frame.bounds
+                ) else {
+                    throw DiveError("当前画面分辨率不足，无法初始化视觉跟随。")
+                }
+                let exactSize = (width: referenceFrame.width, height: referenceFrame.height)
+
+                // Fail-closed preProbe: verify live surface (vault/password/foreground switch) with exact locked geometry.
+                visualFollowController.frameBuffer.arm()
+                guard !frame.limitedSharing, !frame.ax.secure, !IsSecureEventInputEnabled(),
+                      let preProbe = await desktop.sampleTimelineProbe(pid: pid, exactSize: exactSize) else {
+                    _ = visualFollowController.stop(reason: "probe_unavailable", disarmBuffer: true)
+                    fence.finish(for: stepKey)
+                    measure("input.follow", followStart, "跟随启动失败（probe_unavailable）", frame: frame, target: anchorGlobal,
+                            details: ["samples_tracked": "0", "end_reason": "probe_unavailable", "hold": String(holdButton)])
+                    history.append("第\(step)步：视觉跟随启动前探针采集不可用或前台窗口已变化/受保护（probe_unavailable），未按住鼠标。请核对最新画面后继续。")
+                    lastStepWasConditionalWait = false
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
+                }
+                try guardCurrent(id)
+                if voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                    _ = visualFollowController.stop(reason: .speechRelease, disarmBuffer: true)
+                    fence.finish(for: stepKey)
+                    pendingStepActions.removeAll()
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                    measure("input.follow.skipped", followStart, "探针预检期间收到语音实时松手，未按住鼠标", frame: frame)
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
+                }
+                let preProbeTimestamp = max(refTimestamp + 0.001, Double(preProbe.captureTicks) / 1_000_000_000.0)
+                guard let freshTracker = TrackerFrame.from(
+                    cgImage: preProbe.image,
+                    timestamp: preProbeTimestamp,
+                    frameBounds: preProbe.displayBounds,
+                    exactSize: exactSize
+                ) else {
+                    _ = visualFollowController.stop(reason: "probe_unavailable", disarmBuffer: true)
+                    fence.finish(for: stepKey)
+                    measure("input.follow", followStart, "跟随启动失败（probe_unavailable）", frame: frame, target: anchorGlobal,
+                            details: ["samples_tracked": "0", "end_reason": "probe_unavailable", "hold": String(holdButton)])
+                    history.append("第\(step)步：视觉跟随启动前探针帧构造失败（probe_unavailable），未按住鼠标。请核对最新画面后继续。")
+                    lastStepWasConditionalWait = false
+                    frame = try await observe(pid, id: id)
+                    try guardCurrent(id)
+                    continue
+                }
+                _ = visualFollowController.frameBuffer.push(freshTracker)
+                let startNow = max(preProbeTimestamp, TrackerFrame.monotonicNow())
+
+                let startOutcome = try visualFollowController.start(
+                    referenceFrame: referenceFrame,
+                    anchorGlobal: anchorGlobal,
+                    targetBoxGlobal: targetBoxGlobal,
+                    hold: holdButton,
+                    button: .left,
+                    durationMs: durationMs,
+                    label: a.label,
+                    executor: executor,
+                    observation: frame,
+                    moveIndicator: { [weak self] p in
+                        guard let self, self.attempt == id else { return }
+                        self.cursorPosition = p
+                        if self.prefs.showIndicator || self.isVoiceResident {
+                            self.onHighlight?(p)
+                        }
+                    },
+                    now: startNow
+                )
+                guard startOutcome.accepted else {
+                    let rejectReason = startOutcome.rejectReason ?? "init_failed"
+                    _ = visualFollowController.stop(reason: rejectReason, disarmBuffer: true)
+                    fence.finish(for: stepKey)
+                    measure("input.follow", followStart, "跟随启动失败（\(rejectReason)）", frame: frame, target: anchorGlobal,
+                            details: ["samples_tracked": "0", "end_reason": rejectReason, "hold": String(holdButton)])
+                    history.append("第\(step)步：视觉跟随未能锁定目标（原因：\(rejectReason)），未按住鼠标。请核对目标当前位置后重新定位。")
+                    lastStepWasConditionalWait = false
+                    frame = try await observe(pid, id: id)
+                    continue
+                }
+
+                // Independent owner-fenced watchdog task guarantees 350ms fail-closed release even if
+                // `sampleTimelineProbe` stalls in ScreenCaptureKit.
+                let followOwner = startOutcome.owner
+                let watchdogTask = Task.detached(priority: .userInitiated) { [controller = visualFollowController, followOwner] in
+                    while !Task.isCancelled && controller.isActive {
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled && controller.isActive else { break }
+                        _ = controller.checkWatchdog(
+                            now: TrackerFrame.monotonicNow(),
+                            expectedOwner: followOwner
+                        )
+                    }
+                }
+                defer { watchdogTask.cancel() }
+
+                // ~18–20 Hz (~50ms) async capture-and-observe loop until speech_release / lost / ambiguous / timeout / cancelled.
+                let targetTick = Duration.milliseconds(50)
+                while visualFollowController.isActive {
+                    if Task.isCancelled || id != attempt {
+                        _ = visualFollowController.stop(reason: .gateCancelled, owner: followOwner, disarmBuffer: true)
+                        break
+                    }
+                    if voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                        _ = visualFollowController.stop(reason: .speechRelease, owner: followOwner, disarmBuffer: true)
+                        break
+                    }
+                    if !LiveDispatchGate.mayCommit {
+                        _ = visualFollowController.stop(reason: .gateCancelled, owner: followOwner, disarmBuffer: true)
+                        break
+                    }
+                    let tickStart = ContinuousClock.now
+                    if let probe = await desktop.sampleTimelineProbe(pid: pid, exactSize: exactSize) {
+                        if Task.isCancelled || id != attempt {
+                            _ = visualFollowController.stop(reason: .gateCancelled, owner: followOwner, disarmBuffer: true)
+                            break
+                        }
+                        if voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                            _ = visualFollowController.stop(reason: .speechRelease, owner: followOwner, disarmBuffer: true)
+                            break
+                        }
+                        let sampleTs = Double(probe.captureTicks) / 1_000_000_000.0
+                        let observeNow = max(sampleTs, TrackerFrame.monotonicNow())
+                        _ = visualFollowController.onCGImage(
+                            probe.image,
+                            timestamp: sampleTs,
+                            frameBounds: probe.displayBounds,
+                            exactSize: exactSize,
+                            now: observeNow
+                        )
+                    } else {
+                        _ = visualFollowController.checkWatchdog(now: TrackerFrame.monotonicNow(), expectedOwner: followOwner)
+                    }
+                    guard visualFollowController.isActive else { break }
+                    let tickElapsed = tickStart.duration(to: ContinuousClock.now)
+                    if tickElapsed < targetTick {
+                        try? await Task.sleep(for: targetTick - tickElapsed)
+                    }
+                }
+                watchdogTask.cancel()
+
+                let finalSnapshot = visualFollowController.session.snapshot
+                let endReason = finalSnapshot.endReason ?? VisualFollowSession.EndReason.closed.rawValue
+                let samplesTracked = finalSnapshot.samplesTracked
+                let finalPoint = finalSnapshot.lastGlobalPoint
+                _ = visualFollowController.stop(reason: .closed, owner: followOwner, disarmBuffer: true)
+                desktop.markActionCompleted()
+                try guardCurrent(id)
+                clearRecentScrollMemory()
+                markInteractiveActionDispatched()
+                fence.finish(for: stepKey)
+                commitPendingKV(stepTag: "step-\(step)")
+                stale.dispatched(a)
+                driftExemptions = 0
+                rejected = 0
+
+                if softFreeze.handleGestureReleased(busy: busy) {
+                    activeBatch?.invalidate()
+                    activeBatch = nil
+                    if prefs.usesWebRTCVoiceSession {
+                        if webrtc.awaitingLiveDecision {
+                            liveDispatchGate?.pause()
+                            voiceEvent("live.gate.deferred_freeze", "视觉跟随已完成，等待实时语音决策")
+                        } else {
+                            softFreeze.clearFreezeOnCommand()
+                        }
+                    } else {
+                        liveDispatchGate?.pause()
+                        scheduleGateResumeFallback(
+                            delayMs: SoftFreezeController.noiseRecoveryDelayMs,
+                            reason: "视觉跟随结束延迟冻结未见后续转写，自动恢复派发"
+                        )
+                        voiceEvent("ulb.gate.deferred_freeze", "视觉跟随已完成，立即兑现延迟门禁冻结")
+                    }
+                }
+
+                let followSummary = "已结束\(holdButton ? "持续跟随" : "悬停跟随")（采样 \(samplesTracked) 帧，结束原因：\(endReason)）"
+                measure(
+                    "input.follow",
+                    followStart,
+                    followSummary,
+                    frame: frame,
+                    target: finalPoint,
+                    from: anchorGlobal,
+                    to: finalPoint,
+                    route: "visual.follow",
+                    details: [
+                        "samples_tracked": String(samplesTracked),
+                        "end_reason": endReason,
+                        "hold": String(holdButton),
+                        "catch_up_steps": String(startOutcome.catchUpSteps)
+                    ]
+                )
+                log(a.desc, detail: followSummary, icon: a.symbol, ms: followStart.ms)
+                let previousFollowFrame = frame
+                phase = .observing
+                frame = try await observe(pid, id: id)
+                try guardCurrent(id)
+                episodicArchive.appendAsync(step: step, observation: frame, label: "post_follow", note: "follow -> \(endReason)", expectedGeneration: archiveGen)
+                let postFeedback = ActionFeedback.compare(before: previousFollowFrame, after: frame, action: a)
+                completion.observed(a, evidence: samplesTracked > 0 ? .target : postFeedback.evidence)
+                lastRunEffects = completion.effects
+                lastRunInAppEffects = completion.inAppEffects
+                if let request = liveJob {
+                    liveState.dispatched(a, observed: followSummary, owner: request.id, step: step)
+                }
+                _ = try? policy.accept(
+                    postFeedback,
+                    before: previousFollowFrame,
+                    action: a,
+                    riskLevel: local.effectiveRisk,
+                    targetRole: role,
+                    targetLabel: reviewLabel
+                )
+                lastStepWasConditionalWait = false
+                history.append("第\(step)步：\(previousFollowFrame.name) / \(a.evidence(in: previousFollowFrame, coordinateSpace: activeCoordSpace)) · \(followSummary)。请结合最新画面核实结果并继续。")
+                continue
+            }
             phase = .checking
             let plannedFrame=frame
-            let previewPoint = CursorRoute.canPreview(a, review: local, pace: prefs.pace,
-                privatePointer: prefs.privatePointer, strict: strictForRun, practice: practiceMode) ? point : nil
+            let previewPoint = (!heldInput.hasHeldMouseButton && CursorRoute.canPreview(a, review: local, pace: prefs.pace,
+                privatePointer: prefs.privatePointer, strict: strictForRun, practice: practiceMode)) ? point : nil
             // Scope the animation to this step. Rejection, steering or a stale
             // target cancels the child before the next proposal is considered.
             async let previewed = previewClick(at: previewPoint, frame: plannedFrame, id: id)
@@ -8059,10 +8887,27 @@ extension Session {
                     continue
                 }
             }
+            if [.mouseDown, .drag, .stroke, .move].contains(a.kind),
+               voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                clearPointerMarker()
+                textInputLicense = nil
+                pendingStepActions.removeAll()
+                activeBatch?.invalidate()
+                activeBatch = nil
+                measure("input.\(a.kind.rawValue).skipped", .init(), "语音实时松手后取消旧按压/拖动指令，重新观察", frame: frame)
+                frame = try await observe(pid, id: id)
+                try guardCurrent(id)
+                continue
+            }
             try fence.consume(for:stepKey,action:a)
             phase = .executing
             let previousPolicy=policy
-            try policy.before(a,in:frame)
+            let stepTurnMeta = stepThoughtBox.metadata
+            let isConditionalWait = (a.kind == .wait) && (
+                stepTurnMeta.waitMode == "condition" ||
+                (ProgressGuard.isCompoundConditionalGoal(activeGoal) && stepTurnMeta.waitMode != "normal")
+            )
+            try policy.before(a, in: frame, isConditionalWait: isConditionalWait)
             if a.kind == .search, !practiceMode {
                 // Authorize only the explicit model operation. The current
                 // app comes from this observation, not an old menu selection.
@@ -8172,6 +9017,7 @@ extension Session {
                 if searchDispatched {
                     clearRecentScrollMemory()
                     clearPointerMarker()
+                    lastClickAnchor = nil
                     commitPendingKV(stepTag: "step-\(step)")
                     if !practiceMode && comparisonPending {
                         previousStepJPEG = previousSearchFrame.picture.jpeg
@@ -8274,35 +9120,139 @@ extension Session {
                 }
             }
             if a.kind == .wait {
+                let waitClockStart = ContinuousClock.now
+                let requestedMs = a.ms ?? (isConditionalWait ? 800 : 350)
+                var readyWakeFeedback: String? = nil
                 if practiceMode {
-                    try await Task.sleep(for:.milliseconds(max(80,a.ms ?? 300)))
+                    try await Task.sleep(for: .milliseconds(max(80, requestedMs)))
                 } else {
-                    // Adaptive early-wake polling: cap wait at 3000ms in 280ms interruptible slices and
-                    // wake immediately once page/window settles.
-                    let budgetMs = min(max(120, a.ms ?? 350), 3000)
-                    var elapsedMs = 0
-                    var sawChange = false
-                    var lastSample = frame.picture.sample
-                    while elapsedMs < budgetMs {
-                        let slice = min(280, budgetMs - elapsedMs)
-                        try await Task.sleep(for: .milliseconds(slice))
-                        elapsedMs += slice
-                        try guardCurrent(id)
-                        if elapsedMs < budgetMs, let probe = try? await observe(pid, id: id) {
-                            let diffFromInitial = Core.change(frame.picture.sample, probe.picture.sample)
-                            let diffFromLast = Core.change(lastSample, probe.picture.sample)
-                            lastSample = probe.picture.sample
-                            if probe.ax.windowTitle != frame.ax.windowTitle || diffFromInitial >= 0.035 {
-                                sawChange = true
+                    let budgetMs = min(max(120, requestedMs), 3000)
+                    let deadline = waitClockStart + .milliseconds(budgetMs)
+                    if !isConditionalWait && budgetMs <= 1200 {
+                        // Screenshot-anchored short wait + local ROI ready-wake:
+                        // Subtract VLM planning RTT elapsed since `frame.capturedTicks`, and wake
+                        // immediately (0ms) or early if global screen or target-control ROI changes.
+                        let nowTicks = DispatchTime.now().uptimeNanoseconds
+                        let elapsedSinceShotMs = nowTicks >= frame.capturedTicks
+                            ? Int(min(UInt64(Int.max), (nowTicks - frame.capturedTicks) / 1_000_000))
+                            : 0
+                        let waitAnchor: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect)? = lastPointerMarker ?? lastClickAnchor.map {
+                            (point: $0.point, pid: $0.pid, windowID: $0.windowID, bounds: $0.bounds)
+                        }
+                        let targetNormPt: CGPoint? = waitAnchor.flatMap { marker in
+                            guard marker.pid == frame.pid,
+                                  marker.windowID == frame.windowID,
+                                  marker.bounds.close(to: frame.bounds, tolerance: 2),
+                                  frame.bounds.width > 0, frame.bounds.height > 0,
+                                  marker.point.x.isFinite, marker.point.y.isFinite else {
+                                return nil
                             }
-                            if sawChange && diffFromLast < 0.025 && probe.hasStructure {
-                                stale.reset()
-                                break
+                            return CGPoint(
+                                x: min(1.0, max(0.0, (marker.point.x - frame.bounds.minX) / frame.bounds.width)),
+                                y: min(1.0, max(0.0, (marker.point.y - frame.bounds.minY) / frame.bounds.height))
+                            )
+                        }
+                        let canVisualProbe = !frame.limitedSharing && !frame.ax.secure && !frame.isIsolatedUnderlay && frame.isDesktop && pid > 0
+                        func sampleShowsReady(_ sample: [UInt8]) -> Bool {
+                            guard !sample.isEmpty, sample.count == frame.picture.sample.count else { return false }
+                            if Core.change(frame.picture.sample, sample) >= 0.03 {
+                                return true
+                            }
+                            if let center = targetNormPt,
+                               Picture.localROIChange(before: frame.picture.sample, after: sample, normalizedCenter: center) >= 0.035 {
+                                return true
+                            }
+                            return false
+                        }
+
+                        var changedDuringRTT = false
+                        if elapsedSinceShotMs < budgetMs && canVisualProbe {
+                            if let probe = await desktop.sampleLumaOnly(pid: pid) {
+                                try guardCurrent(id)
+                                changedDuringRTT = sampleShowsReady(probe.sample)
+                            }
+                        }
+                        let remainingMs = Picture.remainingShortWaitMs(
+                            requestedMs: budgetMs,
+                            elapsedSinceShotMs: elapsedSinceShotMs,
+                            changedDuringRTT: changedDuringRTT
+                        )
+                        if remainingMs == 0 {
+                            readyWakeFeedback = "已就绪唤醒（规划期画面/控件已变化，0ms）"
+                        } else {
+                            let shortDeadline = waitClockStart + .milliseconds(remainingMs)
+                            let shouldPollROI = remainingMs >= 160 && targetNormPt != nil && canVisualProbe
+                            var nextPollAt = ContinuousClock.now + .milliseconds(140)
+                            while ContinuousClock.now < shortDeadline {
+                                try guardCurrent(id)
+                                if pendingVoiceReleaseReceipt != nil { break }
+                                let rem = ContinuousClock.now.duration(to: shortDeadline)
+                                if rem <= .zero { break }
+                                try await Task.sleep(for: min(rem, .milliseconds(40)))
+                                try guardCurrent(id)
+                                if pendingVoiceReleaseReceipt != nil || ContinuousClock.now >= shortDeadline { break }
+                                if shouldPollROI,
+                                   ContinuousClock.now >= nextPollAt,
+                                   ContinuousClock.now.duration(to: shortDeadline) >= .milliseconds(30) {
+                                    nextPollAt = ContinuousClock.now + .milliseconds(140)
+                                    if let probe = await desktop.sampleLumaOnly(pid: pid) {
+                                        try guardCurrent(id)
+                                        if sampleShowsReady(probe.sample) {
+                                            let wokeElapsed = waitClockStart.duration(to: ContinuousClock.now)
+                                            let wokeMs = Int(wokeElapsed.components.seconds * 1000) + Int(wokeElapsed.components.attoseconds / 1_000_000_000_000_000)
+                                            readyWakeFeedback = "已就绪唤醒（控件/画面已变化，\(wokeMs)ms）"
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if budgetMs <= 1200 {
+                        // Single interruptible sleep bounded by real wall-clock deadline (wakes immediately
+                        // on cancellation or 0ms semantic voice mouse release); single post-observe follows.
+                        while ContinuousClock.now < deadline {
+                            try guardCurrent(id)
+                            if pendingVoiceReleaseReceipt != nil { break }
+                            let remaining = ContinuousClock.now.duration(to: deadline)
+                            if remaining <= .zero { break }
+                            try await Task.sleep(for: min(remaining, .milliseconds(40)))
+                        }
+                    } else {
+                        // Longer waits (> 1200ms): measure real wall-clock elapsed time with ContinuousClock.now
+                        // so `observe` latency never inflates wait duration into multi-second blind sleeps.
+                        var sawChange = false
+                        var lastSample = frame.picture.sample
+                        while ContinuousClock.now < deadline {
+                            try guardCurrent(id)
+                            if pendingVoiceReleaseReceipt != nil { break }
+                            let sliceTarget = min(deadline, ContinuousClock.now + .milliseconds(280))
+                            while ContinuousClock.now < sliceTarget {
+                                try guardCurrent(id)
+                                if pendingVoiceReleaseReceipt != nil { break }
+                                let rem = ContinuousClock.now.duration(to: sliceTarget)
+                                if rem <= .zero { break }
+                                try await Task.sleep(for: min(rem, .milliseconds(40)))
+                            }
+                            try guardCurrent(id)
+                            if pendingVoiceReleaseReceipt != nil || ContinuousClock.now >= deadline { break }
+                            if let probe = try? await observe(pid, id: id) {
+                                let diffFromInitial = Core.change(frame.picture.sample, probe.picture.sample)
+                                let diffFromLast = Core.change(lastSample, probe.picture.sample)
+                                lastSample = probe.picture.sample
+                                if probe.ax.windowTitle != frame.ax.windowTitle || diffFromInitial >= 0.035 {
+                                    sawChange = true
+                                }
+                                if sawChange && diffFromLast < 0.025 && probe.hasStructure {
+                                    stale.reset()
+                                    break
+                                }
                             }
                         }
                     }
                 }
-                feedback="已等待"
+                let wallElapsed = waitClockStart.duration(to: ContinuousClock.now)
+                let wallMs = Int(wallElapsed.components.seconds * 1000) + Int(wallElapsed.components.attoseconds / 1_000_000_000_000_000)
+                feedback = readyWakeFeedback ?? (isConditionalWait ? "已条件等待 \(wallMs)ms" : "已等待 \(wallMs)ms")
             } else if a.kind == .inspect {
                 detailNextStep = !practiceMode
                 feedback=hit.map{"\($0.role) \($0.label)"} ?? "未找到可访问控件"
@@ -8318,6 +9268,7 @@ extension Session {
                 phase = .opening
                 pid=try await catalog.activate(destination)
                 clearRecentScrollMemory()
+                lastClickAnchor = nil
                 desktop.invalidateShareableCache()
                 try guardCurrent(id)
                 currentTarget=destination
@@ -8358,7 +9309,7 @@ extension Session {
                     }
                 }
                 do {
-                    if let point, a.kind != .move {
+                    if let point, a.kind != .move, !heldInput.hasHeldMouseButton {
                         let arrived = try await previewed
                         try guardCurrent(id)
                         if !arrived || !prefs.privatePointer || previewPoint != point {
@@ -8366,9 +9317,84 @@ extension Session {
                         }
                     }
                     try guardCurrent(id)
+                    if [.mouseDown, .drag, .stroke, .move].contains(a.kind),
+                       voiceReleaseEpoch != turnVoiceReleaseEpoch || pendingVoiceReleaseReceipt != nil {
+                        clearPointerMarker()
+                        textInputLicense = nil
+                        policy = previousPolicy
+                        fence.finish(for: stepKey)
+                        pendingStepActions.removeAll()
+                        activeBatch?.invalidate()
+                        activeBatch = nil
+                        measure("input.\(a.kind.rawValue).skipped", dispatchStart, "派发前收到语音实时松手，取消旧按压/拖动并重新观察", frame: frame)
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        continue
+                    }
                     if liveTap != nil, let proposal,
                        (!webrtc.canContinue(proposal.request) || !proposal.permits(a, in: frame)) {
                         throw TargetMoved.beforeDispatch
+                    }
+                    // Pre-Click AX-Disabled Settle: strictly gated on same-window, same-spot (<=24pt)
+                    // repeat click within <2.5s on a non-destructive target. Zero AX IPC on first click
+                    // or different targets (0.0ms overhead).
+                    if !practiceMode, a.kind == .click, let pt = point {
+                        let isWindowChrome = item?.windowControl == true || hit?.windowControl == true
+                        let isNonDestructive = local.effectiveRisk != .high &&
+                            !sending &&
+                            !isItemDelete &&
+                            !review &&
+                            !isWindowChrome &&
+                            !frame.ax.secure &&
+                            !IsSecureEventInputEnabled()
+                        if isNonDestructive,
+                           let prev = lastClickAnchor,
+                           Self.sameSpotRepeatClickWithinWindow(
+                               point: pt,
+                               pid: frame.pid,
+                               windowID: frame.windowID,
+                               bounds: frame.bounds,
+                               previousPoint: prev.point,
+                               previousPID: prev.pid,
+                               previousWindowID: prev.windowID,
+                               previousBounds: prev.bounds,
+                               elapsed: prev.at.duration(to: ContinuousClock.now)
+                           ) {
+                            let settleStart = Timeline.Anchor()
+                            let settleOutcome = try await Self.settleWhileDisabledControl(
+                                isDisabled: { self.desktop.inspector.isDisabledControl(pid: frame.pid, at: pt) },
+                                isInterrupted: {
+                                    self.pendingVoiceReleaseReceipt != nil ||
+                                        self.voiceReleaseEpoch != turnVoiceReleaseEpoch ||
+                                        (LiveDispatchGate.current != nil && (!LiveDispatchGate.mayCommit || LiveDispatchGate.current?.generation != gateGeneration))
+                                },
+                                checkCurrent: { try self.guardCurrent(id) }
+                            )
+                            switch settleOutcome {
+                            case .notDisabled:
+                                break
+                            case .reenabled(let waitedMs):
+                                measure("input.click.settle", settleStart, "同位置置灰控件已恢复可点（等待 \(waitedMs)ms）", frame: frame, target: pt)
+                            case .timedOut(let waitedMs):
+                                measure("input.click.settle_timeout", settleStart, "同位置置灰控件等待上限已到（\(waitedMs)ms），继续尝试派发", frame: frame, target: pt)
+                            case .interrupted:
+                                if LiveDispatchGate.current != nil && (!LiveDispatchGate.mayCommit || LiveDispatchGate.current?.generation != gateGeneration) {
+                                    throw TargetMoved.beforeDispatch
+                                }
+                                clearPointerMarker()
+                                lastClickAnchor = nil
+                                textInputLicense = nil
+                                policy = previousPolicy
+                                fence.finish(for: stepKey)
+                                pendingStepActions.removeAll()
+                                activeBatch?.invalidate()
+                                activeBatch = nil
+                                measure("input.click.skipped", settleStart, "点击前短暂等待期间收到语音打断，已取消本次点击", frame: frame, target: pt)
+                                frame = try await observe(pid, id: id)
+                                try guardCurrent(id)
+                                continue
+                            }
+                        }
                     }
                     dispatchStart = .init()
                     let observed=frame,started=dispatchStart
@@ -8401,6 +9427,11 @@ extension Session {
                     if a.effect {
                         desktop.markActionCompleted()
                         if !practiceMode {
+                            if [.click, .clickElement].contains(a.kind), let pt = point {
+                                lastClickAnchor = (point: pt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds, at: ContinuousClock.now)
+                            } else if a.kind != .wait {
+                                lastClickAnchor = nil
+                            }
                             if a.kind == .scroll {
                                 if let scrollReq = inferScrollRequest(from: a, in: frame) {
                                     rememberRecentScroll(scrollReq, in: frame)
@@ -8412,7 +9443,9 @@ extension Session {
                             }
                         }
                     }
-                    if [.drag, .stroke, .mouseUp, .release].contains(a.kind) && softFreeze.handleGestureReleased(busy: busy) {
+                    let gestureReleased = a.kind == .mouseUp || a.kind == .release || a.kind == .stroke ||
+                        (a.kind == .drag && !heldInput.hasHeldMouseButton)
+                    if gestureReleased && softFreeze.handleGestureReleased(busy: busy) {
                         activeBatch?.invalidate()
                         activeBatch = nil
                         if prefs.usesWebRTCVoiceSession {
@@ -8557,6 +9590,8 @@ extension Session {
                 partialDraftIntervened = false
             } else if a.kind == .key && (a.keys?.contains("RETURN") == true) {
                 unverifiedTypedCommand = false
+            } else if a.kind == .key && a.mutatesTerminalLine && Self.isTerminalBundle(frame.bundle) {
+                unverifiedTypedCommand = true
             }
             if let text=a.text {latestInput=text}
             if sending && !effectiveDraftForLedger.trimmed.isEmpty {
@@ -8572,6 +9607,13 @@ extension Session {
             }
             if sending {
                 r2DraftState = nil
+            } else if !practiceMode,
+                      a.kind == .key && (a.isPrintableCharacterKey || a.isPasteShortcut),
+                      var draft = r2DraftState,
+                      draft.pid == frame.pid && draft.windowID == frame.windowID {
+                draft.echoVerified = false
+                draft.observedPostDraftStep = nil
+                r2DraftState = draft
             }
             let previous=frame
             let verifyStart=Timeline.Anchor()
@@ -8632,6 +9674,7 @@ extension Session {
                 currentApp = frame.name
             }
             if !practiceMode, (frame.pid != previous.pid || frame.windowID != previous.windowID) {
+                lastClickAnchor = nil
                 consecutiveR2ZeroEvidenceClicks = 0
                 lastClickedOpaqueROI = nil
                 r2DraftState = nil
@@ -8823,9 +9866,26 @@ extension Session {
             let effectiveFeedback = (opaqueVisualVerified && !postFeedback.changed)
                 ? postFeedback.upgradedToFocusReady()
                 : postFeedback
-            burstStepsSinceReflect += 1
+            if !isConditionalWait {
+                burstStepsSinceReflect += 1
+            }
             var changed: Bool = false
             var hitStagnationError: Error? = nil
+            let axTargetDisabled: Bool = {
+                guard !practiceMode,
+                      !effectiveFeedback.changed,
+                      [.click, .clickElement].contains(a.kind),
+                      let pt = point else {
+                    return false
+                }
+                let isWindowChrome = item?.windowControl == true || hit?.windowControl == true
+                let isHighRiskOrProtected = local.effectiveRisk == .high ||
+                    sending ||
+                    isItemDelete ||
+                    isWindowChrome
+                guard !isHighRiskOrProtected else { return false }
+                return desktop.inspector.isDisabledControl(pid: previous.pid, at: pt)
+            }()
             do {
                 changed = try policy.accept(
                     effectiveFeedback,
@@ -8835,13 +9895,48 @@ extension Session {
                     targetRole: role,
                     targetLabel: reviewLabel,
                     hitFrame: item?.frame ?? hit?.frame,
-                    isWindowControlHit: item?.windowControl == true || hit?.windowControl == true
+                    isWindowControlHit: item?.windowControl == true || hit?.windowControl == true,
+                    isConditionalWait: isConditionalWait,
+                    axTargetDisabled: axTargetDisabled
                 )
             } catch {
                 hitStagnationError = error
             }
-            let cycleLen = cycleDetector.record(a, progressed: changed, windowKey: FastBurstCycleDetector.windowKey(of: frame),
-                                                axDigest: FastBurstCycleDetector.axDigest(of: frame.ax))
+            if hitStagnationError == nil && policy.lastClickWasCooldownTransient {
+                history.append("该控件可能处于短暂禁用/冷却过渡期，建议短等恢复后再点击。")
+                measure("guard.cooldown_transient", verifyStart, "点击命中短暂禁用/冷却过渡态控件，豁免本次无效计数", frame: frame, target: point)
+            }
+            if hitStagnationError == nil, [.click, .clickElement].contains(a.kind),
+               let toggleWarning = policy.toggleRepeatWarningIfNeeded(
+                   for: a,
+                   in: previous,
+                   goal: activeGoal,
+                   targetLabel: effectiveLabel.isEmpty ? reviewLabel : effectiveLabel
+               ) {
+                history.append(toggleWarning)
+                measure("guard.toggle_repeat_warning", verifyStart, "同坐标第 2 次点击开关状态核对提醒", frame: frame, target: point)
+            }
+            if hitStagnationError == nil && isConditionalWait &&
+               policy.conditionalWaitPolls <= policy.conditionalWaitBudget.maxPolls {
+                // Do not charge healthy conditional wait polls against global stepBudget;
+                // reserve >= 4 steps for post-trigger click + verify.
+                conditionalWaitBudgetCredits = min(30, conditionalWaitBudgetCredits + 1)
+                let remainingSteps = stepBudget - step
+                if remainingSteps < 4 && fixedStepCap == nil {
+                    conditionalWaitBudgetCredits = min(30, conditionalWaitBudgetCredits + (4 - remainingSteps))
+                }
+            }
+            lastStepWasConditionalWait = isConditionalWait && hitStagnationError == nil
+            let cycleVisualSample: [UInt8]? = (frame.limitedSharing || frame.ax.secure) ? nil : frame.picture.sample
+            let cycleIsHighRisk = (local.effectiveRisk == .high || sending || isItemDelete)
+            let cycleLen = isConditionalWait ? 0 : cycleDetector.record(
+                a,
+                progressed: changed,
+                windowKey: FastBurstCycleDetector.windowKey(of: frame),
+                axDigest: FastBurstCycleDetector.axDigest(of: frame.ax),
+                visualSample: cycleVisualSample,
+                isHighRisk: cycleIsHighRisk
+            )
             if changed {
                 verifiedProgressInBurst = true
             }
@@ -8855,7 +9950,9 @@ extension Session {
             }
             let pointerTargetForMarker: CGPoint? = [.drag, .stroke].contains(a.kind)
                 ? (a.endPoint?.global(in: previous.bounds) ?? point)
-                : ([.click, .clickElement, .confirm, .mouseDown].contains(a.kind) ? point : nil)
+                : (a.kind == .move && heldInput.hasHeldMouseButton
+                    ? (heldInput.primaryHeldLocation ?? cursorPosition ?? point)
+                    : ([.click, .clickElement, .confirm, .mouseDown].contains(a.kind) ? point : nil))
             if majorBoundary {
                 clearPointerMarker()
                 if a.kind == .scroll && (previous.pid != frame.pid || previous.windowID != frame.windowID || effectiveFeedback.evidence == .window) {
@@ -8908,7 +10005,7 @@ extension Session {
                 activeBatch?.invalidate()
                 activeBatch = nil
             }
-            if !reflectedThisStep && !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && hitStagnationError == nil &&
+            if !reflectedThisStep && !policy.lastClickWasCooldownTransient && !isConditionalWait && !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && hitStagnationError == nil &&
                step - lastMidTaskReflectStep >= 3 && midTaskCooldownReady() &&
                PostBurstPolicy.shouldReflectMidTask(cycleLength: cycleLen, ineffective: policy.ineffective, burstSteps: burstStepsSinceReflect, lastShellExitCode: nil) {
                 defer {
@@ -8964,7 +10061,7 @@ extension Session {
                 return "[EXECUTED · 未检测到变化（可能是点偏，也可能是目标已处于预期状态）]"
             }()
             history.append("第\(step)步 \(statusTag)：\(previous.name) / \(stepEvidence)\(thoughtNote) · \(feedback)，\(outcome)。\(sending ? "已派发可能的发送操作，切勿重试。" : "")")
-            if let hint = effectiveFeedback.plannerHint {
+            if !isConditionalWait, let hint = effectiveFeedback.plannerHint {
                 history.append(hint)
             }
             if liveTap != nil, let proposal {
@@ -9049,7 +10146,7 @@ extension Session {
                     measure("nav.back.closetab", verifyStart, "新标签页无法后退，已自动关闭该标签回归原页面", frame: frame, route: "idempotent.closeTab")
                 }
             }
-            if a.kind == .wait && !changed {
+            if a.kind == .wait && !changed && !isConditionalWait {
                 history.append("已等待过且画面已加载静止，禁止再次返回 wait；请直接在当前画面点击可见目标，若画面确实无匹配项或被拦截请立即返回 ask。")
             }
             if a.kind == .scroll && !changed {

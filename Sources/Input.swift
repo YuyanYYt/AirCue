@@ -340,6 +340,17 @@ final class HeldInputState: @unchecked Sendable {
         lock.withLock { heldButtons.last?.button }
     }
 
+    var primaryHeldLocation: CGPoint? {
+        lock.withLock { heldButtons.last?.location }
+    }
+
+    var primaryHeldPress: (button: CGMouseButton, location: CGPoint, owner: UUID?)? {
+        lock.withLock {
+            guard let last = heldButtons.last else { return nil }
+            return (last.button, last.location, presses[last.button.rawValue])
+        }
+    }
+
     var hasHeldInput: Bool {
         lock.withLock { !heldKeys.isEmpty || !heldModifiers.isEmpty || !heldButtons.isEmpty }
     }
@@ -354,6 +365,14 @@ final class HeldInputState: @unchecked Sendable {
             presses[button.rawValue] = identity
             return identity
         }
+    }
+
+    func ownsPress(_ button: CGMouseButton, owner: UUID) -> Bool {
+        lock.withLock { presses[button.rawValue] == owner }
+    }
+
+    func isKeyHeld(_ code: CGKeyCode) -> Bool {
+        lock.withLock { heldKeys.contains(code) }
     }
 
     /// Interruption may have released this press and started another one.
@@ -424,21 +443,102 @@ final class HeldInputState: @unchecked Sendable {
         }
     }
 
-    func releaseAllHeld(using virtualInput: VirtualInput, origin: CGEventSource?) {
-        let state = snapshotAndClear()
-        for entry in state.buttons.reversed() {
-            let (upType, payloadKind, btnNum): (CGEventType, HIDEventPayload.Kind, UInt8) = {
-                switch entry.button {
-                case .right: return (.rightMouseUp, .rightMouseUp, 1)
-                case .center: return (.otherMouseUp, .otherMouseUp, 2)
-                default: return (.leftMouseUp, .leftMouseUp, 0)
-                }
-            }()
-            let ev = CGEvent(mouseEventSource: origin, mouseType: upType, mouseCursorPosition: entry.location, mouseButton: entry.button)
+    private static func mouseUpDescriptor(
+        for button: CGMouseButton
+    ) -> (upType: CGEventType, payloadKind: HIDEventPayload.Kind, btnNum: UInt8) {
+        switch button {
+        case .right: return (.rightMouseUp, .rightMouseUp, 1)
+        case .center: return (.otherMouseUp, .otherMouseUp, 2)
+        default: return (.leftMouseUp, .leftMouseUp, 0)
+        }
+    }
+
+    /// Atomically pops ONLY held mouse buttons and press owners (leaving held keys
+    /// and modifier flags untouched) and posts matching mouse-up events outside the lock.
+    @discardableResult
+    func releaseHeldMouseButtons(
+        using virtualInput: VirtualInput,
+        origin: CGEventSource?
+    ) -> [(button: CGMouseButton, location: CGPoint)] {
+        let buttons: [(button: CGMouseButton, location: CGPoint)] = lock.withLock {
+            let b = heldButtons
+            heldButtons.removeAll()
+            presses.removeAll()
+            return b
+        }
+        for entry in buttons.reversed() {
+            let desc = Self.mouseUpDescriptor(for: entry.button)
+            let ev = CGEvent(
+                mouseEventSource: origin,
+                mouseType: desc.upType,
+                mouseCursorPosition: entry.location,
+                mouseButton: entry.button
+            )
             ev?.flags = []
             _ = try? virtualInput.post(
                 ev,
-                payload: HIDEventPayload(kind: payloadKind, location: entry.location, buttonNumber: btnNum, clickState: 1)
+                payload: HIDEventPayload(
+                    kind: desc.payloadKind,
+                    location: entry.location,
+                    buttonNumber: desc.btnNum,
+                    clickState: 1
+                )
+            )
+        }
+        return buttons
+    }
+
+    /// Owner-fenced release of a single held mouse button (used by interrupt/error defers
+    /// so an older gesture never releases a newer gesture's press).
+    @discardableResult
+    func releaseHeldButton(
+        _ button: CGMouseButton,
+        owner: UUID?,
+        fallbackLocation: CGPoint,
+        using virtualInput: VirtualInput,
+        origin: CGEventSource?
+    ) -> Bool {
+        let location: CGPoint? = lock.withLock {
+            if let owner {
+                guard presses[button.rawValue] == owner else { return nil }
+            } else {
+                guard heldButtons.contains(where: { $0.button == button }) else { return nil }
+            }
+            let loc = heldButtons.last(where: { $0.button == button })?.location ?? fallbackLocation
+            presses[button.rawValue] = nil
+            heldButtons.removeAll { $0.button == button }
+            return loc
+        }
+        guard let location else { return false }
+        let desc = Self.mouseUpDescriptor(for: button)
+        let ev = CGEvent(
+            mouseEventSource: origin,
+            mouseType: desc.upType,
+            mouseCursorPosition: location,
+            mouseButton: button
+        )
+        ev?.flags = []
+        _ = try? virtualInput.post(
+            ev,
+            payload: HIDEventPayload(
+                kind: desc.payloadKind,
+                location: location,
+                buttonNumber: desc.btnNum,
+                clickState: 1
+            )
+        )
+        return true
+    }
+
+    func releaseAllHeld(using virtualInput: VirtualInput, origin: CGEventSource?) {
+        let state = snapshotAndClear()
+        for entry in state.buttons.reversed() {
+            let desc = Self.mouseUpDescriptor(for: entry.button)
+            let ev = CGEvent(mouseEventSource: origin, mouseType: desc.upType, mouseCursorPosition: entry.location, mouseButton: entry.button)
+            ev?.flags = []
+            _ = try? virtualInput.post(
+                ev,
+                payload: HIDEventPayload(kind: desc.payloadKind, location: entry.location, buttonNumber: desc.btnNum, clickState: 1)
             )
         }
         for code in state.keys.reversed() {
@@ -573,6 +673,21 @@ struct InputExecutor {
 
     func releaseAllHeld() {
         heldState.releaseAllHeld(using: virtualInput, origin: origin)
+    }
+
+    @discardableResult
+    func releaseHeldMouseButtons() -> [(button: CGMouseButton, location: CGPoint)] {
+        heldState.releaseHeldMouseButtons(using: virtualInput, origin: origin)
+    }
+
+    private func releaseOwnedButton(_ button: CGMouseButton, owner: UUID?, fallbackLocation: CGPoint) {
+        _ = heldState.releaseHeldButton(
+            button,
+            owner: owner,
+            fallbackLocation: fallbackLocation,
+            using: virtualInput,
+            origin: origin
+        )
     }
 
     private var shouldSyncHardwareCursor: Bool {
@@ -725,22 +840,42 @@ struct InputExecutor {
         return (down, up)
     }
 
-    /// Build the entire chord before posting anything. A construction error
-    /// or cancellation must never leave a modifier pressed in another app.
-    func shortcutEvents(_ keys: [String]) throws -> [CGEvent] {
+    private static func mouseTypes(for button: CGMouseButton) -> (
+        down: CGEventType, up: CGEventType, drag: CGEventType,
+        hidDown: HIDEventPayload.Kind, hidUp: HIDEventPayload.Kind, hidDrag: HIDEventPayload.Kind,
+        button: CGMouseButton, number: UInt8
+    ) {
+        switch button {
+        case .right:
+            return (.rightMouseDown, .rightMouseUp, .rightMouseDragged,
+                    .rightMouseDown, .rightMouseUp, .rightMouseDragged, .right, 1)
+        case .center:
+            return (.otherMouseDown, .otherMouseUp, .otherMouseDragged,
+                    .otherMouseDown, .otherMouseUp, .otherMouseDragged, .center, 2)
+        default:
+            return (.leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                    .leftMouseDown, .leftMouseUp, .leftMouseDragged, .left, 0)
+        }
+    }
+
+    private static func buttonName(for button: CGMouseButton) -> String {
+        switch button {
+        case .right: return "right"
+        case .center: return "middle"
+        default: return "left"
+        }
+    }
+
+    private func parseShortcut(_ keys: [String]) throws -> (
+        modifiers: [(code: CGKeyCode, flag: CGEventFlags)],
+        primaryCode: CGKeyCode,
+        finalFlags: CGEventFlags
+    ) {
         guard let rawLast = keys.last?.uppercased(), let code = codes[rawLast] else {
             throw DiveError("不支持这个组合键。")
         }
-        var modifiers = [(CGKeyCode, CGEventFlags)]()
+        var modifiers = [(code: CGKeyCode, flag: CGEventFlags)]()
         var flags = CGEventFlags()
-        var sequence = [CGEvent]()
-        func change(_ code: CGKeyCode, down: Bool) throws {
-            guard let event = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: down)
-            else { throw DiveError("无法创建修饰键事件。") }
-            event.type = .flagsChanged
-            event.flags = flags
-            sequence.append(event)
-        }
         for rawName in keys.dropLast() {
             let name = rawName.uppercased()
             let vk: Int, mask: CGEventFlags
@@ -754,15 +889,154 @@ struct InputExecutor {
             guard !flags.contains(mask) else { throw DiveError("组合键包含重复的修饰键。") }
             modifiers.append((CGKeyCode(vk), mask))
             flags.insert(mask)
-            try change(CGKeyCode(vk), down: true)
         }
-        let pair = try keyPair(code, flags: flags)
+        return (modifiers, code, flags)
+    }
+
+    /// Build the entire chord before posting anything. A construction error
+    /// or cancellation must never leave a modifier pressed in another app.
+    func shortcutEvents(_ keys: [String]) throws -> [CGEvent] {
+        let parsed = try parseShortcut(keys)
+        var flags = CGEventFlags()
+        var sequence = [CGEvent]()
+        func change(_ code: CGKeyCode, down: Bool) throws {
+            guard let event = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: down)
+            else { throw DiveError("无法创建修饰键事件。") }
+            event.type = .flagsChanged
+            event.flags = flags
+            sequence.append(event)
+        }
+        for (modifier, mask) in parsed.modifiers {
+            flags.insert(mask)
+            try change(modifier, down: true)
+        }
+        let pair = try keyPair(parsed.primaryCode, flags: parsed.finalFlags)
         sequence += [pair.0, pair.1]
-        for (modifier, mask) in modifiers.reversed() {
+        for (modifier, mask) in parsed.modifiers.reversed() {
             flags.remove(mask)
             try change(modifier, down: false)
         }
         return sequence
+    }
+
+    /// Interruptible key tap / hold helper (`holdMs`: `nil` for instant tap, or clamped `25...2500` ms).
+    /// When `holdMs` is non-nil, records held state, sleeps in 12ms interruptible slices checking
+    /// cancellation, `LiveDispatchGate.checkDrag`, and target liveness, and ALWAYS unwinds `keyUp`
+    /// and modifier flags in `defer` so no key can ever remain stuck.
+    func performKeyHold(
+        keys: [String],
+        holdMs: Int?,
+        frame: Observation? = nil,
+        pid: pid_t? = nil,
+        since inputGeneration: UInt64? = nil
+    ) async throws {
+        guard let rawHoldMs = holdMs else {
+            let events = try shortcutEvents(keys)
+            if let frame {
+                try ready(frame)
+                // Deliberately synchronous. Once started we always release the
+                // primary key and unwind every modifier in reverse order.
+                try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+            } else {
+                try Task.checkCancellation()
+                guard !IsSecureEventInputEnabled() else {
+                    throw DiveError("安全输入已开启，无法继续。")
+                }
+            }
+            for event in events { try post(event) }
+            try await pacing.waitQuietPeriod(.keyboard)
+            return
+        }
+
+        let clampedHoldMs = max(25, min(2500, rawHoldMs))
+        let parsed = try parseShortcut(keys)
+
+        // Pre-build all events before posting anything so construction errors never stick keys.
+        var modifierDownEvents = [(code: CGKeyCode, flag: CGEventFlags, event: CGEvent)]()
+        var runningFlags = CGEventFlags()
+        for mod in parsed.modifiers {
+            runningFlags.insert(mod.flag)
+            guard let ev = CGEvent(keyboardEventSource: origin, virtualKey: mod.code, keyDown: true) else {
+                throw DiveError("无法创建修饰键事件。")
+            }
+            ev.type = .flagsChanged
+            ev.flags = runningFlags
+            modifierDownEvents.append((mod.code, mod.flag, ev))
+        }
+        let pair = try keyPair(parsed.primaryCode, flags: parsed.finalFlags)
+
+        if let frame {
+            try ready(frame)
+            try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+        } else {
+            try Task.checkCancellation()
+            guard !IsSecureEventInputEnabled() else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+        }
+
+        let targetPid = frame?.pid ?? pid ?? 0
+        let dragGeneration = LiveDispatchGate.current?.generation
+        var postedModifiers = [(code: CGKeyCode, flag: CGEventFlags)]()
+        var postedPrimary = false
+
+        func unwindPostedKeys() {
+            if postedPrimary {
+                postedPrimary = false
+                if heldState.isKeyHeld(parsed.primaryCode) {
+                    _ = try? post(pair.1)
+                    heldState.recordKeyUp(parsed.primaryCode)
+                }
+            }
+            if !postedModifiers.isEmpty {
+                let toUnwind = postedModifiers
+                postedModifiers.removeAll()
+                var remaining = CGEventFlags()
+                for m in toUnwind { remaining.insert(m.flag) }
+                for m in toUnwind.reversed() {
+                    remaining.remove(m.flag)
+                    if let ev = CGEvent(keyboardEventSource: origin, virtualKey: m.code, keyDown: false) {
+                        ev.type = .flagsChanged
+                        ev.flags = remaining
+                        _ = try? post(ev)
+                    }
+                    heldState.recordModifierUp(m.code)
+                }
+            }
+        }
+
+        defer { unwindPostedKeys() }
+
+        for mod in modifierDownEvents {
+            try post(mod.event)
+            heldState.recordModifierDown(mod.code, flag: mod.flag)
+            postedModifiers.append((mod.code, mod.flag))
+        }
+        try post(pair.0)
+        heldState.recordKeyDown(parsed.primaryCode)
+        postedPrimary = true
+
+        let until = ContinuousClock.now + .milliseconds(clampedHoldMs)
+        var externallyReleased = false
+        while ContinuousClock.now < until {
+            if !heldState.isKeyHeld(parsed.primaryCode) {
+                externallyReleased = true
+                break
+            }
+            try Task.checkCancellation()
+            try LiveDispatchGate.checkDrag(since: dragGeneration)
+            try ensureDragTargetAlive(pid: targetPid)
+            let remaining = ContinuousClock.now.duration(to: until)
+            if remaining <= .zero { break }
+            try await Task.sleep(for: min(remaining, .milliseconds(12)))
+        }
+        if !externallyReleased {
+            try Task.checkCancellation()
+            try LiveDispatchGate.checkDrag(since: dragGeneration)
+            try ensureDragTargetAlive(pid: targetPid)
+        }
+        unwindPostedKeys()
+        try await pacing.waitQuietPeriod(.keyboard)
     }
 
     /// Only invoked for a local, user-addressed menu operation. The general
@@ -957,17 +1231,179 @@ struct InputExecutor {
         }
     }
 
-    private func holdDrag(milliseconds: Int, since dragGeneration: UInt64?) async throws {
-        guard milliseconds > 0 else { return }
+    @discardableResult
+    private func holdDrag(
+        milliseconds: Int,
+        since dragGeneration: UInt64?,
+        ownedPress: (button: CGMouseButton, owner: UUID)? = nil
+    ) async throws -> Bool {
+        guard milliseconds > 0 else {
+            if let ownedPress {
+                return heldState.ownsPress(ownedPress.button, owner: ownedPress.owner)
+            }
+            return true
+        }
         let until = ContinuousClock.now + .milliseconds(milliseconds)
         repeat {
+            if let ownedPress, !heldState.ownsPress(ownedPress.button, owner: ownedPress.owner) {
+                return false
+            }
             try LiveDispatchGate.checkDrag(since: dragGeneration)
             let remaining = ContinuousClock.now.duration(to: until)
             if remaining <= .zero { break }
             try await Task.sleep(for: min(remaining, .milliseconds(12)))
         } while ContinuousClock.now < until
+        if let ownedPress, !heldState.ownsPress(ownedPress.button, owner: ownedPress.owner) {
+            return false
+        }
         try LiveDispatchGate.checkDrag(since: dragGeneration)
+        return true
     }
+
+    // MARK: - Low-Latency Direct Pointer Primitives (Session & VisualFollowController)
+
+    func currentPrimaryHeldButton() -> CGMouseButton? {
+        heldState.primaryHeldButton
+    }
+
+    func currentPrimaryHeldOwner() -> UUID? {
+        heldState.primaryHeldPress?.owner
+    }
+
+    /// Adopts an existing held mouse press for `button` without emitting a duplicate mouseDown,
+    /// enforcing sub-millisecond non-blocking guards and updating pointer position via drag.
+    /// Returns `nil` when `button` is not currently held with a live press owner.
+    func adoptHeldMouseDown(
+        at point: CGPoint,
+        button: CGMouseButton = .left,
+        frame: Observation? = nil
+    ) throws -> UUID? {
+        guard let existing = heldState.primaryHeldPress,
+              existing.button == button,
+              let owner = existing.owner else {
+            return nil
+        }
+        guard !IsSecureEventInputEnabled() else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        if let frame {
+            guard !frame.limitedSharing else {
+                throw DiveError("此窗口没有可共享画面，未继续拖动。")
+            }
+            guard !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            try ensureDragTargetAlive(pid: frame.pid)
+        }
+        guard heldState.ownsPress(button, owner: owner) else {
+            return nil
+        }
+        try postHeldPointerUpdate(to: point, button: button, frame: frame)
+        return owner
+    }
+
+    /// Fast single-step pointer update (`.leftMouseDragged`/matching drag when `button != nil`,
+    /// or `.mouseMoved` when `button == nil`) with zero 180ms hover sleep and zero AX IPC in the 20Hz loop.
+    func postHeldPointerUpdate(
+        to target: CGPoint,
+        button: CGMouseButton?,
+        frame: Observation? = nil
+    ) throws {
+        guard !IsSecureEventInputEnabled() else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        let clamped: CGPoint
+        if let frame {
+            guard !frame.limitedSharing else {
+                throw DiveError("此窗口没有可共享画面，未派发指针更新。")
+            }
+            guard !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            try ensureDragTargetAlive(pid: frame.pid)
+            clamped = DisplayGeometry.clampQuartzPoint(target, to: frame.bounds)
+        } else {
+            clamped = target
+        }
+
+        if let button {
+            let spec = Self.mouseTypes(for: button)
+            let (ev, payload) = mouseEvent(spec.drag, clamped, button: spec.button, buttonNumber: spec.number, count: 1)
+            try post(ev, payload: payload)
+            heldState.updateMouseLocation(clamped)
+        } else {
+            let (ev, payload) = mouseEvent(.mouseMoved, clamped)
+            try post(ev, payload: payload)
+        }
+    }
+
+    @discardableResult
+    func dispatchMouseDown(
+        at point: CGPoint,
+        button: CGMouseButton = .left,
+        frame: Observation? = nil
+    ) throws -> UUID {
+        guard !IsSecureEventInputEnabled() else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        guard !held else {
+            throw DiveError("按键或鼠标仍被按住，未派发操作。")
+        }
+        let clamped: CGPoint
+        if let frame {
+            guard !frame.limitedSharing else {
+                throw DiveError("此窗口没有可共享画面，未派发鼠标按下。")
+            }
+            guard !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            try ensureDragTargetAlive(pid: frame.pid)
+            clamped = DisplayGeometry.clampQuartzPoint(point, to: frame.bounds)
+        } else {
+            clamped = point
+        }
+        let spec = Self.mouseTypes(for: button)
+        let (moveEv, movePayload) = mouseEvent(.mouseMoved, clamped)
+        try post(moveEv, payload: movePayload)
+        let (downEv, downPayload) = mouseEvent(spec.down, clamped, button: spec.button, buttonNumber: spec.number, count: 1)
+        try post(downEv, payload: downPayload)
+        return heldState.recordMouseDown(spec.button, at: clamped)
+    }
+
+    @discardableResult
+    func dispatchMouseUp(
+        at point: CGPoint? = nil,
+        button: CGMouseButton? = nil,
+        owner: UUID? = nil,
+        frame: Observation? = nil
+    ) throws -> Bool {
+        let resolvedButton = button ?? heldState.primaryHeldButton ?? .left
+        let rawTarget = point ?? heldState.primaryHeldLocation ?? CGEvent(source: nil)?.location ?? frame?.bounds.center ?? .zero
+        let clamped = frame.map { DisplayGeometry.clampQuartzPoint(rawTarget, to: $0.bounds) } ?? rawTarget
+        if let owner {
+            guard heldState.takePress(resolvedButton, owner: owner) else { return false }
+        } else {
+            heldState.recordMouseUp(resolvedButton)
+        }
+        let spec = Self.mouseTypes(for: resolvedButton)
+        let (upEv, upPayload) = mouseEvent(spec.up, clamped, button: spec.button, buttonNumber: spec.number, count: 1)
+        try post(upEv, payload: upPayload)
+        return true
+    }
+
+    func dispatchMove(to target: CGPoint, frame: Observation? = nil) throws {
+        try postHeldPointerUpdate(to: target, button: nil, frame: frame)
+    }
+
+    func dispatchDrag(to target: CGPoint, button: CGMouseButton = .left, frame: Observation? = nil) throws {
+        try postHeldPointerUpdate(to: target, button: button, frame: frame)
+    }
+
+    func postHeldMove(to target: CGPoint, button: CGMouseButton? = nil, frame: Observation? = nil) throws {
+        try postHeldPointerUpdate(to: target, button: button ?? heldState.primaryHeldButton, frame: frame)
+    }
+
+    private struct ExternalMouseReleaseAbort: Error {}
 
     func moveSystem(_ p: CGPoint, frame: Observation) throws {
         guard !isolated else { return }
@@ -1001,6 +1437,7 @@ struct InputExecutor {
         return DisplayGeometry.clampQuartzPoint(pt, to: bounds)
     }
 
+    @discardableResult
     private func performMove(
         from currentCursor: CGPoint? = nil,
         to target: CGPoint,
@@ -1009,7 +1446,7 @@ struct InputExecutor {
         frame: Observation?,
         moveIndicator: (@MainActor @Sendable (CGPoint) -> Void)?,
         onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)? = nil
-    ) async throws {
+    ) async throws -> Bool {
         let start = currentCursor ?? CGEvent(source: nil)?.location ?? bounds.center
         let normDist = hypot(
             (target.x - start.x) / max(1, bounds.width),
@@ -1022,8 +1459,17 @@ struct InputExecutor {
             durationMs = CursorRoute(start: start, end: target).milliseconds
         }
 
-        let activeButton = heldState.primaryHeldButton
+        let heldPress = heldState.primaryHeldPress
+        let activeButton = heldPress?.button
+        let activeOwner = heldPress?.owner
         let generation = LiveDispatchGate.current?.generation
+        func stillOwnsHeldButton() -> Bool {
+            guard let activeButton else { return true }
+            if let activeOwner {
+                return heldState.ownsPress(activeButton, owner: activeOwner)
+            }
+            return heldState.primaryHeldButton == activeButton
+        }
         func checkMotion() throws {
             if activeButton != nil { try LiveDispatchGate.checkDrag(since: generation) }
             else { try LiveDispatchGate.checkCommit() }
@@ -1038,30 +1484,68 @@ struct InputExecutor {
         default: (moveType, moveBtn, moveBtnNum) = (.mouseMoved, .left, 0)
         }
 
+        var lastPoint = start
+        var keepHeldOnExit = (activeButton == nil)
+        defer {
+            if !keepHeldOnExit, let activeButton {
+                releaseOwnedButton(activeButton, owner: activeOwner, fallbackLocation: lastPoint)
+            }
+        }
+
         if durationMs > 0 {
             if let onGlide {
-                try await onGlide(start, target, durationMs) { p in
-                    let clamped = DisplayGeometry.clampQuartzPoint(p, to: bounds)
-                    if activeButton == nil, let frame {
-                        try DesktopCapture.ensure(frame, point: clamped)
-                    } else if let frame {
-                        try ensureDragTargetAlive(pid: frame.pid)
+                do {
+                    try await onGlide(start, target, durationMs) { p in
+                        if activeButton != nil, !stillOwnsHeldButton() {
+                            throw ExternalMouseReleaseAbort()
+                        }
+                        let clamped = DisplayGeometry.clampQuartzPoint(p, to: bounds)
+                        if activeButton == nil, let frame {
+                            try DesktopCapture.ensure(frame, point: clamped)
+                        } else if let frame {
+                            try ensureDragTargetAlive(pid: frame.pid)
+                        }
+                        if !isolated || activeButton != nil {
+                            try checkMotion()
+                            if activeButton != nil, !stillOwnsHeldButton() {
+                                throw ExternalMouseReleaseAbort()
+                            }
+                            let (ev, payload) = mouseEvent(moveType, clamped, button: moveBtn, buttonNumber: moveBtnNum)
+                            try post(ev, payload: payload)
+                        }
+                        if activeButton != nil {
+                            guard stillOwnsHeldButton() else {
+                                throw ExternalMouseReleaseAbort()
+                            }
+                            heldState.updateMouseLocation(clamped)
+                        }
+                        lastPoint = clamped
+                        moveIndicator?(clamped)
                     }
-                    if !isolated || activeButton != nil {
-                        try checkMotion()
-                        let (ev, payload) = mouseEvent(moveType, clamped, button: moveBtn, buttonNumber: moveBtnNum)
-                        try post(ev, payload: payload)
-                    }
-                    if activeButton != nil { heldState.updateMouseLocation(clamped) }
-                    moveIndicator?(clamped)
+                } catch is ExternalMouseReleaseAbort {
+                    keepHeldOnExit = true
+                    return false
                 }
-                if activeButton != nil { heldState.updateMouseLocation(target) }
-                if let moveIndicator { await moveIndicator(target) }
+                if activeButton != nil, !stillOwnsHeldButton() {
+                    keepHeldOnExit = true
+                    return false
+                }
+                if activeButton != nil {
+                    heldState.updateMouseLocation(target)
+                    lastPoint = target
+                }
+                if activeButton == nil || stillOwnsHeldButton() {
+                    if let moveIndicator { await moveIndicator(target) }
+                }
             } else {
                 let steps = max(2, min(60, durationMs / 16))
                 let route = CursorRoute(start: start, end: target)
                 for i in 1...steps {
                     try Task.checkCancellation()
+                    if activeButton != nil, !stillOwnsHeldButton() {
+                        keepHeldOnExit = true
+                        return false
+                    }
                     let p = DisplayGeometry.clampQuartzPoint(route.point(at: Double(i) / Double(steps)), to: bounds)
                     if activeButton == nil, let frame {
                         try DesktopCapture.ensure(frame, point: p)
@@ -1070,15 +1554,30 @@ struct InputExecutor {
                     }
                     if !isolated || activeButton != nil {
                         try checkMotion()
+                        if activeButton != nil, !stillOwnsHeldButton() {
+                            keepHeldOnExit = true
+                            return false
+                        }
                         let (ev, payload) = mouseEvent(moveType, p, button: moveBtn, buttonNumber: moveBtnNum)
                         try post(ev, payload: payload)
                     }
-                    if activeButton != nil { heldState.updateMouseLocation(p) }
+                    if activeButton != nil {
+                        guard stillOwnsHeldButton() else {
+                            keepHeldOnExit = true
+                            return false
+                        }
+                        heldState.updateMouseLocation(p)
+                    }
+                    lastPoint = p
                     if let moveIndicator { await moveIndicator(p) }
                     if i < steps { try await Task.sleep(for: .milliseconds(max(1, durationMs / steps))) }
                 }
             }
         } else {
+            if activeButton != nil, !stillOwnsHeldButton() {
+                keepHeldOnExit = true
+                return false
+            }
             let clampedTarget = DisplayGeometry.clampQuartzPoint(target, to: bounds)
             if activeButton == nil, let frame {
                 try DesktopCapture.ensure(frame, point: clampedTarget)
@@ -1087,13 +1586,28 @@ struct InputExecutor {
             }
             if !isolated || activeButton != nil {
                 try checkMotion()
+                if activeButton != nil, !stillOwnsHeldButton() {
+                    keepHeldOnExit = true
+                    return false
+                }
                 let (ev, payload) = mouseEvent(moveType, clampedTarget, button: moveBtn, buttonNumber: moveBtnNum)
                 try post(ev, payload: payload)
             }
-            if activeButton != nil { heldState.updateMouseLocation(clampedTarget) }
-            if let moveIndicator { await moveIndicator(clampedTarget) }
+            if activeButton != nil {
+                guard stillOwnsHeldButton() else {
+                    keepHeldOnExit = true
+                    return false
+                }
+                heldState.updateMouseLocation(clampedTarget)
+            }
+            lastPoint = clampedTarget
+            if activeButton == nil || stillOwnsHeldButton() {
+                if let moveIndicator { await moveIndicator(clampedTarget) }
+            }
         }
         try await pacing.waitQuietPeriod(.pointer)
+        keepHeldOnExit = true
+        return true
     }
 
     /// A click-through indicator has just been ordered out. WindowServer and
@@ -1206,7 +1720,9 @@ struct InputExecutor {
             return "已释放所有按住的按键与鼠标"
         }
 
-        let allowHeld = a.kind == .mouseUp || (a.kind == .move && heldState.hasHeldMouseButton)
+        let allowHeld = a.kind == .mouseUp
+            || (a.kind == .move && heldState.hasHeldMouseButton)
+            || (a.kind == .drag && heldState.primaryHeldButton == .left)
         if !allowHeld {
             for _ in 0..<15 {
                 if !held { break }
@@ -1230,15 +1746,26 @@ struct InputExecutor {
             }
         }
         try Task.checkCancellation()
-        try await preflight(frame, at: point, protection: protection, allowHeld: allowHeld, requiresTextFocus: needsTextFocus)
+        if a.kind == .mouseUp && heldState.hasHeldMouseButton {
+            guard !IsSecureEventInputEnabled(), !frame.ax.secure, protection != .protected else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            try ensureDragTargetAlive(pid: frame.pid)
+        } else {
+            try await preflight(frame, at: allowHeld ? nil : point, protection: protection, allowHeld: allowHeld, requiresTextFocus: needsTextFocus)
+        }
         clickTiming?.mark(.focus)
 
         switch a.kind {
         case .move:
-            let origin = currentCursor ?? CGEvent(source: nil)?.location
+            let wasHolding = heldState.hasHeldMouseButton
+            let origin = heldState.primaryHeldLocation ?? currentCursor ?? CGEvent(source: nil)?.location
             let target = try resolveMoveTarget(a, in: frame.bounds, currentCursor: origin)
-            try await performMove(from: origin, to: target, speed: a.speed, bounds: frame.bounds, frame: frame, moveIndicator: moveIndicator, onGlide: onGlide)
-            if !frame.limitedSharing, a.relative != true {
+            let completed = try await performMove(from: origin, to: target, speed: a.speed, bounds: frame.bounds, frame: frame, moveIndicator: moveIndicator, onGlide: onGlide)
+            if !completed {
+                return "已由语音松开鼠标"
+            }
+            if !wasHolding, !heldState.hasHeldMouseButton, !frame.limitedSharing, a.relative != true {
                 try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
                 let saved = CGEvent(source: nil)?.location
                 if shouldSyncHardwareCursor {
@@ -1251,6 +1778,9 @@ struct InputExecutor {
                 if virtualInput.isLiveHardware {
                     try? await Task.sleep(for: .milliseconds(180))
                 }
+            }
+            if wasHolding || heldState.hasHeldMouseButton {
+                return "已按住拖动指针到 (\(Int(target.x)), \(Int(target.y)))"
             }
             return "已悬停指针到 (\(Int(target.x)), \(Int(target.y)))"
 
@@ -1390,13 +1920,40 @@ struct InputExecutor {
             return "已按下鼠标（\(a.button ?? "left")）"
 
         case .mouseUp:
-            let target = point ?? CGEvent(source: nil)?.location ?? frame.bounds.center
-            let spec = Self.mouseTypes(for: a.button)
+            let resolvedButtonName: String = {
+                if let explicit = a.button, !explicit.isEmpty { return explicit }
+                if let heldBtn = heldState.primaryHeldButton { return Self.buttonName(for: heldBtn) }
+                return "left"
+            }()
+            let spec = Self.mouseTypes(for: resolvedButtonName)
+            let heldLoc = heldState.primaryHeldLocation
+            let target = point.map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
+                ?? heldLoc
+                ?? CGEvent(source: nil)?.location
+                ?? frame.bounds.center
+            if heldState.primaryHeldButton == spec.button,
+               point != nil,
+               let heldLoc,
+               hypot(target.x - heldLoc.x, target.y - heldLoc.y) > 4 {
+                let completed = try await performMove(
+                    from: heldLoc,
+                    to: target,
+                    speed: a.speed,
+                    bounds: frame.bounds,
+                    frame: frame,
+                    moveIndicator: moveIndicator,
+                    onGlide: onGlide
+                )
+                if !completed || heldState.primaryHeldButton != spec.button {
+                    return "已由语音松开鼠标"
+                }
+            }
             let (upEv, upPayload) = mouseEvent(spec.up, target, button: spec.button, buttonNumber: spec.number, count: 1)
             try post(upEv, payload: upPayload)
             heldState.recordMouseUp(spec.button)
+            if let moveIndicator { await moveIndicator(target) }
             try await pacing.waitQuietPeriod(.click)
-            return "已松开鼠标（\(a.button ?? "left")）"
+            return "已松开鼠标（\(resolvedButtonName)）"
 
         case .confirm:
             guard let point else { throw DiveError("未找到长按确认坐标。") }
@@ -1471,13 +2028,62 @@ struct InputExecutor {
             return "已滚动"
 
         case .drag:
-            guard let from = point, let rawTo = a.to?.global(in: frame.bounds),
+            guard let rawTo = a.to?.global(in: frame.bounds),
                   DesktopCapture.unobstructed(point: rawTo, frame: frame) else {
                 throw DiveError("拖动终点不可用。")
             }
             let to = DisplayGeometry.clampQuartzPoint(rawTo, to: frame.bounds)
             let ms = max(60, a.duration_ms ?? 300)
             let n = max(3, ms / 14)
+
+            if heldState.primaryHeldButton == .left {
+                let heldPress = heldState.primaryHeldPress
+                let heldOwner = heldPress?.owner
+                let from = heldState.primaryHeldLocation ?? point ?? currentCursor ?? CGEvent(source: nil)?.location ?? frame.bounds.center
+                var last = from
+                let dragGeneration = LiveDispatchGate.current?.generation
+                var keepHeldOnExit = false
+                defer {
+                    if !keepHeldOnExit {
+                        releaseOwnedButton(.left, owner: heldOwner, fallbackLocation: last)
+                    }
+                }
+                func stillHoldingLeft() -> Bool {
+                    guard heldState.primaryHeldButton == .left else { return false }
+                    if let heldOwner { return heldState.ownsPress(.left, owner: heldOwner) }
+                    return true
+                }
+                for i in 1...n {
+                    try await Task.sleep(for: .milliseconds(ms / n))
+                    guard stillHoldingLeft() else {
+                        keepHeldOnExit = true
+                        return "已由语音松开鼠标"
+                    }
+                    try LiveDispatchGate.checkDrag(since: dragGeneration)
+                    try ensureDragTargetAlive(pid: frame.pid)
+                    guard stillHoldingLeft() else {
+                        keepHeldOnExit = true
+                        return "已由语音松开鼠标"
+                    }
+                    let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
+                    let p = DisplayGeometry.clampQuartzPoint(
+                        CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y)),
+                        to: frame.bounds
+                    )
+                    let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
+                    try post(dragEv, payload: dragPayload)
+                    heldState.updateMouseLocation(p)
+                    last = p
+                    if let moveIndicator { await moveIndicator(p) }
+                }
+                try await pacing.waitQuietPeriod(.pointer)
+                keepHeldOnExit = true
+                return "已按住继续拖动"
+            }
+
+            guard let from = point else {
+                throw DiveError("拖动终点不可用。")
+            }
             var last = from
             try await LiveDispatchGate.beforeInput(frame, at: from, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
@@ -1500,8 +2106,16 @@ struct InputExecutor {
             defer { if dragging { releaseDrag() } }
             for i in 1...n {
                 try await Task.sleep(for: .milliseconds(ms / n))
+                guard heldState.ownsPress(.left, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 try LiveDispatchGate.checkDrag(since: dragGeneration)
                 try ensureDragTargetAlive(pid: frame.pid)
+                guard heldState.ownsPress(.left, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
                 let p = DisplayGeometry.clampQuartzPoint(
                     CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y)),
@@ -1512,6 +2126,10 @@ struct InputExecutor {
                 heldState.updateMouseLocation(p)
                 last = p
                 if let moveIndicator { await moveIndicator(p) }
+            }
+            guard heldState.ownsPress(.left, owner: press) else {
+                dragging = false
+                return "已由语音松开鼠标"
             }
             releaseDrag()
             dragging = false
@@ -1560,7 +2178,10 @@ struct InputExecutor {
             var dragging = true
             defer { if dragging { releaseStroke() } }
             // Dwell briefly after mouseDown to wake drag state machines in video/design editors.
-            try await holdDrag(milliseconds: 26, since: dragGeneration)
+            guard try await holdDrag(milliseconds: 26, since: dragGeneration, ownedPress: (spec.button, press)) else {
+                dragging = false
+                return "已由语音松开鼠标"
+            }
             let stepCount = samples.count - 1
             let loopStart = ContinuousClock.now
             for (idx, rawP) in samples.dropFirst().enumerated() {
@@ -1569,8 +2190,16 @@ struct InputExecutor {
                 if remaining > .zero {
                     try await Task.sleep(for: remaining)
                 }
+                guard heldState.ownsPress(spec.button, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 try LiveDispatchGate.checkDrag(since: dragGeneration)
                 try ensureDragTargetAlive(pid: frame.pid)
+                guard heldState.ownsPress(spec.button, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 let p = DisplayGeometry.clampQuartzPoint(rawP, to: frame.bounds)
                 let (dragEv, dragPayload) = mouseEvent(spec.drag, p, button: spec.button, buttonNumber: spec.number, count: 1)
                 try post(dragEv, payload: dragPayload)
@@ -1579,20 +2208,18 @@ struct InputExecutor {
                 if let moveIndicator { await moveIndicator(p) }
             }
             // Hold at the final point so timeline magnetic snap / highlight settles before mouseUp.
-            try await holdDrag(milliseconds: holdEndMs, since: dragGeneration)
+            guard heldState.ownsPress(spec.button, owner: press),
+                  try await holdDrag(milliseconds: holdEndMs, since: dragGeneration, ownedPress: (spec.button, press)) else {
+                dragging = false
+                return "已由语音松开鼠标"
+            }
             releaseStroke()
             dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已完成路径拖动"
 
         case .key:
-            let events = try shortcutEvents(a.keys ?? [])
-            try ready(frame)
-            // Deliberately synchronous. Once started we always release the
-            // primary key and unwind every modifier in reverse order.
-            try await LiveDispatchGate.beforeInput(frame, at:nil, since:inputGeneration)
-            for event in events { try post(event) }
-            try await pacing.waitQuietPeriod(.keyboard)
+            try await performKeyHold(keys: a.keys ?? [], holdMs: a.hold_ms, frame: frame, since: inputGeneration)
             return "已派发按键，等待核对"
 
         case .text:
@@ -1656,7 +2283,9 @@ struct InputExecutor {
             return "已释放所有按住的按键与鼠标"
         }
 
-        let allowHeld = a.kind == .mouseUp || (a.kind == .move && heldState.hasHeldMouseButton)
+        let allowHeld = a.kind == .mouseUp
+            || (a.kind == .move && heldState.hasHeldMouseButton)
+            || (a.kind == .drag && heldState.primaryHeldButton == .left)
         if !allowHeld {
             for _ in 0..<15 {
                 if !held { break }
@@ -1682,9 +2311,16 @@ struct InputExecutor {
         let point = try resolvePoint()
         switch a.kind {
         case .move:
-            let origin = currentCursor ?? CGEvent(source: nil)?.location
+            let wasHolding = heldState.hasHeldMouseButton
+            let origin = heldState.primaryHeldLocation ?? currentCursor ?? CGEvent(source: nil)?.location
             let target = try resolveMoveTarget(a, in: displayBounds, currentCursor: origin)
-            try await performMove(from: origin, to: target, speed: a.speed, bounds: displayBounds, frame: nil, moveIndicator: moveIndicator, onGlide: onGlide)
+            let completed = try await performMove(from: origin, to: target, speed: a.speed, bounds: displayBounds, frame: nil, moveIndicator: moveIndicator, onGlide: onGlide)
+            if !completed {
+                return "已由语音松开鼠标"
+            }
+            if wasHolding || heldState.hasHeldMouseButton {
+                return "已按住拖动指针到 (\(Int(target.x)), \(Int(target.y)))"
+            }
             return "已移动指针到 (\(Int(target.x)), \(Int(target.y)))"
 
         case .click, .clickElement:
@@ -1748,13 +2384,40 @@ struct InputExecutor {
             return "已按下鼠标（\(a.button ?? "left")）"
 
         case .mouseUp:
-            let target = point ?? CGEvent(source: nil)?.location ?? displayBounds.center
-            let spec = Self.mouseTypes(for: a.button)
+            let resolvedButtonName: String = {
+                if let explicit = a.button, !explicit.isEmpty { return explicit }
+                if let heldBtn = heldState.primaryHeldButton { return Self.buttonName(for: heldBtn) }
+                return "left"
+            }()
+            let spec = Self.mouseTypes(for: resolvedButtonName)
+            let heldLoc = heldState.primaryHeldLocation
+            let target = point.map { DisplayGeometry.clampQuartzPoint($0, to: displayBounds) }
+                ?? heldLoc
+                ?? CGEvent(source: nil)?.location
+                ?? displayBounds.center
+            if heldState.primaryHeldButton == spec.button,
+               point != nil,
+               let heldLoc,
+               hypot(target.x - heldLoc.x, target.y - heldLoc.y) > 4 {
+                let completed = try await performMove(
+                    from: heldLoc,
+                    to: target,
+                    speed: a.speed,
+                    bounds: displayBounds,
+                    frame: nil,
+                    moveIndicator: moveIndicator,
+                    onGlide: onGlide
+                )
+                if !completed || heldState.primaryHeldButton != spec.button {
+                    return "已由语音松开鼠标"
+                }
+            }
             let (upEv, upPayload) = mouseEvent(spec.up, target, button: spec.button, buttonNumber: spec.number, count: 1)
             try post(upEv, payload: upPayload)
             heldState.recordMouseUp(spec.button)
+            if let moveIndicator { await moveIndicator(target) }
             try await pacing.waitQuietPeriod(.click)
-            return "已松开鼠标（\(a.button ?? "left")）"
+            return "已松开鼠标（\(resolvedButtonName)）"
 
         case .confirm:
             guard let point else { throw DiveError("未找到长按确认坐标。") }
@@ -1822,11 +2485,61 @@ struct InputExecutor {
             return "已滚动"
 
         case .drag:
-            guard let from = point, let to = a.to?.global(in: displayBounds) else {
+            guard let rawTo = a.to?.global(in: displayBounds) else {
                 throw DiveError("拖动起止坐标无效。")
             }
+            let to = DisplayGeometry.clampQuartzPoint(rawTo, to: displayBounds)
             let ms = max(60, a.duration_ms ?? 300)
             let n = max(3, ms / 14)
+
+            if heldState.primaryHeldButton == .left {
+                let heldPress = heldState.primaryHeldPress
+                let heldOwner = heldPress?.owner
+                let from = heldState.primaryHeldLocation ?? point ?? currentCursor ?? CGEvent(source: nil)?.location ?? displayBounds.center
+                var last = from
+                let dragGeneration = LiveDispatchGate.current?.generation
+                var keepHeldOnExit = false
+                defer {
+                    if !keepHeldOnExit {
+                        releaseOwnedButton(.left, owner: heldOwner, fallbackLocation: last)
+                    }
+                }
+                func stillHoldingLeft() -> Bool {
+                    guard heldState.primaryHeldButton == .left else { return false }
+                    if let heldOwner { return heldState.ownsPress(.left, owner: heldOwner) }
+                    return true
+                }
+                for i in 1...n {
+                    try await Task.sleep(for: .milliseconds(ms / n))
+                    guard stillHoldingLeft() else {
+                        keepHeldOnExit = true
+                        return "已由语音松开鼠标"
+                    }
+                    try LiveDispatchGate.checkDrag(since: dragGeneration)
+                    try ensureDragTargetAlive(pid: pid)
+                    guard stillHoldingLeft() else {
+                        keepHeldOnExit = true
+                        return "已由语音松开鼠标"
+                    }
+                    let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
+                    let p = DisplayGeometry.clampQuartzPoint(
+                        CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y)),
+                        to: displayBounds
+                    )
+                    let (dragEv, dragPayload) = mouseEvent(.leftMouseDragged, p)
+                    try post(dragEv, payload: dragPayload)
+                    heldState.updateMouseLocation(p)
+                    last = p
+                    if let moveIndicator { await moveIndicator(p) }
+                }
+                try await pacing.waitQuietPeriod(.pointer)
+                keepHeldOnExit = true
+                return "已按住继续拖动"
+            }
+
+            guard let from = point else {
+                throw DiveError("拖动起止坐标无效。")
+            }
             var last = from
             let saved = CGEvent(source: nil)?.location
             defer { restore(saved, after: last) }
@@ -1847,8 +2560,16 @@ struct InputExecutor {
             defer { if dragging { releaseDrag() } }
             for i in 1...n {
                 try await Task.sleep(for: .milliseconds(ms / n))
+                guard heldState.ownsPress(.left, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 try LiveDispatchGate.checkDrag(since: dragGeneration)
                 try ensureDragTargetAlive(pid: pid)
+                guard heldState.ownsPress(.left, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 let t = CGFloat(i) / CGFloat(n), u = t * t * (3 - 2 * t)
                 let p = DisplayGeometry.clampQuartzPoint(
                     CGPoint(x: from.x + u * (to.x - from.x), y: from.y + u * (to.y - from.y)),
@@ -1859,6 +2580,10 @@ struct InputExecutor {
                 heldState.updateMouseLocation(p)
                 last = p
                 if let moveIndicator { await moveIndicator(p) }
+            }
+            guard heldState.ownsPress(.left, owner: press) else {
+                dragging = false
+                return "已由语音松开鼠标"
             }
             releaseDrag()
             dragging = false
@@ -1898,7 +2623,10 @@ struct InputExecutor {
             }
             var dragging = true
             defer { if dragging { releaseStroke() } }
-            try await holdDrag(milliseconds: 26, since: dragGeneration)
+            guard try await holdDrag(milliseconds: 26, since: dragGeneration, ownedPress: (spec.button, press)) else {
+                dragging = false
+                return "已由语音松开鼠标"
+            }
             let stepCount = samples.count - 1
             let loopStart = ContinuousClock.now
             for (idx, rawP) in samples.dropFirst().enumerated() {
@@ -1907,8 +2635,16 @@ struct InputExecutor {
                 if remaining > .zero {
                     try await Task.sleep(for: remaining)
                 }
+                guard heldState.ownsPress(spec.button, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 try LiveDispatchGate.checkDrag(since: dragGeneration)
                 try ensureDragTargetAlive(pid: pid)
+                guard heldState.ownsPress(spec.button, owner: press) else {
+                    dragging = false
+                    return "已由语音松开鼠标"
+                }
                 let p = DisplayGeometry.clampQuartzPoint(rawP, to: displayBounds)
                 let (dragEv, dragPayload) = mouseEvent(spec.drag, p, button: spec.button, buttonNumber: spec.number, count: 1)
                 try post(dragEv, payload: dragPayload)
@@ -1916,16 +2652,18 @@ struct InputExecutor {
                 last = p
                 if let moveIndicator { await moveIndicator(p) }
             }
-            try await holdDrag(milliseconds: holdEndMs, since: dragGeneration)
+            guard heldState.ownsPress(spec.button, owner: press),
+                  try await holdDrag(milliseconds: holdEndMs, since: dragGeneration, ownedPress: (spec.button, press)) else {
+                dragging = false
+                return "已由语音松开鼠标"
+            }
             releaseStroke()
             dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已完成路径拖动"
 
         case .key:
-            let events = try shortcutEvents(a.keys ?? [])
-            for event in events { try post(event) }
-            try await pacing.waitQuietPeriod(.keyboard)
+            try await performKeyHold(keys: a.keys ?? [], holdMs: a.hold_ms, pid: pid)
             return "已派发快捷键"
 
         case .text, .search:

@@ -428,6 +428,7 @@ final class SkydiveRealtimeCoordinator {
     var onLiveEarlyClause: ((Int, String, Timeline.Anchor) -> Void)?
     var onLiveSettled: (() -> Void)?
     var onLiveStop: (() -> Void)?
+    var onLiveMouseRelease: ((String, Bool) -> Bool)?
     var onLiveRequest: ((LiveRequest) -> Void)?
     private var eventLoopTask: Task<Void, Never>?
     private var statsTask: Task<Void, Never>?
@@ -487,6 +488,19 @@ final class SkydiveRealtimeCoordinator {
     private var sharedExecutor: InputExecutor?
     private var sharedExecutorIsolated: Bool?
     private var isVoiceResident: Bool { isConnected }
+
+    var hasHeldMouseButton: Bool { heldInput.hasHeldMouseButton }
+
+    @discardableResult
+    func releaseHeldMouseButtons() -> [(button: CGMouseButton, location: CGPoint)] {
+        if let sharedExecutor {
+            return sharedExecutor.releaseHeldMouseButtons()
+        }
+        return heldInput.releaseHeldMouseButtons(
+            using: virtualInput,
+            origin: CGEventSource(stateID: .privateState)
+        )
+    }
 
     private func executor(for prefs: Preferences) -> InputExecutor {
         clickPacing.config = PacingConfig(
@@ -1119,6 +1133,9 @@ final class SkydiveRealtimeCoordinator {
             self?.onLiveSettled?()
         }
         liveRouter.onStop = { [weak self] in self?.onLiveStop?() }
+        liveRouter.onRelease = { [weak self] phrase, partial in
+            self?.onLiveMouseRelease?(phrase, partial) ?? false
+        }
         liveRouter.onCancelResponse = { [weak self] in self?.sendTransportCancelBestEffort() }
         liveRouter.onMissingSpeech = { [weak self] in
             self?.onModelSubtitle?($0)
@@ -1654,6 +1671,9 @@ final class SkydiveRealtimeCoordinator {
             case .close:
                 outputJSON = #"{"ok":false,"error":"关闭窗口、标签页或退出应用请由主执行器受控完成。"}"#
 
+            case .follow:
+                outputJSON = #"{"ok":false,"error":"视觉持续跟随请由主执行器受控完成。"}"#
+
             case .wait:
                 let ms = max(100, min(action.ms ?? 500, 5000))
                 try await Task.sleep(for: .milliseconds(ms))
@@ -1800,7 +1820,7 @@ final class SkydiveRealtimeCoordinator {
                 self.onPhase?(.executing)
                 let executor = self.executor(for: prefs)
                 let showPointer = prefs.showIndicator || self.isVoiceResident
-                if let pt = targetPt, action.kind != .move, showPointer || !prefs.privatePointer {
+                if let pt = targetPt, action.kind != .move, !self.heldInput.hasHeldMouseButton, showPointer || !prefs.privatePointer {
                     let origin = self.cursorPosition ?? CGEvent(source: nil)?.location ?? displayBounds.center
                     let route = CursorRoute(start: origin, end: pt)
                     let stepSystem: (@MainActor (CGPoint) throws -> Void)? = prefs.privatePointer ? nil : { @MainActor p in

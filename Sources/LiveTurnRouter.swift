@@ -113,6 +113,10 @@ enum LiveEarlyClauseGate {
     var onEarlyClause: ((Int, String, Timeline.Anchor) -> Void)?
     var onSettled: (() -> Void)?
     var onStop: (() -> Void)?
+    /// 0ms semantic mouse-release hook (`(phrase, partial) -> Bool`).
+    /// Return `true` ONLY when a held mouse button was actually released; when `false` or `nil`,
+    /// normal Live routing proceeds completely untouched.
+    var onRelease: ((String, Bool) -> Bool)?
     var onCancelResponse: (() -> Void)?
     var onMissingSpeech: ((String) -> Void)?
     var onRequest: ((LiveRequest) -> Void)?
@@ -128,6 +132,8 @@ enum LiveEarlyClauseGate {
         var partial = ""
         var transcript: String?
         var stopSent = false
+        var releaseSent = false
+        var negationPoisoned = false
         var earlyClauseDispatched = false
         var responseID: String?
         var stream = RealtimeEventAccumulator()
@@ -306,21 +312,60 @@ enum LiveEarlyClauseGate {
                 return
             }
             onHeard?(active.partial.redacted)
-            // Emergency stop is local. General language, including corrections,
-            // never goes through the old partial-clause executor in Live.
-            if !active.stopSent, SpeechBargeIn.isStop(active.partial, partial: true) {
+            // 1. Emergency stop ALWAYS wins at 0ms.
+            if !active.stopSent,
+               (SpeechBargeIn.isStop(active.partial, partial: true) ||
+                SpeechBargeIn.splitStop(active.partial, partial: true) != nil) {
                 active.stopSent = true
                 onStop?()
-            } else if !active.stopSent, active.end == nil, !active.partial.trimmed.isEmpty {
-                // Keep cross-turn response isolation intact (`active.end != nil` on `response.created`).
-                // Safe non-input app pre-launch AND strictly verified reversible leading clauses may start early.
-                onPrepare?()
-                if active.parent == nil, active.transcript == nil {
-                    onSpeechPartial?(active.epoch, active.partial)
-                    if !active.earlyClauseDispatched,
-                       let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
-                        active.earlyClauseDispatched = true
-                        onEarlyClause?(active.epoch, safeClause, active.start)
+            } else if !active.stopSent,
+                      let rel = SpeechBargeIn.splitRelease(active.partial, partial: true) {
+                let remainderIsStop = !rel.remainder.isEmpty && (
+                    SpeechBargeIn.isStop(rel.remainder, partial: true) ||
+                    SpeechBargeIn.splitStop(rel.remainder, partial: true) != nil
+                )
+                let remainderNegatesRelease = !rel.remainder.isEmpty &&
+                    !remainderIsStop &&
+                    SpeechBargeIn.containsReleaseNegation(rel.remainder)
+                if remainderNegatesRelease {
+                    active.negationPoisoned = true
+                }
+                var handledRelease = active.releaseSent
+                if !active.releaseSent, !active.negationPoisoned {
+                    if onRelease?(rel.release, true) == true {
+                        active.releaseSent = true
+                        handledRelease = true
+                    }
+                }
+                if remainderIsStop {
+                    active.stopSent = true
+                    onStop?()
+                } else if !handledRelease, active.end == nil, !active.partial.trimmed.isEmpty {
+                    onPrepare?()
+                    if active.parent == nil, active.transcript == nil {
+                        onSpeechPartial?(active.epoch, active.partial)
+                        if !active.earlyClauseDispatched,
+                           let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
+                            active.earlyClauseDispatched = true
+                            onEarlyClause?(active.epoch, safeClause, active.start)
+                        }
+                    }
+                }
+            } else if !active.stopSent {
+                if !active.releaseSent && SpeechBargeIn.containsReleaseNegation(active.partial) {
+                    active.negationPoisoned = true
+                }
+                if active.end == nil, !active.partial.trimmed.isEmpty {
+                    // Keep cross-turn response isolation intact (`active.end != nil` on `response.created`).
+                    // Safe non-input app pre-launch AND strictly verified reversible leading clauses may start early.
+                    onPrepare?()
+                    if active.parent == nil, active.transcript == nil {
+                        onSpeechPartial?(active.epoch, active.partial)
+                        if !active.earlyClauseDispatched,
+                           let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
+                            active.earlyClauseDispatched = true
+                            onEarlyClause?(active.epoch, safeClause, active.start)
+                        }
                     }
                 }
             }
@@ -338,7 +383,28 @@ enum LiveEarlyClauseGate {
                     onSettled?()
                     return
                 }
-                active.transcript = text
+                if let rel = SpeechBargeIn.splitRelease(text, partial: false),
+                   active.releaseSent || (!active.negationPoisoned && onRelease?(rel.release, false) == true) {
+                    active.releaseSent = true
+                    if rel.remainder.isEmpty {
+                        retire(active)
+                        onSettled?()
+                        return
+                    }
+                    if SpeechBargeIn.isStop(rel.remainder, partial: false) ||
+                       SpeechBargeIn.splitStop(rel.remainder, partial: false) != nil {
+                        retire(active)
+                        if !active.stopSent {
+                            active.stopSent = true
+                            onStop?()
+                        }
+                        onSettled?()
+                        return
+                    }
+                    active.transcript = rel.remainder
+                } else {
+                    active.transcript = text
+                }
             }
             if active.end == nil {
                 markSpeechEnded(active)
@@ -492,6 +558,7 @@ enum LiveEarlyClauseGate {
         guard !active.stopSent else { return }
         if decision?.kind == .finish || decision?.kind == .observe { decision = nil }
         guard let transcript = active.transcript else {
+            if active.releaseSent { return }
             // When ASR fails, a native audio model can still ask for clarification.
             // It cannot authorize a desktop action without a usable user turn.
             let clarification = decision?.kind == .ask ? decision?.text : nil

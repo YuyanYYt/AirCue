@@ -5,12 +5,48 @@ import Foundation
 /// also checks whether the preceding ASR packet is waiting for dictated text.
 enum SpeechBargeIn {
     private static let edges=CharacterSet(charactersIn:"，,。.!?！？；; \t\n")
+    private static let clauseDelimiters=CharacterSet(charactersIn:"，,。.!?！？；;\n")
     private static let live:Set<String>=[
-        "停下","停一下","停止","停止操作","先停","先停一下","别动","别点","别点了","别发","别发了",
+        "停下","停一下","停止","停止操作","先停","先停一下","先停下",
+        "帮我停下","帮我停一下","请停一下","请停下","帮我取消","请取消","麻烦停一下","麻烦停下",
+        "别动","别点","别点了","别发","别发了",
         "别做了","先别动","先别点","不要了","不用了","算了","取消操作","取消任务","取消上一条",
         "等一下","先等一下","stop","cancel"
     ]
     private static let finalOnly:Set<String>=["停","取消","等等","先别"]
+    private static let releaseCourtesyPrefixes:[String]=[
+        "好的","好了","可以","现在","帮我","麻烦","okay","please","now","ok","好","请","先"
+    ]
+    private static let releaseNegationsCJK:[String]=[
+        "别松","不要松","别放","不要放","先别松","先别放","继续按","按住",
+        "别再","不能","不可以","千万别","先不要"
+    ]
+    private static let releaseNegationsASCII:[String]=[
+        "don't","do not","dont","never","not yet","keep holding","hold on"
+    ]
+    private static let liveRelease:Set<String>=[
+        "松手","松开","松开鼠标","松开左键","松开右键",
+        "放手","放开","放开鼠标","放开左键","放开右键",
+        "放下来","就放这","就放这儿","就放这里","放这里","放这儿",
+        "松手吧","放开吧","松开吧",
+        "松手了","松开了","放开了","放手了","就放这吧","放这里吧","放这儿吧",
+        "let go","release","release mouse","drop it","let it go","release now"
+    ]
+    private static let selfContainedReleases:Set<String>=[
+        "松开鼠标","放开鼠标","松开左键","松开右键","放开左键","放开右键",
+        "就放这","就放这儿","就放这里","放这里","放这儿","放下来",
+        "松手吧","放开吧","松开吧",
+        "松手了","松开了","放开了","放手了","就放这吧","放这里吧","放这儿吧",
+        "release mouse","let it go","release now"
+    ]
+    private static let releasePostVerbCJKQualifiers:[String]=[
+        "之前","以前","之后","以后","的时候","的话","时","吗","呢"
+    ]
+    private static let releasePostVerbASCIIQualifiers:[String]=[
+        "when","after","if","before","unless","notes"
+    ]
+    private static let finalOnlyRelease:Set<String>=["放下","drop"]
+
     static func isStop(_ phrase:String,partial:Bool)->Bool {
         let word=phrase.trimmingCharacters(in:edges).lowercased()
         return live.contains(word) || (!partial && finalOnly.contains(word))
@@ -21,6 +57,204 @@ enum SpeechBargeIn {
         let head=String(line[..<cut]).trimmed
         guard isStop(head,partial:partial) else {return nil}
         return (head,String(line[cut...]).trimmingCharacters(in:edges))
+    }
+
+    private static func normalizeReleaseClause(_ phrase:String)->String {
+        let trimmed=phrase.trimmingCharacters(in:edges)
+            .replacingOccurrences(of:"’",with:"'")
+            .replacingOccurrences(of:"‘",with:"'")
+            .lowercased()
+        var out=""
+        var prevSpace=false
+        for ch in trimmed {
+            if ch.isWhitespace {
+                if !prevSpace { out.append(" "); prevSpace=true }
+            } else {
+                out.append(ch)
+                prevSpace=false
+            }
+        }
+        return out
+    }
+
+    private static func isASCIIWordChar(_ ch:Character)->Bool {
+        ch.isASCII && (ch.isLetter || ch.isNumber || ch=="_")
+    }
+
+    private static func containsASCIIPhrase(_ text:String,phrases:[String])->Bool {
+        for phrase in phrases {
+            var searchStart=text.startIndex
+            while let range=text[searchStart...].range(of:phrase) {
+                let beforeOK = range.lowerBound == text.startIndex || !isASCIIWordChar(text[text.index(before:range.lowerBound)])
+                let afterOK = range.upperBound == text.endIndex || !isASCIIWordChar(text[range.upperBound])
+                if beforeOK && afterOK { return true }
+                searchStart=range.upperBound
+            }
+        }
+        return false
+    }
+
+    private static func matchesReleaseNegationInClause(_ norm:String)->Bool {
+        releaseNegationsCJK.contains(where:{ norm.contains($0) }) ||
+            containsASCIIPhrase(norm,phrases:releaseNegationsASCII)
+    }
+
+    /// Utterance-scoped release negation detector (used to poison partial releases when a speaker
+    /// utters a negation before or around a release verb, e.g. "先别...松手", "don't...let go").
+    static func containsReleaseNegation(_ phrase:String)->Bool {
+        let norm=normalizeReleaseClause(phrase)
+        guard !norm.isEmpty else {return false}
+        if matchesReleaseNegationInClause(norm) {return true}
+        if ["不要","先别"].contains(where:{ norm.contains($0) }) {return true}
+        var idx=norm.startIndex
+        while let range=norm[idx...].range(of:"别") {
+            let prevChar:Character? = range.lowerBound > norm.startIndex ? norm[norm.index(before:range.lowerBound)] : nil
+            let nextChar:Character? = range.upperBound < norm.endIndex ? norm[range.upperBound] : nil
+            let benignPrev = prevChar.map { "特区个告分识性级类".contains($0) } ?? false
+            let benignNext = nextChar.map { "的人".contains($0) } ?? false
+            if !benignPrev && !benignNext {
+                return true
+            }
+            idx=range.upperBound
+        }
+        return false
+    }
+
+    private static func startsWithReleaseQualifier(_ remainder:String)->Bool {
+        let norm=normalizeReleaseClause(remainder)
+        guard !norm.isEmpty else {return false}
+        if releasePostVerbCJKQualifiers.contains(where:{ norm.hasPrefix($0) }) {
+            return true
+        }
+        for word in releasePostVerbASCIIQualifiers where norm.hasPrefix(word) {
+            let after=norm.dropFirst(word.count)
+            if after.isEmpty || !isASCIIWordChar(after.first!) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripReleaseCourtesy(_ s:String,maxPrefixes:Int=2)->String {
+        var current=s[...]
+        let sepChars=CharacterSet(charactersIn:"，,、.!！ \t")
+        for _ in 0..<maxPrefixes {
+            var matched=false
+            for prefix in releaseCourtesyPrefixes where current.hasPrefix(prefix) {
+                if prefix == "先", (current.hasPrefix("先别") || current.hasPrefix("先不")) {
+                    continue
+                }
+                let isASCIIPrefix=prefix.allSatisfy(\.isASCII)
+                let after=current.dropFirst(prefix.count)
+                if isASCIIPrefix, let nextChar=after.first, isASCIIWordChar(nextChar) {
+                    continue
+                }
+                let trimmedAfter=after.drop(while:{ ch in
+                    ch.unicodeScalars.allSatisfy { sepChars.contains($0) }
+                })
+                if !trimmedAfter.isEmpty {
+                    current=trimmedAfter
+                    matched=true
+                    break
+                }
+            }
+            if !matched { break }
+        }
+        return String(current).trimmingCharacters(in:edges)
+    }
+
+    private static func isPureReleaseCourtesy(_ clause:String)->Bool {
+        let norm=normalizeReleaseClause(clause)
+        return releaseCourtesyPrefixes.contains(norm)
+    }
+
+    static func isRelease(_ phrase:String,partial:Bool)->Bool {
+        let norm=normalizeReleaseClause(phrase)
+        guard !norm.isEmpty else {return false}
+        if matchesReleaseNegationInClause(norm) {return false}
+        let core=stripReleaseCourtesy(norm,maxPrefixes:2)
+        guard !core.isEmpty else {return false}
+        if matchesReleaseNegationInClause(core) {return false}
+        return liveRelease.contains(core) || (!partial && finalOnlyRelease.contains(core))
+    }
+
+    /// True for unambiguous self-contained release phrases (e.g. "松开鼠标", "就放这儿", "release now").
+    static func isSelfContainedRelease(_ phrase:String)->Bool {
+        let norm=normalizeReleaseClause(phrase)
+        guard !norm.isEmpty, !containsReleaseNegation(norm) else {return false}
+        let core=stripReleaseCourtesy(norm,maxPrefixes:2)
+        if selfContainedReleases.contains(core) {return true}
+        // Also handle comma-separated courtesy clauses ("好的，松开鼠标", "好的，现在，就放这儿")
+        var slice=norm[...]
+        for _ in 0..<2 {
+            guard let cut=slice.firstIndex(where:{"，,。.!?！？；;\n".contains($0)}) else {break}
+            let head=String(slice[..<cut]).trimmingCharacters(in:edges)
+            guard isPureReleaseCourtesy(head) else {break}
+            let rest=slice[cut...].drop(while:{"，,。.!?！？；;\n \t".contains($0)})
+            let restCore=stripReleaseCourtesy(String(rest).trimmingCharacters(in:edges),maxPrefixes:2)
+            if selfContainedReleases.contains(restCore) {return true}
+            slice=rest
+        }
+        return false
+    }
+
+    /// True when `phrase` matches a bare release verb ("松手"/"松开"/"放手"/"放开"/"let go"/"release"/"drop it")
+    /// without a trailing clause delimiter and NOT a self-contained release phrase.
+    static func isBareUnterminatedRelease(_ phrase:String)->Bool {
+        let trimmed=phrase.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {return false}
+        if let last=trimmed.last, last.unicodeScalars.allSatisfy({ clauseDelimiters.contains($0) }) {
+            return false
+        }
+        guard let split=splitRelease(trimmed,partial:true), split.remainder.isEmpty else {return false}
+        return !isSelfContainedRelease(split.release)
+    }
+
+    private static func consumeOneReleaseSegment(from slice:Substring,partial:Bool)->(end:Substring.Index,rest:Substring)? {
+        guard !slice.isEmpty else {return nil}
+        func nextClause(_ sub:Substring)->(head:Substring,headEnd:Substring.Index,after:Substring) {
+            let cut=sub.firstIndex(where:{"，,。.!?！？；;\n".contains($0)}) ?? sub.endIndex
+            let after=sub[cut...].drop(while:{"，,。.!?！？；;\n \t".contains($0)})
+            return (sub[..<cut],cut,after)
+        }
+        let c1=nextClause(slice)
+        let h1=String(c1.head).trimmingCharacters(in:edges)
+        if isRelease(h1,partial:partial) {
+            return (c1.headEnd,c1.after)
+        }
+        // Handle up to 2 comma-separated courtesy clauses before a release phrase (e.g. "好的，松手", "好的，现在，松手").
+        var cursorAfter=c1.after
+        var prevWasCourtesy=isPureReleaseCourtesy(h1)
+        for _ in 0..<2 where prevWasCourtesy && !cursorAfter.isEmpty {
+            let next=nextClause(cursorAfter)
+            let combined=String(slice[..<next.headEnd]).trimmingCharacters(in:edges)
+            if isRelease(combined,partial:partial) {
+                return (next.headEnd,next.after)
+            }
+            let nextHead=String(next.head).trimmingCharacters(in:edges)
+            prevWasCourtesy=isPureReleaseCourtesy(nextHead)
+            cursorAfter=next.after
+        }
+        return nil
+    }
+
+    static func splitRelease(_ phrase:String,partial:Bool=false)->(release:String,remainder:String)? {
+        let line=phrase.trimmingCharacters(in:edges)
+        guard !line.isEmpty else {return nil}
+        guard let first=consumeOneReleaseSegment(from:line[...],partial:partial) else {return nil}
+        var releaseEnd=first.end
+        var remaining=first.rest
+        while !remaining.isEmpty {
+            guard let chained=consumeOneReleaseSegment(from:remaining,partial:partial) else {break}
+            releaseEnd=chained.end
+            remaining=chained.rest
+        }
+        let releaseText=String(line[..<releaseEnd]).trimmingCharacters(in:edges)
+        let remainderText=String(remaining).trimmingCharacters(in:edges)
+        if !remainderText.isEmpty && startsWithReleaseQualifier(remainderText) {
+            return nil
+        }
+        return (releaseText,remainderText)
     }
 }
 
@@ -76,12 +310,243 @@ struct SpeechCommands {
         return openQuote(held) || Self.dictationLeads.contains(where:held.hasSuffix)
     }
     private static let ambientMarkers = ["大家","各位","观众","小伙伴","看过了","欢迎来到","本期视频","点赞关注","一键三连","我跟你说","跟你讲","作词","作曲","编曲","歌词"]
+    private static let pureExclamations: Set<String> = [
+        "哎呀", "啊呀", "哈哈", "哈哈哈", "呵呵", "嗯嗯", "嗯",
+        "哦", "哦哦", "哇", "哇塞", "啧", "唉", "哎"
+    ]
+
+    /// Matches standalone non-actionable exclamations / laughter / filler interjections
+    /// (with optional spaces or punctuation), NEVER matching real short commands like "好", "停", "对", "发".
+    static func isPureExclamation(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "，,。！？!?；;…~～、·")))
+        guard !trimmed.isEmpty else { return false }
+        let compact = String(trimmed.filter { !$0.isWhitespace && !$0.isPunctuation })
+        guard !compact.isEmpty else { return false }
+        if pureExclamations.contains(compact) { return true }
+        if compact.count >= 2, compact.count <= 8,
+           let first = compact.first, "哈呵嗯哦啧哇哎唉".contains(first),
+           compact.allSatisfy({ $0 == first }) {
+            return true
+        }
+        return false
+    }
+
+    private static let compoundShiNouns = [
+        "小时","倒计时","计时","实时","定时","临时","超时","限时","同时","按时","准时","随时",
+        "有时","那时","这时","当时","平时","暂时","即时","历时","耗时","工时","课时","学时",
+        "时时","过时","适时","及时","应时","分时","全时","天时","岁时","四时","古时","旧时",
+        "儿时","幼时","少时"
+    ]
+    private static let nonConditionalDangCompounds = [
+        "当前","当然","当作","当成","当做","当地","当天","当时","当年","当面","当初",
+        "当场","当中","当下","当心","当真","当选","当局","当即"
+    ]
+    private static let nonConditionalDengCompounds = [
+        "等一下","等一会","等会儿","等会","等等","等待","等于","等级","等号","等分",
+        "等同","等腰","等边","等比","等差","等我"
+    ]
+    private static let nonConditionalZhiYaoPrefixes = [
+        "只要第","只要这","只要那","只要一","只要两","只要二","只要三","只要个","只要最"
+    ]
+    private static let titleOrQueryVerbLeads = [
+        "搜索一下","搜一下","搜一搜","搜索","搜","查找","查一下","查询","查看",
+        "播放","点播","输入","写入","写下","发送","发给","回复","打开","点击","点开",
+        "我想看","我要看","帮我看","看看","看一下",
+        "翻译","总结","删除","筛选","回到","恢复","清理","导出","复制","读一下","念一下"
+    ]
+    private static let conditionalEventPredicates = [
+        "出现","变成","变为","变","完成","结束","加载","弹出","显示","提示","到达","进入",
+        "开始","停止","播放","更新","刷新","收到","看到","检测到","跳出","亮起","消失",
+        "下载","安装","满","好了","完","画面","屏幕","页面","弹窗","进度"
+    ]
+    private static let consequentBoundaryMarkers = [
+        "的时候","之时","之后","以后","之前","以前","的话"
+    ]
+    private static let consequentLeadMarkers = [
+        "就","再","直接","立刻","马上","赶紧","便","帮我","给我","替我","请你","请","麻烦",
+        "然后","接着","告诉我","通知我","提醒我","叫我"
+    ]
+    private static let nonConsequentJiuWords = [
+        "就快","就是","就算","就要","就近","成就","早就","就地","就位","就绪"
+    ]
+    private static let nonConsequentZaiWords = [
+        "再见","再次","再度","再生","再三"
+    ]
+
+    private static func isDurationWait(_ s: String) -> Bool {
+        guard s.hasPrefix("等") else { return false }
+        let rest = s.dropFirst()
+        guard !rest.isEmpty else { return false }
+        let unitSuffixes = ["毫秒","分钟","秒钟","秒","分","会儿","会","下"]
+        for unit in unitSuffixes where rest.hasSuffix(unit) {
+            let num = rest.dropLast(unit.count)
+            if !num.isEmpty && num.allSatisfy({ $0.isNumber || "一二三四五六七八九十百两几半".contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func conditionalOpenerMatch(_ s: String) -> String? {
+        for opener in ["如果","要是","假如","倘若","一旦","每当","等到","直到"] where s.hasPrefix(opener) {
+            return opener
+        }
+        if s.hasPrefix("只要"), !nonConditionalZhiYaoPrefixes.contains(where: s.hasPrefix) {
+            return "只要"
+        }
+        if s.hasPrefix("当"), !nonConditionalDangCompounds.contains(where: s.hasPrefix) {
+            return "当"
+        }
+        if s.hasPrefix("等"), !nonConditionalDengCompounds.contains(where: s.hasPrefix), !isDurationWait(s) {
+            return "等"
+        }
+        return nil
+    }
+
+    private static func hasNonNounShiWithAction(in body: String) -> Bool {
+        var idx = body.startIndex
+        while let range = body[idx...].range(of: "时") {
+            let prefixInclusive = String(body[..<range.upperBound])
+            let after = String(body[range.upperBound...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,")))
+            if !after.isEmpty && !compoundShiNouns.contains(where: prefixInclusive.hasSuffix) {
+                let actionStarters = ["就","帮","请","立","马","赶","直","点","暂","停","关","开","发","按","截","告","提","通","切","退","回","输","搜","播","删","保","复","滑","滚","选","别","不"]
+                if actionStarters.contains(where: after.hasPrefix) {
+                    return true
+                }
+            }
+            idx = range.upperBound
+        }
+        return false
+    }
+
+    private static func isSingleClauseDanglingCondition(_ raw: String) -> Bool {
+        let edgeSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;：:…"))
+        var s = raw.trimmingCharacters(in: edgeSet)
+        guard !s.isEmpty else { return false }
+        if raw.contains("?") || raw.contains("？") || s.contains("什么时候") { return false }
+        if s.hasSuffix("吗") || s.hasSuffix("呢") { return false }
+
+        // Strip leading sequential connectors only (not desktop action verbs).
+        let seqConnectors = ["然后","接着","接下来","再","而且","并且"]
+        for _ in 0..<3 {
+            if let conn = seqConnectors.first(where: s.hasPrefix) {
+                let next = String(s.dropFirst(conn.count)).trimmingCharacters(in: edgeSet)
+                if !next.isEmpty { s = next } else { break }
+            } else { break }
+        }
+        // Strip leading courtesy prefixes if a conditional opener or monitoring noun follows.
+        var stripped = s
+        for _ in 0..<3 {
+            if let polite = ["请你帮我","请帮我","麻烦你","请你","帮我","给我","替我","麻烦","请","你","先"].first(where: stripped.hasPrefix) {
+                let next = String(stripped.dropFirst(polite.count)).trimmingCharacters(in: edgeSet)
+                if !next.isEmpty { stripped = next } else { break }
+            } else { break }
+        }
+        let target = (conditionalOpenerMatch(stripped) != nil || stripped.hasPrefix("画面") || stripped.hasPrefix("屏幕") || stripped.hasPrefix("在")) ? stripped : s
+        let hasQueryTitleLead = titleOrQueryVerbLeads.contains(where: stripped.hasPrefix)
+
+        // Pattern 1: Ends with a temporal/conditional clause terminator.
+        for suffix in consequentBoundaryMarkers where target.hasSuffix(suffix) {
+            guard !hasQueryTitleLead else { return false }
+            let stem = String(target.dropLast(suffix.count)).trimmingCharacters(in: edgeSet)
+            return stem.count >= 2
+        }
+        if target.hasSuffix("时") {
+            guard !hasQueryTitleLead else { return false }
+            guard !compoundShiNouns.contains(where: target.hasSuffix) else { return false }
+            let stem = String(target.dropLast()).trimmingCharacters(in: edgeSet)
+            guard stem.count >= 2 else { return false }
+            if conditionalOpenerMatch(target) != nil || target.hasPrefix("在") ||
+                conditionalEventPredicates.contains(where: stem.contains) {
+                return true
+            }
+            return false
+        }
+
+        // Pattern 2: Starts with an explicit conditional/waiting opener and has NO consequent clause yet.
+        guard let opener = conditionalOpenerMatch(target) else { return false }
+        let body = String(target.dropFirst(opener.count)).trimmingCharacters(in: edgeSet)
+        if body.isEmpty { return true }
+
+        // Check if body already contains a temporal terminator followed by a consequent.
+        for marker in consequentBoundaryMarkers {
+            if let range = body.range(of: marker) {
+                let after = String(body[range.upperBound...]).trimmingCharacters(in: edgeSet)
+                if !after.isEmpty { return false }
+            }
+        }
+        if hasNonNounShiWithAction(in: body) { return false }
+
+        // Check if body contains a comma separating condition from an actionable consequent.
+        if let comma = body.lastIndex(where: { "，,；;".contains($0) }) {
+            let afterComma = String(body[body.index(after: comma)...]).trimmingCharacters(in: edgeSet)
+            if !afterComma.isEmpty && !isSingleClauseDanglingCondition(afterComma) &&
+                (isInstruction(afterComma) || consequentLeadMarkers.contains(where: afterComma.hasPrefix)) {
+                return false
+            }
+        }
+
+        // Check if body contains an explicit consequent introducer (with non-empty condition before it and action after it).
+        for marker in consequentLeadMarkers {
+            var searchStart = body.startIndex
+            while let range = body[searchStart...].range(of: marker) {
+                if range.lowerBound > body.startIndex {
+                    let after = String(body[range.upperBound...]).trimmingCharacters(in: edgeSet)
+                    if !after.isEmpty {
+                        if marker == "就" {
+                            let withJiu = String(body[range.lowerBound...])
+                            if nonConsequentJiuWords.contains(where: withJiu.hasPrefix) {
+                                searchStart = range.upperBound
+                                continue
+                            }
+                        } else if marker == "再" {
+                            let beforeZai = body[..<range.lowerBound]
+                            let withZai = String(body[range.lowerBound...])
+                            if beforeZai.hasSuffix("不") || beforeZai.hasSuffix("别") ||
+                                nonConsequentZaiWords.contains(where: withZai.hasPrefix) {
+                                searchStart = range.upperBound
+                                continue
+                            }
+                        }
+                        return false
+                    }
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return true
+    }
+
+    /// True when `text` is a dangling conditional/temporal clause waiting for its consequent action
+    /// (e.g. "画面出现399的时候", "当出现地铁跑酷时", "等下载完成之后", "如果画面变绿了").
+    /// Strictly returns `false` for nouns/titles/questions ("打开倒计时", "24小时", "搜索花开的时候",
+    /// "查一下什么时候下雨", "查看实时天气", "打开时钟", "看看几点了") and complete short replies.
+    static func isDanglingCondition(_ text: String) -> Bool {
+        let trimmed = text.trimmed
+        guard !trimmed.isEmpty else { return false }
+        if isSingleClauseDanglingCondition(trimmed) { return true }
+        // Also catch a trailing dangling subclause after a comma/semicolon (outside quotes/dictation),
+        // e.g. "好的，当画面出现399的时候" — while keeping "当画面出现399的时候，帮我点暂停" false.
+        guard !trimmed.contains("“"), !trimmed.contains("「"), !trimmed.contains("\"") else { return false }
+        let normHead = TranscriptCursor.normalized(trimmed)
+        if dictationLeads.contains(where: normHead.hasPrefix) { return false }
+        if let lastSep = trimmed.lastIndex(where: { "，,；;".contains($0) }) {
+            let tail = String(trimmed[trimmed.index(after: lastSep)...]).trimmed
+            if !tail.isEmpty && isSingleClauseDanglingCondition(tail) {
+                return true
+            }
+        }
+        return false
+    }
+
     // An idle operator can disambiguate a complete utterance against the current
     // screen. Never use an unfamiliar verb as grounds for silently discarding it.
     private static func canInterpretVisually(_ raw: String) -> Bool {
         let trimmed = raw.trimmed
         guard !trimmed.isEmpty, trimmed.count <= 400, trimmed == trimmed.redacted else { return false }
         guard !ambientMarkers.contains(where: trimmed.contains) else { return false }
+        guard !isPureExclamation(trimmed) else { return false }
         let norm = TranscriptCursor.normalized(trimmed)
         return norm.count >= 2 && !fillers.contains(norm)
     }
@@ -128,12 +593,43 @@ struct SpeechCommands {
         "点击","点一下","点开","输入","写入","切换到","切换至","切到",
         "搜索一下","搜一下","搜一搜","搜索","检索","查找","帮我找一下","搜索一个",
         "请打开","帮我打开","打开我的","打开一下","打开一个","给我打开","打开这个","打开",
-        "发送给","我想看","我要看","我需要看","帮我看","给我看","替我看","想看","要看",
+        "发送给","发给","转发给","转给","传给","寄给","分享给","回复给","交给",
+        "我想看","我要看","我需要看","帮我看","给我看","替我看","想看","要看",
         "我要播放","我想播放","点播","帮我搜","我想搜","我要搜",
         "帮我将","帮我把","请将","请把","替我将","替我把","给我将","给我把","将","把",
         "拖动","拖到","移动到","移到","放到",
         "我想在","我要在","我需要在","帮我在","请你在","请在","在","通过","用"
     ]
+    private static let possessiveActionVerbs = [
+        "登录","登陆","打开","查看","进入","切换","切到","连接","绑定","编辑","修改",
+        "找","查","看","搜索","搜","播放","点击","点开","点","选择","选","关闭",
+        "删除","保存","发送","发给","回复","整理","同步","展示","显示"
+    ]
+    /// True when `raw` ends in a dangling preposition or verb+possessive tail
+    /// (e.g. "然后给", "帮我给", "登录一下我的", "把那个") without falsely matching nouns or short replies.
+    private static func isDanglingPrepositionOrPossessive(_ raw: String) -> Bool {
+        let phrase = TranscriptCursor.normalized(SpokenPrefix.clean(raw))
+        guard !phrase.isEmpty else { return false }
+        // Dangling "给" after optional connectors/prefaces (e.g. "然后给", "帮我给", "给"), never nouns like "打开补给".
+        var stripped = phrase[...]
+        let stripLeads = ["然后","接着","接下来","再","麻烦你","麻烦","请你","请","帮我","替我","给我","你能不能","能不能","能否","先"]
+        while let word = stripLeads.first(where: stripped.hasPrefix) {
+            stripped = stripped.dropFirst(word.count)
+        }
+        if stripped == "给" { return true }
+        // Dangling possessive tail after an action verb (e.g. "登录一下我的", "查看我的").
+        for poss in ["我的","你的","他的","她的"] where phrase.hasSuffix(poss) {
+            var stem = String(phrase.dropLast(poss.count))
+            for soft in ["一下","下","一个"] where stem.hasSuffix(soft) {
+                stem = String(stem.dropLast(soft.count))
+                break
+            }
+            if !stem.isEmpty && possessiveActionVerbs.contains(where: stem.hasSuffix) {
+                return true
+            }
+        }
+        return false
+    }
     private static let baPredicateMarkers = [
         "拖","移","动到","放","扔","丢","拉","拽","拿","取","存","保","发","送","复","拷","粘","贴",
         "剪","删","清","改","换","设","调","转","导","传","下","开","关","退","缩","置","藏",
@@ -163,11 +659,42 @@ struct SpeechCommands {
         guard !predicateZone.isEmpty else { return true }
         return !baPredicateMarkers.contains(where: predicateZone.contains)
     }
+    private static let bareIncompleteCorrectionStubs: Set<String> = [
+        "换成", "改成", "改为", "改搜", "换个", "换一个", "换人", "换对象",
+        "别发", "不要发", "先别发", "别发给", "不要发给", "先别发给"
+    ]
+    /// Non-recursive detector for bare incomplete correction stubs (e.g. "换成", "不对，改成", "先别发")
+    /// so `SpeechCommands.accept` holds them for the replacement target instead of emitting prematurely.
+    static func isIncompleteCorrectionStub(_ raw: String) -> Bool {
+        let edgeSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;…"))
+        var s = SpokenPrefix.clean(raw).trimmingCharacters(in: edgeSet)
+        guard !s.isEmpty else { return false }
+        let leads = [
+            "我说错了", "说错了", "不对不对", "不对", "先等一下", "等一下", "停一下", "等等",
+            "然后", "接着", "接下来", "再", "请你帮我", "请帮我", "麻烦你", "请你", "帮我", "替我", "给我", "麻烦", "请", "先"
+        ]
+        for _ in 0..<4 {
+            var matched = false
+            for lead in leads where s.hasPrefix(lead) {
+                if lead == "先", (s.hasPrefix("先别") || s.hasPrefix("先等")) { continue }
+                let next = String(s.dropFirst(lead.count)).trimmingCharacters(in: edgeSet)
+                if !next.isEmpty {
+                    s = next
+                    matched = true
+                    break
+                }
+            }
+            if !matched { break }
+        }
+        return bareIncompleteCorrectionStubs.contains(s)
+    }
     /// True when `pending` is strictly a bare verb/preface stub with no target noun yet
-    /// (e.g. "我想看", "我需要看我的", "搜索", "打开"), so silence timers must keep holding it for the object noun.
+    /// (e.g. "我想看", "我需要看我的", "搜索", "打开", "换成"), so silence timers must keep holding it for the object noun.
     var holdsIncompleteVerbStub: Bool {
         guard let raw = held(at: Date())?.trimmingCharacters(in: trim), !raw.isEmpty else { return false }
-        if preface(raw) || BrowserTask.pendingLocation(raw) || Self.isUnfinishedBaJiangClause(raw) { return true }
+        if preface(raw) || BrowserTask.pendingLocation(raw) || Self.isUnfinishedBaJiangClause(raw) ||
+            Self.isDanglingCondition(raw) || Self.isDanglingPrepositionOrPossessive(raw) ||
+            Self.isIncompleteCorrectionStub(raw) { return true }
         let phrase = TranscriptCursor.normalized(SpokenPrefix.clean(raw))
         if Self.trailingIncompleteVerbs.contains(where: phrase.hasSuffix) { return true }
         if phrase.hasSuffix("我的") || phrase.hasSuffix("的") {
@@ -186,7 +713,9 @@ struct SpeechCommands {
         if let last=s.last,"”’」』》\"".contains(last) {return false}
         let phrase=TranscriptCursor.normalized(s)
         guard !phrase.isEmpty else {return false}
-        if preface(s) || BrowserTask.pendingLocation(s) || Self.isUnfinishedBaJiangClause(s) {return true}
+        if preface(s) || BrowserTask.pendingLocation(s) || Self.isUnfinishedBaJiangClause(s) ||
+            Self.isDanglingCondition(s) || Self.isDanglingPrepositionOrPossessive(s) ||
+            Self.isIncompleteCorrectionStub(s) {return true}
         if Self.dictationLeads.contains(where:phrase.hasSuffix) {return true}
         if let ordinal=phrase.lastIndex(of:"第"),
            phrase[phrase.index(after:ordinal)...].allSatisfy({$0.isNumber || "一二三四五六七八九十百千万零两".contains($0)}) {
@@ -197,7 +726,16 @@ struct SpeechCommands {
         if ["然后播放","接着播放","再帮我播放","然后帮我播放","然后我想看","然后我要看","然后看"].contains(where:{phrase.hasSuffix($0) && phrase.count>$0.count}) &&
             !Self.dictationLeads.contains(where:phrase.contains) {return true}
         if phrase.hasSuffix("的"),["搜索","搜一下","检索","查找","播放","帮我找","想看","要看","需要看","帮我看","打开","点击","点开"].contains(where:phrase.contains) {return true}
-        if Self.trailingIncompleteVerbs.contains(where:phrase.hasSuffix) {return true}
+        if let matchedVerb = Self.trailingIncompleteVerbs.first(where: { phrase.hasSuffix($0) }) {
+            // A complete conditional clause ("等下载完成之后帮我打开", "当按钮亮起时帮我点击")
+            // supplies the implicit object referent from the condition clause itself.
+            let conditionalReferentVerbs: Set<String> = [
+                "打开","帮我打开","请打开","给我打开","打开一下","点击","点一下","点开"
+            ]
+            if !(conditionalReferentVerbs.contains(matchedVerb) && SpeechSteering.isConditionalFollowUp(s)) {
+                return true
+            }
+        }
         if phrase == "看" || phrase.hasSuffix("帮我看") {return true}
         if phrase.hasSuffix("搜") {
             let before=String(phrase.dropLast())
@@ -259,6 +797,7 @@ struct SpeechCommands {
         let dictating=protectsDictation(at:now)
         var s=dictating || openQuote(text) ? text.trimmed : text.trimmingCharacters(in:trim)
         if !dictating {
+            if prefix==nil && !expectReply && Self.isPureExclamation(s) {return []}
             if prefix==nil && !expectReply {s=SpokenPrefix.clean(s)}
             if !expectReply,prefix==nil,!(hasContext && Self.isClarification(s)),
                let filler=Self.fillers.first(where:s.hasPrefix) {
@@ -278,16 +817,21 @@ struct SpeechCommands {
             } else {
                 let phrase=TranscriptCursor.normalized(s)
                 if !contextual,["取消","取消前面","算了","不用了","不要","别","不对","先不弄了","不搜了","不用搜了"].contains(phrase) {return []}
-                if preface(prefix),!expectReply,!contextual,!preface(s),!isCandidate(s) {return []}
+                if preface(prefix),!expectReply,!contextual,!preface(s),!Self.isDanglingCondition(s),!isCandidate(s) {return []}
+                let prefixIsDanglingCondition = Self.isDanglingCondition(prefix)
                 let restart=contextual && ["不对","不是","说错","重新","改成","换成","不要","别","先别","字旁","偏旁","部首","同音","写成","打成"].contains(where:s.contains) ||
-                    AppTarget.launchText(s).explicit ||
+                    (!prefixIsDanglingCondition && AppTarget.launchText(s).explicit) ||
                     ["重新","改成","取消前面","算了","不用了","不要","别","不对","换成","还是"].contains(where:s.hasPrefix) ||
-                    (s.hasPrefix("请帮我") && !BrowserTask.pendingLocation(prefix)) ||
-                    AppTarget.requestedStart(s,apps:apps).map{SearchCommand.parse(s,target:$0) != nil} == true
+                    (s.hasPrefix("请帮我") && !BrowserTask.pendingLocation(prefix) && !prefixIsDanglingCondition) ||
+                    (!prefixIsDanglingCondition && AppTarget.requestedStart(s,apps:apps).map{SearchCommand.parse(s,target:$0) != nil} == true)
                 if !restart && !["然后","接着","接下来"].contains(prefix) {
-                    // Preserve an explicit app prefix if the ASR repeats the verb.
-                    let repeated=["搜索","输入","点击","查找","帮我","给我","替我"].first {prefix.hasSuffix($0) && s.hasPrefix($0)}
-                    s=joined(String(prefix.dropLast(repeated?.count ?? 0)),s)
+                    if prefixIsDanglingCondition {
+                        s = "\(prefix)，\(s)"
+                    } else {
+                        // Preserve an explicit app prefix if the ASR repeats the verb.
+                        let repeated=["搜索","输入","点击","查找","帮我","给我","替我"].first {prefix.hasSuffix($0) && s.hasPrefix($0)}
+                        s=joined(String(prefix.dropLast(repeated?.count ?? 0)),s)
+                    }
                 }
             }
         }
@@ -302,6 +846,8 @@ struct SpeechCommands {
             }
         }
         if !expectReply && !contextual && prefix == nil && !preface(s) &&
+            !Self.isDanglingCondition(s) && !Self.isDanglingPrepositionOrPossessive(s) &&
+            !Self.isIncompleteCorrectionStub(s) &&
             !isCandidate(s, context: hasContext) {return []}
         var result=[String]()
         if let app=AppTarget.requestedStart(s,apps:apps),let (launch,rest)=splitLaunch(s,app:app) {

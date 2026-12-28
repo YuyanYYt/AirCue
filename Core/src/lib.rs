@@ -93,6 +93,20 @@ pub(crate) enum Action {
         #[serde(default = "duration")]
         duration_ms: u16,
     },
+    Follow {
+        x: u16,
+        y: u16,
+        #[serde(default = "default_true")]
+        hold: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        w: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        h: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
     Stroke {
         points: Vec<Point>,
         #[serde(default = "stroke_duration")]
@@ -118,6 +132,8 @@ pub(crate) enum Action {
     },
     Key {
         keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u32>,
     },
     Text {
         text: String,
@@ -264,6 +280,10 @@ pub(crate) fn normalize_keys(keys: &mut [String]) -> bool {
         return false;
     }
     for key in keys.iter_mut() {
+        if key == " " {
+            *key = "SPACE".into();
+            continue;
+        }
         let k = key.trim().to_ascii_uppercase();
         *key = match k.as_str() {
             "COMMAND" | "⌘" => "CMD".into(),
@@ -274,6 +294,11 @@ pub(crate) fn normalize_keys(keys: &mut [String]) -> bool {
             "⇧" => "SHIFT".into(),
             "DELETE" | "⌫" => "BACKSPACE".into(),
             "FORWARDDELETE" | "⌦" => "FORWARD_DELETE".into(),
+            "ARROWUP" | "ARROW_UP" => "UP".into(),
+            "ARROWDOWN" | "ARROW_DOWN" => "DOWN".into(),
+            "ARROWLEFT" | "ARROW_LEFT" => "LEFT".into(),
+            "ARROWRIGHT" | "ARROW_RIGHT" => "RIGHT".into(),
+            "SPACEBAR" => "SPACE".into(),
             "COMMA" => ",".into(),
             "PERIOD" | "DOT" => ".".into(),
             "SLASH" => "/".into(),
@@ -287,10 +312,30 @@ pub(crate) fn normalize_keys(keys: &mut [String]) -> bool {
             "BACKTICK" | "GRAVE" => "`".into(),
             "PAGE_UP" => "PAGEUP".into(),
             "PAGE_DOWN" => "PAGEDOWN".into(),
-            _ => k,
+            _ => {
+                let bytes = k.as_bytes();
+                if bytes.len() == 4
+                    && bytes.starts_with(b"KEY")
+                    && bytes[3].is_ascii_alphabetic()
+                {
+                    (bytes[3] as char).to_string()
+                } else if bytes.len() == 6
+                    && bytes.starts_with(b"DIGIT")
+                    && bytes[5].is_ascii_digit()
+                {
+                    (bytes[5] as char).to_string()
+                } else if bytes.len() == 7
+                    && bytes.starts_with(b"NUMPAD")
+                    && bytes[6].is_ascii_digit()
+                {
+                    (bytes[6] as char).to_string()
+                } else {
+                    k
+                }
+            }
         }
     }
-    // Canonicalize modifier order (CTRL -> ALT -> SHIFT -> CMD or CMD -> CTRL -> ALT -> SHIFT)
+    // Canonicalize modifier order (CMD -> CTRL -> ALT -> SHIFT)
     // while keeping the primary non-modifier key at the end.
     if keys.len() >= 2 {
         let mod_count = keys.len() - 1;
@@ -308,6 +353,26 @@ pub(crate) fn normalize_keys(keys: &mut [String]) -> bool {
                     return false;
                 }
             }
+        }
+    }
+    // Safe single-key shortcuts (media players, editors, 3D tools, games) and SHIFT+letter/digit.
+    // SECURITY INVARIANT: Never relaxes CMD/CTRL/ALT chords (CMD+Q, CMD+W, CMD+ALT+ESC, etc. stay strictly blocked).
+    if keys.len() == 1 && keys[0].len() == 1 {
+        let b = keys[0].as_bytes()[0];
+        if b.is_ascii_uppercase()
+            || b.is_ascii_digit()
+            || matches!(
+                b,
+                b'[' | b']' | b'-' | b'=' | b',' | b'.' | b'/' | b';' | b'\'' | b'`'
+            )
+        {
+            return true;
+        }
+    }
+    if keys.len() == 2 && keys[0] == "SHIFT" && keys[1].len() == 1 {
+        let b = keys[1].as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return true;
         }
     }
     // Comprehensive macOS native keyboard shortcut whitelist (blocks dangerous OS chords
@@ -440,10 +505,16 @@ impl Action {
                 count,
                 button,
             } => {
-                *x <= 1000
-                    && *y <= 1000
-                    && (1..=3).contains(count)
-                    && matches!(button.as_str(), "left" | "right" | "middle")
+                if *x > 1000 || *y > 1000 {
+                    return Err("动作参数不符合本机限制（click 坐标 x/y 必须在 0..1000 范围内）。");
+                }
+                if !(1..=3).contains(count) {
+                    return Err("动作参数不符合本机限制（click 的 count 必须在 1..3 之间）。");
+                }
+                if !matches!(button.as_str(), "left" | "right" | "middle") {
+                    return Err("动作参数不符合本机限制（click 的 button 仅支持 left/right/middle）。");
+                }
+                true
             }
             ClickElement { id } => (1..=256).contains(id),
             Move {
@@ -454,20 +525,21 @@ impl Action {
                 dy,
                 speed,
             } => {
-                let coords_ok = if *relative == Some(true) {
-                    *x <= 1000
-                        && *y <= 1000
-                        && (dx.is_some() || dy.is_some())
-                        && dx.map_or(true, |v| (-1000..=1000).contains(&v))
-                        && dy.map_or(true, |v| (-1000..=1000).contains(&v))
-                } else {
-                    *x <= 1000
-                        && *y <= 1000
-                        && dx.map_or(true, |v| (-1000..=1000).contains(&v))
-                        && dy.map_or(true, |v| (-1000..=1000).contains(&v))
-                };
-                let speed_ok = speed.map_or(true, |s| s.is_finite() && (1.0..=10000.0).contains(&s));
-                coords_ok && speed_ok
+                if *x > 1000 || *y > 1000 {
+                    return Err("动作参数不符合本机限制（move 坐标 x/y 必须在 0..1000 范围内）。");
+                }
+                if *relative == Some(true) && dx.is_none() && dy.is_none() {
+                    return Err("动作参数不符合本机限制（move 在 relative=true 时必须提供 dx 或 dy 偏移量）。");
+                }
+                if dx.is_some_and(|v| !(-1000..=1000).contains(&v))
+                    || dy.is_some_and(|v| !(-1000..=1000).contains(&v))
+                {
+                    return Err("动作参数不符合本机限制（move 的偏移量 dx/dy 必须在 -1000..1000 之间）。");
+                }
+                if speed.is_some_and(|s| !s.is_finite() || !(1.0..=10000.0).contains(&s)) {
+                    return Err("动作参数不符合本机限制（move 的 speed 必须在 1..10000 之间）。");
+                }
+                true
             }
             Confirm { x, y, ms, button } => {
                 if let Some(b) = button {
@@ -496,7 +568,43 @@ impl Action {
                 from,
                 to,
                 duration_ms,
-            } => from.valid() && to.valid() && *duration_ms <= 5000,
+            } => {
+                if !from.valid() || !to.valid() {
+                    return Err("动作参数不符合本机限制（drag 的起点 from 与终点 to 坐标必须在 0..1000 范围内）。");
+                }
+                if *duration_ms > 5000 {
+                    return Err("动作参数不符合本机限制（drag 的 duration_ms 不能超过 5000 毫秒，请缩短时长或改用 mouse_down + move）。");
+                }
+                true
+            }
+            Follow {
+                x,
+                y,
+                hold: _,
+                w,
+                h,
+                duration_ms,
+                label,
+            } => {
+                if *x > 1000 || *y > 1000 {
+                    return Err("动作参数不符合本机限制（follow 坐标 x/y 必须在 0..1000 范围内）。");
+                }
+                if w.is_some_and(|v| !(8..=1000).contains(&v))
+                    || h.is_some_and(|v| !(8..=1000).contains(&v))
+                {
+                    return Err("动作参数不符合本机限制（follow 的目标尺寸 w/h 必须在 8..1000 范围内）。");
+                }
+                if duration_ms.is_some_and(|ms| !(200..=30000).contains(&ms)) {
+                    return Err("动作参数不符合本机限制（follow 的 duration_ms 必须在 200..30000 毫秒之间）。");
+                }
+                if !label
+                    .as_deref()
+                    .is_none_or(|s| s.is_empty() || (clean(s, 96) && !secret(s)))
+                {
+                    return Err("动作参数不符合本机限制（follow 的 label 不能超过 96 字且不能包含敏感凭据或控制字符）。");
+                }
+                true
+            }
             Stroke {
                 points,
                 duration_ms,
@@ -505,25 +613,51 @@ impl Action {
                 hold_end_ms,
             } => {
                 *button = button.trim().to_ascii_lowercase();
+                if !(2..=64).contains(&points.len()) {
+                    return Err("动作参数不符合本机限制（stroke 的 points 数量必须在 2..64 之间）。");
+                }
+                if !points.iter().all(Point::valid) {
+                    return Err("动作参数不符合本机限制（stroke 的所有坐标点必须在 0..1000 范围内）。");
+                }
+                if !(60..=8000).contains(duration_ms) {
+                    return Err("动作参数不符合本机限制（stroke 的 duration_ms 必须在 60..8000 毫秒之间）。");
+                }
+                if !matches!(button.as_str(), "left" | "right" | "middle") {
+                    return Err("动作参数不符合本机限制（stroke 的 button 仅支持 left/right/middle）。");
+                }
                 let arc_len: u32 = points
                     .windows(2)
                     .map(|w| w[0].x.abs_diff(w[1].x) as u32 + w[0].y.abs_diff(w[1].y) as u32)
                     .sum();
-                (2..=64).contains(&points.len())
-                    && points.iter().all(Point::valid)
-                    && (60..=8000).contains(duration_ms)
-                    && matches!(button.as_str(), "left" | "right" | "middle")
-                    && arc_len > 0
-                    && hold_end_ms.is_none_or(|ms| ms <= 1000)
+                if arc_len == 0 {
+                    return Err("动作参数不符合本机限制（stroke 的轨迹点不能全部重合，需产生有效位移）。");
+                }
+                if hold_end_ms.is_some_and(|ms| ms > 1000) {
+                    return Err("动作参数不符合本机限制（stroke 的 hold_end_ms 不能超过 1000 毫秒）。");
+                }
+                true
             }
             Scroll { x, y, dx, dy } => {
-                *x <= 1000
-                    && *y <= 1000
-                    && dx.unsigned_abs() <= 2400
-                    && dy.unsigned_abs() <= 2400
-                    && (*dx != 0 || *dy != 0)
+                if *x > 1000 || *y > 1000 {
+                    return Err("动作参数不符合本机限制（scroll 坐标 x/y 必须在 0..1000 范围内）。");
+                }
+                if *dx == 0 && *dy == 0 {
+                    return Err("动作参数不符合本机限制（scroll 的 dx 与 dy 不能同时为 0）。");
+                }
+                if dx.unsigned_abs() > 2400 || dy.unsigned_abs() > 2400 {
+                    return Err("动作参数不符合本机限制（scroll 的滚动幅度 dx/dy 绝对值不能超过 2400）。");
+                }
+                true
             }
-            Key { keys } => normalize_keys(keys),
+            Key { keys, hold_ms } => {
+                if hold_ms.is_some_and(|ms| !(25..=2500).contains(&ms)) {
+                    return Err("动作参数不符合本机限制（key 的 hold_ms 必须在 25..2500 毫秒之间）。");
+                }
+                if !normalize_keys(keys) {
+                    return Err("动作参数不符合本机限制（不支持的按键组合，禁止发送 CMD+W/CMD+Q 等系统关闭快捷键；关闭请用 close，单键请用 A-Z/0-9/方向键/SPACE）。");
+                }
+                true
+            }
             Text { text } => clean(text, 4096) && !secret(text),
             Search { text, scope, site } => {
                 clean(text, 200)
@@ -1339,6 +1473,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             | MouseDown { .. }
             | MouseUp { .. }
             | Drag { .. }
+            | Follow { .. }
             | Stroke { .. }
             | Search { .. }
             | Close { .. } => {
@@ -1395,7 +1530,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     if is_terminal_bundle(&bundle) {
         let dangerous = match &c.action {
             Text { text } => is_dangerous_shell(text),
-            Key { keys } => c.unverified_terminal && keys.iter().any(|k| k == "RETURN"),
+            Key { keys, .. } => c.unverified_terminal && keys.iter().any(|k| k == "RETURN"),
             _ => false,
         };
         if dangerous {
@@ -1411,6 +1546,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
                 | MouseDown { .. }
                 | MouseUp { .. }
                 | Drag { .. }
+                | Follow { .. }
                 | Stroke { .. }
                 | Text { .. }
                 | Key { .. }
@@ -1421,7 +1557,12 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     }
     if matches!(
         c.action,
-        Click { .. } | ClickElement { .. } | Action::Confirm { .. } | MouseDown { .. } | MouseUp { .. }
+        Click { .. }
+            | ClickElement { .. }
+            | Action::Confirm { .. }
+            | MouseDown { .. }
+            | MouseUp { .. }
+            | Follow { hold: true, .. }
     ) && c._role != "AXTextField"
         && is_irreversible_label(&c._label)
     {
@@ -1431,7 +1572,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             RiskLevel::High,
         );
     }
-    if let Key { keys } = &c.action {
+    if let Key { keys, .. } = &c.action {
         if keys.len() == 2
             && keys[0] == "CMD"
             && keys[1] == "BACKSPACE"
@@ -1477,6 +1618,8 @@ struct CompatibleCall {
     points: Option<serde_json::Value>,
     smooth: Option<serde_json::Value>,
     hold_end_ms: Option<serde_json::Value>,
+    hold: Option<serde_json::Value>,
+    hold_ms: Option<serde_json::Value>,
     #[serde(
         default,
         alias = "coordinate",
@@ -1640,6 +1783,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "sleep" => ("wait".into(), None, None),
         "run_bash" | "bash" => ("shell".into(), None, None),
         "polyline" | "path" | "drag_path" => ("stroke".into(), None, None),
+        "follow_hold" | "follow_hover" | "track_target" => ("follow".into(), None, None),
         value => (value.to_owned(), None, None),
     };
     let mut obj = json!({"kind": kind});
@@ -1702,9 +1846,9 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             }
             if number == 0
                 && ((matches!(key, "dx" | "dy") && kind != "scroll" && kind != "move")
-                    || (matches!(key, "w" | "h") && kind != "annotate")
+                    || (matches!(key, "w" | "h") && kind != "annotate" && kind != "follow")
                     || (key == "ms" && kind != "wait")
-                    || (key == "duration_ms" && kind != "drag" && kind != "stroke"))
+                    || (key == "duration_ms" && kind != "drag" && kind != "stroke" && kind != "follow"))
             {
                 continue;
             }
@@ -1758,7 +1902,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         }
     } else if matches!(
         kind.as_str(),
-        "click" | "move" | "mouse_down" | "mouse_up" | "confirm" | "inspect" | "scroll"
+        "click" | "move" | "mouse_down" | "mouse_up" | "confirm" | "inspect" | "scroll" | "follow"
     ) {
         let provided: Vec<&serde_json::Value> = [c.from.as_ref(), c.to.as_ref(), c.point.as_ref()]
             .into_iter()
@@ -1816,6 +1960,30 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         let n = parse_compatible_int(&hold_val)?;
         let hold_u16 = u16::try_from(n).ok()?;
         obj["hold_end_ms"] = json!(hold_u16);
+    }
+    if let Some(hold_val) = c.hold {
+        if kind != "follow" {
+            return None;
+        }
+        let b = match &hold_val {
+            serde_json::Value::Bool(b) => *b,
+            serde_json::Value::String(s) if s.eq_ignore_ascii_case("true") => true,
+            serde_json::Value::String(s) if s.eq_ignore_ascii_case("false") => false,
+            _ => return None,
+        };
+        obj["hold"] = json!(b);
+    } else if raw_kind == "follow_hold" {
+        obj["hold"] = json!(true);
+    } else if raw_kind == "follow_hover" {
+        obj["hold"] = json!(false);
+    }
+    if let Some(hold_ms_val) = c.hold_ms {
+        if kind != "key" {
+            return None;
+        }
+        let n = parse_compatible_int(&hold_ms_val)?;
+        let ms_u32 = u32::try_from(n).ok()?;
+        obj["hold_ms"] = json!(ms_u32);
     }
     if let Some(cmd) = c.command {
         if kind != "shell" {
@@ -1912,6 +2080,13 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                     obj["color"] = json!(norm);
                 }
                 _ => return None,
+            }
+        }
+    } else if kind == "follow" {
+        if let Some(label) = c.label {
+            let l = label.trim();
+            if !l.is_empty() {
+                obj["label"] = json!(l);
             }
         }
     }
@@ -2928,6 +3103,199 @@ clearAnnotations
             let (decision, _, risk) = review(&shell_ctx);
             assert_eq!(decision, Decision::Block, "catastrophic shell evasion MUST block: {catastrophic_cmd:?}");
             assert_eq!(risk, RiskLevel::High);
+        }
+    }
+
+    #[test]
+    fn single_keys_dom_aliases_hold_ms_and_strict_chord_blocking() {
+        // Safe single keys: A-Z, 0-9, safe punctuation, SHIFT+letter/digit, SHIFT+LEFT
+        for (raw, expected_keys) in [
+            (r#"{"kind":"key","keys":["w"]}"#, vec!["W"]),
+            (r#"{"kind":"key","keys":["S"]}"#, vec!["S"]),
+            (r#"{"kind":"key","keys":["Q"]}"#, vec!["Q"]),
+            (r#"{"kind":"key","keys":["E"]}"#, vec!["E"]),
+            (r#"{"kind":"key","keys":["F"]}"#, vec!["F"]),
+            (r#"{"kind":"key","keys":["M"]}"#, vec!["M"]),
+            (r#"{"kind":"key","keys":["0"]}"#, vec!["0"]),
+            (r#"{"kind":"key","keys":["9"]}"#, vec!["9"]),
+            (r#"{"kind":"key","keys":["["]}"#, vec!["["]),
+            (r#"{"kind":"key","keys":["]"]}"#, vec!["]"]),
+            (r#"{"kind":"key","keys":["-"]}"#, vec!["-"]),
+            (r#"{"kind":"key","keys":["="]}"#, vec!["="]),
+            (r#"{"kind":"key","keys":[","]}"#, vec![","]),
+            (r#"{"kind":"key","keys":["."]}"#, vec!["."]),
+            (r#"{"kind":"key","keys":["/"]}"#, vec!["/"]),
+            (r#"{"kind":"key","keys":[";"]}"#, vec![";"]),
+            (r#"{"kind":"key","keys":["'"]}"#, vec!["'"]),
+            (r#"{"kind":"key","keys":["`"]}"#, vec!["`"]),
+            (r#"{"kind":"key","keys":["SHIFT","s"]}"#, vec!["SHIFT", "S"]),
+            (r#"{"kind":"key","keys":["SHIFT","5"]}"#, vec!["SHIFT", "5"]),
+            (r#"{"kind":"key","keys":["SHIFT","LEFT"]}"#, vec!["SHIFT", "LEFT"]),
+            // DOM & model aliases
+            (r#"{"kind":"key","keys":["ArrowUp"]}"#, vec!["UP"]),
+            (r#"{"kind":"key","keys":["ARROW_UP"]}"#, vec!["UP"]),
+            (r#"{"kind":"key","keys":["ArrowDown"]}"#, vec!["DOWN"]),
+            (r#"{"kind":"key","keys":["ARROW_DOWN"]}"#, vec!["DOWN"]),
+            (r#"{"kind":"key","keys":["ArrowLeft"]}"#, vec!["LEFT"]),
+            (r#"{"kind":"key","keys":["ARROW_LEFT"]}"#, vec!["LEFT"]),
+            (r#"{"kind":"key","keys":["ArrowRight"]}"#, vec!["RIGHT"]),
+            (r#"{"kind":"key","keys":["ARROW_RIGHT"]}"#, vec!["RIGHT"]),
+            (r#"{"kind":"key","keys":["KeyW"]}"#, vec!["W"]),
+            (r#"{"kind":"key","keys":["KeyS"]}"#, vec!["S"]),
+            (r#"{"kind":"key","keys":["Digit5"]}"#, vec!["5"]),
+            (r#"{"kind":"key","keys":["Numpad7"]}"#, vec!["7"]),
+            (r#"{"kind":"key","keys":["Spacebar"]}"#, vec!["SPACE"]),
+            (r#"{"kind":"key","keys":[" "]}"#, vec!["SPACE"]),
+            (r#"{"kind":"key","keys":["SHIFT","KeyS"]}"#, vec!["SHIFT", "S"]),
+        ] {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_some(), "should validate: {raw} -> {v}");
+            assert_eq!(v["action"]["keys"], json!(expected_keys), "normalized keys mismatch for {raw}");
+        }
+
+        // Valid hold_ms (25..=2500) and review security invariant (secure == true STILL blocks)
+        for ok in [
+            r#"{"kind":"key","keys":["W"],"hold_ms":25}"#,
+            r#"{"kind":"key","keys":["KeyW"],"hold_ms":400}"#,
+            r#"{"kind":"key","keys":["SHIFT","S"],"hold_ms":2500}"#,
+        ] {
+            let v = validated(ok.as_bytes());
+            assert!(v.get("action").is_some(), "key with hold_ms should validate: {ok} -> {v}");
+            let mut c = ctx(&v["action"].to_string());
+            assert_eq!(review(&c).0, Decision::Allow);
+            assert_eq!(review(&c).2, RiskLevel::Medium);
+            c.secure = true;
+            assert_eq!(review(&c).0, Decision::Block);
+            assert_eq!(review(&c).2, RiskLevel::High);
+        }
+
+        // Out-of-range hold_ms and non-key hold_ms must be rejected
+        for bad in [
+            r#"{"kind":"key","keys":["W"],"hold_ms":24}"#,
+            r#"{"kind":"key","keys":["W"],"hold_ms":5000}"#,
+            r#"{"kind":"click","x":100,"y":100,"hold_ms":400}"#,
+        ] {
+            assert!(!valid(bad), "must reject invalid hold_ms: {bad}");
+        }
+
+        // SECURITY INVARIANT: Dangerous OS kill/close/lock/logout chords MUST stay blocked
+        for blocked in [
+            r#"{"kind":"key","keys":["CMD","Q"]}"#,
+            r#"{"kind":"key","keys":["CMD","W"]}"#,
+            r#"{"kind":"key","keys":["CMD","ALT","ESC"]}"#,
+            r#"{"kind":"key","keys":["CMD","CTRL","Q"]}"#,
+            r#"{"kind":"key","keys":["CMD","SHIFT","Q"]}"#,
+            r#"{"kind":"key","keys":["CMD","ALT","W"]}"#,
+            r#"{"kind":"key","keys":["CMD","OPTION","W"]}"#,
+            r#"{"kind":"key","keys":["CMD","SHIFT","W"]}"#,
+        ] {
+            let v = validated(blocked.as_bytes());
+            assert!(v.get("action").is_none(), "dangerous chord MUST remain blocked: {blocked} -> {v}");
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(err.contains("动作参数不符合本机限制"), "error must preserve base prefix: {err}");
+            assert!(err.contains("CMD+W") || err.contains("按键"), "error should give actionable key guidance: {err}");
+        }
+    }
+
+    #[test]
+    fn follow_action_validation_ffi_and_review() {
+        for ok in [
+            r#"{"kind":"follow","x":500,"y":500}"#,
+            r#"{"kind":"follow","x":120,"y":340,"hold":true,"w":80,"h":60,"duration_ms":4000,"label":"红色小球"}"#,
+            r#"{"kind":"follow","x":0,"y":1000,"hold":false,"w":8,"h":1000,"duration_ms":200,"label":""}"#,
+            r#"{"kind":"follow","x":400,"y":400,"duration_ms":30000}"#,
+            r#"{"kind":"follow_hold","x":250,"y":350,"w":64,"h":64}"#,
+            r#"{"kind":"follow_hover","x":250,"y":350,"w":64,"h":64}"#,
+            r#"{"kind":"track_target","point":[300,400],"w":100,"h":80}"#,
+        ] {
+            let v = validated(ok.as_bytes());
+            assert!(v.get("action").is_some(), "follow should validate: {ok} -> {v}");
+            assert_eq!(v["action"]["kind"], "follow");
+        }
+
+        // Verify default hold=true and alias implied hold flags
+        let default_follow = validated(br#"{"kind":"follow","x":500,"y":500}"#);
+        assert_eq!(default_follow["action"]["hold"], true);
+        let hover_follow = validated(br#"{"kind":"follow_hover","x":500,"y":500}"#);
+        assert_eq!(hover_follow["action"]["hold"], false);
+
+        // Invalid follow cases
+        for bad in [
+            r#"{"kind":"follow","x":1001,"y":500}"#,
+            r#"{"kind":"follow","x":500,"y":1001}"#,
+            r#"{"kind":"follow","x":500,"y":500,"w":7}"#,
+            r#"{"kind":"follow","x":500,"y":500,"h":1001}"#,
+            r#"{"kind":"follow","x":500,"y":500,"duration_ms":199}"#,
+            r#"{"kind":"follow","x":500,"y":500,"duration_ms":30001}"#,
+            r#"{"kind":"follow","x":500,"y":500,"label":"sk-proj-secret123456"}"#,
+            r#"{"kind":"click","x":100,"y":100,"hold":true}"#,
+        ] {
+            let v = validated(bad.as_bytes());
+            assert!(v.get("action").is_none(), "follow must reject invalid input: {bad} -> {v}");
+        }
+        let long_label = format!(r#"{{"kind":"follow","x":500,"y":500,"label":"{}"}}"#, "a".repeat(97));
+        assert!(!valid(&long_label));
+
+        // Review classification: Medium Allow normally, Confirm in strict/settings, Block in secure/vault
+        let rev_ok = reviewed(
+            br#"{"action":{"kind":"follow","x":500,"y":500,"hold":true,"w":120,"h":80},"bundle":"com.example.game","role":"AXGroup","label":"","secure":false,"strict":false}"#,
+        );
+        assert_eq!(rev_ok["decision"], "allow");
+        assert_eq!(rev_ok["risk"], "medium");
+
+        let rev_strict = reviewed(
+            br#"{"action":{"kind":"follow","x":500,"y":500,"hold":true},"bundle":"com.example.game","role":"AXGroup","label":"","secure":false,"strict":true}"#,
+        );
+        assert_eq!(rev_strict["decision"], "confirm");
+        assert_eq!(rev_strict["risk"], "medium");
+
+        let rev_secure = reviewed(
+            br#"{"action":{"kind":"follow","x":500,"y":500,"hold":true},"bundle":"com.example.game","role":"AXGroup","label":"","secure":true,"strict":false}"#,
+        );
+        assert_eq!(rev_secure["decision"], "block");
+        assert_eq!(rev_secure["risk"], "high");
+
+        let rev_vault = reviewed(
+            br#"{"action":{"kind":"follow","x":500,"y":500,"hold":true},"bundle":"com.1password.mac","role":"AXGroup","label":"","secure":false,"strict":false}"#,
+        );
+        assert_eq!(rev_vault["decision"], "block");
+        assert_eq!(rev_vault["risk"], "high");
+
+        let rev_settings = reviewed(
+            br#"{"action":{"kind":"follow","x":500,"y":500,"hold":true},"bundle":"com.apple.systemsettings","role":"AXGroup","label":"","secure":false,"strict":false}"#,
+        );
+        assert_eq!(rev_settings["decision"], "confirm");
+        assert_eq!(rev_settings["risk"], "high");
+    }
+
+    #[test]
+    fn actionable_validation_error_messages() {
+        let cases: &[(&str, &str)] = &[
+            (r#"{"kind":"key","keys":["CMD","Q"]}"#, "按键"),
+            (r#"{"kind":"key","keys":["W"],"hold_ms":5000}"#, "hold_ms"),
+            (r#"{"kind":"drag","from":{"x":10,"y":10},"to":{"x":500,"y":500},"duration_ms":6000}"#, "5000"),
+            (r#"{"kind":"drag","from":{"x":1001,"y":10},"to":{"x":500,"y":500}}"#, "from"),
+            (r#"{"kind":"move","x":0,"y":0,"relative":true}"#, "relative=true"),
+            (r#"{"kind":"move","x":100,"y":100,"speed":0.5}"#, "speed"),
+            (r#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":0}"#, "不能同时为 0"),
+            (r#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":3000}"#, "2400"),
+            (r#"{"kind":"follow","x":500,"y":500,"w":4}"#, "w/h"),
+            (r#"{"kind":"follow","x":500,"y":500,"duration_ms":50000}"#, "duration_ms"),
+            (r#"{"kind":"stroke","points":[{"x":10,"y":10},{"x":10,"y":10}]}"#, "重合"),
+            (r#"{"kind":"click","x":100,"y":100,"count":5}"#, "count"),
+        ];
+        for (raw, expected_detail) in cases {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_none(), "expected rejection for {raw}");
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(
+                err.contains("动作参数不符合本机限制"),
+                "missing standard prefix for {raw}: {err}"
+            );
+            assert!(
+                err.contains(expected_detail),
+                "missing actionable hint '{expected_detail}' for {raw}: {err}"
+            );
         }
     }
 }

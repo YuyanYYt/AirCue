@@ -56,6 +56,8 @@ actor Stub:ActionPlanner {
             try await LiveWave4Tests.run()
             try await LiveWave5Tests.run()
             try await LiveWave6ATests.run()
+            try await LiveWave6BTests.run()
+            try await LiveWave6CTrackerTests.run()
             try WebScopeTests.run()
             return
         }
@@ -728,6 +730,8 @@ actor Stub:ActionPlanner {
         try await LiveWave4Tests.run()
         try await LiveWave5Tests.run()
         try await LiveWave6ATests.run()
+        try await LiveWave6BTests.run()
+        try await LiveWave6CTrackerTests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")

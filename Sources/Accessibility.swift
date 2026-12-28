@@ -514,6 +514,44 @@ final class AXInspector: Sendable {
         return protected ? .protectedInput(at:point) : target?.item
     }
 
+    private static let disabledActionableRoles: Set<String> = [
+        "AXButton", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXLink", "AXTab"
+    ]
+
+    /// Lightweight read-only disabled-control probe at `point`.
+    /// Never reads `AXValue` or sensitive content, and never mutates `AXContext.items`.
+    /// Returns `true` ONLY when an actionable UI control explicitly reports `kAXEnabledAttribute == false`.
+    func isDisabledControl(pid: pid_t, at point: CGPoint) -> Bool {
+        guard canRead(pid), !IsSecureEventInputEnabled(),
+              point.x.isFinite, point.y.isFinite,
+              let window = focusedWindow(pid: pid),
+              var current = topmost(at: point, pid: pid) else { return false }
+        let deadline = DispatchTime.now() + .milliseconds(35)
+        for _ in 0..<4 {
+            guard DispatchTime.now() < deadline, !Task.isCancelled, !CFEqual(current, window) else { return false }
+            guard let v = attributes(current, [
+                kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXHiddenAttribute, "AXProtectedContent"
+            ]), let role = v[0] as? String else { return false }
+            let subrole = v[1] as? String ?? ""
+            if v[3] as? Bool == true ||
+                role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
+                v[4] as? Bool == true {
+                return false
+            }
+            if Self.disabledActionableRoles.contains(role) {
+                var owner: CFTypeRef?
+                if AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &owner) == .success,
+                   let owner, !CFEqual(owner, window) {
+                    return false
+                }
+                return (v[2] as? Bool) == false
+            }
+            guard let ancestor = parent(of: current, pid: pid) else { break }
+            current = ancestor
+        }
+        return false
+    }
+
     func focusInfo(pid: pid_t) -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
         if IsSecureEventInputEnabled() { return ("AXSecureTextField", nil, true, nil, true) }
         guard canRead(pid) else { return ("", nil, false, nil, false) }

@@ -5,14 +5,20 @@ import Foundation
 final class LiveDispatchGate: @unchecked Sendable {
     @TaskLocal static var current: LiveDispatchGate?
     private let lock = NSLock()
-    private enum State { case open, paused, cancelled }
-    private var state = State.open
+    private var hardPaused = false
+    private var softPaused = false
+    private var cancelled = false
     private var waiters = [UUID: CheckedContinuation<Void, Error>]()
     private var revision: UInt64 = 0
 
+    /// Invalidation generation: bumped ONLY on hard `pause()`, `invalidate()`, `cancel()`,
+    /// or `escalateSoftPauseToHardInvalidation()` — NEVER bumped by `softPause()`.
     var generation: UInt64 { lock.withLock { revision } }
-    var isPaused: Bool { lock.withLock { state == .paused } }
-    private var open: Bool { lock.withLock { state == .open } }
+    var isHardPaused: Bool { lock.withLock { !cancelled && hardPaused } }
+    var isSoftPaused: Bool { lock.withLock { !cancelled && softPaused } }
+    var isPaused: Bool { lock.withLock { !cancelled && (hardPaused || softPaused) } }
+    private var isOpenLocked: Bool { !cancelled && !hardPaused && !softPaused }
+    private var open: Bool { lock.withLock { isOpenLocked } }
 
     /// Synchronous AX reads can span an interruption after beforeInput().
     /// Check at the final mutation boundary without locking across an IPC.
@@ -30,7 +36,7 @@ final class LiveDispatchGate: @unchecked Sendable {
     static func checkDrag(since generation: UInt64?) throws {
         try Task.checkCancellation()
         guard let gate = current else { return }
-        guard gate.lock.withLock({ gate.state == .open && gate.revision == generation }) else {
+        guard gate.lock.withLock({ gate.isOpenLocked && gate.revision == generation }) else {
             throw InterruptedDrag()
         }
     }
@@ -49,30 +55,93 @@ final class LiveDispatchGate: @unchecked Sendable {
         try checkDrag(since: generation)
     }
 
+    /// Hard pause: halts dispatch AND bumps `generation` so stale pre-planned actions/batches are invalidated.
     @discardableResult
     func pause() -> Bool {
         lock.withLock {
-            guard state == .open else { return false }
+            guard !cancelled, !hardPaused else { return false }
             revision &+= 1
-            state = .paused
+            hardPaused = true
+            softPaused = false
             return true
         }
     }
 
-    func resume() { settle(.open) }
-    func cancel() { settle(.cancelled) }
+    /// Soft pause: temporarily halts dispatch WITHOUT bumping `generation` so harmless noise /
+    /// additive speech can resume seamlessly without invalidating pre-planned work.
+    @discardableResult
+    func softPause() -> Bool {
+        lock.withLock {
+            guard isOpenLocked else { return false }
+            softPaused = true
+            return true
+        }
+    }
 
-    private func settle(_ next: State) {
+    /// Clears ONLY `isSoftPaused`, never clearing a hard pause!
+    func resumeSoftPause() {
         let waiting = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
-            guard state != .cancelled else { return [] }
-            state = next
+            guard !cancelled, softPaused else { return [] }
+            softPaused = false
+            guard !hardPaused else { return [] }
             let result = Array(waiters.values)
             waiters.removeAll()
             return result
         }
         for item in waiting {
-            if next == .cancelled { item.resume(throwing: CancellationError()) }
-            else { item.resume() }
+            item.resume()
+        }
+    }
+
+    /// Promotes a soft pause (or open gate) to a hard pause AND bumps `generation`
+    /// so stale pre-planned actions and batches are strictly discarded.
+    @discardableResult
+    func escalateSoftPauseToHardInvalidation() -> Bool {
+        lock.withLock {
+            guard !cancelled, !hardPaused else { return false }
+            softPaused = false
+            hardPaused = true
+            revision &+= 1
+            return true
+        }
+    }
+
+    /// Bumps the invalidation generation without changing pause/cancel state.
+    @discardableResult
+    func invalidate() -> UInt64 {
+        lock.withLock {
+            revision &+= 1
+            return revision
+        }
+    }
+
+    func resume() {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+            guard !cancelled else { return [] }
+            hardPaused = false
+            softPaused = false
+            let result = Array(waiters.values)
+            waiters.removeAll()
+            return result
+        }
+        for item in waiting {
+            item.resume()
+        }
+    }
+
+    func cancel() {
+        let waiting = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+            guard !cancelled else { return [] }
+            cancelled = true
+            hardPaused = false
+            softPaused = false
+            revision &+= 1
+            let result = Array(waiters.values)
+            waiters.removeAll()
+            return result
+        }
+        for item in waiting {
+            item.resume(throwing: CancellationError())
         }
     }
 
@@ -83,17 +152,17 @@ final class LiveDispatchGate: @unchecked Sendable {
         var suspended = false
         while true {
             try Task.checkCancellation()
-            switch lock.withLock({ state }) {
-            case .open: return suspended
-            case .cancelled: throw CancellationError()
-            case .paused: break
+            let state: (cancelled: Bool, paused: Bool) = lock.withLock {
+                (cancelled, hardPaused || softPaused)
             }
+            if state.cancelled { throw CancellationError() }
+            if !state.paused { return suspended }
             suspended = true
             let id = UUID()
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     let parked = lock.withLock {
-                        guard state == .paused, !Task.isCancelled else { return false }
+                        guard !cancelled, (hardPaused || softPaused), !Task.isCancelled else { return false }
                         waiters[id] = continuation
                         return true
                     }

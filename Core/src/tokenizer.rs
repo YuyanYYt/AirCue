@@ -1483,7 +1483,7 @@ fn parse_key_combo(rest: &str) -> Result<Value, String> {
     if !normalize_keys(&mut keys) {
         return Err(format!("不支持或受限的快捷键: {raw}"));
     }
-    wrap_action(Action::Key { keys })
+    wrap_action(Action::Key { keys, hold_ms: None })
 }
 
 fn parse_sleep(rest: &str) -> Result<Value, String> {

@@ -158,7 +158,7 @@ struct UnitPoint: Codable, Equatable, Sendable {
 }
 
 enum Kind: String, Codable, Sendable, CaseIterable {
-    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, scroll, inspect, key, text, search, activate, close, wait, done, ask, annotate, clearAnnotations = "clear_annotations", shell, stroke
+    case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, follow, scroll, inspect, key, text, search, activate, close, wait, done, ask, annotate, clearAnnotations = "clear_annotations", shell, stroke
 }
 
 enum CloseTarget: String, Codable, Equatable, Sendable, CaseIterable {
@@ -311,6 +311,8 @@ struct Action: Codable, Equatable, Sendable {
     var points: [UnitPoint]?
     var smooth: Bool?
     var hold_end_ms: Int?
+    var hold: Bool?
+    var hold_ms: Int?
     var point: UnitPoint? {
         if kind == .move, relative == true { return nil }
         if let x, let y { return UnitPoint(x,y) }
@@ -325,6 +327,43 @@ struct Action: Codable, Equatable, Sendable {
     }
     var effect: Bool { ![.move, .release, .inspect, .wait, .done, .ask, .annotate, .clearAnnotations].contains(kind) }
     var isAnnotation: Bool { kind == .annotate || kind == .clearAnnotations }
+    private static let printableKeyTokens: Set<String> = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        "[", "]", "-", "=", ",", ".", "/", ";", "'", "`", "\\",
+        "MINUS", "EQUAL", "COMMA", "PERIOD", "SLASH", "SEMICOLON",
+        "APOSTROPHE", "GRAVE", "BACKSLASH", "LEFTBRACKET", "RIGHTBRACKET"
+    ]
+    var isPrintableCharacterKey: Bool {
+        guard kind == .key, let keys, !keys.isEmpty else { return false }
+        let norm = keys.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+        if norm.count == 1 {
+            return Self.printableKeyTokens.contains(norm[0])
+        }
+        if norm.count == 2 {
+            return norm[0] == "SHIFT" && Self.printableKeyTokens.contains(norm[1])
+        }
+        return false
+    }
+    var isPasteShortcut: Bool {
+        guard kind == .key, let keys, keys.count >= 2 else { return false }
+        let norm = keys.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+        guard norm.count >= 2, norm.last == "V" else { return false }
+        let mods = norm.dropLast()
+        let allowedMods: Set<String> = ["CMD", "COMMAND", "SHIFT", "ALT", "OPT", "OPTION"]
+        guard mods.allSatisfy({ allowedMods.contains($0) }) else { return false }
+        return mods.contains("CMD") || mods.contains("COMMAND")
+    }
+    var mutatesTerminalLine: Bool {
+        if kind == .text {
+            return !(text ?? "").isEmpty
+        }
+        guard kind == .key, let keys, !keys.isEmpty else { return false }
+        if isPrintableCharacterKey || isPasteShortcut { return true }
+        let norm = keys.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+        return norm.count == 1 && ["BACKSPACE", "DELETE", "FORWARD_DELETE", "SPACE"].contains(norm[0])
+    }
     var desc: String {
         desc(coordinateSpace: .norm1000, imageSize: nil)
     }
@@ -353,6 +392,12 @@ struct Action: Codable, Equatable, Sendable {
         case .mouseDown: return "按下鼠标 \(formatPoint(x ?? 0, y ?? 0))"
         case .mouseUp: return "松开鼠标 \(formatPoint(x ?? 0, y ?? 0))"
         case .drag: return "拖动到 \(formatPoint(to?.x ?? 0, to?.y ?? 0))"
+        case .follow:
+            let mode = (hold == false) ? "悬停跟随" : "持续跟随"
+            if let label, !label.trimmed.isEmpty {
+                return "\(mode)「\(label.trimmed)」\(formatPoint(x ?? 0, y ?? 0))"
+            }
+            return "\(mode) \(formatPoint(x ?? 0, y ?? 0))"
         case .stroke:
             let count = points?.count ?? 0
             if let last = points?.last {
@@ -361,7 +406,12 @@ struct Action: Codable, Equatable, Sendable {
             return "路径拖动 \(count) 点"
         case .scroll: return "滚动页面 (\(dx ?? 0), \(dy ?? 0))"
         case .inspect: return "检查位置 \(formatPoint(x ?? 0, y ?? 0))"
-        case .key: return "按下 " + (keys ?? []).joined(separator: " + ")
+        case .key:
+            let combo = (keys ?? []).joined(separator: " + ")
+            if let hold_ms, hold_ms > 0 {
+                return "按住 \(combo) \(hold_ms)ms"
+            }
+            return "按下 " + combo
         case .text: return "输入文字 · \((text ?? "").count) 字"
         case .search: return scope?.title ?? "应用内搜索"
         case .activate: return "切换到 " + (app ?? "")
@@ -384,6 +434,7 @@ struct Action: Codable, Equatable, Sendable {
         case .move: return "cursorarrow.motionlines"
         case .release: return "hand.raised"
         case .drag, .stroke: return "hand.draw"
+        case .follow: return "target"
         case .scroll: return "scroll"
         case .inspect: return "viewfinder"
         case .key: return "keyboard"
@@ -515,6 +566,8 @@ extension CGRect {
 }
 
 struct Picture: @unchecked Sendable {
+    static let sampleWidth = 320
+    static let sampleHeight = 200
     let image: CGImage
     let sample: [UInt8]
     private let quality: Double
@@ -551,7 +604,7 @@ struct Picture: @unchecked Sendable {
     init(_ image: CGImage, quality: Double = 0.72) throws {
         self.image = image
         self.quality = quality
-        sample = try Self.luma(image, width: 320, height: 200)
+        sample = try Self.luma(image, width: Self.sampleWidth, height: Self.sampleHeight)
     }
 
     private func encodeJPEG() throws -> Data {
@@ -610,6 +663,72 @@ struct Picture: @unchecked Sendable {
         if edges>=32 {return same*100 >= edges*66 && absolute<86*46*25}
         return abs(shift)<52 && absolute<86*46*10 && outliers<86
     }
+
+    /// Computes remaining sleep duration (ms) for a non-conditional short `wait` anchored to screenshot
+    /// capture time. Returns `0` immediately when the screen/control already changed during VLM RTT
+    /// or when `elapsedSinceShotMs >= requestedMs`.
+    static func remainingShortWaitMs(
+        requestedMs: Int,
+        elapsedSinceShotMs: Int,
+        changedDuringRTT: Bool,
+        minResidualMs: Int = 80
+    ) -> Int {
+        guard !changedDuringRTT, requestedMs > 0 else { return 0 }
+        let elapsed = max(0, elapsedSinceShotMs)
+        let residual = requestedMs - elapsed
+        guard residual > 0 else { return 0 }
+        let floorMs = min(max(0, minResidualMs), residual)
+        return max(residual, floorMs)
+    }
+
+    /// Computes the fraction (`0.0...1.0`) of changed luma pixels (`absDiff > 20`, matching `Core.change`)
+    /// inside a local ROI around `normalizedCenter` (Quartz top-left `0...1` coordinates).
+    /// Zero allocations on `Picture.sample` (`320x200`); returns `0` on mismatched dimensions.
+    static func localROIChange(
+        before: [UInt8],
+        after: [UInt8],
+        normalizedCenter: CGPoint,
+        sampleWidth: Int = Picture.sampleWidth,
+        sampleHeight: Int = Picture.sampleHeight,
+        halfW: Int = 18,
+        halfH: Int = 12
+    ) -> Double {
+        guard sampleWidth > 0, sampleHeight > 0, halfW >= 0, halfH >= 0,
+              normalizedCenter.x.isFinite, normalizedCenter.y.isFinite else {
+            return 0
+        }
+        let (expected, overflow) = sampleWidth.multipliedReportingOverflow(by: sampleHeight)
+        guard !overflow, expected > 0,
+              before.count == expected, after.count == expected else {
+            return 0
+        }
+        let nx = min(1.0, max(0.0, Double(normalizedCenter.x)))
+        let ny = min(1.0, max(0.0, Double(normalizedCenter.y)))
+        let cx = min(sampleWidth - 1, max(0, Int((nx * Double(sampleWidth - 1)).rounded())))
+        let cy = min(sampleHeight - 1, max(0, Int((ny * Double(sampleHeight - 1)).rounded())))
+        let x0 = max(0, cx - halfW)
+        let x1 = min(sampleWidth - 1, cx + halfW)
+        let y0 = max(0, cy - halfH)
+        let y1 = min(sampleHeight - 1, cy + halfH)
+        var changed = 0
+        var total = 0
+        before.withUnsafeBufferPointer { a in
+            after.withUnsafeBufferPointer { b in
+                for y in y0...y1 {
+                    let row = y * sampleWidth
+                    for x in x0...x1 {
+                        let i = row + x
+                        if abs(Int(a[i]) - Int(b[i])) > 20 {
+                            changed += 1
+                        }
+                        total += 1
+                    }
+                }
+            }
+        }
+        guard total > 0 else { return 0 }
+        return Double(changed) / Double(total)
+    }
 }
 
 struct Observation: Sendable {
@@ -626,6 +745,7 @@ struct Observation: Sendable {
     var isDesktop=false
     var isIsolatedUnderlay=false
     var windowBounds:CGRect?
+    var capturedTicks: UInt64 = DispatchTime.now().uptimeNanoseconds
     var effectiveWindowBounds:CGRect { windowBounds ?? ax.windowFrame ?? bounds }
     var hasStructure:Bool {WindowFrames.hasContent(picture.sample)}
     var contentControls:Int {ax.items.filter{!$0.windowControl}.count}
@@ -648,7 +768,8 @@ struct Observation: Sendable {
             focusedEditableAncestor:ax.focusedEditableAncestor,windowControlCount:ax.windowControlCount)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
-                    isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds)
+                    isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds,
+                    capturedTicks:capturedTicks)
     }
     func sameWindow(_ next:Self)->Bool {
         if isDesktop && next.isDesktop {
@@ -707,9 +828,22 @@ struct Observation: Sendable {
         } else if action.kind == .key || action.kind == .text || action.id != nil {
             guard pid==next.pid else {return .window}
         }
-        if action.kind == .drag || action.kind == .stroke {
-            // Allow drag/stroke destinations across dynamic preview canvases as long as
+        if action.kind == .drag || action.kind == .stroke || action.kind == .follow {
+            // Allow drag/stroke/follow destinations across dynamic preview canvases as long as
             // the target window itself has not changed.
+            if afterReview, Core.change(picture.sample, next.picture.sample) >= 0.009 { return .review }
+            return nil
+        }
+        if action.kind == .mouseUp {
+            // Exempt in-place or dynamic-preview mouseUp from `.patch`/`.destination` mismatch so a
+            // moving drag preview cannot strand the held button, while still enforcing window,
+            // title, sharing, secure-input, and afterReview checks.
+            if action.x != nil || action.y != nil {
+                guard !next.limitedSharing, !next.ax.secure else { return .window }
+                if isDesktop {
+                    guard pid == next.pid else { return .window }
+                }
+            }
             if afterReview, Core.change(picture.sample, next.picture.sample) >= 0.009 { return .review }
             return nil
         }
@@ -907,6 +1041,239 @@ struct ProgressGuard {
         let toggleTerms = ["播放", "暂停", "静音", "取消静音", "play", "pause", "mute", "unmute", "toggle"]
         return toggleTerms.contains(where: lower.contains)
     }
+    struct ConditionalWaitBudget: Equatable, Sendable {
+        var maxPolls: Int = 15
+        var maxWallSeconds: Double = 60.0
+        var polls: Int = 0
+        var startedAt: ContinuousClock.Instant? = nil
+
+        mutating func recordPoll(now: ContinuousClock.Instant = .now) -> String? {
+            if startedAt == nil {
+                startedAt = now
+            }
+            polls += 1
+            let elapsedSeconds = elapsed(at: now)
+            if polls > maxPolls || elapsedSeconds > maxWallSeconds {
+                let elapsedSec = max(1, Int(elapsedSeconds.rounded()))
+                return "已持续等待观察 \(polls - 1) 次（约 \(elapsedSec) 秒），目标条件仍未出现，已暂停等待。请告知是否继续或更换操作。"
+            }
+            return nil
+        }
+
+        func elapsed(at now: ContinuousClock.Instant = .now) -> Double {
+            guard let startedAt else { return 0 }
+            let d = startedAt.duration(to: now)
+            return Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+        }
+
+        mutating func reset() {
+            polls = 0
+            startedAt = nil
+        }
+    }
+
+    static func isCompoundConditionalGoal(_ goal: String) -> Bool {
+        let trimmed = goal.trimmed
+        guard trimmed.count >= 4 else { return false }
+        let lower = trimmed.lowercased()
+
+        // Explicit Chinese "直到..." monitoring loop
+        if trimmed.contains("直到") {
+            return true
+        }
+
+        let visualStateTriggers = [
+            "出现", "变成", "变为", "变绿", "变红", "变蓝", "变亮", "变暗", "变黑", "变白",
+            "显示", "弹出", "跳出", "好了", "亮起", "消失", "完成", "结束", "出来",
+            "刷出", "加载", "下载", "导出", "渲染", "编译", "安装", "到达",
+            "倒计时", "进度", "画面", "屏幕", "看到"
+        ]
+        let actionTriggers = [
+            "暂停", "点击", "点", "按", "停止", "停", "关闭", "关", "打开",
+            "开", "截屏", "截图", "告诉", "提醒", "继续", "发送", "保存", "运行", "提交", "切换"
+        ]
+
+        // "等到..." / "一直等..." / "等...完成后/完后/完再/好了/结束/出现..."
+        if trimmed.contains("等到") || trimmed.contains("一直等") {
+            return true
+        }
+        if trimmed.contains("等") {
+            let waitCompletions = [
+                "完成后", "完后", "完再", "完就", "好了", "好后", "好再",
+                "结束", "出现", "出来", "变绿", "变红", "变蓝", "变亮", "变暗", "变黑", "变白",
+                "弹出", "跳出", "亮起", "消失",
+                "加载完", "下载完", "导出完", "渲染完", "编译完", "运行完", "安装完"
+            ]
+            if waitCompletions.contains(where: trimmed.contains) {
+                return true
+            }
+        }
+
+        // "...的时候..." paired with visual/state trigger (e.g. "画面出现399的时候帮我点暂停")
+        if trimmed.contains("的时候") && visualStateTriggers.contains(where: trimmed.contains) {
+            return true
+        }
+
+        // "当...出现/完成/...时/后/再/就"
+        if trimmed.contains("当") &&
+            visualStateTriggers.contains(where: trimmed.contains) &&
+            ["时", "后", "再", "就"].contains(where: trimmed.contains) {
+            return true
+        }
+
+        // "一旦/只要" + visual/state trigger
+        if (trimmed.contains("一旦") || trimmed.contains("只要")) &&
+            visualStateTriggers.contains(where: trimmed.contains) {
+            return true
+        }
+
+        // "如果/要是/假如/倘若" + visual/state trigger + consequent cue/action
+        if ["如果", "要是", "假如", "倘若"].contains(where: trimmed.contains) &&
+            visualStateTriggers.contains(where: trimmed.contains) &&
+            (actionTriggers.contains(where: trimmed.contains) || ["就", "再", "便", "立刻", "马上", "直接"].contains(where: trimmed.contains)) {
+            return true
+        }
+
+        // Direct completion/appearance + follow-up action ("下载完成后打开", "出现399时点暂停", "出现399就暂停")
+        let completionMarkers = ["完成后", "下载完后", "加载完后", "导出完后", "渲染完后", "编译完后", "结束后", "倒计时结束"]
+        if completionMarkers.contains(where: trimmed.contains) && actionTriggers.contains(where: trimmed.contains) {
+            return true
+        }
+        if ["出现", "看到", "显示", "变成", "变为", "变绿", "变红", "变蓝", "变亮", "变暗", "变黑", "变白", "弹出", "跳出", "好了", "亮起", "消失"].contains(where: trimmed.contains) &&
+            ["时", "的时候", "之后", "以后", "就", "再"].contains(where: trimmed.contains) &&
+            actionTriggers.contains(where: trimmed.contains) {
+            return true
+        }
+
+        // English conditional monitoring goals
+        let enStateWords = ["appears", "appear", "shows", "finishes", "finish", "finished", "completes", "complete", "completed", "done", "reaches", "turns", "changes", "loads", "ready", "ends"]
+        let enActionWords = ["click", "pause", "stop", "open", "press", "tap", "close", "tell", "notify", "then"]
+        if (lower.contains("wait until") || lower.contains("wait for") || lower.contains("until ")) &&
+            enStateWords.contains(where: lower.contains) {
+            return true
+        }
+        if (lower.contains("when ") || lower.contains("once ") || lower.contains("as soon as ")) &&
+            enStateWords.contains(where: lower.contains) &&
+            enActionWords.contains(where: lower.contains) {
+            return true
+        }
+        return false
+    }
+
+    private struct ToggleClickSpot: Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+        let point: CGPoint
+        var count: Int
+    }
+
+    private static let toggleRepeatWarningMessage =
+        "【状态核对提醒】你刚刚已点击过该坐标一次；若该按钮是播放/暂停或开关控件，重复点击会反向切换状态。请先核对当前画面：若已在播放且正在等待条件，请使用 wait(wait_mode=\"condition\") 观察，不要重复点击同一按钮。"
+
+    private static func isCalculatorApp(_ frame: Observation) -> Bool {
+        let bundleLower = frame.bundle.trimmed.lowercased()
+        let nameLower = frame.name.trimmed.lowercased()
+        let titleLower = frame.ax.windowTitle.trimmed.lowercased()
+        return bundleLower.contains("calculator") ||
+            nameLower.contains("calculator") || frame.name.contains("计算器") ||
+            titleLower.contains("calculator") || frame.ax.windowTitle.contains("计算器")
+    }
+
+    private static func isRepeatableClickExclusion(role: String, label: String) -> Bool {
+        if ["AXIncrementor", "AXStepper"].contains(role) {
+            return true
+        }
+        let trimmed = label.trimmed
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+
+        // Calculator digits / arithmetic / clear keys (exact or pure-symbol match to avoid false positives)
+        let exactNumericAndCalc: Set<String> = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+            "+", "-", "−", "×", "÷", "*", "/", "=", ".", "%", "±", "+/-",
+            "c", "ac", "ce", "清除", "退格", "clear", "all clear", "backspace",
+            "<", ">", "‹", "›", "«", "»", "←", "→", "↑", "↓", "▲", "▼", "◀", "▶"
+        ]
+        if exactNumericAndCalc.contains(lower) {
+            return true
+        }
+        let arithChars = CharacterSet(charactersIn: "0123456789+-−×÷*/=.%± ")
+        if trimmed.unicodeScalars.allSatisfy({ arithChars.contains($0) }) {
+            return true
+        }
+
+        // Stepper / zoom / pagination / scroll / volume / undo-redo Chinese terms
+        let cnRepeatableTerms = [
+            "加", "减", "放大", "缩小", "上一页", "下一页", "下一步", "上一步",
+            "增加", "减少", "点赞", "撤销", "重做", "清除", "退格",
+            "音量", "调大", "调小", "快进", "快退", "上翻", "下翻"
+        ]
+        if cnRepeatableTerms.contains(where: trimmed.contains) {
+            return true
+        }
+
+        // English repeatable controls (matched on ASCII word boundaries to avoid substring collisions like "playback")
+        let asciiWords = Set(
+            lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        )
+        let enRepeatableWords: Set<String> = [
+            "next", "prev", "previous", "plus", "minus", "increment", "decrement",
+            "undo", "redo", "axincrementor", "axstepper", "upvote", "like", "volume"
+        ]
+        if !asciiWords.isDisjoint(with: enRepeatableWords) {
+            return true
+        }
+        if lower.contains("zoom in") || lower.contains("zoom out") ||
+            lower.contains("page up") || lower.contains("page down") {
+            return true
+        }
+        return false
+    }
+
+    private static func goalRequestsExplicitMultiClick(_ goal: String) -> Bool {
+        let lower = goal.trimmed.lowercased()
+        guard !lower.isEmpty else { return false }
+        let phrases = [
+            "连点", "点两次", "多点几下", "点击2次", "点击两次",
+            "连击", "点两下", "点几下", "多点几次", "点击多次",
+            "点三次", "点击3次", "点击三次",
+            "click twice", "multiple times"
+        ]
+        return phrases.contains(where: lower.contains)
+    }
+
+    mutating func toggleRepeatWarningIfNeeded(
+        for action: Action,
+        in frame: Observation,
+        goal: String,
+        targetLabel: String?
+    ) -> String? {
+        if Self.isRepeatableEditShortcut(action) { return nil }
+        guard [.click, .clickElement].contains(action.kind),
+              let point = try? action.target(in: frame) else { return nil }
+        if Self.isCalculatorApp(frame) || Self.goalRequestsExplicitMultiClick(goal) {
+            return nil
+        }
+        let resolvedRole = Self.hitRole(for: action, in: frame)
+        let resolvedLabel = Self.hitLabel(for: action, in: frame, explicitLabel: targetLabel ?? "")
+        if Self.isRepeatableClickExclusion(role: resolvedRole, label: resolvedLabel) {
+            return nil
+        }
+        if let idx = recentToggleClickSpots.firstIndex(where: {
+            $0.pid == frame.pid &&
+            $0.window == frame.windowID &&
+            hypot($0.point.x - point.x, $0.point.y - point.y) <= 18
+        }) {
+            recentToggleClickSpots[idx].count += 1
+            return recentToggleClickSpots[idx].count == 2 ? Self.toggleRepeatWarningMessage : nil
+        }
+        recentToggleClickSpots.append(ToggleClickSpot(pid: frame.pid, window: frame.windowID, point: point, count: 1))
+        if recentToggleClickSpots.count > 12 {
+            recentToggleClickSpots.removeFirst(recentToggleClickSpots.count - 12)
+        }
+        return nil
+    }
+
     private var previous: Action?
     private var previousPID: pid_t?
     private var same = 0
@@ -916,9 +1283,15 @@ struct ProgressGuard {
     private(set) var blockedRepeatCount = 0
     private(set) var consecutiveBlockedRepeats = 0
     private(set) var interactionStateRevision = 0
+    var conditionalWaitBudget = ConditionalWaitBudget()
+    var conditionalWaitPolls: Int { conditionalWaitBudget.polls }
+    var conditionalWaitStartedAt: ContinuousClock.Instant? { conditionalWaitBudget.startedAt }
+    private var pendingConditionalWaitPollFromBefore = false
+    private var recentToggleClickSpots: [ToggleClickSpot] = []
     private var lastPoint: CGPoint?
     private var lastEndPoint: CGPoint?
     private var lastEffectiveInteractionPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
+    private(set) var lastClickWasCooldownTransient: Bool = false
     private var lastAdvanceWasNonClick = false
     private var lastBlockedPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
     private var stagnantClicks: [StagnantSpot] = []
@@ -935,6 +1308,7 @@ struct ProgressGuard {
         consecutiveSameRun = 0
         consecutiveBlockedRepeats = 0
         lastBlockedPoint = nil
+        lastClickWasCooldownTransient = false
     }
 
     private static func matchesSpot(_ spot: StagnantSpot, at point: CGPoint, in frame: Observation) -> Bool {
@@ -1242,7 +1616,7 @@ struct ProgressGuard {
                 lastAdvanceWasNonClick = false
                 interactionStateRevision += 1
             }
-        } else if [.text, .drag, .stroke, .key, .search, .activate, .shell].contains(action.kind) {
+        } else if [.text, .drag, .stroke, .follow, .key, .search, .activate, .shell].contains(action.kind) {
             // Exclude passive full-window `.screen` noise on non-editable `.key`/`.drag`/`.stroke`
             // (e.g. background video motion or distant web notification).
             if let ev = evidence, ev == .screen, [.key, .drag, .stroke].contains(action.kind) {
@@ -1260,7 +1634,24 @@ struct ProgressGuard {
             interactionStateRevision += 1
         }
     }
-    mutating func before(_ action: Action, in frame: Observation) throws {
+    mutating func before(
+        _ action: Action,
+        in frame: Observation,
+        isConditionalWait: Bool = false,
+        now: ContinuousClock.Instant = .now
+    ) throws {
+        if action.kind == .wait && isConditionalWait {
+            if let timeoutReason = conditionalWaitBudget.recordPoll(now: now) {
+                throw DiveError(timeoutReason)
+            }
+            pendingConditionalWaitPollFromBefore = true
+            previous = action
+            lastPoint = nil
+            lastEndPoint = nil
+            previousPID = frame.pid
+            return
+        }
+        pendingConditionalWaitPollFromBefore = false
         let p = try action.target(in: frame)
         let endP = action.endPoint?.global(in: frame.bounds)
         let near = p.flatMap { new in lastPoint.map { old in hypot(old.x-new.x,old.y-new.y) < 8 } } ?? false
@@ -1304,10 +1695,13 @@ struct ProgressGuard {
     @discardableResult
     mutating func recordShell(exitCode: Int) throws -> Bool {
         let succeeded = (exitCode == 0)
+        lastClickWasCooldownTransient = false
         if succeeded {
             stagnantClicks.removeAll()
             pingPongLockedPoints.removeAll()
             ineffective = 0
+            conditionalWaitBudget.reset()
+            pendingConditionalWaitPollFromBefore = false
             resetConsecutiveBlockedRepeats()
             lastEffectiveInteractionPoint = nil
             lastAdvanceWasNonClick = true
@@ -1329,7 +1723,10 @@ struct ProgressGuard {
         targetRole: String = "",
         targetLabel: String = "",
         hitFrame: CGRect? = nil,
-        isWindowControlHit: Bool = false
+        isWindowControlHit: Bool = false,
+        isConditionalWait: Bool = false,
+        axTargetDisabled: Bool = false,
+        now: ContinuousClock.Instant = .now
     ) throws -> Bool {
         var changed: Bool
         if action.kind == .shell, let shellExitCode {
@@ -1350,20 +1747,43 @@ struct ProgressGuard {
                 changed=Core.change(old.picture.sample,next.picture.sample)>0.00012
             }
         }
+        if action.kind != .wait && changed {
+            conditionalWaitBudget.reset()
+            pendingConditionalWaitPollFromBefore = false
+        }
         if action.effect {
+            pendingConditionalWaitPollFromBefore = false
             resetConsecutiveBlockedRepeats()
+            var cooldownTransientMiss = false
             if [.click,.clickElement].contains(action.kind) {
                 actualClickCount += 1
             }
             if [.click,.clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 if changed {
+                    lastClickWasCooldownTransient = false
                     releaseStagnantClicks(near: point, in: old)
                     recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: nil, isWindowControlHit: isWindowControlHit)
                 } else {
-                    recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
+                    let resolvedRole = Self.hitRole(for: action, in: old, explicitRole: targetRole)
+                    let resolvedLabel = Self.hitLabel(for: action, in: old, explicitLabel: targetLabel)
+                    let isWindowChrome = isWindowControlHit || old.ax.items.contains { $0.windowControl && $0.frame.contains(point) }
+                    let isHighRiskOrProtected = riskLevel == .high ||
+                        Self.isDeleteOrSendingClick(action, in: old, explicitLabel: resolvedLabel) ||
+                        Self.isToggleOrProtectedControl(role: resolvedRole, label: resolvedLabel) ||
+                        isWindowChrome
+                    if !isHighRiskOrProtected && !lastClickWasCooldownTransient && axTargetDisabled {
+                        lastClickWasCooldownTransient = true
+                        cooldownTransientMiss = true
+                    } else {
+                        lastClickWasCooldownTransient = false
+                        recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
+                    }
                 }
-            } else if changed {
-                recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: nil, isWindowControlHit: false)
+            } else {
+                lastClickWasCooldownTransient = false
+                if changed {
+                    recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: nil, isWindowControlHit: false)
+                }
             }
             let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
                 old.pid == next.pid &&
@@ -1371,10 +1791,26 @@ struct ProgressGuard {
             if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
                 same = 0
             }
-            ineffective = changed ? 0 : ineffective + 1
-            let stagnantLimit = [.scroll, .drag, .stroke, .key, .shell].contains(action.kind) ? 5 : 3
+            if !cooldownTransientMiss {
+                ineffective = changed ? 0 : ineffective + 1
+            }
+            let stagnantLimit = [.scroll, .drag, .stroke, .follow, .key, .shell].contains(action.kind) ? 5 : 3
             if ineffective >= stagnantLimit { throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。") }
+        } else if action.kind == .wait && isConditionalWait {
+            lastClickWasCooldownTransient = false
+            let alreadyCounted = pendingConditionalWaitPollFromBefore
+            pendingConditionalWaitPollFromBefore = false
+            if !alreadyCounted {
+                if let timeoutReason = conditionalWaitBudget.recordPoll(now: now) {
+                    throw DiveError(timeoutReason)
+                }
+            } else if conditionalWaitBudget.elapsed(at: now) > conditionalWaitBudget.maxWallSeconds {
+                let elapsedSec = max(1, Int(conditionalWaitBudget.elapsed(at: now).rounded()))
+                throw DiveError("已持续等待观察 \(conditionalWaitBudget.polls) 次（约 \(elapsedSec) 秒），目标条件仍未出现，已暂停等待。请告知是否继续或更换操作。")
+            }
         } else if action.kind == .wait || action.kind == .inspect {
+            lastClickWasCooldownTransient = false
+            pendingConditionalWaitPollFromBefore = false
             if changed {
                 same = 0
                 ineffective = 0
@@ -1382,6 +1818,8 @@ struct ProgressGuard {
                 ineffective += 1
                 if ineffective >= 3 { throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。") }
             }
+        } else {
+            lastClickWasCooldownTransient = false
         }
         return changed
     }
@@ -1394,23 +1832,49 @@ struct ProgressGuard {
         targetRole: String = "",
         targetLabel: String = "",
         hitFrame: CGRect? = nil,
-        isWindowControlHit: Bool = false
+        isWindowControlHit: Bool = false,
+        isConditionalWait: Bool = false,
+        axTargetDisabled: Bool = false,
+        now: ContinuousClock.Instant = .now
     ) throws -> Bool {
         let changed: Bool = (action.kind == .shell && shellExitCode != nil) ? (shellExitCode == 0) : feedback.changed
+        if action.kind != .wait && changed {
+            conditionalWaitBudget.reset()
+            pendingConditionalWaitPollFromBefore = false
+        }
         if action.effect {
+            pendingConditionalWaitPollFromBefore = false
             resetConsecutiveBlockedRepeats()
+            var cooldownTransientMiss = false
             if [.click, .clickElement].contains(action.kind) {
                 actualClickCount += 1
             }
             if [.click, .clickElement].contains(action.kind), let point = try? action.target(in: old) {
                 if changed {
+                    lastClickWasCooldownTransient = false
                     releaseStagnantClicks(near: point, in: old)
                     recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: feedback.evidence, isWindowControlHit: isWindowControlHit)
                 } else {
-                    recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
+                    let resolvedRole = Self.hitRole(for: action, in: old, explicitRole: targetRole)
+                    let resolvedLabel = Self.hitLabel(for: action, in: old, explicitLabel: targetLabel)
+                    let isWindowChrome = isWindowControlHit || old.ax.items.contains { $0.windowControl && $0.frame.contains(point) }
+                    let isHighRiskOrProtected = riskLevel == .high ||
+                        Self.isDeleteOrSendingClick(action, in: old, explicitLabel: resolvedLabel) ||
+                        Self.isToggleOrProtectedControl(role: resolvedRole, label: resolvedLabel) ||
+                        isWindowChrome
+                    if !isHighRiskOrProtected && !lastClickWasCooldownTransient && axTargetDisabled {
+                        lastClickWasCooldownTransient = true
+                        cooldownTransientMiss = true
+                    } else {
+                        lastClickWasCooldownTransient = false
+                        recordStagnantClick(point, in: old, action: action, riskLevel: riskLevel, targetRole: targetRole, targetLabel: targetLabel, hitFrame: hitFrame)
+                    }
                 }
-            } else if changed {
-                recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: feedback.evidence, isWindowControlHit: false)
+            } else {
+                lastClickWasCooldownTransient = false
+                if changed {
+                    recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: feedback.evidence, isWindowControlHit: false)
+                }
             }
             let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
                 [.output, .content, .viewport, .editor, .title].contains(feedback.evidence) &&
@@ -1418,12 +1882,28 @@ struct ProgressGuard {
             if changed && ((action.kind == .scroll || action.kind == .stroke || Self.isRepeatableEditShortcut(action)) || resetSameForClick) {
                 same = 0
             }
-            ineffective = changed ? 0 : ineffective + 1
-            let stagnantLimit = [.scroll, .click, .clickElement, .drag, .stroke, .key, .shell].contains(action.kind) ? 5 : 3
+            if !cooldownTransientMiss {
+                ineffective = changed ? 0 : ineffective + 1
+            }
+            let stagnantLimit = [.scroll, .click, .clickElement, .drag, .stroke, .follow, .key, .shell].contains(action.kind) ? 5 : 3
             if ineffective >= stagnantLimit {
                 throw DiveError("连续多步没有可见变化，已暂停。请检查当前窗口。")
             }
+        } else if action.kind == .wait && isConditionalWait {
+            lastClickWasCooldownTransient = false
+            let alreadyCounted = pendingConditionalWaitPollFromBefore
+            pendingConditionalWaitPollFromBefore = false
+            if !alreadyCounted {
+                if let timeoutReason = conditionalWaitBudget.recordPoll(now: now) {
+                    throw DiveError(timeoutReason)
+                }
+            } else if conditionalWaitBudget.elapsed(at: now) > conditionalWaitBudget.maxWallSeconds {
+                let elapsedSec = max(1, Int(conditionalWaitBudget.elapsed(at: now).rounded()))
+                throw DiveError("已持续等待观察 \(conditionalWaitBudget.polls) 次（约 \(elapsedSec) 秒），目标条件仍未出现，已暂停等待。请告知是否继续或更换操作。")
+            }
         } else if action.kind == .wait || action.kind == .inspect {
+            lastClickWasCooldownTransient = false
+            pendingConditionalWaitPollFromBefore = false
             if changed {
                 same = 0
                 ineffective = 0
@@ -1433,6 +1913,8 @@ struct ProgressGuard {
                     throw DiveError("连续三步没有可见变化，已暂停。请检查当前窗口。")
                 }
             }
+        } else {
+            lastClickWasCooldownTransient = false
         }
         return changed
     }

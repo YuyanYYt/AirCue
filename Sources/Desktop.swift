@@ -580,6 +580,47 @@ struct DesktopCapture: Sendable {
         if frame.isDesktop { return frame.bounds.contains(point) }
         return frame.bounds.contains(point) && matchesRecipient(recipient(at:point),expected:frame.windowID,pid:frame.pid)
     }
+    private static func verifyDesktopTargetOwnership(_ frame:Observation,point:CGPoint) throws {
+        guard frame.isDesktop, !frame.isIsolatedUnderlay, frame.windowID != 0, frame.pid > 0 else { return }
+        guard frame.effectiveWindowBounds.contains(point) else { return }
+        let ownPID = getpid()
+        let hit = recipient(at: point)
+        if hit > 0 && hit == Int(frame.windowID) {
+            return
+        }
+        if hit > 0, let wid = CGWindowID(exactly: hit),
+           let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, wid) as? [[String: Any]],
+           let info = rows.first(where: { $0[kCGWindowNumber as String] as? CGWindowID == wid }) {
+            let hitPID = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            if hitPID == frame.pid {
+                return
+            }
+            if hitPID != ownPID {
+                throw PointerObstruction(expected: frame.windowID, recipient: hit)
+            }
+        }
+        // When `hit` is AirCue's own window or 0 (transparent), check the top-most
+        // non-AirCue normal window covering `point` so floating AirCue overlays do not false-trigger.
+        if let topRow = windows().first(where: { row in
+            guard let w = normalWindow(row), w.bounds.contains(point) else { return false }
+            return (row[kCGWindowOwnerPID as String] as? pid_t ?? 0) != ownPID
+        }) {
+            let topPID = topRow[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let topID = topRow[kCGWindowNumber as String] as? CGWindowID ?? 0
+            if topID == frame.windowID || topPID == frame.pid {
+                return
+            }
+            throw PointerObstruction(expected: frame.windowID, recipient: Int(topID))
+        }
+    }
+
+    /// Verifies that an interactive pointer press/click at `point` stays within `frame`
+    /// and — when targeting a specific desktop window (`windowID != 0 && pid > 0`) — will not
+    /// press into a newly popped-over foreign window. Safe for desktop-icon clicks (`windowID == 0`).
+    static func ensureInteractiveTarget(_ frame:Observation,point:CGPoint) throws {
+        try ensure(frame, point: point)
+    }
+
     static func ensure(_ frame:Observation,point:CGPoint?=nil) throws {
         try Task.checkCancellation()
         guard AXIsProcessTrusted(),CGPreflightScreenCaptureAccess() else { throw DiveError("请在「权限」开启屏幕录制和辅助功能。") }
@@ -601,6 +642,7 @@ struct DesktopCapture: Sendable {
             }
             if let point {
                 guard frame.bounds.contains(point) else { throw DiveError("目标位置已超出当前桌面范围。") }
+                try verifyDesktopTargetOwnership(frame, point: point)
             }
             return
         }
@@ -771,6 +813,7 @@ struct DesktopCapture: Sendable {
             : AXContext(windowTitle: "桌面", windowFrame: displayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
 
         let size = Self.dimensions(displayBounds, limit: limit)
+        let captureTicks = DispatchTime.now().uptimeNanoseconds
         let (cg, route, limited) = try await WindowFrames.captureDesktop(display:display, available:available,
             excludedWindows:excluded, onlyWindow:included, size:size) {
             try Task.checkCancellation()
@@ -797,7 +840,8 @@ struct DesktopCapture: Sendable {
             limitedSharing: limited,
             isDesktop: true,
             isIsolatedUnderlay: ownMenu,
-            windowBounds: winBounds
+            windowBounds: winBounds,
+            capturedTicks: captureTicks
         )
         try Self.ensure(frame)
         return frame
@@ -881,7 +925,11 @@ struct DesktopCapture: Sendable {
     /// Lightweight, read-only timeline probe returning verified surface metadata and capture timestamp.
     /// Validates foreground surface BOTH before AND after ScreenCaptureKit capture to eliminate
     /// mid-capture TOCTOU vault/window switches. NEVER invalidates `frameSlot` and NEVER walks the AX tree.
-    func sampleTimelineProbe(pid: pid_t, limit: Int = 640) async -> (pid: pid_t, windowID: CGWindowID, bundle: String, windowTitle: String, sample: [UInt8], image: CGImage, captureTicks: UInt64)? {
+    func sampleTimelineProbe(
+        pid: pid_t,
+        limit: Int = 640,
+        exactSize: (width: Int, height: Int)? = nil
+    ) async -> (pid: pid_t, windowID: CGWindowID, bundle: String, windowTitle: String, displayBounds: CGRect, sample: [UInt8], image: CGImage, captureTicks: UInt64)? {
         let ownPID = getpid()
         guard let preSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID) else {
             return nil
@@ -904,7 +952,12 @@ struct DesktopCapture: Sendable {
             ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
             ?? available.displays.first else { return nil }
         let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
-        let size = Self.dimensions(display.frame, limit: limit)
+        let size: (width: Int, height: Int)
+        if let exact = exactSize {
+            size = (width: max(2, exact.width), height: max(2, exact.height))
+        } else {
+            size = Self.dimensions(display.frame, limit: limit)
+        }
         let captureTicks = DispatchTime.now().uptimeNanoseconds
         guard let (cg, _, limited) = try? await WindowFrames.captureDesktop(
             display: display,
@@ -931,7 +984,7 @@ struct DesktopCapture: Sendable {
             return nil
         }
         guard let luma = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
-        return (preSurface.pid, preSurface.window.id, preSurface.bundle, preSurface.title, luma, cg, captureTicks)
+        return (preSurface.pid, preSurface.window.id, preSurface.bundle, preSurface.title, display.frame, luma, cg, captureTicks)
     }
 
     private static func backingScale(for displayID: CGDirectDisplayID) -> CGFloat {
