@@ -30,7 +30,7 @@ public sealed class AudioGuard
     {
         ArgumentNullException.ThrowIfNull(typingGate);
         _typingGate = typingGate;
-        _isSecureOrLocked = isSecureOrLocked ?? static () => false;
+        _isSecureOrLocked = isSecureOrLocked ?? (static () => false);
         _onPurge = onPurge;
     }
 
