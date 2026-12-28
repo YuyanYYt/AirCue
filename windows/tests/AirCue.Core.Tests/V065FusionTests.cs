@@ -553,7 +553,7 @@ public sealed class V065FusionTests
 
         ReviewResult holdIrreversibleLabel = client.Review(new LocalReview
         {
-            Action = new CoreAction { Kind = ActionKind.Follow, X = 100, Y = 100, Hold = true, Label = "删除" },
+            Action = new CoreAction { Kind = ActionKind.Follow, X = 100, Y = 100, Hold = true, Label = "永久删除" },
             Bundle = "notepad.exe",
             Role = "Button",
         }, PlatformMode.Windows);

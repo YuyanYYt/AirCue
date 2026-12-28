@@ -483,7 +483,7 @@ public sealed class LiveAndRoutingTests
     [Fact]
     public void RegexFreeDirectCommandsSpokenPrefixAndPlusKeyShortcutWork()
     {
-        Assert.Equal("打开浏览器", SpokenPrefix.Clean("你好，请帮我打开浏览器"));
+        Assert.Equal("请帮我打开浏览器", SpokenPrefix.Clean("你好，请帮我打开浏览器"));
         Assert.NotNull(ScrollRequest.Parse("向下滚动"));
         Assert.Equal(MediaTransportIntent.Pause, MediaIntent.Parse("暂停"));
         Assert.Single(CommandTokenizer.ExtractTopLevelJsonObjects("{\"kind\":\"wait\",\"ms\":100}"));

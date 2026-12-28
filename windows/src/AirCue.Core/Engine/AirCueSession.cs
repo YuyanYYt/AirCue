@@ -391,6 +391,10 @@ public sealed class AirCueSession : IAsyncDisposable
         bool hasTrailingSpeech,
         CancellationToken ct = default)
     {
+        if (!SpeechBargeIn.IsLiveRelease(phrase, partial) && SpeechBargeIn.SplitRelease(phrase, partial) is null)
+        {
+            return false;
+        }
         if (!_inputInjector.HasHeldMouseButton && !_visualFollowController.IsActive)
         {
             return false;

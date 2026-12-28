@@ -3639,6 +3639,16 @@ public sealed class VisualFollowController
                     {
                         throw new DiveError("已有未归属本跟随会话的鼠标按键处于按下状态，已拒绝重复按下。");
                     }
+                    bool safe = await preDispatchCheck(ct).ConfigureAwait(false);
+                    if (!safe)
+                    {
+                        lock (_lock)
+                        {
+                            if (_startingOwner == startingOwner) _startingOwner = null;
+                        }
+                        _session.Stop(VisualFollowStopReason.GateCancelled, startingOwner, NowSeconds());
+                        return new VisualFollowStartOutcome(false, null, _session.GetSnapshot().Epoch, null, outcome.CatchUpSteps, outcome.Score, VisualFollowSession.ToReasonToken(VisualFollowStopReason.GateCancelled));
+                    }
                     await _inputInjector.DispatchMouseDownOwnedAsync(initialPt, button, pressOwner, preDispatchCheck, ct).ConfigureAwait(false);
                     issuedMouseDown = true;
                 }

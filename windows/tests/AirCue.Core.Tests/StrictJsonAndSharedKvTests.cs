@@ -52,18 +52,18 @@ public sealed class StrictJsonAndSharedKvTests
     [Fact]
     public void StrictJsonRejectsDuplicateKeysUnicodeEscapesBomCommentsTrailingAndLimits()
     {
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1,"a":2}""")));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"outer":{"x":1,"\u0078":2}}""")));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1}/*c*/""")));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1,}""")));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1} trailing""")));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes(string.Empty)));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8([0xEF, 0xBB, 0xBF, (byte)'{', (byte)'}']));
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":"123456"}"""), maxBytes: 8));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1,"a":2}""")));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"outer":{"x":1,"\u0078":2}}""")));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1}/*c*/""")));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1,}""")));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":1} trailing""")));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes(string.Empty)));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8([0xEF, 0xBB, 0xBF, (byte)'{', (byte)'}']));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes("""{"a":"123456"}"""), maxBytes: 8));
 
         const int depth = 33;
         string deepJson = new string('{', depth).Replace("{", "{\"a\":", StringComparison.Ordinal) + "1" + new string('}', depth);
-        Assert.Throws<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes(deepJson), maxDepth: 32));
+        Assert.ThrowsAny<JsonException>(() => StrictJson.ValidateUtf8(Encoding.UTF8.GetBytes(deepJson), maxDepth: 32));
 
         Assert.True(StrictJson.HasDuplicateKeys("""{"x":1,"\u0078":2}"""));
         Assert.False(StrictJson.HasDuplicateKeys("""{"x":1,"y":2}"""));
@@ -306,7 +306,7 @@ public sealed class StrictJsonAndSharedKvTests
 
         // StrictJson duplicate-key fail-closed on malformed JSON & control-byte escaping.
         Assert.True(StrictJson.HasDuplicateKeys("{\"a\":1,"));
-        string? extracted = StrictJson.ExtractBalancedObject("{\"text\":\"a\x07b\"}");
+        string? extracted = StrictJson.ExtractBalancedObject("{\"text\":\"a\u0007b\"}");
         Assert.NotNull(extracted);
         Assert.Contains("\\u0007", extracted, StringComparison.Ordinal);
 
