@@ -137,7 +137,7 @@ public sealed class PictureFrame
 
     /// <summary>
     /// Extracts an 88×48 grayscale patch centered at <paramref name="point"/> in <paramref name="bounds"/>.
-    /// Uses <paramref name="pixelFormat"/> BGRA8/RGBA8 when <see cref="PixelData"/> is populated.
+    /// Uses <see cref="PixelFormat"/> BGRA8/RGBA8 when <see cref="PixelData"/> is populated.
     /// </summary>
     public byte[] Patch(ScreenPoint point, ScreenRect bounds)
     {

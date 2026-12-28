@@ -91,7 +91,7 @@ public interface IDualBrainPersistence
     void UpsertNote(NoteRecord note);
 }
 
-/// <summary>Structured completion delegate invoked by <see cref="DirectorBrainCoordinator"/>.</summary>
+/// <summary>Structured completion delegate invoked by <c>DirectorBrainCoordinator</c>.</summary>
 public delegate Task<string?> StructuredCompletionDelegate(
     string systemPrompt,
     string userPrompt,
