@@ -4,6 +4,7 @@ import com.aircue.android.safety.CoordinateMode
 import com.aircue.android.safety.JsonValue
 import com.aircue.android.safety.StrictJson
 import com.aircue.android.safety.StrictJsonResult
+import com.aircue.android.safety.TextSecurity
 import kotlin.math.roundToInt
 
 /**
@@ -28,6 +29,7 @@ class ReplyAccumulator(
         val index: Int,
         var itemId: String? = null,
         var callId: String? = null,
+        var outputIndex: Int? = null,
         val name: StringBuilder = StringBuilder(),
         val arguments: StringBuilder = StringBuilder()
     )
@@ -85,6 +87,7 @@ class ReplyAccumulator(
      */
     fun markSseDone() {
         if (!ended) {
+            assertFinalToolNamesValid()
             finishThinkStream()
             spokenFilter.finish()
             finishReason = "stop"
@@ -156,6 +159,7 @@ class ReplyAccumulator(
             finishReason = finish
             when (finish) {
                 "stop", "tool_calls", "function_call", "end_turn" -> {
+                    assertFinalToolNamesValid()
                     finishThinkStream()
                     spokenFilter.finish()
                     ended = true
@@ -267,7 +271,7 @@ class ReplyAccumulator(
                     val parsedIdx = indexVal.asExactIntOrNull()
                         ?: throw ModelFormatException("模型返回了非法的工具调用序号，已拒绝。")
                     if (parsedIdx !in 0 until maxCalls || parsedIdx > toolSlots.size) {
-                        throw ModelFormatException("模型返回了越界或空洞的工具调用序号，已拒绝。")
+                        throw ModelFormatException("模型返回了越界或空洞的工具调用序号（$parsedIdx/$maxCalls），已拒绝。")
                     }
                     if (parsedIdx == toolSlots.size) toolSlots.add(ToolSlot(parsedIdx))
                     parsedIdx
@@ -312,16 +316,26 @@ class ReplyAccumulator(
             }
             val fn = c["function"]?.asObjOrNull()
             if (fn != null) {
-                val n = fn["name"]?.asStringOrNull()
-                if (!n.isNullOrEmpty() && n != slot.name.toString()) {
-                    val candidate = slot.name.toString() + n
-                    val validName = if (isFullMessage) candidate == ModelPromptBuilder.TOOL_NAME
-                    else ModelPromptBuilder.TOOL_NAME.startsWith(candidate)
-                    if (!validName) {
-                        throw ModelFormatException("模型返回了未声明的工具名。")
+                val rawName = fn["name"]?.asStringOrNull()
+                val currentName = slot.name.toString()
+                val trimmedWhole = rawName?.trim()
+                val n = if (currentName.isEmpty()) trimmedWhole else rawName
+                if (!n.isNullOrEmpty()) {
+                    if (trimmedWhole == ModelPromptBuilder.TOOL_NAME && currentName == ModelPromptBuilder.TOOL_NAME) {
+                        // Exact repeated full tool name is safe across deltas.
+                    } else {
+                        val candidate = currentName + n
+                        val validName = if (isFullMessage) {
+                            candidate == ModelPromptBuilder.TOOL_NAME
+                        } else {
+                            ModelPromptBuilder.TOOL_NAME.startsWith(candidate)
+                        }
+                        if (!validName) {
+                            throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(candidate)}）。")
+                        }
+                        slot.name.append(n)
                     }
-                    slot.name.append(n)
-                } else if (isFullMessage && slot.name.toString() != ModelPromptBuilder.TOOL_NAME) {
+                } else if (isFullMessage && currentName != ModelPromptBuilder.TOOL_NAME) {
                     throw ModelFormatException("模型未提供有效动作工具名。")
                 }
                 fn["arguments"]?.asStringOrNull()?.let { slot.arguments.append(it) }
@@ -360,13 +374,15 @@ class ReplyAccumulator(
             }
             "response.output_item.added", "response.output_item.done" -> {
                 val item = root["item"]?.asObjOrNull() ?: return
+                val outIdx = parseOutputIndexOrThrow(root["output_index"])
                 when (item["type"]?.asStringOrNull()) {
                     "function_call" -> recordResponsesCall(
                         itemId = item["id"]?.asStringOrNull(),
                         callId = item["call_id"]?.asStringOrNull(),
                         fnName = item["name"]?.asStringOrNull(),
                         args = item["arguments"]?.asStringOrNull(),
-                        appendArgs = false
+                        appendArgs = false,
+                        outputIndex = outIdx
                     )
                     "reasoning" -> if (type == "response.output_item.done") extractReasoningFromItem(item)
                 }
@@ -376,14 +392,16 @@ class ReplyAccumulator(
                 callId = root["call_id"]?.asStringOrNull(),
                 fnName = root["name"]?.asStringOrNull(),
                 args = root["delta"]?.asStringOrNull(),
-                appendArgs = true
+                appendArgs = true,
+                outputIndex = parseOutputIndexOrThrow(root["output_index"])
             )
             "response.function_call_arguments.done" -> recordResponsesCall(
                 itemId = root["item_id"]?.asStringOrNull(),
                 callId = root["call_id"]?.asStringOrNull(),
                 fnName = root["name"]?.asStringOrNull(),
                 args = root["arguments"]?.asStringOrNull(),
-                appendArgs = false
+                appendArgs = false,
+                outputIndex = parseOutputIndexOrThrow(root["output_index"])
             )
             "response.completed" -> {
                 val resp = root["response"]?.asObjOrNull()
@@ -399,6 +417,7 @@ class ReplyAccumulator(
                         return
                     }
                 }
+                assertFinalToolNamesValid()
                 finishReason = "stop"
                 finishThinkStream()
                 spokenFilter.finish()
@@ -413,7 +432,7 @@ class ReplyAccumulator(
                         if (item?.get("type")?.asStringOrNull() == "reasoning") extractReasoningFromItem(item)
                     }
                     val reason = resp["incomplete_details"]?.asObjOrNull()?.get("reason")?.asStringOrNull()
-                    if ((reason == "max_output_tokens" || reason == "max_tokens") && reasoningBuf.toString().isNotBlank()) {
+                    if (reason == "max_output_tokens" || reason == "max_tokens") {
                         finishReason = "length"
                         finishThinkStream()
                         spokenFilter.finish()
@@ -448,8 +467,8 @@ class ReplyAccumulator(
         var finalText: String? = null
         val maxCalls = if (allowMicroBatch) MAX_MICRO_BATCH_STEPS else 1
 
-        for (raw in output.items) {
-            val item = raw.asObjOrNull() ?: continue
+        output.items.forEachIndexed { rawIdx, raw ->
+            val item = raw.asObjOrNull() ?: return@forEachIndexed
             val itemType = item["type"]?.asStringOrNull()
             val itemStatus = item["status"]?.asStringOrNull()
             if (itemStatus != null && itemStatus != "completed" && (itemType == "function_call" || itemType == "message")) {
@@ -470,7 +489,8 @@ class ReplyAccumulator(
                         fnName = item["name"]?.asStringOrNull(),
                         args = item["arguments"]?.asStringOrNull(),
                         appendArgs = false,
-                        outputCallIndex = curIdx
+                        outputCallIndex = curIdx,
+                        outputIndex = rawIdx
                     )
                     if (!seenSlots.add(matched)) {
                         throw ModelFormatException("终态输出存在重复动作槽位，已拒绝。")
@@ -490,6 +510,7 @@ class ReplyAccumulator(
         if (priorSlotCount > 0 && (seenSlots.size != priorSlotCount || toolSlots.size != priorSlotCount)) {
             throw ModelFormatException("流式动作列表与最终提交结果不一致，未执行。")
         }
+        assertFinalToolNamesValid()
         finishThinkStream()
         if (finalText != null) {
             if (!sawOutputTextDelta && textBuf.isEmpty()) {
@@ -507,21 +528,51 @@ class ReplyAccumulator(
         ended = true
     }
 
+    private fun parseOutputIndexOrThrow(value: JsonValue?): Int? {
+        if (value == null || value is JsonValue.Null) return null
+        val parsed = value.asExactIntOrNull()
+            ?: throw ModelFormatException("模型返回了非法的输出序号，已拒绝。")
+        if (parsed < 0) {
+            throw ModelFormatException("模型返回了非法的输出序号（$parsed），已拒绝。")
+        }
+        return parsed
+    }
+
+    private fun assertFinalToolNamesValid() {
+        for (slot in toolSlots) {
+            val name = slot.name.toString()
+            if (name != ModelPromptBuilder.TOOL_NAME) {
+                throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(name)}）。")
+            }
+        }
+    }
+
     private fun recordResponsesCall(
         itemId: String?,
         callId: String?,
         fnName: String?,
         args: String?,
         appendArgs: Boolean,
-        outputCallIndex: Int? = null
+        outputCallIndex: Int? = null,
+        outputIndex: Int? = null
     ): Int {
+        if (outputIndex != null && outputIndex < 0) {
+            throw ModelFormatException("模型返回了非法的输出序号（$outputIndex），已拒绝。")
+        }
         val cleanItemId = itemId?.takeIf { it.isNotEmpty() }
         val cleanCallId = callId?.takeIf { it.isNotEmpty() }
+        val cleanFnName = fnName?.trim()?.takeIf { it.isNotEmpty() }
         val slotIdx: Int
         if (!allowMicroBatch) {
-            if (toolSlots.isEmpty()) toolSlots.add(ToolSlot(0))
+            if (toolSlots.isEmpty()) toolSlots.add(ToolSlot(0, outputIndex = outputIndex))
             slotIdx = 0
             val slot = toolSlots[0]
+            if (outputIndex != null) {
+                if (slot.outputIndex != null && slot.outputIndex != outputIndex) {
+                    throw ModelFormatException("检测到第二个动作，已停止。")
+                }
+                slot.outputIndex = outputIndex
+            }
             if (cleanItemId != null) {
                 if (slot.itemId != null && slot.itemId != cleanItemId) throw ModelFormatException("检测到第二个动作，已停止。")
                 slot.itemId = cleanItemId
@@ -530,65 +581,109 @@ class ReplyAccumulator(
                 if (slot.callId != null && slot.callId != cleanCallId) throw ModelFormatException("检测到第二个动作，已停止。")
                 slot.callId = cleanCallId
             }
-            if (!fnName.isNullOrEmpty()) {
-                if (fnName != ModelPromptBuilder.TOOL_NAME || (slot.name.isNotEmpty() && slot.name.toString() != fnName)) {
-                    throw ModelFormatException("模型返回了未声明的工具名。")
+            if (cleanFnName != null) {
+                if (cleanFnName != ModelPromptBuilder.TOOL_NAME || (slot.name.isNotEmpty() && slot.name.toString() != cleanFnName)) {
+                    throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(cleanFnName)}）。")
                 }
-                if (slot.name.isEmpty()) slot.name.append(fnName)
+                if (slot.name.isEmpty()) slot.name.append(cleanFnName)
             }
         } else {
-            if (!fnName.isNullOrEmpty() && fnName != ModelPromptBuilder.TOOL_NAME) {
-                throw ModelFormatException("模型返回了未声明的工具名。")
+            if (cleanFnName != null && cleanFnName != ModelPromptBuilder.TOOL_NAME) {
+                throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(cleanFnName)}）。")
             }
             val itemMatch = cleanItemId?.let { id -> toolSlots.indexOfFirst { it.itemId == id }.takeIf { it >= 0 } }
             val callMatch = cleanCallId?.let { id -> toolSlots.indexOfFirst { it.callId == id }.takeIf { it >= 0 } }
+            val outputIdxMatch = outputIndex?.let { oi -> toolSlots.indexOfFirst { it.outputIndex == oi }.takeIf { it >= 0 } }
+            if (itemMatch != null && callMatch != null && itemMatch != callMatch) {
+                throw ModelFormatException("动作槽位 call_id/item_id 冲突，已停止。")
+            }
+            if (outputIdxMatch != null && itemMatch != null && outputIdxMatch != itemMatch) {
+                throw ModelFormatException("动作槽位 output_index/item_id 冲突，已停止。")
+            }
+            if (outputIdxMatch != null && callMatch != null && outputIdxMatch != callMatch) {
+                throw ModelFormatException("动作槽位 output_index/call_id 冲突，已停止。")
+            }
             slotIdx = when {
-                itemMatch != null && callMatch != null -> {
-                    if (itemMatch != callMatch) throw ModelFormatException("动作槽位 call_id/item_id 冲突，已停止。")
-                    itemMatch
-                }
                 itemMatch != null -> {
+                    val slot = toolSlots[itemMatch]
                     if (cleanCallId != null) {
-                        val old = toolSlots[itemMatch].callId
+                        val old = slot.callId
                         if (old != null && old != cleanCallId) throw ModelFormatException("同一动作槽位 call_id 变更，已停止。")
-                        toolSlots[itemMatch].callId = cleanCallId
+                        slot.callId = cleanCallId
+                    }
+                    if (outputIndex != null) {
+                        if (slot.outputIndex != null && slot.outputIndex != outputIndex) {
+                            throw ModelFormatException("同一动作槽位 output_index 变更，已停止。")
+                        }
+                        slot.outputIndex = outputIndex
                     }
                     itemMatch
                 }
                 callMatch != null -> {
+                    val slot = toolSlots[callMatch]
                     if (cleanItemId != null) {
-                        val old = toolSlots[callMatch].itemId
+                        val old = slot.itemId
                         if (old != null && old != cleanItemId) throw ModelFormatException("动作槽位复用相同 call_id，已停止。")
-                        toolSlots[callMatch].itemId = cleanItemId
+                        slot.itemId = cleanItemId
+                    }
+                    if (outputIndex != null) {
+                        if (slot.outputIndex != null && slot.outputIndex != outputIndex) {
+                            throw ModelFormatException("同一动作槽位 output_index 变更，已停止。")
+                        }
+                        slot.outputIndex = outputIndex
                     }
                     callMatch
                 }
                 cleanItemId == null && cleanCallId == null -> {
                     when {
+                        outputIdxMatch != null -> outputIdxMatch
                         outputCallIndex != null && outputCallIndex < toolSlots.size &&
-                            toolSlots[outputCallIndex].itemId == null && toolSlots[outputCallIndex].callId == null -> outputCallIndex
-                        outputCallIndex == null && toolSlots.size == 1 &&
+                            toolSlots[outputCallIndex].itemId == null &&
+                            toolSlots[outputCallIndex].callId == null &&
+                            (outputIndex == null || toolSlots[outputCallIndex].outputIndex == null ||
+                                toolSlots[outputCallIndex].outputIndex == outputIndex) -> {
+                            if (outputIndex != null) toolSlots[outputCallIndex].outputIndex = outputIndex
+                            outputCallIndex
+                        }
+                        outputCallIndex == null && outputIndex == null && toolSlots.size == 1 &&
                             toolSlots[0].itemId == null && toolSlots[0].callId == null -> 0
                         toolSlots.isEmpty() || outputCallIndex == toolSlots.size -> {
                             if (toolSlots.size >= MAX_MICRO_BATCH_STEPS) {
                                 throw ModelFormatException("模型单轮微批动作数超过上限（$MAX_MICRO_BATCH_STEPS），已拒绝。")
                             }
-                            toolSlots.add(ToolSlot(toolSlots.size))
+                            toolSlots.add(ToolSlot(toolSlots.size, outputIndex = outputIndex))
+                            toolSlots.lastIndex
+                        }
+                        outputIndex != null && toolSlots.size < MAX_MICRO_BATCH_STEPS -> {
+                            toolSlots.add(ToolSlot(toolSlots.size, outputIndex = outputIndex))
                             toolSlots.lastIndex
                         }
                         else -> throw ModelFormatException("多动作流式事件缺少标识，无法安全匹配槽位。")
                     }
                 }
                 else -> {
-                    if (toolSlots.size >= MAX_MICRO_BATCH_STEPS) {
-                        throw ModelFormatException("模型单轮微批动作数超过上限（$MAX_MICRO_BATCH_STEPS），已拒绝。")
+                    if (outputIdxMatch != null) {
+                        val slot = toolSlots[outputIdxMatch]
+                        if (cleanItemId != null && slot.itemId != null && slot.itemId != cleanItemId) {
+                            throw ModelFormatException("同一 output_index 出现不同 item_id，已停止。")
+                        }
+                        if (cleanCallId != null && slot.callId != null && slot.callId != cleanCallId) {
+                            throw ModelFormatException("同一 output_index 出现不同 call_id，已停止。")
+                        }
+                        if (cleanItemId != null) slot.itemId = cleanItemId
+                        if (cleanCallId != null) slot.callId = cleanCallId
+                        outputIdxMatch
+                    } else {
+                        if (toolSlots.size >= MAX_MICRO_BATCH_STEPS) {
+                            throw ModelFormatException("模型单轮微批动作数超过上限（$MAX_MICRO_BATCH_STEPS），已拒绝。")
+                        }
+                        toolSlots.add(ToolSlot(toolSlots.size, itemId = cleanItemId, callId = cleanCallId, outputIndex = outputIndex))
+                        toolSlots.lastIndex
                     }
-                    toolSlots.add(ToolSlot(toolSlots.size, itemId = cleanItemId, callId = cleanCallId))
-                    toolSlots.lastIndex
                 }
             }
-            if (!fnName.isNullOrEmpty() && toolSlots[slotIdx].name.isEmpty()) {
-                toolSlots[slotIdx].name.append(fnName)
+            if (cleanFnName != null && toolSlots[slotIdx].name.isEmpty()) {
+                toolSlots[slotIdx].name.append(cleanFnName)
             }
         }
         if (args != null) {
@@ -688,6 +783,17 @@ class ReplyAccumulator(
         const val MAX_MICRO_BATCH_STEPS = 4
         private val KIND_CLICK_REGEX = Regex("\"kind\"\\s*:\\s*\"click\"")
         private val VALID_SITE_STATUSES = setOf("matched", "different", "uncertain")
+
+        private fun sanitizeToolNameForError(raw: String?): String {
+            val input = raw.orEmpty().trim()
+            if (input.isEmpty()) return "empty"
+            val redacted = TextSecurity.redactSensitive(input)
+            if (redacted != input || TextSecurity.containsSecret(input) || TextSecurity.containsSecret(redacted)) {
+                return "redacted"
+            }
+            val cleaned = redacted.replace(Regex("[^A-Za-z0-9_.:-]"), "").take(32)
+            return cleaned.ifEmpty { "empty" }
+        }
 
         private fun delimitedInt(key: String, raw: String): Int? {
             val regex = Regex("\"$key\"\\s*:\\s*(\\d{1,5})\\s*[,}]")

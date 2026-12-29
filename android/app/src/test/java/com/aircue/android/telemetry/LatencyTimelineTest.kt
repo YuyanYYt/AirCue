@@ -369,4 +369,36 @@ class LatencyTimelineTest {
         }
         assertEquals(listOf(1L, 2L, 3L), seqs)
     }
+
+    @Test
+    fun recordEventWritesRecentLogsAndJsonlWithoutPollutingDurationStats() = runBlocking {
+        val logDir = tempFolder.newFolder("event-logs")
+        val timeline = LatencyTimeline(logDirectory = logDir, ioDispatcher = Dispatchers.IO, snapshotMinIntervalMs = 0L)
+        timeline.use {
+            timeline.recordDurationNanos(LatencyStage.T7_SAFETY_AND_MAP, 20_000_000L, outcome = "allow")
+            timeline.recordEvent(
+                stage = LatencyStage.T7_SAFETY_AND_MAP,
+                outcome = "run_error sk-secret1234567890",
+                runId = "run-err",
+                step = 2,
+                app = "com.example.app",
+                details = mapOf("type" to "IllegalStateException", "msg" to "boom Bearer tok12345")
+            )
+            timeline.flushAndClose()
+        }
+        val t7Stat = timeline.snapshot.value.stageStats.single { it.stage == LatencyStage.T7_SAFETY_AND_MAP }
+        assertEquals("recordEvent must NOT record duration sample into BenchmarkReport", 1, t7Stat.count)
+        assertEquals(20.0, t7Stat.p50Ms, 0.001)
+        assertTrue(timeline.snapshot.value.recentLogs.any { it.contains("t7.safety_and_map event") && it.contains("run_error") })
+
+        val lines = logDir.listFiles { f -> f.name.startsWith("aircue-") && f.name.endsWith(".jsonl") }!!
+            .single().readLines().filter { it.isNotBlank() }
+        assertEquals(2, lines.size)
+        val eventLine = lines[1]
+        assertTrue(eventLine.contains("\"event\":true"))
+        assertFalse("event JSON line must omit duration_ms", eventLine.contains("duration_ms"))
+        assertFalse("event outcome must redact sk- key", eventLine.contains("sk-secret1234567890"))
+        assertFalse("event details must redact bearer token", eventLine.contains("tok12345"))
+        assertTrue(eventLine.contains("\"seq\":2"))
+    }
 }

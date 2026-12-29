@@ -268,6 +268,19 @@ class ActionValidatorAndDslTest {
         ) as ValidationResult.Valid
         assertEquals(Action.Click(810, 501), doubaoComma.action)
 
+        // Qwen-style array coordinates {"x":[px,py]} and bbox {"x":[x1,y1,x2,y2]} when y is omitted
+        val qwenPair = ActionValidator.validateModelJson(
+            """{"kind":"click","x":[320,640]}""",
+            unitNorm,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(320, 640), qwenPair.action)
+
+        val qwenBbox = ActionValidator.validateModelJson(
+            """{"kind":"click","x":[200,600,400,680]}""",
+            unitNorm,
+        ) as ValidationResult.Valid
+        assertEquals(Action.Click(300, 640), qwenBbox.action)
+
         // Security invariants remain strict (including malformed packed coords & bbox overflow)
         val rejected = listOf(
             """{"kind":"click","x":287,"y":637,"confirmed":true}""",
@@ -275,10 +288,15 @@ class ActionValidatorAndDslTest {
             """{"kind":"click","x":287,"y":637,"risk":"low"}""",
             """{"kind":"click","x":9999,"y":637}""",
             """{"kind":"click","x":"842 935","y":100}""",
+            """{"kind":"click","x":[320,640],"y":100}""",
+            """{"kind":"click","x":[100,200,300]}""",
+            """{"kind":"click","x":[400,600,200,700]}""",
             """{"kind":"click","x":"842 935 111"}""",
             """{"kind":"click","x":"1200 935"}""",
             """{"kind":"click","x":"842 935","point":[100,200]}""",
             """{"kind":"click","bbox":[2000000000,0,2000000010,10]}""",
+            """{"kind":"click","bbox":[-50,0,100,100]}""",
+            """{"kind":"click","bbox":[0,0,100001,100]}""",
             """{"kind":"text","text":"a\nsk-1234567890abcdef"}""",
             """{"kind":"text","text":"sk-\n1234567890abcdef"}""",
             """{"kind":"text","text":"hello\u0000world"}""",
@@ -330,5 +348,8 @@ class ActionValidatorAndDslTest {
         assertTrue(
             ActionValidator.validate(Action.Stroke(listOf(ActionPoint(10, 10), ActionPoint(200, 200)), button = "middle")) is ValidationResult.Invalid
         )
+
+        val rectCompat = ActionValidator.validateJson("""{"kind":"annotate","x":10,"y":20,"w":100,"h":50,"shape":"rect"}""") as ValidationResult.Valid
+        assertEquals("rectangle", (rectCompat.action as Action.Annotate).shape)
     }
 }

@@ -337,7 +337,13 @@ object ActionValidator {
                 rawAction.copy(question = question)
             }
             is Action.Annotate -> {
-                val shape = rawAction.shape.trim().lowercase(Locale.ROOT)
+                val rawShape = rawAction.shape.trim().lowercase(Locale.ROOT)
+                val shape = if (rawShape == "rect") {
+                    touchRepaired = true
+                    "rectangle"
+                } else {
+                    rawShape
+                }
                 val color = rawAction.color?.let {
                     CoordinateMapper.parseColor(it) ?: return ValidationResult.Invalid(ERR_PARAMS)
                 }
@@ -645,7 +651,7 @@ object ActionValidator {
                 val y1 = parseCompatInt(v.items[1]) ?: return null
                 val x2 = parseCompatInt(v.items[2]) ?: return null
                 val y2 = parseCompatInt(v.items[3]) ?: return null
-                if (x2 < x1 || y2 < y1) null
+                if (x1 < 0 || y1 < 0 || x2 < x1 || y2 < y1 || x2 > 100_000 || y2 > 100_000) null
                 else ActionPoint(((x1.toLong() + x2.toLong()) / 2L).toInt(), ((y1.toLong() + y2.toLong()) / 2L).toInt())
             }
             else -> null
@@ -748,26 +754,34 @@ object ActionValidator {
         if (impliedCount != null) out["count"] = JsonValue.NumInt(impliedCount.toLong())
 
         // Unpack dual coordinates occasionally packed into string "x" (e.g. doubao-seed: {"x":"842 935"})
-        // strictly for point-based kinds when "y" is omitted, then run normal bounds/safety checks.
+        // or Qwen-style array "x": [px, py] / [x1, y1, x2, y2] strictly for point-based kinds when "y" is omitted,
+        // then run normal bounds/safety checks.
         val rawXField = nonNull(obj["x"])
         val rawYField = nonNull(obj["y"])
         var packedXVal: JsonValue? = null
         var packedYVal: JsonValue? = null
-        if (kind in setOf("click", "long_press", "move", "mouse_down", "mouse_up", "confirm", "inspect", "scroll") &&
-            rawYField == null &&
-            rawXField is JsonValue.Str &&
-            rawXField.value.length <= 64
-        ) {
-            val m = PACKED_XY_PATTERN.matchEntire(rawXField.value)
-            if (m != null) {
-                val px = m.groupValues[1].toDoubleOrNull()
-                val py = m.groupValues[2].toDoubleOrNull()
-                if (px != null && py != null && px.isFinite() && py.isFinite() &&
-                    px <= Int.MAX_VALUE.toDouble() && py <= Int.MAX_VALUE.toDouble()
-                ) {
-                    packedXVal = JsonValue.NumInt(kotlin.math.round(px).toLong())
-                    packedYVal = JsonValue.NumInt(kotlin.math.round(py).toLong())
+        val isPointKind = kind in setOf("click", "long_press", "move", "mouse_down", "mouse_up", "confirm", "inspect", "scroll")
+        if (isPointKind && rawYField == null) {
+            when (rawXField) {
+                is JsonValue.Str -> if (rawXField.value.length <= 64) {
+                    val m = PACKED_XY_PATTERN.matchEntire(rawXField.value)
+                    if (m != null) {
+                        val px = m.groupValues[1].toDoubleOrNull()
+                        val py = m.groupValues[2].toDoubleOrNull()
+                        if (px != null && py != null && px.isFinite() && py.isFinite() &&
+                            px <= Int.MAX_VALUE.toDouble() && py <= Int.MAX_VALUE.toDouble()
+                        ) {
+                            packedXVal = JsonValue.NumInt(kotlin.math.round(px).toLong())
+                            packedYVal = JsonValue.NumInt(kotlin.math.round(py).toLong())
+                        }
+                    }
                 }
+                is JsonValue.Arr -> {
+                    val pt = parseCompatPoint(rawXField) ?: return null
+                    packedXVal = JsonValue.NumInt(pt.x.toLong())
+                    packedYVal = JsonValue.NumInt(pt.y.toLong())
+                }
+                else -> Unit
             }
         }
 
@@ -966,7 +980,7 @@ object ActionValidator {
         if (kind == "annotate") {
             nonNull(obj["shape"])?.let { sv ->
                 val s = (sv.asStringOrNull() ?: return null).trim().lowercase(Locale.ROOT)
-                if (s.isNotEmpty()) out["shape"] = JsonValue.Str(s)
+                if (s.isNotEmpty()) out["shape"] = JsonValue.Str(if (s == "rect") "rectangle" else s)
             }
             nonNull(obj["label"])?.let { lv ->
                 val l = (lv.asStringOrNull() ?: return null).trim()

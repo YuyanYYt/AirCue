@@ -385,12 +385,31 @@ class SessionSecurityAndRegressionTest {
     @Test
     fun actionBatchRebindChecksWindowIdEnabledClickableAndBoundsTolerance() {
         val original = payNode(id = 1, label = "提交", windowId = 10, bounds = IntRect(100, 200, 300, 260))
-        val s1 = snap(pkg = "com.example.form", title = "表单", windowId = 10, nodes = listOf(original))
+        val focusedInput = ScreenNode(
+            id = 9,
+            className = "android.widget.EditText",
+            text = "",
+            contentDescription = "",
+            viewId = "et_query",
+            bounds = IntRect(40, 80, 900, 160),
+            clickable = true,
+            editable = true,
+            scrollable = false,
+            focused = true,
+            isPassword = false,
+            windowId = 10,
+            isEnabled = true,
+            supportsImeEnter = true,
+            isMultiLine = false,
+        )
+        val s1 = snap(pkg = "com.example.form", title = "表单", windowId = 10, nodes = listOf(original, focusedInput))
+        val sNoFocus = snap(pkg = "com.example.form", title = "表单", windowId = 10, nodes = listOf(original))
         val ctx = ReviewContext(packageName = "com.example.form")
 
         fun runRebind(candidate: ScreenNode): Action? {
             val batch = ActionBatch.tryCreate(listOf(Action.Wait(10), Action.Wait(10)), s1, 1L)
             assertNull("Wait first step is disallowed", batch)
+            assertNull("text -> RETURN without focused supportsImeEnter node is blocked", ActionBatch.tryCreate(listOf(Action.Text("ok"), Action.Key(listOf("RETURN"))), sNoFocus, 1L))
             val b = ActionBatch.tryCreate(listOf(Action.Text("ok"), Action.Key(listOf("RETURN"))), s1, 1L)
             assertNotNull(b)
             return ActionBatch.tryCreate(listOf(Action.ClickElement(1), Action.Wait(50)), s1, 1L)?.let { null }
@@ -1475,11 +1494,14 @@ class SessionSecurityAndRegressionTest {
         val guard = FakeGuard(SystemGuardSnapshot(activePackage = "com.example.demo", isAccessibilityConnected = true, isProjectionActive = true))
         val telemetry = LatencyTimeline(nanoClock = clock, snapshotMinIntervalMs = 0L)
 
-        // Build noisy tree: 10 anonymous non-editable nodes + 70 labeled small buttons + 1 scrollable container.
+        // Build noisy tree: 10 anonymous non-clickable non-editable nodes + 1 clickable pure icon + 70 labeled small buttons + 1 scrollable container.
         val noisyNodes = buildList {
             repeat(10) { i ->
-                add(payNode(id = i + 1, label = "", viewId = "", bounds = IntRect(0, i * 10, 100, i * 10 + 10)))
+                add(payNode(id = i + 1, label = "", viewId = "", bounds = IntRect(0, i * 10, 100, i * 10 + 10)).copy(clickable = false))
             }
+            add(
+                payNode(id = 15, label = "", viewId = "", bounds = IntRect(950, 80, 1030, 160)).copy(clickable = true)
+            )
             add(
                 payNode(id = 20, label = "列表", cls = "androidx.recyclerview.widget.RecyclerView", bounds = IntRect(0, 100, 1080, 2000))
                     .copy(scrollable = true)
@@ -1534,6 +1556,7 @@ class SessionSecurityAndRegressionTest {
             override fun deleteMemory(id: String) = loadUiState()
             override fun clearMemories() = loadUiState()
         }
+        val step1EncodedEdges = CopyOnWriteArrayList<Int>()
         val session = AirCueSession(
             captureProvider = capture,
             actionExecutor = object : ActionExecutor {
@@ -1551,7 +1574,10 @@ class SessionSecurityAndRegressionTest {
                 seenGeoms.add(req.geometry)
                 seenPrompts.add(req.kvSnapshot.probeTurn.text)
                 when (step.incrementAndGet()) {
-                    1 -> PlannedModelStep(listOf(Action.Click(500, 500)), "{}")
+                    1 -> {
+                        step1EncodedEdges.addAll(encodedMaxEdges)
+                        PlannedModelStep(listOf(Action.Click(500, 500)), "{}")
+                    }
                     2 -> PlannedModelStep(listOf(Action.Click(500, 500)), "{}")
                     else -> PlannedModelStep(listOf(Action.Done("完成")), "{}")
                 }
@@ -1565,38 +1591,368 @@ class SessionSecurityAndRegressionTest {
             assertEquals(SessionPhase.IDLE, awaitTerminal(session))
             assertEquals(3, step.get())
 
-            // Step 1: normal (no prev), baseMaxEdge 1120.
+            // Step 1: normal (ineffectiveSteps == 0), baseMaxEdge 1120, NO second 768px compactPrev encode!
             assertFalse(seenPrev[0])
             val (w1120, h1120) = com.aircue.android.safety.CoordinateMapper.scaledDimensions(geom.sourceWidth, geom.sourceHeight, 1120)
             assertEquals(w1120, seenGeoms[0].captureWidth)
             assertEquals(h1120, seenGeoms[0].captureHeight)
+            assertFalse("normal step 1 must NOT encode a second 768px JPEG", step1EncodedEdges.contains(768))
 
-            // Step 2: 1st miss (ineffectiveSteps == 1, NOT reflecting yet) -> STILL no previousImageJpeg!
-            assertFalse("previousImageJpeg must only attach on shouldReflect == true", seenPrev[1])
+            // Step 2: 1st miss (ineffectiveSteps == 1) -> ProgressGuard attaches reused previousImageJpeg + 【无效落点禁区】
+            // and blocks repeat click at (500,500) locally in 0ms!
+            assertTrue("ProgressGuard Step 2 must attach previousImageJpeg after 1st miss", seenPrev[1])
+            assertTrue("Step 2 must include 【无效落点禁区】", seenPrompts[1].contains("【无效落点禁区】"))
 
-            // Step 3: shouldReflect == true (ineffectiveSteps >= 2 / cycle) -> attaches compact prev AND upscales geometry to 1568!
+            // Step 3: shouldReflect == true (ineffectiveSteps >= 2 / cycle) -> attaches compact 768px prev AND upscales geometry to 1568!
             assertTrue(seenPrev[2])
             val (w1568, h1568) = com.aircue.android.safety.CoordinateMapper.scaledDimensions(geom.sourceWidth, geom.sourceHeight, 1568)
             assertEquals(w1568, seenGeoms[2].captureWidth)
             assertEquals(h1568, seenGeoms[2].captureHeight)
-            assertTrue("compact previousFrameJpeg must encode at maxEdge=768", encodedMaxEdges.contains(768))
+            assertTrue("compact previousFrameJpeg must encode at maxEdge=768 when ineffectiveSteps >= 1", encodedMaxEdges.contains(768))
 
             // Single steps eliminated tail afterSnap & reused Step 0 snapshot on Step 1:
             // Step 0 + Step 2 + Step 3 = 3 total snapshotWindow reads (NOT 6!).
             assertEquals("expected Step 0 reuse + no tail afterSnap -> 3 reads, got $snapBudgets", 3, snapBudgets.size)
-            assertTrue(snapBudgets.all { it.deadlineMs == 50L && it.maxNodes == 600 })
+            assertTrue(snapBudgets.all { it.deadlineMs == 95L && it.maxNodes == 1200 })
 
-            // <screen_context> slimming: no anonymous nodes, <=60 lines, small buttons omit (wxh), scrollable keeps (wxh).
+            // <screen_context> v0.6.7: anonymous non-clickable nodes dropped, pure clickable icons kept with (wxh), scrollable keeps (wxh), small named buttons omit (wxh), <=90 nodes, <=3200 chars.
             val ctxBlock = seenPrompts[0].substringAfter("<screen_context>").substringBefore("</screen_context>")
-            assertFalse("anonymous non-editable node must be dropped", ctxBlock.contains("[1] "))
+            assertFalse("anonymous non-clickable node must be dropped", ctxBlock.contains("[1] "))
+            assertTrue("clickable pure-icon node should be kept with size", ctxBlock.contains("[15] ") && ctxBlock.contains("x"))
             assertTrue("scrollable container should retain size", ctxBlock.contains("[20] ") && ctxBlock.contains("x"))
             assertTrue("ordinary button should omit (wxh)", ctxBlock.contains("[30] ") && !ctxBlock.substringAfter("[30] ").substringBefore("\n").contains("x"))
             val nodeLines = ctxBlock.lines().filter { it.trimStart().startsWith("[") }
-            assertTrue("expected <= 60 nodes, got ${nodeLines.size}", nodeLines.size <= 60)
-            // Sanitizer truncates the untrusted body at 1800 chars (plus optional ellipsis/newline marker).
-            assertTrue("expected slimmed node lines <= 1800 chars, got ${nodeLines.joinToString("\n").length}", nodeLines.joinToString("\n").length <= 1800)
+            assertTrue("expected <= 90 nodes, got ${nodeLines.size}", nodeLines.size <= 90)
+            assertTrue("expected slimmed node lines <= 3200 chars, got ${nodeLines.joinToString("\n").length}", nodeLines.joinToString("\n").length <= 3200)
         } finally {
             session.close(); telemetry.close()
+        }
+    }
+
+    @Test
+    fun newCommandAndStopImmediatelyInterruptTtsEvenWhenSessionIsIdle() = runBlocking {
+        val stopCalls = AtomicInteger(0)
+        val spoken = CopyOnWriteArrayList<String>()
+        val voice = object : SessionVoicePort {
+            override fun startListening() = Unit
+            override fun stopListening() = Unit
+            override fun setHardMuted(muted: Boolean, reason: String) = Unit
+            override fun speakFeedback(text: String) = Unit
+            override fun stopSpeaking() {
+                stopCalls.incrementAndGet()
+            }
+            override fun setOutputMuted(muted: Boolean) = Unit
+        }
+        val (session, telemetry) = makeSession(
+            initialGuard = SystemGuardSnapshot(activePackage = "com.autonavi.minimap", isAccessibilityConnected = true, isProjectionActive = true),
+            snapshotSupplier = { snap(pkg = "com.autonavi.minimap", title = "高德地图") },
+            plannerBlock = { PlannedModelStep(listOf(Action.Done("完成")), "{}") },
+            voicePort = voice,
+            onSpeakFeedback = { spoken.add(it) },
+        )
+        try {
+            // 1) Idle final_stop ("停") interrupts TTS immediately.
+            session.submitUtterance("停")
+            assertEquals(1, stopCalls.get())
+
+            // 2) Idle partial stop ("停") interrupts TTS immediately without flashing emergency stop.
+            assertFalse(session.handlePartialStopSync("停", token = 1L, onsetNanos = 0L))
+            assertEquals(2, stopCalls.get())
+
+            // 3) New command ("返回") while IDLE (e.g. post-run long TTS still talking) interrupts TTS synchronously.
+            session.submitUtterance("返回")
+            assertTrue("Expected stopSpeaking() synchronously on new command from IDLE, got ${stopCalls.get()}", stopCalls.get() >= 3)
+            assertEquals(SessionPhase.IDLE, awaitTerminal(session))
+        } finally {
+            session.close(); telemetry.close()
+        }
+    }
+
+    @Test
+    fun runErrorUsesRecordEventPreservesListeningSpeaksErrorAndDoesNotPolluteLatency() = runBlocking {
+        val spoken = CopyOnWriteArrayList<String>()
+        val stopCalls = AtomicInteger(0)
+        val voice = object : SessionVoicePort {
+            override fun startListening() = Unit
+            override fun stopListening() = Unit
+            override fun setHardMuted(muted: Boolean, reason: String) = Unit
+            override fun speakFeedback(text: String) = Unit
+            override fun stopSpeaking() {
+                stopCalls.incrementAndGet()
+            }
+        }
+        val (session, telemetry) = makeSession(
+            snapshotSupplier = { snap(pkg = "com.example.demo", title = "演示", nodes = listOf(payNode(label = "普通按钮"))) },
+            plannerBlock = { throw IllegalStateException("planner boom") },
+            voicePort = voice,
+            onSpeakFeedback = { spoken.add(it) },
+        )
+        try {
+            session.onToggleListening()
+            assertTrue(session.isListening)
+            session.submitUtterance("打开某项", fromVoice = true)
+            withTimeout(2_000L) { while (spoken.isEmpty()) delay(5) }
+            delay(30L)
+            assertEquals("must preserve LISTENING phase after run_error", SessionPhase.LISTENING, session.homeState.value.sessionPhase)
+            assertEquals("操作出错，未继续执行", spoken.single())
+            val t7 = telemetry.snapshot.value.stageStats.firstOrNull { it.stage == LatencyStage.T7_SAFETY_AND_MAP }
+            assertNull("run_error must NOT pollute T7_SAFETY_AND_MAP duration stats with 0L", t7)
+            assertTrue(telemetry.snapshot.value.recentLogs.any { it.contains("run_error") })
+        } finally {
+            session.close(); telemetry.close()
+        }
+    }
+
+    @Test
+    fun spokeTextOnlyResponseSpeaksAmbientCommandVerbsSurviveAndMemoryResetsKv() = runBlocking {
+        val spoken = CopyOnWriteArrayList<String>()
+        val guardedCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val probes = CopyOnWriteArrayList<String>()
+        val memoryText = java.util.concurrent.atomic.AtomicReference("偏好简洁")
+        val profile = object : SessionProfilePort {
+            override fun loadUiState() = ModelConfigUiState()
+            override fun activeCoordinateMode() = com.aircue.android.safety.CoordinateMode.NORMALIZED_1000
+            override fun activeModelSignature() = FakeProfilePort().activeModelSignature()
+            override fun isStrictMode() = false
+            override fun isControlledPasteEnabled() = false
+            override fun isDualBrainEnabled() = false
+            override fun maxImageEdge() = 1280
+            override fun jpegQuality() = 80
+            override fun saveProfile(draft: ProfileEditDraft) = ModelConfigUiState()
+            override fun createBlankProfile() = ModelConfigUiState()
+            override fun duplicateActiveProfile() = ModelConfigUiState()
+            override fun deleteProfile(name: String) = ModelConfigUiState()
+            override fun switchProfile(name: String) = ModelConfigUiState()
+            override fun toggleCoordinateMode(mode: com.aircue.android.safety.CoordinateMode) = ModelConfigUiState()
+            override fun addMemory(content: String): ModelConfigUiState {
+                memoryText.set(content)
+                return ModelConfigUiState()
+            }
+            override fun deleteMemory(id: String) = ModelConfigUiState()
+            override fun clearMemories(): ModelConfigUiState {
+                memoryText.set("")
+                return ModelConfigUiState()
+            }
+            override fun memoryPromptSummary() = memoryText.get()
+        }
+        val guard = FakeGuard(SystemGuardSnapshot(activePackage = "com.example.demo", isAccessibilityConnected = true, isProjectionActive = true, microphoneGranted = true))
+        val clock = FakeNanoClock()
+        val telemetry = LatencyTimeline(nanoClock = clock, snapshotMinIntervalMs = 0L)
+        val stopCalls = AtomicInteger(0)
+        val voice = object : SessionVoicePort {
+            override fun startListening() = Unit
+            override fun stopListening() = Unit
+            override fun setHardMuted(muted: Boolean, reason: String) = Unit
+            override fun speakFeedback(text: String) = Unit
+            override fun stopSpeaking() { stopCalls.incrementAndGet() }
+        }
+        val snapCounter = AtomicInteger(0)
+        val stepCounter = AtomicInteger(0)
+        val session = AirCueSession(
+            captureProvider = object : ScreenCaptureProvider {
+                override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
+                override val isProjectionActive = true
+                override suspend fun captureFrame(expectedGeneration: Long?) =
+                    CaptureResult.Success(DummyFrame(geom, clock.advanceMs(10), expectedGeneration ?: 0L, 1))
+                override suspend fun snapshotWindow(budget: ReadBudget): WindowSnapshot {
+                    val c = snapCounter.incrementAndGet()
+                    val extraPwd = if (c == 2) {
+                        listOf(
+                            ScreenNode(
+                                id = 2,
+                                className = "android.widget.EditText",
+                                text = "TopSecretPwd999",
+                                contentDescription = "密码输入提示",
+                                viewId = "et_pwd",
+                                bounds = IntRect(100, 300, 900, 420),
+                                clickable = true,
+                                editable = true,
+                                scrollable = false,
+                                focused = false,
+                                isPassword = true,
+                                hintText = "请输入银行卡密码",
+                            )
+                        )
+                    } else {
+                        emptyList()
+                    }
+                    return snap(
+                        pkg = "com.example.demo",
+                        title = "演示",
+                        nodes = listOf(payNode(id = 1, label = "普通按钮")) + extraPwd
+                    )
+                }
+                override fun currentGeometry() = geom
+            },
+            actionExecutor = object : ActionExecutor {
+                override suspend fun execute(action: Action, snapshot: WindowSnapshot?, geometry: ScreenGeometry, isSingleLineEditable: Boolean, controlledPasteAllowed: Boolean) =
+                    ExecutionOutcome(true, "a11y_node")
+                override suspend fun executeDeviceControl(type: DeviceControlType) = ExecutionOutcome(true, "device")
+                override fun cancelActiveGestures() = Unit
+            },
+            overlayController = FakeOverlay(),
+            systemGuard = guard,
+            permissionNavigator = FakeNav(),
+            telemetry = telemetry,
+            modelPlanner = SessionModelPlanner { req ->
+                probes.add(req.kvSnapshot.probeTurn.text)
+                if (stepCounter.incrementAndGet() == 1) {
+                    PlannedModelStep(listOf(Action.Click(500, 500)), "step1")
+                } else {
+                    PlannedModelStep(emptyList(), "reply", spokeText = "已帮你看到结果")
+                }
+            },
+            voicePort = voice,
+            profilePort = profile,
+            nanoClock = clock,
+            idleWaiter = IdleWaiter(quietMs = 5L, animCapMs = 20L, hardCapMs = 30L, pollIntervalMs = 5L, nanoClock = { clock.nowNanos() }, sleeper = { clock.advanceMs(it) }),
+            onSpeakFeedback = { spoken.add(it) },
+            onSpeakFeedbackGuarded = { text, stillValid ->
+                guardedCalls.add(text to stillValid())
+            },
+        )
+        try {
+            // Command verbs inside ambient-looking utterance must survive!
+            // Step 1 clicks, Step 2 fetches unfocused password node and replies spokeText-only.
+            session.submitUtterance("搜一下歌词", fromVoice = true)
+            withTimeout(2_000L) { while (guardedCalls.isEmpty()) delay(5) }
+            assertEquals("已帮你看到结果", guardedCalls[0].first)
+            assertTrue(guardedCalls[0].second)
+            assertTrue("onSpeakFeedbackGuarded must take priority over onSpeakFeedback", spoken.isEmpty())
+            assertTrue(probes[0].contains("偏好简洁"))
+            // Password node text/contentDescription/hintText must never leak into probe prompt!
+            assertTrue("expected step 2 probe", probes.size >= 2)
+            assertFalse(probes[1].contains("TopSecretPwd999"))
+            assertFalse(probes[1].contains("密码输入提示"))
+            assertFalse(probes[1].contains("请输入银行卡密码"))
+
+            // "我跟你说帮我返回" must survive ambient filter!
+            session.submitUtterance("我跟你说帮我返回", fromVoice = true)
+            withTimeout(2_000L) { while (probes.size < 3) delay(5) }
+
+            // onAddMemory resets KV & kvSentPrefsGen so updated memory appears in next probe!
+            session.onAddMemory("喜欢大字体")
+            session.submitUtterance("查看当前页", fromVoice = true)
+            withTimeout(2_000L) { while (probes.size < 4) delay(5) }
+            assertTrue("updated memory must be re-sent after onAddMemory reset", probes[3].contains("喜欢大字体"))
+
+            // onSetMuted(true) and interruptTtsForBargeIn bump ttsInterruptSeq and stopSpeaking synchronously.
+            val beforeMuteStops = stopCalls.get()
+            session.onSetMuted(true)
+            assertEquals(beforeMuteStops + 1, stopCalls.get())
+            session.interruptTtsForBargeIn()
+            assertEquals(beforeMuteStops + 2, stopCalls.get())
+        } finally {
+            session.close(); telemetry.close()
+        }
+    }
+
+    @Test
+    fun continuationGlobalNavPreemptsOldTaskAndStaleHandlePartialStopDoesNotClobberNewTask() = runBlocking {
+        val frontEntered = CompletableDeferred<Unit>()
+        val releaseFront = CompletableDeferred<Unit>()
+        val seenGoals = CopyOnWriteArrayList<String>()
+        val stopCalls = AtomicInteger(0)
+        val voice = object : SessionVoicePort {
+            override fun startListening() = Unit
+            override fun stopListening() = Unit
+            override fun setHardMuted(muted: Boolean, reason: String) = Unit
+            override fun speakFeedback(text: String) = Unit
+            override fun stopSpeaking() { stopCalls.incrementAndGet() }
+        }
+        val (session, telemetry) = makeSession(
+            snapshotSupplier = { snap(pkg = "com.example.demo", title = "演示") },
+            plannerBlock = { req ->
+                seenGoals.add(req.kvSnapshot.probeTurn.text)
+                if (req.kvSnapshot.probeTurn.text.contains("慢长任务")) {
+                    frontEntered.complete(Unit)
+                    releaseFront.await()
+                    PlannedModelStep(listOf(Action.Done("old")), "{}")
+                } else {
+                    PlannedModelStep(listOf(Action.Done("已返回上一页")), "{}")
+                }
+            },
+            voicePort = voice,
+        )
+        try {
+            session.submitUtterance("慢长任务", isContinuation = false)
+            withTimeout(2_000L) { frontEntered.await() }
+            val epochBefore = session.currentEpoch
+            val stopsBefore = stopCalls.get()
+            // Continuation containing explicit global navigation must PREEMPT rather than queue behind stale run!
+            session.submitUtterance("返回上一个页面", isContinuation = true)
+            assertTrue("global nav continuation must bump epoch to preempt", session.currentEpoch > epochBefore)
+            assertTrue("continuation preemption must call stopSpeaking", stopCalls.get() > stopsBefore)
+            withTimeout(2_000L) { while (seenGoals.none { it.contains("返回上一个页面") }) delay(5) }
+            assertEquals(SessionPhase.IDLE, awaitTerminal(session))
+        } finally {
+            releaseFront.complete(Unit); session.close(); telemetry.close()
+        }
+
+        // Deterministic check: stale handlePartialStopSync's deferred performAbortSideEffects MUST NOT
+        // overwrite a brand-new task that started immediately after detachForAbortLocked().
+        val queuedRunnables = ArrayDeque<Runnable>()
+        val manualDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                synchronized(queuedRunnables) { queuedRunnables.addLast(block) }
+            }
+        }
+        val manualScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + manualDispatcher)
+        val stopCalls2 = AtomicInteger(0)
+        val voice2 = object : SessionVoicePort {
+            override fun startListening() = Unit
+            override fun stopListening() = Unit
+            override fun setHardMuted(muted: Boolean, reason: String) = Unit
+            override fun speakFeedback(text: String) = Unit
+            override fun stopSpeaking() { stopCalls2.incrementAndGet() }
+        }
+        val guard2 = FakeGuard(SystemGuardSnapshot(activePackage = "com.example.demo", isAccessibilityConnected = true, isProjectionActive = true, microphoneGranted = true))
+        val telemetry2 = LatencyTimeline(snapshotMinIntervalMs = 0L)
+        val cancelGestureCalls = AtomicInteger(0)
+        val sRace = AirCueSession(
+            captureProvider = object : ScreenCaptureProvider {
+                override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
+                override val isProjectionActive = true
+                override suspend fun captureFrame(expectedGeneration: Long?) =
+                    CaptureResult.Success(DummyFrame(geom, 1000L, expectedGeneration ?: 0L, 1))
+                override suspend fun snapshotWindow(budget: ReadBudget) = snap(pkg = "com.example.demo", title = "演示")
+                override fun currentGeometry() = geom
+            },
+            actionExecutor = object : ActionExecutor {
+                override suspend fun execute(action: Action, snapshot: WindowSnapshot?, geometry: ScreenGeometry, isSingleLineEditable: Boolean, controlledPasteAllowed: Boolean) =
+                    ExecutionOutcome(true, "a11y_node")
+                override suspend fun executeDeviceControl(type: DeviceControlType) = ExecutionOutcome(true, "device")
+                override fun cancelActiveGestures() { cancelGestureCalls.incrementAndGet() }
+            },
+            overlayController = FakeOverlay(),
+            systemGuard = guard2,
+            permissionNavigator = FakeNav(),
+            telemetry = telemetry2,
+            modelPlanner = SessionModelPlanner { PlannedModelStep(listOf(Action.Done("ok")), "{}") },
+            voicePort = voice2,
+            externalScope = manualScope,
+        )
+        try {
+            sRace.submitUtterance("旧任务")
+            assertTrue(sRace.handlePartialStopSync("停下", token = 1L, onsetNanos = 0L))
+            // Immediately launch new task before manualDispatcher drains performAbortSideEffects!
+            sRace.submitUtterance("新任务")
+            val stopsAfterNewStart = stopCalls2.get()
+            val cancelsAfterNewStart = cancelGestureCalls.get()
+            // Drain queued coroutines (including the stale performAbortSideEffects!).
+            var drained = 0
+            while (drained < 50) {
+                val next = synchronized(queuedRunnables) { queuedRunnables.removeFirstOrNull() } ?: break
+                next.run()
+                drained++
+            }
+            assertFalse("stale partial stop must NOT overwrite new task with EMERGENCY_STOP", sRace.homeState.value.sessionPhase == SessionPhase.EMERGENCY_STOP)
+            assertEquals("stale partial stop must NOT call stopSpeaking on new task", stopsAfterNewStart, stopCalls2.get())
+            assertEquals("stale partial stop must NOT cancel gestures of new task", cancelsAfterNewStart, cancelGestureCalls.get())
+        } finally {
+            sRace.close()
+            telemetry2.close()
+            manualScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
         }
     }
 }

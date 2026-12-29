@@ -11,6 +11,7 @@ import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -30,6 +31,60 @@ import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
+
+/** Pure Kotlin helper deriving true contentRect when capture dimensions diverge from full display. */
+internal object ScreenContentRectHelper {
+    private const val ASPECT_TOLERANCE = 0.025
+
+    fun deriveContentRect(
+        screenWidth: Int,
+        screenHeight: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        activeWindowBounds: IntRect? = null,
+    ): IntRect? {
+        if (screenWidth <= 0 || screenHeight <= 0) return null
+        if (sourceWidth <= 0 || sourceHeight <= 0) return IntRect(0, 0, screenWidth, screenHeight)
+        if (sourceWidth == screenWidth && sourceHeight == screenHeight) {
+            return IntRect(0, 0, screenWidth, screenHeight)
+        }
+        val screenAspect = screenWidth.toDouble() / screenHeight.toDouble()
+        val srcAspect = sourceWidth.toDouble() / sourceHeight.toDouble()
+        if (kotlin.math.abs(srcAspect - screenAspect) / screenAspect <= ASPECT_TOLERANCE) {
+            return IntRect(0, 0, screenWidth, screenHeight)
+        }
+        if (activeWindowBounds != null && !activeWindowBounds.isEmpty) {
+            val clamped = IntRect(
+                left = activeWindowBounds.left.coerceIn(0, screenWidth),
+                top = activeWindowBounds.top.coerceIn(0, screenHeight),
+                right = activeWindowBounds.right.coerceIn(0, screenWidth),
+                bottom = activeWindowBounds.bottom.coerceIn(0, screenHeight),
+            )
+            if (!clamped.isEmpty) {
+                val winAspect = clamped.width.toDouble() / clamped.height.toDouble()
+                if (kotlin.math.abs(srcAspect - winAspect) / winAspect <= ASPECT_TOLERANCE + 0.01) {
+                    return clamped
+                }
+            }
+        }
+        // Opposite orientation without a matching active window indicates a stale mid-rotation frame.
+        val isOppositeOrientation = (screenWidth > screenHeight && sourceHeight > sourceWidth) ||
+            (screenHeight > screenWidth && sourceWidth > sourceHeight)
+        if (isOppositeOrientation) {
+            return null
+        }
+        // Fallback: aspect-preserving centered letterbox/pillarbox rectangle inside full screen.
+        return if (srcAspect > screenAspect) {
+            val fittedH = (screenWidth / srcAspect).toInt().coerceIn(1, screenHeight)
+            val top = (screenHeight - fittedH) / 2
+            IntRect(0, top, screenWidth, top + fittedH)
+        } else {
+            val fittedW = (screenHeight * srcAspect).toInt().coerceIn(1, screenWidth)
+            val left = (screenWidth - fittedW) / 2
+            IntRect(left, 0, left + fittedW, screenHeight)
+        }
+    }
+}
 
 /**
  * Dual-path ScreenCaptureProvider (RFC-v2 §4.6):
@@ -175,9 +230,24 @@ class ScreenCaptureManager(
             )
             Pair(intArrayOf(b.width(), b.height()), intArrayOf(ins.left, ins.top, ins.right, ins.bottom))
         }.getOrNull()
+        val realFallback = if (metricsPair == null) {
+            runCatching {
+                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching null
+                val realMetrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(realMetrics)
+                if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
+                    realMetrics.widthPixels to realMetrics.heightPixels
+                } else {
+                    null
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
         val displayFallback = context.resources.displayMetrics
-        val screenW = metricsPair?.first?.get(0) ?: displayFallback.widthPixels
-        val screenH = metricsPair?.first?.get(1) ?: displayFallback.heightPixels
+        val screenW = metricsPair?.first?.get(0) ?: realFallback?.first ?: displayFallback.widthPixels
+        val screenH = metricsPair?.first?.get(1) ?: realFallback?.second ?: displayFallback.heightPixels
         if (screenW <= 0 || screenH <= 0) return null
 
         val insetLeft = metricsPair?.second?.get(0) ?: 0
@@ -187,6 +257,22 @@ class ScreenCaptureManager(
         val rotation = runCatching { dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: 0 }.getOrDefault(0)
         val srcW = sourceW ?: screenW
         val srcH = sourceH ?: screenH
+        val screenAspect = screenW.toDouble() / screenH.toDouble()
+        val srcAspect = srcW.toDouble() / srcH.toDouble()
+        val needsWindowBounds = (srcW != screenW || srcH != screenH) &&
+            kotlin.math.abs(srcAspect - screenAspect) / screenAspect > 0.025
+        val activeWinBounds = if (needsWindowBounds) {
+            ServiceRuntimeBridge.getAccessibility()?.currentActiveWindowBounds()
+        } else {
+            null
+        }
+        val contentRect = ScreenContentRectHelper.deriveContentRect(
+            screenWidth = screenW,
+            screenHeight = screenH,
+            sourceWidth = srcW,
+            sourceHeight = srcH,
+            activeWindowBounds = activeWinBounds,
+        ) ?: return null
         val (capW, capH) = CoordinateMapper.scaledDimensions(
             srcW,
             srcH,
@@ -201,7 +287,7 @@ class ScreenCaptureManager(
             sourceHeight = srcH,
             screenWidth = screenW,
             screenHeight = screenH,
-            contentRect = IntRect(0, 0, screenW, screenH),
+            contentRect = contentRect,
             rotation = rotation,
             geometryEpoch = lifecycleGuard.geometryEpoch,
             insetLeft = insetLeft,
@@ -316,22 +402,40 @@ class ScreenCaptureManager(
     private fun acquireLatestFrameSafely(
         generation: Long,
         captureNanos: Long,
-    ): BitmapPlatformFrame? = synchronized(readerLock) {
-        val reader = imageReader ?: return@synchronized null
-        acquireFrameFromReader(reader, generation, captureNanos)
+    ): BitmapPlatformFrame? {
+        val bitmap = synchronized(readerLock) {
+            val reader = imageReader ?: return@synchronized null
+            acquireBitmapFromReader(reader)
+        } ?: return null
+
+        val geom = try {
+            currentScreenGeometry(sourceW = bitmap.width, sourceH = bitmap.height)
+        } catch (t: Throwable) {
+            bitmap.recycle()
+            throw t
+        }
+        if (geom == null) {
+            bitmap.recycle()
+            return null
+        }
+        return BitmapPlatformFrame(
+            bitmap = bitmap,
+            geometry = geom,
+            captureNanos = captureNanos,
+            generation = generation,
+            source = CaptureSource.MEDIA_PROJECTION.wireName,
+        )
     }
 
-    private fun acquireFrameFromReader(
-        reader: ImageReader,
-        generation: Long,
-        captureNanos: Long,
-    ): BitmapPlatformFrame? {
+    private fun acquireBitmapFromReader(reader: ImageReader): Bitmap? {
         val image = try {
             reader.acquireLatestImage()
         } catch (_: IllegalStateException) {
             null
         } ?: return null
 
+        var rawBitmap: Bitmap? = null
+        var finalBitmap: Bitmap? = null
         return try {
             val plane = image.planes.getOrNull(0) ?: return null
             val buffer = plane.buffer
@@ -343,33 +447,30 @@ class ScreenCaptureManager(
 
             val rowPaddingPx = (rowStride - pixelStride * w).coerceAtLeast(0) / pixelStride
             val fullW = w + rowPaddingPx
-            val rawBitmap = Bitmap.createBitmap(fullW, h, Bitmap.Config.ARGB_8888)
+            rawBitmap = Bitmap.createBitmap(fullW, h, Bitmap.Config.ARGB_8888)
             buffer.rewind()
             rawBitmap.copyPixelsFromBuffer(buffer)
 
-            val finalBitmap = if (rowPaddingPx > 0) {
+            finalBitmap = if (rowPaddingPx > 0) {
                 val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, w, h)
                 rawBitmap.recycle()
+                rawBitmap = null
                 cropped
             } else {
-                rawBitmap
+                val same = rawBitmap
+                rawBitmap = null
+                same
             }
-
-            val geom = currentScreenGeometry(sourceW = w, sourceH = h)
-            if (geom == null) {
-                finalBitmap.recycle()
-                return null
-            }
-            BitmapPlatformFrame(
-                bitmap = finalBitmap,
-                geometry = geom,
-                captureNanos = captureNanos,
-                generation = generation,
-                source = CaptureSource.MEDIA_PROJECTION.wireName,
-            )
+            val result = finalBitmap
+            finalBitmap = null
+            result
         } catch (_: OutOfMemoryError) {
             null
+        } catch (_: RuntimeException) {
+            null
         } finally {
+            rawBitmap?.let { if (!it.isRecycled) it.recycle() }
+            finalBitmap?.let { if (!it.isRecycled) it.recycle() }
             image.close()
         }
     }
@@ -468,11 +569,16 @@ class ScreenCaptureManager(
             setOnImageAvailableListener({ nextFrameSignal.getAndSet(null)?.complete(Unit) }, captureHandler)
         }
         val oldReader: ImageReader?
-        synchronized(readerLock) {
-            oldReader = imageReader
-            vd.resize(width, height, context.resources.displayMetrics.densityDpi)
-            vd.surface = newReader.surface
-            imageReader = newReader
+        try {
+            synchronized(readerLock) {
+                vd.resize(width, height, context.resources.displayMetrics.densityDpi)
+                vd.surface = newReader.surface
+                oldReader = imageReader
+                imageReader = newReader
+            }
+        } catch (t: Throwable) {
+            runCatching { newReader.close() }
+            throw t
         }
         runCatching { oldReader?.close() }
     }

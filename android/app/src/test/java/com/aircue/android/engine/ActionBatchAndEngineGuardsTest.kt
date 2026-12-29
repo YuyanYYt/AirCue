@@ -152,6 +152,22 @@ class ActionBatchAndEngineGuardsTest {
         batch3.recordFeedback(Action.Click(100, 200), changed = true, focusMoved = false)
         assertNull(batch3.next(s1, currentEpoch = 6L, baseReviewContext = baseCtx(), safetyReview = DestructiveGuard::review))
         assertTrue(batch3.isEmpty)
+
+        // Multi-focused snapshot where the FIRST focused node is non-password and a LATER focused node is password MUST abort!
+        val multiFocusPwdSnap = snap(
+            nodes = listOf(
+                node(1, focused = true, isPassword = false),
+                node(2, focused = true, isPassword = true),
+            ),
+        )
+        val batch4 = ActionBatch.tryCreate(
+            listOf(Action.Click(100, 200), Action.Text("secret")),
+            s1,
+            epoch = 5L,
+        )!!
+        batch4.recordFeedback(Action.Click(100, 200), changed = true, focusMoved = true)
+        assertNull(batch4.next(multiFocusPwdSnap, currentEpoch = 5L, baseReviewContext = baseCtx(), safetyReview = DestructiveGuard::review))
+        assertTrue(batch4.isEmpty)
     }
 
     @Test
@@ -367,6 +383,110 @@ class ActionBatchAndEngineGuardsTest {
                 windowKey = "settings",
                 axDigest = 1,
             ),
+        )
+    }
+
+    @Test
+    fun idleWaiterAvoidsDoubleSleepAndNeverExitsEarlyForLateEvents() = runBlocking {
+        assertEquals(20L, IdleWaiter.DEFAULT_POLL_INTERVAL_MS)
+
+        // Case 1: No provider, early event fires at t=15ms during minInitialWaitMs=110ms.
+        // Initial dwell observes uiChangeCount and stamps arrival near 16ms instead of 110ms.
+        val mono1 = AtomicLong(0L)
+        val ui1 = MutableStateFlow(0L)
+        val waiter1 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            nanoClock = { mono1.get() },
+            sleeper = { ms ->
+                mono1.addAndGet(ms * 1_000_000L)
+                if (mono1.get() >= 15_000_000L && ui1.value == 0L) ui1.value = 1L
+            },
+        )
+        val earlyNoProvider = waiter1.awaitSettle(uiChangeCount = ui1, minInitialWaitMs = 110L)
+        assertEquals(SettleExitReason.QUIET, earlyNoProvider.exitReason)
+        assertTrue(earlyNoProvider.changed)
+        assertTrue(
+            "Early event must not double-sleep (expected <= 210ms, got ${earlyNoProvider.elapsedMs}ms)",
+            earlyNoProvider.elapsedMs in 160L..210L,
+        )
+
+        // Case 2: No provider, late event fires at t=105ms during minInitialWaitMs=110ms.
+        // Must still wait full quietMs=150ms after event (exiting >= 255ms, never early at 150ms).
+        val mono2 = AtomicLong(0L)
+        val ui2 = MutableStateFlow(0L)
+        val waiter2 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            nanoClock = { mono2.get() },
+            sleeper = { ms ->
+                mono2.addAndGet(ms * 1_000_000L)
+                if (mono2.get() >= 105_000_000L && ui2.value == 0L) ui2.value = 1L
+            },
+        )
+        val lateNoProvider = waiter2.awaitSettle(uiChangeCount = ui2, minInitialWaitMs = 110L)
+        assertEquals(SettleExitReason.QUIET, lateNoProvider.exitReason)
+        assertTrue(lateNoProvider.changed)
+        assertTrue(
+            "Late event must wait full quiet window (expected >= 255ms, got ${lateNoProvider.elapsedMs}ms)",
+            lateNoProvider.elapsedMs in 255L..290L,
+        )
+
+        // Case 3: With lastEventNanosProvider reporting exact t=15ms even when discovered at t=110ms.
+        val mono3 = AtomicLong(0L)
+        val ui3 = MutableStateFlow(0L)
+        val lastEvNs3 = AtomicLong(0L)
+        val waiter3 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            nanoClock = { mono3.get() },
+            sleeper = { ms ->
+                // Simulate delayed wakeup straight to t=110ms while event occurred at t=15ms.
+                val next = if (mono3.get() == 0L) 110_000_000L else mono3.get() + ms * 1_000_000L
+                mono3.set(next)
+                if (ui3.value == 0L) {
+                    lastEvNs3.set(15_000_000L)
+                    ui3.value = 1L
+                }
+            },
+            lastEventNanosProvider = { lastEvNs3.get() },
+        )
+        val earlyWithProvider = waiter3.awaitSettle(uiChangeCount = ui3, minInitialWaitMs = 110L)
+        assertEquals(SettleExitReason.QUIET, earlyWithProvider.exitReason)
+        assertTrue(earlyWithProvider.changed)
+        assertTrue(
+            "Provider timestamp must prevent double-sleep (expected 165..195ms, got ${earlyWithProvider.elapsedMs}ms)",
+            earlyWithProvider.elapsedMs in 165L..195L,
+        )
+
+        // Case 4: With lastEventNanosProvider reporting late t=105ms discovered at t=110ms.
+        val mono4 = AtomicLong(0L)
+        val ui4 = MutableStateFlow(0L)
+        val lastEvNs4 = AtomicLong(0L)
+        val waiter4 = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            nanoClock = { mono4.get() },
+            sleeper = { ms ->
+                val next = if (mono4.get() == 0L) 110_000_000L else mono4.get() + ms * 1_000_000L
+                mono4.set(next)
+                if (ui4.value == 0L) {
+                    lastEvNs4.set(105_000_000L)
+                    ui4.value = 1L
+                }
+            },
+            lastEventNanosProvider = { lastEvNs4.get() },
+        )
+        val lateWithProvider = waiter4.awaitSettle(uiChangeCount = ui4, minInitialWaitMs = 110L)
+        assertEquals(SettleExitReason.QUIET, lateWithProvider.exitReason)
+        assertTrue(lateWithProvider.changed)
+        assertTrue(
+            "Provider late event must wait full quietMs (expected 255..285ms, got ${lateWithProvider.elapsedMs}ms)",
+            lateWithProvider.elapsedMs in 255L..285L,
         )
     }
 }

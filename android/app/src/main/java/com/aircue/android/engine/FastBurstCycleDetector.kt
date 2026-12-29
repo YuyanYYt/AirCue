@@ -1,7 +1,11 @@
 package com.aircue.android.engine
 
 import com.aircue.android.safety.Action
+import com.aircue.android.safety.CoordinateMapper
+import com.aircue.android.safety.CoordinateMode
+import com.aircue.android.safety.ScreenGeometry
 import com.aircue.android.safety.WindowSnapshot
+import kotlin.math.roundToInt
 
 /**
  * Progress- and reversion-aware fast-burst loop detector.
@@ -15,6 +19,7 @@ class FastBurstCycleDetector(
     private val maxHistory: Int = DEFAULT_MAX_HISTORY
 ) {
     private data class Entry(
+        val action: Action,
         val sig: String,
         val progressed: Boolean,
         val windowKey: String,
@@ -41,23 +46,89 @@ class FastBurstCycleDetector(
         if (!hasSideEffect(action)) return 0
         val sig = signature(action)
         val pkg = packageName.ifBlank { windowKey.substringBefore('|', "") }
-        entries.add(Entry(sig, progressed, windowKey, axDigest, pkg))
+        entries.add(Entry(action, sig, progressed, windowKey, axDigest, pkg))
         if (entries.size > maxHistory) {
             entries.removeAt(0)
         }
         return detectCycleLength()
     }
 
-    /** Human-readable warning summarizing the detected loop so the model stops repeating it. */
-    fun lastForbiddenHint(): String? {
+    /**
+     * Human-readable warning summarizing the detected loop so the model stops repeating it.
+     * Formats coordinates strictly in [coordMode] using [geometry] so `IMAGE_PIXELS` sessions
+     * never see polluted `0..1000` coordinates.
+     */
+    fun lastForbiddenHint(
+        coordMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
+        geometry: ScreenGeometry? = null,
+    ): String? {
         val len = detectCycleLength()
         if (len <= 0 || entries.isEmpty()) return null
-        val recent = entries.takeLast(len).map { it.sig }.distinct().joinToString(" / ")
+        val recent = entries.takeLast(len)
+            .map { formatActionHint(it.action, it.sig, coordMode, geometry) }
+            .distinct()
+            .joinToString(" / ")
         val pkgPingPong = hasPackagePingPong()
         return if (pkgPingPong) {
             "检测到在两个应用之间反复切换循环（涉及：$recent），禁止继续按 BACK/HOME 或重复点击同一桌面图标；请直接调用 activate(app) 或换用页面内入口。"
         } else {
             "检测到重复无效动作循环（周期 $len，动作：$recent），请不要重复该操作，换用其他控件、坐标或先确认当前页面状态。"
+        }
+    }
+
+    private fun formatActionHint(
+        action: Action,
+        fallbackSig: String,
+        coordMode: CoordinateMode,
+        geometry: ScreenGeometry?,
+    ): String {
+        if (coordMode != CoordinateMode.IMAGE_PIXELS || geometry == null || !geometry.isValid()) {
+            return fallbackSig
+        }
+        fun unitToModelPx(ux: Int, uy: Int): Pair<Int, Int> {
+            val phys = CoordinateMapper.toPhysicalPoint(ux, uy, geometry) ?: return ux to uy
+            val cw = geometry.captureWidth
+            val ch = geometry.captureHeight
+            val relX = (phys.x - geometry.contentRect.left).coerceIn(0, geometry.contentRect.width)
+            val relY = (phys.y - geometry.contentRect.top).coerceIn(0, geometry.contentRect.height)
+            val mx = (relX.toDouble() * cw.toDouble() / geometry.contentRect.width.toDouble())
+                .roundToInt().coerceIn(0, (cw - 1).coerceAtLeast(0))
+            val my = (relY.toDouble() * ch.toDouble() / geometry.contentRect.height.toDouble())
+                .roundToInt().coerceIn(0, (ch - 1).coerceAtLeast(0))
+            return mx to my
+        }
+        return when (action) {
+            is Action.Click -> {
+                val (mx, my) = unitToModelPx(action.x, action.y)
+                "click:${action.button.lowercase()}:${action.count}@$mx,$my"
+            }
+            is Action.LongPress -> {
+                val (mx, my) = unitToModelPx(action.x, action.y)
+                "long_press@$mx,$my"
+            }
+            is Action.Move -> {
+                val (mx, my) = unitToModelPx(action.x, action.y)
+                "move@$mx,$my"
+            }
+            is Action.Drag -> {
+                val dy = action.to.y - action.from.y
+                val dx = action.to.x - action.from.x
+                if (kotlin.math.abs(dy) >= 150 && kotlin.math.abs(dx) * 2 <= kotlin.math.abs(dy)) {
+                    fallbackSig
+                } else if (kotlin.math.abs(dx) >= 150 && kotlin.math.abs(dy) * 2 <= kotlin.math.abs(dx)) {
+                    fallbackSig
+                } else {
+                    val (fx, fy) = unitToModelPx(action.from.x, action.from.y)
+                    val (tx, ty) = unitToModelPx(action.to.x, action.to.y)
+                    "drag:$fx,$fy->$tx,$ty"
+                }
+            }
+            is Action.Stroke -> {
+                val first = action.points.firstOrNull()?.let { unitToModelPx(it.x, it.y) }
+                val last = action.points.lastOrNull()?.let { unitToModelPx(it.x, it.y) }
+                "stroke:${action.points.size}:${first?.first ?: 0},${first?.second ?: 0}->${last?.first ?: 0},${last?.second ?: 0}"
+            }
+            else -> fallbackSig
         }
     }
 

@@ -56,6 +56,29 @@ class AsrProtocolsAndAdaptersTest {
         val cmd = BailianProtocolCodec.buildCommandJson(BailianProtocolCodec.MODEL_QWEN, "task-1", finish = false)
         assertTrue(cmd.contains("\"max_sentence_silence\":320"))
         assertTrue(cmd.contains("\"vad_model\":\"near_meeting_16k\""))
+        assertFalse(cmd.contains("vocabulary"))
+
+        // .qwen strictly skips inline vocabulary even when hotwords are provided.
+        val qwenWithHotwords = BailianProtocolCodec.buildCommandJson(
+            BailianProtocolCodec.MODEL_QWEN,
+            "task-1",
+            finish = false,
+            hotwords = listOf("微信", "支付宝"),
+        )
+        assertFalse(qwenWithHotwords.contains("vocabulary"))
+
+        // .fun omits vocabulary on empty list, and includes sanitized weight=4 map when non-empty.
+        val funEmpty = BailianProtocolCodec.buildCommandJson(BailianProtocolCodec.MODEL_FUN, "job-2", finish = false)
+        assertFalse(funEmpty.contains("vocabulary"))
+        val funHotwords = BailianProtocolCodec.buildCommandJson(
+            BailianProtocolCodec.MODEL_FUN,
+            "job-2",
+            finish = false,
+            hotwords = listOf("微信", "微信", "12345", "a", "sk-1234567890abcdef", "钉钉"),
+        )
+        assertTrue(funHotwords.contains("\"vocabulary\":{\"微信\":4,\"钉钉\":4}"))
+        assertFalse(funHotwords.contains("12345"))
+        assertFalse(funHotwords.contains("sk-"))
 
         // Missing sentence_id falls back to begin_time with sentenceIdIsTimestamp = true.
         val tsPayload = """
@@ -113,6 +136,16 @@ class AsrProtocolsAndAdaptersTest {
         } catch (_: AsrProtocolException) {
             // expected
         }
+
+        // Doubao hotwords omitted when empty, encoded as corpus.context JSON string when non-empty.
+        val metaEmpty = ArkSeedProtocolCodec.buildConnectMetaJson()
+        assertFalse(metaEmpty.contains("corpus"))
+        val metaHotwords = ArkSeedProtocolCodec.buildConnectMetaJson(
+            hotwords = listOf("微信", "微信", "999", "x", "sk-1234567890abcdef", "飞书")
+        )
+        assertTrue(metaHotwords.contains("\"corpus\":{\"context\":\"{\\\"hotwords\\\":[{\\\"word\\\":\\\"微信\\\"},{\\\"word\\\":\\\"飞书\\\"}]}\"}"))
+        assertFalse(metaHotwords.contains("999"))
+        assertFalse(metaHotwords.contains("sk-"))
     }
 
     @Test

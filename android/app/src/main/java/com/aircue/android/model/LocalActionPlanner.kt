@@ -107,39 +107,54 @@ class LocalActionPlanner(
     }
 
     private fun matchGlobalAction(goal: String): LocalPlanResult.ActionProposal? {
-        val key = normalizeKey(stripTrailingPunct(goal))
-        val action = when (key) {
-            "返回", "后退", "退回", "back", "goback" -> GlobalActionType.BACK
-            "桌面", "回桌面", "返回桌面", "主屏幕", "回到主屏幕", "回到桌面", "home", "gohome" -> GlobalActionType.HOME
-            "最近任务", "多任务", "任务列表", "后台任务", "recents", "recentapps" -> GlobalActionType.RECENTS
-            else -> return null
-        }
+        val rawKey = normalizeKey(stripTrailingPunct(goal))
+        val key = normalizeKey(stripTrailingParticles(goal))
+        val action = globalActionForKey(rawKey) ?: globalActionForKey(key) ?: return null
         return LocalPlanResult.ActionProposal(
             action = Action.GlobalAction(action),
             reason = "L0 全局动作：${action.name}"
         )
     }
 
+    private fun globalActionForKey(key: String): GlobalActionType? = when (key) {
+        "返回", "后退", "退回", "back", "goback",
+        "返回上一个页面", "返回上一页", "返回上个页面",
+        "回到上一页", "回到上一个页面",
+        "退回上一页", "退回上一个页面",
+        "返回上一级", "上一级" -> GlobalActionType.BACK
+        "桌面", "回桌面", "返回桌面", "主屏幕", "回到主屏幕", "回到桌面", "home", "gohome" -> GlobalActionType.HOME
+        "最近任务", "多任务", "任务列表", "后台任务", "recents", "recentapps" -> GlobalActionType.RECENTS
+        else -> null
+    }
+
     private fun matchDeviceControl(goal: String): LocalPlanResult.DeviceControl? {
-        val key = normalizeKey(stripTrailingPunct(goal))
-        val type = when (key) {
-            "大声点", "调大音量", "增大音量", "音量加", "声音大一点", "音量大一点", "volumeup" -> DeviceControlType.VOLUME_UP
-            "小声点", "调小音量", "降低音量", "音量减", "声音小一点", "音量小一点", "volumedown" -> DeviceControlType.VOLUME_DOWN
-            "静音", "闭嘴静音", "mute" -> DeviceControlType.VOLUME_MUTE
-            "取消静音", "解除静音", "恢复声音", "unmute" -> DeviceControlType.VOLUME_UNMUTE
-            "播放", "继续播放", "恢复播放", "play" -> DeviceControlType.MEDIA_PLAY
-            "暂停", "暂停播放", "pause" -> DeviceControlType.MEDIA_PAUSE
-            "播放暂停", "切换播放", "playpause" -> DeviceControlType.MEDIA_PLAY_PAUSE
-            "下一首", "下一曲", "切歌", "nexttrack", "nextsong" -> DeviceControlType.MEDIA_NEXT
-            "上一首", "上一曲", "previoustrack", "previoussong" -> DeviceControlType.MEDIA_PREV
-            else -> return null
-        }
+        val rawKey = normalizeKey(stripTrailingPunct(goal))
+        val key = normalizeKey(stripTrailingParticles(goal))
+        val type = deviceControlForKey(rawKey) ?: deviceControlForKey(key) ?: return null
         return LocalPlanResult.DeviceControl(type = type, reason = "L0 媒体/音量控制：${type.name}")
+    }
+
+    private fun deviceControlForKey(key: String): DeviceControlType? = when (key) {
+        "大声点", "调大音量", "增大音量", "音量加", "声音大一点", "音量大一点", "volumeup" -> DeviceControlType.VOLUME_UP
+        "小声点", "调小音量", "降低音量", "音量减", "声音小一点", "音量小一点", "volumedown" -> DeviceControlType.VOLUME_DOWN
+        "静音", "闭嘴静音", "mute" -> DeviceControlType.VOLUME_MUTE
+        "取消静音", "解除静音", "恢复声音", "unmute" -> DeviceControlType.VOLUME_UNMUTE
+        "播放", "继续播放", "恢复播放", "play" -> DeviceControlType.MEDIA_PLAY
+        "暂停", "暂停播放", "pause" -> DeviceControlType.MEDIA_PAUSE
+        "播放暂停", "切换播放", "playpause" -> DeviceControlType.MEDIA_PLAY_PAUSE
+        "下一首", "下一曲", "切歌", "nexttrack", "nextsong" -> DeviceControlType.MEDIA_NEXT
+        "上一首", "上一曲", "previoustrack", "previoussong" -> DeviceControlType.MEDIA_PREV
+        else -> null
     }
 
     private fun matchOpenApp(goal: String, installedApps: List<InstalledAppInfo>): LocalPlanResult.ActionProposal? {
         if (installedApps.isEmpty()) return null
         val trimmed = stripTrailingPunct(goal)
+        return matchOpenAppExact(trimmed, installedApps)
+            ?: stripTrailingParticles(trimmed).takeIf { it != trimmed }?.let { matchOpenAppExact(it, installedApps) }
+    }
+
+    private fun matchOpenAppExact(trimmed: String, installedApps: List<InstalledAppInfo>): LocalPlanResult.ActionProposal? {
         // Reject compound commands so L1 handles multi-step instructions.
         if (COMPOUND_MARKERS.any { trimmed.contains(it) }) return null
         val verb = OPEN_APP_VERBS.firstOrNull { trimmed.startsWith(it) } ?: return null
@@ -162,21 +177,11 @@ class LocalActionPlanner(
     }
 
     private fun matchScroll(goal: String, snapshot: WindowSnapshot?, epoch: Long): LocalPlanResult.ActionProposal? {
-        val trimmed = stripTrailingPunct(goal)
-        val key = normalizeKey(trimmed)
+        val rawKey = normalizeKey(stripTrailingPunct(goal))
+        val key = normalizeKey(stripTrailingParticles(goal))
 
         // Explicit scroll direction.
-        val delta: Pair<Int, Int>? = when (key) {
-            "向下滚", "往下滚", "向下滑", "往下滑", "向下滑动", "往下滑动", "下一页", "下翻", "往下翻", "翻下一页", "scrolldown", "pagedown" ->
-                0 to -DEFAULT_SCROLL_DELTA
-            "向上滚", "往上滚", "向上滑", "往上滑", "向上滑动", "往上滑动", "上一页", "上翻", "往上翻", "scrollup", "pageup" ->
-                0 to DEFAULT_SCROLL_DELTA
-            "向左滑", "往左滑", "向左滚", "往左滚", "scrollleft" ->
-                -DEFAULT_SCROLL_DELTA to 0
-            "向右滑", "往右滑", "向右滚", "往右滚", "scrollright" ->
-                DEFAULT_SCROLL_DELTA to 0
-            else -> null
-        }
+        val delta: Pair<Int, Int>? = scrollDeltaForKey(rawKey) ?: scrollDeltaForKey(key)
         if (delta != null) {
             if (snapshot != null && !snapshot.isSecureWindow) {
                 synchronized(lock) {
@@ -197,7 +202,7 @@ class LocalActionPlanner(
         }
 
         // 15s same-window continuation phrase ("再滚一下" / "再翻一页" / "继续").
-        if (key in CONTINUATION_SCROLL_PHRASES) {
+        if (rawKey in CONTINUATION_SCROLL_PHRASES || key in CONTINUATION_SCROLL_PHRASES) {
             val now = nanoClock.nowNanos()
             val validMemory = synchronized(lock) {
                 val mem = lastScroll ?: return@synchronized null
@@ -224,6 +229,18 @@ class LocalActionPlanner(
         return null
     }
 
+    private fun scrollDeltaForKey(key: String): Pair<Int, Int>? = when (key) {
+        "下滑", "向下滚", "往下滚", "向下滑", "往下滑", "向下滑动", "往下滑动", "下一页", "下翻", "往下翻", "翻下一页", "scrolldown", "pagedown" ->
+            0 to -DEFAULT_SCROLL_DELTA
+        "上滑", "向上滚", "往上滚", "向上滑", "往上滑", "向上滑动", "往上滑动", "上一页", "上翻", "往上翻", "scrollup", "pageup" ->
+            0 to DEFAULT_SCROLL_DELTA
+        "左滑", "向左滑", "往左滑", "向左滚", "往左滚", "scrollleft" ->
+            -DEFAULT_SCROLL_DELTA to 0
+        "右滑", "向右滑", "往右滑", "向右滚", "往右滚", "scrollright" ->
+            DEFAULT_SCROLL_DELTA to 0
+        else -> null
+    }
+
     private fun matchDictation(goal: String, snapshot: WindowSnapshot): LocalPlanResult.ActionProposal? {
         val focused = snapshot.nodes.firstOrNull { it.focused } ?: return null
         if (!focused.editable || focused.isPassword) return null
@@ -237,15 +254,35 @@ class LocalActionPlanner(
 
     private fun matchNamedControl(goal: String, snapshot: WindowSnapshot): LocalPlanResult.ActionProposal? {
         if (snapshot.nodes.isEmpty()) return null
+        if (hasAmbiguousRoutingMarker(goal)) return null
+        return matchNamedControlExact(goal, snapshot)
+            ?: stripTrailingParticles(goal, includeQuestionParticle = false)
+                .takeIf { it != stripTrailingPunct(goal) }
+                ?.let { matchNamedControlExact(it, snapshot) }
+    }
+
+    private fun matchNamedControlExact(goal: String, snapshot: WindowSnapshot): LocalPlanResult.ActionProposal? {
         val targetName = extractClickTargetName(goal) ?: return null
         val targetKey = normalizeKey(targetName)
         if (targetKey.isEmpty()) return null
 
-        val matches = snapshot.nodes.filter { node ->
-            if (!node.clickable || node.isPassword || node.bounds.isEmpty) return@filter false
+        // Strictly literal matching only — NEVER blind-click non-literal homophones in L0!
+        val rawMatches = snapshot.nodes.filter { node ->
+            if ((!node.clickable && !node.hasClickableAncestor) || node.isPassword) return@filter false
+            val effectiveBounds = if (node.clickable) {
+                node.bounds
+            } else {
+                node.clickableAncestorBounds?.takeIf { !it.isEmpty } ?: node.bounds
+            }
+            if (effectiveBounds.isEmpty) return@filter false
             val label = node.text.trim().ifEmpty { node.contentDescription.trim() }
             if (label.isEmpty()) return@filter false
             labelMatches(label, targetKey)
+        }
+        // Collapse child text nodes whose clickable ancestor itself already matched the same label.
+        val clickableBoundsSet = rawMatches.filter { it.clickable }.map { it.bounds }.toSet()
+        val matches = rawMatches.filter { node ->
+            node.clickable || node.clickableAncestorBounds == null || node.clickableAncestorBounds !in clickableBoundsSet
         }
         if (matches.size != 1) return null
         val item = matches.first()
@@ -254,6 +291,17 @@ class LocalActionPlanner(
             action = Action.ClickElement(item.id),
             reason = "L0 唯一控件匹配：${item.text.ifEmpty { item.contentDescription }}"
         )
+    }
+
+    internal fun hasAmbiguousRoutingMarker(goal: String): Boolean {
+        val normalized = Normalizer.normalize(TextSecurity.stripInvisibleChars(goal), Normalizer.Form.NFKC)
+            .lowercase(Locale.ROOT)
+            .trim()
+        if (normalized.isEmpty()) return true
+        if (normalized.endsWith('?') || normalized.endsWith('？') || normalized.contains('?') || normalized.contains('？')) {
+            return true
+        }
+        return AMBIGUOUS_ROUTING_MARKERS.any { normalized.contains(it) }
     }
 
     private fun extractDictatedText(goal: String): String? {
@@ -313,6 +361,23 @@ class LocalActionPlanner(
     private fun stripTrailingPunct(s: String): String =
         s.trimEnd { it.isWhitespace() || it in "。！？!?.，,；;" }
 
+    private fun stripTrailingParticles(s: String, includeQuestionParticle: Boolean = true): String {
+        val particles = if (includeQuestionParticle) TRAILING_PARTICLES else TRAILING_PARTICLES_NO_NE
+        var out = stripTrailingPunct(s)
+        var changed = true
+        while (changed && out.isNotEmpty()) {
+            changed = false
+            for (p in particles) {
+                if (out.endsWith(p) && out.length > p.length) {
+                    out = stripTrailingPunct(out.dropLast(p.length))
+                    changed = true
+                    break
+                }
+            }
+        }
+        return out
+    }
+
     private fun normalizeKey(text: String): String {
         val nfkc = Normalizer.normalize(TextSecurity.stripInvisibleChars(text), Normalizer.Form.NFKC)
         return nfkc.lowercase(Locale.ROOT).filter { !it.isWhitespace() }
@@ -348,8 +413,16 @@ class LocalActionPlanner(
         private val DICTATION_CLAUSE_BREAKERS = listOf("然后", "接着", "并且", "并按", "再按", "再点", "后按", "帮我", "。", "，", ",", ";", "；")
         private val QUOTE_PAIRS = mapOf('“' to '”', '「' to '」', '『' to '』', '‘' to '’', '"' to '"')
 
+        private val TRAILING_PARTICLES = listOf("一下", "吧", "啊", "呢", "呀")
+        private val TRAILING_PARTICLES_NO_NE = listOf("一下", "吧", "啊", "呀")
         private val CONTINUATION_SCROLL_PHRASES = setOf(
             "再滚一下", "再滚一点", "再滑一下", "再滑一点", "再翻一页", "继续滚", "继续滑", "继续翻", "再来一页", "继续"
+        )
+        private val AMBIGUOUS_ROUTING_MARKERS = listOf(
+            "不要", "别点", "不用", "不是", "算了", "改成", "改点", "换成", "换点",
+            "还是", "或者", "如果", "要是", "能不能", "可不可以", "要不要", "是不是",
+            "是否", "应该", "可能", "好像", "不确定", "哪个", "哪一个", "吗", "呢",
+            "don't", "do not", "instead", "maybe", "whether", "should i", "could you", "which "
         )
     }
 }

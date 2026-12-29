@@ -50,6 +50,7 @@ class TranscriptCursor(
     private var completedTimeNorm: IntArray = IntArray(0)
     private var sentenceHasEmittedClause: Boolean = false
     private var sentenceChangedInBegin: Boolean = false
+    private var lastEventEndedSentence: Boolean = false
 
     val currentLivePartial: String? get() = livePartial
     val currentLivePartialToken: Long get() = livePartialToken
@@ -73,6 +74,8 @@ class TranscriptCursor(
         completedTimeStart = null
         completedTimeNorm = IntArray(0)
         sentenceHasEmittedClause = false
+        sentenceChangedInBegin = false
+        lastEventEndedSentence = false
     }
 
     /**
@@ -107,6 +110,7 @@ class TranscriptCursor(
 
     fun update(event: SpeechPacket, settled: Boolean = false): UpdateResult {
         sentenceChangedInBegin = false
+        lastEventEndedSentence = false
         val lines = updateInternal(event, settled)
         if (sentenceChangedInBegin) {
             sentenceHasEmittedClause = false
@@ -116,7 +120,7 @@ class TranscriptCursor(
             out.add(Clause(text = line, continuation = sentenceHasEmittedClause))
             sentenceHasEmittedClause = true
         }
-        if (event.sentenceEnded || event.last) {
+        if (event.sentenceEnded || event.last || lastEventEndedSentence) {
             sentenceHasEmittedClause = false
         }
         return UpdateResult(
@@ -130,15 +134,32 @@ class TranscriptCursor(
         clearLivePartial()
         if (!begin(event)) return emptyList()
 
+        val allPartsFinal = event.parts.isNotEmpty() && event.parts.all { it.final }
         val isSettled = settled || event.last || event.sentenceEnded
         pendingText = if (isSettled) null else event.text
 
         val output = mutableListOf<String>()
         val through = StringBuilder()
+        val skippedCommittedPrefix = StringBuilder()
+        var seededPrefixFromSkipped = false
+        val activeSentenceId = event.sentenceId
+        val canSeedSkippedFinalParts = committed.isEmpty() && (sentenceChangedInBegin || activeSentenceId == null)
         for (part in event.parts) {
             if (!part.final || part.endMs < 0) continue
             through.append(part.text)
-            if (part.endMs <= lastTime) continue
+            if (part.endMs <= lastTime) {
+                val belongsToPriorSentence = activeSentenceId == null ||
+                    (part.startMs >= 0 && part.startMs.toLong() < activeSentenceId)
+                if (canSeedSkippedFinalParts && belongsToPriorSentence) {
+                    skippedCommittedPrefix.append(part.text)
+                }
+                continue
+            }
+            if (skippedCommittedPrefix.isNotEmpty() && !seededPrefixFromSkipped) {
+                val prefixStr = skippedCommittedPrefix.toString()
+                consume(normCps(prefixStr), raw = prefixStr)
+                seededPrefixFromSkipped = true
+            }
             lastTime = part.endMs
             val throughStr = through.toString()
             val throughNorm = normCps(throughStr)
@@ -152,16 +173,28 @@ class TranscriptCursor(
                 }
             }
         }
+        if (skippedCommittedPrefix.isNotEmpty() && !seededPrefixFromSkipped && committed.isEmpty()) {
+            val prefixStr = skippedCommittedPrefix.toString()
+            consume(normCps(prefixStr), raw = prefixStr)
+        }
 
-        val resetAfterNullSentence = event.sentenceId == null && (event.sentenceEnded || event.last)
         val tail = uncommitted(event.text, settled = isSettled)
-        if (tail == null || normCps(tail).isEmpty()) {
-            if (resetAfterNullSentence) consume(IntArray(0), raw = null)
+        val hasUnfinalizedTail = tail != null && normCps(tail).isNotEmpty()
+        val resetAfterNullSentence = event.sentenceId == null &&
+            (event.sentenceEnded || event.last || (allPartsFinal && !hasUnfinalizedTail))
+        if (resetAfterNullSentence) {
+            lastEventEndedSentence = true
+        }
+        if (!hasUnfinalizedTail) {
+            if (resetAfterNullSentence) {
+                pendingText = null
+                consume(IntArray(0), raw = null)
+            }
             return output
         }
         val fullNorm = normCps(event.text)
         if (isSettled) {
-            output.add(tail.trim())
+            output.add(tail!!.trim())
             if (resetAfterNullSentence) {
                 consume(IntArray(0), raw = null)
             } else {
@@ -170,7 +203,7 @@ class TranscriptCursor(
             return output
         }
 
-        val tailNormLen = normCps(tail).size
+        val tailNormLen = normCps(tail!!).size
         val prefixLen = maxOf(0, fullNorm.size - tailNormLen)
         partialPrefix = fullNorm.copyOf(prefixLen)
 
@@ -232,7 +265,7 @@ class TranscriptCursor(
         }
 
         if (!same) {
-            if (current != null) {
+            if (current != null || completedId != null || completedTimeStart != null) {
                 sentenceChangedInBegin = true
             }
             currentSentence = number
@@ -575,6 +608,8 @@ class VoiceTranscriptProcessor(
     private val sanitizer: VoiceTextSanitizer = DefaultVoiceTextSanitizer,
     private val shouldHandlePartialStop: (stopPhrase: String, token: Long, onsetNanos: Long) -> Boolean = { _, _, _ -> false },
     private val onEmergencyStop: (stopPhrase: String, token: Long, onsetNanos: Long) -> Unit = { _, _, _ -> },
+    private val shouldHandleTtsOnlyStop: (stopPhrase: String, partial: Boolean) -> Boolean = { _, _ -> false },
+    private val onTtsOnlyStop: (stopPhrase: String, partial: Boolean) -> Unit = { _, _ -> },
 ) {
     data class ProcessedResult(
         val clauses: List<TranscriptCursor.Clause>,
@@ -596,6 +631,8 @@ class VoiceTranscriptProcessor(
         // Evaluate stop eligibility outside cursor lock first to prevent re-entrant lock inversions.
         var candidateStopPhrase: String? = null
         var candidateStopToken = 0L
+        var candidateTtsOnlyPartial: String? = null
+        var candidateTtsOnlyToken = 0L
         synchronized(lock) {
             val update = cursor.update(packet, settled)
             clauses = update.clauses
@@ -606,6 +643,9 @@ class VoiceTranscriptProcessor(
                 if (SpeechBargeIn.isStop(cleanedLive, partial = true)) {
                     candidateStopPhrase = cleanedLive
                     candidateStopToken = token
+                } else if (SpeechBargeIn.isTtsOnlyStop(cleanedLive, partial = true)) {
+                    candidateTtsOnlyPartial = cleanedLive
+                    candidateTtsOnlyToken = token
                 } else {
                     emittedPartial = VoiceEvent.LivePartial(
                         tail = live,
@@ -614,6 +654,23 @@ class VoiceTranscriptProcessor(
                     )
                 }
             }
+        }
+
+        val filteredClauses = if (clauses.isEmpty()) {
+            clauses
+        } else {
+            val kept = ArrayList<TranscriptCursor.Clause>(clauses.size)
+            for (clause in clauses) {
+                val cleanedClause = sanitizer.stripInvisibleChars(clause.text)
+                if (SpeechBargeIn.isTtsOnlyStop(cleanedClause, partial = false) &&
+                    shouldHandleTtsOnlyStop(cleanedClause, false)
+                ) {
+                    onTtsOnlyStop(cleanedClause, false)
+                } else {
+                    kept.add(clause)
+                }
+            }
+            kept
         }
 
         val stopPhrase = candidateStopPhrase
@@ -641,9 +698,31 @@ class VoiceTranscriptProcessor(
                     timestampNanos = timestampNanos,
                 )
             }
+        } else {
+            val ttsStopPhrase = candidateTtsOnlyPartial
+            if (ttsStopPhrase != null) {
+                val accepted = shouldHandleTtsOnlyStop(ttsStopPhrase, true)
+                val committed = if (accepted) {
+                    synchronized(lock) {
+                        cursor.commitLivePartial(candidateTtsOnlyToken)
+                    }
+                } else {
+                    false
+                }
+                if (committed) {
+                    // Invoke TTS-only stop strictly outside the cursor lock without triggering task abort.
+                    onTtsOnlyStop(ttsStopPhrase, true)
+                } else {
+                    emittedPartial = VoiceEvent.LivePartial(
+                        tail = ttsStopPhrase,
+                        token = candidateTtsOnlyToken,
+                        timestampNanos = timestampNanos,
+                    )
+                }
+            }
         }
         return ProcessedResult(
-            clauses = clauses,
+            clauses = filteredClauses,
             partialStop = triggeredStop,
             livePartial = emittedPartial,
         )

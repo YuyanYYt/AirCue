@@ -486,4 +486,580 @@ class SseAndOpenAiClientTest {
         assertFalse(thrown!!.retryable)
         assertEquals(1, attempts.get())
     }
+
+    @Test
+    fun defaultFrameImageEncoderReturnsScaledDimensions() {
+        val fakeFrame = object : com.aircue.android.safety.PlatformFrame {
+            override val width: Int = 1080
+            override val height: Int = 2400
+            override val geometry = com.aircue.android.safety.ScreenGeometry(
+                captureWidth = 1080,
+                captureHeight = 2400,
+                sourceWidth = 1080,
+                sourceHeight = 2400,
+                screenWidth = 1080,
+                screenHeight = 2400,
+                contentRect = com.aircue.android.safety.IntRect(0, 0, 1080, 2400),
+                rotation = 0,
+                geometryEpoch = 1L
+            )
+            override val captureNanos: Long = 0L
+            override val generation: Long = 1L
+            override val source: String = "media_projection"
+            override fun computeDownsampledLuma(gridW: Int, gridH: Int): ByteArray = ByteArray(0)
+            override fun cropAndAnnotateToJpeg(
+                maxEdge: Int,
+                quality: Int,
+                redCross: com.aircue.android.safety.RedCrossSpec?
+            ): ByteArray = byteArrayOf(1, 2, 3)
+            override fun close() = Unit
+        }
+        val encoded = DefaultFrameImageEncoder.encode(fakeFrame, null, 1120, 72, 1_000_000)
+        assertEquals(504, encoded.width)
+        assertEquals(1120, encoded.height)
+        assertEquals(3, encoded.jpegBytes.size)
+    }
+
+    @Test
+    fun streamOptionsAllowlistResponsesPromptCacheKeyThinkingDisableAndDynamicMaxTokens() = runBlocking {
+        assertTrue(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://api.openai.com/v1"))
+        assertTrue(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://api.deepseek.com/v1"))
+        assertTrue(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://dashscope.aliyuncs.com/compatible-mode/v1"))
+        assertTrue(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://ark.cn-beijing.volces.com/api/v3"))
+        assertTrue(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://open.bigmodel.cn/api/paas/v4"))
+        assertTrue(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://api.siliconflow.cn/v1"))
+        assertFalse(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://evilopenai.com/v1"))
+        assertFalse(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("https://relay.example.com/v1"))
+        assertFalse(OpenAiCompatibleClient.supportsChatStreamIncludeUsage("http://127.0.0.1:8080/v1"))
+
+        val client = OpenAiCompatibleClient()
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "immutable-sys",
+            immutableToolsJson = "[]",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+        val chatPreset = ProviderPreset(
+            id = "p",
+            name = "OpenAI",
+            baseUrl = "https://api.openai.com/v1",
+            apiProtocol = ApiProtocol.CHAT,
+            model = "gpt-4.1-mini",
+            thinking = ThinkingMode.OFF
+        )
+        val chatBody = client.buildRequestBodyJson(chatPreset, env, useTools = true, enableParallel = false, includeStreamOptions = true)
+        assertTrue(chatBody.contains("\"max_tokens\":512"))
+        assertTrue(chatBody.contains("\"reasoning_effort\":\"none\""))
+
+        val reflectBody = client.buildRequestBodyJson(chatPreset, env.copy(isReflection = true), useTools = true, enableParallel = false, includeStreamOptions = true)
+        assertTrue(reflectBody.contains("\"max_tokens\":1024"))
+
+        val thinkingBody = client.buildRequestBodyJson(chatPreset.copy(thinking = ThinkingMode.MEDIUM), env, useTools = true, enableParallel = false, includeStreamOptions = true)
+        assertTrue(thinkingBody.contains("\"max_tokens\":4096"))
+
+        val respPreset = chatPreset.copy(apiProtocol = ApiProtocol.RESPONSES)
+        val respBody1 = client.buildRequestBodyJson(respPreset, env, useTools = true, enableParallel = false, includeStreamOptions = false)
+        val respBody2 = client.buildRequestBodyJson(respPreset, env.copy(probeTurn = ProbeTurn(text = "next")), useTools = true, enableParallel = false, includeStreamOptions = false)
+        assertTrue(respBody1.contains("\"store\":false"))
+        assertTrue(respBody1.contains("\"reasoning\":{\"effort\":\"none\"}"))
+        assertTrue(respBody1.contains("\"max_output_tokens\":512"))
+        assertTrue(respBody1.contains("\"prompt_cache_key\":\"aircue-"))
+        val keyRegex = Regex("\"prompt_cache_key\":\"(aircue-[0-9a-f]+)\"")
+        assertEquals(keyRegex.find(respBody1)!!.groupValues[1], keyRegex.find(respBody2)!!.groupValues[1])
+
+        // Non-whitelisted relay must NOT receive stream_options, and HTTP 400 downgrades strip store/cache_key/reasoning_effort.
+        val capturedBodies = mutableListOf<String>()
+        val downgradeHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val buf = okio.Buffer()
+                chain.request().body?.writeTo(buf)
+                val bodyStr = buf.readUtf8()
+                capturedBodies.add(bodyStr)
+                val code = if (capturedBodies.size == 1) 400 else 200
+                val payload = if (code == 400) {
+                    """{"error":{"message":"unknown parameter prompt_cache_key"}}"""
+                } else {
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+                }
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 400) "Bad Request" else "OK")
+                    .body(payload.toResponseBody((if (code == 400) "application/json" else "text/event-stream").toMediaType()))
+                    .build()
+            }
+            .build()
+        val downgradeProfile = ModelProfile(
+            name = "resp-relay",
+            providers = listOf(respPreset.copy(baseUrl = "http://127.0.0.1:8080/v1")),
+            activeProviderId = "p"
+        )
+        val completed = OpenAiCompatibleClient(httpClient = downgradeHttp).streamTurn(downgradeProfile, "", env)
+        assertEquals("ok", completed.text)
+        assertEquals(2, capturedBodies.size)
+        assertTrue(capturedBodies[0].contains("\"prompt_cache_key\""))
+        assertFalse(capturedBodies[1].contains("\"prompt_cache_key\""))
+        assertTrue(capturedBodies[1].contains("\"store\":false"))
+    }
+
+    @Test
+    fun sseEarlyExitAndTruncationExpansionAndWarmUpBehavior() = runBlocking {
+        // 1) SSE early exit on /responses stops before reading trailing invalid chunk (no [DONE] needed).
+        val earlySse =
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n\n" +
+                "data: {not-valid-json-must-not-be-read\n\n"
+        val earlyHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(earlySse.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "sys",
+            immutableToolsJson = "[]",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+        val respProfile = ModelProfile(
+            name = "early",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.RESPONSES,
+                    model = "test-vl",
+                    thinking = ThinkingMode.OFF
+                )
+            ),
+            activeProviderId = "p"
+        )
+        val earlyCompleted = OpenAiCompatibleClient(httpClient = earlyHttp).streamTurn(respProfile, "", env)
+        assertEquals("done", earlyCompleted.text)
+
+        // 2) Truncated non-thinking reply expands max_tokens once (512 -> 1536).
+        val seenBodies = mutableListOf<String>()
+        val truncHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val buf = okio.Buffer()
+                chain.request().body?.writeTo(buf)
+                seenBodies.add(buf.readUtf8())
+                val sse = if (seenBodies.size == 1) {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"kind\\\":\"},\"finish_reason\":\"length\"}]}\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                }
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(sse.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val chatProfile = respProfile.copy(
+            providers = listOf(respProfile.activeProvider.copy(apiProtocol = ApiProtocol.CHAT))
+        )
+        val expanded = OpenAiCompatibleClient(httpClient = truncHttp).streamTurn(chatProfile, "", env)
+        assertEquals("ok", expanded.text)
+        assertEquals(2, seenBodies.size)
+        assertFalse("local relay must not send stream_options", seenBodies[0].contains("stream_options"))
+        assertTrue(seenBodies[0].contains("\"max_tokens\":512"))
+        assertTrue(seenBodies[1].contains("\"max_tokens\":1536"))
+
+        // 3) warmUp enforces HEAD /models, 25s cooldown, and 600s 4xx backoff without throwing.
+        val clock = AtomicLong(1_000_000_000L)
+        val warmHits = java.util.concurrent.atomic.AtomicInteger(0)
+        val warmLatch = java.util.concurrent.CountDownLatch(1)
+        val warmHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                assertEquals("HEAD", chain.request().method)
+                assertTrue(chain.request().url.encodedPath.endsWith("/models"))
+                val n = warmHits.incrementAndGet()
+                warmLatch.countDown()
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(if (n == 1) 404 else 200)
+                    .message("Resp")
+                    .body(ByteArray(0).toResponseBody(null))
+                    .build()
+            }
+            .build()
+        val warmClient = OpenAiCompatibleClient(httpClient = warmHttp, nanoClock = { clock.get() })
+        warmClient.warmUp(chatProfile, "sk-warm-test")
+        assertTrue(warmLatch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        Thread.sleep(50)
+        // Inside 25s cooldown -> ignored
+        clock.addAndGet(10_000_000_000L)
+        warmClient.warmUp(chatProfile, "sk-warm-test")
+        // Past 25s cooldown, still inside 600s 4xx backoff -> ignored
+        clock.addAndGet(30_000_000_000L)
+        warmClient.warmUp(chatProfile, "sk-warm-test")
+        Thread.sleep(50)
+        assertEquals(1, warmHits.get())
+        // Realtime profile -> skipped safely
+        warmClient.warmUp(
+            chatProfile.copy(providers = listOf(chatProfile.activeProvider.copy(apiProtocol = ApiProtocol.REALTIME))),
+            "sk-warm-test"
+        )
+        Thread.sleep(50)
+        assertEquals(1, warmHits.get())
+    }
+
+    @Test
+    fun replyAccumulatorOutputIndexCorrelationAndMicroBatchToolNameFallbackWork() = runBlocking {
+        // 1) Responses streaming events missing item_id/call_id correlate safely via output_index in micro-batch mode.
+        val acc = ReplyAccumulator(allowMicroBatch = true)
+        acc.addJsonChunk("""{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","name":" operate "}}""")
+        acc.addJsonChunk("""{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"kind\":\"wait\","}""")
+        acc.addJsonChunk("""{"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"ms\":200}"}""")
+        acc.addJsonChunk("""{"type":"response.function_call_arguments.done","output_index":1,"arguments":"{\"kind\":\"wait\",\"ms\":200}"}""")
+        assertEquals(1, acc.toolCalls().size)
+        assertEquals("operate", acc.toolCalls()[0].name)
+        assertEquals("""{"kind":"wait","ms":200}""", acc.toolCalls()[0].argumentsJson)
+
+        // 2) Undeclared tool name includes sanitized name in exception message for fast diagnosis.
+        var badNameErr = ""
+        try {
+            ReplyAccumulator(allowMicroBatch = true).addJsonChunk(
+                """{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"click_bad!"}}"""
+            )
+        } catch (e: ModelFormatException) {
+            badNameErr = e.message.orEmpty()
+        }
+        assertTrue("Expected sanitized tool name in error: $badNameErr", badNameErr.contains("click_bad"))
+
+        // 3) Under allowMicroBatch=true, undeclared tool name retries ONCE with forced tool_choice="operate" (parallel off).
+        val bodies = mutableListOf<String>()
+        val fallbackHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val buf = okio.Buffer()
+                chain.request().body?.writeTo(buf)
+                bodies.add(buf.readUtf8())
+                val sse = if (bodies.size == 1) {
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"click\",\"arguments\":\"{\\\"kind\\\":\\\"click\\\"}\"}}\n\n"
+                } else {
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"status\":\"completed\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"operate\",\"arguments\":\"{\\\"kind\\\":\\\"wait\\\",\\\"ms\\\":100}\"}]}}\n\n"
+                }
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(sse.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val respProfile = ModelProfile(
+            name = "fallback",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.RESPONSES,
+                    model = "deepseek-v4.1-flash-1214",
+                    thinking = ThinkingMode.OFF
+                )
+            ),
+            activeProviderId = "p"
+        )
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "sys",
+            immutableToolsJson = "[]",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            allowMicroBatch = true,
+            coordinateMode = CoordinateMode.IMAGE_PIXELS
+        )
+        val completed = OpenAiCompatibleClient(httpClient = fallbackHttp).streamTurn(respProfile, "", env)
+        assertEquals(2, bodies.size)
+        assertTrue("1st attempt should enable parallel micro-batch", bodies[0].contains("\"parallel_tool_calls\":true"))
+        assertTrue("2nd attempt should force operate tool_choice", bodies[1].contains("\"name\":\"operate\"") && bodies[1].contains("\"type\":\"function\""))
+        assertEquals("operate", completed.toolCalls.first().name)
+    }
+
+    @Test
+    fun http400NeverBlindlyStripsStoreAndScopesThinkingDisablePerEndpointAndModel() = runBlocking {
+        val env = ModelRequestEnvelope(
+            immutableSystemPrompt = "sys",
+            immutableToolsJson = """[{"name":"operate"}]""",
+            committedTurns = emptyList(),
+            probeTurn = ProbeTurn(text = "go"),
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+
+        // 1) computePromptCacheKey incorporates immutableToolsJson.
+        val k1 = OpenAiCompatibleClient.computePromptCacheKey("https://api.openai.com/v1", "gpt-4.1-mini", "sys", """[{"a":1}]""")
+        val k2 = OpenAiCompatibleClient.computePromptCacheKey("https://api.openai.com/v1", "gpt-4.1-mini", "sys", """[{"a":2}]""")
+        assertTrue("cache key must differ when toolsJson changes", k1 != k2)
+
+        // 2) Generic 400 / non-downgradeable 400 / "restore" word must NEVER strip store:false or retry.
+        val genericMessages = listOf(
+            """{"error":{"message":"malformed request body"}}""",
+            """{"error":{"message":"failed to restore session"}}""",
+            """{"error":{"message":"context_length exceeded"}}""",
+            """{"error":{"message":"invalid_image payload"}}""",
+            """{"error":{"message":"model_not_found"}}""",
+        )
+        for (errBody in genericMessages) {
+            val seen = mutableListOf<String>()
+            val http = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val buf = okio.Buffer()
+                    chain.request().body?.writeTo(buf)
+                    seen.add(buf.readUtf8())
+                    okhttp3.Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(400)
+                        .message("Bad Request")
+                        .body(errBody.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+            val timeline = com.aircue.android.telemetry.LatencyTimeline()
+            val profile = ModelProfile(
+                name = "generic400",
+                providers = listOf(
+                    ProviderPreset(
+                        id = "p",
+                        name = "Local",
+                        baseUrl = "http://127.0.0.1:8080/v1",
+                        apiProtocol = ApiProtocol.RESPONSES,
+                        model = "gpt-4.1-mini",
+                        thinking = ThinkingMode.OFF
+                    )
+                ),
+                activeProviderId = "p"
+            )
+            var thrown: HttpStatusRejectedException? = null
+            try {
+                OpenAiCompatibleClient(httpClient = http, telemetry = timeline).streamTurn(profile, "", env)
+            } catch (e: HttpStatusRejectedException) {
+                thrown = e
+            }
+            assertNotNull("Expected 400 fail-fast for $errBody", thrown)
+            assertEquals("Must NOT retry blind 400 for $errBody", 1, seen.size)
+            assertTrue("Must keep store:false on $errBody", seen[0].contains("\"store\":false"))
+            assertEquals(
+                "0L error event must NOT pollute T6_MODEL_TOTAL benchmark stats",
+                0,
+                timeline.report.stageStats().firstOrNull { it.stage == com.aircue.android.telemetry.LatencyStage.T6_MODEL_TOTAL }?.count ?: 0
+            )
+            timeline.close()
+        }
+
+        // 3) thinkingDisableRejectedEndpoints is scoped by endpoint|model.
+        val seenByModel = mutableListOf<Pair<String, String>>()
+        val scopedHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val buf = okio.Buffer()
+                chain.request().body?.writeTo(buf)
+                val bodyStr = buf.readUtf8()
+                val isModelA = bodyStr.contains("\"model\":\"model-a\"")
+                val hasReasoning = bodyStr.contains("\"reasoning\"")
+                seenByModel.add((if (isModelA) "a" else "b") to bodyStr)
+                val code = if (isModelA && hasReasoning) 400 else 200
+                val payload = if (code == 400) {
+                    """{"error":{"message":"unsupported parameter: reasoning"}}"""
+                } else {
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+                }
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 400) "Bad Request" else "OK")
+                    .body(payload.toResponseBody((if (code == 400) "application/json" else "text/event-stream").toMediaType()))
+                    .build()
+            }
+            .build()
+        val scopedClient = OpenAiCompatibleClient(httpClient = scopedHttp)
+        val capsWithThinking = ProviderCapabilities(
+            supportsThinking = true,
+            supportsThinkingDisable = true,
+            thinkingParameterStyle = ThinkingStyle.REASONING_EFFORT
+        )
+        val profileA = ModelProfile(
+            name = "a",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.RESPONSES,
+                    model = "model-a",
+                    thinking = ThinkingMode.OFF,
+                    capabilities = capsWithThinking
+                )
+            ),
+            activeProviderId = "p"
+        )
+        val profileB = profileA.copy(
+            name = "b",
+            providers = listOf(profileA.activeProvider.copy(model = "model-b"))
+        )
+        scopedClient.streamTurn(profileA, "", env)
+        scopedClient.streamTurn(profileB, "", env)
+        scopedClient.streamTurn(profileA, "", env)
+        assertTrue(seenByModel[0].second.contains("\"reasoning\":{\"effort\":\"none\"}"))
+        assertFalse(seenByModel[1].second.contains("\"reasoning\""))
+        assertTrue("model-b must still send reasoning.effort=none", seenByModel[2].second.contains("\"reasoning\":{\"effort\":\"none\"}"))
+        assertFalse("model-a must remember its own rejection", seenByModel[3].second.contains("\"reasoning\""))
+
+        // 4) Think-Rescue runs inside the same 400 downgrade loop when switching thinking=OFF triggers reasoning error.
+        val rescueBodies = mutableListOf<String>()
+        val rescueHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val buf = okio.Buffer()
+                chain.request().body?.writeTo(buf)
+                val bodyStr = buf.readUtf8()
+                rescueBodies.add(bodyStr)
+                when (rescueBodies.size) {
+                    1 -> okhttp3.Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"text\":\"draft plan\"}]}]}}\n\n"
+                                .toResponseBody("text/event-stream".toMediaType())
+                        )
+                        .build()
+                    2 -> okhttp3.Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(400)
+                        .message("Bad Request")
+                        .body("""{"error":{"message":"reasoning effort none not supported"}}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                    else -> okhttp3.Response.Builder()
+                        .request(chain.request())
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"rescued\"}]}]}}\n\n"
+                                .toResponseBody("text/event-stream".toMediaType())
+                        )
+                        .build()
+                }
+            }
+            .build()
+        val rescueProfile = profileA.copy(
+            providers = listOf(profileA.activeProvider.copy(model = "thinker", thinking = ThinkingMode.MEDIUM))
+        )
+        val rescued = OpenAiCompatibleClient(httpClient = rescueHttp).streamTurn(rescueProfile, "", env)
+        assertEquals("rescued", rescued.text)
+        assertEquals(3, rescueBodies.size)
+        assertTrue(rescueBodies[1].contains("\"reasoning\":{\"effort\":\"none\"}"))
+        assertFalse(rescueBodies[2].contains("\"reasoning\""))
+    }
+
+    @Test
+    fun isRecoverableToolFormatErrorAndReplyAccumulatorHardening() {
+        assertTrue(OpenAiCompatibleClient.isRecoverableToolFormatError("模型返回了未声明的工具名（click）。", true))
+        assertFalse(OpenAiCompatibleClient.isRecoverableToolFormatError("模型返回了未声明的工具名（click）。", false))
+        assertTrue(OpenAiCompatibleClient.isRecoverableToolFormatError("模型单轮微批动作数超过上限（4），已拒绝。", false))
+        assertTrue(OpenAiCompatibleClient.isRecoverableToolFormatError("模型试图在同一轮执行多个动作，已拒绝。", false))
+        assertFalse(OpenAiCompatibleClient.isRecoverableToolFormatError("动作槽位 call_id/item_id 冲突，已停止。", true))
+        assertFalse(OpenAiCompatibleClient.isRecoverableToolFormatError("终态输出存在重复动作槽位，已拒绝。", true))
+        assertFalse(OpenAiCompatibleClient.isRecoverableToolFormatError("模型返回了非法的工具调用序号，已拒绝。", true))
+
+        // 1) Reject negative output_index.
+        var negRejected = false
+        try {
+            ReplyAccumulator(allowMicroBatch = true).addJsonChunk(
+                """{"type":"response.output_item.added","output_index":-1,"item":{"type":"function_call","name":"operate"}}"""
+            )
+        } catch (_: ModelFormatException) {
+            negRejected = true
+        }
+        assertTrue("negative output_index must be rejected", negRejected)
+
+        // 2) Single-action mode rejects changed output_index.
+        val singleAcc = ReplyAccumulator(allowMicroBatch = false)
+        singleAcc.addJsonChunk("""{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"operate"}}""")
+        var idxChangedRejected = false
+        try {
+            singleAcc.addJsonChunk("""{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}""")
+        } catch (_: ModelFormatException) {
+            idxChangedRejected = true
+        }
+        assertTrue("changed output_index in single-action mode must fail closed", idxChangedRejected)
+
+        // 3) Micro-batch mode rejects different item_id/call_id reusing same output_index.
+        val batchAcc = ReplyAccumulator(allowMicroBatch = true)
+        batchAcc.addJsonChunk("""{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"operate"}}""")
+        var reusedIdxRejected = false
+        try {
+            batchAcc.addJsonChunk("""{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_2","call_id":"c2","name":"operate"}}""")
+        } catch (_: ModelFormatException) {
+            reusedIdxRejected = true
+        }
+        assertTrue("same output_index with different item/call id must fail closed", reusedIdxRejected)
+
+        // 4) addResponsesObject preserves raw output_index across non-tool reasoning items.
+        val alignedAcc = ReplyAccumulator(allowMicroBatch = false)
+        alignedAcc.addJsonChunk("""{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"operate","arguments":"{\"kind\":\"wait\",\"ms\":100}"}}""")
+        alignedAcc.addJsonChunk("""{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"text":"ok"}]},{"type":"function_call","status":"completed","id":"fc_1","call_id":"c1","name":"operate","arguments":"{\"kind\":\"wait\",\"ms\":100}"}]}}""")
+        assertTrue(alignedAcc.ended)
+        assertEquals(1, alignedAcc.toolCalls().size)
+
+        // 5) Chat mergeChatToolCalls rejects "o"+"o"+"perate", accepts repeated full "operate", asserts final name.
+        val dupPrefix = ReplyAccumulator()
+        dupPrefix.addJsonChunk("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"o"}}]}}]}""")
+        var prefixRejected = false
+        try {
+            dupPrefix.addJsonChunk("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"o"}}]}}]}""")
+        } catch (_: ModelFormatException) {
+            prefixRejected = true
+        }
+        assertTrue("repeated partial tool name prefix must be rejected", prefixRejected)
+
+        val repeatFull = ReplyAccumulator()
+        repeatFull.addJsonChunk("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"operate","arguments":"{\"kind\":"}}]}}]}""")
+        repeatFull.addJsonChunk("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"operate","arguments":"\"wait\"}"}}]},"finish_reason":"tool_calls"}]}""")
+        assertTrue(repeatFull.ended)
+        assertEquals("operate", repeatFull.toolCalls()[0].name)
+
+        val missingName = ReplyAccumulator()
+        missingName.addJsonChunk("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{\"kind\":\"wait\"}"}}]}}]}""")
+        var missingRejected = false
+        try {
+            missingName.markSseDone()
+        } catch (_: ModelFormatException) {
+            missingRejected = true
+        }
+        assertTrue("markSseDone must reject slot with missing tool name", missingRejected)
+
+        // 6) response.incomplete with max_output_tokens sets finishReason="length" even when reasoningBuf is empty.
+        val incAcc = ReplyAccumulator()
+        incAcc.addJsonChunk("""{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[]}}""")
+        assertFalse(incAcc.ended)
+        assertEquals("length", incAcc.finishReason)
+
+        // 7) sanitizeToolNameForError redacts secret-shaped tool names.
+        var secretErr = ""
+        try {
+            ReplyAccumulator().addJsonChunk(
+                """{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","name":"sk-proj-secret1234567890"}}"""
+            )
+        } catch (e: ModelFormatException) {
+            secretErr = e.message.orEmpty()
+        }
+        assertFalse("tool error must not leak API key", secretErr.contains("sk-proj-"))
+        assertTrue("tool error must mark secret as redacted: $secretErr", secretErr.contains("redacted"))
+    }
 }

@@ -659,7 +659,8 @@ class ProfileStore(
             "audioOutputSupported" to JsonValue.Bool(p.capabilities.audioOutputSupported),
             "fixedTemperature" to (p.capabilities.fixedTemperature?.let { JsonValue.NumDouble(it) } ?: JsonValue.Null),
             "supportsThinkingDisable" to JsonValue.Bool(p.capabilities.supportsThinkingDisable),
-            "coordinateMode" to JsonValue.Str(p.capabilities.coordinateMode.name)
+            "coordinateMode" to JsonValue.Str(p.capabilities.coordinateMode.name),
+            "coordinateModeOverridden" to JsonValue.Bool(p.capabilities.coordinateModeOverridden)
         )
         return JsonValue.Obj(map)
     }
@@ -669,11 +670,21 @@ class ProfileStore(
         val baseUrl = obj["baseUrl"]?.asStringOrNull().orEmpty()
         val model = obj["model"]?.asStringOrNull().orEmpty()
         val capsObj = obj["capabilities"]?.asObjOrNull()
+        val hasExplicitOverrideFlag = capsObj?.get("coordinateModeOverridden")?.asBoolOrNull() != null
+        val coordOverriddenFlag = capsObj?.get("coordinateModeOverridden")?.asBoolOrNull() ?: false
         val coordRaw = capsObj?.get("coordinateMode")?.asStringOrNull()
-        val coordMode = CoordinateMode.entries.firstOrNull { it.name == coordRaw } ?: CoordinateMode.NORMALIZED_1000
-        val defaultCaps = ProviderCapabilities.defaults(id = id, baseUrl = baseUrl, model = model, coordinateMode = coordMode)
+        val storedCoord = CoordinateMode.entries.firstOrNull { it.name == coordRaw }
+        val inferredCoord = ProviderCapabilities.inferredCoordinateMode(model)
+        val coordMode = when {
+            coordOverriddenFlag && storedCoord != null -> storedCoord
+            !hasExplicitOverrideFlag && storedCoord == CoordinateMode.IMAGE_PIXELS -> CoordinateMode.IMAGE_PIXELS
+            else -> inferredCoord
+        }
+        val effectiveOverridden = coordOverriddenFlag ||
+            (!hasExplicitOverrideFlag && storedCoord == CoordinateMode.IMAGE_PIXELS && inferredCoord != CoordinateMode.IMAGE_PIXELS)
+        val defaultCaps = ProviderCapabilities.defaults(id = id, baseUrl = baseUrl, model = model)
         val caps = if (capsObj == null) {
-            defaultCaps
+            defaultCaps.copy(coordinateMode = coordMode, coordinateModeOverridden = effectiveOverridden)
         } else {
             ProviderCapabilities(
                 supportsToolCalls = capsObj["supportsToolCalls"]?.asBoolOrNull() ?: defaultCaps.supportsToolCalls,
@@ -685,7 +696,8 @@ class ProfileStore(
                 audioOutputSupported = capsObj["audioOutputSupported"]?.asBoolOrNull() ?: defaultCaps.audioOutputSupported,
                 fixedTemperature = capsObj["fixedTemperature"]?.asDoubleOrNull() ?: defaultCaps.fixedTemperature,
                 supportsThinkingDisable = capsObj["supportsThinkingDisable"]?.asBoolOrNull() ?: defaultCaps.supportsThinkingDisable,
-                coordinateMode = coordMode
+                coordinateMode = coordMode,
+                coordinateModeOverridden = effectiveOverridden
             )
         }
         return ProviderPreset(

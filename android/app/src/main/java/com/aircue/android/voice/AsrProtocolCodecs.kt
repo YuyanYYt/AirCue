@@ -89,6 +89,42 @@ object AsrEndpointValidator {
     }
 }
 
+internal fun sanitizeCloudSafeHotwords(raw: List<String>, limit: Int = 32): List<String> {
+    val cap = limit.coerceIn(0, 32)
+    if (cap == 0 || raw.isEmpty()) return emptyList()
+    val seen = HashSet<String>()
+    val out = ArrayList<String>(minOf(raw.size, cap))
+    for (item in raw) {
+        val trimmed = item.trim()
+        if (trimmed.isEmpty()) continue
+        if (TextSecurity.redactSensitive(trimmed) != trimmed || TextSecurity.containsSecret(trimmed)) continue
+        val cpCount = TextSecurity.codePointCount(trimmed)
+        if (cpCount !in 2..16) continue
+        if (trimmed.contains("［已隐藏］")) continue
+        var hasLetterOrHan = false
+        var hasControlOrNewline = false
+        var idx = 0
+        while (idx < trimmed.length) {
+            val cp = trimmed.codePointAt(idx)
+            if (Character.isISOControl(cp) || cp == '\n'.code || cp == '\r'.code) {
+                hasControlOrNewline = true
+                break
+            }
+            if (Character.isLetter(cp) || Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN) {
+                hasLetterOrHan = true
+            }
+            idx += Character.charCount(cp)
+        }
+        if (hasControlOrNewline || !hasLetterOrHan) continue
+        val key = trimmed.lowercase(Locale.ROOT)
+        if (seen.add(key)) {
+            out.add(trimmed)
+            if (out.size >= cap) break
+        }
+    }
+    return out
+}
+
 /**
  * DashScope Bailian duplex ASR protocol codec (`qwen-audio-3.1-asr-flash-streaming` / `fun-asr-realtime`).
  */
@@ -139,6 +175,7 @@ object BailianProtocolCodec {
         taskId: String,
         finish: Boolean,
         maxSentenceSilenceMs: Int = 320,
+        hotwords: List<String> = emptyList(),
     ): String {
         val header = StrictJson.objOf(
             "action" to JsonValue.Str(if (finish) "finish-task" else "run-task"),
@@ -157,6 +194,15 @@ object BailianProtocolCodec {
             )
             if (model == MODEL_QWEN) {
                 paramPairs.add("vad_model" to JsonValue.Str("near_meeting_16k"))
+            } else if (!model.contains("qwen", ignoreCase = true) && model.startsWith("fun", ignoreCase = true)) {
+                val cleanHotwords = sanitizeCloudSafeHotwords(hotwords, limit = 32)
+                if (cleanHotwords.isNotEmpty()) {
+                    val vocabFields = LinkedHashMap<String, JsonValue>(cleanHotwords.size)
+                    for (word in cleanHotwords) {
+                        vocabFields[word] = JsonValue.NumInt(4L)
+                    }
+                    paramPairs.add("vocabulary" to JsonValue.Obj(vocabFields))
+                }
             }
             StrictJson.objOf(
                 "function" to JsonValue.Str("recognition"),
@@ -242,7 +288,31 @@ object ArkSeedProtocolCodec {
     const val TYPE_AUDIO_ONLY_CHUNK: Byte = 0x20
     const val TYPE_AUDIO_ONLY_LAST: Byte = 0x22
 
-    fun buildConnectMetaJson(endWindowSizeMs: Int = 320): String {
+    fun buildConnectMetaJson(
+        endWindowSizeMs: Int = 320,
+        hotwords: List<String> = emptyList(),
+    ): String {
+        val requestPairs = mutableListOf<Pair<String, JsonValue>>(
+            "enable_itn" to JsonValue.Bool(true),
+            "enable_nonstream" to JsonValue.Bool(true),
+            "enable_punc" to JsonValue.Bool(true),
+            "end_window_size" to JsonValue.NumInt(endWindowSizeMs.toLong()),
+            "model_name" to JsonValue.Str(MODEL_NAME),
+            "result_type" to JsonValue.Str("full"),
+            "show_utterances" to JsonValue.Bool(true),
+        )
+        val cleanHotwords = sanitizeCloudSafeHotwords(hotwords, limit = 32)
+        if (cleanHotwords.isNotEmpty()) {
+            val contextJson = StrictJson.stringify(
+                StrictJson.objOf(
+                    "hotwords" to JsonValue.Arr(
+                        cleanHotwords.map { word -> StrictJson.objOf("word" to JsonValue.Str(word)) }
+                    )
+                ),
+                sortObjectKeys = true,
+            )
+            requestPairs.add("corpus" to StrictJson.objOf("context" to JsonValue.Str(contextJson)))
+        }
         val meta = StrictJson.objOf(
             "audio" to StrictJson.objOf(
                 "bits" to JsonValue.NumInt(16L),
@@ -251,15 +321,7 @@ object ArkSeedProtocolCodec {
                 "format" to JsonValue.Str("pcm"),
                 "rate" to JsonValue.NumInt(16_000L),
             ),
-            "request" to StrictJson.objOf(
-                "enable_itn" to JsonValue.Bool(true),
-                "enable_nonstream" to JsonValue.Bool(true),
-                "enable_punc" to JsonValue.Bool(true),
-                "end_window_size" to JsonValue.NumInt(endWindowSizeMs.toLong()),
-                "model_name" to JsonValue.Str(MODEL_NAME),
-                "result_type" to JsonValue.Str("full"),
-                "show_utterances" to JsonValue.Bool(true),
-            ),
+            "request" to StrictJson.objOf(*requestPairs.toTypedArray()),
             "user" to StrictJson.objOf(
                 "uid" to JsonValue.Str("AirCue"),
             ),
@@ -361,10 +423,16 @@ object ArkSeedProtocolCodec {
                 ),
             )
         }
+        val sentenceId = parts.firstOrNull { !it.final && it.startMs >= 0 }?.startMs?.toLong()
+            ?: parts.lastOrNull { it.startMs >= 0 }?.startMs?.toLong()
+        val sentenceEnded = parts.isNotEmpty() && parts.all { it.final }
         return SpeechPacket(
             text = resultObj?.get("text")?.asStringOrNull().orEmpty(),
             parts = parts,
             last = (flags and 2) != 0,
+            sentenceId = sentenceId,
+            sentenceEnded = sentenceEnded,
+            sentenceIdIsTimestamp = sentenceId != null,
         )
     }
 

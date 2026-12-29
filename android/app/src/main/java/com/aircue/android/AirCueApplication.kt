@@ -198,9 +198,13 @@ class AirCueApplication : Application() {
         val memoryStore = LocalMemoryStore(File(filesDir, "memories.json"))
         val modelClient = OpenAiCompatibleClient(
             httpClient = AirCueHttpClient.shared,
-            // Telemetry (T6 + token usage) is recorded once with full runId/step in AirCueSession.
+            // Telemetry (T6 + token usage) is recorded once with full runId/step in AirCueSession;
+            // diagnostic events (fallbacks / terminal HTTP or format errors) bypass duration rings.
             telemetry = null,
             nanoClock = nanoClock,
+            onDiagnosticEvent = { stage, outcome, details ->
+                telemetry.recordEvent(stage = stage, outcome = outcome, details = details)
+            },
         )
         val localActionPlanner = LocalActionPlanner(nanoClock = nanoClock)
 
@@ -402,7 +406,25 @@ class AirCueApplication : Application() {
                     session.onMicPreempted(true, reason)
                 }
             },
+            onRouteChanged = { mode ->
+                audioRouteLabelRef.set(mode.label)
+            },
         )
+
+        val warmUpActiveModel: () -> Unit = {
+            appScope.launch(Dispatchers.IO) {
+                val raw = profileStore.loadSnapshot().activeProfile
+                val vision = raw.effectiveVisionProvider
+                if (vision.apiProtocol.isRealtimeProtocol || vision.baseUrl.isBlank()) return@launch
+                val key = when (val res = profileStore.getKey(vision.baseUrl)) {
+                    is SecretReadResult.Found -> res.apiKey
+                    SecretReadResult.NotConfigured -> ""
+                    is SecretReadResult.NeedsReentry -> return@launch
+                }
+                val warmProfile = raw.copy(activeProviderId = vision.id)
+                runCatching { modelClient.warmUp(warmProfile, key) }
+            }
+        }
 
         val startVoiceWithFgsReady: suspend () -> Boolean = {
             val myGen = voiceStartGen.incrementAndGet()
@@ -413,6 +435,7 @@ class AirCueApplication : Application() {
                 systemGuard.refreshPermissions()
                 false
             } else {
+                warmUpActiveModel()
                 val ready = ServiceRuntimeBridge.awaitVoiceServiceReady(readySignal, timeoutMs = 1500L)
                 if (ready && voiceStartGen.get() == myGen && !hardMutedByPrivacy.get() && !lifecycleGuard.isKeyguardLocked) {
                     voiceController.start(useExternalRealtimeConsumer = false)
@@ -453,11 +476,11 @@ class AirCueApplication : Application() {
             }
 
             override fun speakFeedback(text: String) {
-                ttsManager.speak(text)
+                ttsManager.speak(text, flushQueue = true)
             }
 
             override fun stopSpeaking() {
-                ttsManager.stopSpeaking()
+                ttsManager.stopSpeaking(bargeIn = true)
             }
 
             override fun setOutputMuted(muted: Boolean) {
@@ -520,6 +543,10 @@ class AirCueApplication : Application() {
             profilePort = profilePort,
             nanoClock = nanoClock,
             wallClock = wallClock,
+            idleWaiter = com.aircue.android.engine.IdleWaiter(
+                nanoClock = { nanoClock.nowNanos() },
+                lastEventNanosProvider = { ServiceRuntimeBridge.getAccessibility()?.lastUiEventNanos ?: 0L },
+            ),
             voiceOnsetTimeline = timelineRef,
             onStopMicAndFgs = {
                 voiceStartGen.incrementAndGet()
@@ -532,7 +559,25 @@ class AirCueApplication : Application() {
                     !hardMutedByPrivacy.get() &&
                     !lifecycleGuard.isKeyguardLocked
                 ) {
-                    ttsManager.speak(text)
+                    ttsManager.speak(text, flushQueue = true)
+                }
+            },
+            onSpeakFeedbackGuarded = { text, isStillValid ->
+                if (!profilePort.isOutputMuted() &&
+                    profileStore.loadSnapshot().activeProfile.speakWhileExecuting &&
+                    !hardMutedByPrivacy.get() &&
+                    !lifecycleGuard.isKeyguardLocked
+                ) {
+                    ttsManager.speak(
+                        text = text,
+                        flushQueue = true,
+                        shouldContinue = {
+                            isStillValid() &&
+                                !profilePort.isOutputMuted() &&
+                                !hardMutedByPrivacy.get() &&
+                                !lifecycleGuard.isKeyguardLocked
+                        },
+                    )
                 }
             },
             isLongTermMemoryEnabled = {
@@ -674,19 +719,57 @@ class AirCueApplication : Application() {
         appScope.launch {
             voiceController.events.collect { event ->
                 when (event) {
-                    is VoiceEvent.LivePartial -> session.onVoicePartial(event.tail)
+                    is VoiceEvent.LivePartial -> {
+                        if (!isDictationProtected.get()) {
+                            if (ttsManager.isLikelySelfEcho(event.tail)) {
+                                // Ignore pure TTS self-echo so it neither stops TTS nor pollutes UI.
+                            } else {
+                                val userTail = ttsManager.stripLeadingSelfEcho(event.tail)
+                                val nonFillerLen = userTail.count { ch ->
+                                    (Character.isLetterOrDigit(ch) || Character.UnicodeScript.of(ch.code) == Character.UnicodeScript.HAN) &&
+                                        ch !in setOf('嗯', '啊', '呃', '哦', '额', '唔')
+                                }
+                                if (ttsManager.isSpeaking && nonFillerLen >= 2) {
+                                    // Any real user utterance (>=2 non-filler chars, e.g. "帮我...") stops TTS immediately!
+                                    session.interruptTtsForBargeIn()
+                                }
+                                if (userTail.isNotBlank()) {
+                                    session.onVoicePartial(userTail)
+                                }
+                            }
+                        } else {
+                            session.onVoicePartial(event.tail)
+                        }
+                    }
                     is VoiceEvent.SpeechActivity -> {
                         if (event.active) {
+                            warmUpActiveModel()
                             trySampleBackgroundFrame(minIntervalMs = 900L)
                         }
                         session.onVoiceSpeechActivity(event.active, event.onsetNanos)
                     }
-                    is VoiceEvent.FinalClause -> session.submitUtterance(
-                        rawUtterance = event.text,
-                        onsetNanos = event.onsetNanos,
-                        endNanos = event.endNanos,
-                        isContinuation = event.continuation,
-                    )
+                    is VoiceEvent.FinalClause -> {
+                        val effectiveText = if (!isDictationProtected.get()) {
+                            val stripped = ttsManager.stripLeadingSelfEcho(event.text).trim()
+                            val isExplicitStop = com.aircue.android.voice.SpeechBargeIn.isStop(stripped, partial = false) ||
+                                com.aircue.android.voice.SpeechBargeIn.isTtsOnlyStop(stripped, partial = false)
+                            if (stripped.isEmpty() || (!isExplicitStop && ttsManager.isLikelySelfEcho(stripped))) {
+                                ""
+                            } else {
+                                stripped
+                            }
+                        } else {
+                            event.text
+                        }
+                        if (effectiveText.isNotEmpty()) {
+                            session.submitUtterance(
+                                rawUtterance = effectiveText,
+                                onsetNanos = event.onsetNanos,
+                                endNanos = event.endNanos,
+                                isContinuation = event.continuation,
+                            )
+                        }
+                    }
                     is VoiceEvent.MicPreempted -> {
                         if (!event.exhausted) {
                             session.onMicPreempted(false, event.message)
@@ -909,6 +992,8 @@ class AirCueApplication : Application() {
             useTools = profile.activeProvider.useToolCalls,
             isReflection = request.isReflection,
             guideMode = request.guideMode,
+            allowMicroBatch = request.allowMicroBatch,
+            speakWhileExecuting = profile.speakWhileExecuting,
             coordinateMode = request.coordinateMode,
         )
         val completed = client.streamTurn(profile = profile, apiKey = key, envelope = envelope)
@@ -918,6 +1003,19 @@ class AirCueApplication : Application() {
         if (completed.finishReason.lowercase(Locale.ROOT) in COMPLETE_FINISH_REASONS) {
             if (completed.toolCalls.isNotEmpty()) {
                 for (tc in completed.toolCalls) {
+                    if (tc.name != ModelPromptBuilder.TOOL_NAME) {
+                        rejectedKind = "unexpected_tool_name"
+                        telemetry.recordEvent(
+                            stage = LatencyStage.T7_SAFETY_AND_MAP,
+                            outcome = "parse_rejected",
+                            details = mapOf(
+                                "finish" to completed.finishReason,
+                                "tool_count" to completed.toolCalls.size.toString(),
+                                "kind" to "unexpected_tool_name",
+                            ),
+                        )
+                        break
+                    }
                     val parsedAction = parseRawModelActionToNormalized(
                         tc.argumentsJson, request.coordinateMode, request.geometry, request.isFocusedMultiLine,
                     )
@@ -931,9 +1029,8 @@ class AirCueApplication : Application() {
                             "AirCueModel",
                             "Rejected tool_call kind=${meta.first} keys=${meta.second} finish=${completed.finishReason} coord=${request.coordinateMode}",
                         )
-                        telemetry.record(
+                        telemetry.recordEvent(
                             stage = LatencyStage.T7_SAFETY_AND_MAP,
-                            anchor = telemetry.startAnchor(),
                             outcome = "parse_rejected",
                             details = mapOf(
                                 "finish" to completed.finishReason,
@@ -1354,6 +1451,7 @@ private class AndroidProfilePort(
             withElements = true,
             coordinateMode = coordMode.name,
             toolsJsonHash = hash,
+            speakWhileExecuting = p.speakWhileExecuting,
         )
     }
 
@@ -1386,22 +1484,53 @@ private class AndroidProfilePort(
             val groundingUrl = draft.groundingEndpoint.trim()
             val groundingModel = draft.groundingModel.trim()
             val nextProviders = current.providers.toMutableList()
+            val nextModel = draft.primaryModel.trim()
+            val isHybridVisionMode = draft.modeId == "realtime_plus_vision"
+            val oldGrounding = current.activeGroundingProvider
+            val modelChanged = !nextModel.equals(oldActive.model.trim(), ignoreCase = true)
+            val groundingModelChanged = oldGrounding == null || !groundingModel.equals(oldGrounding.model.trim(), ignoreCase = true)
+            val visionBaseCaps = if (isHybridVisionMode) (oldGrounding?.capabilities ?: oldActive.capabilities) else oldActive.capabilities
+            val visionNextModel = if (isHybridVisionMode) groundingModel else nextModel
+            val visionModelChanged = if (isHybridVisionMode) groundingModelChanged else modelChanged
+            val coordChangedByUser = coord != visionBaseCaps.coordinateMode
+            val inferredVisionCoord = ProviderCapabilities.inferredCoordinateMode(visionNextModel)
+            val resolvedCoord: CoordinateMode
+            val resolvedCoordOverridden: Boolean
+            when {
+                coordChangedByUser && visionModelChanged && coord == inferredVisionCoord -> {
+                    resolvedCoord = coord
+                    resolvedCoordOverridden = false
+                }
+                coordChangedByUser -> {
+                    resolvedCoord = coord
+                    resolvedCoordOverridden = true
+                }
+                visionModelChanged -> {
+                    resolvedCoord = inferredVisionCoord
+                    resolvedCoordOverridden = false
+                }
+                else -> {
+                    resolvedCoord = visionBaseCaps.coordinateMode
+                    resolvedCoordOverridden = visionBaseCaps.coordinateModeOverridden
+                }
+            }
             val groundingId: String? = if (
-                draft.modeId == "realtime_plus_vision" &&
+                isHybridVisionMode &&
                 (groundingUrl.isNotEmpty() || groundingModel.isNotEmpty())
             ) {
                 val existingIdx = nextProviders.indexOfFirst { it.id == oldActive.groundingProviderId && it.id != oldActive.id }
                 val gId = if (existingIdx >= 0) nextProviders[existingIdx].id else "grounding-${UUID.randomUUID().toString().take(8)}"
+                val preservedProto = oldGrounding?.apiProtocol?.takeUnless { it.isRealtimeProtocol } ?: ApiProtocol.CHAT
                 val gPreset = ProviderPreset(
                     id = gId,
                     name = "独立定位模型",
                     baseUrl = groundingUrl.ifEmpty { draft.primaryEndpoint.trim() },
-                    apiProtocol = ApiProtocol.CHAT,
+                    apiProtocol = preservedProto,
                     model = groundingModel,
                     useToolCalls = true,
                     thinking = ThinkingMode.OFF,
                     capabilities = ProviderCapabilities.defaults(gId, groundingUrl.ifEmpty { draft.primaryEndpoint.trim() }, groundingModel)
-                        .copy(coordinateMode = coord),
+                        .copy(coordinateMode = resolvedCoord, coordinateModeOverridden = resolvedCoordOverridden),
                 )
                 if (existingIdx >= 0) nextProviders[existingIdx] = gPreset else nextProviders.add(gPreset)
                 gId
@@ -1409,11 +1538,16 @@ private class AndroidProfilePort(
                 // A06: Clear stale groundingProviderId when switching away from realtime_plus_vision or clearing fields.
                 null
             }
+            val primaryCoord = if (isHybridVisionMode) oldActive.capabilities.coordinateMode else resolvedCoord
+            val primaryCoordOverridden = if (isHybridVisionMode) oldActive.capabilities.coordinateModeOverridden else resolvedCoordOverridden
             val caps = ProviderCapabilities.defaults(
                 id = oldActive.id,
                 baseUrl = draft.primaryEndpoint.trim(),
-                model = draft.primaryModel.trim(),
-            ).copy(coordinateMode = coord)
+                model = nextModel,
+            ).copy(
+                coordinateMode = primaryCoord,
+                coordinateModeOverridden = primaryCoordOverridden,
+            )
             val updatedProvider = oldActive.copy(
                 baseUrl = draft.primaryEndpoint.trim(),
                 model = draft.primaryModel.trim(),
@@ -1427,12 +1561,14 @@ private class AndroidProfilePort(
             val activeIdx = nextProviders.indexOfFirst { it.id == oldActive.id }
             if (activeIdx >= 0) nextProviders[activeIdx] = updatedProvider else nextProviders.add(0, updatedProvider)
 
+            val normalizedSpeechEndpoint = normalizeOfficialSpeechEndpointInput(draft.speechEndpoint.trim())
+            val nextVoiceModel = draft.speechModel.trim()
             val recipientChanged = !EndpointValidator.sameEndpoint(oldActive.baseUrl, updatedProvider.baseUrl) ||
                 oldActive.model != updatedProvider.model ||
-                oldActive.apiProtocol != updatedProvider.apiProtocol
+                oldActive.apiProtocol != updatedProvider.apiProtocol ||
+                !EndpointValidator.sameEndpoint(current.effectiveVoiceEndpoint, normalizedSpeechEndpoint) ||
+                current.effectiveVoiceModel != nextVoiceModel
             val resolvedAllowScreen = if (recipientChanged) false else draft.allowRealtimeScreen
-
-            val normalizedSpeechEndpoint = normalizeOfficialSpeechEndpointInput(draft.speechEndpoint.trim())
             val updated = current.copy(
                 name = draft.name.trim().ifEmpty { current.name },
                 providers = nextProviders,
@@ -1524,7 +1660,12 @@ private class AndroidProfilePort(
     override fun toggleCoordinateMode(mode: CoordinateMode): ModelConfigUiState {
         val current = store.loadSnapshot().activeProfile
         val preset = current.effectiveVisionProvider
-        val updatedPreset = preset.copy(capabilities = preset.capabilities.copy(coordinateMode = mode))
+        val updatedPreset = preset.copy(
+            capabilities = preset.capabilities.copy(
+                coordinateMode = mode,
+                coordinateModeOverridden = true,
+            ),
+        )
         val updatedList = current.providers.map { if (it.id == preset.id) updatedPreset else it }
         store.saveActiveProfile(current.copy(providers = updatedList))
         telemetry.recordKvReset("coord_mode_${mode.name}")

@@ -69,6 +69,8 @@ class AndroidAudioRecordSource(
                 d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                 d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
                 d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                d.type == AudioDeviceInfo.TYPE_HEARING_AID ||
+                d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && d.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
         }
         if (hasDirectHeadset) return AudioRouteMode.P0_DIRECT_PASSTHROUGH
@@ -132,7 +134,7 @@ class AndroidAudioRecordSource(
             if (useVoiceComm) {
                 attachEffectsSafely(ar.audioSessionId)
             } else {
-                effectsLabel = "none"
+                attachSessionAecSafely(ar.audioSessionId)
             }
             ar.startRecording()
             if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -143,6 +145,19 @@ class AndroidAudioRecordSource(
             releaseLocked()
             throw t
         }
+    }
+
+    private fun attachSessionAecSafely(sessionId: Int) {
+        var attached = false
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                aec = AcousticEchoCanceler.create(sessionId)?.also {
+                    it.enabled = true
+                    attached = it.enabled
+                }
+            }
+        }
+        effectsLabel = if (attached) "AEC(session)" else "none"
     }
 
     private fun attachEffectsSafely(sessionId: Int) {
@@ -252,6 +267,7 @@ class AudioCaptureEngine(
     private val telemetry: VoiceTelemetrySink = NoOpVoiceTelemetrySink,
     private val gateStreamByVad: Boolean = false,
     private val captureDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val allowFullDuplexWithEchoFilter: Boolean = false,
 ) {
     interface Callbacks {
         fun onAudioChunk(pcm16Chunk: ByteArray)
@@ -284,11 +300,20 @@ class AudioCaptureEngine(
     @Volatile private var lastHardMute = false
     @Volatile private var lastAudioNanos = 0L
     @Volatile private var externalConsumer: ((ByteArray) -> Unit)? = null
+    @Volatile private var fullDuplexEchoFilterActive: Boolean = allowFullDuplexWithEchoFilter
 
     val isRunning: Boolean get() = running.get()
     val lastVoiceEnergyNanos: Long get() = lastAudioNanos
     val isSpeechOpen: Boolean get() = speechOpen
     val currentRouteMode: AudioRouteMode get() = activeSource?.activeRouteMode ?: AudioRouteMode.P2_SPEAKER_ECHO_GATE
+
+    /**
+     * Enables full-duplex capture during TTS playback when streaming ASR pairs with text-level
+     * self-echo filtering (keeps HARD_MUTE_* and SOFT_MUTE_TYPING strictly enforced).
+     */
+    fun setAllowFullDuplexWithEchoFilter(enabled: Boolean) {
+        fullDuplexEchoFilterActive = enabled
+    }
 
     /**
      * Routes the sole microphone PCM16 stream to an external consumer (e.g. Mode 1/2
@@ -407,7 +432,11 @@ class AudioCaptureEngine(
                     callbacks.onHardMuteChanged(false, SuppressionReason.NONE)
                 }
 
-                if (echoSuppressed || reason.isSoftMute) {
+                val echoFilterActive = fullDuplexEchoFilterActive
+                val effectiveEchoSuppressed = !echoFilterActive && echoSuppressed
+                val effectiveSoftMute = reason.isSoftMute &&
+                    !(echoFilterActive && reason == SuppressionReason.SOFT_MUTE_ECHO_GATE)
+                if (effectiveEchoSuppressed || effectiveSoftMute) {
                     vad.reset()
                     hijackDetector.onFrame(isAllZero = false, suppressed = true, nowNanos = nowNanos)
                     if (speechOpen) {

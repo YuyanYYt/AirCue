@@ -1,5 +1,6 @@
 package com.aircue.android.safety
 
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -33,7 +34,8 @@ object CoordinateMapper {
     }
 
     /**
-     * Computes scaled dimensions bounded by [maxEdge] and aligned to multiples of [alignment] (14px).
+     * Computes scaled dimensions bounded by [maxEdge] and aligned to multiples of [alignment] (14px),
+     * matching macOS `DesktopCapture.dimensions` to keep aspect-ratio error below 1.2% with zero upscaling.
      */
     fun scaledDimensions(
         sourceWidth: Int,
@@ -41,14 +43,45 @@ object CoordinateMapper {
         maxEdge: Int = 1280,
         alignment: Int = 14,
     ): Pair<Int, Int> {
-        if (sourceWidth <= 0 || sourceHeight <= 0 || maxEdge < alignment) {
-            return alignment to alignment
+        val patch = alignment.coerceAtLeast(1)
+        if (sourceWidth <= 0 || sourceHeight <= 0 || maxEdge < patch) {
+            return patch to patch
         }
-        val longest = maxOf(sourceWidth, sourceHeight)
-        val scale = if (longest > maxEdge) maxEdge.toDouble() / longest.toDouble() else 1.0
-        val rawW = (sourceWidth * scale).roundToInt().coerceAtLeast(alignment)
-        val rawH = (sourceHeight * scale).roundToInt().coerceAtLeast(alignment)
-        return alignDown(rawW, alignment) to alignDown(rawH, alignment)
+        val safeW = sourceWidth.toDouble().coerceAtLeast(1.0)
+        val safeH = sourceHeight.toDouble().coerceAtLeast(1.0)
+        val longest = maxOf(safeW, safeH)
+        val scale = if (longest > maxEdge.toDouble()) maxEdge.toDouble() / longest else 1.0
+        val maxEdgeAligned = (maxEdge / patch) * patch
+        val rawW = minOf(maxEdge.toDouble(), safeW * scale)
+        val rawH = minOf(maxEdge.toDouble(), safeH * scale)
+        val maxW = maxOf(patch, minOf(maxEdgeAligned, floor((rawW + 1e-9) / patch.toDouble()).toInt() * patch))
+        val maxH = maxOf(patch, minOf(maxEdgeAligned, floor((rawH + 1e-9) / patch.toDouble()).toInt() * patch))
+        val targetAR = safeW / safeH
+        fun aspectError(w: Int, h: Int): Double = abs((w.toDouble() / h.toDouble()) / targetAR - 1.0)
+        fun fit(wCap: Int, hCap: Int): Pair<Int, Int> {
+            return if (wCap.toDouble() / safeW <= hCap.toDouble() / safeH) {
+                val idealH = wCap.toDouble() * (safeH / safeW)
+                val h = maxOf(patch, minOf(hCap, (idealH / patch.toDouble()).roundToInt() * patch))
+                wCap to h
+            } else {
+                val idealW = hCap.toDouble() * (safeW / safeH)
+                val w = maxOf(patch, minOf(wCap, (idealW / patch.toDouble()).roundToInt() * patch))
+                w to hCap
+            }
+        }
+        var best = fit(maxW, maxH)
+        if (aspectError(best.first, best.second) > 0.012) {
+            for (dw in intArrayOf(0, patch)) {
+                for (dh in intArrayOf(0, patch)) {
+                    if (dw == 0 && dh == 0) continue
+                    val candidate = fit(maxOf(patch, maxW - dw), maxOf(patch, maxH - dh))
+                    if (aspectError(candidate.first, candidate.second) < aspectError(best.first, best.second)) {
+                        best = candidate
+                    }
+                }
+            }
+        }
+        return best
     }
 
     /** Converts a pixel index `[0, span)` into normalized `0..1000`. Returns null if out of bounds. */
@@ -129,10 +162,10 @@ object CoordinateMapper {
 
         val maxScreenX = geometry.screenWidth - 1
         val maxScreenY = geometry.screenHeight - 1
-        val clampedX = floor(mappedX).toInt()
+        val clampedX = mappedX.roundToInt()
             .coerceIn(geometry.contentRect.left, geometry.contentRect.right - 1)
             .coerceIn(0, maxScreenX)
-        val clampedY = floor(mappedY).toInt()
+        val clampedY = mappedY.roundToInt()
             .coerceIn(geometry.contentRect.top, geometry.contentRect.bottom - 1)
             .coerceIn(0, maxScreenY)
         return PhysicalPoint(clampedX, clampedY)
@@ -151,7 +184,10 @@ object CoordinateMapper {
 
     /**
      * Normalizes model-emitted coordinates to the canonical `0..1000` representation used inside `Action`.
-     * When `mode == IMAGE_PIXELS`, strictly checks `[0, captureWidth)` x `[0, captureHeight)` and converts.
+     * When `mode == IMAGE_PIXELS`, strictly checks `[0, captureWidth + 40]` x `[0, captureHeight + 40]` and converts.
+     * In `NORMALIZED_1000` mode, only clearly pixel-space coordinates (`> 1050` and strictly within
+     * `0..captureWidth` x `0..captureHeight`) fall back to `IMAGE_PIXELS` conversion, preventing
+     * slight `1001..1050` overshoots from being silently remapped elsewhere.
      * Fails closed on invalid geometry or out-of-bounds pixels.
      */
     fun normalizeModelAction(
@@ -160,7 +196,9 @@ object CoordinateMapper {
         geometry: ScreenGeometry,
     ): Result<Action> {
         if (mode == CoordinateMode.NORMALIZED_1000) {
-            return Result.success(action)
+            if (!geometry.isValid() || !exceedsNormalized1000WithinCapture(action, geometry)) {
+                return Result.success(action)
+            }
         }
         if (!geometry.isValid()) {
             return Result.failure(IllegalArgumentException("屏幕几何信息无效，无法转换图像像素坐标"))
@@ -196,10 +234,10 @@ object CoordinateMapper {
                 is Action.Annotate -> {
                     val nx = mapX(action.x)
                     val ny = mapY(action.y)
-                    val nw = (pixelExtentToUnit(action.w.coerceIn(0, cw), cw)
+                    val nw = (pixelExtentToUnit(action.w, cw)
                         ?: throw IllegalArgumentException("模型 w 越界: ${action.w} (0..$cw)"))
                         .coerceAtMost(1000 - nx)
-                    val nh = (pixelExtentToUnit(action.h.coerceIn(0, ch), ch)
+                    val nh = (pixelExtentToUnit(action.h, ch)
                         ?: throw IllegalArgumentException("模型 h 越界: ${action.h} (0..$ch)"))
                         .coerceAtMost(1000 - ny)
                     action.copy(x = nx, y = ny, w = nw, h = nh)
@@ -209,6 +247,46 @@ object CoordinateMapper {
                 is Action.Confirm -> action.copy(x = mapX(action.x), y = mapY(action.y))
                 else -> action
             }
+        }
+    }
+
+    private const val FALLBACK_MIN_PIXEL_THRESHOLD = 1050
+
+    private fun exceedsNormalized1000WithinCapture(action: Action, geometry: ScreenGeometry): Boolean {
+        val cw = geometry.captureWidth
+        val ch = geometry.captureHeight
+        if (cw <= FALLBACK_MIN_PIXEL_THRESHOLD && ch <= FALLBACK_MIN_PIXEL_THRESHOLD) return false
+        fun fits(x: Int, y: Int): Boolean = x in 0..cw && y in 0..ch
+        fun exceedsAndFits(x: Int, y: Int): Boolean =
+            (x > FALLBACK_MIN_PIXEL_THRESHOLD || y > FALLBACK_MIN_PIXEL_THRESHOLD) && fits(x, y)
+        fun pointsExceedAndFit(points: List<ActionPoint>): Boolean =
+            points.isNotEmpty() && points.all { fits(it.x, it.y) } &&
+                points.any { it.x > FALLBACK_MIN_PIXEL_THRESHOLD || it.y > FALLBACK_MIN_PIXEL_THRESHOLD }
+
+        return when (action) {
+            is Action.Click -> exceedsAndFits(action.x, action.y)
+            is Action.LongPress -> exceedsAndFits(action.x, action.y)
+            is Action.Move -> {
+                if (action.relative == true) false
+                else exceedsAndFits(action.x, action.y) &&
+                    (action.dx == null || action.dx in -cw..cw) &&
+                    (action.dy == null || action.dy in -ch..ch)
+            }
+            is Action.Drag -> pointsExceedAndFit(listOf(action.from, action.to))
+            is Action.Stroke -> pointsExceedAndFit(action.points)
+            is Action.Scroll -> exceedsAndFits(action.x, action.y)
+            is Action.Inspect -> exceedsAndFits(action.x, action.y)
+            is Action.Annotate -> fits(action.x, action.y) &&
+                action.w in 0..cw &&
+                action.h in 0..ch &&
+                (action.x > FALLBACK_MIN_PIXEL_THRESHOLD ||
+                    action.y > FALLBACK_MIN_PIXEL_THRESHOLD ||
+                    action.x.toLong() + action.w.toLong() > FALLBACK_MIN_PIXEL_THRESHOLD.toLong() ||
+                    action.y.toLong() + action.h.toLong() > FALLBACK_MIN_PIXEL_THRESHOLD.toLong())
+            is Action.MouseDown -> exceedsAndFits(action.x, action.y)
+            is Action.MouseUp -> exceedsAndFits(action.x, action.y)
+            is Action.Confirm -> exceedsAndFits(action.x, action.y)
+            else -> false
         }
     }
 

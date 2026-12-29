@@ -57,6 +57,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin ports decouple `engine/` from concrete `model/` & `voice/` clients so
@@ -86,6 +87,8 @@ data class ModelStepRequest(
     val guideMode: Boolean,
     val hasWindowElements: Boolean,
     val isFocusedMultiLine: Boolean = false,
+    val allowMicroBatch: Boolean = false,
+    val isFollowUpKV: Boolean = false,
 )
 
 fun interface SessionModelPlanner {
@@ -182,7 +185,8 @@ class AirCueSession(
     private val isLongTermMemoryEnabled: () -> Boolean = { true },
     private val onAwaitStartListening: (suspend () -> Boolean)? = null,
     private val everydayPrivacyPauseEnabled: Boolean = true,
-    externalScope: CoroutineScope? = null
+    externalScope: CoroutineScope? = null,
+    private val onSpeakFeedbackGuarded: ((String, () -> Boolean) -> Unit)? = null,
 ) : EngineUiController, Closeable {
 
     private val ownsScope = externalScope == null
@@ -191,6 +195,8 @@ class AirCueSession(
     private val actionMutex = Mutex()
     private val sessionEpoch = AtomicLong(0L)
     private val steeringRevision = AtomicLong(0L)
+    private val abortRevision = AtomicLong(0L)
+    private val ttsInterruptSeq = AtomicLong(0L)
     private val isBusyOrQueued = AtomicBoolean(false)
     private val dictationProtected = AtomicBoolean(false)
     private val runLock = Any()
@@ -212,12 +218,21 @@ class AirCueSession(
     @Volatile private var lastActionRedCross: com.aircue.android.safety.RedCrossAnchor? = null
     @Volatile private var lastStepProgressed: Boolean = true
     @Volatile private var previousFrameJpeg: ByteArray? = null
+    @Volatile private var previousFrameSize: Pair<Int, Int>? = null
+    @Volatile private var lastActionUnitPoint: Pair<Int, Int>? = null
+    @Volatile private var lastActionTargetLabel: String = ""
+    @Volatile private var lastActionWasAlreadyFocusedEditable: Boolean = false
+    @Volatile private var lastActionBeforeToggleDigest: Int = 0
+    @Volatile private var kvSentPrefsGen: Long = -1L
+    @Volatile private var kvSentAppsGen: Long = -1L
     @Volatile private var pendingVoiceWindow: PendingVoiceWindow? = null
     @Volatile private var hardMutedByPrivacy: Boolean = false
     @Volatile private var lastRecordedKvResets: Int = 0
     @Volatile private var lastKvSignature: SharedVisionKVSession.KvSignature? = null
     private val closeGuard = CloseIdempotencyGuard()
     private val cycleDetector = FastBurstCycleDetector()
+    private val deadPointGuard = DeadPointGuard()
+    private val visibleTextCache = VisibleTextCache()
 
     private val _homeState = MutableStateFlow(HomeUiState(isMuted = profilePort?.isOutputMuted() == true))
     override val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
@@ -246,6 +261,7 @@ class AirCueSession(
     private val metricsJob: Job
 
     init {
+        sharedKv.setCompactionAnchorProviderIfUnset { activeGoalText }
         voicePort?.setOutputMuted(_homeState.value.isMuted)
         syncProfileState(_modelConfigState.value)
         observerJob = scope.launch {
@@ -275,25 +291,44 @@ class AirCueSession(
     }
 
     /**
+     * Synchronously interrupts any active or queued TTS playback (e.g. non-echo
+     * `LivePartial >= 2` chars) without aborting the active automation task.
+     */
+    fun interruptTtsForBargeIn() {
+        ttsInterruptSeq.incrementAndGet()
+        voicePort?.stopSpeaking()
+    }
+
+    /**
      * Synchronous partial-stop hook wired directly inside `VoiceTranscriptProcessor`'s serial lock
      * so `sessionEpoch` advances BEFORE the next ASR packet can arrive (RFC-v2 §4.3).
      */
     fun handlePartialStopSync(stopPhrase: String, token: Long, onsetNanos: Long): Boolean {
         if (dictationProtected.get()) return false
         val stopAnchorStart = nanoClock.nowNanos()
+        ttsInterruptSeq.incrementAndGet()
+        voicePort?.stopSpeaking()
         val handles: AbortHandles
         val abortEpoch: Long
+        val expectedAbortRev: Long
         synchronized(runLock) {
             if (!isBusyOrQueued.get()) return false
             handles = detachForAbortLocked()
             abortEpoch = sessionEpoch.get()
+            expectedAbortRev = abortRevision.get()
         }
         handles.confirmToCancel?.complete(false)
         handles.jobToCancel?.cancel()
         val keepListening = _homeState.value.isListening
         val msg = "已急停（$stopPhrase），继续聆听"
         scope.launch {
-            performAbortSideEffects(SessionPhase.EMERGENCY_STOP, msg, keepListening, expectedEpoch = abortEpoch)
+            performAbortSideEffects(
+                nextPhase = SessionPhase.EMERGENCY_STOP,
+                message = msg,
+                keepListening = keepListening,
+                expectedEpoch = abortEpoch,
+                expectedAbortRev = expectedAbortRev,
+            )
         }
         val stopDuration = (nanoClock.nowNanos() - stopAnchorStart).coerceAtLeast(0L)
         telemetry.recordDurationNanos(
@@ -418,8 +453,16 @@ class AirCueSession(
         val clean = rawUtterance.trim()
         if (clean.isEmpty()) return
 
+        // Intercept TTS-only stop phrases ("别说了", "闭嘴", "安静") without flashing emergency stop or killing tasks.
+        if (!dictationProtected.get() && com.aircue.android.voice.SpeechBargeIn.isTtsOnlyStop(clean, partial = false)) {
+            interruptTtsForBargeIn()
+            return
+        }
+
         // Intercept final-only stop utterances ("停", "取消", "等等", "先别") before launching a VLM turn.
         if (!dictationProtected.get() && com.aircue.android.voice.SpeechBargeIn.isStop(clean, partial = false)) {
+            ttsInterruptSeq.incrementAndGet()
+            voicePort?.stopSpeaking()
             if (isBusyOrQueued.get()) {
                 val anchor = telemetry.startAnchor()
                 bumpEpochAndAbortLocked(SessionPhase.EMERGENCY_STOP, "已急停（$clean），继续聆听", keepListening = _homeState.value.isListening)
@@ -436,6 +479,7 @@ class AirCueSession(
 
         val snap = systemGuard.state.value
         val userAskedHome = isExplicitHomeEscape(clean)
+        val isGlobalNavPreempt = isExplicitGlobalNavigation(clean)
         if (snap.isScreenLocked || snap.isScreenOff) {
             voiceOnsetTimeline.purge()
             bumpEpochAndAbortLocked(SessionPhase.BLOCKED, "设备已锁屏，已拦截操作并清空缓存", keepListening = false)
@@ -443,15 +487,19 @@ class AirCueSession(
             return
         }
 
-        // Atomically check busy state: natural continuations queue behind the active run without aborting it;
+        // Atomically check busy state: natural continuations queue behind the active run without aborting it
+        // (unless the user issued an explicit global navigation escape such as "返回上一个页面" / "回到桌面");
         // explicit new utterances supersede & clear queued continuations with lossless interrupt recording.
         val myEpoch: Long
+        val myAbortRev: Long
         val myTurnId: Long
         val priorHandles: AbortHandles?
         val priorGoalToRecord: String?
         synchronized(runLock) {
             val hadActive = isBusyOrQueued.get() || activeRunJob?.isActive == true
-            if (isContinuation && hadActive) {
+            if (isContinuation && hadActive && !isGlobalNavPreempt) {
+                ttsInterruptSeq.incrementAndGet()
+                voicePort?.stopSpeaking()
                 if (continuationQueue.size >= MAX_CONTINUATION_QUEUE) {
                     continuationQueue.removeFirst()
                 }
@@ -483,20 +531,30 @@ class AirCueSession(
             } else {
                 priorGoalToRecord = null
                 priorHandles = null
+                abortRevision.incrementAndGet()
                 continuationQueue.clear()
                 completedSubgoals.clear()
             }
             myTurnId = utteranceSeq.incrementAndGet()
             activeTurnId = myTurnId
             myEpoch = sessionEpoch.get()
+            myAbortRev = abortRevision.get()
             isBusyOrQueued.set(true)
+            // Interrupt any lingering long TTS summary immediately on any new non-continuation command (even from IDLE).
+            ttsInterruptSeq.incrementAndGet()
+            voicePort?.stopSpeaking()
             activeGoalText = clean
             pendingVoiceWindow = makePendingWindow(clean, onsetNanos, endNanos, snap)
             dualBrain.bumpEpoch()
             cycleDetector.reset()
+            deadPointGuard.reset()
             lastStepProgressed = true
             lastActionRedCross = null
             previousFrameJpeg = null
+            previousFrameSize = null
+            lastActionUnitPoint = null
+            lastActionTargetLabel = ""
+            lastActionWasAlreadyFocusedEditable = false
         }
 
         if (priorHandles != null) {
@@ -516,18 +574,19 @@ class AirCueSession(
                 nextPhase = SessionPhase.THINKING,
                 message = "已切换至新指令",
                 keepListening = _homeState.value.isListening,
-                expectedEpoch = myEpoch
+                expectedEpoch = myEpoch,
+                expectedAbortRev = myAbortRev,
             )
         }
 
         val completedAtomically = AtomicBoolean(false)
         val job = scope.launch {
+            var currentFromVoice = fromVoice
             try {
                 var currentGoal = clean
                 var currentOnset = onsetNanos
                 var currentTurnId = myTurnId
                 var currentUserHome = userAskedHome
-                var currentFromVoice = fromVoice
                 var continuationCtx: String? = null
                 while (true) {
                     val loopResult = executeGoalLoop(
@@ -563,6 +622,8 @@ class AirCueSession(
                             )
                             completedSubgoals.add("$finished [已完成：$summary]")
                             val next = continuationQueue.removeFirst()
+                            ttsInterruptSeq.incrementAndGet()
+                            voicePort?.stopSpeaking()
                             activeGoalText = next.text
                             activeTurnId = next.turnId
                             val ctx = buildString {
@@ -584,9 +645,14 @@ class AirCueSession(
                     }
                     val (next, ctxText) = nextCont
                     cycleDetector.reset()
+                    deadPointGuard.reset()
                     lastStepProgressed = true
                     lastActionRedCross = null
                     previousFrameJpeg = null
+                    previousFrameSize = null
+                    lastActionUnitPoint = null
+                    lastActionTargetLabel = ""
+                    lastActionWasAlreadyFocusedEditable = false
                     pendingVoiceWindow = makePendingWindow(next.text, next.onsetNanos, next.endNanos, systemGuard.state.value)
                     currentGoal = next.text
                     currentOnset = next.onsetNanos
@@ -599,13 +665,43 @@ class AirCueSession(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (sessionEpoch.get() == myEpoch) {
-                    val safeMsg = CodePointUtil.takeCodePoints(
-                        TextSecurity.redactSensitive(t.message ?: "执行出错"),
-                        160
+                val safeMsg = CodePointUtil.takeCodePoints(
+                    TextSecurity.redactSensitive(t.message ?: "执行出错"),
+                    160
+                )
+                val shouldSpeakError: Boolean
+                val shouldLogError = synchronized(runLock) {
+                    if (sessionEpoch.get() == myEpoch) {
+                        isBusyOrQueued.set(false)
+                        activeRunJob = null
+                        activeTurnId = 0L
+                        continuationQueue.clear()
+                        completedSubgoals.clear()
+                        completedAtomically.set(true)
+                        ttsInterruptSeq.incrementAndGet()
+                        voicePort?.stopSpeaking()
+                        val errorPhase = if (_homeState.value.isListening) SessionPhase.LISTENING else SessionPhase.IDLE
+                        _homeState.update { it.copy(sessionPhase = errorPhase, bubbleReply = safeMsg) }
+                        pushSteeringPill { it.copy(phase = errorPhase, bubbleReply = safeMsg, heardPartial = "") }
+                        shouldSpeakError = currentFromVoice
+                        true
+                    } else {
+                        shouldSpeakError = false
+                        false
+                    }
+                }
+                if (shouldLogError) {
+                    telemetry.recordEvent(
+                        stage = LatencyStage.T7_SAFETY_AND_MAP,
+                        outcome = "run_error",
+                        details = mapOf(
+                            "type" to (t::class.simpleName ?: "Throwable"),
+                            "msg" to safeMsg,
+                        )
                     )
-                    _homeState.update { it.copy(sessionPhase = SessionPhase.IDLE, bubbleReply = safeMsg) }
-                    pushSteeringPill { it.copy(phase = SessionPhase.IDLE, bubbleReply = safeMsg) }
+                    if (shouldSpeakError) {
+                        speakFeedbackAsync("操作出错，未继续执行", myEpoch)
+                    }
                 }
             } finally {
                 if (!completedAtomically.get()) {
@@ -722,6 +818,7 @@ class AirCueSession(
         }
 
         val guideMode = _homeState.value.guideMode
+        deadPointGuard.reset()
         var activeBatch: ActionBatch? = null
         var lastFrameLuma = ByteArray(0)
         var lastFrameWasRestricted = false
@@ -736,9 +833,19 @@ class AirCueSession(
         var consecutiveCycleHits = 0
         var lastDispatchedAction: Action? = null
         var lastActionBeforePkg = ""
+        val homophoneSoftInterceptedQueries = mutableSetOf<String>()
+        var currentHomophoneMatches: List<PhoneticMatch> = emptyList()
+        var pendingHomophoneTarget: PhoneticMatch? = null
+        var pendingHomophoneSourcePkg: String? = null
+        var pendingHomophoneSourceTitle: String? = null
+        var homophoneTargetConfirmed = false
+        var alreadyInUniqueHomophoneChat = lastSnapshot?.let { snap ->
+            !snap.isSecureWindow && isTitleUniqueExactHomophone(goal, snap, ByteArray(0))
+        } == true
 
         for (step in 1..maxStepsPerRun) {
             ensureEpoch(runEpoch)
+            val loopCoordMode = profilePort?.activeCoordinateMode() ?: CoordinateMode.NORMALIZED_1000
 
             // 0. Pre-capture HARD_BLOCK gate (never screenshot lockscreen / FLAG_SECURE / password / vaults / payment apps).
             val guardNow = systemGuard.state.value
@@ -749,6 +856,7 @@ class AirCueSession(
             val preIsSecure = lastSnapshot?.isSecureWindow == true
             val prePolicy = PasswordManagerBlocklist.evaluate(prePkg, preAct, preTitle, customHardBlockPackages)
             if (guardNow.isScreenLocked || guardNow.isScreenOff || preHasPwd || preIsSecure || prePolicy == RiskPolicy.HARD_BLOCK) {
+                activeBatch?.abortBatch("检测到敏感页面")
                 voiceOnsetTimeline.purge()
                 updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "敏感页面 · 已静音并清空缓存")
                 telemetry.recordRiskBlock("pre_capture_hard_block", "HIGH", prePkg, "capture_gate")
@@ -756,6 +864,7 @@ class AirCueSession(
                     val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
                     return GoalLoopResult(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "敏感页面已拦截", succeeded = false)
                 } else {
+                    interruptTtsOnHardBlock()
                     return GoalLoopResult(SessionPhase.BLOCKED, "检测到锁屏/密码/敏感界面，已阻止截帧并清空时间轴", succeeded = false)
                 }
             }
@@ -763,7 +872,12 @@ class AirCueSession(
             // 1. If a bounded micro-batch is queued, pop ONLY after full fresh snapshot & per-step safety re-review!
             val batchedAction = activeBatch?.let { batch ->
                 val freshSnap = captureProvider.snapshotWindow(ReadBudget()) ?: run {
-                    batch.invalidate()
+                    val dropped = batch.abortBatch("无法获取最新窗口快照")
+                    if (dropped.isNotEmpty()) {
+                        val receipt = formatDroppedBatchReceipt(dropped, batch.lastAbortReason, loopCoordMode, lastObservedGeometry)
+                        lastStepFeedback = appendFeedback(lastStepFeedback, receipt)
+                    }
+                    activeBatch = null
                     return@let null
                 }
                 val reviewCtx = buildReviewContext(
@@ -772,17 +886,71 @@ class AirCueSession(
                     utterance = goal,
                     userRequestedHomeEscape = userRequestedHomeEscape
                 )
-                batch.next(
+                val prevDroppedCount = batch.droppedRemaining.size
+                val nextAct = batch.next(
                     freshSnapshot = freshSnap,
                     currentEpoch = sessionEpoch.get(),
                     baseReviewContext = reviewCtx,
                     safetyReview = { act, ctx -> DestructiveGuard.review(act, ctx, customHardBlockPackages) }
-                )?.also { lastSnapshot = freshSnap }
+                )
+                if (nextAct == null) {
+                    val newlyDropped = batch.droppedRemaining.drop(prevDroppedCount)
+                    if (newlyDropped.isNotEmpty()) {
+                        val receipt = formatDroppedBatchReceipt(newlyDropped, batch.lastAbortReason, loopCoordMode, lastObservedGeometry)
+                        lastStepFeedback = appendFeedback(lastStepFeedback, receipt)
+                    }
+                    if (batch.isEmpty) activeBatch = null
+                    null
+                } else {
+                    lastSnapshot = freshSnap
+                    nextAct
+                }
             }
 
             if (batchedAction != null) {
                 val geom = captureProvider.currentGeometry() ?: lastObservedGeometry
                 if (geom != null) {
+                    // Enforce 4.5a one-shot homophone search soft intercept inside micro-batches too.
+                    if (!lastFrameWasRestricted && lastSnapshot != null &&
+                        !PhoneticMatcher.isExplicitSearchOrGlyphOverride(goal)
+                    ) {
+                        val batchMatches = if (batchedAction is Action.Search || batchedAction is Action.Text) {
+                            visibleTextCache.surfacePhoneticMatches(
+                                query = goal,
+                                snapshot = lastSnapshot!!,
+                                lumaSample = lastFrameLuma,
+                            ).also { currentHomophoneMatches = it }
+                        } else {
+                            currentHomophoneMatches
+                        }
+                        val batchSoftIntercept = findOneShotHomophoneSearchIntercept(
+                            action = batchedAction,
+                            snapshot = lastSnapshot!!,
+                            matches = batchMatches,
+                            alreadyIntercepted = homophoneSoftInterceptedQueries,
+                        )
+                        if (batchSoftIntercept != null) {
+                            val interceptKey = "${batchSoftIntercept.querySpan}|${batchSoftIntercept.label}"
+                            homophoneSoftInterceptedQueries.add(interceptKey)
+                            val coordDesc = formatHomophoneLocation(batchSoftIntercept, loopCoordMode, geom)
+                            val dropped = activeBatch?.abortBatch("命中同音直点软拦截") ?: emptyList()
+                            activeBatch = null
+                            val dropReceipt = formatDroppedBatchReceipt(dropped, "命中同音直点软拦截", loopCoordMode, geom)
+                            lastStepFeedback = appendFeedback(
+                                "[未执行 · 同音直点提示] 当前画面已有唯一精确同音候选「${batchSoftIntercept.label}」$coordDesc，已跳过一次搜索。请核对是否直接点击「${batchSoftIntercept.label}」；若确认需按原字词搜索，请再次发起。",
+                                dropReceipt
+                            )
+                            continue
+                        }
+                    }
+                    val batchHomophoneConfirm = if (pendingHomophoneTarget != null &&
+                        !homophoneTargetConfirmed &&
+                        !alreadyInUniqueHomophoneChat &&
+                        isHighRiskHomophoneFollowUp(batchedAction, lastSnapshot, geom)
+                    ) pendingHomophoneTarget else null
+                    val focusedEditableBeforeBatch = lastSnapshot?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }
+                    val batchTargetNode = resolveTargetNode(batchedAction, lastSnapshot, geom)
+                    val batchWasAlreadyFocusedEditable = isAlreadyFocusedEditableTap(batchedAction, batchTargetNode, focusedEditableBeforeBatch, geom)
                     val outcome = dispatchWithSafetyAndConfirm(
                         action = batchedAction,
                         snapshot = lastSnapshot,
@@ -797,9 +965,16 @@ class AirCueSession(
                         alreadyApprovedInBatch = true,
                         isRestrictedSurface = lastFrameWasRestricted,
                         allowSpokenFeedback = allowSpokenFeedback,
+                        coordMode = loopCoordMode,
+                        homophoneConfirmTarget = batchHomophoneConfirm,
                     )
+                    if (outcome.homophoneConfirmed) {
+                        homophoneTargetConfirmed = true
+                    }
                     if (outcome.retryWithoutProgress) {
-                        activeBatch?.invalidate()
+                        val dropped = activeBatch?.abortBatch("前台窗口已切换") ?: emptyList()
+                        activeBatch = null
+                        val dropReceipt = formatDroppedBatchReceipt(dropped, "前台窗口已切换", loopCoordMode, geom)
                         consecutiveStaleWindowRetries++
                         if (consecutiveStaleWindowRetries >= MAX_CONSECUTIVE_STALE_WINDOW_RETRIES) {
                             return GoalLoopResult(
@@ -813,12 +988,15 @@ class AirCueSession(
                         lastStepWasScrollLike = false
                         lastActionRedCross = null
                         previousFrameJpeg = null
-                        lastStepFeedback = "上一轮思考期间前台窗口已切换，未执行旧动作，已按最新画面重新规划"
+                        previousFrameSize = null
+                        lastStepFeedback = appendFeedback("上一轮思考期间前台窗口已切换，未执行旧动作，已按最新画面重新规划", dropReceipt)
                         continue
                     }
                     consecutiveStaleWindowRetries = 0
                     if (!outcome.executed) {
-                        activeBatch?.invalidate()
+                        val dropped = activeBatch?.abortBatch(outcome.feedbackNote ?: outcome.terminalMessage ?: "批执行失败") ?: emptyList()
+                        activeBatch = null
+                        val dropReceipt = formatDroppedBatchReceipt(dropped, outcome.feedbackNote ?: outcome.terminalMessage ?: "批执行失败", loopCoordMode, geom)
                         if (outcome.terminalMessage != null) {
                             return GoalLoopResult(
                                 outcome.terminalPhase ?: SessionPhase.IDLE,
@@ -830,7 +1008,10 @@ class AirCueSession(
                         lastStepProgressed = false
                         lastStepWasMutating = false
                         lastActionRedCross = null
-                        lastStepFeedback = "第${step}步「${describeAction(batchedAction)}」批执行失败：${outcome.feedbackNote ?: "未生效"}"
+                        lastStepFeedback = appendFeedback(
+                            "第${step}步「${describeAction(batchedAction, loopCoordMode, geom)}」批执行失败：${outcome.feedbackNote ?: "未生效"}",
+                            dropReceipt
+                        )
                         continue
                     }
                     // Wait for UI/IME/focus settlement between batched steps before re-snapshotting.
@@ -856,32 +1037,50 @@ class AirCueSession(
                     val afterSnap = captureProvider.snapshotWindow(NORMAL_READ_BUDGET)
                     val moved = afterSnap != null && afterSnap.signature != lastWindowSig
                     val focusMoved = focusChanged(lastSnapshot, afterSnap)
-                    val batchProgressed = outcome.changed || batchSettle.changed || moved || focusMoved
-                    activeBatch?.recordFeedback(
+                    val toggleChanged = toggleStateChanged(lastSnapshot, afterSnap)
+                    val batchFocusReady = batchWasAlreadyFocusedEditable &&
+                        !moved && !focusMoved && !toggleChanged &&
+                        afterSnap?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }?.bounds ==
+                        focusedEditableBeforeBatch?.bounds
+                    val batchProgressed = outcome.changed || batchSettle.changed || moved || focusMoved || toggleChanged
+                    val droppedAfter = activeBatch?.recordFeedback(
                         batchedAction,
                         changed = batchProgressed,
-                        focusMoved = focusMoved
-                    )
+                        focusMoved = focusMoved,
+                        focusReady = batchFocusReady,
+                    ) ?: emptyList()
+                    if (droppedAfter.isNotEmpty() || activeBatch?.isEmpty == true) {
+                        if (droppedAfter.isNotEmpty()) activeBatch = null
+                    }
                     lastStepWasMutating = false
-                    lastStepProgressed = batchProgressed
-                    if (batchProgressed) {
+                    lastStepProgressed = batchProgressed || batchFocusReady
+                    if (batchProgressed || batchFocusReady) {
                         ineffectiveSteps = 0
                         consecutiveCycleHits = 0
                     }
-                    if (batchedAction !is Action.Click && batchedAction !is Action.LongPress) {
+                    if (batchedAction !is Action.Click && batchedAction !is Action.LongPress && batchedAction !is Action.ClickElement) {
                         lastActionRedCross = null
                     }
-                    lastStepFeedback = buildString {
-                        append("第").append(step).append("步「").append(describeAction(batchedAction)).append("」已批执行")
+                    val baseBatchFb = buildString {
+                        append("第").append(step).append("步「").append(describeAction(batchedAction, loopCoordMode, geom)).append("」已批执行")
                         if (!outcome.feedbackNote.isNullOrBlank()) {
                             append("（").append(TextSecurity.redactSensitive(outcome.feedbackNote)).append("）")
                         }
+                        if (batchFocusReady) {
+                            append("；输入框已聚焦可输入，请直接调用 text 输入文字，勿重复点击")
+                        }
                     }
+                    val dropReceipt = formatDroppedBatchReceipt(droppedAfter, activeBatch?.lastAbortReason, loopCoordMode, geom)
+                    lastStepFeedback = appendFeedback(baseBatchFb, dropReceipt)
                     lastSnapshot = afterSnap ?: lastSnapshot
                     lastWindowSig = afterSnap?.signature ?: lastWindowSig
                     continue
                 } else {
-                    activeBatch?.invalidate()
+                    val dropped = activeBatch?.abortBatch("屏幕几何信息无效") ?: emptyList()
+                    activeBatch = null
+                    if (dropped.isNotEmpty()) {
+                        lastStepFeedback = appendFeedback(lastStepFeedback, formatDroppedBatchReceipt(dropped, "屏幕几何信息无效", loopCoordMode, null))
+                    }
                 }
             }
 
@@ -960,6 +1159,7 @@ class AirCueSession(
                         val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
                         return GoalLoopResult(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "安全窗口已拦截", succeeded = false)
                     } else {
+                        interruptTtsOnHardBlock()
                         return GoalLoopResult(SessionPhase.BLOCKED, "当前为系统安全窗口（FLAG_SECURE），已停止自动化操作", succeeded = false)
                     }
                 }
@@ -983,6 +1183,7 @@ class AirCueSession(
             val geometry: ScreenGeometry
             val latestJpeg: ByteArray
             val prevCandidateJpeg: ByteArray?
+            val prevCandidateSize: Pair<Int, Int>?
             val currentLuma: ByteArray
             var redCrossForFrame: RedCrossSpec? = null
             var encodeDurationNanos = 0L
@@ -1010,6 +1211,7 @@ class AirCueSession(
 
                 if (isRestrictedFrame) {
                     previousFrameJpeg = null
+                    previousFrameSize = null
                     pendingVoiceWindow = null
                 }
 
@@ -1032,12 +1234,20 @@ class AirCueSession(
 
                 val luma = frame.computeDownsampledLuma(64, 64)
 
-                // Reconcile previous step's actual progress using this step's parallel snap + luma delta (zero extra tree read!).
+                // Reconcile previous step's actual progress using this step's parallel snap + luma/ROI delta (zero extra tree read!).
                 if (lastStepWasMutating) {
                     val delta = if (lastFrameLuma.isNotEmpty() && luma.size == lastFrameLuma.size) {
                         computeMeanAbsLumaDelta(lastFrameLuma, luma)
                     } else {
                         0.0
+                    }
+                    val prevAct = lastDispatchedAction
+                    val isPointerAct = prevAct is Action.Click || prevAct is Action.LongPress || prevAct is Action.ClickElement
+                    val roiPoint = lastActionUnitPoint
+                    val roiDelta = if (isPointerAct && roiPoint != null && lastFrameLuma.isNotEmpty() && luma.size == lastFrameLuma.size) {
+                        computeLocalRoiLumaDelta(lastFrameLuma, luma, 64, 64, roiPoint.first, roiPoint.second)
+                    } else {
+                        delta
                     }
                     val axChanged = snap != null && (
                         snap.packageName != lastActionBeforePkg ||
@@ -1045,24 +1255,50 @@ class AirCueSession(
                         )
                     val windowChangedNow = snap != null && snap.signature != lastWindowSig
                     val focusMovedNow = focusChanged(lastStepBeforeSnap, snap)
+                    val toggleChangedNow = snap != null &&
+                        lastStepBeforeSnap?.packageName == snap.packageName &&
+                        lastStepBeforeSnap?.windowId == snap.windowId &&
+                        toggleStateDigest(snap) != lastActionBeforeToggleDigest
                     val pkgChangedNow = snap != null && lastActionBeforePkg.isNotEmpty() && snap.packageName != lastActionBeforePkg
                     val domOrFocusChangedNow = if (lastStepWasScrollLike) {
-                        axChanged || focusMovedNow || pkgChangedNow
+                        axChanged || focusMovedNow || pkgChangedNow || toggleChangedNow
                     } else {
-                        lastStepHadDomOrFocusChange || windowChangedNow || focusMovedNow ||
-                            (lastDispatchedAction is Action.Activate && pkgChangedNow)
+                        lastStepHadDomOrFocusChange || windowChangedNow || focusMovedNow || toggleChangedNow ||
+                            (prevAct is Action.Activate && pkgChangedNow)
                     }
-                    val trulyProgressed = if (lastStepWasScrollLike) {
-                        domOrFocusChangedNow || delta >= SCROLL_PROGRESS_LUMA_DELTA_THRESHOLD
-                    } else {
-                        domOrFocusChangedNow || delta >= PROGRESS_LUMA_DELTA_THRESHOLD
+                    val beforeFocusedEditable = lastStepBeforeSnap?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }
+                    val afterFocusedEditable = snap?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }
+                    val isFocusReady = lastActionWasAlreadyFocusedEditable &&
+                        (prevAct is Action.Click || prevAct is Action.ClickElement) &&
+                        !domOrFocusChangedNow &&
+                        beforeFocusedEditable != null &&
+                        afterFocusedEditable != null &&
+                        beforeFocusedEditable.bounds == afterFocusedEditable.bounds
+                    val backgroundNoiseSuspected = !lastStepWasScrollLike &&
+                        isPointerAct &&
+                        roiPoint != null &&
+                        !domOrFocusChangedNow &&
+                        delta >= PROGRESS_LUMA_DELTA_THRESHOLD &&
+                        roiDelta < LOCAL_ROI_LUMA_DELTA_THRESHOLD
+                    val visualProgressed = when {
+                        lastStepWasScrollLike -> delta >= SCROLL_PROGRESS_LUMA_DELTA_THRESHOLD
+                        isPointerAct && roiPoint != null -> roiDelta >= LOCAL_ROI_LUMA_DELTA_THRESHOLD
+                        else -> delta >= PROGRESS_LUMA_DELTA_THRESHOLD
                     }
+                    val trulyProgressed = if (isFocusReady) true else (domOrFocusChangedNow || visualProgressed)
                     lastStepProgressed = trulyProgressed
-                    if (trulyProgressed) {
+                    if (isFocusReady) {
+                        ineffectiveSteps = 0
+                        val readyHint = "；输入框已聚焦可输入，请直接调用 text 输入文字，勿重复点击该输入框"
+                        if (!lastStepFeedback.orEmpty().contains("已聚焦可输入")) {
+                            lastStepFeedback = lastStepFeedback.orEmpty() + readyHint
+                        }
+                    } else if (trulyProgressed) {
                         ineffectiveSteps = 0
                         val changeSuffix = when {
                             pkgChangedNow -> "，页面切换至 ${snap.packageName}"
                             focusMovedNow -> "，焦点已移动"
+                            toggleChangedNow -> "，开关或选中状态已更新"
                             if (lastStepWasScrollLike) axChanged else windowChangedNow -> "，控件树已更新"
                             else -> ""
                         }
@@ -1071,14 +1307,25 @@ class AirCueSession(
                         }
                     } else {
                         ineffectiveSteps++
-                        val missHint = if (lastStepWasScrollLike) {
-                            "；滚动后列表内容无变化，可能已到达顶部或底部边界，请勿继续同向空滚；如任务已完成请直接调用 done"
-                        } else {
-                            "；画面与控件无明显变化，疑似未点中或未生效"
+                        if (prevAct != null && snap != null && (prevAct is Action.ClickElement || (prevAct is Action.Click && prevAct.count == 1))) {
+                            deadPointGuard.recordDeadPoint(
+                                action = prevAct,
+                                beforeSnap = lastStepBeforeSnap ?: snap,
+                                currentSnap = snap,
+                                geometry = geom,
+                                targetLabel = lastActionTargetLabel,
+                            )
+                        }
+                        val missHint = when {
+                            lastStepWasScrollLike ->
+                                "；滚动后列表内容无变化，可能已到达顶部或底部边界，请勿继续同向空滚；如任务已完成请直接调用 done"
+                            backgroundNoiseSuspected ->
+                                "；背景区域动态变化，但点击位置附近与控件树均无明显变化，疑似未点中"
+                            else ->
+                                "；画面与控件无明显变化，疑似未点中或未生效"
                         }
                         lastStepFeedback = (lastStepFeedback.orEmpty() + missHint).trimStart('；')
                     }
-                    val prevAct = lastDispatchedAction
                     if (prevAct != null && snap != null) {
                         val cycleLen = cycleDetector.record(
                             action = prevAct,
@@ -1095,6 +1342,7 @@ class AirCueSession(
                         }
                     }
                     lastStepWasMutating = false
+                    lastActionWasAlreadyFocusedEditable = false
                 }
                 if (snap != null) {
                     lastWindowSig = snap.signature
@@ -1143,35 +1391,50 @@ class AirCueSession(
 
                 val encodeStartNs = nanoClock.nowNanos()
                 val jpeg = frame.cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = redCrossForFrame)
-                val compactPrev = if (!isRestrictedFrame) {
+                // Encode a separate 768px compactPrev ONLY when ineffectiveSteps >= 1 (or reflection needed).
+                // On normal steps (ineffectiveSteps == 0), reuse clean `jpeg` directly (saves 25-50ms/step!).
+                val (compactPrev, compactPrevSize) = if (isRestrictedFrame) {
+                    null to null
+                } else if (ineffectiveSteps >= 1 || shouldReflectForStep) {
                     if (redCrossForFrame == null && maxEdge <= PREV_FRAME_MAX_EDGE && quality <= PREV_FRAME_JPEG_QUALITY) {
-                        jpeg
+                        jpeg to (scaledW to scaledH)
                     } else {
+                        val (pw, ph) = CoordinateMapper.scaledDimensions(
+                            sourceWidth = geom.sourceWidth,
+                            sourceHeight = geom.sourceHeight,
+                            maxEdge = PREV_FRAME_MAX_EDGE,
+                        )
                         frame.cropAndAnnotateToJpeg(
                             maxEdge = PREV_FRAME_MAX_EDGE,
                             quality = PREV_FRAME_JPEG_QUALITY,
                             redCross = null,
-                        )
+                        ) to (pw to ph)
                     }
                 } else {
-                    null
+                    if (redCrossForFrame == null) {
+                        jpeg to (scaledW to scaledH)
+                    } else {
+                        null to null
+                    }
                 }
                 encodeDurationNanos = (nanoClock.nowNanos() - encodeStartNs).coerceAtLeast(0L)
-                Triple(snap, effectiveGeom, Triple(luma, jpeg, compactPrev))
+                Triple(snap, effectiveGeom, FrameEncodeBundle(luma, jpeg, compactPrev, compactPrevSize))
             }
             if (frameData == null) {
                 if (userRequestedHomeEscape) {
                     val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
                     return GoalLoopResult(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "敏感页面已拦截", succeeded = false)
                 } else {
+                    interruptTtsOnHardBlock()
                     return GoalLoopResult(SessionPhase.BLOCKED, "检测到密码/银行/支付敏感界面，已暂停自动化并清空时间轴", succeeded = false)
                 }
             }
             windowSnapshot = frameData.first
             geometry = frameData.second
-            currentLuma = frameData.third.first
-            latestJpeg = frameData.third.second
-            prevCandidateJpeg = frameData.third.third
+            currentLuma = frameData.third.luma
+            latestJpeg = frameData.third.latestJpeg
+            prevCandidateJpeg = frameData.third.prevJpeg
+            prevCandidateSize = frameData.third.prevSize
             telemetry.recordDurationNanos(
                 stage = LatencyStage.T5_RESIZE_ANNOTATE_ENCODE,
                 durationNanos = encodeDurationNanos,
@@ -1209,8 +1472,88 @@ class AirCueSession(
             val shouldReflect = shouldReflectForStep
             updatePhase(if (shouldReflect) SessionPhase.REFLECTING else SessionPhase.THINKING, if (shouldReflect) "反思校准中…" else "规划下一步…", expectedEpoch = runEpoch)
 
-            val cycleHint = cycleDetector.lastForbiddenHint()
-            val probeText = buildProbeUserText(
+            // Clear stale pendingHomophoneTarget once we navigate to a different app or non-homophone titled page.
+            val staleTarget = pendingHomophoneTarget
+            if (staleTarget != null && windowSnapshot != null) {
+                val normCurTitle = PhoneticMatcher.normalizeForLabelMatch(windowSnapshot.title)
+                val normTarget = PhoneticMatcher.normalizeForLabelMatch(staleTarget.label)
+                val normSourceTitle = PhoneticMatcher.normalizeForLabelMatch(pendingHomophoneSourceTitle.orEmpty())
+                val pkgChanged = !pendingHomophoneSourcePkg.isNullOrEmpty() &&
+                    windowSnapshot.packageName != pendingHomophoneSourcePkg
+                val enteredDifferentTitledPage = normCurTitle.isNotEmpty() &&
+                    normCurTitle != normSourceTitle &&
+                    !normCurTitle.contains(normTarget) &&
+                    !normTarget.contains(normCurTitle)
+                if (pkgChanged || enteredDifferentTitledPage) {
+                    pendingHomophoneTarget = null
+                    pendingHomophoneSourcePkg = null
+                    pendingHomophoneSourceTitle = null
+                    homophoneTargetConfirmed = false
+                }
+            }
+
+            // 0ms non-blocking homophone candidate lookup on current surface (never stored in KV history!).
+            currentHomophoneMatches = if (!currentFrameRestricted && windowSnapshot != null) {
+                visibleTextCache.surfacePhoneticMatches(
+                    query = goal,
+                    snapshot = windowSnapshot,
+                    lumaSample = currentLuma,
+                )
+            } else {
+                emptyList()
+            }
+            val rawHomophoneHint = if (!currentFrameRestricted) {
+                visibleTextCache.formatEphemeralHomophoneHint(
+                    matches = currentHomophoneMatches,
+                    coordinateMode = coordMode,
+                    geometry = geometry,
+                )
+            } else {
+                null
+            }
+            val homophoneHint = rawHomophoneHint?.let {
+                if (it.trimStart().startsWith("[OBSERVATION_ONLY")) it else "[OBSERVATION_ONLY]\n$it"
+            }
+
+            val lockedWithElements = !guideMode
+            val speakWhileExec = _modelConfigState.value.speakWhileExecuting
+            val kvSig = buildKvSignature(
+                coordMode = coordMode,
+                guideMode = guideMode,
+                withElements = lockedWithElements,
+                speakWhileExecuting = speakWhileExec,
+            )
+            lastKvSignature = kvSig
+            val apiProto = ApiProtocol.fromWireName(kvSig.apiProtocol)
+            if (sharedKv.resetCount > lastRecordedKvResets) {
+                kvSentPrefsGen = -1L
+                kvSentAppsGen = -1L
+            }
+            val kvKeepsExisting = sharedKv.willKeepExistingTurns(kvSig)
+            val expectedGenBeforeProbe = if (kvKeepsExisting) sharedKv.currentGeneration else -1L
+            val allowStaticPrefs = expectedGenBeforeProbe == -1L || kvSentPrefsGen != expectedGenBeforeProbe
+            val allowStaticApps = expectedGenBeforeProbe == -1L || kvSentAppsGen != expectedGenBeforeProbe
+
+            val includePrevImage = (shouldReflect || ineffectiveSteps >= 1) &&
+                !currentFrameRestricted &&
+                !lastFrameWasRestricted &&
+                previousFrameJpeg != null
+            val prevSizeNote = if (includePrevImage &&
+                previousFrameSize != null &&
+                previousFrameSize != (geometry.captureWidth to geometry.captureHeight)
+            ) {
+                val (pw, ph) = previousFrameSize!!
+                "【上一帧尺寸提示】previousFrame 缩放尺寸为 ${pw}x${ph}，仅用于对比画面变化；当前最新帧为 ${geometry.captureWidth}x${geometry.captureHeight}，输出坐标请一律以当前最新帧为准。"
+            } else {
+                null
+            }
+            val deadPointHint = if (windowSnapshot != null) {
+                deadPointGuard.formatHint(windowSnapshot, coordMode, geometry)
+            } else {
+                null
+            }
+            val cycleHint = cycleDetector.lastForbiddenHint(coordMode = coordMode, geometry = geometry)
+            val probeBuild = buildProbeUserTextWithFlags(
                 goal = goal,
                 step = step,
                 windowSnapshot = windowSnapshot,
@@ -1221,18 +1564,20 @@ class AirCueSession(
                 isReflection = shouldReflect,
                 lastStepFeedback = lastStepFeedback,
                 cycleHint = cycleHint,
+                deadPointHint = deadPointHint,
+                prevFrameSizeNote = prevSizeNote,
+                ephemeralHomophoneHint = homophoneHint,
                 isRestrictedSurface = currentFrameRestricted,
                 continuationContext = continuationContext,
+                allowUserPreferences = allowStaticPrefs,
+                allowInstalledApps = allowStaticApps,
             )
-            val lockedWithElements = !guideMode
-            val kvSig = buildKvSignature(coordMode, guideMode, withElements = lockedWithElements)
-            lastKvSignature = kvSig
-            val apiProto = ApiProtocol.fromWireName(kvSig.apiProtocol)
+            val probeText = probeBuild.text
             val immutableSysPrompt = ModelPromptBuilder.buildImmutableSystemPrompt(
                 guideMode = guideMode,
                 useTools = kvSig.useToolCalls,
                 withElements = lockedWithElements,
-                speakWhileExecuting = false,
+                speakWhileExecuting = speakWhileExec,
                 coordinateMode = coordMode
             )
             val immutableTools = if (kvSig.useToolCalls) {
@@ -1246,10 +1591,6 @@ class AirCueSession(
             } else {
                 null
             }
-            val includePrevImage = shouldReflect &&
-                !currentFrameRestricted &&
-                !lastFrameWasRestricted &&
-                previousFrameJpeg != null
             val kvSnapshot = sharedKv.buildProbeSnapshot(
                 signature = kvSig,
                 immutableSystemPrompt = immutableSysPrompt,
@@ -1261,13 +1602,30 @@ class AirCueSession(
                     extraImages = if (currentFrameRestricted) emptyList() else temporalWindow?.toLabeledImages().orEmpty()
                 )
             )
+            if (probeBuild.includedUserPreferences) {
+                kvSentPrefsGen = kvSnapshot.generation
+            }
+            if (probeBuild.includedInstalledApps) {
+                kvSentAppsGen = kvSnapshot.generation
+            }
             if (kvSnapshot.kvResetCount > lastRecordedKvResets) {
                 lastRecordedKvResets = kvSnapshot.kvResetCount
+                if (!probeBuild.includedUserPreferences) kvSentPrefsGen = -1L
+                if (!probeBuild.includedInstalledApps) kvSentAppsGen = -1L
                 telemetry.recordKvReset("kv_compacted_or_reset")
             }
 
             // 4. Call planner (L1 fast or reflection with tools enabled!)
             val focusedMultiLine = windowSnapshot?.nodes?.firstOrNull { it.focused }?.isMultiLine == true
+            val thinkingModeRaw = _modelConfigState.value.thinkingMode.trim().lowercase()
+            val isStrictForRun = profilePort?.isStrictMode() == true
+            val allowMicroBatch = !guideMode &&
+                !shouldReflect &&
+                !isStrictForRun &&
+                _pendingConfirm.value == null &&
+                kvSig.useToolCalls &&
+                thinkingModeRaw == "off"
+            val isFollowUpKV = kvSnapshot.committedTurns.isNotEmpty()
             val modelAnchor = telemetry.startAnchor()
             val planned = modelPlanner.planStep(
                 ModelStepRequest(
@@ -1278,6 +1636,8 @@ class AirCueSession(
                     guideMode = guideMode,
                     hasWindowElements = lockedWithElements,
                     isFocusedMultiLine = focusedMultiLine,
+                    allowMicroBatch = allowMicroBatch,
+                    isFollowUpKV = isFollowUpKV,
                 )
             )
             if (planned.ttftMs > 0L) {
@@ -1300,6 +1660,7 @@ class AirCueSession(
                 consecutiveIncompleteSteps++
                 ineffectiveSteps++
                 previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
+                previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
                 lastFrameWasRestricted = currentFrameRestricted
                 lastFrameLuma = currentLuma
                 if (consecutiveIncompleteSteps >= 2) {
@@ -1315,7 +1676,16 @@ class AirCueSession(
             consecutiveIncompleteSteps = 0
 
             if (planned.actions.isEmpty()) {
-                return GoalLoopResult(SessionPhase.IDLE, planned.spokeText ?: "未收到可执行动作", succeeded = false)
+                val msg = planned.spokeText?.trim().orEmpty()
+                if (allowSpokenFeedback && msg.isNotEmpty()) {
+                    val spokenMsg = when {
+                        msg.startsWith("模型动作格式未通过校验") -> "动作格式有误，未执行"
+                        currentFrameRestricted -> "已收到回复，请查看屏幕"
+                        else -> msg
+                    }
+                    speakFeedbackAsync(spokenMsg, runEpoch)
+                }
+                return GoalLoopResult(SessionPhase.IDLE, msg.ifEmpty { "未收到可执行动作" }, succeeded = false)
             }
 
             val firstActionRaw = planned.actions.first()
@@ -1324,8 +1694,88 @@ class AirCueSession(
                 return GoalLoopResult(SessionPhase.IDLE, "", succeeded = false)
             }
 
+            val cleanCommittedProbe = SharedVisionKVSession.stripEphemeralObservations(
+                TextSecurity.redactSensitive(probeText)
+            )
+            val pureSafeReply = TextSecurity.redactSensitive(planned.rawAssistantReply)
+
+            // 4.5a Android-adapted One-Shot Homophone Search Soft Intercept:
+            // If current surface has a UNIQUE EXACT_HOMOPHONE (no literal match, not explicit search/glyph override),
+            // skip Search or typing that homophone query into a search bar ONCE and guide direct click;
+            // allow through immediately on model's second insistence.
+            if (!currentFrameRestricted && windowSnapshot != null &&
+                !PhoneticMatcher.isExplicitSearchOrGlyphOverride(goal)
+            ) {
+                val softInterceptMatch = findOneShotHomophoneSearchIntercept(
+                    action = firstActionRaw,
+                    snapshot = windowSnapshot,
+                    matches = currentHomophoneMatches,
+                    alreadyIntercepted = homophoneSoftInterceptedQueries,
+                )
+                if (softInterceptMatch != null) {
+                    val interceptKey = "${softInterceptMatch.querySpan}|${softInterceptMatch.label}"
+                    homophoneSoftInterceptedQueries.add(interceptKey)
+                    val coordDesc = formatHomophoneLocation(softInterceptMatch, coordMode, geometry)
+                    lastStepFeedback = "[未执行 · 同音直点提示] 当前画面已有唯一精确同音候选「${softInterceptMatch.label}」$coordDesc，已跳过一次搜索。请核对是否直接点击「${softInterceptMatch.label}」；若确认需按原字词搜索，请再次发起。"
+                    sharedKv.commitTurn(
+                        userText = cleanCommittedProbe,
+                        assistantReply = pureSafeReply,
+                        stepTag = "step_$step",
+                        expectedGeneration = kvSnapshot.generation,
+                        timestampNanos = nanoClock.nowNanos()
+                    )
+                    previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
+                    previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
+                    lastFrameWasRestricted = currentFrameRestricted
+                    lastFrameLuma = currentLuma
+                    continue
+                }
+            }
+
+            // 4.5b ProgressGuard 0ms dead-point local intercept (zero execute / zero idle sleep!).
+            if (windowSnapshot != null && (firstActionRaw is Action.ClickElement || (firstActionRaw is Action.Click && firstActionRaw.count == 1))) {
+                val alignedPreview = alignClickToUniqueTarget(firstActionRaw, planned.targetLabel, windowSnapshot, geometry)
+                val deadHit = deadPointGuard.findMatch(alignedPreview, windowSnapshot, geometry)
+                if (deadHit != null) {
+                    deadPointGuard.recordBlockedHit(deadHit)
+                    ineffectiveSteps = maxOf(ineffectiveSteps + 1, 2)
+                    lastStepProgressed = false
+                    val blockedCoord = formatDeadPointCoord(deadHit, coordMode, geometry)
+                    lastStepFeedback = "[BLOCKED · 未执行] 该落点（$blockedCoord）此前点击已无进展，已被无效落点禁区拦截；请换用其他控件、图标或滚动查找，严禁重复点击同一位置。"
+                    val cycleLen = cycleDetector.record(
+                        action = alignedPreview,
+                        progressed = false,
+                        windowKey = FastBurstCycleDetector.windowKey(windowSnapshot),
+                        axDigest = FastBurstCycleDetector.axDigest(windowSnapshot),
+                        packageName = windowSnapshot.packageName,
+                    )
+                    if (cycleLen > 0) consecutiveCycleHits++
+                    sharedKv.commitTurn(
+                        userText = cleanCommittedProbe,
+                        assistantReply = pureSafeReply,
+                        stepTag = "step_$step",
+                        expectedGeneration = kvSnapshot.generation,
+                        timestampNanos = nanoClock.nowNanos()
+                    )
+                    if (consecutiveCycleHits >= MAX_CONSECUTIVE_CYCLES) {
+                        return GoalLoopResult(SessionPhase.IDLE, "检测到反复循环卡顿（已拦截重复无效落点），请告诉我下一步或手动协助一下。", succeeded = false)
+                    }
+                    previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
+                    previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
+                    lastFrameWasRestricted = currentFrameRestricted
+                    lastFrameLuma = currentLuma
+                    continue
+                }
+            }
+
             // 5. Coordinate normalization + validation + safety + dispatch
             lastActionBeforePkg = windowSnapshot?.packageName ?: systemGuard.state.value.activePackage
+            val homophoneConfirmForStep = if (pendingHomophoneTarget != null &&
+                !homophoneTargetConfirmed &&
+                !alreadyInUniqueHomophoneChat &&
+                isHighRiskHomophoneFollowUp(firstActionRaw, windowSnapshot, geometry)
+            ) pendingHomophoneTarget else null
+            val focusedEditableBeforeStep = windowSnapshot?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }
             val stepResult = dispatchWithSafetyAndConfirm(
                 action = firstActionRaw,
                 snapshot = windowSnapshot,
@@ -1341,7 +1791,12 @@ class AirCueSession(
                 targetLabelHint = planned.targetLabel,
                 isRestrictedSurface = currentFrameRestricted,
                 allowSpokenFeedback = allowSpokenFeedback,
+                coordMode = coordMode,
+                homophoneConfirmTarget = homophoneConfirmForStep,
             )
+            if (stepResult.homophoneConfirmed) {
+                homophoneTargetConfirmed = true
+            }
 
             if (stepResult.retryWithoutProgress) {
                 consecutiveStaleWindowRetries++
@@ -1358,6 +1813,7 @@ class AirCueSession(
                 lastStepWasScrollLike = false
                 lastActionRedCross = null
                 previousFrameJpeg = null
+                previousFrameSize = null
                 lastFrameWasRestricted = currentFrameRestricted
                 lastFrameLuma = currentLuma
                 lastStepFeedback = "上一轮思考期间前台窗口已切换，未执行旧动作，已按最新画面重新规划"
@@ -1368,10 +1824,9 @@ class AirCueSession(
             if (stepResult.terminalMessage != null) {
                 // Never persist raw/unredacted replies from blocked or secret-containing turns onto SharedKV.
                 if (!stepResult.skipKvCommit) {
-                    val safeReply = TextSecurity.redactSensitive(planned.rawAssistantReply)
                     sharedKv.commitTurn(
-                        userText = "第${step}步（${windowSnapshot?.packageName.orEmpty()}）",
-                        assistantReply = safeReply,
+                        userText = cleanCommittedProbe,
+                        assistantReply = pureSafeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
                         timestampNanos = nanoClock.nowNanos()
@@ -1388,7 +1843,7 @@ class AirCueSession(
                 ineffectiveSteps++
                 lastStepProgressed = false
                 lastActionRedCross = null
-                lastStepFeedback = "第${step}步「${describeAction(firstActionRaw)}」执行失败：${stepResult.feedbackNote ?: "未生效"}"
+                lastStepFeedback = "第${step}步「${describeAction(firstActionRaw, coordMode, geometry)}」执行失败：${stepResult.feedbackNote ?: "未生效"}"
                 if (FastBurstCycleDetector.hasSideEffect(firstActionRaw) && windowSnapshot != null) {
                     val failCycleLen = cycleDetector.record(
                         action = firstActionRaw,
@@ -1404,23 +1859,69 @@ class AirCueSession(
                         consecutiveCycleHits = 0
                     }
                 }
-                // Record compact failure note so model stops blindly repeating failed action!
+                // Commit pure probe + pure reply (feedback goes in NEXT turn's probeText header, never polluting assistantReply!).
                 if (!stepResult.skipKvCommit) {
                     sharedKv.commitTurn(
-                        userText = "第${step}步（${windowSnapshot?.packageName.orEmpty()}）",
-                        assistantReply = "${TextSecurity.redactSensitive(planned.rawAssistantReply)} [执行失败: ${TextSecurity.redactSensitive(stepResult.feedbackNote ?: "未生效")}]",
+                        userText = cleanCommittedProbe,
+                        assistantReply = pureSafeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
                         timestampNanos = nanoClock.nowNanos()
                     )
                 }
                 previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
+                previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
                 lastFrameWasRestricted = currentFrameRestricted
                 lastFrameLuma = currentLuma
                 continue
             }
 
             val dispatchedAction = stepResult.normalizedAction ?: firstActionRaw
+            val dispatchedTargetNode = resolveTargetNode(dispatchedAction, windowSnapshot, geometry)
+            // Track non-literal homophone contact click WITHOUT popping redundant confirmation on open/browse!
+            val clickedHomophone = findClickedNonLiteralHomophone(
+                action = dispatchedAction,
+                snapshot = windowSnapshot,
+                geometry = geometry,
+                matches = currentHomophoneMatches,
+            )
+            if (clickedHomophone != null) {
+                pendingHomophoneTarget = clickedHomophone
+                pendingHomophoneSourcePkg = windowSnapshot?.packageName
+                pendingHomophoneSourceTitle = windowSnapshot?.title
+                homophoneTargetConfirmed = false
+                alreadyInUniqueHomophoneChat = false
+            } else if (pendingHomophoneTarget != null) {
+                val clickedLiteral = findClickedLiteralMatch(
+                    action = dispatchedAction,
+                    snapshot = windowSnapshot,
+                    geometry = geometry,
+                    matches = currentHomophoneMatches,
+                )
+                val onSourceList = windowSnapshot != null &&
+                    windowSnapshot.packageName == pendingHomophoneSourcePkg &&
+                    PhoneticMatcher.normalizeForLabelMatch(windowSnapshot.title) ==
+                    PhoneticMatcher.normalizeForLabelMatch(pendingHomophoneSourceTitle.orEmpty())
+                val clickedLabel = dispatchedTargetNode?.let(::extractNodeLabel).orEmpty()
+                val normClicked = PhoneticMatcher.normalizeForLabelMatch(clickedLabel)
+                val normTarget = PhoneticMatcher.normalizeForLabelMatch(pendingHomophoneTarget!!.label)
+                val isHighRisk = HOMOPHONE_HIGH_RISK_LABELS.any { clickedLabel.lowercase().contains(it) }
+                val isOtherListContact = onSourceList &&
+                    (dispatchedAction is Action.Click || dispatchedAction is Action.ClickElement) &&
+                    dispatchedTargetNode?.editable != true &&
+                    !isHighRisk &&
+                    normClicked.isNotEmpty() &&
+                    !normClicked.contains(normTarget) &&
+                    !normTarget.contains(normClicked) &&
+                    !SEARCH_FIELD_KEYWORDS.any { clickedLabel.lowercase().contains(it) }
+                if (clickedLiteral != null || isOtherListContact) {
+                    pendingHomophoneTarget = null
+                    pendingHomophoneSourcePkg = null
+                    pendingHomophoneSourceTitle = null
+                    homophoneTargetConfirmed = false
+                }
+            }
+
             val isWaitAction = dispatchedAction is Action.Wait
             val isMutatingAction = FastBurstCycleDetector.hasSideEffect(dispatchedAction)
             val isScrollLikeAction = dispatchedAction is Action.Scroll || (
@@ -1430,6 +1931,7 @@ class AirCueSession(
                     kotlin.math.abs(dispatchedAction.to.y - dispatchedAction.from.y)
                 )
             val beforeAxDigest = windowSnapshot?.let { FastBurstCycleDetector.axDigest(it) } ?: 0
+            val beforeToggleDigest = windowSnapshot?.let(::toggleStateDigest) ?: 0
 
             // Wait already performed its own bounded awaitSettle inside dispatchWithSafetyAndConfirm!
             if (isWaitAction) {
@@ -1444,7 +1946,7 @@ class AirCueSession(
                         if (curPkg.isNotEmpty() && curPkg != lastActionBeforePkg) {
                             val nowNs = nanoClock.nowNanos()
                             val firstSeen = switchedPkgAtNs ?: nowNs.also { switchedPkgAtNs = it }
-                            if ((nowNs - firstSeen) / 1_000_000L >= 120L) {
+                            if ((nowNs - firstSeen) / 1_000_000L >= 60L) {
                                 true
                             } else {
                                 val probeSnap = captureProvider.snapshotWindow(SCROLL_READ_BUDGET)
@@ -1489,19 +1991,25 @@ class AirCueSession(
             val scrollContentChanged = afterSnap != null && afterAxDigest != beforeAxDigest
             val windowChanged = afterSnap != null && afterSnap.signature != lastWindowSig
             val focusMoved = afterSnap != null && focusChanged(windowSnapshot, afterSnap)
+            val toggleChangedNow = afterSnap != null && toggleStateChanged(windowSnapshot, afterSnap)
+            val wasAlreadyFocusedEditable = isAlreadyFocusedEditableTap(dispatchedAction, dispatchedTargetNode, focusedEditableBeforeStep, geometry)
+            val focusReadyNow = needImmediateAfterSnap && wasAlreadyFocusedEditable &&
+                !windowChanged && !focusMoved && !toggleChangedNow &&
+                afterSnap?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }?.bounds ==
+                focusedEditableBeforeStep?.bounds
             val domOrFocusChanged = if (needImmediateAfterSnap) {
                 if (isScrollLikeAction) {
-                    scrollContentChanged || focusMoved ||
+                    scrollContentChanged || focusMoved || toggleChangedNow ||
                         (afterSnap != null && afterSnap.packageName != lastActionBeforePkg)
                 } else {
-                    stepResult.changed || windowChanged || focusMoved ||
+                    stepResult.changed || windowChanged || focusMoved || toggleChangedNow ||
                         (dispatchedAction is Action.Activate && afterSnap?.packageName != lastActionBeforePkg)
                 }
             } else {
                 stepResult.changed
             }
             val feedbackNote = buildString {
-                append("第").append(step).append("步「").append(describeAction(dispatchedAction)).append("」已派发")
+                append("第").append(step).append("步「").append(describeAction(dispatchedAction, coordMode, geometry)).append("」已派发")
                 if (!stepResult.feedbackNote.isNullOrBlank()) {
                     append("（").append(TextSecurity.redactSensitive(stepResult.feedbackNote)).append("）")
                 }
@@ -1509,14 +2017,19 @@ class AirCueSession(
                     append("，页面切换至 ").append(afterSnap.packageName)
                 } else if (focusMoved) {
                     append("，焦点已移动")
+                } else if (toggleChangedNow) {
+                    append("，开关或选中状态已更新")
                 } else if (if (isScrollLikeAction) scrollContentChanged else windowChanged) {
                     append("，控件树已更新")
+                } else if (focusReadyNow) {
+                    append("；输入框已聚焦可输入，请直接调用 text 输入文字，勿重复点击")
                 }
             }
             lastStepFeedback = feedbackNote
+            // Commit EXACT sent probe (stripped of [OBSERVATION_ONLY]) + PURE assistantReply (zero feedback suffix!).
             sharedKv.commitTurn(
-                userText = "第${step}步（${windowSnapshot?.packageName.orEmpty()}）",
-                assistantReply = "${TextSecurity.redactSensitive(planned.rawAssistantReply)} [$feedbackNote]",
+                userText = cleanCommittedProbe,
+                assistantReply = pureSafeReply,
                 stepTag = "step_$step",
                 expectedGeneration = kvSnapshot.generation,
                 timestampNanos = nanoClock.nowNanos()
@@ -1525,7 +2038,7 @@ class AirCueSession(
             if (isMutatingAction) {
                 lastNonWaitActionNanos = nanoClock.nowNanos()
                 pendingVoiceWindow = null
-                lastActionRedCross = redCrossPointFor(dispatchedAction, geometry)?.let { spec ->
+                lastActionRedCross = redCrossPointFor(dispatchedAction, geometry, windowSnapshot)?.let { spec ->
                     com.aircue.android.safety.RedCrossAnchor(
                         spec = spec,
                         packageName = windowSnapshot?.packageName ?: systemGuard.state.value.activePackage,
@@ -1535,6 +2048,11 @@ class AirCueSession(
                         sourceHeight = geometry.sourceHeight,
                     )
                 }
+                lastActionUnitPoint = actionUnitPointFor(dispatchedAction, windowSnapshot, geometry)
+                lastActionTargetLabel = planned.targetLabel?.trim().orEmpty()
+                    .ifEmpty { dispatchedTargetNode?.let(::extractNodeLabel).orEmpty() }
+                lastActionWasAlreadyFocusedEditable = wasAlreadyFocusedEditable
+                lastActionBeforeToggleDigest = beforeToggleDigest
                 lastStepWasMutating = true
                 lastStepHadDomOrFocusChange = domOrFocusChanged
                 lastStepWasScrollLike = isScrollLikeAction
@@ -1546,6 +2064,8 @@ class AirCueSession(
                 lastStepWasMutating = false
                 lastStepHadDomOrFocusChange = false
                 lastStepWasScrollLike = false
+                lastActionUnitPoint = null
+                lastActionWasAlreadyFocusedEditable = false
                 if (domOrFocusChanged) {
                     lastActionRedCross = null
                 }
@@ -1553,17 +2073,40 @@ class AirCueSession(
 
             // 6. Queue remaining actions ONLY as a strict bounded ActionBatch (re-reviewed per step!).
             if (planned.actions.size >= 2 && windowSnapshot != null) {
-                activeBatch = ActionBatch.tryCreate(planned.actions, windowSnapshot, runEpoch)
+                val created = ActionBatch.tryCreate(planned.actions, windowSnapshot, runEpoch)
+                if (created != null) {
+                    activeBatch = created
+                } else {
+                    val droppedTail = planned.actions.drop(1)
+                    val rejectReason = batchRejectReasonFor(planned.actions, windowSnapshot)
+                    lastStepFeedback = appendFeedback(
+                        lastStepFeedback,
+                        formatDroppedBatchReceipt(droppedTail, rejectReason, coordMode, geometry)
+                    )
+                }
             }
 
             if (afterSnap != null) {
                 lastWindowSig = afterSnap.signature
             }
             if (isMutatingAction && afterSnap != null) {
-                activeBatch?.recordFeedback(dispatchedAction, changed = domOrFocusChanged, focusMoved = focusMoved)
+                val droppedByFeedback = activeBatch?.recordFeedback(
+                    dispatchedAction,
+                    changed = domOrFocusChanged,
+                    focusMoved = focusMoved,
+                    focusReady = focusReadyNow,
+                ) ?: emptyList()
+                if (droppedByFeedback.isNotEmpty()) {
+                    lastStepFeedback = appendFeedback(
+                        lastStepFeedback,
+                        formatDroppedBatchReceipt(droppedByFeedback, activeBatch?.lastAbortReason, coordMode, geometry)
+                    )
+                    activeBatch = null
+                }
             }
-            lastStepProgressed = if (isMutatingAction) domOrFocusChanged else lastStepProgressed
+            lastStepProgressed = if (isMutatingAction) (domOrFocusChanged || focusReadyNow) else lastStepProgressed
             previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
+            previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
             lastFrameWasRestricted = currentFrameRestricted
             lastFrameLuma = currentLuma
         }
@@ -1600,6 +2143,14 @@ class AirCueSession(
                     allowSpokenFeedback = allowSpokenFeedback,
                 )
                 if (res.executed) {
+                    val ga = (proposal.action as? Action.GlobalAction)?.action
+                    if (allowSpokenFeedback && !_homeState.value.isMuted) {
+                        when (ga) {
+                            GlobalActionType.BACK -> speakFeedbackAsync("已返回", runEpoch)
+                            GlobalActionType.HOME -> speakFeedbackAsync("已回桌面", runEpoch)
+                            else -> Unit
+                        }
+                    }
                     if (proposal.action is Action.Activate) {
                         val hasQueued = synchronized(runLock) { continuationQueue.isNotEmpty() }
                         if (hasQueued) {
@@ -1635,6 +2186,7 @@ class AirCueSession(
                 }
                 val guard = systemGuard.state.value
                 if (guard.isScreenLocked || guard.isScreenOff) {
+                    interruptTtsOnHardBlock()
                     return GoalLoopResult(SessionPhase.BLOCKED, "设备已锁屏，已拦截控制", succeeded = false)
                 }
                 val execAnchor = telemetry.startAnchor()
@@ -1653,6 +2205,13 @@ class AirCueSession(
         }
     }
 
+    private data class FrameEncodeBundle(
+        val luma: ByteArray,
+        val latestJpeg: ByteArray,
+        val prevJpeg: ByteArray?,
+        val prevSize: Pair<Int, Int>?,
+    )
+
     private data class DispatchStepResult(
         val executed: Boolean,
         val changed: Boolean = false,
@@ -1663,6 +2222,7 @@ class AirCueSession(
         val skipKvCommit: Boolean = false,
         val retryWithoutProgress: Boolean = false,
         val feedbackNote: String? = null,
+        val homophoneConfirmed: Boolean = false,
     )
 
     private suspend fun dispatchWithSafetyAndConfirm(
@@ -1680,12 +2240,15 @@ class AirCueSession(
         targetLabelHint: String? = null,
         isRestrictedSurface: Boolean = false,
         allowSpokenFeedback: Boolean = true,
+        coordMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
+        homophoneConfirmTarget: PhoneticMatch? = null,
     ): DispatchStepResult {
         val safetyAnchor = telemetry.startAnchor()
 
         // Single-line text sanitization MUST run before ActionValidator.validate (which rejects raw \r/\n).
         // Coordinate normalization is performed strictly once at the model/planner boundary (RFC-v2 §4.1).
-        val focusedNode = snapshot?.nodes?.firstOrNull { it.focused }
+        val focusedNode = snapshot?.nodes?.firstOrNull { it.focused && it.isPassword }
+            ?: snapshot?.nodes?.firstOrNull { it.focused }
         val isSingleLine = focusedNode != null && focusedNode.editable && !focusedNode.isMultiLine
         val preSanitizedAction = if (action is Action.Text && isSingleLine) {
             if (TextSecurity.containsSecretAcrossLineBreaks(action.text)) {
@@ -1824,22 +2387,43 @@ class AirCueSession(
         var execGeometry: ScreenGeometry = geometry
         var execAction: Action = safeAction
         var confirmBinding: ConfirmTargetBinding? = null
-        if (review.verdict == ReviewVerdict.CONFIRM) {
+        var confirmedHomophone = false
+        val needHomophoneConfirm = review.verdict == ReviewVerdict.ALLOW && homophoneConfirmTarget != null
+        if (review.verdict == ReviewVerdict.CONFIRM || needHomophoneConfirm) {
             if (alreadyApprovedInBatch) {
                 return DispatchStepResult(false, terminalMessage = "微批中检测到需确认操作，已中止批执行", skipKvCommit = true)
             }
+            val effectiveReview = if (needHomophoneConfirm) {
+                ReviewResult(
+                    verdict = ReviewVerdict.CONFIRM,
+                    risk = com.aircue.android.safety.RiskLevel.MEDIUM,
+                    reason = "即将向与「${homophoneConfirmTarget!!.querySpan}」同音的「${homophoneConfirmTarget.label}」执行${describeAction(safeAction, coordMode, geometry)}，请确认对象是否正确。",
+                    ruleName = "homophone_followup_confirm",
+                )
+            } else {
+                review
+            }
             val binding = buildConfirmTargetBinding(safeAction, snapshot, targetNode, reviewCtx)
             confirmBinding = binding
-            val approved = awaitUserConfirmation(safeAction, review, reviewCtx, runEpoch)
+            val approved = awaitUserConfirmation(
+                action = safeAction,
+                review = effectiveReview,
+                ctx = reviewCtx,
+                runEpoch = runEpoch,
+                coordMode = coordMode,
+                geometry = geometry,
+                titleOverride = if (needHomophoneConfirm) "确认对象：${homophoneConfirmTarget!!.label}" else null,
+            )
             if (!approved) {
                 telemetry.recordRiskBlock(
-                    ruleName = review.ruleName.ifEmpty { "user_denied" },
-                    riskLevel = review.risk.name,
+                    ruleName = effectiveReview.ruleName.ifEmpty { "user_denied" },
+                    riskLevel = effectiveReview.risk.name,
                     redactedApp = reviewCtx.packageName,
                     actionKind = safeAction::class.simpleName ?: "action"
                 )
                 return DispatchStepResult(false, terminalPhase = SessionPhase.IDLE, terminalMessage = "已取消敏感操作", skipKvCommit = true)
             }
+            if (needHomophoneConfirm) confirmedHomophone = true
             // P0-2 First post-confirm check: strong-pull freshSnap; NULL MUST fail closed (never reuse stale snapshot!).
             val freshSnap = captureProvider.snapshotWindow(ReadBudget())
             if (freshSnap == null) {
@@ -1977,9 +2561,9 @@ class AirCueSession(
             )
         }
 
-        updateLastAction(describeAction(execAction), outcome)
+        updateLastAction(describeAction(execAction, coordMode, execGeometry), outcome)
         val feedbackAnchor = telemetry.startAnchor()
-        val feedbackText = if (outcome.dispatched) describeAction(execAction) else (outcome.errorMessage ?: "操作未执行")
+        val feedbackText = if (outcome.dispatched) describeAction(execAction, coordMode, execGeometry) else (outcome.errorMessage ?: "操作未执行")
         pushSteeringPill { it.copy(bubbleReply = feedbackText, lastLatencyMs = outcome.latencyMs) }
         telemetry.record(LatencyStage.T10_FEEDBACK_RENDER, feedbackAnchor, runId = runId, step = step)
 
@@ -1995,6 +2579,7 @@ class AirCueSession(
             normalizedAction = execAction,
             terminalMessage = null,
             feedbackNote = outcome.errorMessage ?: outcome.readbackText?.take(80),
+            homophoneConfirmed = confirmedHomophone,
         )
     }
 
@@ -2013,7 +2598,10 @@ class AirCueSession(
         action: Action,
         review: ReviewResult,
         ctx: ReviewContext,
-        runEpoch: Long
+        runEpoch: Long,
+        coordMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
+        geometry: ScreenGeometry? = null,
+        titleOverride: String? = null,
     ): Boolean {
         val actionDetail = buildString {
             append("目标应用：").append(TextSecurity.redactSensitive(ctx.packageName))
@@ -2028,7 +2616,7 @@ class AirCueSession(
         }
         val card = SafetyConfirmCardUi(
             cardId = UUID.randomUUID().toString(),
-            title = "需要确认：${describeAction(action)}",
+            title = titleOverride ?: "需要确认：${describeAction(action, coordMode, geometry)}",
             detail = actionDetail,
             reason = review.reason,
             appName = ctx.packageName,
@@ -2036,9 +2624,9 @@ class AirCueSession(
             actionKind = action::class.simpleName ?: "action",
             isHardBlock = review.verdict == ReviewVerdict.BLOCK,
             coordinateHint = when (action) {
-                is Action.Click -> "(${action.x}, ${action.y})"
-                is Action.LongPress -> "(${action.x}, ${action.y})"
-                is Action.Drag -> "(${action.from.x}, ${action.from.y})→(${action.to.x}, ${action.to.y})"
+                is Action.Click -> formatActionPoint(action.x, action.y, coordMode, geometry)
+                is Action.LongPress -> formatActionPoint(action.x, action.y, coordMode, geometry)
+                is Action.Drag -> "${formatActionPoint(action.from.x, action.from.y, coordMode, geometry)}→${formatActionPoint(action.to.x, action.to.y, coordMode, geometry)}"
                 else -> null
             }
         )
@@ -2098,8 +2686,10 @@ class AirCueSession(
         )
         val hardBlock = snap.isScreenLocked || snap.isScreenOff || pkgPolicy == RiskPolicy.HARD_BLOCK
         if (hardBlock) {
+            interruptTtsOnHardBlock()
             voiceOnsetTimeline.purge()
             previousFrameJpeg = null
+            previousFrameSize = null
             pendingVoiceWindow = null
             if (!hardMutedByPrivacy) {
                 hardMutedByPrivacy = true
@@ -2143,6 +2733,7 @@ class AirCueSession(
 
     private fun detachForAbortLocked(): AbortHandles {
         sessionEpoch.incrementAndGet()
+        abortRevision.incrementAndGet()
         dualBrain.bumpEpoch()
         val job = activeRunJob
         activeRunJob = null
@@ -2160,15 +2751,24 @@ class AirCueSession(
         message: String,
         keepListening: Boolean,
         expectedEpoch: Long? = null,
+        expectedAbortRev: Long? = null,
         stopVoiceInAbort: Boolean = true
     ) {
+        val isStillCurrent = synchronized(runLock) {
+            (expectedEpoch == null || sessionEpoch.get() == expectedEpoch) &&
+                (expectedAbortRev == null || abortRevision.get() == expectedAbortRev)
+        }
+        if (!isStillCurrent) return
         actionExecutor.cancelActiveGestures()
+        ttsInterruptSeq.incrementAndGet()
         voicePort?.stopSpeaking()
         if (!keepListening && stopVoiceInAbort) {
             voicePort?.stopListening()
         }
         val shouldApplyUi = synchronized(runLock) {
-            if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) {
+            if ((expectedEpoch != null && sessionEpoch.get() != expectedEpoch) ||
+                (expectedAbortRev != null && abortRevision.get() != expectedAbortRev)
+            ) {
                 false
             } else {
                 _pendingConfirm.value = null
@@ -2335,6 +2935,10 @@ class AirCueSession(
     }
 
     override fun onSetMuted(muted: Boolean) {
+        if (muted) {
+            ttsInterruptSeq.incrementAndGet()
+            voicePort?.stopSpeaking()
+        }
         profilePort?.setOutputMutedPref(muted)
         voicePort?.setOutputMuted(muted)
         val msg = if (muted) "已静音（仅关闭语音播报）" else "已恢复语音播报"
@@ -2497,21 +3101,28 @@ class AirCueSession(
             return
         }
         _modelConfigState.update { it.copy(calibrationState = CalibrationTestState.RUNNING, calibrationMessage = "正在标注屏幕参考框…") }
-        val coordMode = if (_modelConfigState.value.coordinateMode == CoordinateMode.IMAGE_PIXELS.name) {
-            CoordinateMode.IMAGE_PIXELS
+        val coordMode = profilePort?.activeCoordinateMode()
+            ?: if (_modelConfigState.value.coordinateMode == CoordinateMode.IMAGE_PIXELS.name) {
+                CoordinateMode.IMAGE_PIXELS
+            } else {
+                CoordinateMode.NORMALIZED_1000
+            }
+        val (expectedScaledW, expectedScaledH) = CoordinateMapper.scaledDimensions(
+            sourceWidth = geom.sourceWidth,
+            sourceHeight = geom.sourceHeight,
+            maxEdge = profilePort?.maxImageEdge() ?: DEFAULT_MAX_IMAGE_EDGE,
+        )
+        val sizeCheckNote = if (coordMode == CoordinateMode.IMAGE_PIXELS) {
+            val matches = geom.captureWidth == expectedScaledW && geom.captureHeight == expectedScaledH
+            "坐标系：IMAGE_PIXELS，抓帧尺寸校验：实际 ${geom.captureWidth}×${geom.captureHeight} / 预期缩放 ${expectedScaledW}×${expectedScaledH}（${if (matches) "一致" else "存在偏差，请重新截帧复核"}）"
         } else {
-            CoordinateMode.NORMALIZED_1000
+            "坐标系：NORMALIZED_1000，物理屏 ${geom.screenWidth}×${geom.screenHeight}，抓帧 ${geom.captureWidth}×${geom.captureHeight}"
         }
         // Asymmetric test point (35%, 30%) genuinely exercises both X/Y scaling and coordinate modes.
         val normalizedAction: Action.Click = if (coordMode == CoordinateMode.IMAGE_PIXELS) {
-            val (scaledW, scaledH) = CoordinateMapper.scaledDimensions(
-                sourceWidth = geom.sourceWidth,
-                sourceHeight = geom.sourceHeight,
-                maxEdge = profilePort?.maxImageEdge() ?: DEFAULT_MAX_IMAGE_EDGE,
-            )
-            val calGeom = geom.copy(captureWidth = scaledW, captureHeight = scaledH)
-            val modelPxX = (scaledW * 350.0 / 1000.0).toInt().coerceIn(0, (scaledW - 1).coerceAtLeast(0))
-            val modelPxY = (scaledH * 300.0 / 1000.0).toInt().coerceIn(0, (scaledH - 1).coerceAtLeast(0))
+            val calGeom = geom.copy(captureWidth = expectedScaledW, captureHeight = expectedScaledH)
+            val modelPxX = (expectedScaledW * 350.0 / 1000.0).toInt().coerceIn(0, (expectedScaledW - 1).coerceAtLeast(0))
+            val modelPxY = (expectedScaledH * 300.0 / 1000.0).toInt().coerceIn(0, (expectedScaledH - 1).coerceAtLeast(0))
             CoordinateMapper.normalizeModelAction(
                 action = Action.Click(modelPxX, modelPxY),
                 mode = CoordinateMode.IMAGE_PIXELS,
@@ -2587,7 +3198,7 @@ class AirCueSession(
                 _modelConfigState.update {
                     it.copy(
                         calibrationState = CalibrationTestState.IDLE,
-                        calibrationMessage = "已在物理 (${pt.x}, ${pt.y}) 绘制红框与十字准星（4 秒后自动隐藏），请核对后点击「标注准确」或「偏移了，换坐标系」"
+                        calibrationMessage = "已在物理 (${pt.x}, ${pt.y}) 绘制红框与十字准星（4 秒后自动隐藏；$sizeCheckNote），请核对后点击「标注准确」或「偏移了，换坐标系」"
                     )
                 }
             }
@@ -2612,15 +3223,30 @@ class AirCueSession(
     }
 
     override fun onAddMemory(content: String) {
-        profilePort?.let { _modelConfigState.value = it.addMemory(content) }
+        profilePort?.let {
+            _modelConfigState.value = it.addMemory(content)
+            kvSentPrefsGen = -1L
+            kvSentAppsGen = -1L
+            sharedKv.reset()
+        }
     }
 
     override fun onDeleteMemory(id: String) {
-        profilePort?.let { _modelConfigState.value = it.deleteMemory(id) }
+        profilePort?.let {
+            _modelConfigState.value = it.deleteMemory(id)
+            kvSentPrefsGen = -1L
+            kvSentAppsGen = -1L
+            sharedKv.reset()
+        }
     }
 
     override fun onClearMemories() {
-        profilePort?.let { _modelConfigState.value = it.clearMemories() }
+        profilePort?.let {
+            _modelConfigState.value = it.clearMemories()
+            kvSentPrefsGen = -1L
+            kvSentAppsGen = -1L
+            sharedKv.reset()
+        }
     }
 
     override fun onCopyDiagnosticsLogs() {
@@ -2773,13 +3399,31 @@ class AirCueSession(
         job?.cancel()
     }
 
+    private fun interruptTtsOnHardBlock() {
+        ttsInterruptSeq.incrementAndGet()
+        voicePort?.stopSpeaking()
+    }
+
     private fun speakFeedbackAsync(text: String, expectedEpoch: Long) {
-        val callback = onSpeakFeedback ?: return
+        val guarded = onSpeakFeedbackGuarded
+        val callback = onSpeakFeedback
+        if (guarded == null && callback == null) return
+        if (_homeState.value.isMuted) return
         val safeText = TextSecurity.redactSensitive(text).trim()
         if (safeText.isEmpty()) return
+        val expectedTtsSeq = ttsInterruptSeq.get()
+        val isStillValid: () -> Boolean = {
+            sessionEpoch.get() == expectedEpoch &&
+                ttsInterruptSeq.get() == expectedTtsSeq &&
+                !_homeState.value.isMuted
+        }
         scope.launch {
-            if (sessionEpoch.get() != expectedEpoch) return@launch
-            callback.invoke(safeText)
+            if (!isStillValid()) return@launch
+            if (guarded != null) {
+                guarded.invoke(safeText, isStillValid)
+            } else {
+                callback?.invoke(safeText)
+            }
         }
     }
 
@@ -2825,6 +3469,9 @@ class AirCueSession(
     }
 
     private fun finishRun(phase: SessionPhase, message: String, expectedEpoch: Long? = null) {
+        if (phase == SessionPhase.BLOCKED) {
+            interruptTtsOnHardBlock()
+        }
         synchronized(runLock) {
             if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return
             val resolved = if (phase == SessionPhase.IDLE && _homeState.value.isListening) SessionPhase.LISTENING else phase
@@ -2863,7 +3510,9 @@ class AirCueSession(
         userRequestedHomeEscape: Boolean
     ): ReviewContext {
         val guard = systemGuard.state.value
-        val focused = snapshot?.nodes?.firstOrNull { it.focused }
+        val hasFocusedPassword = snapshot?.nodes?.any { it.isPassword && it.focused } == true
+        val focused = snapshot?.nodes?.firstOrNull { it.focused && it.isPassword }
+            ?: snapshot?.nodes?.firstOrNull { it.focused }
         return ReviewContext(
             packageName = snapshot?.packageName ?: guard.activePackage,
             activityName = snapshot?.activityName ?: guard.activeActivity,
@@ -2874,7 +3523,7 @@ class AirCueSession(
             targetIsClickable = targetNode?.clickable ?: false,
             targetLabel = targetNode?.let { it.text.ifBlank { it.contentDescription } }.orEmpty(),
             utterance = utterance,
-            isPasswordField = focused?.isPassword == true || targetNode?.isPassword == true,
+            isPasswordField = hasFocusedPassword || targetNode?.isPassword == true,
             isSecureWindow = snapshot?.isSecureWindow == true,
             isKeyguardLocked = guard.isScreenLocked || guard.isScreenOff,
             strictMode = profilePort?.isStrictMode() == true,
@@ -2888,47 +3537,79 @@ class AirCueSession(
         action: Action,
         snapshot: WindowSnapshot?,
         geometry: ScreenGeometry
-    ) =
+    ): com.aircue.android.safety.ScreenNode? =
         if (snapshot == null) null
         else when (action) {
             is Action.ClickElement -> snapshot.nodes.firstOrNull { it.id == action.id }
             is Action.Click -> {
                 val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry)
-                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+                pt?.let { p -> pickSmallestNodeAt(snapshot, p.x, p.y) }
             }
             is Action.LongPress -> {
                 val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry)
-                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+                pt?.let { p -> pickSmallestNodeAt(snapshot, p.x, p.y) }
             }
             is Action.Drag -> {
                 val pt = CoordinateMapper.toPhysicalPoint(action.from.x, action.from.y, geometry)
-                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+                pt?.let { p -> pickSmallestNodeAt(snapshot, p.x, p.y) }
             }
             is Action.Stroke -> {
                 val firstPt = action.points.firstOrNull()
                 val pt = firstPt?.let { CoordinateMapper.toPhysicalPoint(it.x, it.y, geometry) }
-                pt?.let { p -> snapshot.nodes.lastOrNull { it.bounds.contains(p.x, p.y) } }
+                pt?.let { p -> pickSmallestNodeAt(snapshot, p.x, p.y) }
             }
-            is Action.Text, is Action.Key -> snapshot.nodes.firstOrNull { it.focused }
+            is Action.Text, is Action.Key ->
+                snapshot.nodes.firstOrNull { it.focused && it.isPassword }
+                    ?: snapshot.nodes.firstOrNull { it.focused }
             else -> null
         }
 
-    private fun buildKvSignature(coordMode: CoordinateMode, guideMode: Boolean, withElements: Boolean): SharedVisionKVSession.KvSignature {
-        val base = profilePort?.activeModelSignature()
-        return base?.copy(guideMode = guideMode, withElements = withElements, coordinateMode = coordMode.name)
-            ?: SharedVisionKVSession.KvSignature(
-                endpoint = "",
-                model = "",
-                apiProtocol = "chat_completions",
-                guideMode = guideMode,
-                useToolCalls = true,
-                withElements = withElements,
-                coordinateMode = coordMode.name,
-                toolsJsonHash = IMMUTABLE_TOOLS_HASH
-            )
+    private fun pickSmallestNodeAt(
+        snapshot: WindowSnapshot,
+        x: Int,
+        y: Int,
+    ): com.aircue.android.safety.ScreenNode? {
+        val containing = snapshot.nodes.filter { !it.bounds.isEmpty && it.bounds.contains(x, y) }
+        if (containing.isEmpty()) return null
+        val interactive = containing.filter {
+            it.clickable || it.editable || it.hasClickableAncestor || it.isPassword
+        }
+        val pool = interactive.ifEmpty { containing }
+        return pool.minByOrNull { it.bounds.width.toLong() * it.bounds.height.toLong() }
     }
 
-    private fun buildProbeUserText(
+    private fun buildKvSignature(
+        coordMode: CoordinateMode,
+        guideMode: Boolean,
+        withElements: Boolean,
+        speakWhileExecuting: Boolean = _modelConfigState.value.speakWhileExecuting,
+    ): SharedVisionKVSession.KvSignature {
+        val base = profilePort?.activeModelSignature()
+        return base?.copy(
+            guideMode = guideMode,
+            withElements = withElements,
+            coordinateMode = coordMode.name,
+            speakWhileExecuting = speakWhileExecuting,
+        ) ?: SharedVisionKVSession.KvSignature(
+            endpoint = "",
+            model = "",
+            apiProtocol = "chat_completions",
+            guideMode = guideMode,
+            useToolCalls = true,
+            withElements = withElements,
+            coordinateMode = coordMode.name,
+            toolsJsonHash = IMMUTABLE_TOOLS_HASH,
+            speakWhileExecuting = speakWhileExecuting,
+        )
+    }
+
+    private data class ProbeBuildResult(
+        val text: String,
+        val includedUserPreferences: Boolean,
+        val includedInstalledApps: Boolean,
+    )
+
+    private fun buildProbeUserTextWithFlags(
         goal: String,
         step: Int,
         windowSnapshot: WindowSnapshot?,
@@ -2939,9 +3620,16 @@ class AirCueSession(
         isReflection: Boolean,
         lastStepFeedback: String? = null,
         cycleHint: String? = null,
+        deadPointHint: String? = null,
+        prevFrameSizeNote: String? = null,
+        ephemeralHomophoneHint: String? = null,
         isRestrictedSurface: Boolean = false,
         continuationContext: String? = null,
-    ): String {
+        allowUserPreferences: Boolean = true,
+        allowInstalledApps: Boolean = true,
+    ): ProbeBuildResult {
+        var includedPrefs = false
+        var includedApps = false
         val sb = StringBuilder()
         if (!continuationContext.isNullOrBlank()) {
             sb.appendLine(continuationContext)
@@ -2952,11 +3640,17 @@ class AirCueSession(
         if (!cycleHint.isNullOrBlank()) {
             sb.appendLine("【禁止重复动作】$cycleHint")
         }
+        if (!deadPointHint.isNullOrBlank()) {
+            sb.appendLine(deadPointHint)
+        }
         if (hasRedCross) {
             sb.appendLine("【落点标定】当前图片已用红十字空心环标出上一步未生效点击位置，若偏离目标请修正坐标或改用 click_element。")
         }
+        if (!prevFrameSizeNote.isNullOrBlank()) {
+            sb.appendLine(prevFrameSizeNote)
+        }
         if (!lastStepFeedback.isNullOrBlank()) {
-            sb.appendLine("【上一步回执】${PromptSanitizer.sanitizeInline(lastStepFeedback, 240)}")
+            sb.appendLine("【上一步回执】${PromptSanitizer.sanitizeInline(lastStepFeedback, 280)}")
         }
         if (!temporalHeader.isNullOrBlank()) {
             sb.appendLine(temporalHeader)
@@ -2967,36 +3661,44 @@ class AirCueSession(
         } else {
             sb.appendLine("当前坐标系：输入截图真实像素整数坐标（以下节点坐标已统一换算至当前输入图片尺寸）。")
         }
-        if (!isRestrictedSurface && isLongTermMemoryEnabled()) {
+        if (!isRestrictedSurface && allowUserPreferences && isLongTermMemoryEnabled()) {
             val mem = profilePort?.memoryPromptSummary().orEmpty()
             if (mem.isNotBlank()) {
                 sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("user_preferences", mem, 500))
+                includedPrefs = true
             }
         }
         val pkg = windowSnapshot?.packageName.orEmpty()
         val isLauncher = pkg.contains("home", ignoreCase = true) || pkg.contains("launcher", ignoreCase = true)
-        if (!isRestrictedSurface) {
+        if (!isRestrictedSurface && allowInstalledApps) {
             val apps = profilePort?.installedAppLabels().orEmpty().take(60)
             if (apps.isNotEmpty() && (isLauncher || goalMatchesAppSwitchIntent(goal, apps))) {
                 sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("installed_apps", "打开应用优先使用 activate(app)：" + apps.joinToString("、"), 500))
+                includedApps = true
             }
         }
         if (windowSnapshot != null) {
             val focusedEditable = windowSnapshot.nodes.firstOrNull { it.focused && it.editable && !it.isPassword }
             if (focusedEditable != null) {
-                val ft = PromptSanitizer.sanitizeInline(focusedEditable.text.ifBlank { focusedEditable.hintText }, 60)
-                val imeHint = if (focusedEditable.supportsImeEnter) "支持回车" else "提交请点按钮"
+                val ft = if (focusedEditable.isPassword) {
+                    ""
+                } else {
+                    PromptSanitizer.sanitizeInline(focusedEditable.text.ifBlank { focusedEditable.hintText }, 60)
+                }
+                val imeHint = if (focusedEditable.supportsImeEnter && !focusedEditable.isMultiLine) "支持回车" else "提交请点按钮"
                 sb.appendLine("【当前已聚焦输入框】[#${focusedEditable.id}] \"$ft\"（已聚焦，需输入请直接调用 text；$imeHint）")
             }
             val nodesSummary = windowSnapshot.nodes.asSequence()
                 .filter { n ->
                     if (!n.isEnabled && !n.editable && !n.focused) return@filter false
-                    val rawLabel = n.text.ifBlank { n.contentDescription }.ifBlank { n.hintText }
-                    rawLabel.isNotBlank() || n.editable || n.focused
+                    val rawLabel = if (n.isPassword) "" else n.text.ifBlank { n.contentDescription }.ifBlank { n.hintText }
+                    val isPureIconClickable = rawLabel.isBlank() && n.clickable && !n.isPassword && !n.bounds.isEmpty
+                    rawLabel.isNotBlank() || n.editable || n.focused || isPureIconClickable
                 }
                 .take(MAX_CONTEXT_NODES)
                 .mapNotNull { n ->
-                    val rawLabel = n.text.ifBlank { n.contentDescription }.ifBlank { n.hintText }
+                    val rawLabel = if (n.isPassword) "" else n.text.ifBlank { n.contentDescription }.ifBlank { n.hintText }
+                    val isPureIconClickable = rawLabel.isBlank() && n.clickable && !n.isPassword && !n.bounds.isEmpty
                     val label = PromptSanitizer.sanitizeInline(rawLabel, 48)
                     val mr = CoordinateMapper.physicalRectToModelRect(n.bounds, coordinateMode, geometry)
                         ?: return@mapNotNull null
@@ -3005,13 +3707,16 @@ class AirCueSession(
                     val shortCls = n.className.substringAfterLast('.').take(16)
                     val flags = buildString {
                         if (n.clickable) append(" clk")
+                        else if (n.hasClickableAncestor) append(" pclk")
                         if (n.editable) append(" edt")
                         if (n.scrollable) append(" scr")
                         if (n.focused) append(" foc")
+                        if (n.checked) append(" chk")
+                        if (n.selected) append(" sel")
                         if (n.isMultiLine) append(" ml")
                         if (n.supportsImeEnter) append(" enter")
                     }
-                    val includeSize = n.editable || n.scrollable ||
+                    val includeSize = n.editable || n.scrollable || isPureIconClickable ||
                         n.bounds.width > geometry.screenWidth / 3 ||
                         n.bounds.height > geometry.screenHeight / 3
                     if (includeSize) {
@@ -3023,7 +3728,14 @@ class AirCueSession(
                 .joinToString("\n")
             sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("screen_context", "${windowSnapshot.packageName} / ${windowSnapshot.title}\n$nodesSummary", MAX_SCREEN_CONTEXT_CHARS))
         }
-        return sb.toString().trim()
+        if (!ephemeralHomophoneHint.isNullOrBlank()) {
+            sb.append('\n').append(ephemeralHomophoneHint.trim())
+        }
+        return ProbeBuildResult(
+            text = sb.toString().trim(),
+            includedUserPreferences = includedPrefs,
+            includedInstalledApps = includedApps,
+        )
     }
 
     private fun alignClickToUniqueTarget(
@@ -3032,48 +3744,96 @@ class AirCueSession(
         snapshot: WindowSnapshot?,
         geometry: ScreenGeometry,
     ): Action {
-        if (action !is Action.Click || action.count != 1 || targetHint.isNullOrBlank() || snapshot == null) {
+        if (action !is Action.Click || action.count != 1 || snapshot == null) {
             return action
         }
-        val cleanHint = targetHint.trim().lowercase()
-        if (cleanHint.length < 1 || cleanHint.length > 24) return action
         val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry) ?: return action
+        val pxPerDp = approxPxPerDp(geometry)
+        val maxNodeH = (geometry.screenHeight / 4).coerceAtLeast(120)
+
+        // When model gave NO target label, gently magnet-snap to a unique small icon button within 14dp.
+        if (targetHint.isNullOrBlank()) {
+            val insideAnyInteractive = snapshot.nodes.any { n ->
+                if (n.isPassword || !n.isEnabled) return@any false
+                if (!n.clickable && !n.editable && !n.hasClickableAncestor) return@any false
+                val b = effectiveInteractiveBounds(n)
+                b.height in 1..maxNodeH && b.contains(pt.x, pt.y)
+            }
+            if (insideAnyInteractive) return action
+            val snapRadius = (14.0 * pxPerDp).roundToInt().coerceAtLeast(32)
+            val maxIconEdge = (72.0 * pxPerDp).roundToInt().coerceAtLeast(160)
+            val nearbyIcons = snapshot.nodes.filter { n ->
+                !n.isPassword && n.isEnabled && n.clickable &&
+                    n.bounds.width in 1..maxIconEdge &&
+                    n.bounds.height in 1..maxIconEdge &&
+                    kotlin.math.hypot((n.bounds.centerX - pt.x).toDouble(), (n.bounds.centerY - pt.y).toDouble()) <= snapRadius
+            }
+            if (nearbyIcons.size != 1) return action
+            val center = safeVisibleCenter(nearbyIcons[0].bounds, geometry) ?: return action
+            val snapped = CoordinateMapper.physicalToUnit(center, geometry) ?: return action
+            return action.copy(x = snapped.x, y = snapped.y)
+        }
+
+        val normHint = PhoneticMatcher.normalizeForLabelMatch(targetHint)
+        if (normHint.isEmpty() || targetHint.trim().length > 32) return action
         val radiusX = (geometry.screenWidth / 8).coerceAtLeast(80)
         val radiusY = (geometry.screenHeight / 8).coerceAtLeast(100)
-        val maxNodeW = (geometry.screenWidth * 3 / 4).coerceAtLeast(240)
-        val maxNodeH = (geometry.screenHeight / 4).coerceAtLeast(120)
-        // If visual click already sits inside any non-password clickable/editable control (not a giant container),
-        // keep exact point rather than snapping off an icon button onto a nearby text label.
-        val alreadyInside = snapshot.nodes.any { n ->
-            !n.isPassword && n.isEnabled && (n.clickable || n.editable) &&
-                n.bounds.width in 1..maxNodeW &&
-                n.bounds.height in 1..maxNodeH &&
-                n.bounds.contains(pt.x, pt.y)
+        val maxSmallIconEdge = (72.0 * pxPerDp).roundToInt().coerceAtLeast(160)
+
+        // Keep exact point ONLY if it sits inside a label-compatible interactive control OR a small button/icon;
+        // do NOT let a giant card container with an unrelated label swallow an off-target click!
+        val alreadyInsideCompatible = snapshot.nodes.any { n ->
+            if (n.isPassword || !n.isEnabled) return@any false
+            if (!n.clickable && !n.editable && !n.hasClickableAncestor) return@any false
+            val b = effectiveInteractiveBounds(n)
+            if (b.height !in 1..maxNodeH || !b.contains(pt.x, pt.y)) return@any false
+            val isSmallControl = b.width in 1..maxSmallIconEdge && b.height in 1..maxSmallIconEdge
+            nodeLabelCompatible(n, normHint) || (isSmallControl && extractNodeLabel(n).isBlank())
         }
-        if (alreadyInside) return action
-        val candidates = snapshot.nodes.filter { n ->
-            !n.isPassword && n.isEnabled && (n.clickable || n.editable) &&
-                n.bounds.width in 1..maxNodeW &&
-                n.bounds.height in 1..maxNodeH &&
-                kotlin.math.abs(n.bounds.centerX - pt.x) <= radiusX &&
-                kotlin.math.abs(n.bounds.centerY - pt.y) <= radiusY &&
-                nodeLabelMatches(n, cleanHint)
+        if (alreadyInsideCompatible) return action
+
+        // Support full-width list rows (no maxNodeW = 3/4 cap!) and child TextViews with hasClickableAncestor.
+        val rawCandidates = snapshot.nodes.filter { n ->
+            if (n.isPassword || !n.isEnabled) return@filter false
+            if (!n.clickable && !n.editable && !n.hasClickableAncestor) return@filter false
+            val b = effectiveInteractiveBounds(n)
+            if (b.isEmpty || b.height !in 1..maxNodeH) return@filter false
+            val refBounds = if (!n.bounds.isEmpty && kotlin.math.abs(n.bounds.centerY - pt.y) <= radiusY) n.bounds else b
+            kotlin.math.abs(refBounds.centerX - pt.x) <= radiusX &&
+                kotlin.math.abs(refBounds.centerY - pt.y) <= radiusY &&
+                nodeLabelCompatible(n, normHint)
+        }
+        // Collapse child TextViews sharing the same clickableAncestorBounds as a matched clickable parent.
+        val clickableBoundsSet = rawCandidates.filter { it.clickable || it.editable }.map { it.bounds }.toSet()
+        val candidates = rawCandidates.filter { n ->
+            n.clickable || n.editable || n.clickableAncestorBounds == null || n.clickableAncestorBounds !in clickableBoundsSet
         }
         if (candidates.size != 1) return action
-        val snapped = CoordinateMapper.physicalToUnit(
-            com.aircue.android.safety.PhysicalPoint(candidates[0].bounds.centerX, candidates[0].bounds.centerY),
-            geometry,
-        ) ?: return action
+        val target = candidates[0]
+        val snapBounds = if (!target.clickable && !target.editable && target.hasClickableAncestor) {
+            target.clickableAncestorBounds?.takeIf { !it.isEmpty && it.height <= maxNodeH } ?: target.bounds
+        } else {
+            target.bounds
+        }
+        val center = safeVisibleCenter(snapBounds, geometry) ?: return action
+        val snapped = CoordinateMapper.physicalToUnit(center, geometry) ?: return action
         return action.copy(x = snapped.x, y = snapped.y)
     }
 
-    private fun nodeLabelMatches(n: com.aircue.android.safety.ScreenNode, lowerHint: String): Boolean {
-        val t = n.text.trim().lowercase()
-        val d = n.contentDescription.trim().lowercase()
-        val h = n.hintText.trim().lowercase()
-        return (t.isNotEmpty() && t == lowerHint) ||
-            (d.isNotEmpty() && d == lowerHint) ||
-            (h.isNotEmpty() && h == lowerHint)
+    private fun nodeLabelCompatible(n: com.aircue.android.safety.ScreenNode, normHint: String): Boolean {
+        if (normHint.isEmpty()) return false
+        for (raw in listOf(n.text, n.contentDescription, n.hintText)) {
+            if (raw.isBlank()) continue
+            val normLabel = PhoneticMatcher.normalizeForLabelMatch(raw)
+            if (normLabel.isEmpty()) continue
+            if (normLabel == normHint) return true
+            if (normLabel.length >= 2 && normHint.length >= 2 &&
+                (normLabel.contains(normHint) || normHint.contains(normLabel))
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun computeMeanAbsLumaDelta(a: ByteArray, b: ByteArray): Double {
@@ -3086,11 +3846,46 @@ class AirCueSession(
         return sum.toDouble() / (len.toDouble() * 255.0)
     }
 
-    private fun redCrossPointFor(action: Action, geometry: ScreenGeometry): RedCrossSpec? {
-        val (ux, uy) = when (action) {
-            is Action.Click -> action.x to action.y
-            is Action.LongPress -> action.x to action.y
-            else -> return null
+    private fun computeLocalRoiLumaDelta(
+        a: ByteArray,
+        b: ByteArray,
+        gridW: Int,
+        gridH: Int,
+        unitX: Int,
+        unitY: Int,
+        halfRadius: Int = 5,
+    ): Double {
+        val expected = gridW * gridH
+        if (a.size < expected || b.size < expected || gridW <= 0 || gridH <= 0) {
+            return computeMeanAbsLumaDelta(a, b)
+        }
+        val cx = ((unitX.coerceIn(0, 1000) * (gridW - 1)) / 1000)
+        val cy = ((unitY.coerceIn(0, 1000) * (gridH - 1)) / 1000)
+        val x0 = (cx - halfRadius).coerceIn(0, gridW - 1)
+        val x1 = (cx + halfRadius).coerceIn(0, gridW - 1)
+        val y0 = (cy - halfRadius).coerceIn(0, gridH - 1)
+        val y1 = (cy + halfRadius).coerceIn(0, gridH - 1)
+        var sum = 0L
+        var count = 0
+        for (y in y0..y1) {
+            val rowOff = y * gridW
+            for (x in x0..x1) {
+                val idx = rowOff + x
+                sum += kotlin.math.abs((a[idx].toInt() and 0xFF) - (b[idx].toInt() and 0xFF))
+                count++
+            }
+        }
+        return if (count == 0) 0.0 else sum.toDouble() / (count.toDouble() * 255.0)
+    }
+
+    private fun redCrossPointFor(
+        action: Action,
+        geometry: ScreenGeometry,
+        snapshot: WindowSnapshot? = null,
+    ): RedCrossSpec? {
+        val (ux, uy) = actionUnitPointFor(action, snapshot, geometry) ?: return null
+        if (action !is Action.Click && action !is Action.LongPress && action !is Action.ClickElement) {
+            return null
         }
         // BitmapPlatformFrame.cropAndAnnotateToJpeg expects RedCrossSpec in original source bitmap coordinates.
         val srcW = geometry.sourceWidth.coerceAtLeast(1)
@@ -3100,6 +3895,21 @@ class AirCueSession(
         return RedCrossSpec(xPx = px, yPx = py)
     }
 
+    private fun actionUnitPointFor(
+        action: Action,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+    ): Pair<Int, Int>? = when (action) {
+        is Action.Click -> action.x to action.y
+        is Action.LongPress -> action.x to action.y
+        is Action.ClickElement -> {
+            val node = snapshot?.nodes?.firstOrNull { it.id == action.id } ?: return null
+            val center = safeVisibleCenter(effectiveInteractiveBounds(node), geometry) ?: return null
+            CoordinateMapper.physicalToUnit(center, geometry)?.let { it.x to it.y }
+        }
+        else -> null
+    }
+
     private data class SettlePolicy(val initMs: Long, val quietMs: Long, val animCapMs: Long)
 
     private fun settlePolicyFor(action: Action, isScrollLike: Boolean): SettlePolicy = when {
@@ -3107,8 +3917,8 @@ class AirCueSession(
         action is Action.Text || action is Action.Key -> SettlePolicy(initMs = 25L, quietMs = 80L, animCapMs = 200L)
         isScrollLike -> SettlePolicy(initMs = 90L, quietMs = 100L, animCapMs = 360L)
         action is Action.Click || action is Action.ClickElement || action is Action.LongPress ->
-            SettlePolicy(initMs = 110L, quietMs = 110L, animCapMs = 420L)
-        action is Action.Activate -> SettlePolicy(initMs = 180L, quietMs = 120L, animCapMs = 650L)
+            SettlePolicy(initMs = 165L, quietMs = 110L, animCapMs = 420L)
+        action is Action.Activate -> SettlePolicy(initMs = 110L, quietMs = 120L, animCapMs = 650L)
         else -> SettlePolicy(initMs = 50L, quietMs = 100L, animCapMs = 360L)
     }
 
@@ -3118,13 +3928,417 @@ class AirCueSession(
     private fun isAmbientVoiceChatter(utterance: String): Boolean {
         val trimmed = utterance.trim()
         if (trimmed.isEmpty()) return false
+        if (CodePointUtil.codePointCount(trimmed) < 6) return false
+        if (containsAmbientCommandVerb(trimmed)) return false
         return AMBIENT_MARKERS.any { trimmed.contains(it) }
+    }
+
+    private fun containsAmbientCommandVerb(text: String): Boolean {
+        if (AMBIENT_COMMAND_VERBS.any { text.contains(it) }) return true
+        return AMBIENT_GUAN_COMMAND_REGEX.containsMatchIn(text)
     }
 
     private fun focusChanged(before: WindowSnapshot?, after: WindowSnapshot?): Boolean {
         val bf = before?.nodes?.firstOrNull { it.focused }
         val af = after?.nodes?.firstOrNull { it.focused }
         return bf?.bounds != af?.bounds || bf?.className != af?.className
+    }
+
+    private fun toggleStateDigest(snapshot: WindowSnapshot): Int {
+        var h = 17
+        for (n in snapshot.nodes) {
+            if (!n.checked && !n.selected) continue
+            h = 31 * h + n.className.hashCode()
+            h = 31 * h + n.viewId.hashCode()
+            h = 31 * h + (n.bounds.centerX / 16)
+            h = 31 * h + (n.bounds.centerY / 16)
+            h = 31 * h + if (n.checked) 1 else 0
+            h = 31 * h + if (n.selected) 2 else 0
+        }
+        return h
+    }
+
+    private fun toggleStateChanged(before: WindowSnapshot?, after: WindowSnapshot?): Boolean {
+        if (before == null || after == null) return false
+        if (before.packageName != after.packageName || before.windowId != after.windowId) return false
+        return toggleStateDigest(before) != toggleStateDigest(after)
+    }
+
+    private fun isAlreadyFocusedEditableTap(
+        action: Action,
+        targetNode: com.aircue.android.safety.ScreenNode?,
+        focusedEditableBefore: com.aircue.android.safety.ScreenNode?,
+        geometry: ScreenGeometry,
+    ): Boolean {
+        if (focusedEditableBefore == null) return false
+        return when (action) {
+            is Action.ClickElement -> targetNode?.id == focusedEditableBefore.id ||
+                (targetNode?.editable == true && targetNode.focused && !targetNode.isPassword)
+            is Action.Click -> {
+                if (action.count != 1) return false
+                val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry) ?: return false
+                focusedEditableBefore.bounds.contains(pt.x, pt.y)
+            }
+            else -> false
+        }
+    }
+
+    private fun effectiveInteractiveBounds(node: com.aircue.android.safety.ScreenNode): IntRect =
+        if (!node.clickable && !node.editable && node.hasClickableAncestor) {
+            node.clickableAncestorBounds?.takeIf { !it.isEmpty } ?: node.bounds
+        } else {
+            node.bounds
+        }
+
+    private fun safeVisibleCenter(bounds: IntRect, geometry: ScreenGeometry): com.aircue.android.safety.PhysicalPoint? {
+        if (bounds.isEmpty || !geometry.isValid()) return null
+        val left = bounds.left.coerceIn(geometry.contentRect.left, geometry.contentRect.right)
+        val right = bounds.right.coerceIn(geometry.contentRect.left, geometry.contentRect.right)
+        val top = bounds.top.coerceIn(geometry.contentRect.top, geometry.contentRect.bottom)
+        val bottom = bounds.bottom.coerceIn(geometry.contentRect.top, geometry.contentRect.bottom)
+        if (right <= left || bottom <= top) return null
+        return com.aircue.android.safety.PhysicalPoint((left + right) / 2, (top + bottom) / 2)
+    }
+
+    private fun approxPxPerDp(geometry: ScreenGeometry): Double =
+        (minOf(geometry.screenWidth, geometry.screenHeight).toDouble() / 390.0).coerceIn(1.5, 4.0)
+
+    private fun formatActionPoint(
+        ux: Int,
+        uy: Int,
+        coordMode: CoordinateMode,
+        geometry: ScreenGeometry?,
+    ): String {
+        if (coordMode == CoordinateMode.IMAGE_PIXELS && geometry != null && geometry.isValid()) {
+            val phys = CoordinateMapper.toPhysicalPoint(ux, uy, geometry)
+            if (phys != null) {
+                val cw = geometry.captureWidth
+                val ch = geometry.captureHeight
+                val relX = (phys.x - geometry.contentRect.left).coerceIn(0, geometry.contentRect.width)
+                val relY = (phys.y - geometry.contentRect.top).coerceIn(0, geometry.contentRect.height)
+                val mx = kotlin.math.round(relX.toDouble() * cw.toDouble() / geometry.contentRect.width.toDouble())
+                    .toInt().coerceIn(0, (cw - 1).coerceAtLeast(0))
+                val my = kotlin.math.round(relY.toDouble() * ch.toDouble() / geometry.contentRect.height.toDouble())
+                    .toInt().coerceIn(0, (ch - 1).coerceAtLeast(0))
+                return "($mx, $my)"
+            }
+        }
+        return "($ux, $uy)"
+    }
+
+    private fun formatDeadPointCoord(
+        dp: DeadPoint,
+        coordMode: CoordinateMode,
+        geometry: ScreenGeometry,
+    ): String = formatActionPoint(dp.unitX, dp.unitY, coordMode, geometry)
+
+    private fun formatHomophoneLocation(
+        match: PhoneticMatch,
+        coordMode: CoordinateMode,
+        geometry: ScreenGeometry,
+    ): String {
+        val coordPart = match.bounds
+            ?.takeUnless { it.isEmpty }
+            ?.let { CoordinateMapper.physicalRectToModelRect(it, coordMode, geometry) }
+            ?.let { "(${it.centerX}, ${it.centerY})" }
+            .orEmpty()
+        val idPart = if (match.nodeId != null && match.clickable) " [id=${match.nodeId}]" else ""
+        return (coordPart + idPart).trim()
+    }
+
+    private fun isSearchLikeFocusedInput(snapshot: WindowSnapshot): Boolean {
+        val focused = snapshot.nodes.firstOrNull { it.focused && it.editable && !it.isPassword } ?: return false
+        val meta = (focused.viewId + " " + focused.hintText + " " + focused.contentDescription + " " + focused.className).lowercase()
+        if (SEARCH_FIELD_KEYWORDS.any { meta.contains(it) }) return true
+        val titleLower = snapshot.title.lowercase()
+        return titleLower.contains("搜索") || titleLower.contains("search")
+    }
+
+    private fun queryTextMatchesHomophoneSpan(rawInput: String, match: PhoneticMatch): Boolean {
+        val normInput = PhoneticMatcher.normalizeForLabelMatch(rawInput)
+        val normSpan = PhoneticMatcher.normalizeForLabelMatch(match.querySpan)
+        if (normInput.isEmpty() || normSpan.isEmpty()) return false
+        if (normInput == normSpan) return true
+        val cmp = PhoneticMatcher.compare(normInput, match.label)
+        return cmp?.matchKind == PhoneticMatch.MatchKind.EXACT_HOMOPHONE
+    }
+
+    private fun findOneShotHomophoneSearchIntercept(
+        action: Action,
+        snapshot: WindowSnapshot,
+        matches: List<PhoneticMatch>,
+        alreadyIntercepted: Set<String>,
+    ): PhoneticMatch? {
+        val uniqueHomophones = matches.filter {
+            it.isUniqueHomophone && it.matchKind == PhoneticMatch.MatchKind.EXACT_HOMOPHONE
+        }
+        if (uniqueHomophones.isEmpty()) return null
+        val queryText = when (action) {
+            is Action.Search -> action.text
+            is Action.Text -> if (isSearchLikeFocusedInput(snapshot)) action.text else return null
+            else -> return null
+        }
+        return uniqueHomophones.firstOrNull { m ->
+            "${m.querySpan}|${m.label}" !in alreadyIntercepted &&
+                queryTextMatchesHomophoneSpan(queryText, m)
+        }
+    }
+
+    private fun findClickedNonLiteralHomophone(
+        action: Action,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+        matches: List<PhoneticMatch>,
+    ): PhoneticMatch? {
+        if (snapshot == null || matches.isEmpty()) return null
+        val nonLiteral = matches.filter { it.matchKind != PhoneticMatch.MatchKind.EXACT_LITERAL }
+        if (nonLiteral.isEmpty()) return null
+        return when (action) {
+            is Action.ClickElement -> nonLiteral.firstOrNull { it.nodeId == action.id }
+            is Action.Click -> {
+                val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry) ?: return null
+                nonLiteral.firstOrNull { it.bounds?.contains(pt.x, pt.y) == true }
+            }
+            else -> null
+        }
+    }
+
+    private fun findClickedLiteralMatch(
+        action: Action,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+        matches: List<PhoneticMatch>,
+    ): PhoneticMatch? {
+        if (snapshot == null || matches.isEmpty()) return null
+        val literal = matches.filter { it.matchKind == PhoneticMatch.MatchKind.EXACT_LITERAL }
+        if (literal.isEmpty()) return null
+        return when (action) {
+            is Action.ClickElement -> literal.firstOrNull { it.nodeId == action.id }
+            is Action.Click -> {
+                val pt = CoordinateMapper.toPhysicalPoint(action.x, action.y, geometry) ?: return null
+                literal.firstOrNull { it.bounds?.contains(pt.x, pt.y) == true }
+            }
+            else -> null
+        }
+    }
+
+    private fun isHighRiskHomophoneFollowUp(
+        action: Action,
+        snapshot: WindowSnapshot?,
+        geometry: ScreenGeometry,
+    ): Boolean {
+        val targetNode = resolveTargetNode(action, snapshot, geometry)
+        val label = targetNode?.let(::extractNodeLabel)?.lowercase().orEmpty()
+        if (action is Action.Key && action.keys.any { it.equals("RETURN", true) || it.equals("ENTER", true) }) {
+            val focused = snapshot?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }
+            if (focused != null && !isSearchLikeFocusedInput(snapshot) && focused.text.isNotBlank()) {
+                return true
+            }
+        }
+        if (label.isNotEmpty() && HOMOPHONE_HIGH_RISK_LABELS.any { label.contains(it) }) {
+            return true
+        }
+        return false
+    }
+
+    private fun isTitleUniqueExactHomophone(
+        goal: String,
+        snapshot: WindowSnapshot,
+        lumaSample: ByteArray,
+    ): Boolean {
+        val title = snapshot.title.trim()
+        if (title.isEmpty()) return false
+        val matches = visibleTextCache.surfacePhoneticMatches(goal, snapshot, lumaSample)
+        if (matches.any { it.matchKind == PhoneticMatch.MatchKind.EXACT_LITERAL }) return false
+        val unique = matches.filter {
+            it.isUniqueHomophone && it.matchKind == PhoneticMatch.MatchKind.EXACT_HOMOPHONE
+        }
+        val normTitle = PhoneticMatcher.normalizeForLabelMatch(title)
+        return unique.any { m ->
+            PhoneticMatcher.normalizeForLabelMatch(m.label) == normTitle ||
+                PhoneticMatcher.compare(m.querySpan, title)?.matchKind == PhoneticMatch.MatchKind.EXACT_HOMOPHONE
+        }
+    }
+
+    private fun appendFeedback(existing: String?, extra: String): String {
+        if (extra.isBlank()) return existing.orEmpty()
+        if (existing.isNullOrBlank()) return extra
+        return "$existing；$extra"
+    }
+
+    private fun formatDroppedBatchReceipt(
+        dropped: List<Action>,
+        reason: String?,
+        coordMode: CoordinateMode,
+        geometry: ScreenGeometry?,
+    ): String {
+        if (dropped.isEmpty()) return ""
+        val listStr = dropped.joinToString(" -> ") { describeAction(it, coordMode, geometry) }
+        val why = reason?.takeIf { it.isNotBlank() }?.let { "（原因：${TextSecurity.redactSensitive(it)}）" } ?: ""
+        return "[NOT_EXECUTED] 后续批动作未执行：$listStr$why"
+    }
+
+    private fun batchRejectReasonFor(actions: List<Action>, snapshot: WindowSnapshot): String {
+        val hasReturn = actions.drop(1).any {
+            it is Action.Key && it.keys.any { k -> k.equals("RETURN", true) || k.equals("ENTER", true) }
+        }
+        if (hasReturn) {
+            val focused = snapshot.nodes.firstOrNull { it.focused }
+            if (focused == null || !focused.editable) {
+                return "当前无已聚焦可编辑输入框，禁止无前置点击的 text -> RETURN 微批"
+            }
+            if (!focused.supportsImeEnter || focused.isMultiLine) {
+                return "当前输入框不支持回车提交或为多行框，请改点界面搜索/发送按钮"
+            }
+        }
+        return "微批形状或安全规则未通过，未排队后续动作"
+    }
+
+    private data class DeadPoint(
+        val packageName: String,
+        val windowId: Int,
+        var axDigest: Int,
+        val physX: Int,
+        val physY: Int,
+        val unitX: Int,
+        val unitY: Int,
+        val radiusPx: Int,
+        val targetLabel: String,
+        val isToggleOrProtected: Boolean,
+        var hits: Int = 1,
+    )
+
+    private class DeadPointGuard {
+        private val points = ArrayList<DeadPoint>()
+
+        fun reset() {
+            points.clear()
+        }
+
+        fun recordDeadPoint(
+            action: Action,
+            beforeSnap: WindowSnapshot,
+            currentSnap: WindowSnapshot,
+            geometry: ScreenGeometry,
+            targetLabel: String,
+        ) {
+            val unit = when (action) {
+                is Action.Click -> if (action.count == 1) action.x to action.y else return
+                is Action.ClickElement -> {
+                    val node = beforeSnap.nodes.firstOrNull { it.id == action.id } ?: return
+                    val b = if (!node.clickable && !node.editable && node.hasClickableAncestor) {
+                        node.clickableAncestorBounds?.takeIf { !it.isEmpty } ?: node.bounds
+                    } else node.bounds
+                    val cx = b.centerX.coerceIn(geometry.contentRect.left, (geometry.contentRect.right - 1).coerceAtLeast(geometry.contentRect.left))
+                    val cy = b.centerY.coerceIn(geometry.contentRect.top, (geometry.contentRect.bottom - 1).coerceAtLeast(geometry.contentRect.top))
+                    CoordinateMapper.physicalToUnit(com.aircue.android.safety.PhysicalPoint(cx, cy), geometry)
+                        ?.let { it.x to it.y } ?: return
+                }
+                else -> return
+            }
+            val phys = CoordinateMapper.toPhysicalPoint(unit.first, unit.second, geometry) ?: return
+            val pxPerDp = (minOf(geometry.screenWidth, geometry.screenHeight).toDouble() / 390.0).coerceIn(1.5, 4.0)
+            val radiusPx = (15.0 * pxPerDp).roundToInt().coerceAtLeast(24)
+            val digest = FastBurstCycleDetector.axDigest(currentSnap)
+            val lowerLabel = targetLabel.trim().lowercase()
+            val protected = lowerLabel.isNotEmpty() && PROTECTED_DEAD_POINT_TERMS.any { lowerLabel.contains(it) }
+            val existing = points.firstOrNull {
+                it.packageName == currentSnap.packageName &&
+                    it.windowId == currentSnap.windowId &&
+                    kotlin.math.hypot((it.physX - phys.x).toDouble(), (it.physY - phys.y).toDouble()) <= it.radiusPx
+            }
+            if (existing != null) {
+                existing.hits++
+                existing.axDigest = digest
+                return
+            }
+            points.add(
+                DeadPoint(
+                    packageName = currentSnap.packageName,
+                    windowId = currentSnap.windowId,
+                    axDigest = digest,
+                    physX = phys.x,
+                    physY = phys.y,
+                    unitX = unit.first,
+                    unitY = unit.second,
+                    radiusPx = radiusPx,
+                    targetLabel = targetLabel,
+                    isToggleOrProtected = protected,
+                )
+            )
+            if (points.size > MAX_DEAD_POINTS) {
+                val evictIdx = points.indexOfFirst { !it.isToggleOrProtected }
+                if (evictIdx >= 0) points.removeAt(evictIdx) else points.removeAt(0)
+            }
+        }
+
+        fun findMatch(
+            action: Action,
+            snapshot: WindowSnapshot,
+            geometry: ScreenGeometry,
+        ): DeadPoint? {
+            val unit = when (action) {
+                is Action.Click -> if (action.count == 1) action.x to action.y else return null
+                is Action.ClickElement -> {
+                    val node = snapshot.nodes.firstOrNull { it.id == action.id } ?: return null
+                    val b = if (!node.clickable && !node.editable && node.hasClickableAncestor) {
+                        node.clickableAncestorBounds?.takeIf { !it.isEmpty } ?: node.bounds
+                    } else node.bounds
+                    val cx = b.centerX.coerceIn(geometry.contentRect.left, (geometry.contentRect.right - 1).coerceAtLeast(geometry.contentRect.left))
+                    val cy = b.centerY.coerceIn(geometry.contentRect.top, (geometry.contentRect.bottom - 1).coerceAtLeast(geometry.contentRect.top))
+                    CoordinateMapper.physicalToUnit(com.aircue.android.safety.PhysicalPoint(cx, cy), geometry)
+                        ?.let { it.x to it.y } ?: return null
+                }
+                else -> return null
+            }
+            val phys = CoordinateMapper.toPhysicalPoint(unit.first, unit.second, geometry) ?: return null
+            val currentDigest = FastBurstCycleDetector.axDigest(snapshot)
+            return points.firstOrNull { dp ->
+                dp.packageName == snapshot.packageName &&
+                    dp.windowId == snapshot.windowId &&
+                    dp.axDigest == currentDigest &&
+                    kotlin.math.hypot((dp.physX - phys.x).toDouble(), (dp.physY - phys.y).toDouble()) <= dp.radiusPx
+            }
+        }
+
+        fun recordBlockedHit(dp: DeadPoint) {
+            dp.hits++
+        }
+
+        fun formatHint(
+            snapshot: WindowSnapshot,
+            coordMode: CoordinateMode,
+            geometry: ScreenGeometry,
+        ): String? {
+            val currentDigest = FastBurstCycleDetector.axDigest(snapshot)
+            val active = points.filter { dp ->
+                dp.packageName == snapshot.packageName &&
+                    dp.windowId == snapshot.windowId &&
+                    dp.axDigest == currentDigest
+            }
+            if (active.isEmpty()) return null
+            val coords = active.joinToString("、") { dp ->
+                val p = if (coordMode == CoordinateMode.IMAGE_PIXELS && geometry.isValid()) {
+                    val phys = CoordinateMapper.toPhysicalPoint(dp.unitX, dp.unitY, geometry)
+                    if (phys != null) {
+                        val relX = (phys.x - geometry.contentRect.left).coerceIn(0, geometry.contentRect.width)
+                        val relY = (phys.y - geometry.contentRect.top).coerceIn(0, geometry.contentRect.height)
+                        val mx = kotlin.math.round(relX.toDouble() * geometry.captureWidth.toDouble() / geometry.contentRect.width.toDouble())
+                            .toInt().coerceIn(0, (geometry.captureWidth - 1).coerceAtLeast(0))
+                        val my = kotlin.math.round(relY.toDouble() * geometry.captureHeight.toDouble() / geometry.contentRect.height.toDouble())
+                            .toInt().coerceIn(0, (geometry.captureHeight - 1).coerceAtLeast(0))
+                        "($mx, $my)"
+                    } else "(${dp.unitX}, ${dp.unitY})"
+                } else "(${dp.unitX}, ${dp.unitY})"
+                if (dp.targetLabel.isNotBlank()) "$p「${dp.targetLabel.take(12)}」" else p
+            }
+            return "【无效落点禁区】以下位置刚才点击无反应，禁止重复点击（半径约 15dp），请改用其他控件或入口：$coords"
+        }
+
+        private companion object {
+            const val MAX_DEAD_POINTS = 6
+            val PROTECTED_DEAD_POINT_TERMS = listOf("发送", "send", "提交", "submit", "支付", "付款", "pay", "删除", "delete", "播放", "暂停")
+        }
     }
 
     private fun parseOverlayShape(raw: String): OverlayShape = when (raw.lowercase()) {
@@ -3138,9 +4352,13 @@ class AirCueSession(
         else -> OverlayShape.BOX
     }
 
-    private fun describeAction(action: Action): String = when (action) {
-        is Action.Click -> "点击 (${action.x}, ${action.y})"
-        is Action.LongPress -> "长按 (${action.x}, ${action.y})"
+    private fun describeAction(
+        action: Action,
+        coordMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
+        geometry: ScreenGeometry? = null,
+    ): String = when (action) {
+        is Action.Click -> "点击 ${formatActionPoint(action.x, action.y, coordMode, geometry)}"
+        is Action.LongPress -> "长按 ${formatActionPoint(action.x, action.y, coordMode, geometry)}"
         is Action.ClickElement -> "点击控件 #${action.id}"
         is Action.Scroll -> if (action.dy < 0) "向下滚动" else "向上滚动"
         is Action.Text -> "输入文字（${CodePointUtil.codePointCount(action.text)} 字）"
@@ -3149,7 +4367,7 @@ class AirCueSession(
         is Action.GlobalAction -> "全局动作 ${action.action.name}"
         is Action.Activate -> "打开 ${action.app}"
         is Action.Close -> "关闭 ${action.closeTarget}"
-        is Action.Drag -> "拖动"
+        is Action.Drag -> "拖动 ${formatActionPoint(action.from.x, action.from.y, coordMode, geometry)}→${formatActionPoint(action.to.x, action.to.y, coordMode, geometry)}"
         is Action.Stroke -> "滑动轨迹"
         is Action.Wait -> "等待 ${action.ms}ms"
         else -> action::class.simpleName ?: "操作"
@@ -3158,6 +4376,30 @@ class AirCueSession(
     private fun isExplicitHomeEscape(utterance: String): Boolean {
         val norm = TextSecurity.normalizeForSecurity(utterance).trim()
         return norm in setOf("返回桌面", "回到桌面", "回桌面", "home", "go home", "回到主页")
+    }
+
+    private fun isExplicitGlobalNavigation(utterance: String): Boolean {
+        var stripped = TextSecurity.normalizeForSecurity(utterance)
+            .trim()
+            .trimEnd { it.isWhitespace() || it in "。！？!?.，,；;" }
+        for (prefix in listOf("请帮我", "帮我", "请你", "麻烦你", "麻烦", "请")) {
+            if (stripped.startsWith(prefix)) {
+                stripped = stripped.substring(prefix.length).trim()
+                break
+            }
+        }
+        var changed = true
+        while (changed && stripped.isNotEmpty()) {
+            changed = false
+            for (p in listOf("一下", "吧", "啊", "呢", "呀")) {
+                if (stripped.endsWith(p) && stripped.length > p.length) {
+                    stripped = stripped.dropLast(p.length).trimEnd { it.isWhitespace() || it in "。！？!?.，,；;" }
+                    changed = true
+                    break
+                }
+            }
+        }
+        return stripped in EXPLICIT_GLOBAL_NAV_PHRASES
     }
 
     private fun mapMetricsToUi(snap: MetricsSnapshot): DiagnosticsUiState = DiagnosticsUiState(
@@ -3194,9 +4436,10 @@ class AirCueSession(
         private const val PREV_FRAME_MAX_EDGE = 768
         private const val PREV_FRAME_JPEG_QUALITY = 60
         private const val REFLECTION_MIN_MAX_EDGE = 1568
-        private const val MAX_CONTEXT_NODES = 60
-        private const val MAX_SCREEN_CONTEXT_CHARS = 1800
+        private const val MAX_CONTEXT_NODES = 90
+        private const val MAX_SCREEN_CONTEXT_CHARS = 3200
         private const val PROGRESS_LUMA_DELTA_THRESHOLD = 0.012
+        private const val LOCAL_ROI_LUMA_DELTA_THRESHOLD = 0.008
         private const val SCROLL_PROGRESS_LUMA_DELTA_THRESHOLD = 0.025
         private const val MAX_CONSECUTIVE_CYCLES = 2
         private const val MAX_CONTINUATION_QUEUE = 3
@@ -3205,8 +4448,11 @@ class AirCueSession(
         private const val CALIBRATION_MARKER_COLOR = "#FF3B30"
         private const val CONFIRM_TARGET_CHANGED_MSG = "目标页面或按钮在确认期间发生变化，已取消操作"
 
-        private val NORMAL_READ_BUDGET = ReadBudget(deadlineMs = 50L, maxNodes = 600, maxDepth = 60)
+        private val NORMAL_READ_BUDGET = ReadBudget(deadlineMs = 95L, maxNodes = 1200, maxDepth = 60)
         private val SCROLL_READ_BUDGET = ReadBudget(deadlineMs = 25L, maxNodes = 220, maxDepth = 40)
+
+        private val SEARCH_FIELD_KEYWORDS = listOf("search", "query", "搜索", "查找", "找人", "et_search")
+        private val HOMOPHONE_HIGH_RISK_LABELS = listOf("发送", "send", "呼叫", "拨打", "通话", "转账", "红包", "付款", "支付")
 
         private val TEMPORAL_REF_REGEX = Regex(
             """刚才|刚刚|上一个|上一条|那个|闪过|之前|\b(just now|previous|earlier|last one)\b""",
@@ -3216,6 +4462,24 @@ class AirCueSession(
         private val AMBIENT_MARKERS = listOf(
             "大家", "各位", "观众", "小伙伴", "看过了", "欢迎来到", "本期视频",
             "点赞关注", "一键三连", "我跟你说", "跟你讲", "作词", "作曲", "编曲", "歌词",
+        )
+
+        private val AMBIENT_COMMAND_VERBS = listOf(
+            "搜", "找", "返回", "打开", "点击", "滑", "停",
+            "后退", "退回", "上一页", "下一页", "点开", "点一下", "播放", "暂停", "切换",
+            "关闭", "关掉", "关了", "关上", "关一下",
+        )
+
+        private val AMBIENT_GUAN_COMMAND_REGEX = Regex("""关(?!(?:注|于|系|键|卡|怀|联|税|节))""")
+
+        private val EXPLICIT_GLOBAL_NAV_PHRASES = setOf(
+            "返回", "后退", "退回", "back", "go back", "goback",
+            "返回上一个页面", "返回上一页", "返回上个页面",
+            "回到上一页", "回到上一个页面",
+            "退回上一页", "退回上一个页面",
+            "返回上一级", "上一级",
+            "桌面", "回桌面", "返回桌面", "主屏幕", "回到主屏幕", "回到桌面", "回到主页", "home", "go home", "gohome",
+            "最近任务", "多任务", "任务列表", "后台任务", "recents", "recent apps", "recentapps",
         )
 
         private val TRAILING_BADGE_REGEX = Regex(

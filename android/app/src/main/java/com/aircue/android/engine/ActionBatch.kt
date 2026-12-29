@@ -39,35 +39,82 @@ class ActionBatch private constructor(
     private var lastFeedbackFocusMoved: Boolean = false
     private var tabOriginFocusedBounds: IntRect? = initialTabOrigin
     private var pendingPostTabCheck: Boolean = initialTabOrigin != null
+    private val droppedLog = ArrayList<Action>()
+    var lastAbortReason: String? = null
+        private set
 
     val isEmpty: Boolean get() = remaining.isEmpty()
 
-    fun invalidate() {
+    /** Cumulative audit trail of queued actions that were dropped/aborted without executing. */
+    val droppedRemaining: List<Action> get() = droppedLog.toList()
+
+    /** Clears pending actions, records them into [droppedRemaining], and returns the newly dropped list. */
+    fun abortBatch(reason: String? = null): List<Action> {
+        if (reason != null && lastAbortReason == null) {
+            lastAbortReason = reason
+        }
+        val dropped = if (remaining.isEmpty()) {
+            emptyList()
+        } else {
+            remaining.toList().also { droppedLog.addAll(it) }
+        }
         remaining.clear()
         awaitingFeedback = false
         tabOriginFocusedBounds = null
         pendingPostTabCheck = false
+        return dropped
     }
 
-    /** Records feedback from the action that just executed. */
-    fun recordFeedback(action: Action, changed: Boolean, focusMoved: Boolean) {
+    /** Drains all unexecuted remaining actions, preserving them in [droppedRemaining]. */
+    fun drainRemaining(): List<Action> = abortBatch()
+
+    fun invalidate() {
+        abortBatch()
+    }
+
+    private fun abortWithCandidate(candidate: Action, reason: String): Action? {
+        if (lastAbortReason == null) {
+            lastAbortReason = reason
+        }
+        droppedLog.add(candidate)
+        if (remaining.isNotEmpty()) {
+            droppedLog.addAll(remaining)
+            remaining.clear()
+        }
+        awaitingFeedback = false
+        tabOriginFocusedBounds = null
+        pendingPostTabCheck = false
+        return null
+    }
+
+    /**
+     * Records feedback from the action that just executed.
+     * Returns any queued actions dropped because the batch had to abort.
+     */
+    fun recordFeedback(
+        action: Action,
+        changed: Boolean,
+        focusMoved: Boolean,
+        focusReady: Boolean = false
+    ): List<Action> {
         awaitingFeedback = false
         lastDispatchedKind = action::class.simpleName
         lastFeedbackChanged = changed
-        lastFeedbackFocusMoved = focusMoved
-        if (!changed && !focusMoved) {
+        lastFeedbackFocusMoved = focusMoved || focusReady
+        if (!changed && !focusMoved && !focusReady) {
             if ((action is Action.Click || action is Action.ClickElement) && remaining.firstOrNull() !is Action.Wait) {
-                invalidate()
+                return abortBatch("前置点击未产生变化，已中止后续微批动作")
             } else if (action is Action.Text || action is Action.Key) {
-                invalidate()
+                return abortBatch("前置输入/按键未生效或无变化，已中止后续微批动作")
             }
         }
+        return emptyList()
     }
 
     /**
      * Pops the next action ONLY if all 5 circuit breakers AND fresh [safetyReview] return `ALLOW`.
-     * Returns `null` and invalidates remaining steps on any mismatch, password field, focus failure,
-     * `CONFIRM`, or `BLOCK`.
+     * Returns `null` and records dropped actions in [droppedRemaining] on any mismatch, password field,
+     * focus failure, unsupported IME `RETURN`, `CONFIRM`, or `BLOCK`.
      */
     fun next(
         freshSnapshot: WindowSnapshot,
@@ -79,7 +126,7 @@ class ActionBatch private constructor(
 
         // Circuit Breaker 1: epoch / voice barge-in invalidation
         if (currentEpoch != startEpoch) {
-            invalidate()
+            abortBatch("会话已中断，批动作作废")
             return null
         }
 
@@ -88,16 +135,18 @@ class ActionBatch private constructor(
             freshSnapshot.windowId != windowId ||
             freshSnapshot.title != windowTitle
         ) {
-            invalidate()
+            abortBatch("前台窗口或标题已切换，批动作作废")
             return null
         }
 
-        // Circuit Breaker 3: secure window or password field
+        // Circuit Breaker 3: secure window or password field (guard multi-focused snapshots too)
         val focusedNode = freshSnapshot.nodes.firstOrNull { it.focused }
-        if (freshSnapshot.isSecureWindow || focusedNode?.isPassword == true ||
+        if (freshSnapshot.isSecureWindow ||
+            focusedNode?.isPassword == true ||
+            freshSnapshot.nodes.any { it.isPassword && it.focused } ||
             baseReviewContext.isPasswordField || baseReviewContext.isSecureWindow || baseReviewContext.isKeyguardLocked
         ) {
-            invalidate()
+            abortBatch("检测到密码或安全窗口，已中止批动作")
             return null
         }
 
@@ -110,8 +159,7 @@ class ActionBatch private constructor(
             if (!lastFeedbackFocusMoved || focusedNode == null || !focusedNode.editable ||
                 origin == null || currentBounds == null || sameBounds(origin, currentBounds)
             ) {
-                invalidate()
-                return null
+                return abortWithCandidate(candidate, "TAB 后焦点未移动到新输入框，已中止后续动作")
             }
             pendingPostTabCheck = false
         } else if (candidate is Action.Text) {
@@ -123,16 +171,21 @@ class ActionBatch private constructor(
                 else -> lastFeedbackFocusMoved
             }
             if (!editableFocused || !focusConfirmed) {
-                invalidate()
-                return null
+                return abortWithCandidate(candidate, "目标输入框未确认聚焦，已中止输入动作")
+            }
+        }
+
+        // Trailing RETURN guard: only allow IME Enter on single-line inputs that declare supportsImeEnter.
+        if (candidate is Action.Key && normalizedChord(candidate) == "RETURN") {
+            if (focusedNode?.supportsImeEnter != true || focusedNode.isMultiLine) {
+                return abortWithCandidate(candidate, "当前输入框不支持回车提交或为多行框，请改点界面搜索/发送按钮")
             }
         }
 
         // Pre-TAB guard: only leave an editable field with known bounds
         if (candidate is Action.Key && normalizedChord(candidate) == "TAB") {
             if (focusedNode == null || !focusedNode.editable || focusedNode.bounds.isEmpty) {
-                invalidate()
-                return null
+                return abortWithCandidate(candidate, "当前无有效可编辑焦点，已中止 TAB")
             }
             tabOriginFocusedBounds = focusedNode.bounds
             pendingPostTabCheck = true
@@ -142,8 +195,7 @@ class ActionBatch private constructor(
         if (candidate is Action.ClickElement) {
             val original = initialNodes.firstOrNull { it.id == candidate.id }
             if (original == null || !original.isEnabled || !original.clickable) {
-                invalidate()
-                return null
+                return abortWithCandidate(candidate, "目标控件状态已变更，无法重绑定")
             }
             val exactMatches = freshSnapshot.nodes.filter {
                 it.className == original.className &&
@@ -156,8 +208,7 @@ class ActionBatch private constructor(
                     sameBounds(it.bounds, original.bounds, tolerance = REBIND_BOUNDS_TOLERANCE_PX)
             }
             if (exactMatches.size != 1) {
-                invalidate()
-                return null
+                return abortWithCandidate(candidate, "目标控件在最新画面不唯一，无法重绑定")
             }
             candidate = Action.ClickElement(exactMatches[0].id)
         }
@@ -183,8 +234,7 @@ class ActionBatch private constructor(
         )
         val review = safetyReview(candidate, stepContext)
         if (review.verdict != ReviewVerdict.ALLOW) {
-            invalidate()
-            return null
+            return abortWithCandidate(candidate, review.reason.ifBlank { "安全审查拦截" })
         }
 
         awaitingFeedback = FastBurstCycleDetector.hasSideEffect(candidate)
@@ -218,8 +268,16 @@ class ActionBatch private constructor(
             val first = actions[0]
             val tail = actions.subList(1, actions.size)
             if (!isAllowedShape(first, tail)) return null
+            val focused = snapshot.nodes.firstOrNull { it.focused }
+            val hasTrailingReturn = tail.any { it is Action.Key && normalizedChord(it) == "RETURN" }
+            // Disallow `text -> RETURN` (no preceding click) on surfaces with zero editable focus
+            // (custom-drawn/WebView) or where the focused field does not support single-line IME Enter.
+            if (hasTrailingReturn && first !is Action.Click && first !is Action.ClickElement) {
+                if (focused == null || !focused.editable || !focused.supportsImeEnter || focused.isMultiLine) {
+                    return null
+                }
+            }
             val tabOrigin = if (first is Action.Key && normalizedChord(first) == "TAB") {
-                val focused = snapshot.nodes.firstOrNull { it.focused }
                 if (focused == null || !focused.editable || focused.bounds.isEmpty) return null
                 focused.bounds
             } else {

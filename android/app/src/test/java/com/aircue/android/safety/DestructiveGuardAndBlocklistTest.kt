@@ -338,5 +338,55 @@ class DestructiveGuardAndBlocklistTest {
             ReviewVerdict.CONFIRM,
             DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = "允许")).verdict,
         )
+        // Leaving Settings / Security Center to open an everyday app needs no extra "允许" popup
+        // (hard-blocked apps stay BLOCK and strictMode still confirms).
+        assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.Activate("高德地图"), secCtx).verdict)
+        assertEquals(
+            ReviewVerdict.ALLOW,
+            DestructiveGuard.review(Action.Activate("微信"), normalCtx(pkg = "com.android.settings")).verdict,
+        )
+        assertEquals(ReviewVerdict.BLOCK, DestructiveGuard.review(Action.Activate("支付宝"), secCtx).verdict)
+        assertEquals(
+            ReviewVerdict.CONFIRM,
+            DestructiveGuard.review(Action.Activate("高德地图"), secCtx.copy(strictMode = true)).verdict,
+        )
+        // High-risk system/installer/permission/security-center targets from Settings MUST require CONFIRM.
+        for (risky in listOf(
+            "com.android.settings",
+            "com.android.packageinstaller",
+            "com.google.android.permissioncontroller",
+            "com.vivo.permissionmanager",
+            "com.miui.securitycenter",
+            "com.coloros.safecenter",
+            "com.huawei.systemmanager",
+            "安装器",
+            "安全中心",
+            "权限管理",
+            "手机管家",
+        )) {
+            assertTrue("Expected high-risk system app target: $risky", DestructiveGuard.isHighRiskSystemAppTarget(risky))
+            assertEquals(
+                "Expected CONFIRM for Activate($risky) from Settings",
+                ReviewVerdict.CONFIRM,
+                DestructiveGuard.review(Action.Activate(risky), secCtx).verdict,
+            )
+        }
+        assertFalse(DestructiveGuard.isHighRiskSystemAppTarget("高德地图"))
+        assertFalse(DestructiveGuard.isHighRiskSystemAppTarget("com.tencent.mm"))
+
+        // Close("window") behaves like BACK: allowed in normal mode, confirmed in strictMode, blocked in guideMode.
+        assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.Close("window"), secCtx).verdict)
+        assertEquals(
+            ReviewVerdict.CONFIRM,
+            DestructiveGuard.review(Action.Close("window"), secCtx.copy(strictMode = true)).verdict,
+        )
+        assertEquals(
+            ReviewVerdict.BLOCK,
+            DestructiveGuard.review(Action.Close("window"), secCtx.copy(guideMode = true)).verdict,
+        )
+        assertEquals(
+            ReviewVerdict.CONFIRM,
+            DestructiveGuard.review(Action.Close("tab"), secCtx).verdict,
+        )
     }
 }

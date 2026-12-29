@@ -6,8 +6,8 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.ceil
 
 /**
  * Thread-safe echo gate suppressing microphone intake while TTS is speaking plus a configurable
@@ -19,12 +19,25 @@ class EchoGate(
     @Volatile var tailCooldownMs: Long = 240L,
 ) {
     private val lock = Any()
+    private val speakingDeadlineNanos = AtomicLong(0L)
     private var speaking = false
     private var cooldownUntilNanos = 0L
     private var hasCooldown = false
 
     val isSpeaking: Boolean
-        get() = synchronized(lock) { speaking }
+        get() {
+            val now = clock.nowNanos()
+            synchronized(lock) {
+                healExpiredDeadlineLocked(now)
+                return speaking
+            }
+        }
+
+    internal fun nowNanos(): Long = clock.nowNanos()
+
+    internal fun setSpeakingDeadlineNanos(deadlineNanos: Long) {
+        speakingDeadlineNanos.set(deadlineNanos.coerceAtLeast(0L))
+    }
 
     fun setSpeaking(active: Boolean) {
         val now = clock.nowNanos()
@@ -34,6 +47,7 @@ class EchoGate(
                 hasCooldown = false
                 cooldownUntilNanos = 0L
             } else {
+                speakingDeadlineNanos.set(0L)
                 if (speaking && enabled && tailCooldownMs > 0L) {
                     cooldownUntilNanos = now + tailCooldownMs * 1_000_000L
                     hasCooldown = true
@@ -50,6 +64,7 @@ class EchoGate(
         if (!enabled) return false
         val now = clock.nowNanos()
         synchronized(lock) {
+            healExpiredDeadlineLocked(now)
             if (speaking) return true
             if (hasCooldown) {
                 if (now < cooldownUntilNanos) return true
@@ -64,6 +79,17 @@ class EchoGate(
             speaking = false
             hasCooldown = false
             cooldownUntilNanos = 0L
+            speakingDeadlineNanos.set(0L)
+        }
+    }
+
+    private fun healExpiredDeadlineLocked(nowNanos: Long) {
+        val deadline = speakingDeadlineNanos.get()
+        if (speaking && deadline > 0L && nowNanos >= deadline) {
+            speaking = false
+            hasCooldown = false
+            cooldownUntilNanos = 0L
+            speakingDeadlineNanos.set(0L)
         }
     }
 }
@@ -77,7 +103,7 @@ class EchoGate(
  */
 class EchoLeakMonitor(
     private val rmsLeakThreshold: Double = 0.045,
-    private val consecutiveLeakFrames: Int = 6,
+    private val consecutiveLeakFrames: Int = 50,
 ) {
     private val lock = Any()
     private var streak = 0
@@ -118,136 +144,49 @@ interface TtsEngine {
     fun shutdown()
 }
 
-/**
- * Single Android `TextToSpeech` instance (fixing macOS `Voice.swift`'s duplicate speaker/speechOutput).
- */
-class AndroidTtsEngine(context: Context) : TtsEngine {
-    private val appContext = context.applicationContext
-    private val ready = AtomicBoolean(false)
-    private val initFailed = AtomicBoolean(false)
-    private val shutdownRequested = AtomicBoolean(false)
-    private val pendingLock = Any()
-    private val pendingQueue = ArrayDeque<PendingSpeak>()
-    @Volatile private var listener: TtsEngine.Listener? = null
-    private var tts: TextToSpeech? = null
+internal interface RawTtsHandle {
+    fun configure(listener: TtsEngine.Listener?): Boolean
+    fun speak(utteranceId: String, text: String, flushQueue: Boolean, volume: Float): Boolean
+    fun stop()
+    fun shutdown()
+}
 
-    private data class PendingSpeak(
-        val utteranceId: String,
-        val text: String,
-        val flushQueue: Boolean,
-        val volume: Float,
-    )
-
-    init {
-        try {
-            tts = TextToSpeech(appContext) { status ->
-                if (shutdownRequested.get()) {
-                    failPendingOutsideLock()
-                    runCatching { tts?.shutdown() }
-                    tts = null
-                    return@TextToSpeech
-                }
-                if (status != TextToSpeech.SUCCESS) {
-                    initFailed.set(true)
-                    failPendingOutsideLock()
-                    return@TextToSpeech
-                }
-                val engine = tts ?: run {
-                    initFailed.set(true)
-                    failPendingOutsideLock()
-                    return@TextToSpeech
-                }
-                val configured = runCatching {
-                    engine.language = Locale.SIMPLIFIED_CHINESE
-                    engine.setSpeechRate(1.0f)
-                    engine.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build(),
-                    )
-                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            utteranceId?.let { listener?.onStart(it) }
-                        }
-
-                        override fun onDone(utteranceId: String?) {
-                            utteranceId?.let { listener?.onDone(it) }
-                        }
-
-                        @Deprecated("Deprecated in Android API")
-                        override fun onError(utteranceId: String?) {
-                            utteranceId?.let { listener?.onError(it) }
-                        }
-
-                        override fun onError(utteranceId: String?, errorCode: Int) {
-                            utteranceId?.let { listener?.onError(it) }
-                        }
-                    })
-                }.isSuccess
-                if (!configured) {
-                    initFailed.set(true)
-                    failPendingOutsideLock()
-                    return@TextToSpeech
-                }
-                ready.set(true)
-                val queued = synchronized(pendingLock) {
-                    val copy = pendingQueue.toList()
-                    pendingQueue.clear()
-                    copy
-                }
-                for (item in queued) {
-                    if (!speak(item.utteranceId, item.text, item.flushQueue, item.volume)) {
-                        listener?.onError(item.utteranceId)
-                    }
-                }
+private class AndroidPlatformTtsHandle(private val engine: TextToSpeech) : RawTtsHandle {
+    override fun configure(listener: TtsEngine.Listener?): Boolean = runCatching {
+        engine.language = Locale.SIMPLIFIED_CHINESE
+        engine.setSpeechRate(1.0f)
+        engine.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+        )
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {
+                utteranceId?.let { listener?.onStart(it) }
             }
-        } catch (_: Throwable) {
-            initFailed.set(true)
-            tts = null
-        }
-    }
 
-    private fun failPendingOutsideLock() {
-        val dropped = synchronized(pendingLock) {
-            val copy = pendingQueue.toList()
-            pendingQueue.clear()
-            copy
-        }
-        val l = listener
-        for (item in dropped) {
-            l?.onError(item.utteranceId)
-        }
-    }
+            override fun onDone(utteranceId: String?) {
+                utteranceId?.let { listener?.onDone(it) }
+            }
 
-    override fun setListener(listener: TtsEngine.Listener?) {
-        this.listener = listener
-    }
+            // Xiaomi HyperOS / some OEM engines invoke onStop instead of onDone on QUEUE_FLUSH/stop().
+            override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                utteranceId?.let { listener?.onDone(it) }
+            }
+
+            @Deprecated("Deprecated in Android API")
+            override fun onError(utteranceId: String?) {
+                utteranceId?.let { listener?.onError(it) }
+            }
+
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                utteranceId?.let { listener?.onError(it) }
+            }
+        })
+    }.isSuccess
 
     override fun speak(utteranceId: String, text: String, flushQueue: Boolean, volume: Float): Boolean {
-        if (shutdownRequested.get() || initFailed.get()) return false
-        val engine = tts ?: return false
-        if (!ready.get()) {
-            val dropped = synchronized(pendingLock) {
-                if (ready.get() || initFailed.get() || shutdownRequested.get()) {
-                    null
-                } else {
-                    val old = if (flushQueue && pendingQueue.isNotEmpty()) {
-                        pendingQueue.toList().also { pendingQueue.clear() }
-                    } else {
-                        emptyList()
-                    }
-                    pendingQueue.addLast(PendingSpeak(utteranceId, text, flushQueue, volume))
-                    old
-                }
-            }
-            if (dropped != null) {
-                val l = listener
-                for (item in dropped) l?.onError(item.utteranceId)
-                return true
-            }
-            if (initFailed.get() || shutdownRequested.get()) return false
-        }
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.0f, 1.0f))
         }
@@ -257,25 +196,193 @@ class AndroidTtsEngine(context: Context) : TtsEngine {
     }
 
     override fun stop() {
-        failPendingOutsideLock()
-        runCatching { tts?.stop() }
+        runCatching { engine.stop() }
     }
 
     override fun shutdown() {
-        shutdownRequested.set(true)
-        ready.set(false)
-        failPendingOutsideLock()
         runCatching {
-            tts?.stop()
-            tts?.shutdown()
+            engine.stop()
+            engine.shutdown()
         }
-        tts = null
+    }
+}
+
+/**
+ * Single Android `TextToSpeech` instance (fixing macOS `Voice.swift`'s duplicate speaker/speechOutput).
+ */
+class AndroidTtsEngine internal constructor(
+    backendFactory: (onInit: (Int) -> Unit) -> RawTtsHandle?,
+) : TtsEngine {
+    constructor(context: Context) : this(
+        backendFactory = { onInit ->
+            val appContext = context.applicationContext
+            AndroidPlatformTtsHandle(TextToSpeech(appContext) { status -> onInit(status) })
+        },
+    )
+
+    private val engineLock = Any()
+    private val pendingQueue = ArrayDeque<PendingSpeak>()
+    private var ready = false
+    private var initFailed = false
+    private var shutdownRequested = false
+    private var stopSeq = 0L
+    @Volatile private var listener: TtsEngine.Listener? = null
+    @Volatile private var tts: RawTtsHandle? = null
+
+    private data class PendingSpeak(
+        val utteranceId: String,
+        val text: String,
+        val flushQueue: Boolean,
+        val volume: Float,
+        val enqueuedAtStopSeq: Long,
+    )
+
+    init {
+        synchronized(engineLock) {
+            try {
+                tts = backendFactory(::handleInit)
+                if (tts == null) {
+                    initFailed = true
+                }
+            } catch (_: Throwable) {
+                initFailed = true
+                tts = null
+            }
+        }
+    }
+
+    private fun handleInit(status: Int) {
+        val failedIds = mutableListOf<String>()
+        var engineToShutdown: RawTtsHandle? = null
+        val forwardingListener = object : TtsEngine.Listener {
+            override fun onStart(utteranceId: String) { listener?.onStart(utteranceId) }
+            override fun onDone(utteranceId: String) { listener?.onDone(utteranceId) }
+            override fun onError(utteranceId: String) { listener?.onError(utteranceId) }
+        }
+        synchronized(engineLock) {
+            if (shutdownRequested) {
+                drainAllPendingIdsLocked(failedIds)
+                engineToShutdown = tts
+                tts = null
+                ready = false
+            } else if (status != TextToSpeech.SUCCESS) {
+                initFailed = true
+                drainAllPendingIdsLocked(failedIds)
+            } else {
+                val engine = tts
+                if (engine == null || !engine.configure(forwardingListener)) {
+                    initFailed = true
+                    drainAllPendingIdsLocked(failedIds)
+                } else if (shutdownRequested) {
+                    drainAllPendingIdsLocked(failedIds)
+                    engineToShutdown = tts
+                    tts = null
+                    ready = false
+                } else {
+                    ready = true
+                    val drainStopSeq = stopSeq
+                    while (pendingQueue.isNotEmpty()) {
+                        if (stopSeq != drainStopSeq || shutdownRequested) {
+                            drainAllPendingIdsLocked(failedIds)
+                            break
+                        }
+                        val item = pendingQueue.removeFirst()
+                        if (item.enqueuedAtStopSeq != stopSeq) {
+                            failedIds.add(item.utteranceId)
+                            drainAllPendingIdsLocked(failedIds)
+                            break
+                        }
+                        val accepted = runCatching {
+                            engine.speak(item.utteranceId, item.text, item.flushQueue, item.volume)
+                        }.getOrDefault(false)
+                        if (!accepted) {
+                            failedIds.add(item.utteranceId)
+                        }
+                    }
+                }
+            }
+        }
+        engineToShutdown?.let { runCatching { it.shutdown() } }
+        notifyErrorsOutsideLock(failedIds)
+    }
+
+    private fun drainAllPendingIdsLocked(out: MutableList<String>) {
+        while (pendingQueue.isNotEmpty()) {
+            out.add(pendingQueue.removeFirst().utteranceId)
+        }
+    }
+
+    private fun notifyErrorsOutsideLock(ids: List<String>) {
+        if (ids.isEmpty()) return
+        val l = listener ?: return
+        for (id in ids) {
+            l.onError(id)
+        }
+    }
+
+    override fun setListener(listener: TtsEngine.Listener?) {
+        this.listener = listener
+    }
+
+    override fun speak(utteranceId: String, text: String, flushQueue: Boolean, volume: Float): Boolean {
+        val droppedIds: List<String>
+        val accepted: Boolean
+        synchronized(engineLock) {
+            if (shutdownRequested || initFailed) return false
+            val engine = tts ?: return false
+            if (!ready) {
+                droppedIds = if (flushQueue && pendingQueue.isNotEmpty()) {
+                    pendingQueue.map { it.utteranceId }.also { pendingQueue.clear() }
+                } else {
+                    emptyList()
+                }
+                pendingQueue.addLast(
+                    PendingSpeak(
+                        utteranceId = utteranceId,
+                        text = text,
+                        flushQueue = flushQueue,
+                        volume = volume,
+                        enqueuedAtStopSeq = stopSeq,
+                    ),
+                )
+                accepted = true
+            } else {
+                droppedIds = emptyList()
+                accepted = runCatching { engine.speak(utteranceId, text, flushQueue, volume) }.getOrDefault(false)
+            }
+        }
+        notifyErrorsOutsideLock(droppedIds)
+        return accepted
+    }
+
+    override fun stop() {
+        val droppedIds = mutableListOf<String>()
+        synchronized(engineLock) {
+            stopSeq++
+            drainAllPendingIdsLocked(droppedIds)
+            runCatching { tts?.stop() }
+        }
+        notifyErrorsOutsideLock(droppedIds)
+    }
+
+    override fun shutdown() {
+        val droppedIds = mutableListOf<String>()
+        synchronized(engineLock) {
+            shutdownRequested = true
+            ready = false
+            stopSeq++
+            drainAllPendingIdsLocked(droppedIds)
+            val engine = tts
+            tts = null
+            runCatching { engine?.shutdown() }
+        }
+        notifyErrorsOutsideLock(droppedIds)
     }
 }
 
 /**
  * Coordinates clause-buffered streaming TTS playback, sensitive-content redaction,
- * [EchoGate] microphone gating, and immediate barge-in duck/stop.
+ * [EchoGate] microphone gating, watchdog self-healing, and self-echo text immunity.
  */
 class EchoAwareTtsManager(
     private val engine: TtsEngine,
@@ -283,34 +390,54 @@ class EchoAwareTtsManager(
     private val sanitizer: VoiceTextSanitizer = DefaultVoiceTextSanitizer,
     private val onSpeakingChanged: ((Boolean) -> Unit)? = null,
 ) {
+    private data class EchoEntry(
+        val utteranceId: String,
+        val normalized: String,
+        var endedAtNanos: Long?,
+    )
+
     private val lock = Any()
+    private var lockDepth = 0
+    private val pendingSpeakingNotifications = ArrayDeque<Boolean>()
     private val pendingBuffer = StringBuilder()
     private val activeUtterances = LinkedHashSet<String>()
+    private val echoHistory = ArrayDeque<EchoEntry>()
     private val seq = AtomicLong(0L)
+    private val ttsGen = AtomicLong(0L)
+    private val speakingDeadlineNanos = AtomicLong(0L)
     @Volatile private var currentVolume = 1.0f
     @Volatile private var speaking = false
     @Volatile private var muted = false
     @Volatile private var routeMode: AudioRouteMode = AudioRouteMode.P2_SPEAKER_ECHO_GATE
 
-    val isSpeaking: Boolean get() = speaking
+    val isSpeaking: Boolean
+        get() {
+            val notifications = withLock {
+                healWatchdogExpiredLocked(echoGate.nowNanos())
+                speaking
+            }
+            dispatchPendingNotifications(notifications.second)
+            return notifications.first
+        }
+
     val isMuted: Boolean get() = muted
 
     fun setMuted(muted: Boolean) {
         this.muted = muted
         if (muted) {
-            stopSpeaking()
+            stopSpeaking(bargeIn = false)
         }
     }
 
     init {
         engine.setListener(object : TtsEngine.Listener {
             override fun onStart(utteranceId: String) {
-                val changed: Boolean
-                synchronized(lock) {
-                    if (utteranceId !in activeUtterances) return
-                    changed = setSpeakingLocked(true)
+                val (_, notifications) = withLock {
+                    healWatchdogExpiredLocked(echoGate.nowNanos())
+                    if (utteranceId !in activeUtterances) return@withLock Unit
+                    setSpeakingLocked(true)
                 }
-                if (changed) onSpeakingChanged?.invoke(true)
+                dispatchPendingNotifications(notifications)
             }
 
             override fun onDone(utteranceId: String) = handleFinished(utteranceId)
@@ -337,10 +464,12 @@ class EchoAwareTtsManager(
     fun appendDelta(delta: String) {
         if (delta.isEmpty() || muted) return
         val clauses = mutableListOf<String>()
-        synchronized(lock) {
+        val (_, notifications) = withLock {
+            healWatchdogExpiredLocked(echoGate.nowNanos())
             pendingBuffer.append(delta)
             drainCompletedClausesLocked(clauses)
         }
+        dispatchPendingNotifications(notifications)
         for (clause in clauses) {
             speak(clause, flushQueue = false)
         }
@@ -348,47 +477,102 @@ class EchoAwareTtsManager(
 
     fun flush() {
         if (muted) {
-            synchronized(lock) { pendingBuffer.clear() }
+            val (_, notifications) = withLock { pendingBuffer.clear() }
+            dispatchPendingNotifications(notifications)
             return
         }
-        val remainder = synchronized(lock) {
+        val (remainder, notifications) = withLock {
+            healWatchdogExpiredLocked(echoGate.nowNanos())
             val s = pendingBuffer.toString().trim()
             pendingBuffer.clear()
             s
         }
+        dispatchPendingNotifications(notifications)
         if (remainder.isNotEmpty()) {
             speak(remainder, flushQueue = false)
         }
     }
 
     fun speak(text: String, flushQueue: Boolean = false) {
+        speak(text, flushQueue = flushQueue, shouldContinue = null)
+    }
+
+    fun speak(text: String, flushQueue: Boolean = false, shouldContinue: (() -> Boolean)?) {
         if (muted) return
         val clean = sanitizer.redactSensitive(text).trim()
         if (clean.isEmpty() || clean == "［已隐藏］" || clean == "[REDACTED]") return
-        val id = "aircue_tts_${seq.incrementAndGet()}"
-        val changed = synchronized(lock) {
-            if (muted) return
-            if (flushQueue) {
-                activeUtterances.clear()
-            }
-            activeUtterances.add(id)
-            setSpeakingLocked(true)
-        }
-        if (changed) onSpeakingChanged?.invoke(true)
+        val clauses = splitIntoClauses(clean)
+        if (clauses.isEmpty()) return
 
-        val accepted = engine.speak(id, clean, flushQueue, currentVolume)
-        if (!accepted) {
-            handleRejected(id)
-        } else if (muted) {
-            stopSpeaking()
+        var batchGen = 0L
+        for (i in clauses.indices) {
+            val clause = clauses[i]
+            val clauseFlush = flushQueue && i == 0
+            val clauseNorm = normalizeForEcho(clause)
+            val (shouldBreak, notifications) = withLock {
+                val now = echoGate.nowNanos()
+                healWatchdogExpiredLocked(now)
+                if (muted) return@withLock true
+                if (i > 0 && ttsGen.get() != batchGen) return@withLock true
+                if (shouldContinue != null && !shouldContinue()) {
+                    if (i > 0 && ttsGen.get() == batchGen) {
+                        cancelCurrentGenerationLocked(now, bargeIn = true)
+                    }
+                    return@withLock true
+                }
+
+                if (clauseFlush) {
+                    batchGen = ttsGen.incrementAndGet()
+                    pendingBuffer.clear()
+                    markActiveEchoEndedLocked(now)
+                    activeUtterances.clear()
+                    speakingDeadlineNanos.set(0L)
+                } else if (i == 0) {
+                    batchGen = ttsGen.get()
+                }
+
+                val id = "aircue_tts_${seq.incrementAndGet()}"
+                activeUtterances.add(id)
+                val clauseDurationNanos = computeUtteranceTimeoutMs(clause) * 1_000_000L
+                val deadlineBase = if (clauseFlush || speakingDeadlineNanos.get() <= now) {
+                    now
+                } else {
+                    speakingDeadlineNanos.get()
+                }
+                val newDeadline = deadlineBase + clauseDurationNanos
+                speakingDeadlineNanos.set(newDeadline)
+                echoGate.setSpeakingDeadlineNanos(newDeadline)
+                setSpeakingLocked(true)
+
+                val addedEcho = if (clauseNorm.isNotEmpty()) {
+                    appendEchoEntryLocked(EchoEntry(id, clauseNorm, endedAtNanos = null), now)
+                    true
+                } else {
+                    false
+                }
+
+                val accepted = engine.speak(id, clause, clauseFlush, 1.0f)
+                if (!accepted) {
+                    if (addedEcho) removeEchoEntryLocked(id)
+                    handleRejectedLocked(id)
+                    return@withLock true
+                }
+                if (muted) {
+                    cancelCurrentGenerationLocked(echoGate.nowNanos(), bargeIn = false)
+                    return@withLock true
+                }
+                false
+            }
+            dispatchPendingNotifications(notifications)
+            if (shouldBreak) return
         }
     }
 
     /**
-     * Reduces playback volume immediately on suspected user speech (barge-in soft duck).
+     * Kept for API compatibility; never locks playback volume down to a whisper.
      */
     fun duck(duckVolume: Float = 0.15f) {
-        currentVolume = duckVolume.coerceIn(0.0f, 1.0f)
+        currentVolume = 1.0f
     }
 
     fun restoreVolume() {
@@ -397,58 +581,273 @@ class EchoAwareTtsManager(
 
     /**
      * Immediately cancels all queued and in-flight speech playback.
+     * Natural completion retains the EchoGate tail cooldown; pass [bargeIn] = `true` to clear
+     * the cooldown immediately on user interruption.
      */
     fun stopSpeaking() {
-        val changed: Boolean
-        synchronized(lock) {
-            pendingBuffer.clear()
-            activeUtterances.clear()
-            changed = setSpeakingLocked(false)
+        stopSpeaking(bargeIn = false)
+    }
+
+    fun stopSpeaking(bargeIn: Boolean) {
+        val (_, notifications) = withLock {
+            cancelCurrentGenerationLocked(echoGate.nowNanos(), bargeIn = bargeIn)
         }
-        currentVolume = 1.0f
-        engine.stop()
-        if (changed) onSpeakingChanged?.invoke(false)
+        dispatchPendingNotifications(notifications)
     }
 
     fun shutdown() {
-        stopSpeaking()
+        stopSpeaking(bargeIn = true)
         echoGate.reset()
         engine.setListener(null)
         engine.shutdown()
     }
 
-    private fun handleFinished(utteranceId: String) {
-        val changed = synchronized(lock) {
-            activeUtterances.remove(utteranceId)
-            if (activeUtterances.isEmpty()) {
-                setSpeakingLocked(false)
-            } else {
-                false
-            }
+    /**
+     * Returns `true` when [text] likely reflects our own active or recently played (within 2,500ms)
+     * TTS output. Explicit stop / TTS-only stop phrases are never classified as self-echo.
+     */
+    fun isLikelySelfEcho(text: String): Boolean {
+        if (text.isBlank()) return false
+        if (isImmuneStopPhrase(text)) return false
+        val normStr = normalizeForEcho(text)
+        val normCps = UnicodeCodePointUtils.toCodePoints(normStr)
+        if (normCps.size < 2) return false
+
+        val (candidates, notifications) = withLock {
+            val now = echoGate.nowNanos()
+            healWatchdogExpiredLocked(now)
+            collectActiveEchoCandidatesLocked(now)
         }
-        if (changed) onSpeakingChanged?.invoke(false)
+        dispatchPendingNotifications(notifications)
+        if (candidates.isEmpty()) return false
+
+        for (cand in candidates) {
+            if (cand.str.contains(normStr)) return true
+        }
+        if (normCps.size < 4) return false
+        val requiredMatches = ceil(normCps.size * ECHO_SIMILARITY_THRESHOLD).toInt()
+        for (cand in candidates) {
+            if (matchesSlidingWindowLcs(normCps, cand.cps, requiredMatches)) return true
+        }
+        return false
     }
 
-    private fun handleRejected(utteranceId: String) {
-        val changed = synchronized(lock) {
-            activeUtterances.remove(utteranceId)
-            if (activeUtterances.isEmpty() && speaking) {
-                speaking = false
-                // Engine rejected speak() before emitting any audio; do not impose echo tail cooldown.
-                echoGate.reset()
-                true
-            } else {
-                false
+    /**
+     * Strips a leading TTS echo prefix glued onto a user command while leaving stop phrases and
+     * unrelated commands intact.
+     */
+    fun stripLeadingSelfEcho(text: String): String {
+        if (text.isBlank()) return text
+        if (isImmuneStopPhrase(text)) return text
+        val (candidates, notifications) = withLock {
+            val now = echoGate.nowNanos()
+            healWatchdogExpiredLocked(now)
+            collectActiveEchoCandidatesLocked(now)
+        }
+        dispatchPendingNotifications(notifications)
+        if (candidates.isEmpty()) return text
+
+        val tokenized = normalizeWithRawEndIndices(text)
+        val rawNorm = tokenized.normalized
+        val normCps = UnicodeCodePointUtils.toCodePoints(rawNorm)
+        if (normCps.size < 2) return text
+
+        val normEndOffsets = tokenized.rawEndIndices
+        var bestMatchLen = 0
+        for (len in normCps.size downTo 2) {
+            // Never split inside a converted Chinese numeral run.
+            if (len < normCps.size && normEndOffsets[len - 1] == normEndOffsets[len]) continue
+            val prefix = UnicodeCodePointUtils.fromCodePoints(normCps, 0, len)
+            val isFullUtterance = (len == normCps.size)
+            val rawEndIdx = normEndOffsets[len - 1]
+            val followedBySeparator = rawEndIdx < text.length &&
+                UnicodeCodePointUtils.isWhitespaceOrPunctuation(Character.codePointAt(text, rawEndIdx))
+
+            val matched = candidates.any { cand ->
+                when {
+                    len >= 4 -> cand.str.contains(prefix)
+                    isFullUtterance -> cand.str.contains(prefix)
+                    len >= 3 && cand.str.endsWith(prefix) -> true
+                    followedBySeparator && (cand.str.startsWith(prefix) || cand.str.endsWith(prefix)) -> true
+                    else -> false
+                }
+            }
+            if (matched) {
+                bestMatchLen = len
+                break
             }
         }
-        if (changed) onSpeakingChanged?.invoke(false)
+        if (bestMatchLen == 0) return text
+        if (bestMatchLen == normCps.size) return ""
+        val cutIndex = normEndOffsets[bestMatchLen - 1]
+        val remainder = if (cutIndex < text.length) text.substring(cutIndex) else ""
+        return UnicodeCodePointUtils.trimEdges(remainder)
+    }
+
+    private fun cancelCurrentGenerationLocked(now: Long, bargeIn: Boolean) {
+        ttsGen.incrementAndGet()
+        pendingBuffer.clear()
+        markActiveEchoEndedLocked(now)
+        activeUtterances.clear()
+        speakingDeadlineNanos.set(0L)
+        currentVolume = 1.0f
+        if (bargeIn) {
+            if (speaking) {
+                speaking = false
+                pendingSpeakingNotifications.addLast(false)
+            }
+            echoGate.reset()
+        } else {
+            setSpeakingLocked(false)
+        }
+        engine.stop()
+    }
+
+    private fun handleFinished(utteranceId: String) {
+        val (_, notifications) = withLock {
+            val now = echoGate.nowNanos()
+            markEchoEntryEndedLocked(utteranceId, now)
+            activeUtterances.remove(utteranceId)
+            if (activeUtterances.isEmpty()) {
+                speakingDeadlineNanos.set(0L)
+                setSpeakingLocked(false)
+            }
+            healWatchdogExpiredLocked(now)
+        }
+        dispatchPendingNotifications(notifications)
+    }
+
+    private fun handleRejectedLocked(utteranceId: String) {
+        activeUtterances.remove(utteranceId)
+        if (activeUtterances.isEmpty()) {
+            speakingDeadlineNanos.set(0L)
+            if (speaking) {
+                speaking = false
+                pendingSpeakingNotifications.addLast(false)
+            }
+            // Engine rejected speak() before emitting any audio; do not impose echo tail cooldown.
+            echoGate.reset()
+        }
+    }
+
+    private fun healWatchdogExpiredLocked(nowNanos: Long) {
+        val deadline = speakingDeadlineNanos.get()
+        if (speaking && deadline > 0L && nowNanos >= deadline) {
+            ttsGen.incrementAndGet()
+            markActiveEchoEndedLocked(nowNanos)
+            activeUtterances.clear()
+            speakingDeadlineNanos.set(0L)
+            speaking = false
+            echoGate.reset()
+            pendingSpeakingNotifications.addLast(false)
+        }
     }
 
     private fun setSpeakingLocked(active: Boolean): Boolean {
         if (speaking == active) return false
         speaking = active
         echoGate.setSpeaking(active)
+        pendingSpeakingNotifications.addLast(active)
         return true
+    }
+
+    private inline fun <T> withLock(block: () -> T): Pair<T, List<Boolean>> {
+        synchronized(lock) {
+            lockDepth++
+            val result: T
+            val notifications: List<Boolean>
+            try {
+                result = block()
+            } finally {
+                lockDepth--
+                notifications = if (lockDepth == 0 && pendingSpeakingNotifications.isNotEmpty()) {
+                    pendingSpeakingNotifications.toList().also { pendingSpeakingNotifications.clear() }
+                } else {
+                    emptyList()
+                }
+            }
+            return result to notifications
+        }
+    }
+
+    private fun dispatchPendingNotifications(notifications: List<Boolean>) {
+        if (notifications.isEmpty()) return
+        val cb = onSpeakingChanged ?: return
+        for (state in notifications) {
+            cb(state)
+        }
+    }
+
+    private fun appendEchoEntryLocked(entry: EchoEntry, now: Long) {
+        pruneEchoHistoryLocked(now)
+        echoHistory.addLast(entry)
+        while (echoHistory.size > MAX_ECHO_HISTORY_ENTRIES) {
+            val idxEnded = echoHistory.indexOfFirst { it.endedAtNanos != null }
+            if (idxEnded >= 0) {
+                echoHistory.removeAt(idxEnded)
+            } else {
+                echoHistory.removeFirst()
+            }
+        }
+    }
+
+    private fun removeEchoEntryLocked(utteranceId: String) {
+        val it = echoHistory.iterator()
+        while (it.hasNext()) {
+            if (it.next().utteranceId == utteranceId) {
+                it.remove()
+                break
+            }
+        }
+    }
+
+    private fun markEchoEntryEndedLocked(utteranceId: String, now: Long) {
+        for (entry in echoHistory) {
+            if (entry.utteranceId == utteranceId && entry.endedAtNanos == null) {
+                entry.endedAtNanos = now
+                break
+            }
+        }
+        pruneEchoHistoryLocked(now)
+    }
+
+    private fun markActiveEchoEndedLocked(now: Long) {
+        for (entry in echoHistory) {
+            if (entry.endedAtNanos == null) {
+                entry.endedAtNanos = now
+            }
+        }
+        pruneEchoHistoryLocked(now)
+    }
+
+    private fun pruneEchoHistoryLocked(now: Long) {
+        val it = echoHistory.iterator()
+        while (it.hasNext()) {
+            val ended = it.next().endedAtNanos
+            if (ended != null && now - ended > ECHO_WINDOW_NANOS) {
+                it.remove()
+            }
+        }
+    }
+
+    private data class EchoCandidate(val str: String, val cps: IntArray)
+
+    private fun collectActiveEchoCandidatesLocked(now: Long): List<EchoCandidate> {
+        pruneEchoHistoryLocked(now)
+        if (echoHistory.isEmpty()) return emptyList()
+        val out = ArrayList<EchoCandidate>(echoHistory.size + 1)
+        val combined = StringBuilder()
+        for (entry in echoHistory) {
+            if (entry.normalized.isNotEmpty()) {
+                out.add(EchoCandidate(entry.normalized, UnicodeCodePointUtils.toCodePoints(entry.normalized)))
+                combined.append(entry.normalized)
+            }
+        }
+        if (out.size >= 2) {
+            val merged = combined.toString()
+            out.add(EchoCandidate(merged, UnicodeCodePointUtils.toCodePoints(merged)))
+        }
+        return out
     }
 
     private fun drainCompletedClausesLocked(out: MutableList<String>) {
@@ -467,7 +866,238 @@ class EchoAwareTtsManager(
         }
     }
 
+    private fun isImmuneStopPhrase(text: String): Boolean =
+        SpeechBargeIn.isStop(text, partial = false) ||
+            SpeechBargeIn.isStop(text, partial = true) ||
+            SpeechBargeIn.isTtsOnlyStop(text, partial = false) ||
+            SpeechBargeIn.isTtsOnlyStop(text, partial = true)
+
+    private data class NormalizedWithOffsets(
+        val normalized: String,
+        val rawEndIndices: IntArray,
+    )
+
+    private fun normalizeForEcho(text: String): String =
+        normalizeWithRawEndIndices(text).normalized
+
+    private fun normalizeWithRawEndIndices(raw: String): NormalizedWithOffsets {
+        if (raw.isEmpty()) return NormalizedWithOffsets("", IntArray(0))
+        val sb = StringBuilder(raw.length)
+        val endOffsets = ArrayList<Int>(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val cp = raw.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val nextIdx = i + charCount
+            if (UnicodeCodePointUtils.isInvisibleChar(cp) || UnicodeCodePointUtils.isWhitespaceOrPunctuation(cp)) {
+                i = nextIdx
+                continue
+            }
+            if (cp <= 0xFFFF && isChineseNumeral(cp.toChar())) {
+                var j = nextIdx
+                while (j < raw.length) {
+                    val ncp = raw.codePointAt(j)
+                    if (ncp <= 0xFFFF && isChineseNumeral(ncp.toChar())) {
+                        j += Character.charCount(ncp)
+                    } else {
+                        break
+                    }
+                }
+                val digits = convertChineseNumeralRun(raw.substring(i, j))
+                for (k in digits.indices) {
+                    sb.append(digits[k])
+                    endOffsets.add(j)
+                }
+                i = j
+                continue
+            }
+            val lower = Character.toLowerCase(cp)
+            sb.appendCodePoint(lower)
+            endOffsets.add(nextIdx)
+            i = nextIdx
+        }
+        return NormalizedWithOffsets(sb.toString(), endOffsets.toIntArray())
+    }
+
     companion object {
         private val CLAUSE_BOUNDARIES = setOf('。', '！', '？', '；', '\n', '.', '!', '?')
+        private val NATURAL_SPLIT_PUNCT = setOf('。', '！', '？', '；', '\n', '!', '?')
+        private const val LONG_CLAUSE_CODE_POINT_LIMIT = 36
+        private const val MIN_WATCHDOG_MS = 8_000L
+        private const val PER_CHAR_WATCHDOG_MS = 450L
+        internal const val ECHO_WINDOW_NANOS = 2_500_000_000L
+        private const val ECHO_SIMILARITY_THRESHOLD = 0.75
+        private const val MAX_ECHO_HISTORY_ENTRIES = 16
+        private const val MAX_SLIDING_CANDIDATE_CPS = 256
+
+        internal fun computeUtteranceTimeoutMs(text: String): Long =
+            maxOf(MIN_WATCHDOG_MS, text.length * PER_CHAR_WATCHDOG_MS)
+
+        internal fun splitIntoClauses(text: String): List<String> {
+            val trimmed = text.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val primary = mutableListOf<String>()
+            val buf = StringBuilder()
+            for (i in trimmed.indices) {
+                val ch = trimmed[i]
+                if (ch == '\n') {
+                    val seg = buf.toString().trim()
+                    if (seg.isNotEmpty()) primary.add(seg)
+                    buf.setLength(0)
+                    continue
+                }
+                buf.append(ch)
+                val isAsciiSentenceDot = ch == '.' && (i == trimmed.lastIndex || trimmed[i + 1].isWhitespace())
+                if (ch in NATURAL_SPLIT_PUNCT || isAsciiSentenceDot) {
+                    val seg = buf.toString().trim()
+                    if (seg.isNotEmpty()) primary.add(seg)
+                    buf.setLength(0)
+                }
+            }
+            val tail = buf.toString().trim()
+            if (tail.isNotEmpty()) primary.add(tail)
+
+            val result = mutableListOf<String>()
+            for (segment in primary) {
+                if (UnicodeCodePointUtils.codePointCount(segment) <= LONG_CLAUSE_CODE_POINT_LIMIT) {
+                    result.add(segment)
+                } else {
+                    result.addAll(splitLongSegmentByComma(segment))
+                }
+            }
+            return result
+        }
+
+        private fun splitLongSegmentByComma(segment: String): List<String> {
+            val pieces = mutableListOf<String>()
+            val buf = StringBuilder()
+            for (i in segment.indices) {
+                val ch = segment[i]
+                buf.append(ch)
+                val isAsciiComma = ch == ',' && (i == segment.lastIndex || !segment[i + 1].isDigit())
+                if (ch == '，' || isAsciiComma) {
+                    val part = buf.toString().trim()
+                    if (part.isNotEmpty()) pieces.add(part)
+                    buf.setLength(0)
+                }
+            }
+            val rest = buf.toString().trim()
+            if (rest.isNotEmpty()) pieces.add(rest)
+            if (pieces.size <= 1) return listOf(segment)
+
+            val merged = mutableListOf<String>()
+            val acc = StringBuilder()
+            var accCps = 0
+            for (piece in pieces) {
+                val pCps = UnicodeCodePointUtils.codePointCount(piece)
+                if (acc.isNotEmpty() && accCps + pCps > LONG_CLAUSE_CODE_POINT_LIMIT) {
+                    merged.add(acc.toString())
+                    acc.setLength(0)
+                    accCps = 0
+                }
+                acc.append(piece)
+                accCps += pCps
+            }
+            if (acc.isNotEmpty()) merged.add(acc.toString())
+            return merged
+        }
+
+        private fun isChineseNumeral(ch: Char): Boolean = when (ch) {
+            '零', '〇', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万' -> true
+            else -> false
+        }
+
+        private fun chineseDigitValue(ch: Char): Int = when (ch) {
+            '零', '〇' -> 0
+            '一' -> 1
+            '二', '两' -> 2
+            '三' -> 3
+            '四' -> 4
+            '五' -> 5
+            '六' -> 6
+            '七' -> 7
+            '八' -> 8
+            '九' -> 9
+            else -> -1
+        }
+
+        internal fun convertChineseNumeralRun(run: String): String {
+            if (run.isEmpty()) return run
+            val hasUnit = run.any { it == '十' || it == '百' || it == '千' || it == '万' }
+            if (!hasUnit || run.length > 18) {
+                val sb = StringBuilder(run.length)
+                for (ch in run) {
+                    val d = chineseDigitValue(ch)
+                    if (d >= 0) sb.append(d) else sb.append(ch)
+                }
+                return sb.toString()
+            }
+            var total = 0L
+            var section = 0L
+            var digit = -1L
+            for (ch in run) {
+                val d = chineseDigitValue(ch)
+                if (d >= 0) {
+                    digit = d.toLong()
+                } else {
+                    when (ch) {
+                        '十' -> {
+                            section += (if (digit < 0L) 1L else digit) * 10L
+                            digit = -1L
+                        }
+                        '百' -> {
+                            section += (if (digit < 0L) 1L else digit) * 100L
+                            digit = -1L
+                        }
+                        '千' -> {
+                            section += (if (digit < 0L) 1L else digit) * 1_000L
+                            digit = -1L
+                        }
+                        '万' -> {
+                            if (digit >= 0L) section += digit
+                            if (section == 0L) section = 1L
+                            total += section * 10_000L
+                            section = 0L
+                            digit = -1L
+                        }
+                    }
+                }
+            }
+            if (digit >= 0L) section += digit
+            total += section
+            return total.toString()
+        }
+
+        private fun matchesSlidingWindowLcs(query: IntArray, candidate: IntArray, requiredMatches: Int): Boolean {
+            if (query.isEmpty() || candidate.isEmpty() || candidate.size < requiredMatches) return false
+            val q = query
+            val qLen = q.size
+            val limitCand = if (candidate.size > MAX_SLIDING_CANDIDATE_CPS) candidate.copyOfRange(candidate.size - MAX_SLIDING_CANDIDATE_CPS, candidate.size) else candidate
+            val windowSize = minOf(limitCand.size, qLen + 1)
+            val prev = IntArray(qLen + 1)
+            val curr = IntArray(qLen + 1)
+            val maxStart = (limitCand.size - windowSize).coerceAtLeast(0)
+            for (start in 0..maxStart) {
+                val end = start + windowSize
+                prev.fill(0)
+                for (ci in start until end) {
+                    val ccp = limitCand[ci]
+                    curr[0] = 0
+                    var rowMax = 0
+                    for (qi in 0 until qLen) {
+                        val v = if (q[qi] == ccp) {
+                            prev[qi] + 1
+                        } else {
+                            maxOf(prev[qi + 1], curr[qi])
+                        }
+                        curr[qi + 1] = v
+                        if (v > rowMax) rowMax = v
+                    }
+                    if (rowMax >= requiredMatches) return true
+                    System.arraycopy(curr, 0, prev, 0, qLen + 1)
+                }
+            }
+            return false
+        }
     }
 }

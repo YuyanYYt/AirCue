@@ -41,6 +41,7 @@ class VoiceSessionController(
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val usesSystemSpeechRecognizer: () -> Boolean = { false },
     private val onFatalStopRequested: ((reason: String) -> Unit)? = null,
+    private val onRouteChanged: ((AudioRouteMode) -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val generation = AtomicLong(0L)
@@ -69,11 +70,17 @@ class VoiceSessionController(
         cursor = TranscriptCursor(sanitizer),
         sanitizer = sanitizer,
         shouldHandlePartialStop = { _, _, _ ->
-            isBusyOrQueuedProvider() && !isDictationProtectedProvider()
+            (isBusyOrQueuedProvider() || ttsManager.isSpeaking) && !isDictationProtectedProvider()
         },
         onEmergencyStop = { stopPhrase, token, onsetNanos ->
-            ttsManager.stopSpeaking()
+            ttsManager.stopSpeaking(bargeIn = true)
             onEmergencyStopSync(stopPhrase, token, onsetNanos)
+        },
+        shouldHandleTtsOnlyStop = { _, _ ->
+            ttsManager.isSpeaking && !isDictationProtectedProvider()
+        },
+        onTtsOnlyStop = { _, _ ->
+            ttsManager.stopSpeaking(bargeIn = true)
         },
     )
 
@@ -215,6 +222,7 @@ class VoiceSessionController(
             createdSystemRecognizer = connectAsr(gen, cGen, queue)
             if (generation.get() != gen || !recording.get()) return
         } else {
+            captureEngine.setAllowFullDuplexWithEchoFilter(useExternalRealtimeConsumer)
             synchronized(lock) { audioQueue = null }
         }
 
@@ -238,9 +246,6 @@ class VoiceSessionController(
                     if (generation.get() != gen) return
                     if (active) {
                         lastOnsetNanos.set(onsetNanos)
-                        ttsManager.duck()
-                    } else {
-                        ttsManager.restoreVolume()
                     }
                     _events.tryEmit(VoiceEvent.SpeechActivity(active, onsetNanos))
                 }
@@ -292,6 +297,7 @@ class VoiceSessionController(
                 override fun onRouteChanged(mode: AudioRouteMode) {
                     if (generation.get() != gen) return
                     ttsManager.updateRouteMode(mode)
+                    onRouteChanged?.invoke(mode)
                 }
 
                 override fun onCaptureError(message: String) {
@@ -310,6 +316,7 @@ class VoiceSessionController(
             return false
         }
         val isSystemRecognizer = client is AndroidSpeechRecognizerAdapter
+        captureEngine.setAllowFullDuplexWithEchoFilter(client !is CustomHttpVadAsrClient)
         synchronized(lock) {
             if (generation.get() != gen || clientGeneration.get() != cGen) {
                 client.close()
@@ -440,19 +447,46 @@ class VoiceSessionController(
         }
         for (clause in result.clauses) {
             if (generation.get() != gen) return
-            if (clause.text.isNotBlank()) {
-                _events.tryEmit(
-                    VoiceEvent.FinalClause(
-                        text = clause.text,
-                        continuation = clause.continuation,
-                        onsetNanos = onset,
-                        endNanos = now,
-                    ),
-                )
+            if (clause.text.isBlank()) continue
+            val stripped = ttsManager.stripLeadingSelfEcho(clause.text)
+            if (stripped.isBlank()) continue
+            val dictationProtected = isDictationProtectedProvider()
+            if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = false, dictationProtected = dictationProtected) &&
+                ttsManager.isSpeaking
+            ) {
+                ttsManager.stopSpeaking(bargeIn = true)
+                continue
             }
+            if (SpeechBargeIn.isStop(stripped, partial = false, dictationProtected = dictationProtected) &&
+                (isBusyOrQueuedProvider() || ttsManager.isSpeaking)
+            ) {
+                ttsManager.stopSpeaking(bargeIn = true)
+                onEmergencyStopSync(stripped, 0L, onset)
+                continue
+            }
+            if (ttsManager.isLikelySelfEcho(stripped)) continue
+            if (stripped != clause.text && UnicodeCodePointUtils.normalized(stripped).length < 2) continue
+            _events.tryEmit(
+                VoiceEvent.FinalClause(
+                    text = stripped,
+                    continuation = clause.continuation,
+                    onsetNanos = onset,
+                    endNanos = now,
+                ),
+            )
         }
         result.livePartial?.let { lp ->
-            _events.tryEmit(lp)
+            val stripped = ttsManager.stripLeadingSelfEcho(lp.tail)
+            if (stripped.isBlank()) return@let
+            if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = true, dictationProtected = isDictationProtectedProvider()) &&
+                ttsManager.isSpeaking
+            ) {
+                ttsManager.stopSpeaking(bargeIn = true)
+                return@let
+            }
+            if (ttsManager.isLikelySelfEcho(stripped)) return@let
+            if (stripped != lp.tail && UnicodeCodePointUtils.normalized(stripped).length < 2) return@let
+            _events.tryEmit(if (stripped == lp.tail) lp else lp.copy(tail = stripped))
         }
     }
 
@@ -583,9 +617,28 @@ class VoiceSessionController(
         }
         val tail = transcriptProcessor.finishPending()
         if (!tail.isNullOrBlank()) {
-            val now = clock.nowNanos()
-            val onset = lastOnsetNanos.get().takeIf { it > 0L } ?: now
-            _events.tryEmit(VoiceEvent.FinalClause(tail, continuation = false, onsetNanos = onset, endNanos = now))
+            val stripped = ttsManager.stripLeadingSelfEcho(tail)
+            if (stripped.isNotBlank()) {
+                val dictationProtected = isDictationProtectedProvider()
+                if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = false, dictationProtected = dictationProtected) &&
+                    ttsManager.isSpeaking
+                ) {
+                    ttsManager.stopSpeaking(bargeIn = true)
+                } else if (SpeechBargeIn.isStop(stripped, partial = false, dictationProtected = dictationProtected) &&
+                    (isBusyOrQueuedProvider() || ttsManager.isSpeaking)
+                ) {
+                    val now = clock.nowNanos()
+                    val onset = lastOnsetNanos.get().takeIf { it > 0L } ?: now
+                    ttsManager.stopSpeaking(bargeIn = true)
+                    onEmergencyStopSync(stripped, 0L, onset)
+                } else if (!ttsManager.isLikelySelfEcho(stripped) &&
+                    (stripped == tail || UnicodeCodePointUtils.normalized(stripped).length >= 2)
+                ) {
+                    val now = clock.nowNanos()
+                    val onset = lastOnsetNanos.get().takeIf { it > 0L } ?: now
+                    _events.tryEmit(VoiceEvent.FinalClause(stripped, continuation = false, onsetNanos = onset, endNanos = now))
+                }
+            }
         }
         if (generation.get() != gen) return
         cancelInternal(stopTts = false)
@@ -645,7 +698,7 @@ class VoiceSessionController(
         oldClient?.close()
         transcriptProcessor.reset()
         if (stopTts) {
-            ttsManager.stopSpeaking()
+            ttsManager.stopSpeaking(bargeIn = true)
         }
         ttsManager.echoGate.reset()
     }

@@ -224,6 +224,42 @@ class LatencyTimeline(
         )
     }
 
+    /**
+     * Records a non-timing event (e.g. `run_error`, retry, drop) into `recentLogs` and the
+     * redacted JSONL log WITHOUT recording a duration sample in [report], preventing `0L`
+     * entries from skewing latency percentiles.
+     */
+    fun recordEvent(
+        stage: LatencyStage,
+        outcome: String,
+        runId: String = "",
+        step: Int = 0,
+        app: String = "",
+        details: Map<String, String> = emptyMap()
+    ) {
+        val nowNanos = nanoClock.nowNanos()
+        val wallMs = wallClock.nowMillis()
+        val seq = ordinal.incrementAndGet()
+        val safeRun = sanitizeText(runId, 64)
+        val safeApp = sanitizeText(app, 96)
+        val safeOutcome = sanitizeText(outcome, 160)
+        appendRecentLog(formatRecentEventLog(stage, safeApp, safeOutcome))
+        if (writerRef.get() != null) {
+            val jsonLine = buildEventJsonLine(
+                seq = seq,
+                stage = stage,
+                wallStartMs = wallMs,
+                runId = safeRun,
+                step = step,
+                app = safeApp,
+                outcome = safeOutcome,
+                details = details
+            )
+            enqueueLine(seq, jsonLine)
+        }
+        maybeEmitSnapshot(nowNanos = nowNanos, force = false)
+    }
+
     private fun recordInternal(
         stage: LatencyStage,
         durationNanos: Long,
@@ -599,6 +635,61 @@ class LatencyTimeline(
         )
         _snapshot.value = snap
         return snap
+    }
+
+    private fun formatRecentEventLog(
+        stage: LatencyStage,
+        app: String,
+        outcome: String
+    ): String {
+        val sb = StringBuilder()
+        sb.append(stage.wireName).append(" event")
+        if (app.isNotEmpty()) {
+            sb.append(" [").append(app).append(']')
+        }
+        if (outcome.isNotEmpty()) {
+            sb.append(" · ").append(outcome)
+        }
+        return sb.toString()
+    }
+
+    private fun buildEventJsonLine(
+        seq: Long,
+        stage: LatencyStage,
+        wallStartMs: Long,
+        runId: String,
+        step: Int,
+        app: String,
+        outcome: String,
+        details: Map<String, String>
+    ): String {
+        val sb = StringBuilder(224)
+        sb.append('{')
+        sb.append("\"app\":").append(jsonString(app))
+        if (details.isNotEmpty()) {
+            sb.append(",\"details\":{")
+            val sortedKeys = details.keys.sorted()
+            val usedKeys = LinkedHashSet<String>(sortedKeys.size)
+            for (i in sortedKeys.indices) {
+                if (i > 0) sb.append(',')
+                val origKey = sortedKeys[i]
+                val baseKey = sanitizeText(origKey, 48).ifEmpty { "k" }
+                val uniqueKey = makeUniqueKey(baseKey, usedKeys, maxCodePoints = 48)
+                sb.append(jsonString(uniqueKey))
+                    .append(':')
+                    .append(jsonString(sanitizeText(details[origKey].orEmpty(), 160)))
+            }
+            sb.append('}')
+        }
+        sb.append(",\"event\":true")
+        sb.append(",\"outcome\":").append(jsonString(outcome))
+        sb.append(",\"run\":").append(jsonString(runId))
+        sb.append(",\"seq\":").append(seq)
+        sb.append(",\"stage\":").append(jsonString(stage.wireName))
+        sb.append(",\"step\":").append(step)
+        sb.append(",\"ts_ms\":").append(wallStartMs)
+        sb.append('}')
+        return sb.toString()
     }
 
     private fun formatRecentLog(

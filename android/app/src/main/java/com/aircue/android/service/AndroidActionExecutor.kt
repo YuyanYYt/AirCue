@@ -12,6 +12,7 @@ import com.aircue.android.engine.ExecutionOutcome
 import com.aircue.android.safety.Action
 import com.aircue.android.safety.AddressBarGuard
 import com.aircue.android.safety.CoordinateMapper
+import com.aircue.android.safety.DestructiveGuard
 import com.aircue.android.safety.PasswordManagerBlocklist
 import com.aircue.android.safety.ScreenGeometry
 import com.aircue.android.safety.TextSecurity
@@ -537,11 +538,31 @@ class AndroidActionExecutor(
                             expectedViewId = expectedViewId,
                             expectedClassName = expectedClass,
                         )
-                        delay(180L)
+                        var latestReadback = pasteRes.readback
+                        if (pasteRes.success) {
+                            val deadlineMs = SystemClock.elapsedRealtime() + 220L
+                            delay(60L)
+                            if (latestReadback == null || !AddressBarGuard.queryMatches(latestReadback, sanitized)) {
+                                while (SystemClock.elapsedRealtime() < deadlineMs) {
+                                    latestReadback = a11y.refreshFocusedText(
+                                        expectedPkg = snapPkg,
+                                        expectedWindowId = snapWinId,
+                                        expectedViewId = expectedViewId,
+                                        expectedClassName = expectedClass,
+                                    ) ?: latestReadback
+                                    if (latestReadback != null && AddressBarGuard.queryMatches(latestReadback, sanitized)) {
+                                        break
+                                    }
+                                    val remaining = deadlineMs - SystemClock.elapsedRealtime()
+                                    if (remaining <= 0L) break
+                                    delay(minOf(25L, remaining))
+                                }
+                            }
+                        }
                         finish(
                             dispatched = pasteRes.success,
                             path = "paste_controlled",
-                            readback = pasteRes.readback,
+                            readback = latestReadback,
                             error = if (pasteRes.success) null else "受控粘贴动作失败",
                         )
                     } finally {
@@ -578,6 +599,10 @@ class AndroidActionExecutor(
                             error = if (ok) null else "当前输入框不支持回车提交，请直接点击界面或键盘上的搜索/发送/确认按钮",
                         )
                     }
+                    norm == listOf("TAB") -> {
+                        val ok = a11y.performTabForward(snapPkg, snapWinId)
+                        finish(ok, "focus_tab", error = if (ok) null else "当前无下一个可聚焦控件")
+                    }
                     else -> {
                         finish(false, "unsupported", unsupported = false, error = "Android 触屏端暂不支持按键组合：${norm.joinToString("+")}，请改用界面按钮")
                     }
@@ -596,8 +621,17 @@ class AndroidActionExecutor(
                 }
                 val pkg = resolveLaunchablePackage(action.app)
                     ?: return finish(false, "launch", error = "未找到可启动应用：${action.app}")
-                if (PasswordManagerBlocklist.isHardBlockPackage(pkg, customHardBlockPackages = customHardBlockPackages)) {
+                if (PasswordManagerBlocklist.isHardBlockedAppNameOrPackage(pkg, customHardBlockPackages)) {
                     return finish(false, "blocked", error = "目标包名属于敏感或支付应用，已拦截启动")
+                }
+                val currentPkg = a11y?.currentActiveWindowIdentity()?.packageName.orEmpty()
+                    .ifEmpty { a11y?.currentSurface()?.first.orEmpty() }
+                    .ifEmpty { snapshot?.packageName.orEmpty() }
+                if ((PasswordManagerBlocklist.isSystemSettingsPackage(currentPkg) ||
+                        PasswordManagerBlocklist.isSystemSettingsPackage(snapshot?.packageName.orEmpty())) &&
+                    DestructiveGuard.isHighRiskSystemAppTarget(pkg)
+                ) {
+                    return finish(false, "blocked", error = "从系统设置页跳转至高危系统/安全/安装器应用需人工确认，已拦截自动启动")
                 }
                 val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

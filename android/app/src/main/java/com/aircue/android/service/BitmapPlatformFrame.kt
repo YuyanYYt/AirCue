@@ -66,22 +66,27 @@ class BitmapPlatformFrame(
             if (recycled || bitmap.isRecycled || width <= 0 || height <= 0) {
                 return out
             }
-            // Row-batched getPixels (~64 JNI calls reusing a ~4KB row buffer instead of 4,096 getPixel calls).
-            val rowBuf = IntArray(width)
-            var idx = 0
-            for (gy in 0 until safeH) {
-                val py = ((gy.toLong() * height) / safeH).toInt().coerceIn(0, height - 1)
-                bitmap.getPixels(rowBuf, 0, width, 0, py, width, 1)
-                for (gx in 0 until safeW) {
-                    val px = ((gx.toLong() * width) / safeW).toInt().coerceIn(0, width - 1)
-                    val argb = rowBuf[px]
-                    val r = (argb shr 16) and 0xFF
-                    val g = (argb shr 8) and 0xFF
-                    val b = argb and 0xFF
-                    // Integer ITU-R BT.601 luma approximation in [0, 255].
-                    val luma = (77 * r + 150 * g + 29 * b) shr 8
-                    out[idx++] = luma.toByte()
+            // Single downscale + single getPixels read avoids 64 full-width JNI row copies on 1220x2712 frames.
+            val scaled = if (width == safeW && height == safeH) {
+                bitmap
+            } else {
+                Bitmap.createScaledBitmap(bitmap, safeW, safeH, true)
+            }
+            val pixels = IntArray(safeW * safeH)
+            try {
+                scaled.getPixels(pixels, 0, safeW, 0, 0, safeW, safeH)
+            } finally {
+                if (scaled !== bitmap && !scaled.isRecycled) {
+                    scaled.recycle()
                 }
+            }
+            for (i in pixels.indices) {
+                val argb = pixels[i]
+                val r = (argb shr 16) and 0xFF
+                val g = (argb shr 8) and 0xFF
+                val b = argb and 0xFF
+                // Integer ITU-R BT.601 luma approximation in [0, 255].
+                out[i] = ((77 * r + 150 * g + 29 * b) shr 8).toByte()
             }
             if (safeW == 64 && safeH == 64) {
                 cachedLuma64 = out
@@ -271,20 +276,21 @@ class BitmapPlatformFrame(
         val sy = dstH.toFloat() / srcH.toFloat()
         val cx = (spec.xPx * sx).coerceIn(0f, (dstW - 1).toFloat())
         val cy = (spec.yPx * sy).coerceIn(0f, (dstH - 1).toFloat())
-        // Draw hollow marker directly in output JPEG pixel space so downsampling never shrinks it to a dot.
-        val radius = spec.radiusPx.coerceIn(10, 20).toFloat()
-        val arm = spec.armPx.coerceIn(radius.toInt() + 6, 30).toFloat()
-        val gap = (radius * 0.48f).coerceAtLeast(5f)
+        // Draw tightened hollow ring (14px -> 10px scaled) + crosshair arms + solid 3px center red dot
+        // directly in output JPEG pixel space so downsampling preserves exact target readability.
+        val radius = (spec.radiusPx * 10f / 14f).coerceIn(8f, 18f)
+        val arm = (spec.armPx * 10f / 14f).coerceIn(radius + 5f, 28f)
+        val gap = (radius * 0.50f).coerceAtLeast(4.5f)
 
         val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeWidth = 4.5f
         }
         val redPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(255, 59, 48)
             style = Paint.Style.STROKE
-            strokeWidth = 2.6f
+            strokeWidth = 2.4f
         }
         for (p in arrayOf(haloPaint, redPaint)) {
             canvas.drawCircle(cx, cy, radius, p)
@@ -293,5 +299,15 @@ class BitmapPlatformFrame(
             canvas.drawLine(cx, cy - arm, cx, cy - gap, p)
             canvas.drawLine(cx, cy + gap, cx, cy + arm, p)
         }
+        val dotHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        val dotRedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 59, 48)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, 3.8f, dotHaloPaint)
+        canvas.drawCircle(cx, cy, 3f, dotRedPaint)
     }
 }

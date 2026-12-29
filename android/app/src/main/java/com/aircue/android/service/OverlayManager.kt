@@ -725,6 +725,7 @@ class OverlayManager(
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
+            fitInsetsTypes = 0
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
         return try {
@@ -1182,6 +1183,7 @@ class OverlayManager(
             textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13f, resources.displayMetrics)
         }
         private val pointerPath = Path()
+        private val screenLoc = IntArray(2)
 
         val annotationCount: Int
             get() = items.size
@@ -1254,6 +1256,15 @@ class OverlayManager(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            // Compensate for any OEM/HyperOS status-bar or window inset offset so screen-pixel annotations stay aligned.
+            getLocationOnScreen(screenLoc)
+            val offsetX = screenLoc[0].toFloat()
+            val offsetY = screenLoc[1].toFloat()
+            canvas.save()
+            if (offsetX != 0f || offsetY != 0f) {
+                canvas.translate(-offsetX, -offsetY)
+            }
+            try {
             val geom = geometry
             if (geom != null) {
                 for (item in items) {
@@ -1307,6 +1318,9 @@ class OverlayManager(
 
             if (pointerVisible) {
                 drawPointerArrow(canvas, pointerX, pointerY)
+            }
+            } finally {
+                canvas.restore()
             }
         }
 

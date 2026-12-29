@@ -22,6 +22,41 @@ class CoordinateAddressRedCrossTest {
         assertEquals(0, w % 14)
         assertEquals(0, h % 14)
         assertTrue(maxOf(w, h) <= 1280)
+
+        // Aspect-ratio optimization matching macOS DesktopCapture.dimensions (<1.2% AR error)
+        val cases = listOf(
+            Triple(1080, 2340, 1120),
+            Triple(1080, 2400, 1280),
+            Triple(1220, 2712, 1280),
+            Triple(1920, 1080, 1280),
+            Triple(1000, 500, 1280),
+        )
+        for ((sw, sh, maxEdge) in cases) {
+            val (tw, th) = CoordinateMapper.scaledDimensions(sw, sh, maxEdge = maxEdge, alignment = 14)
+            assertEquals(0, tw % 14)
+            assertEquals(0, th % 14)
+            assertTrue(maxOf(tw, th) <= maxEdge)
+            assertTrue("Must not upscale $sw x $sh -> $tw x $th", tw <= sw && th <= sh)
+            val err = kotlin.math.abs((tw.toDouble() / th.toDouble()) / (sw.toDouble() / sh.toDouble()) - 1.0)
+            assertTrue("AR error too large for ${sw}x$sh@$maxEdge -> ${tw}x$th: $err", err < 0.012)
+        }
+        assertEquals(504 to 1092, CoordinateMapper.scaledDimensions(1080, 2340, maxEdge = 1120, alignment = 14))
+        assertEquals(980 to 490, CoordinateMapper.scaledDimensions(1000, 500, maxEdge = 1280, alignment = 14))
+
+        // toPhysicalPoint rounds to nearest pixel instead of flooring.
+        val tinyGeo = ScreenGeometry(
+            captureWidth = 100,
+            captureHeight = 100,
+            sourceWidth = 100,
+            sourceHeight = 100,
+            screenWidth = 100,
+            screenHeight = 100,
+            contentRect = IntRect(0, 0, 100, 100),
+            rotation = 0,
+            geometryEpoch = 1L,
+        )
+        // 100 * 509 / 1000 = 50.9 -> roundToInt() = 51 (floor would yield 50)
+        assertEquals(PhysicalPoint(51, 50), CoordinateMapper.toPhysicalPoint(509, 504, tinyGeo))
     }
 
     @Test
@@ -79,6 +114,101 @@ class CoordinateAddressRedCrossTest {
                 CoordinateMode.IMAGE_PIXELS,
                 splitGeo,
             ).isFailure,
+        )
+
+        // NORMALIZED_1000 fallback: coordinates > 1000 that fit within captureWidth+40 x captureHeight+40 convert as pixels.
+        val tallGeo = ScreenGeometry(
+            captureWidth = 574,
+            captureHeight = 1274,
+            sourceWidth = 1080,
+            sourceHeight = 2400,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            contentRect = IntRect(0, 0, 1080, 2400),
+            rotation = 0,
+            geometryEpoch = 1L,
+        )
+        val fallbackClick = CoordinateMapper.normalizeModelAction(
+            Action.Click(287, 1150),
+            CoordinateMode.NORMALIZED_1000,
+            tallGeo,
+        ).getOrThrow() as Action.Click
+        assertEquals(501, fallbackClick.x)
+        assertEquals(903, fallbackClick.y)
+
+        val fallbackDrag = CoordinateMapper.normalizeModelAction(
+            Action.Drag(ActionPoint(287, 1150), ActionPoint(287, 200)),
+            CoordinateMode.NORMALIZED_1000,
+            tallGeo,
+        ).getOrThrow() as Action.Drag
+        assertEquals(501, fallbackDrag.from.x)
+        assertEquals(903, fallbackDrag.from.y)
+        assertEquals(501, fallbackDrag.to.x)
+        assertEquals(157, fallbackDrag.to.y)
+
+        // Out-of-capture coordinates in NORMALIZED_1000 mode stay untouched so ActionValidator rejects them.
+        val untouched = CoordinateMapper.normalizeModelAction(
+            Action.Click(1200, 500),
+            CoordinateMode.NORMALIZED_1000,
+            tallGeo,
+        ).getOrThrow() as Action.Click
+        assertEquals(1200, untouched.x)
+
+        // Slight 1001..1050 overshoots and captureWidth+tolerance edge overshoots in NORMALIZED_1000 mode stay untouched.
+        val wideGeo = ScreenGeometry(
+            captureWidth = 1280,
+            captureHeight = 720,
+            sourceWidth = 1920,
+            sourceHeight = 1080,
+            screenWidth = 1920,
+            screenHeight = 1080,
+            contentRect = IntRect(0, 0, 1920, 1080),
+            rotation = 0,
+            geometryEpoch = 1L,
+        )
+        val slightOvershoot = CoordinateMapper.normalizeModelAction(
+            Action.Click(1020, 500),
+            CoordinateMode.NORMALIZED_1000,
+            wideGeo,
+        ).getOrThrow() as Action.Click
+        assertEquals(1020, slightOvershoot.x)
+
+        val beyondCapture = CoordinateMapper.normalizeModelAction(
+            Action.Click(1290, 500),
+            CoordinateMode.NORMALIZED_1000,
+            wideGeo,
+        ).getOrThrow() as Action.Click
+        assertEquals(1290, beyondCapture.x)
+
+        val slightAnnotate = CoordinateMapper.normalizeModelAction(
+            Action.Annotate(x = 900, y = 10, w = 120, h = 50),
+            CoordinateMode.NORMALIZED_1000,
+            wideGeo,
+        ).getOrThrow() as Action.Annotate
+        assertEquals(900, slightAnnotate.x)
+        assertEquals(120, slightAnnotate.w)
+
+        // Annotate IMAGE_PIXELS mode must fail closed on negative or oversized w/h (no silent coerceIn).
+        assertTrue(
+            CoordinateMapper.normalizeModelAction(
+                Action.Annotate(x = 100, y = 100, w = -5, h = 50),
+                CoordinateMode.IMAGE_PIXELS,
+                wideGeo,
+            ).isFailure
+        )
+        assertTrue(
+            CoordinateMapper.normalizeModelAction(
+                Action.Annotate(x = 100, y = 100, w = 1300, h = 50),
+                CoordinateMode.IMAGE_PIXELS,
+                wideGeo,
+            ).isFailure
+        )
+        assertTrue(
+            CoordinateMapper.normalizeModelAction(
+                Action.Annotate(x = 100, y = 100, w = 50, h = 800),
+                CoordinateMode.IMAGE_PIXELS,
+                wideGeo,
+            ).isFailure
         )
     }
 

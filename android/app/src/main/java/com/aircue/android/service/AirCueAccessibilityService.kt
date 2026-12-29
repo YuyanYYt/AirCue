@@ -10,18 +10,22 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Display
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.aircue.android.safety.ActionPoint
+import com.aircue.android.safety.DestructiveGuard
 import com.aircue.android.safety.GlobalActionType
 import com.aircue.android.safety.IntRect
 import com.aircue.android.safety.PasswordManagerBlocklist
 import com.aircue.android.safety.ReadBudget
 import com.aircue.android.safety.RiskPolicy
 import com.aircue.android.safety.ScreenNode
+import com.aircue.android.safety.TextSecurity
 import com.aircue.android.safety.WindowSnapshot
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -118,6 +122,147 @@ object WindowPrivacyHelper {
         isSelfPackage: Boolean,
     ): Boolean = !isSelfPackage && windowType == WINDOW_TYPE_APPLICATION && isActive
 
+    private val TRAILING_BADGE_REGEX = Regex("""\s*[\(\[（【]\s*\d+\+?\s*[\)\]）】]\s*$""")
+    private val NORMALIZE_STRIP_REGEX = Regex("""(?:(?![+\-¥$€%])[\s\p{P}\p{S}])+""")
+
+    private val IME_ACTION_EXACT_LABELS = setOf(
+        "发送", "搜索", "前往", "确认", "完成",
+        "send", "search", "go", "done", "enter",
+    )
+    private val IME_SIBLING_SAFE_SEARCH_LABELS = setOf(
+        "搜索", "前往", "search", "go",
+    )
+    private val IME_ACTION_FORBIDDEN_KEYWORDS = listOf(
+        "支付", "付款", "转账", "购买", "下单", "提现", "删除", "注销",
+        "发红包", "发送红包", "确认收货", "确认卸载", "发送短信", "确认打款",
+        "拼单确认", "提交订单", "群发", "拨打", "清除", "清空", "恢复出厂", "格式化",
+        "pay", "transfer", "checkout", "delete",
+        "send money", "send sms", "send message",
+    )
+
+    fun isScrollableContainer(className: String, isScrollable: Boolean): Boolean {
+        if (isScrollable) return true
+        val lower = className.lowercase()
+        return lower.contains("recyclerview") ||
+            lower.contains("listview") ||
+            lower.contains("scrollview") ||
+            lower.contains("nestedscrollview") ||
+            lower.contains("viewpager") ||
+            lower.contains("gridview") ||
+            lower.contains("horizontalscrollview")
+    }
+
+    fun stripTrailingBadge(raw: String): String =
+        raw.trim().replace(TRAILING_BADGE_REGEX, "").trim()
+
+    fun normalizeNodeText(raw: String): String {
+        if (raw.isBlank()) return ""
+        val secNorm = TextSecurity.normalizeForSecurity(raw)
+        return stripTrailingBadge(secNorm).replace(NORMALIZE_STRIP_REGEX, "")
+    }
+
+    fun textsMatchNormalized(target: String, live: String): Boolean {
+        if (target == live) return true
+        val normTarget = normalizeNodeText(target)
+        val normLive = normalizeNodeText(live)
+        // Guard symbol-only labels (e.g. "+" vs "-") where punctuation stripping turns both empty.
+        if (normTarget.isEmpty() || normLive.isEmpty()) {
+            return target.trim().lowercase() == live.trim().lowercase()
+        }
+        return normTarget == normLive
+    }
+
+    /** Returns true only when a non-password clickable/long-clickable/checkable container needs descendant label merging. */
+    fun shouldMergeDescendantLabel(
+        isPassword: Boolean,
+        isClickable: Boolean,
+        isLongClickable: Boolean,
+        isCheckable: Boolean,
+        text: String,
+        contentDesc: String,
+    ): Boolean = !isPassword && (isClickable || isLongClickable || isCheckable) && text.isBlank() && contentDesc.isBlank()
+
+    /** Drops an entire merged container label if any visited descendant is a password field. */
+    fun mergeDescendantSegments(
+        segments: List<String>,
+        sawPasswordChild: Boolean,
+        maxChars: Int = 48,
+    ): String = if (sawPasswordChild) "" else segments.joinToString(" ").take(maxChars).trim()
+
+    fun isReasonablePureIconBounds(bounds: IntRect, screenWidth: Int, screenHeight: Int): Boolean {
+        if (bounds.isEmpty) return false
+        val maxW = (screenWidth * 0.4f).toInt().coerceAtLeast(16)
+        val maxH = (screenHeight * 0.4f).toInt().coerceAtLeast(16)
+        return bounds.width in 16..maxW && bounds.height in 16..maxH
+    }
+
+    /**
+     * Assigns IDs `1..maxTotal` balancing labeled interactive nodes, plain labels, and pure icons
+     * so 200 empty toolbar icons can never starve chat rows or text labels.
+     */
+    fun selectBalancedNodes(
+        labeledInteractive: List<ScreenNode>,
+        labels: List<ScreenNode>,
+        icons: List<ScreenNode>,
+        maxTotal: Int = 255,
+    ): List<ScreenNode> {
+        val out = ArrayList<ScreenNode>(minOf(maxTotal, labeledInteractive.size + labels.size + icons.size))
+        var nextId = 1
+        fun appendSlice(src: List<ScreenNode>, from: Int, count: Int): Int {
+            var added = 0
+            var idx = from
+            while (idx < src.size && added < count && nextId <= maxTotal) {
+                out += src[idx++].copy(id = nextId++)
+                added++
+            }
+            return idx
+        }
+        val labeledEnd = appendSlice(labeledInteractive, 0, 160)
+        val labelsEnd = appendSlice(labels, 0, 64)
+        val iconsEnd = appendSlice(icons, 0, 31)
+        appendSlice(labeledInteractive, labeledEnd, maxTotal)
+        appendSlice(labels, labelsEnd, maxTotal)
+        appendSlice(icons, iconsEnd, maxTotal)
+        return out
+    }
+
+    fun isImeActionLabel(text: String, contentDesc: String): Boolean {
+        val normText = TextSecurity.normalizeForSecurity(text).trim()
+        val normDesc = TextSecurity.normalizeForSecurity(contentDesc).trim()
+        val combined = "$normText $normDesc".trim()
+        if (combined.isEmpty()) return false
+        if (DestructiveGuard.isIrreversibleLabel(normText) ||
+            DestructiveGuard.isIrreversibleLabel(normDesc) ||
+            DestructiveGuard.isIrreversibleLabel(combined)
+        ) {
+            return false
+        }
+        val compactCombined = combined.replace(Regex("\\s+"), "")
+        if (IME_ACTION_FORBIDDEN_KEYWORDS.any { kw ->
+                combined.contains(kw) || compactCombined.contains(kw.replace(" ", ""))
+            }
+        ) {
+            return false
+        }
+        return normText in IME_ACTION_EXACT_LABELS || normDesc in IME_ACTION_EXACT_LABELS
+    }
+
+    fun isSafeSiblingSearchLabel(text: String, contentDesc: String): Boolean {
+        if (!isImeActionLabel(text, contentDesc)) return false
+        val normText = TextSecurity.normalizeForSecurity(text).trim()
+        val normDesc = TextSecurity.normalizeForSecurity(contentDesc).trim()
+        return normText in IME_SIBLING_SAFE_SEARCH_LABELS || normDesc in IME_SIBLING_SAFE_SEARCH_LABELS
+    }
+
+    fun isHorizontalSiblingSearchBounds(focused: IntRect, sibling: IntRect): Boolean {
+        if (focused.isEmpty || sibling.isEmpty || sibling == focused) return false
+        val verticalOverlap = sibling.top < focused.bottom && sibling.bottom > focused.top
+        val maxCenterDiff = maxOf(24, maxOf(focused.height, sibling.height) / 2)
+        val verticallyAligned = verticalOverlap && kotlin.math.abs(sibling.centerY - focused.centerY) <= maxCenterDiff
+        val toTheRight = sibling.centerX > focused.centerX && sibling.left >= focused.right - 16
+        return verticallyAligned && toTheRight
+    }
+
     /** Strict consistency check preventing stale viewId, disabled buttons, or cross-window mismatches. */
     fun matchesLiveNode(
         targetWindowId: Int,
@@ -155,8 +300,16 @@ object WindowPrivacyHelper {
         val hasStrongId = targetViewId.isNotEmpty() || targetText.isNotEmpty() || targetContentDesc.isNotEmpty()
         if (hasStrongId) {
             if (targetViewId.isNotEmpty() && liveViewId != targetViewId) return false
-            if (targetText.isNotEmpty() && liveText != targetText) return false
-            if (targetContentDesc.isNotEmpty() && liveContentDesc != targetContentDesc) return false
+            if (targetText.isNotEmpty()) {
+                if (!textsMatchNormalized(targetText, liveText)) return false
+            } else if (liveText.isNotBlank()) {
+                return false
+            }
+            if (targetContentDesc.isNotEmpty()) {
+                if (!textsMatchNormalized(targetContentDesc, liveContentDesc)) return false
+            } else if (liveContentDesc.isNotBlank()) {
+                return false
+            }
             return true
         }
         return true
@@ -218,6 +371,9 @@ object WindowPrivacyHelper {
 class AirCueAccessibilityService : AccessibilityService() {
 
     private val eventCounter = AtomicLong(0L)
+    private val _lastUiEventNanos = AtomicLong(SystemClock.elapsedRealtimeNanos())
+    val lastUiEventNanos: Long
+        get() = _lastUiEventNanos.get()
     private val _uiChangeCount = MutableStateFlow(0L)
     val uiChangeCount: StateFlow<Long> = _uiChangeCount.asStateFlow()
 
@@ -257,9 +413,12 @@ class AirCueAccessibilityService : AccessibilityService() {
     private val recheckEpoch = AtomicLong(0L)
     private val privacyCheckThread = HandlerThread("AirCueA11yPrivacy").apply { start() }
     private val privacyCheckHandler = Handler(privacyCheckThread.looper)
+    private val gestureCallbackThread = HandlerThread("AirCueA11yGesture").apply { start() }
+    private val gestureCallbackHandler = Handler(gestureCallbackThread.looper)
     private val passwordRecheckScheduled = AtomicBoolean(false)
     private val activeGestureToken = AtomicLong(0L)
     private val inFlightGestureDone = AtomicReference<CompletableDeferred<Unit>?>(null)
+    private val activeGestureContinuations = ConcurrentHashMap<CancellableContinuation<Boolean>, () -> Unit>()
 
     @Volatile
     private var destroyed = false
@@ -276,6 +435,17 @@ class AirCueAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun abortAllActiveGestures() {
+        val entries = activeGestureContinuations.entries.toList()
+        for ((cont, abortAction) in entries) {
+            activeGestureContinuations.remove(cont)
+            runCatching { abortAction.invoke() }
+            if (cont.isActive) {
+                runCatching { cont.resume(false) }
+            }
+        }
+    }
+
     private fun teardownPrivacyState() {
         destroyed = true
         synchronized(recheckLock) {
@@ -287,6 +457,7 @@ class AirCueAccessibilityService : AccessibilityService() {
         privacyCheckHandler.removeCallbacksAndMessages(null)
         windowPrivacyStates.clear()
         activeGestureToken.incrementAndGet()
+        abortAllActiveGestures()
         inFlightGestureDone.getAndSet(null)?.complete(Unit)
         drainRecheckCallbacks(verified = false)
     }
@@ -306,6 +477,7 @@ class AirCueAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         teardownPrivacyState()
         privacyCheckThread.quitSafely()
+        gestureCallbackThread.quitSafely()
         ServiceRuntimeBridge.detachAccessibility(this)
         super.onDestroy()
     }
@@ -354,6 +526,7 @@ class AirCueAccessibilityService : AccessibilityService() {
         ) {
             return
         }
+        _lastUiEventNanos.set(SystemClock.elapsedRealtimeNanos())
         val count = eventCounter.incrementAndGet()
         _uiChangeCount.value = count
 
@@ -940,28 +1113,40 @@ class AirCueAccessibilityService : AccessibilityService() {
             (wmBounds?.width() ?: dm.widthPixels).coerceAtLeast(1),
             (wmBounds?.height() ?: dm.heightPixels).coerceAtLeast(1),
         )
-        val interactiveBuf = ArrayList<ScreenNode>(160)
-        val labelBuf = ArrayList<ScreenNode>(120)
-        val maxInteractive = 200
-        val maxLabels = 96
+        val labeledInteractiveBuf = ArrayList<ScreenNode>(160)
+        val iconInteractiveBuf = ArrayList<ScreenNode>(80)
+        val labelBuf = ArrayList<ScreenNode>(128)
+        val maxLabeledInteractive = 180
+        val maxIconInteractive = 80
+        val maxLabels = 128
         var visitedCount = 0
+        val clickActionId = AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.id
         val imeEnterActionId = AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
 
+        data class BfsNodeEntry(
+            val node: AccessibilityNodeInfo,
+            val winId: Int,
+            val depth: Int,
+            val clickableAncestorBounds: IntRect?,
+        )
+
         // BFS traversal (`ArrayDeque`) prevents deep top lists from starving bottom Tab/Pay/Confirm buttons.
-        val queue = ArrayDeque<Triple<AccessibilityNodeInfo, Int, Int>>(64)
+        val queue = ArrayDeque<BfsNodeEntry>(64)
         for ((winId, _, root) in rootsToVisit) {
-            queue.addLast(Triple(root, winId, 0))
+            queue.addLast(BfsNodeEntry(root, winId, 0, null))
         }
         try {
             while (queue.isNotEmpty()) {
                 if (visitedCount >= budget.maxNodes ||
-                    (interactiveBuf.size >= maxInteractive && labelBuf.size >= maxLabels) ||
+                    (labeledInteractiveBuf.size >= maxLabeledInteractive &&
+                        iconInteractiveBuf.size >= maxIconInteractive &&
+                        labelBuf.size >= maxLabels) ||
                     SystemClock.elapsedRealtime() >= deadlineMs
                 ) {
                     truncated = true
                     break
                 }
-                val (node, winId, depth) = queue.removeFirst()
+                val (node, winId, depth, parentClickableAncestorBounds) = queue.removeFirst()
                 try {
                     if (depth > budget.maxDepth) {
                         truncated = true
@@ -978,45 +1163,72 @@ class AirCueAccessibilityService : AccessibilityService() {
                     if (!bounds.isEmpty && !bounds.intersects(screenRect)) {
                         continue
                     }
+                    val nodeClass = node.className?.toString().orEmpty()
+                    val isScrollable = node.isScrollable
+                    val rawClickable = node.isClickable
+                    val isLongClickable = node.isLongClickable
+                    val isCheckable = node.isCheckable
+                    val isEditable = node.isEditable
+                    val isFocused = node.isFocused
+                    val isPassword = node.isPassword
+                    val actions = if (!rawClickable || isEditable) {
+                        runCatching { node.actionList }.getOrNull()
+                    } else {
+                        null
+                    }
+                    val hasClickAction = rawClickable || actions?.any { it.id == clickActionId } == true
+                    val isClickable = rawClickable || hasClickAction
+                    val isInteractive = isClickable || isLongClickable || isCheckable ||
+                        isEditable || isScrollable || isFocused || isPassword
+                    val isScrollContainer = WindowPrivacyHelper.isScrollableContainer(nodeClass, isScrollable)
                     if (!bounds.isEmpty) {
-                        val isClickable = node.isClickable
-                        val isEditable = node.isEditable
-                        val isScrollable = node.isScrollable
-                        val isFocused = node.isFocused
-                        val isPassword = node.isPassword
-                        val isInteractive = isClickable || isEditable || isScrollable ||
-                            isFocused || isPassword
-                        val text = node.text?.toString().orEmpty()
-                        val desc = node.contentDescription?.toString().orEmpty()
-                        // Lazy IPC reads: skip viewIdResourceName / hintText / actionList on non-interactive empty containers.
+                        val text = if (isPassword) "" else node.text?.toString().orEmpty()
+                        var desc = if (isPassword) "" else node.contentDescription?.toString().orEmpty()
+                        // Merge non-clickable descendant text into empty clickable containers (e.g. QQ/WeChat/Settings rows).
+                        if (WindowPrivacyHelper.shouldMergeDescendantLabel(isPassword, isClickable, isLongClickable, isCheckable, text, desc)) {
+                            desc = collectDescendantLabel(node, maxDepth = 3, maxSegments = 3, maxChars = 48)
+                        }
+                        // Lazy IPC reads: skip viewIdResourceName / hintText on non-interactive empty containers.
                         if (WindowPrivacyHelper.shouldReadExtraNodeMetadata(isInteractive, text, desc)) {
-                            if (isInteractive && interactiveBuf.size < maxInteractive) {
-                                val viewId = node.viewIdResourceName.orEmpty()
-                                val hint = if (isEditable) node.hintText?.toString().orEmpty() else ""
-                                val hasImeEnter = isEditable && node.actionList.any { it.id == imeEnterActionId }
-                                interactiveBuf += ScreenNode(
-                                    id = 0,
-                                    className = node.className?.toString().orEmpty(),
-                                    text = text,
-                                    contentDescription = desc,
-                                    viewId = viewId,
-                                    bounds = bounds,
-                                    clickable = isClickable,
-                                    editable = isEditable,
-                                    scrollable = isScrollable,
-                                    focused = isFocused,
-                                    isPassword = isPassword,
-                                    windowId = winId,
-                                    isEnabled = node.isEnabled,
-                                    hintText = hint,
-                                    isMultiLine = if (isEditable) node.isMultiLine else false,
-                                    supportsImeEnter = hasImeEnter,
-                                )
+                            if (isInteractive) {
+                                val hint = if (isEditable && !isPassword) node.hintText?.toString().orEmpty() else ""
+                                val hasLabel = text.isNotBlank() || desc.isNotBlank() || hint.isNotBlank() ||
+                                    isEditable || isFocused || isPassword
+                                val targetBuf = if (hasLabel) labeledInteractiveBuf else iconInteractiveBuf
+                                val cap = if (hasLabel) maxLabeledInteractive else maxIconInteractive
+                                val iconSizeOk = hasLabel || isScrollable ||
+                                    WindowPrivacyHelper.isReasonablePureIconBounds(bounds, screenRect.width, screenRect.height)
+                                if (iconSizeOk && targetBuf.size < cap) {
+                                    val viewId = node.viewIdResourceName.orEmpty()
+                                    val hasImeEnter = isEditable && actions?.any { it.id == imeEnterActionId } == true
+                                    targetBuf += ScreenNode(
+                                        id = 0,
+                                        className = nodeClass,
+                                        text = text,
+                                        contentDescription = desc,
+                                        viewId = viewId,
+                                        bounds = bounds,
+                                        clickable = isClickable,
+                                        editable = isEditable,
+                                        scrollable = isScrollable,
+                                        focused = isFocused,
+                                        isPassword = isPassword,
+                                        windowId = winId,
+                                        isEnabled = node.isEnabled,
+                                        hintText = hint,
+                                        isMultiLine = if (isEditable) node.isMultiLine else false,
+                                        supportsImeEnter = hasImeEnter,
+                                        checked = node.isChecked,
+                                        selected = node.isSelected,
+                                        hasClickableAncestor = parentClickableAncestorBounds != null,
+                                        clickableAncestorBounds = parentClickableAncestorBounds,
+                                    )
+                                }
                             } else if ((text.isNotBlank() || desc.isNotBlank()) && labelBuf.size < maxLabels) {
                                 val viewId = node.viewIdResourceName.orEmpty()
                                 labelBuf += ScreenNode(
                                     id = 0,
-                                    className = node.className?.toString().orEmpty(),
+                                    className = nodeClass,
                                     text = text,
                                     contentDescription = desc,
                                     viewId = viewId,
@@ -1029,11 +1241,21 @@ class AirCueAccessibilityService : AccessibilityService() {
                                     windowId = winId,
                                     isEnabled = node.isEnabled,
                                     hintText = "",
+                                    checked = node.isChecked,
+                                    selected = node.isSelected,
+                                    hasClickableAncestor = parentClickableAncestorBounds != null,
+                                    clickableAncestorBounds = parentClickableAncestorBounds,
                                 )
                             }
                         }
                     }
                     if (depth < budget.maxDepth) {
+                        // Reset clickable ancestor propagation at scrollable container boundaries so list items stay clean.
+                        val nextAncestorBounds = when {
+                            isScrollContainer -> null
+                            isClickable && !bounds.isEmpty -> bounds
+                            else -> parentClickableAncestorBounds
+                        }
                         val childCount = node.childCount
                         for (i in 0 until childCount) {
                             if (visitedCount + queue.size >= budget.maxNodes ||
@@ -1047,7 +1269,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                             } catch (_: Exception) {
                                 null
                             } ?: continue
-                            queue.addLast(Triple(child, winId, depth + 1))
+                            queue.addLast(BfsNodeEntry(child, winId, depth + 1, nextAncestorBounds))
                         }
                     } else if (node.childCount > 0) {
                         truncated = true
@@ -1058,20 +1280,17 @@ class AirCueAccessibilityService : AccessibilityService() {
             }
         } finally {
             while (queue.isNotEmpty()) {
-                recycleQuietly(queue.removeFirst().first)
+                recycleQuietly(queue.removeFirst().node)
             }
         }
 
-        // Assign stable 1..255 IDs prioritizing interactive controls first so bottom buttons never get starved.
-        var nextId = 1
-        for (n in interactiveBuf) {
-            if (nextId > 255) break
-            nodes += n.copy(id = nextId++)
-        }
-        for (n in labelBuf) {
-            if (nextId > 255) break
-            nodes += n.copy(id = nextId++)
-        }
+        // Balanced 1..255 ID assignment: labeled interactive controls first, reserved label quota, then pure icons.
+        nodes += WindowPrivacyHelper.selectBalancedNodes(
+            labeledInteractive = labeledInteractiveBuf,
+            labels = labelBuf,
+            icons = iconInteractiveBuf,
+            maxTotal = 255,
+        )
 
         if (focusedPwd != null && nodes.none { it.isPassword && it.focused }) {
             nodes += focusedPwd
@@ -1095,6 +1314,26 @@ class AirCueAccessibilityService : AccessibilityService() {
 
     fun currentSurface(): Triple<String, String, String> =
         Triple(lastPackageName, lastActivityName, lastWindowTitle)
+
+    fun currentActiveWindowBounds(): IntRect? {
+        val windowList = runCatching { windows ?: emptyList() }.getOrDefault(emptyList())
+        val activeWin = windowList.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive
+        } ?: windowList.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
+        } ?: return null
+        val root = runCatching { activeWin.root }.getOrNull()
+        val isSelf = try {
+            root?.packageName?.toString() == packageName
+        } finally {
+            if (root != null) recycleQuietly(root)
+        }
+        if (isSelf) return null
+        val rect = Rect()
+        runCatching { activeWin.getBoundsInScreen(rect) }.getOrNull() ?: return null
+        val bounds = IntRect(rect.left, rect.top, rect.right, rect.bottom)
+        return if (bounds.isEmpty) null else bounds
+    }
 
     fun currentActiveWindowIdentity(): ActiveWindowIdentity? {
         val windowList = runCatching { windows ?: emptyList() }.getOrDefault(emptyList())
@@ -1206,12 +1445,12 @@ class AirCueAccessibilityService : AccessibilityService() {
         expectedCancelEpoch: Long = 0L,
         cancelEpochProvider: () -> Long = { 0L },
     ): Boolean {
-        if (cancelEpochProvider() != expectedCancelEpoch) return false
+        if (!isServiceAlive() || cancelEpochProvider() != expectedCancelEpoch) return false
         val myToken = activeGestureToken.incrementAndGet()
         inFlightGestureDone.get()?.let { prev ->
             withTimeoutOrNull(200L) { prev.await() }
         }
-        if (cancelEpochProvider() != expectedCancelEpoch || activeGestureToken.get() != myToken) {
+        if (!isServiceAlive() || cancelEpochProvider() != expectedCancelEpoch || activeGestureToken.get() != myToken) {
             return false
         }
         val myDone = CompletableDeferred<Unit>()
@@ -1219,14 +1458,14 @@ class AirCueAccessibilityService : AccessibilityService() {
         val safeCount = count.coerceIn(1, 3)
         try {
             repeat(safeCount) { idx ->
-                if (cancelEpochProvider() != expectedCancelEpoch || activeGestureToken.get() != myToken) {
+                if (!isServiceAlive() || cancelEpochProvider() != expectedCancelEpoch || activeGestureToken.get() != myToken) {
                     return false
                 }
                 val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-                val stroke = GestureDescription.StrokeDescription(path, 0L, 68L)
+                val stroke = GestureDescription.StrokeDescription(path, 0L, 38L)
                 val gesture = GestureDescription.Builder().addStroke(stroke).build()
                 // A10: Abort remaining taps immediately if any tap fails or is cancelled.
-                if (!dispatchGestureSuspend(gesture, expectedCancelEpoch, cancelEpochProvider, myToken)) {
+                if (!dispatchGestureSuspend(gesture, expectedCancelEpoch, cancelEpochProvider, myToken, strokeTotalMs = 38L)) {
                     return false
                 }
                 if (idx < safeCount - 1) {
@@ -1320,11 +1559,18 @@ class AirCueAccessibilityService : AccessibilityService() {
         return try {
             val ok = live.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (!ok) {
-                // Walk up at most 5 clickable ancestors (ADV-He09)
+                // Walk up at most 5 enabled, visible clickable ancestors; stop at scrollable container boundaries.
                 var p = live.parent
                 var depth = 0
                 while (p != null && depth < 5) {
-                    val clicked = p.isClickable && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    val pClass = p.className?.toString().orEmpty()
+                    if (WindowPrivacyHelper.isScrollableContainer(pClass, p.isScrollable)) {
+                        recycleQuietly(p)
+                        return false
+                    }
+                    val canClick = p.isEnabled && p.isVisibleToUser &&
+                        (p.isClickable || hasActionClick(p))
+                    val clicked = canClick && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     val next = if (clicked) null else p.parent
                     recycleQuietly(p)
                     if (clicked) return true
@@ -1538,13 +1784,236 @@ class AirCueAccessibilityService : AccessibilityService() {
         expectedViewId: String = "",
         expectedClassName: String = "",
     ): Boolean {
+        if (!isServiceAlive() || hasPasswordFocus() || isCurrentWindowLikelySecure()) return false
         val node = findFocusedEditableNode(expectedPkg, expectedWindowId, expectedViewId, expectedClassName)
             ?: return false
         return try {
             if (node.isPassword) return false
-            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                return true
+            }
+            if (clickSiblingImeActionButton(node)) {
+                return true
+            }
+            clickImeWindowActionKey()
         } finally {
             recycleQuietly(node)
+        }
+    }
+
+    fun performTabForward(
+        expectedPkg: String = "",
+        expectedWindowId: Int = 0,
+    ): Boolean {
+        if (!isServiceAlive() || hasPasswordFocus() || isCurrentWindowLikelySecure()) return false
+        val current = findFocusedEditableNode(expectedPkg, expectedWindowId)
+            ?: run {
+                val focused = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+                    ?: return false
+                val pkg = focused.packageName?.toString().orEmpty()
+                if (pkg == packageName ||
+                    focused.isPassword ||
+                    !focused.isEnabled ||
+                    !focused.isVisibleToUser ||
+                    (expectedPkg.isNotEmpty() && pkg != expectedPkg) ||
+                    (expectedWindowId > 0 && focused.windowId > 0 && focused.windowId != expectedWindowId)
+                ) {
+                    recycleQuietly(focused)
+                    return false
+                }
+                focused
+            }
+        return try {
+            if (current.isPassword) return false
+            val requiredPkg = expectedPkg.ifEmpty { current.packageName?.toString().orEmpty() }
+            val next = runCatching { current.focusSearch(View.FOCUS_FORWARD) }.getOrNull()
+                ?: return false
+            try {
+                val nextPkg = next.packageName?.toString().orEmpty()
+                if (nextPkg.isEmpty() || nextPkg == packageName || next.isPassword || !next.isEnabled || !next.isVisibleToUser) {
+                    return false
+                }
+                if (requiredPkg.isNotEmpty() && nextPkg != requiredPkg) {
+                    return false
+                }
+                if (expectedWindowId > 0 && next.windowId > 0 && next.windowId != expectedWindowId) {
+                    return false
+                }
+                return next.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            } finally {
+                recycleQuietly(next)
+            }
+        } finally {
+            recycleQuietly(current)
+        }
+    }
+
+    private fun hasActionClick(node: AccessibilityNodeInfo): Boolean =
+        runCatching {
+            node.actionList?.any { it.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK.id } == true
+        }.getOrDefault(false)
+
+    private fun collectDescendantLabel(
+        container: AccessibilityNodeInfo,
+        maxDepth: Int = 3,
+        maxSegments: Int = 3,
+        maxChars: Int = 48,
+    ): String {
+        if (container.isPassword) return ""
+        val parts = ArrayList<String>(maxSegments)
+        var totalLen = 0
+        var visited = 0
+        val maxVisited = 24
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>(12)
+        try {
+            val initialCount = container.childCount
+            for (i in 0 until initialCount) {
+                if (visited + queue.size >= maxVisited) break
+                val child = runCatching { container.getChild(i) }.getOrNull() ?: continue
+                queue.addLast(child to 1)
+            }
+            while (queue.isNotEmpty() && parts.size < maxSegments && totalLen < maxChars && visited < maxVisited) {
+                val (child, depth) = queue.removeFirst()
+                visited++
+                try {
+                    if (child.isPassword) return ""
+                    if (!child.isVisibleToUser) continue
+                    val childClass = child.className?.toString().orEmpty()
+                    // Stop descending at another clickable/editable/scrollable boundary so rows stay distinct.
+                    if (child.isClickable || child.isEditable || hasActionClick(child) ||
+                        WindowPrivacyHelper.isScrollableContainer(childClass, child.isScrollable)
+                    ) {
+                        continue
+                    }
+                    val t = child.text?.toString()?.trim().orEmpty()
+                    val d = child.contentDescription?.toString()?.trim().orEmpty()
+                    val segment = t.ifEmpty { d }
+                    if (segment.isNotEmpty() && parts.none { it == segment }) {
+                        parts += segment
+                        totalLen += segment.length + (if (parts.size > 1) 1 else 0)
+                    }
+                    if (depth < maxDepth && parts.size < maxSegments && totalLen < maxChars) {
+                        val subCount = child.childCount
+                        for (i in 0 until subCount) {
+                            if (visited + queue.size >= maxVisited) break
+                            val sub = runCatching { child.getChild(i) }.getOrNull() ?: continue
+                            queue.addLast(sub to depth + 1)
+                        }
+                    }
+                } finally {
+                    recycleQuietly(child)
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                recycleQuietly(queue.removeFirst().first)
+            }
+        }
+        return WindowPrivacyHelper.mergeDescendantSegments(parts, sawPasswordChild = false, maxChars = maxChars)
+    }
+
+    private fun clickSiblingImeActionButton(focusedNode: AccessibilityNodeInfo): Boolean {
+        if (!isServiceAlive() || hasPasswordFocus() || isCurrentWindowLikelySecure() || focusedNode.isPassword) {
+            return false
+        }
+        val focusedRect = Rect()
+        focusedNode.getBoundsInScreen(focusedRect)
+        val focusedIntRect = IntRect(focusedRect.left, focusedRect.top, focusedRect.right, focusedRect.bottom)
+        if (focusedIntRect.isEmpty) return false
+        val ancestor = runCatching { focusedNode.parent }.getOrNull() ?: return false
+        return try {
+            val ancClass = ancestor.className?.toString().orEmpty()
+            if (WindowPrivacyHelper.isScrollableContainer(ancClass, ancestor.isScrollable)) {
+                return false
+            }
+            val count = ancestor.childCount
+            val sibRect = Rect()
+            for (i in 0 until count) {
+                val sib = runCatching { ancestor.getChild(i) }.getOrNull() ?: continue
+                try {
+                    if (!sib.isVisibleToUser || !sib.isEnabled || sib.isPassword || sib.isEditable) continue
+                    sib.getBoundsInScreen(sibRect)
+                    val sibIntRect = IntRect(sibRect.left, sibRect.top, sibRect.right, sibRect.bottom)
+                    if (!WindowPrivacyHelper.isHorizontalSiblingSearchBounds(focusedIntRect, sibIntRect)) continue
+                    if (!(sib.isClickable || hasActionClick(sib))) continue
+                    val t = sib.text?.toString().orEmpty()
+                    val d = sib.contentDescription?.toString().orEmpty()
+                    // Only allow safe horizontal search/go siblings; never auto-click external send/confirm buttons.
+                    if (WindowPrivacyHelper.isSafeSiblingSearchLabel(t, d) &&
+                        !hasPasswordFocus() &&
+                        !isCurrentWindowLikelySecure() &&
+                        sib.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    ) {
+                        return true
+                    }
+                } finally {
+                    recycleQuietly(sib)
+                }
+            }
+            false
+        } finally {
+            recycleQuietly(ancestor)
+        }
+    }
+
+    private fun clickImeWindowActionKey(): Boolean {
+        if (!isServiceAlive() || hasPasswordFocus() || isCurrentWindowLikelySecure()) return false
+        val imeWin = runCatching {
+            windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        }.getOrNull() ?: return false
+        val root = runCatching { imeWin.root }.getOrNull() ?: return false
+        val imeBounds = Rect()
+        runCatching { imeWin.getBoundsInScreen(imeBounds) }
+        val minActionX = if (imeBounds.width() > 0) imeBounds.left + (imeBounds.width() * 0.55f).toInt() else 0
+        val minActionY = if (imeBounds.height() > 0) imeBounds.top + (imeBounds.height() * 0.45f).toInt() else 0
+        val rectBuf = Rect()
+        val deadline = SystemClock.elapsedRealtime() + 40L
+        var visited = 0
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>(32)
+        queue.addLast(root to 0)
+        try {
+            while (queue.isNotEmpty() && visited < 160 && SystemClock.elapsedRealtime() < deadline) {
+                val (node, depth) = queue.removeFirst()
+                visited++
+                var keepNode = false
+                try {
+                    if (!node.isVisibleToUser) continue
+                    if (node.isEnabled && !node.isPassword && (node.isClickable || hasActionClick(node))) {
+                        val t = node.text?.toString().orEmpty()
+                        val d = node.contentDescription?.toString().orEmpty()
+                        if (WindowPrivacyHelper.isImeActionLabel(t, d)) {
+                            node.getBoundsInScreen(rectBuf)
+                            if (rectBuf.centerX() >= minActionX && rectBuf.centerY() >= minActionY) {
+                                val score = rectBuf.bottom + rectBuf.right
+                                if (score > bestScore) {
+                                    bestNode?.let { recycleQuietly(it) }
+                                    bestNode = node
+                                    bestScore = score
+                                    keepNode = true
+                                }
+                            }
+                        }
+                    }
+                    if (depth < 16) {
+                        val count = node.childCount
+                        for (i in 0 until count) {
+                            if (visited + queue.size >= 160 || SystemClock.elapsedRealtime() >= deadline) break
+                            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                            queue.addLast(child to depth + 1)
+                        }
+                    }
+                } finally {
+                    if (!keepNode) recycleQuietly(node)
+                }
+            }
+            return bestNode?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        } finally {
+            bestNode?.let { recycleQuietly(it) }
+            while (queue.isNotEmpty()) {
+                recycleQuietly(queue.removeFirst().first)
+            }
         }
     }
 
@@ -1650,7 +2119,9 @@ class AirCueAccessibilityService : AccessibilityService() {
 
     private fun findLiveNode(target: ScreenNode, targetPackageName: String): AccessibilityNodeInfo? {
         val rectBuf = Rect()
-        val deadline = SystemClock.elapsedRealtime() + 80L
+        val deadline = SystemClock.elapsedRealtime() + 120L
+        val maxNodes = 1000
+        val maxDepth = 60
         var visited = 0
         val expectedPkg = targetPackageName.ifEmpty { lastPackageName }
         val windowList = try {
@@ -1664,47 +2135,169 @@ class AirCueAccessibilityService : AccessibilityService() {
             else 2
         }
         val boundsTolPx = maxOf(24, (10f * resources.displayMetrics.density).toInt())
-        fun search(node: AccessibilityNodeInfo, winId: Int, rootPkg: String, depth: Int): AccessibilityNodeInfo? {
-            if (depth > 48 || visited++ >= 400 || SystemClock.elapsedRealtime() >= deadline) return null
-            if (!node.isVisibleToUser) return null
+
+        fun matchesCandidate(node: AccessibilityNodeInfo, winId: Int, rootPkg: String): Boolean {
+            if (node.isPassword && !target.isPassword) return false
+            if (!node.isVisibleToUser) return false
             node.getBoundsInScreen(rectBuf)
             val liveBounds = IntRect(rectBuf.left, rectBuf.top, rectBuf.right, rectBuf.bottom)
             val livePkg = node.packageName?.toString().orEmpty().ifEmpty { rootPkg }
-            val matched = WindowPrivacyHelper.matchesLiveNode(
-                targetWindowId = target.windowId,
-                liveWindowId = winId,
-                targetPackage = expectedPkg,
-                livePackage = livePkg,
-                targetClassName = target.className,
-                liveClassName = node.className?.toString().orEmpty(),
-                targetViewId = target.viewId,
-                liveViewId = node.viewIdResourceName.orEmpty(),
-                targetText = target.text,
-                liveText = node.text?.toString().orEmpty(),
-                targetContentDesc = target.contentDescription,
-                liveContentDesc = node.contentDescription?.toString().orEmpty(),
-                targetClickable = target.clickable,
-                liveClickable = node.isClickable,
-                targetEditable = target.editable,
-                liveEditable = node.isEditable,
-                liveEnabled = node.isEnabled,
-                targetBounds = target.bounds,
-                liveBounds = liveBounds,
-                boundsTolerancePx = boundsTolPx,
-            )
-            if (matched) return node
-            for (i in 0 until node.childCount) {
-                if (visited >= 400 || SystemClock.elapsedRealtime() >= deadline) break
-                val child = try { node.getChild(i) } catch (_: Exception) { null } ?: continue
-                val found = search(child, winId, rootPkg, depth + 1)
-                if (found != null) {
-                    if (found !== child) recycleQuietly(child)
-                    return found
-                }
-                recycleQuietly(child)
+            val liveClickable = node.isClickable || hasActionClick(node)
+            val liveText = node.text?.toString().orEmpty()
+            val liveRawDesc = node.contentDescription?.toString().orEmpty()
+            if (WindowPrivacyHelper.matchesLiveNode(
+                    targetWindowId = target.windowId,
+                    liveWindowId = winId,
+                    targetPackage = expectedPkg,
+                    livePackage = livePkg,
+                    targetClassName = target.className,
+                    liveClassName = node.className?.toString().orEmpty(),
+                    targetViewId = target.viewId,
+                    liveViewId = node.viewIdResourceName.orEmpty(),
+                    targetText = target.text,
+                    liveText = liveText,
+                    targetContentDesc = target.contentDescription,
+                    liveContentDesc = liveRawDesc,
+                    targetClickable = target.clickable,
+                    liveClickable = liveClickable,
+                    targetEditable = target.editable,
+                    liveEditable = node.isEditable,
+                    liveEnabled = node.isEnabled,
+                    targetBounds = target.bounds,
+                    liveBounds = liveBounds,
+                    boundsTolerancePx = boundsTolPx,
+                )
+            ) {
+                return true
             }
-            return null
+            // Support containers whose snapshot contentDescription was merged from non-clickable descendants.
+            if (target.text.isBlank() && target.contentDescription.isNotBlank() &&
+                WindowPrivacyHelper.shouldMergeDescendantLabel(
+                    isPassword = node.isPassword,
+                    isClickable = liveClickable,
+                    isLongClickable = node.isLongClickable,
+                    isCheckable = node.isCheckable,
+                    text = liveText,
+                    contentDesc = liveRawDesc,
+                ) &&
+                WindowPrivacyHelper.matchesLiveNode(
+                    targetWindowId = target.windowId,
+                    liveWindowId = winId,
+                    targetPackage = expectedPkg,
+                    livePackage = livePkg,
+                    targetClassName = target.className,
+                    liveClassName = node.className?.toString().orEmpty(),
+                    targetViewId = target.viewId,
+                    liveViewId = node.viewIdResourceName.orEmpty(),
+                    targetText = "",
+                    liveText = "",
+                    targetContentDesc = "",
+                    liveContentDesc = "",
+                    targetClickable = target.clickable,
+                    liveClickable = liveClickable,
+                    targetEditable = target.editable,
+                    liveEditable = node.isEditable,
+                    liveEnabled = node.isEnabled,
+                    targetBounds = target.bounds,
+                    liveBounds = liveBounds,
+                    boundsTolerancePx = boundsTolPx,
+                )
+            ) {
+                val mergedDesc = collectDescendantLabel(node, maxDepth = 3, maxSegments = 3, maxChars = 48)
+                if (mergedDesc.isNotBlank() &&
+                    WindowPrivacyHelper.textsMatchNormalized(target.contentDescription, mergedDesc)
+                ) {
+                    return true
+                }
+            }
+            return false
         }
+
+        fun checkFastList(
+            candidates: List<AccessibilityNodeInfo>?,
+            winId: Int,
+            rootPkg: String,
+        ): AccessibilityNodeInfo? {
+            if (candidates.isNullOrEmpty()) return null
+            var match: AccessibilityNodeInfo? = null
+            var idx = 0
+            try {
+                while (idx < candidates.size) {
+                    val cand = candidates[idx]
+                    var kept = false
+                    try {
+                        if (match == null &&
+                            SystemClock.elapsedRealtime() < deadline &&
+                            matchesCandidate(cand, winId, rootPkg)
+                        ) {
+                            match = cand
+                            kept = true
+                        }
+                    } finally {
+                        if (!kept) recycleQuietly(cand)
+                        idx++
+                    }
+                }
+                return match
+            } finally {
+                while (idx < candidates.size) {
+                    recycleQuietly(candidates[idx++])
+                }
+            }
+        }
+
+        fun searchWindow(root: AccessibilityNodeInfo, winId: Int, rootPkg: String): AccessibilityNodeInfo? {
+            // Fast path 1: viewId lookup
+            if (target.viewId.isNotBlank()) {
+                val byId = runCatching { root.findAccessibilityNodeInfosByViewId(target.viewId) }.getOrNull()
+                checkFastList(byId, winId, rootPkg)?.let { return it }
+            }
+            // Fast path 2: text lookup (trimmed, plus badge-stripped query if different)
+            val trimmed = target.text.trim()
+            if (trimmed.isNotBlank()) {
+                val byText = runCatching { root.findAccessibilityNodeInfosByText(trimmed) }.getOrNull()
+                checkFastList(byText, winId, rootPkg)?.let { return it }
+                val stripped = WindowPrivacyHelper.stripTrailingBadge(trimmed)
+                if (stripped.isNotBlank() && stripped != trimmed) {
+                    val byStripped = runCatching { root.findAccessibilityNodeInfosByText(stripped) }.getOrNull()
+                    checkFastList(byStripped, winId, rootPkg)?.let { return it }
+                }
+            }
+            // Fallback: BFS matching snapshotWindow's breadth-first order and 1000-node budget.
+            val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>(64)
+            queue.addLast(root to 0)
+            try {
+                while (queue.isNotEmpty() && visited < maxNodes && SystemClock.elapsedRealtime() < deadline) {
+                    val (node, depth) = queue.removeFirst()
+                    visited++
+                    var keepNode = false
+                    try {
+                        if (depth > maxDepth || !node.isVisibleToUser) continue
+                        if (matchesCandidate(node, winId, rootPkg)) {
+                            keepNode = true
+                            return node
+                        }
+                        if (depth < maxDepth) {
+                            val count = node.childCount
+                            for (i in 0 until count) {
+                                if (visited + queue.size >= maxNodes || SystemClock.elapsedRealtime() >= deadline) break
+                                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                                queue.addLast(child to depth + 1)
+                            }
+                        }
+                    } finally {
+                        if (!keepNode && node !== root) recycleQuietly(node)
+                    }
+                }
+                return null
+            } finally {
+                while (queue.isNotEmpty()) {
+                    val pending = queue.removeFirst().first
+                    if (pending !== root) recycleQuietly(pending)
+                }
+            }
+        }
+
         if (orderedWindows.isEmpty()) {
             val fallback = try { rootInActiveWindow } catch (_: Exception) { null } ?: return null
             val fbPkg = fallback.packageName?.toString().orEmpty()
@@ -1715,7 +2308,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                 recycleQuietly(fallback)
                 return null
             }
-            val hit = search(fallback, fallback.windowId, fbPkg, 0)
+            val hit = searchWindow(fallback, fallback.windowId, fbPkg)
             if (hit !== fallback) recycleQuietly(fallback)
             return hit
         }
@@ -1732,13 +2325,13 @@ class AirCueAccessibilityService : AccessibilityService() {
                 recycleQuietly(root)
                 continue
             }
-            val hit = search(root, win.id, rootPkg, 0)
+            val hit = searchWindow(root, win.id, rootPkg)
             if (hit != null) {
                 if (hit !== root) recycleQuietly(root)
                 return hit
             }
             recycleQuietly(root)
-            if (visited >= 400 || SystemClock.elapsedRealtime() >= deadline) break
+            if (visited >= maxNodes || SystemClock.elapsedRealtime() >= deadline) break
         }
         return null
     }
@@ -1757,7 +2350,7 @@ class AirCueAccessibilityService : AccessibilityService() {
         expectedCancelEpoch: Long,
         cancelEpochProvider: () -> Long,
     ): Boolean {
-        if (segments.isEmpty()) return false
+        if (!isServiceAlive() || segments.isEmpty()) return false
         if (cancelEpochProvider() != expectedCancelEpoch) return false
 
         val myToken = activeGestureToken.incrementAndGet()
@@ -1765,105 +2358,120 @@ class AirCueAccessibilityService : AccessibilityService() {
         inFlightGestureDone.get()?.let { prev ->
             withTimeoutOrNull(200L) { prev.await() }
         }
-        if (cancelEpochProvider() != expectedCancelEpoch || activeGestureToken.get() != myToken) {
+        if (!isServiceAlive() || cancelEpochProvider() != expectedCancelEpoch || activeGestureToken.get() != myToken) {
             return false
         }
         val myDone = CompletableDeferred<Unit>()
         inFlightGestureDone.set(myDone)
+        val timeoutMs = segments.sumOf { it.durationMs.coerceAtLeast(0L) } + 1500L
 
-        return suspendCancellableCoroutine { cont ->
-            val coroutineCancelled = AtomicBoolean(false)
-            val finished = AtomicBoolean(false)
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    val coroutineCancelled = AtomicBoolean(false)
+                    val finished = AtomicBoolean(false)
 
-            fun complete(result: Boolean) {
-                if (finished.compareAndSet(false, true)) {
-                    myDone.complete(Unit)
-                    inFlightGestureDone.compareAndSet(myDone, null)
-                    if (cont.isActive) cont.resume(result)
-                }
-            }
-
-            fun isCancelledNow(): Boolean =
-                coroutineCancelled.get() ||
-                    cancelEpochProvider() != expectedCancelEpoch ||
-                    activeGestureToken.get() != myToken
-
-            cont.invokeOnCancellation {
-                coroutineCancelled.set(true)
-            }
-
-            fun dispatchSegment(index: Int, prevStroke: GestureDescription.StrokeDescription?) {
-                val seg = segments[index]
-                if (isCancelledNow()) {
-                    complete(false)
-                    return
-                }
-                val path = buildSegmentPath(seg)
-                val stroke = runCatching {
-                    if (prevStroke == null) {
-                        GestureDescription.StrokeDescription(path, 0L, seg.durationMs, seg.willContinue)
-                    } else {
-                        prevStroke.continueStroke(path, 0L, seg.durationMs, seg.willContinue)
+                    fun complete(result: Boolean) {
+                        if (finished.compareAndSet(false, true)) {
+                            activeGestureContinuations.remove(cont)
+                            myDone.complete(Unit)
+                            inFlightGestureDone.compareAndSet(myDone, null)
+                            if (cont.isActive) cont.resume(result)
+                        }
                     }
-                }.getOrNull()
-                if (stroke == null) {
-                    complete(false)
-                    return
-                }
-                val gesture = GestureDescription.Builder().addStroke(stroke).build()
-                val accepted = try {
-                    dispatchGesture(
-                        gesture,
-                        object : GestureResultCallback() {
-                            override fun onCompleted(gestureDescription: GestureDescription?) {
-                                if (!seg.willContinue) {
-                                    complete(!isCancelledNow())
-                                    return
-                                }
-                                if (isCancelledNow()) {
-                                    // ADV-R2-He02: Emit a clean lift ONLY when cancelled without a newer gesture taking over.
-                                    if (activeGestureToken.get() == myToken && isServiceAlive()) {
-                                        val lastPt = seg.points.last()
-                                        val liftPath = Path().apply { moveTo(lastPt.x, lastPt.y) }
-                                        val liftStroke = runCatching {
-                                            stroke.continueStroke(liftPath, 0L, 10L, false)
-                                        }.getOrNull()
-                                        if (liftStroke != null) {
-                                            val liftGesture = GestureDescription.Builder().addStroke(liftStroke).build()
-                                            val liftAccepted = runCatching {
-                                                dispatchGesture(
-                                                    liftGesture,
-                                                    object : GestureResultCallback() {
-                                                        override fun onCompleted(gd: GestureDescription?) = complete(false)
-                                                        override fun onCancelled(gd: GestureDescription?) = complete(false)
-                                                    },
-                                                    null,
-                                                )
-                                            }.getOrDefault(false)
-                                            if (liftAccepted) return
+
+                    fun isCancelledNow(): Boolean =
+                        !isServiceAlive() ||
+                            coroutineCancelled.get() ||
+                            cancelEpochProvider() != expectedCancelEpoch ||
+                            activeGestureToken.get() != myToken
+
+                    activeGestureContinuations[cont] = {
+                        coroutineCancelled.set(true)
+                        complete(false)
+                    }
+                    cont.invokeOnCancellation {
+                        coroutineCancelled.set(true)
+                        activeGestureContinuations.remove(cont)
+                    }
+
+                    fun dispatchSegment(index: Int, prevStroke: GestureDescription.StrokeDescription?) {
+                        val seg = segments[index]
+                        if (isCancelledNow()) {
+                            complete(false)
+                            return
+                        }
+                        val path = buildSegmentPath(seg)
+                        val stroke = runCatching {
+                            if (prevStroke == null) {
+                                GestureDescription.StrokeDescription(path, 0L, seg.durationMs, seg.willContinue)
+                            } else {
+                                prevStroke.continueStroke(path, 0L, seg.durationMs, seg.willContinue)
+                            }
+                        }.getOrNull()
+                        if (stroke == null) {
+                            complete(false)
+                            return
+                        }
+                        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                        val accepted = try {
+                            dispatchGesture(
+                                gesture,
+                                object : GestureResultCallback() {
+                                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                                        if (!seg.willContinue) {
+                                            complete(!isCancelledNow())
+                                            return
                                         }
+                                        if (isCancelledNow()) {
+                                            // ADV-R2-He02: Emit a clean lift ONLY when cancelled without a newer gesture taking over.
+                                            if (activeGestureToken.get() == myToken && isServiceAlive()) {
+                                                val lastPt = seg.points.last()
+                                                val liftPath = Path().apply { moveTo(lastPt.x, lastPt.y) }
+                                                val liftStroke = runCatching {
+                                                    stroke.continueStroke(liftPath, 0L, 10L, false)
+                                                }.getOrNull()
+                                                if (liftStroke != null) {
+                                                    val liftGesture = GestureDescription.Builder().addStroke(liftStroke).build()
+                                                    val liftAccepted = runCatching {
+                                                        dispatchGesture(
+                                                            liftGesture,
+                                                            object : GestureResultCallback() {
+                                                                override fun onCompleted(gd: GestureDescription?) = complete(false)
+                                                                override fun onCancelled(gd: GestureDescription?) = complete(false)
+                                                            },
+                                                            gestureCallbackHandler,
+                                                        )
+                                                    }.getOrDefault(false)
+                                                    if (liftAccepted) return
+                                                }
+                                            }
+                                            complete(false)
+                                            return
+                                        }
+                                        dispatchSegment(index + 1, stroke)
                                     }
-                                    complete(false)
-                                    return
-                                }
-                                dispatchSegment(index + 1, stroke)
-                            }
 
-                            override fun onCancelled(gestureDescription: GestureDescription?) {
-                                complete(false)
-                            }
-                        },
-                        null,
-                    )
-                } catch (_: Exception) {
-                    false
-                }
-                if (!accepted) {
-                    complete(false)
-                }
-            }
+                                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                                        complete(false)
+                                    }
+                                },
+                                gestureCallbackHandler,
+                            )
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (!accepted) {
+                            complete(false)
+                        }
+                    }
 
-            dispatchSegment(0, null)
+                    dispatchSegment(0, null)
+                }
+            } ?: false
+        } finally {
+            myDone.complete(Unit)
+            inFlightGestureDone.compareAndSet(myDone, null)
         }
     }
 
@@ -1872,31 +2480,56 @@ class AirCueAccessibilityService : AccessibilityService() {
         expectedCancelEpoch: Long = 0L,
         cancelEpochProvider: () -> Long = { 0L },
         expectedToken: Long? = null,
-    ): Boolean =
-        suspendCancellableCoroutine { cont ->
-            val accepted = try {
-                dispatchGesture(
-                    gesture,
-                    object : GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            val stillValid = cancelEpochProvider() == expectedCancelEpoch &&
-                                (expectedToken == null || activeGestureToken.get() == expectedToken)
-                            if (cont.isActive) cont.resume(stillValid)
-                        }
+        strokeTotalMs: Long = 100L,
+    ): Boolean {
+        if (!isServiceAlive()) return false
+        val timeoutMs = strokeTotalMs.coerceAtLeast(0L) + 1500L
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val finished = AtomicBoolean(false)
 
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(false)
-                        }
-                    },
-                    null,
-                )
-            } catch (_: Exception) {
-                false
+                fun finish(result: Boolean) {
+                    if (finished.compareAndSet(false, true)) {
+                        activeGestureContinuations.remove(cont)
+                        if (cont.isActive) cont.resume(result)
+                    }
+                }
+
+                activeGestureContinuations[cont] = { finish(false) }
+                cont.invokeOnCancellation {
+                    finished.set(true)
+                    activeGestureContinuations.remove(cont)
+                }
+                if (!isServiceAlive()) {
+                    finish(false)
+                    return@suspendCancellableCoroutine
+                }
+                val accepted = try {
+                    dispatchGesture(
+                        gesture,
+                        object : GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                val stillValid = isServiceAlive() &&
+                                    cancelEpochProvider() == expectedCancelEpoch &&
+                                    (expectedToken == null || activeGestureToken.get() == expectedToken)
+                                finish(stillValid)
+                            }
+
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                finish(false)
+                            }
+                        },
+                        gestureCallbackHandler,
+                    )
+                } catch (_: Exception) {
+                    false
+                }
+                if (!accepted) {
+                    finish(false)
+                }
             }
-            if (!accepted && cont.isActive) {
-                cont.resume(false)
-            }
-        }
+        } ?: false
+    }
 
     private fun detectSecureHint(event: AccessibilityEvent): Boolean {
         val cls = event.className?.toString().orEmpty().lowercase()
@@ -1918,6 +2551,20 @@ class AirCueAccessibilityService : AccessibilityService() {
             md.update(n.viewId.toByteArray(Charsets.UTF_8))
             md.update(n.text.take(24).toByteArray(Charsets.UTF_8))
             md.update("${n.bounds.centerX},${n.bounds.centerY}".toByteArray(Charsets.UTF_8))
+        }
+        // Cover checked/selected/focused/enabled states for ALL visible interactive nodes (not just first 32).
+        md.update(1.toByte())
+        for (n in nodes) {
+            if (n.clickable || n.editable || n.scrollable || n.focused || n.checked || n.selected || n.isPassword) {
+                md.update(n.viewId.toByteArray(Charsets.UTF_8))
+                md.update((if (n.checked) 1 else 0).toByte())
+                md.update((if (n.selected) 1 else 0).toByte())
+                md.update((if (n.focused) 1 else 0).toByte())
+                md.update((if (n.isEnabled) 1 else 0).toByte())
+                md.update(n.text.take(16).toByteArray(Charsets.UTF_8))
+                md.update(n.contentDescription.take(16).toByteArray(Charsets.UTF_8))
+                md.update("${n.bounds.left},${n.bounds.top}".toByteArray(Charsets.UTF_8))
+            }
         }
         val d = md.digest()
         val sb = StringBuilder(16)

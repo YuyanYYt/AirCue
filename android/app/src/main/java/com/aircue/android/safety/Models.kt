@@ -84,6 +84,10 @@ data class ScreenNode(
     val hintText: String = "",
     val isMultiLine: Boolean = false,
     val supportsImeEnter: Boolean = false,
+    val checked: Boolean = false,
+    val selected: Boolean = false,
+    val hasClickableAncestor: Boolean = false,
+    val clickableAncestorBounds: IntRect? = null,
 )
 
 data class WindowSnapshot(

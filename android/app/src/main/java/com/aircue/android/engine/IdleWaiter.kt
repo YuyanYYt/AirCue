@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -45,7 +46,8 @@ class IdleWaiter(
     private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
     private val changeThreshold: Double = DEFAULT_CHANGE_THRESHOLD,
     private val nanoClock: () -> Long = System::nanoTime,
-    private val sleeper: suspend (Long) -> Unit = { delay(it) }
+    private val sleeper: suspend (Long) -> Unit = { delay(it) },
+    private val lastEventNanosProvider: (() -> Long)? = null,
 ) {
     init {
         require(quietMs >= 0) { "quietMs must be >= 0" }
@@ -80,7 +82,7 @@ class IdleWaiter(
         var sawChange = false
         var lastDelta = 0.0
         var samples = 0
-        var lastSeenEvent = uiChangeCount.firstOrNull() ?: 0L
+        var lastSeenEvent = (uiChangeCount as? StateFlow<Long>)?.value ?: (uiChangeCount.firstOrNull() ?: 0L)
         var animatingSinceNs: Long? = null
 
         fun elapsedMsNow(): Long {
@@ -88,16 +90,35 @@ class IdleWaiter(
             return if (now >= startNs) (now - startNs) / 1_000_000L else 0L
         }
 
+        fun resolveEventNanos(discoveryNs: Long): Long {
+            val provided = lastEventNanosProvider?.invoke()
+            if (provided != null && provided >= startNs) {
+                return maxOf(lastActivityNs, provided.coerceAtMost(discoveryNs))
+            }
+            return maxOf(lastActivityNs, discoveryNs)
+        }
+
         try {
-            // Slice initial dwell so barge-in cancels immediately rather than blocking on a long delay.
-            var remainingInit = minInitialWaitMs.coerceIn(0L, hardCapMs)
-            while (remainingInit > 0L) {
+            // Observe uiChangeCount during initial dwell so early events stamp their arrival time
+            // instead of resetting lastActivityNs to initialWaitDoneNs (double-sleep bug).
+            val initialWaitDoneNs = startNs + minInitialWaitMs.coerceIn(0L, hardCapMs) * 1_000_000L
+            while (true) {
                 if (isCancelled()) {
                     return SettleOutcome(SettleExitReason.CANCELLED, elapsedMsNow(), samples, sawChange, lastDelta)
                 }
-                val slice = minOf(remainingInit, CANCEL_SLICE_MS)
+                val nowInitNs = nanoClock()
+                if (nowInitNs >= initialWaitDoneNs) break
+                val curEvent = readEventCount(uiChangeCount, lastSeenEvent)
+                if (curEvent != lastSeenEvent) {
+                    lastSeenEvent = curEvent
+                    sawChange = true
+                    val evNs = resolveEventNanos(nowInitNs)
+                    lastActivityNs = evNs
+                    if (animatingSinceNs == null) animatingSinceNs = evNs
+                }
+                val remainingInitMs = ((initialWaitDoneNs - nowInitNs) + 999_999L) / 1_000_000L
+                val slice = minOf(remainingInitMs.coerceAtLeast(1L), CANCEL_SLICE_MS)
                 sleeper(slice)
-                remainingInit -= slice
             }
 
             while (true) {
@@ -109,12 +130,12 @@ class IdleWaiter(
                     return SettleOutcome(SettleExitReason.EARLY_CHANGE, elapsedMsNow(), samples, true, maxOf(lastDelta, changeThreshold))
                 }
 
-                val nowEvent = withTimeoutOrNull(1L) { uiChangeCount.firstOrNull() } ?: lastSeenEvent
+                val nowEvent = readEventCount(uiChangeCount, lastSeenEvent)
                 val eventMoved = nowEvent != lastSeenEvent
                 if (eventMoved) {
                     lastSeenEvent = nowEvent
                     sawChange = true
-                    val evNs = nanoClock()
+                    val evNs = resolveEventNanos(nanoClock())
                     lastActivityNs = evNs
                     if (animatingSinceNs == null) animatingSinceNs = evNs
                 }
@@ -175,11 +196,16 @@ class IdleWaiter(
         }
     }
 
+    private suspend fun readEventCount(uiChangeCount: Flow<Long>, fallback: Long): Long {
+        if (uiChangeCount is StateFlow<Long>) return uiChangeCount.value
+        return withTimeoutOrNull(1L) { uiChangeCount.firstOrNull() } ?: fallback
+    }
+
     companion object {
         const val DEFAULT_QUIET_MS = 150L
         const val DEFAULT_ANIM_CAP_MS = 700L
         const val DEFAULT_HARD_CAP_MS = 1500L
-        const val DEFAULT_POLL_INTERVAL_MS = 40L
+        const val DEFAULT_POLL_INTERVAL_MS = 20L
         const val DEFAULT_CHANGE_THRESHOLD = 0.004
         const val CANCEL_SLICE_MS = 8L
     }

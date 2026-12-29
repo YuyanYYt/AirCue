@@ -21,7 +21,8 @@ class SharedVisionKVSession(
     private val maxTurnsBeforeCompaction: Int = DEFAULT_MAX_TURNS_BEFORE_COMPACTION,
     private val keepTailTurnsAfterCompaction: Int = DEFAULT_KEEP_TAIL_TURNS,
     private val maxArchivedSnippets: Int = DEFAULT_MAX_ARCHIVED_SNIPPETS,
-    private val maxSnippetCodePoints: Int = DEFAULT_MAX_SNIPPET_CODE_POINTS
+    private val maxSnippetCodePoints: Int = DEFAULT_MAX_SNIPPET_CODE_POINTS,
+    private var compactionAnchorProvider: (() -> String?)? = null
 ) {
     data class KvSignature(
         val endpoint: String,
@@ -31,7 +32,9 @@ class SharedVisionKVSession(
         val useToolCalls: Boolean,
         val withElements: Boolean,
         val coordinateMode: String,
-        val toolsJsonHash: String
+        val toolsJsonHash: String,
+        val speakWhileExecuting: Boolean = false,
+        val siteEvidence: String = ""
     )
 
     enum class Role { USER, ASSISTANT }
@@ -104,6 +107,20 @@ class SharedVisionKVSession(
     val resetCount: Int get() = synchronized(lock) { kvResetCount }
     val archivedSnippetCount: Int get() = synchronized(lock) { archivedSnippets.size }
     val archivedEntries: List<String> get() = synchronized(lock) { archivedSnippets.toList() }
+
+    /** Installs a compaction anchor provider only if none was supplied at construction time. */
+    fun setCompactionAnchorProviderIfUnset(provider: () -> String?) {
+        synchronized(lock) {
+            if (compactionAnchorProvider == null) {
+                compactionAnchorProvider = provider
+            }
+        }
+    }
+
+    /** Returns `true` when [signature] matches the live prefix and at least one turn is committed. */
+    fun willKeepExistingTurns(signature: KvSignature): Boolean = synchronized(lock) {
+        activeSignature == signature && systemPrompt.isNotEmpty() && turns.isNotEmpty()
+    }
 
     fun reset() {
         synchronized(lock) {
@@ -192,8 +209,9 @@ class SharedVisionKVSession(
                     )
                 )
             }
+            val cleanUserText = stripEphemeralObservations(userText).ifEmpty { "(observation)" }
             val cleanReply = CodePointUtil.stripThinkingBlocks(assistantReply).ifEmpty { "(no reply)" }
-            turns.add(CommittedTextTurn(Role.USER, userText, stepTag, timestampNanos))
+            turns.add(CommittedTextTurn(Role.USER, cleanUserText, stepTag, timestampNanos))
             turns.add(CommittedTextTurn(Role.ASSISTANT, cleanReply, stepTag, timestampNanos))
             compactIfNeededLocked(timestampNanos)
             return true
@@ -272,9 +290,23 @@ class SharedVisionKVSession(
             val dropCount = archivedSnippets.size - maxArchivedSnippets
             archivedSnippets.subList(0, dropCount).clear()
         }
-        val summaryText = "[较早步骤压缩摘要]\n" + archivedSnippets.joinToString("\n")
+        val anchor = compactionAnchorProvider?.invoke()?.trim()?.takeIf { it.isNotEmpty() }
+        val summaryText = buildString {
+            if (anchor != null) {
+                val safeAnchor = CodePointUtil.ellipsizeCodePoints(
+                    CodePointUtil.stripThinkingBlocks(anchor).replace('\n', ' ').trim(),
+                    MAX_ANCHOR_CODE_POINTS
+                )
+                if (safeAnchor.isNotEmpty()) {
+                    append("[核心任务锚点] ").append(safeAnchor).append('\n')
+                }
+            }
+            append("[较早步骤压缩摘要]\n")
+            append(archivedSnippets.joinToString("\n"))
+        }
         turns.add(0, CommittedTextTurn(Role.ASSISTANT, "已了解较早步骤摘要，继续基于最新画面推进。", SUMMARY_ASSISTANT_TAG, nowNanos))
         turns.add(0, CommittedTextTurn(Role.USER, summaryText, SUMMARY_USER_TAG, nowNanos))
+        generation++
         kvResetCount++
     }
 
@@ -283,7 +315,85 @@ class SharedVisionKVSession(
         const val DEFAULT_KEEP_TAIL_TURNS = 18
         const val DEFAULT_MAX_ARCHIVED_SNIPPETS = 60
         const val DEFAULT_MAX_SNIPPET_CODE_POINTS = 180
+        const val MAX_ANCHOR_CODE_POINTS = 240
         const val SUMMARY_USER_TAG = "compaction_summary_user"
         const val SUMMARY_ASSISTANT_TAG = "compaction_summary_assistant"
+
+        /**
+         * Strips ephemeral `[OBSERVATION_ONLY` lines and trailing observation blocks from user
+         * probe text before committing to append-only SharedKV history, preserving real context.
+         */
+        fun stripEphemeralObservations(text: String): String {
+            if (!text.contains("[OBSERVATION_ONLY")) return text.trim()
+            val lines = text.lines()
+            val kept = ArrayList<String>(lines.size)
+            var inHeaderBlock = false
+            var headerHasClosingTag = false
+            var inBulletBlock = false
+            for (idx in lines.indices) {
+                val line = lines[idx]
+                val trimmed = line.trimStart()
+                if (trimmed.startsWith("[OBSERVATION_ONLY")) {
+                    if (trimmed.contains("[/OBSERVATION_ONLY]")) {
+                        inHeaderBlock = false
+                        headerHasClosingTag = false
+                        inBulletBlock = false
+                    } else if (!trimmed.contains("]")) {
+                        inHeaderBlock = true
+                        headerHasClosingTag = hasMatchingCloseTag(lines, idx + 1)
+                        inBulletBlock = false
+                    } else {
+                        val afterBracket = trimmed.substringAfter("]", "")
+                        val isBlockHeader = afterBracket.isBlank() ||
+                            afterBracket.trimEnd().endsWith(":") ||
+                            afterBracket.trimEnd().endsWith("：")
+                        inHeaderBlock = isBlockHeader
+                        headerHasClosingTag = isBlockHeader && hasMatchingCloseTag(lines, idx + 1)
+                        inBulletBlock = !isBlockHeader
+                    }
+                    continue
+                }
+                if (inHeaderBlock) {
+                    if (trimmed.contains("[/OBSERVATION_ONLY]")) {
+                        inHeaderBlock = false
+                        headerHasClosingTag = false
+                        continue
+                    }
+                    if (!headerHasClosingTag && (
+                        trimmed.startsWith("<") ||
+                        trimmed.startsWith("【") ||
+                        trimmed.startsWith("当前目标")
+                    )) {
+                        inHeaderBlock = false
+                        kept.add(line)
+                    }
+                    continue
+                }
+                if (inBulletBlock) {
+                    if (trimmed.contains("[/OBSERVATION_ONLY]")) {
+                        inBulletBlock = false
+                        continue
+                    }
+                    val isBulletContinuation = trimmed.startsWith("- ") ||
+                        trimmed.startsWith("• ") ||
+                        trimmed.startsWith("* ")
+                    if (isBulletContinuation) {
+                        continue
+                    }
+                    inBulletBlock = false
+                }
+                kept.add(line)
+            }
+            return kept.joinToString("\n").trim()
+        }
+
+        private fun hasMatchingCloseTag(lines: List<String>, startIdx: Int): Boolean {
+            for (j in startIdx until lines.size) {
+                val t = lines[j].trimStart()
+                if (t.contains("[/OBSERVATION_ONLY]")) return true
+                if (t.startsWith("[OBSERVATION_ONLY")) return false
+            }
+            return false
+        }
     }
 }

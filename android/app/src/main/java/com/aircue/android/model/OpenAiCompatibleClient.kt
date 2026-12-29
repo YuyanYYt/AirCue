@@ -25,7 +25,9 @@ import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
+import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Base64
@@ -46,7 +48,8 @@ class OpenAiCompatibleClient(
     private val telemetry: LatencyTimeline? = null,
     private val nanoClock: NanoClock = NanoClock.SYSTEM,
     private val frameEncoder: FrameImageEncoder = DefaultFrameImageEncoder,
-    private val sleepFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) }
+    private val sleepFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+    private val onDiagnosticEvent: ((LatencyStage, String, Map<String, String>) -> Unit)? = null
 ) {
     private val client: OkHttpClient = AirCueHttpClient.withTimeouts(
         base = httpClient,
@@ -56,8 +59,71 @@ class OpenAiCompatibleClient(
         callTimeoutSec = 90
     )
 
+    private val warmUpClient: OkHttpClient = AirCueHttpClient.withTimeouts(
+        base = httpClient,
+        connectTimeoutSec = 4,
+        readTimeoutSec = 4,
+        writeTimeoutSec = 4,
+        callTimeoutSec = 4
+    )
+
     private val streamOptionsRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
     private val parallelToolCallsRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val responsesStoreRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val responsesCacheKeyRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val thinkingDisableRejectedEndpoints = ConcurrentHashMap.newKeySet<String>()
+    private val lastHttpWarmAtNanos = ConcurrentHashMap<String, Long>()
+    private val blockedHttpWarmUntilNanos = ConcurrentHashMap<String, Long>()
+
+    /**
+     * Lightweight HTTP/TLS connection-pool warm-up (`HEAD /models`, zero tokens, zero quota).
+     * Enforces a 25s cooldown and a 600s backoff after 4xx responses. Never throws or logs secrets.
+     */
+    fun warmUp(profile: ModelProfile, apiKey: String) {
+        try {
+            val preset = profile.activeProvider
+            if (preset.apiProtocol.isRealtimeProtocol || preset.baseUrl.isBlank()) return
+            val normalizedEndpoint = EndpointValidator.normalize(preset.baseUrl)
+            val apiBase = EndpointValidator.httpApiBase(normalizedEndpoint)
+            if (apiBase.lowercase(Locale.ROOT).contains("/plan")) return
+            val url = "$apiBase/models"
+            val cleanKey = apiKey.trim()
+            if (cleanKey.any { it.isWhitespace() }) return
+            val now = nanoClock.nowNanos()
+            val blockedUntil = blockedHttpWarmUntilNanos[url]
+            if (blockedUntil != null && blockedUntil - now > 0L) return
+            var shouldProbe = false
+            lastHttpWarmAtNanos.compute(url) { _, prev ->
+                if (prev != null && now - prev < WARM_UP_COOLDOWN_NANOS) {
+                    prev
+                } else {
+                    shouldProbe = true
+                    now
+                }
+            }
+            if (!shouldProbe) return
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .head()
+            if (cleanKey.isNotEmpty()) {
+                reqBuilder.header("Authorization", "Bearer $cleanKey")
+            }
+            warmUpClient.newCall(reqBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) = Unit
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        if (response.code in 400..499) {
+                            blockedHttpWarmUntilNanos[url] = nanoClock.nowNanos() + WARM_UP_4XX_BACKOFF_NANOS
+                        }
+                    } finally {
+                        response.close()
+                    }
+                }
+            })
+        } catch (_: Throwable) {
+            // Best-effort warm-up must never throw or leak secrets/URLs.
+        }
+    }
 
     /**
      * Single-pass resize + optional offscreen red-cross + JPEG encode helper timed under T5.
@@ -70,8 +136,8 @@ class OpenAiCompatibleClient(
     ): EncodedFrame {
         val anchor = telemetry?.startAnchor()
         val encoded = frameEncoder.encode(frame, redCross, pace.imageLimit, pace.jpegQuality, maxRawBytes)
-        if (anchor != null && telemetry != null) {
-            telemetry.record(
+        if (anchor != null) {
+            telemetry?.record(
                 stage = LatencyStage.T5_RESIZE_ANNOTATE_ENCODE,
                 anchor = anchor,
                 outcome = "${encoded.width}x${encoded.height}:${encoded.jpegBytes.size}B"
@@ -110,67 +176,54 @@ class OpenAiCompatibleClient(
         val enableParallel = useTools && envelope.allowMicroBatch && !envelope.guideMode &&
             !envelope.isReflection && preset.thinking == ThinkingMode.OFF
         val includeStreamOptions = preset.apiProtocol == ApiProtocol.CHAT &&
+            supportsChatStreamIncludeUsage(normalizedEndpoint) &&
             normalizedEndpoint !in streamOptionsRejectedEndpoints
         val includeParallelField = normalizedEndpoint !in parallelToolCallsRejectedEndpoints
+        val includeResponsesStore = preset.apiProtocol == ApiProtocol.RESPONSES &&
+            normalizedEndpoint !in responsesStoreRejectedEndpoints
+        val includePromptCacheKey = preset.apiProtocol == ApiProtocol.RESPONSES &&
+            normalizedEndpoint !in responsesCacheKeyRejectedEndpoints
+        val thinkingKey = thinkingDisableKey(normalizedEndpoint, preset.model)
+        val includeThinkingDisable = thinkingKey !in thinkingDisableRejectedEndpoints
+        val cacheKey = if (preset.apiProtocol == ApiProtocol.RESPONSES) {
+            computePromptCacheKey(
+                endpointKey = normalizedEndpoint,
+                model = preset.model,
+                systemPrompt = envelope.immutableSystemPrompt,
+                toolsJson = envelope.immutableToolsJson.orEmpty()
+            )
+        } else {
+            null
+        }
 
         return budgetGate.withForeground(normalizedEndpoint) {
-            var usedStreamOptions = includeStreamOptions
-            var usedParallelField = includeParallelField
-            var downgradedStreamOptions = false
-            var downgradedParallelField = false
-            var attemptsLeft = 2
-            var initial: StreamResult
-            while (true) {
-                val sentParallelField = useTools && usedParallelField && (
-                    enableParallel ||
-                        envelope.isReflection ||
-                        !(preset.thinking == ThinkingMode.OFF && preset.capabilities.forcedToolChoiceSupported)
-                    )
-                try {
-                    initial = executeWithRetry(
-                        url = targetUrl,
-                        apiKey = cleanKey,
-                        endpointKey = normalizedEndpoint,
-                        preset = preset,
-                        envelope = envelope,
-                        useTools = useTools,
-                        enableParallel = enableParallel,
-                        includeStreamOptions = usedStreamOptions,
-                        includeParallelToolCalls = usedParallelField,
-                        onEvent = onEvent
-                    )
-                    // Only persist endpoint capability downgrades AFTER the downgraded request actually succeeds,
-                    // preventing unrelated HTTP 400s from permanently poisoning endpoint caches.
-                    if (downgradedStreamOptions) streamOptionsRejectedEndpoints.add(normalizedEndpoint)
-                    if (downgradedParallelField) parallelToolCallsRejectedEndpoints.add(normalizedEndpoint)
-                    break
-                } catch (e: HttpStatusRejectedException) {
-                    if (e.httpStatus != 400 || attemptsLeft <= 0) throw e
-                    val msg = e.message.orEmpty().lowercase(Locale.ROOT)
-                    when {
-                        usedStreamOptions && ("stream_options" in msg || "include_usage" in msg) -> {
-                            usedStreamOptions = false
-                            downgradedStreamOptions = true
-                        }
-                        sentParallelField && "parallel_tool_calls" in msg -> {
-                            usedParallelField = false
-                            downgradedParallelField = true
-                        }
-                        usedStreamOptions -> {
-                            usedStreamOptions = false
-                            downgradedStreamOptions = true
-                        }
-                        sentParallelField -> {
-                            usedParallelField = false
-                            downgradedParallelField = true
-                        }
-                        else -> throw e
-                    }
-                    attemptsLeft--
-                }
-            }
+            val downgradeState = DowngradeState(
+                usedStreamOptions = includeStreamOptions,
+                usedParallelField = includeParallelField,
+                usedResponsesStore = includeResponsesStore,
+                usedPromptCacheKey = includePromptCacheKey,
+                usedThinkingDisable = includeThinkingDisable
+            )
+            val initialAttempt = executeWithDowngradeLoop(
+                targetUrl = targetUrl,
+                apiKey = cleanKey,
+                normalizedEndpoint = normalizedEndpoint,
+                thinkingKey = thinkingKey,
+                preset = preset,
+                envelope = envelope,
+                useTools = useTools,
+                initialEnableParallel = enableParallel,
+                cacheKey = cacheKey,
+                rescueReasoningText = null,
+                allowParallelFormatFallback = true,
+                state = downgradeState,
+                onEvent = onEvent
+            )
+            var initial = initialAttempt.result
+            val effectiveEnableParallel = initialAttempt.effectiveEnableParallel
 
-            // Think-Rescue: never execute truncated output; run one non-thinking rescue pass.
+            // Think-Rescue: never execute truncated output; run one non-thinking rescue pass
+            // inside the same HTTP 400 downgrade loop so newly added thinking-disable fields downgrade cleanly.
             val needsRescue = initial.reasoningText.isNotBlank() &&
                 (initial.finishReason == "length" || !initial.hasVisibleActionOrText)
             if (needsRescue) {
@@ -178,19 +231,41 @@ class OpenAiCompatibleClient(
                     allowMicroBatch = false,
                     maxOutputTokens = THINK_RESCUE_MAX_TOKENS
                 )
-                initial = executeWithRetry(
-                    url = targetUrl,
+                initial = executeWithDowngradeLoop(
+                    targetUrl = targetUrl,
                     apiKey = cleanKey,
-                    endpointKey = normalizedEndpoint,
+                    normalizedEndpoint = normalizedEndpoint,
+                    thinkingKey = thinkingKey,
                     preset = preset.copy(thinking = ThinkingMode.OFF),
                     envelope = rescueEnvelope,
                     useTools = useTools,
-                    enableParallel = false,
-                    includeStreamOptions = usedStreamOptions,
-                    includeParallelToolCalls = usedParallelField,
+                    initialEnableParallel = false,
+                    cacheKey = cacheKey,
                     rescueReasoningText = initial.reasoningText,
+                    allowParallelFormatFallback = false,
+                    state = downgradeState,
                     onEvent = onEvent
-                )
+                ).result
+            } else if (initial.finishReason == "length") {
+                val currentLimit = defaultMaxOutputTokens(preset, envelope)
+                val expandedLimit = if (preset.thinking != ThinkingMode.OFF) 6144 else 1536
+                if (expandedLimit > currentLimit) {
+                    initial = executeWithDowngradeLoop(
+                        targetUrl = targetUrl,
+                        apiKey = cleanKey,
+                        normalizedEndpoint = normalizedEndpoint,
+                        thinkingKey = thinkingKey,
+                        preset = preset,
+                        envelope = envelope.copy(maxOutputTokens = expandedLimit),
+                        useTools = useTools,
+                        initialEnableParallel = effectiveEnableParallel,
+                        cacheKey = cacheKey,
+                        rescueReasoningText = null,
+                        allowParallelFormatFallback = false,
+                        state = downgradeState,
+                        onEvent = onEvent
+                    ).result
+                }
             }
 
             if (initial.usage.usageAvailable) {
@@ -237,18 +312,44 @@ class OpenAiCompatibleClient(
         includeStreamOptions: Boolean,
         rescueReasoningText: String? = null,
         includeParallelToolCalls: Boolean = true,
+        includeResponsesStore: Boolean = true,
+        includePromptCacheKey: Boolean = true,
+        promptCacheKey: String? = null,
+        includeThinkingDisable: Boolean = true,
     ): String {
         val obj = when (preset.apiProtocol) {
             ApiProtocol.CHAT -> buildChatBody(
-                preset, envelope, useTools, enableParallel, includeStreamOptions, includeParallelToolCalls, rescueReasoningText
+                preset, envelope, useTools, enableParallel, includeStreamOptions,
+                includeParallelToolCalls, includeThinkingDisable, rescueReasoningText
             )
-            ApiProtocol.RESPONSES -> buildResponsesBody(
-                preset, envelope, useTools, enableParallel, includeParallelToolCalls, rescueReasoningText
-            )
+            ApiProtocol.RESPONSES -> {
+                val resolvedCacheKey = if (includePromptCacheKey) {
+                    promptCacheKey ?: computePromptCacheKey(
+                        endpointKey = runCatching { EndpointValidator.normalize(preset.baseUrl) }.getOrDefault(preset.baseUrl),
+                        model = preset.model,
+                        systemPrompt = envelope.immutableSystemPrompt,
+                        toolsJson = envelope.immutableToolsJson.orEmpty()
+                    )
+                } else {
+                    null
+                }
+                buildResponsesBody(
+                    preset, envelope, useTools, enableParallel, includeParallelToolCalls,
+                    includeResponsesStore, resolvedCacheKey, includeThinkingDisable, rescueReasoningText
+                )
+            }
             ApiProtocol.REALTIME, ApiProtocol.WEBRTC -> throw IllegalArgumentException("实时协议不走 HTTP 请求。")
         }
         return StrictJson.stringify(obj, sortObjectKeys = true)
     }
+
+    private fun defaultMaxOutputTokens(preset: ProviderPreset, envelope: ModelRequestEnvelope): Int =
+        envelope.maxOutputTokens ?: when {
+            preset.thinking != ThinkingMode.OFF -> 4096
+            envelope.isReflection -> 1024
+            envelope.allowMicroBatch -> 1024
+            else -> 512
+        }
 
     private fun buildChatBody(
         preset: ProviderPreset,
@@ -257,6 +358,7 @@ class OpenAiCompatibleClient(
         enableParallel: Boolean,
         includeStreamOptions: Boolean,
         includeParallelToolCalls: Boolean,
+        includeThinkingDisable: Boolean,
         rescueReasoningText: String?
     ): JsonValue.Obj {
         val messages = mutableListOf<JsonValue>()
@@ -294,12 +396,12 @@ class OpenAiCompatibleClient(
         fields["messages"] = JsonValue.Arr(messages)
         fields["stream"] = JsonValue.Bool(true)
         fields["temperature"] = JsonValue.NumDouble(preset.capabilities.fixedTemperature ?: 0.0)
-        val maxTok = envelope.maxOutputTokens ?: if (preset.thinking != ThinkingMode.OFF) 4096 else 1024
+        val maxTok = defaultMaxOutputTokens(preset, envelope)
         fields["max_tokens"] = JsonValue.NumInt(maxTok.toLong())
         if (includeStreamOptions) {
             fields["stream_options"] = StrictJson.objOf("include_usage" to JsonValue.Bool(true))
         }
-        attachChatThinking(preset, fields)
+        attachChatThinking(preset, fields, includeThinkingDisable)
         if (useTools) {
             val toolsArr = parseOrBuildTools(
                 rawToolsJson = envelope.immutableToolsJson,
@@ -339,6 +441,9 @@ class OpenAiCompatibleClient(
         useTools: Boolean,
         enableParallel: Boolean,
         includeParallelToolCalls: Boolean,
+        includeResponsesStore: Boolean,
+        promptCacheKey: String?,
+        includeThinkingDisable: Boolean,
         rescueReasoningText: String?
     ): JsonValue.Obj {
         val input = mutableListOf<JsonValue>()
@@ -370,10 +475,16 @@ class OpenAiCompatibleClient(
         fields["instructions"] = JsonValue.Str(envelope.immutableSystemPrompt)
         fields["input"] = JsonValue.Arr(input)
         fields["stream"] = JsonValue.Bool(true)
+        if (includeResponsesStore) {
+            fields["store"] = JsonValue.Bool(false)
+        }
+        if (!promptCacheKey.isNullOrEmpty()) {
+            fields["prompt_cache_key"] = JsonValue.Str(promptCacheKey)
+        }
         fields["temperature"] = JsonValue.NumDouble(preset.capabilities.fixedTemperature ?: 0.0)
-        val maxTok = envelope.maxOutputTokens ?: if (preset.thinking != ThinkingMode.OFF) 4096 else 1024
+        val maxTok = defaultMaxOutputTokens(preset, envelope)
         fields["max_output_tokens"] = JsonValue.NumInt(maxTok.toLong())
-        attachResponsesThinking(preset, fields)
+        attachResponsesThinking(preset, fields, includeThinkingDisable)
         if (useTools) {
             fields["tools"] = parseOrBuildTools(
                 rawToolsJson = envelope.immutableToolsJson,
@@ -504,7 +615,11 @@ class OpenAiCompatibleClient(
         return JsonValue.Arr(listOf(tool))
     }
 
-    private fun attachChatThinking(preset: ProviderPreset, fields: LinkedHashMap<String, JsonValue>) {
+    private fun attachChatThinking(
+        preset: ProviderPreset,
+        fields: LinkedHashMap<String, JsonValue>,
+        includeThinkingDisable: Boolean
+    ) {
         if (!preset.capabilities.supportsThinking) return
         val style = preset.capabilities.thinkingParameterStyle
         if (style == ThinkingStyle.NONE) return
@@ -514,7 +629,10 @@ class OpenAiCompatibleClient(
                 when (style) {
                     ThinkingStyle.THINKING_OBJECT -> fields["thinking"] = StrictJson.objOf("type" to JsonValue.Str("disabled"))
                     ThinkingStyle.ENABLE_THINKING -> fields["enable_thinking"] = JsonValue.Bool(false)
-                    ThinkingStyle.REASONING_EFFORT, ThinkingStyle.NONE -> Unit
+                    ThinkingStyle.REASONING_EFFORT -> if (includeThinkingDisable) {
+                        fields["reasoning_effort"] = JsonValue.Str("none")
+                    }
+                    ThinkingStyle.NONE -> Unit
                 }
             }
             ThinkingMode.ON -> when (style) {
@@ -533,7 +651,11 @@ class OpenAiCompatibleClient(
         }
     }
 
-    private fun attachResponsesThinking(preset: ProviderPreset, fields: LinkedHashMap<String, JsonValue>) {
+    private fun attachResponsesThinking(
+        preset: ProviderPreset,
+        fields: LinkedHashMap<String, JsonValue>,
+        includeThinkingDisable: Boolean
+    ) {
         if (!preset.capabilities.supportsThinking) return
         val style = preset.capabilities.thinkingParameterStyle
         if (style == ThinkingStyle.NONE) return
@@ -542,8 +664,10 @@ class OpenAiCompatibleClient(
             ThinkingMode.OFF -> if (preset.capabilities.supportsThinkingDisable) {
                 when (style) {
                     ThinkingStyle.THINKING_OBJECT -> fields["thinking"] = StrictJson.objOf("type" to JsonValue.Str("disabled"))
-                    ThinkingStyle.ENABLE_THINKING -> fields["reasoning"] = StrictJson.objOf("effort" to JsonValue.Str("none"))
-                    ThinkingStyle.REASONING_EFFORT, ThinkingStyle.NONE -> Unit
+                    ThinkingStyle.ENABLE_THINKING, ThinkingStyle.REASONING_EFFORT -> if (includeThinkingDisable) {
+                        fields["reasoning"] = StrictJson.objOf("effort" to JsonValue.Str("none"))
+                    }
+                    ThinkingStyle.NONE -> Unit
                 }
             }
             ThinkingMode.ON -> when (style) {
@@ -576,6 +700,147 @@ class OpenAiCompatibleClient(
         val totalMs: Long
     )
 
+    private data class DowngradeState(
+        var usedStreamOptions: Boolean,
+        var usedParallelField: Boolean,
+        var usedResponsesStore: Boolean,
+        var usedPromptCacheKey: Boolean,
+        var usedThinkingDisable: Boolean
+    )
+
+    private data class AttemptResult(
+        val result: StreamResult,
+        val effectiveEnableParallel: Boolean
+    )
+
+    private suspend fun executeWithDowngradeLoop(
+        targetUrl: String,
+        apiKey: String,
+        normalizedEndpoint: String,
+        thinkingKey: String,
+        preset: ProviderPreset,
+        envelope: ModelRequestEnvelope,
+        useTools: Boolean,
+        initialEnableParallel: Boolean,
+        cacheKey: String?,
+        rescueReasoningText: String?,
+        allowParallelFormatFallback: Boolean,
+        state: DowngradeState,
+        onEvent: suspend (ModelStreamEvent) -> Unit
+    ): AttemptResult {
+        var downgradedStreamOptions = false
+        var downgradedParallelField = false
+        var downgradedResponsesStore = false
+        var downgradedPromptCacheKey = false
+        var downgradedThinkingDisable = false
+        var effectiveEnableParallel = initialEnableParallel
+        var didParallelFormatFallback = false
+        var attemptsLeft = 4
+        while (true) {
+            val sentParallelField = useTools && state.usedParallelField && (
+                effectiveEnableParallel ||
+                    envelope.isReflection ||
+                    !(preset.thinking == ThinkingMode.OFF && preset.capabilities.forcedToolChoiceSupported)
+                )
+            val sentResponsesStore = preset.apiProtocol == ApiProtocol.RESPONSES && state.usedResponsesStore
+            val sentPromptCacheKey = preset.apiProtocol == ApiProtocol.RESPONSES && state.usedPromptCacheKey && cacheKey != null
+            val style = preset.capabilities.thinkingParameterStyle
+            val sentThinkingDisable = state.usedThinkingDisable &&
+                preset.capabilities.supportsThinking &&
+                preset.thinking == ThinkingMode.OFF &&
+                preset.capabilities.supportsThinkingDisable &&
+                (style == ThinkingStyle.REASONING_EFFORT ||
+                    (preset.apiProtocol == ApiProtocol.RESPONSES && style == ThinkingStyle.ENABLE_THINKING))
+            try {
+                val result = executeWithRetry(
+                    url = targetUrl,
+                    apiKey = apiKey,
+                    endpointKey = normalizedEndpoint,
+                    preset = preset,
+                    envelope = envelope,
+                    useTools = useTools,
+                    enableParallel = effectiveEnableParallel,
+                    includeStreamOptions = state.usedStreamOptions,
+                    includeParallelToolCalls = state.usedParallelField,
+                    includeResponsesStore = state.usedResponsesStore,
+                    includePromptCacheKey = state.usedPromptCacheKey,
+                    promptCacheKey = cacheKey,
+                    includeThinkingDisable = state.usedThinkingDisable,
+                    rescueReasoningText = rescueReasoningText,
+                    onEvent = onEvent
+                )
+                // Only persist the specific explicitly-named field(s) that recovered a successful request.
+                if (downgradedStreamOptions) streamOptionsRejectedEndpoints.add(normalizedEndpoint)
+                if (downgradedParallelField) parallelToolCallsRejectedEndpoints.add(normalizedEndpoint)
+                if (downgradedResponsesStore) responsesStoreRejectedEndpoints.add(normalizedEndpoint)
+                if (downgradedPromptCacheKey) responsesCacheKeyRejectedEndpoints.add(normalizedEndpoint)
+                if (downgradedThinkingDisable) thinkingDisableRejectedEndpoints.add(thinkingKey)
+                return AttemptResult(result = result, effectiveEnableParallel = effectiveEnableParallel)
+            } catch (e: ModelFormatException) {
+                val safeMsg = EndpointValidator.redactErrorSnippet(e.message ?: "format_error", 96)
+                if (allowParallelFormatFallback && effectiveEnableParallel && !didParallelFormatFallback &&
+                    isRecoverableToolFormatError(e.message, preset.capabilities.forcedToolChoiceSupported)
+                ) {
+                    val fallbackDetails = mapOf("msg" to safeMsg)
+                    telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "tool_format_fallback", details = fallbackDetails)
+                    onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "tool_format_fallback", fallbackDetails)
+                    effectiveEnableParallel = false
+                    didParallelFormatFallback = true
+                    continue
+                }
+                val errDetails = mapOf("msg" to safeMsg)
+                telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "format_error", details = errDetails)
+                onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "format_error", errDetails)
+                throw e
+            } catch (e: HttpStatusRejectedException) {
+                val msg = e.message.orEmpty().lowercase(Locale.ROOT)
+                val nonDowngradeable = isNonDowngradeableHttp400(msg)
+                if (e.httpStatus != 400 || attemptsLeft <= 0 || nonDowngradeable) {
+                    val httpDetails = mapOf("msg" to EndpointValidator.redactErrorSnippet(e.message ?: "http_${e.httpStatus}", 96))
+                    telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "http_${e.httpStatus}", details = httpDetails)
+                    onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "http_${e.httpStatus}", httpDetails)
+                    throw e
+                }
+                when {
+                    state.usedStreamOptions && ("stream_options" in msg || "include_usage" in msg) -> {
+                        state.usedStreamOptions = false
+                        downgradedStreamOptions = true
+                    }
+                    sentParallelField && "parallel_tool_calls" in msg -> {
+                        state.usedParallelField = false
+                        downgradedParallelField = true
+                    }
+                    sentPromptCacheKey && ("prompt_cache_key" in msg || "cache_key" in msg) -> {
+                        state.usedPromptCacheKey = false
+                        downgradedPromptCacheKey = true
+                    }
+                    sentResponsesStore && STORE_PARAM_REGEX.containsMatchIn(msg) -> {
+                        state.usedResponsesStore = false
+                        downgradedResponsesStore = true
+                    }
+                    sentThinkingDisable && (
+                        "reasoning" in msg ||
+                            "reasoning_effort" in msg ||
+                            "enable_thinking" in msg ||
+                            "\"none\"" in msg ||
+                            "'none'" in msg
+                        ) -> {
+                        state.usedThinkingDisable = false
+                        downgradedThinkingDisable = true
+                    }
+                    else -> {
+                        // Never blindly strip `store: false` or poison caches on generic HTTP 400s.
+                        val httpDetails = mapOf("msg" to EndpointValidator.redactErrorSnippet(e.message ?: "http_${e.httpStatus}", 96))
+                        telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "http_${e.httpStatus}", details = httpDetails)
+                        onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "http_${e.httpStatus}", httpDetails)
+                        throw e
+                    }
+                }
+                attemptsLeft--
+            }
+        }
+    }
+
     private suspend fun executeWithRetry(
         url: String,
         apiKey: String,
@@ -586,6 +851,10 @@ class OpenAiCompatibleClient(
         enableParallel: Boolean,
         includeStreamOptions: Boolean,
         includeParallelToolCalls: Boolean = true,
+        includeResponsesStore: Boolean = true,
+        includePromptCacheKey: Boolean = true,
+        promptCacheKey: String? = null,
+        includeThinkingDisable: Boolean = true,
         rescueReasoningText: String? = null,
         onEvent: suspend (ModelStreamEvent) -> Unit
     ): StreamResult {
@@ -606,6 +875,10 @@ class OpenAiCompatibleClient(
                         includeStreamOptions = includeStreamOptions,
                         rescueReasoningText = rescueReasoningText,
                         includeParallelToolCalls = includeParallelToolCalls,
+                        includeResponsesStore = includeResponsesStore,
+                        includePromptCacheKey = includePromptCacheKey,
+                        promptCacheKey = promptCacheKey,
+                        includeThinkingDisable = includeThinkingDisable,
                     )
                     executeSingleStream(
                         url = url,
@@ -614,6 +887,7 @@ class OpenAiCompatibleClient(
                         bodyJson = bodyJson,
                         envelope = envelope,
                         allowMicroBatch = enableParallel,
+                        sentIncludeStreamOptions = includeStreamOptions,
                         onEvent = onEvent
                     )
                 }
@@ -634,6 +908,7 @@ class OpenAiCompatibleClient(
         bodyJson: String,
         envelope: ModelRequestEnvelope,
         allowMicroBatch: Boolean,
+        sentIncludeStreamOptions: Boolean,
         onEvent: suspend (ModelStreamEvent) -> Unit
     ): StreamResult {
         val reqBuilder = Request.Builder()
@@ -700,13 +975,14 @@ class OpenAiCompatibleClient(
                         if (!ttftRecorded) {
                             ttftRecorded = true
                             ttftMs = ((nanoClock.nowNanos() - startNanos).coerceAtLeast(0L)) / 1_000_000L
-                            if (ttftAnchor != null && telemetry != null) {
-                                telemetry.record(LatencyStage.T6_MODEL_TTFT, ttftAnchor)
+                            if (ttftAnchor != null) {
+                                telemetry?.record(LatencyStage.T6_MODEL_TTFT, ttftAnchor)
                             }
                         }
                     }
 
                     var sawDone = false
+                    var trailingAfterEnd = 0
                     val contentType = resp.header("Content-Type")?.lowercase(Locale.ROOT).orEmpty()
                     if (contentType.contains("application/json")) {
                         val bytes = readBoundedBytes(body.byteStream(), ReplyAccumulator.MAX_TOTAL_BYTES)
@@ -733,14 +1009,30 @@ class OpenAiCompatibleClient(
                                         sawDone = true
                                         break
                                     }
+                                    val wasFinished = acc.ended || acc.finishReason == "length"
                                     markFirstToken()
                                     acc.addJsonChunk(payload)
-                                    acc.peekEarlyClick()?.let { (x, y) ->
-                                        onEvent(ModelStreamEvent.EarlyClickPreview(x, y))
+                                    if (!wasFinished) {
+                                        acc.peekEarlyClick()?.let { (x, y) ->
+                                            onEvent(ModelStreamEvent.EarlyClickPreview(x, y))
+                                        }
+                                        if (envelope.speakWhileExecuting) {
+                                            acc.drainSpokenDelta()?.takeIf { it.isNotEmpty() }?.let {
+                                                onEvent(ModelStreamEvent.SpokenDelta(it))
+                                            }
+                                        }
                                     }
-                                    if (envelope.speakWhileExecuting) {
-                                        acc.drainSpokenDelta()?.takeIf { it.isNotEmpty() }?.let {
-                                            onEvent(ModelStreamEvent.SpokenDelta(it))
+                                    if (acc.ended || acc.finishReason == "length") {
+                                        if (acc.usage.usageAvailable || !sentIncludeStreamOptions) {
+                                            sawDone = true
+                                            break
+                                        }
+                                        if (wasFinished) {
+                                            trailingAfterEnd += 1
+                                            if (trailingAfterEnd >= 2) {
+                                                sawDone = true
+                                                break
+                                            }
                                         }
                                     }
                                 }
@@ -776,8 +1068,8 @@ class OpenAiCompatibleClient(
                         throw ModelTransportException("流式响应为空", retryable = true)
                     }
                     val totalMs = ((nanoClock.nowNanos() - startNanos).coerceAtLeast(0L)) / 1_000_000L
-                    if (totalAnchor != null && telemetry != null) {
-                        telemetry.record(LatencyStage.T6_MODEL_TOTAL, totalAnchor)
+                    if (totalAnchor != null) {
+                        telemetry?.record(LatencyStage.T6_MODEL_TOTAL, totalAnchor)
                     }
                     StreamResult(
                         rawAssistantReply = acc.rawAssistantReply,
@@ -904,5 +1196,73 @@ class OpenAiCompatibleClient(
         const val DEFAULT_MAX_HTTP_IMAGE_BYTES = 2 * 1024 * 1024
         const val THINK_RESCUE_MAX_TOKENS = 600
         const val TRANSPORT_RETRY_BACKOFF_MS = 300L
+        const val WARM_UP_COOLDOWN_NANOS = 25_000_000_000L
+        const val WARM_UP_4XX_BACKOFF_NANOS = 600_000_000_000L
+
+        private val STREAM_INCLUDE_USAGE_DOMAINS = listOf(
+            "openai.com",
+            "deepseek.com",
+            "aliyuncs.com",
+            "volces.com",
+            "bigmodel.cn",
+            "siliconflow.cn",
+        )
+
+        fun supportsChatStreamIncludeUsage(endpoint: String): Boolean {
+            val host = runCatching { URI(endpoint).host?.lowercase(Locale.ROOT)?.trimEnd('.') }
+                .getOrNull()?.takeIf { it.isNotEmpty() } ?: return false
+            return STREAM_INCLUDE_USAGE_DOMAINS.any { domain ->
+                host == domain || host.endsWith(".$domain")
+            }
+        }
+
+        private val STORE_PARAM_REGEX = Regex("""(?<![a-z0-9_])store(?![a-z0-9_])""")
+
+        private val NON_DOWNGRADEABLE_400_MARKERS = listOf(
+            "context_length",
+            "model_not_found",
+            "invalid_image",
+            "image_url",
+            "quota",
+            "content_policy",
+            "rate_limit",
+        )
+
+        internal fun isNonDowngradeableHttp400(lowerMessage: String): Boolean =
+            NON_DOWNGRADEABLE_400_MARKERS.any { it in lowerMessage }
+
+        internal fun thinkingDisableKey(endpointKey: String, model: String): String =
+            "$endpointKey|${model.trim()}"
+
+        internal fun isRecoverableToolFormatError(
+            message: String?,
+            forcedToolChoiceSupported: Boolean = true
+        ): Boolean {
+            val m = message.orEmpty()
+            if (m.contains("call_id") || m.contains("item_id") || m.contains("冲突") ||
+                m.contains("重复") || m.contains("非法") || m.contains("越界") || m.contains("变更")
+            ) {
+                return false
+            }
+            if (m.contains("未声明的工具名")) return forcedToolChoiceSupported
+            return m.contains("微批动作数超过上限") || m.contains("试图在同一轮执行多个动作")
+        }
+
+        internal fun computePromptCacheKey(
+            endpointKey: String,
+            model: String,
+            systemPrompt: String,
+            toolsJson: String = ""
+        ): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("$endpointKey\u0000$model\u0000$systemPrompt\u0000$toolsJson".toByteArray(StandardCharsets.UTF_8))
+            val hex = StringBuilder(24)
+            for (i in 0 until 12) {
+                val b = digest[i].toInt() and 0xFF
+                hex.append(Character.forDigit(b ushr 4, 16))
+                hex.append(Character.forDigit(b and 0x0F, 16))
+            }
+            return "aircue-$hex"
+        }
     }
 }

@@ -1,5 +1,6 @@
 package com.aircue.android.model
 
+import com.aircue.android.safety.CoordinateMapper
 import com.aircue.android.safety.CoordinateMode
 import com.aircue.android.safety.PlatformFrame
 import com.aircue.android.safety.RedCrossSpec
@@ -149,8 +150,14 @@ fun interface FrameImageEncoder {
  * (single-pass draw + JPEG encode, zero double-compression).
  */
 val DefaultFrameImageEncoder = FrameImageEncoder { frame, redCross, maxEdge, quality, _ ->
+    val (targetW, targetH) = CoordinateMapper.scaledDimensions(
+        sourceWidth = frame.width,
+        sourceHeight = frame.height,
+        maxEdge = maxEdge.coerceAtLeast(14),
+        alignment = 14,
+    )
     val bytes = frame.cropAndAnnotateToJpeg(maxEdge = maxEdge, quality = quality, redCross = redCross)
-    EncodedFrame(jpegBytes = bytes, width = frame.width, height = frame.height)
+    EncodedFrame(jpegBytes = bytes, width = targetW, height = targetH)
 }
 
 data class ToolCallPayload(

@@ -37,14 +37,24 @@ object SpeechBargeIn {
     )
 
     private val liveStops: Set<String> = setOf(
-        "停下", "停一下", "停止", "停止操作", "先停", "先停一下",
-        "别动", "别点", "别点了", "别发", "别发了", "别做了",
+        "停下", "停一下", "停下来", "停止", "停止操作", "停止执行", "先停", "先停下", "先停一下",
+        "别动", "别点", "别点了", "别发", "别发了", "别做了", "别继续", "别继续了", "别执行", "别执行了",
         "先别动", "先别点", "不要了", "不用了", "算了",
         "取消操作", "取消任务", "取消上一条", "等一下", "先等一下",
         "stop", "cancel",
     )
 
     private val finalOnlyStops: Set<String> = setOf("停", "取消", "等等", "先别")
+
+    private val liveTtsOnlyStops: Set<String> = setOf(
+        "别读了", "别念了", "别说了", "别播了",
+        "不用读了", "不用念了", "不用说了",
+        "停止播报", "停播", "闭嘴", "安静", "停停", "停停停",
+    )
+
+    private val finalOnlyTtsOnlyStops: Set<String> = setOf(
+        "别读", "别念", "别说", "够了", "行了", "知道了",
+    )
 
     fun isStop(phrase: String, partial: Boolean, dictationProtected: Boolean = false): Boolean {
         if (dictationProtected) return false
@@ -53,6 +63,22 @@ object SpeechBargeIn {
         if (trimmed.isEmpty() || containsQuoteWrapper(trimmed)) return false
         val word = UnicodeCodePointUtils.lowercaseRoot(trimmed)
         return word in liveStops || (!partial && word in finalOnlyStops)
+    }
+
+    /**
+     * Detects TTS-only stop phrases that should immediately silence playback without triggering
+     * a task-level emergency stop.
+     */
+    fun isTtsOnlyStop(text: String, partial: Boolean): Boolean =
+        isTtsOnlyStop(text, partial, dictationProtected = false)
+
+    fun isTtsOnlyStop(text: String, partial: Boolean, dictationProtected: Boolean): Boolean {
+        if (dictationProtected) return false
+        val cleaned = DefaultVoiceTextSanitizer.stripInvisibleChars(text)
+        val trimmed = UnicodeCodePointUtils.trimEdges(cleaned, edgePunct)
+        if (trimmed.isEmpty() || containsQuoteWrapper(trimmed)) return false
+        val word = UnicodeCodePointUtils.lowercaseRoot(trimmed)
+        return word in liveTtsOnlyStops || (!partial && word in finalOnlyTtsOnlyStops)
     }
 
     fun splitStop(phrase: String, partial: Boolean = false, dictationProtected: Boolean = false): StopSplit? {

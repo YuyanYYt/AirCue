@@ -158,4 +158,35 @@ class LocalActionPlannerTest {
         assertNull("section qualifier must fall back to L1", planner.plan("点击谷歌下面的收件箱", snap, 1))
         assertTrue(planner.plan("点击不存在", snap, 1) == null)
     }
+
+    @Test
+    fun stripsTrailingParticlesExpandsBackAndShortScrollWithoutBreakingAppNamesOrQuestions() {
+        val planner = LocalActionPlanner()
+        val apps = listOf(
+            InstalledAppInfo("com.android.settings", "设置"),
+            InstalledAppInfo("com.baidu.tieba", "贴吧"),
+        )
+        // Expanded BACK phrases + trailing particles
+        for (phrase in listOf("返回上一个页面", "返回上一页", "返回上个页面", "回到上一页", "回到上一个页面", "退回上一页", "退回上一个页面", "返回上一级", "上一级", "返回一下", "返回上一页吧！", "回到桌面呀")) {
+            val expected = if (phrase.contains("桌面")) GlobalActionType.HOME else GlobalActionType.BACK
+            val res = planner.plan(phrase, null, epoch = 1) as LocalPlanResult.ActionProposal
+            assertEquals("phrase=$phrase", Action.GlobalAction(expected), res.action)
+        }
+        // Short scroll forms + particles
+        assertEquals(Action.Scroll(500, 500, 0, LocalActionPlanner.DEFAULT_SCROLL_DELTA), (planner.plan("上滑", null, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Scroll(500, 500, 0, -LocalActionPlanner.DEFAULT_SCROLL_DELTA), (planner.plan("下滑一下", null, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Scroll(500, 500, -LocalActionPlanner.DEFAULT_SCROLL_DELTA, 0), (planner.plan("左滑吧", null, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Scroll(500, 500, LocalActionPlanner.DEFAULT_SCROLL_DELTA, 0), (planner.plan("右滑呀", null, 1) as LocalPlanResult.ActionProposal).action)
+
+        // Trailing particle on open app works AND preserves app ending in "吧" (贴吧)
+        assertEquals(Action.Activate("com.android.settings"), (planner.plan("打开设置吧", null, 1, apps) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Activate("com.baidu.tieba"), (planner.plan("打开贴吧", null, 1, apps) as LocalPlanResult.ActionProposal).action)
+
+        // Question particle "呢" on named control stays ambiguous (returns null -> L1)
+        val snap = snapshot(nodes = listOf(node(1, "确认")))
+        assertNull(planner.plan("点确认呢", snap, 1))
+        // Dictation keeps trailing particles verbatim
+        val editSnap = snapshot(nodes = listOf(node(1, "", editable = true, focused = true)))
+        assertEquals(Action.Text("你好呀"), (planner.plan("原样输入你好呀", editSnap, 1) as LocalPlanResult.ActionProposal).action)
+    }
 }

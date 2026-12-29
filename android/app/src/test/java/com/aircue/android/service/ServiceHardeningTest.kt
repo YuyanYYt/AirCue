@@ -3,6 +3,7 @@ package com.aircue.android.service
 import com.aircue.android.engine.SessionPhase
 import com.aircue.android.safety.IntRect
 import com.aircue.android.safety.RiskPolicy
+import com.aircue.android.safety.ScreenNode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -389,6 +390,26 @@ class ServiceHardeningTest {
             ),
         )
 
+        // Strong ID with unexpected non-empty live text/desc when target field is empty MUST be rejected.
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "", "确认支付", "", "",
+                true, true, false, false, true, bounds, bounds,
+            ),
+        )
+        assertFalse(
+            WindowPrivacyHelper.matchesLiveNode(
+                10, 10, "com.shop.app", "com.shop.app",
+                "android.widget.Button", "android.widget.Button",
+                "com.shop.app:id/primary_btn", "com.shop.app:id/primary_btn",
+                "确定", "确定", "", "确认转账",
+                true, true, false, false, true, bounds, bounds,
+            ),
+        )
+
         // Weak ID disabled vs enabled
         assertFalse(
             WindowPrivacyHelper.matchesLiveNode(
@@ -639,5 +660,184 @@ class ServiceHardeningTest {
         assertTrue(PillLayoutHelper.shouldShowPill(true, true, SessionPhase.IDLE, true))
         assertTrue(PillLayoutHelper.shouldShowPill(true, false, SessionPhase.IDLE, false))
         assertTrue(PillLayoutHelper.shouldShowPill(true, false, SessionPhase.LISTENING, false))
+    }
+
+    // ---- Author C: ScreenNode fields, badge normalization, balanced IDs, IME labels, contentRect ----
+
+    @Test
+    fun screenNodeDefaultsRemainBackwardCompatibleAndExposeNewFields() {
+        val defNode = ScreenNode(
+            id = 1,
+            className = "android.widget.CheckBox",
+            text = "同意",
+            contentDescription = "",
+            viewId = "cb",
+            bounds = IntRect(0, 0, 100, 100),
+            clickable = true,
+            editable = false,
+            scrollable = false,
+            focused = false,
+            isPassword = false,
+        )
+        assertFalse(defNode.checked)
+        assertFalse(defNode.selected)
+        assertFalse(defNode.hasClickableAncestor)
+        assertNull(defNode.clickableAncestorBounds)
+
+        val anc = IntRect(0, 0, 1080, 180)
+        val child = defNode.copy(checked = true, selected = true, hasClickableAncestor = true, clickableAncestorBounds = anc)
+        assertTrue(child.checked)
+        assertTrue(child.selected)
+        assertTrue(child.hasClickableAncestor)
+        assertEquals(anc, child.clickableAncestorBounds)
+    }
+
+    @Test
+    fun textsMatchNormalizedHandlesBadgesWhitespaceAndRejectsSymbolsOrSemanticChange() {
+        assertTrue(WindowPrivacyHelper.textsMatchNormalized("消息 (12)", "消息 (15)"))
+        assertTrue(WindowPrivacyHelper.textsMatchNormalized("通知[99+]", "通知"))
+        assertTrue(WindowPrivacyHelper.textsMatchNormalized("会话（3）", "会话"))
+        assertTrue(WindowPrivacyHelper.textsMatchNormalized("  Hello, World! ", "hello world"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("加购", "确认支付"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("+", "-"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("余额 -100", "余额 +100"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("¥100", "$100"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("¥100", "€100"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("50%", "50"))
+        assertTrue(WindowPrivacyHelper.textsMatchNormalized("余额 －100", "余额 -100"))
+        assertFalse(WindowPrivacyHelper.textsMatchNormalized("选项 1", "选项 2"))
+    }
+
+    @Test
+    fun passwordNodesAndContainersWithPasswordChildrenNeverMergeLabels() {
+        assertFalse(WindowPrivacyHelper.shouldMergeDescendantLabel(true, true, false, false, "", ""))
+        assertTrue(WindowPrivacyHelper.shouldMergeDescendantLabel(false, true, false, false, "", ""))
+        assertTrue(WindowPrivacyHelper.shouldMergeDescendantLabel(false, false, true, false, "", ""))
+        assertTrue(WindowPrivacyHelper.shouldMergeDescendantLabel(false, false, false, true, "", ""))
+        assertFalse(WindowPrivacyHelper.shouldMergeDescendantLabel(false, true, false, false, "已有", ""))
+        assertEquals("", WindowPrivacyHelper.mergeDescendantSegments(listOf("登录密码", "123456"), sawPasswordChild = true))
+        assertEquals("设置 显示", WindowPrivacyHelper.mergeDescendantSegments(listOf("设置", "显示"), sawPasswordChild = false))
+    }
+
+    @Test
+    fun scrollableContainerDetectionMatchesFlagAndCommonClasses() {
+        assertTrue(WindowPrivacyHelper.isScrollableContainer("android.view.View", true))
+        assertTrue(WindowPrivacyHelper.isScrollableContainer("androidx.recyclerview.widget.RecyclerView", false))
+        assertTrue(WindowPrivacyHelper.isScrollableContainer("android.widget.ListView", false))
+        assertTrue(WindowPrivacyHelper.isScrollableContainer("androidx.core.widget.NestedScrollView", false))
+        assertFalse(WindowPrivacyHelper.isScrollableContainer("android.widget.LinearLayout", false))
+    }
+
+    @Test
+    fun selectBalancedNodesPreventsEmptyIconsFromStarvingLabels() {
+        fun mk(cls: String, label: String, clickable: Boolean) = ScreenNode(
+            id = 0,
+            className = cls,
+            text = label,
+            contentDescription = "",
+            viewId = "",
+            bounds = IntRect(0, 0, 64, 64),
+            clickable = clickable,
+            editable = false,
+            scrollable = false,
+            focused = false,
+            isPassword = false,
+        )
+        val labeled = (1..20).map { mk("Row", "陈韬$it", true) }
+        val labels = (1..80).map { mk("TextView", "消息$it", false) }
+        val icons = (1..200).map { mk("ImageView", "", true) }
+
+        val selected = WindowPrivacyHelper.selectBalancedNodes(labeled, labels, icons, maxTotal = 255)
+        assertEquals(255, selected.size)
+        assertEquals(20, selected.count { it.className == "Row" })
+        assertEquals(80, selected.count { it.className == "TextView" })
+        assertEquals(155, selected.count { it.className == "ImageView" })
+        assertEquals((1..255).toList(), selected.map { it.id })
+
+        assertTrue(WindowPrivacyHelper.isReasonablePureIconBounds(IntRect(10, 10, 90, 90), 1080, 2400))
+        assertFalse(WindowPrivacyHelper.isReasonablePureIconBounds(IntRect(10, 10, 20, 20), 1080, 2400))
+        assertFalse(WindowPrivacyHelper.isReasonablePureIconBounds(IntRect(0, 0, 1000, 1000), 1080, 2400))
+    }
+
+    @Test
+    fun imeActionLabelMatchesSafeActionsAndRejectsPaymentOrSubstrings() {
+        assertTrue(WindowPrivacyHelper.isImeActionLabel("发送", ""))
+        assertTrue(WindowPrivacyHelper.isImeActionLabel("", "搜索"))
+        assertTrue(WindowPrivacyHelper.isImeActionLabel("搜\u200B索", ""))
+        assertTrue(WindowPrivacyHelper.isImeActionLabel("Ｓｅａｒｃｈ", ""))
+        assertTrue(WindowPrivacyHelper.isImeActionLabel("Go", ""))
+        assertTrue(WindowPrivacyHelper.isImeActionLabel("Enter", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("确认支付", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("确认支\u200B付", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("点击发送", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("确认提交", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("发送", "确认支\u200B付"))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("发红包", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("发送红包", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("确认收货", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("确认卸载", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("发送短信", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("确认打款", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("拼单确认", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("提交订单", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("群发", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("拨打", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("清除", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("清空", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("恢复出厂", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("格式化", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("send money", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("send\u200Bsms", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("send message", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("Delete", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("Google", ""))
+        assertFalse(WindowPrivacyHelper.isImeActionLabel("Center", ""))
+
+        // Sibling button helper allows ONLY safe search/go labels aligned horizontally to the right.
+        assertTrue(WindowPrivacyHelper.isSafeSiblingSearchLabel("搜索", ""))
+        assertTrue(WindowPrivacyHelper.isSafeSiblingSearchLabel("前往", ""))
+        assertTrue(WindowPrivacyHelper.isSafeSiblingSearchLabel("Search", ""))
+        assertTrue(WindowPrivacyHelper.isSafeSiblingSearchLabel("Go", ""))
+        assertFalse(WindowPrivacyHelper.isSafeSiblingSearchLabel("发送", ""))
+        assertFalse(WindowPrivacyHelper.isSafeSiblingSearchLabel("确认", ""))
+        assertFalse(WindowPrivacyHelper.isSafeSiblingSearchLabel("Send", ""))
+        assertFalse(WindowPrivacyHelper.isSafeSiblingSearchLabel("Done", ""))
+        assertFalse(WindowPrivacyHelper.isSafeSiblingSearchLabel("搜索", "确认支付"))
+
+        val input = IntRect(40, 120, 820, 220)
+        assertTrue(WindowPrivacyHelper.isHorizontalSiblingSearchBounds(input, IntRect(836, 130, 1020, 210)))
+        assertFalse(WindowPrivacyHelper.isHorizontalSiblingSearchBounds(input, IntRect(40, 260, 1020, 360)))
+        assertFalse(WindowPrivacyHelper.isHorizontalSiblingSearchBounds(input, IntRect(10, 130, 38, 210)))
+        assertFalse(WindowPrivacyHelper.isHorizontalSiblingSearchBounds(input, input))
+    }
+
+    @Test
+    fun screenContentRectHelperDerivesFullscreenActiveSplitLetterboxAndRejectsRotationTransition() {
+        // Fullscreen exact and scaled same-aspect
+        assertEquals(IntRect(0, 0, 1220, 2712), ScreenContentRectHelper.deriveContentRect(1220, 2712, 1220, 2712))
+        assertEquals(IntRect(0, 0, 1220, 2712), ScreenContentRectHelper.deriveContentRect(1220, 2712, 610, 1356))
+        // Split-screen with matching active window bounds (top half)
+        val topHalf = IntRect(0, 0, 1220, 1356)
+        assertEquals(topHalf, ScreenContentRectHelper.deriveContentRect(1220, 2712, 1220, 1356, activeWindowBounds = topHalf))
+        // Mismatched aspect without active window bounds -> centered letterbox
+        val letterbox = ScreenContentRectHelper.deriveContentRect(1220, 2712, 1220, 1356, activeWindowBounds = null)
+        assertNotNull(letterbox)
+        assertEquals(0, letterbox!!.left)
+        assertEquals(1220, letterbox.right)
+        assertEquals(678, letterbox.top)
+        assertEquals(2034, letterbox.bottom)
+        // Pillarbox case (square source inside landscape screen)
+        val pillarbox = ScreenContentRectHelper.deriveContentRect(2400, 1080, 1080, 1080, activeWindowBounds = null)
+        assertNotNull(pillarbox)
+        assertEquals(660, pillarbox!!.left)
+        assertEquals(1740, pillarbox.right)
+        assertEquals(0, pillarbox.top)
+        assertEquals(1080, pillarbox.bottom)
+        // Rotation transition frames (opposite orientation without matching active window) MUST return null
+        assertNull(ScreenContentRectHelper.deriveContentRect(2400, 1080, 1080, 2400, activeWindowBounds = null))
+        assertNull(ScreenContentRectHelper.deriveContentRect(1080, 2400, 2400, 1080, activeWindowBounds = IntRect(0, 0, 1080, 2400)))
+        // Landscape split-screen pane with matching active window bounds remains valid
+        val topSplit = IntRect(0, 0, 1080, 900)
+        assertEquals(topSplit, ScreenContentRectHelper.deriveContentRect(1080, 2400, 1080, 900, activeWindowBounds = topSplit))
     }
 }

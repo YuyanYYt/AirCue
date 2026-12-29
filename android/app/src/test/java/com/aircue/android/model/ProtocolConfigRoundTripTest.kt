@@ -285,4 +285,41 @@ class ProtocolConfigRoundTripTest {
         assertEquals(CompositionMode.OMNI_SHARED, omni.compositionMode)
         omni.validated(allowIncomplete = false)
     }
+
+    @Test
+    fun profileStoreTreatsNullCoordinateModeOverriddenAsAbsent() {
+        val dir = tempFolder.newFolder("null-override")
+        val profilesJson = """
+            {
+              "version": 1,
+              "activeProfile": {
+                "name": "空覆写兼容方案",
+                "providers": [
+                  {
+                    "id": "p",
+                    "name": "Custom",
+                    "baseUrl": "https://api.example.com/v1",
+                    "apiProtocol": "chat_completions",
+                    "model": "gpt-4o-mini",
+                    "fallbackModel": "",
+                    "useToolCalls": true,
+                    "thinking": "off",
+                    "builtIn": false,
+                    "capabilities": {
+                      "coordinateMode": "IMAGE_PIXELS",
+                      "coordinateModeOverridden": null
+                    }
+                  }
+                ],
+                "activeProviderId": "p"
+              },
+              "otherProfiles": []
+            }
+        """.trimIndent()
+        File(dir, "profiles.json").writeText(profilesJson, StandardCharsets.UTF_8)
+
+        val loaded = ProfileStore(dir, UnusedCipher()).loadSnapshot().activeProfile.activeProvider
+        assertEquals(com.aircue.android.safety.CoordinateMode.IMAGE_PIXELS, loaded.capabilities.coordinateMode)
+        assertTrue(loaded.capabilities.coordinateModeOverridden)
+    }
 }

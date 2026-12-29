@@ -7,6 +7,6 @@
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/a11y_service_description"
-    android:notificationTimeout="100"
+    android:notificationTimeout="35"
     android:settingsActivity="com.aircue.android.MainActivity"
     android:summary="@string/a11y_service_summary" />

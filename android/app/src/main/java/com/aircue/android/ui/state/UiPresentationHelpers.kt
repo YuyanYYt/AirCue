@@ -84,7 +84,7 @@ val DefaultModelPresets: List<ModelPreset> = listOf(
         primaryProtocol = "chat_completions",
         endpoint = "http://127.0.0.1:11434/v1",
         modelId = "qwen2.5vl:7b",
-        coordinateMode = "NORMALIZED_1000"
+        coordinateMode = "IMAGE_PIXELS"
     )
 )
 

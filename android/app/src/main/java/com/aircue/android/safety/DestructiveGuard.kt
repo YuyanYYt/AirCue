@@ -106,6 +106,26 @@ object DestructiveGuard {
         "SHIFT+RETURN",
     )
 
+    private val HIGH_RISK_SYSTEM_APP_KEYWORDS = listOf(
+        "packageinstaller",
+        "permissioncontroller",
+        "permissionmanager",
+        "securitycenter",
+        "safecenter",
+        "systemmanager",
+        "安装器",
+        "安全中心",
+        "权限管理",
+        "手机管家",
+    )
+
+    fun isHighRiskSystemAppTarget(app: String): Boolean {
+        val norm = TextSecurity.normalizeForSecurity(app).trim()
+        if (norm.isEmpty()) return true
+        if (PasswordManagerBlocklist.isSystemSettingsPackage(norm)) return true
+        return HIGH_RISK_SYSTEM_APP_KEYWORDS.any { norm.contains(it) }
+    }
+
     /**
      * Checks whether a button/control label denotes an irreversible, payment, wipe, or
      * sensitive communication/permission action. Resistant to zero-width, variation-selector,
@@ -301,6 +321,8 @@ object DestructiveGuard {
             val isSafeVerticalScroll = action is Action.Scroll &&
                 kotlin.math.abs(action.dy) >= kotlin.math.abs(action.dx) * 2
             val isSafeNavigation = isSafeVerticalScroll ||
+                (action is Action.Activate && !isHighRiskSystemAppTarget(action.app)) ||
+                (action is Action.Close && action.closeTarget.equals("window", ignoreCase = true)) ||
                 (action is Action.GlobalAction && action.action in setOf(
                     GlobalActionType.BACK,
                     GlobalActionType.HOME,

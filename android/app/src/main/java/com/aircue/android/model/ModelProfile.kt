@@ -105,12 +105,14 @@ data class ProviderCapabilities(
     val audioOutputSupported: Boolean = true,
     val fixedTemperature: Double? = null,
     val supportsThinkingDisable: Boolean = true,
-    val coordinateMode: CoordinateMode = CoordinateMode.NORMALIZED_1000
+    val coordinateMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
+    val coordinateModeOverridden: Boolean = false
 ) {
     fun withInferredDefaults(baseUrl: String, model: String, id: String = ""): ProviderCapabilities = copy(
         thinkingParameterStyle = inferredThinkingStyle(baseUrl = baseUrl, model = model, id = id),
         fixedTemperature = inferredFixedTemperature(model),
-        supportsThinkingDisable = inferredSupportsThinkingDisable(model)
+        supportsThinkingDisable = inferredSupportsThinkingDisable(model),
+        coordinateMode = if (coordinateModeOverridden) coordinateMode else inferredCoordinateMode(model)
     )
 
     companion object {
@@ -147,13 +149,35 @@ data class ProviderCapabilities(
             return !m.contains("minimax-m4")
         }
 
+        fun inferredCoordinateMode(model: String): CoordinateMode {
+            val m = model.trim().lowercase(Locale.ROOT)
+            return if (
+                m.contains("deepseek-v4") ||
+                m.contains("qwen2.5-vl") ||
+                m.contains("qwen2.5vl") ||
+                m.contains("glm-4.5v") ||
+                m.contains("glm-4.6v") ||
+                m.contains("gpt-4.1") ||
+                m.contains("ui-tars")
+            ) {
+                CoordinateMode.IMAGE_PIXELS
+            } else {
+                CoordinateMode.NORMALIZED_1000
+            }
+        }
+
         fun defaults(
             id: String = "",
             baseUrl: String = "",
             model: String = "",
-            coordinateMode: CoordinateMode = CoordinateMode.NORMALIZED_1000
-        ): ProviderCapabilities = ProviderCapabilities(coordinateMode = coordinateMode)
-            .withInferredDefaults(baseUrl = baseUrl, model = model, id = id)
+            coordinateMode: CoordinateMode? = null
+        ): ProviderCapabilities {
+            val resolvedMode = coordinateMode ?: inferredCoordinateMode(model)
+            return ProviderCapabilities(
+                coordinateMode = resolvedMode,
+                coordinateModeOverridden = coordinateMode != null
+            ).withInferredDefaults(baseUrl = baseUrl, model = model, id = id)
+        }
     }
 }
 

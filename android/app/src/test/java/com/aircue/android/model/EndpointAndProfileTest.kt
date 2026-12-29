@@ -240,6 +240,40 @@ class EndpointAndProfileTest {
         assertNull(ProviderCapabilities.inferredFixedTemperature("gpt-4o"))
         assertFalse(ProviderCapabilities.inferredSupportsThinkingDisable("minimax-m4-preview"))
         assertTrue(ProviderCapabilities.inferredSupportsThinkingDisable("deepseek-v4"))
+
+        // Coordinate mode auto-inference & explicit override persistence
+        for (pxModel in listOf(
+            "deepseek-v4", "DeepSeek-V4.1-Flash", "qwen2.5-vl-7b", "qwen2.5vl:7b",
+            "glm-4.5v", "glm-4.6v-flash", "gpt-4.1-mini", "ui-tars-1.5"
+        )) {
+            assertEquals(
+                "Expected IMAGE_PIXELS for $pxModel",
+                CoordinateMode.IMAGE_PIXELS,
+                ProviderCapabilities.inferredCoordinateMode(pxModel)
+            )
+            val defaults = ProviderCapabilities.defaults(model = pxModel)
+            assertEquals(CoordinateMode.IMAGE_PIXELS, defaults.coordinateMode)
+            assertFalse(defaults.coordinateModeOverridden)
+        }
+        for (normModel in listOf("gpt-4o", "qwen3-vl-plus", "doubao-seed-1-6-vision", "claude-3.7-sonnet")) {
+            assertEquals(
+                "Expected NORMALIZED_1000 for $normModel",
+                CoordinateMode.NORMALIZED_1000,
+                ProviderCapabilities.inferredCoordinateMode(normModel)
+            )
+        }
+        val overridden = ProviderCapabilities.defaults(
+            baseUrl = "https://api.deepseek.com/v1",
+            model = "deepseek-v4",
+            coordinateMode = CoordinateMode.NORMALIZED_1000
+        )
+        assertTrue(overridden.coordinateModeOverridden)
+        assertEquals(
+            CoordinateMode.NORMALIZED_1000,
+            overridden.withInferredDefaults("https://api.deepseek.com/v1", "deepseek-v4").coordinateMode
+        )
+        val ollamaPreset = com.aircue.android.ui.state.DefaultModelPresets.first { it.id == "local-ollama" }
+        assertEquals("IMAGE_PIXELS", ollamaPreset.coordinateMode)
     }
 
     @Test
