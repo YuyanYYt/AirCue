@@ -131,18 +131,19 @@ jobs:
       - name: Build AirCue.Platform.Windows (x64)
         run: dotnet build windows/src/AirCue.Platform.Windows/AirCue.Platform.Windows.csproj -c Release -p:Platform=x64 --no-restore
 
-      - name: Restore AirCue.App (win-x64)
+      - name: Restore AirCue.App (win-x64, self-contained)
         shell: pwsh
         run: |
-          dotnet restore windows/src/AirCue.App/AirCue.App.csproj -r win-x64 --force-evaluate
+          dotnet restore windows/src/AirCue.App/AirCue.App.csproj -r win-x64 -p:SelfContained=true --force-evaluate
 
-      - name: Build AirCue.App (WinUI 3 unpackaged x64)
+      - name: Build AirCue.App (WinUI 3 unpackaged self-contained x64)
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (-not (Test-Path $vswhere)) {
             throw "vswhere.exe not found; Visual Studio MSBuild is required for WinUI 3 XamlCompiler & PRI packaging."
           }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath | Select-Object -First 1
           $msbuildExe = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" |
             Where-Object { $_ -notmatch '\\amd64\\' } |
             Select-Object -First 1
@@ -156,6 +157,7 @@ jobs:
             /p:Platform=x64 `
             /p:RuntimeIdentifier=win-x64 `
             /p:WindowsPackageType=None `
+            /p:SelfContained=true `
             /v:minimal
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
@@ -172,6 +174,62 @@ jobs:
             throw "Could not locate built AirCue.App win-x64 output directory."
           }
 
+          # App-local VC++ redistributable CRT DLLs required by onnxruntime.dll / onnxruntime_providers_shared.dll
+          # so clean Windows 10/11 machines do NOT need to pre-install VC++ Redistributable.
+          $crtDirs = Get-ChildItem -Path (Join-Path $vsPath "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^\d+\.\d+' } |
+            Sort-Object Name -Descending
+          $vcCrtDir = $null
+          foreach ($verDir in $crtDirs) {
+            $cand = Get-ChildItem -Path (Join-Path $verDir.FullName "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($null -ne $cand) { $vcCrtDir = $cand.FullName; break }
+          }
+          if (-not $vcCrtDir) {
+            # Fallback to System32 only if VS Redist folder is absent on this runner image
+            $vcCrtDir = Join-Path $env:SystemRoot "System32"
+            Write-Host "WARN: VS VC Redist CRT dir not found; falling back to $vcCrtDir"
+          } else {
+            Write-Host "Bundling app-local VC++ CRT DLLs from: $vcCrtDir"
+          }
+          foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")) {
+            $srcDll = Join-Path $vcCrtDir $crtDll
+            if (-not (Test-Path $srcDll)) {
+              throw "Required app-local VC++ CRT DLL not found: $srcDll"
+            }
+            Copy-Item -Force $srcDll "windows/artifacts/app-x64/$crtDll"
+          }
+
+          # Verify zero-prerequisite bundle invariants (self-contained .NET 9 + WinAppSDK + Rust Core + VC++ CRT)
+          $requiredFiles = @(
+            "AirCue.App.exe",
+            "AirCue.App.dll",
+            "AirCue.App.runtimeconfig.json",
+            "coreclr.dll",
+            "hostfxr.dll",
+            "hostpolicy.dll",
+            "cptdive_core.dll",
+            "e_sqlite3.dll",
+            "onnxruntime.dll",
+            "resources.pri",
+            "App.xbf",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll"
+          )
+          foreach ($rf in $requiredFiles) {
+            $full = Join-Path "windows/artifacts/app-x64" $rf
+            if (-not (Test-Path $full)) {
+              throw "Zero-prerequisite verification FAILED: missing $rf in windows/artifacts/app-x64"
+            }
+          }
+          $rcJson = Get-Content "windows/artifacts/app-x64/AirCue.App.runtimeconfig.json" -Raw | ConvertFrom-Json
+          if ($null -eq $rcJson.runtimeOptions.includedFrameworks) {
+            throw "Zero-prerequisite verification FAILED: runtimeconfig.json lacks includedFrameworks (not self-contained .NET 9)."
+          }
+          Write-Host "Zero-prerequisite verification PASSED (includedFrameworks: $(($rcJson.runtimeOptions.includedFrameworks | ForEach-Object { "$($_.name) $($_.version)" }) -join ', '))"
+
       - name: Verify uiAccess=true manifest compilation (not uploaded unsigned)
         shell: pwsh
         run: |
@@ -185,6 +243,7 @@ jobs:
             /p:Platform=x64 `
             /p:RuntimeIdentifier=win-x64 `
             /p:WindowsPackageType=None `
+            /p:SelfContained=true `
             /p:AirCueEnableUiAccess=true `
             /v:minimal
 
