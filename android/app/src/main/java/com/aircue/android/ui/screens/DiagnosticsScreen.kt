@@ -68,6 +68,7 @@ fun DiagnosticsScreen(
     }
     val timeFormatter = remember { SimpleDateFormat("HH:mm:ss", Locale.CHINA) }
     var confirmClearDiskLogs by remember { mutableStateOf(false) }
+    var diskLogsClearedFeedback by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -94,8 +95,12 @@ fun DiagnosticsScreen(
             )
             MetricKpiCard(
                 label = "Token 统计",
-                value = formatTokensCompact(state.visualTokens + state.voiceTokens),
-                hint = "视觉 ${formatTokensCompact(state.visualTokens)} · 语音 ${formatTokensCompact(state.voiceTokens)}",
+                value = if (state.usageAvailable) {
+                    formatTokensCompact(state.visualTokens + state.voiceTokens)
+                } else "—",
+                hint = if (state.usageAvailable) {
+                    "视觉 ${formatTokensCompact(state.visualTokens)} · 语音 ${formatTokensCompact(state.voiceTokens)}"
+                } else "待模型返回 usage",
                 modifier = Modifier.weight(1f)
             )
         }
@@ -241,9 +246,13 @@ fun DiagnosticsScreen(
                 )
             }
             Text(
-                text = "日志仅记录脱敏元数据与耗时，严禁包含 API 密钥、截图、音频或密码内容。",
+                text = if (diskLogsClearedFeedback) {
+                    "已请求删除历史诊断日志。日志仅记录脱敏元数据与耗时，严禁包含 API 密钥、截图、音频或密码内容。"
+                } else {
+                    "日志仅记录脱敏元数据与耗时，严禁包含 API 密钥、截图、音频或密码内容。"
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = palette.quiet
+                color = if (diskLogsClearedFeedback) palette.link else palette.quiet
             )
             Box(
                 modifier = Modifier
@@ -285,6 +294,7 @@ fun DiagnosticsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirmClearDiskLogs = false
+                    diskLogsClearedFeedback = true
                     onClearDiskLogs()
                 }) { Text("删除", color = palette.statusStop) }
             }

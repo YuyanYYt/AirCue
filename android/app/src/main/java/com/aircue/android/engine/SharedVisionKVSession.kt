@@ -34,7 +34,8 @@ class SharedVisionKVSession(
         val coordinateMode: String,
         val toolsJsonHash: String,
         val speakWhileExecuting: Boolean = false,
-        val siteEvidence: String = ""
+        val siteEvidence: String = "",
+        val authMode: String = "api_key"
     )
 
     enum class Role { USER, ASSISTANT }

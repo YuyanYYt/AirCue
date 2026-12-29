@@ -109,7 +109,11 @@ data class ProviderCapabilities(
     val coordinateModeOverridden: Boolean = false
 ) {
     fun withInferredDefaults(baseUrl: String, model: String, id: String = ""): ProviderCapabilities = copy(
-        thinkingParameterStyle = inferredThinkingStyle(baseUrl = baseUrl, model = model, id = id),
+        thinkingParameterStyle = if (thinkingParameterStyle == ThinkingStyle.NONE) {
+            ThinkingStyle.NONE
+        } else {
+            inferredThinkingStyle(baseUrl = baseUrl, model = model, id = id)
+        },
         fixedTemperature = inferredFixedTemperature(model),
         supportsThinkingDisable = inferredSupportsThinkingDisable(model),
         coordinateMode = if (coordinateModeOverridden) coordinateMode else inferredCoordinateMode(model)
@@ -181,6 +185,16 @@ data class ProviderCapabilities(
     }
 }
 
+enum class ProviderAuthMode(val wireName: String, val label: String) {
+    API_KEY("api_key", "API 密钥"),
+    CHATGPT_SUBSCRIPTION("chatgpt_subscription", "GPT 订阅");
+
+    companion object {
+        fun fromWireName(raw: String?): ProviderAuthMode =
+            entries.firstOrNull { it.wireName == raw } ?: API_KEY
+    }
+}
+
 data class ProviderPreset(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -194,11 +208,14 @@ data class ProviderPreset(
     val realtimeUrlOverride: String? = null,
     val visionWebSocketUrl: String? = null,
     val groundingProviderId: String? = null,
-    val capabilities: ProviderCapabilities = ProviderCapabilities.defaults(id = id, baseUrl = baseUrl, model = model)
+    val capabilities: ProviderCapabilities = ProviderCapabilities.defaults(id = id, baseUrl = baseUrl, model = model),
+    val authMode: ProviderAuthMode = ProviderAuthMode.API_KEY
 ) {
+    val isChatGptSubscription: Boolean get() = authMode == ProviderAuthMode.CHATGPT_SUBSCRIPTION
+
     /** Safe for UI / logs: baseUrl & model only, never carries API keys. */
     override fun toString(): String =
-        "ProviderPreset(id=$id, name=$name, protocol=${apiProtocol.wireName}, model=$model, coord=${capabilities.coordinateMode})"
+        "ProviderPreset(id=$id, name=$name, auth=${authMode.wireName}, protocol=${apiProtocol.wireName}, model=$model, coord=${capabilities.coordinateMode})"
 
     companion object {
         const val DEFAULT_ID = "manual-default"
@@ -263,6 +280,7 @@ data class ModelProfile(
     val model: String get() = activeProvider.model
     val fallbackModel: String get() = activeProvider.fallbackModel
     val apiProtocol: ApiProtocol get() = activeProvider.apiProtocol
+    val isChatGptSubscription: Boolean get() = activeProvider.isChatGptSubscription
     val coordinateMode: CoordinateMode get() = effectiveVisionProvider.capabilities.coordinateMode
 
     val activeGroundingProvider: ProviderPreset?
@@ -329,7 +347,8 @@ data class ModelProfile(
         get() = usesRealtimeVoiceSession && (allowRealtimeScreen ?: sendsScreenOverRealtimeByDefault)
 
     private val sendsScreenOverRealtimeByDefault: Boolean
-        get() = allowRealtimeScreen != false &&
+        get() = !isChatGptSubscription &&
+            allowRealtimeScreen != false &&
             apiProtocol.isRealtimeProtocol &&
             EndpointValidator.sameEndpoint(effectiveVoiceEndpoint, activeEndpoint) &&
             effectiveVoiceModel == model.trim() &&
@@ -403,8 +422,19 @@ data class ModelProfile(
         require(cleanName !in existingOtherNames) { "已有同名方案，请换个名称。" }
 
         val normalizedProviders = providers.ifEmpty { ProviderPreset.defaults() }.map { p ->
-            val pName = p.name.trim().ifEmpty { "自定义模型接口" }
-            val pBase = if (p.baseUrl.isBlank()) "" else EndpointValidator.normalize(p.baseUrl)
+            val pName = p.name.trim().ifEmpty { if (p.isChatGptSubscription) "GPT 订阅" else "自定义模型接口" }
+            val pBase = when {
+                p.isChatGptSubscription -> {
+                    val candidate = if (p.baseUrl.isBlank()) ChatGptSubscriptionManager.RESOURCE else EndpointValidator.normalize(p.baseUrl)
+                    require(ChatGptSubscriptionManager.isAllowedInferenceUrl(candidate)) {
+                        "GPT 订阅接口仅允许使用官方地址 ${ChatGptSubscriptionManager.RESOURCE}。"
+                    }
+                    candidate
+                }
+                p.baseUrl.isBlank() -> ""
+                else -> EndpointValidator.normalize(p.baseUrl)
+            }
+            val pProto = if (p.isChatGptSubscription) ApiProtocol.RESPONSES else p.apiProtocol
             val pModel = p.model.trim()
             val pFallback = p.fallbackModel.trim()
             require(TextSecurity.codePointCount(pModel) <= 180 && !TextSecurity.containsSecret(pModel)) {
@@ -413,14 +443,23 @@ data class ModelProfile(
             require(TextSecurity.codePointCount(pFallback) <= 180 && !TextSecurity.containsSecret(pFallback)) {
                 "请检查备选/定位模型名称格式，避免填入密钥。"
             }
-            val rtOverride = p.realtimeUrlOverride?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { EndpointValidator.validateRealtimeOverride(it) }
-            val visionWs = p.visionWebSocketUrl?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { EndpointValidator.validateRealtimeOverride(it) }
+            val rtOverride = if (p.isChatGptSubscription) {
+                null
+            } else {
+                p.realtimeUrlOverride?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { EndpointValidator.validateRealtimeOverride(it) }
+            }
+            val visionWs = if (p.isChatGptSubscription) {
+                null
+            } else {
+                p.visionWebSocketUrl?.trim()?.takeIf { it.isNotEmpty() }
+                    ?.let { EndpointValidator.validateRealtimeOverride(it) }
+            }
             val caps = p.capabilities.withInferredDefaults(baseUrl = pBase, model = pModel, id = p.id)
             p.copy(
                 name = pName,
                 baseUrl = pBase,
+                apiProtocol = pProto,
                 model = pModel,
                 fallbackModel = pFallback,
                 realtimeUrlOverride = rtOverride,
@@ -430,10 +469,20 @@ data class ModelProfile(
         }
         val validIds = normalizedProviders.map { it.id }.toSet()
         val fixedProviders = normalizedProviders.map { p ->
-            val gid = p.groundingProviderId?.trim()?.takeIf { it.isNotEmpty() && it != p.id && it in validIds }
+            val gid = if (p.isChatGptSubscription) {
+                null
+            } else {
+                p.groundingProviderId?.trim()?.takeIf { it.isNotEmpty() && it != p.id && it in validIds }
+            }
             p.copy(groundingProviderId = gid)
         }
         val resolvedActiveId = activeProviderId.takeIf { it in validIds } ?: fixedProviders.first().id
+        val resolvedActiveProvider = fixedProviders.first { it.id == resolvedActiveId }
+        val resolvedUseRealtimeVoiceChannel = if (resolvedActiveProvider.isChatGptSubscription) {
+            false
+        } else {
+            useRealtimeVoiceChannel
+        }
         val cleanSpeechEndpoint = if (customSpeechEndpoint.isBlank()) "" else EndpointValidator.normalize(customSpeechEndpoint)
         val cleanSpeechModel = customSpeechModel.trim()
         require(TextSecurity.codePointCount(cleanSpeechModel) <= 180 && !TextSecurity.containsSecret(cleanSpeechModel)) {
@@ -459,6 +508,7 @@ data class ModelProfile(
             name = cleanName,
             providers = fixedProviders,
             activeProviderId = resolvedActiveId,
+            useRealtimeVoiceChannel = resolvedUseRealtimeVoiceChannel,
             speechModel = speechModel.trim(),
             customSpeechEndpoint = cleanSpeechEndpoint,
             customSpeechModel = cleanSpeechModel,
@@ -466,8 +516,8 @@ data class ModelProfile(
             customTranscriptionModel = cleanTranscriptionModel,
             directorProviderId = cleanDirectorProviderId,
             directorModel = cleanDirectorModel,
-            allowRealtimeScreen = if (fixedProviders.first { it.id == resolvedActiveId }.apiProtocol.isRealtimeProtocol ||
-                useRealtimeVoiceChannel ||
+            allowRealtimeScreen = if (resolvedActiveProvider.apiProtocol.isRealtimeProtocol ||
+                resolvedUseRealtimeVoiceChannel ||
                 (recognition == SpeechSource.CUSTOM && customSpeechProtocol == CustomSpeechProtocol.WEBRTC_REALTIME)
             ) {
                 allowRealtimeScreen
@@ -477,6 +527,9 @@ data class ModelProfile(
         )
 
         if (!allowIncomplete) {
+            require(!(result.useRealtimeVoiceChannel && result.recognition == SpeechSource.SYSTEM)) {
+                "启用实时语音通道时，请选择自定义实时语音，不能使用系统听写。"
+            }
             val mainRole = if (result.apiProtocol.isRealtimeProtocol) "实时" else "视觉"
             require(result.activeEndpoint.isNotEmpty()) { "请填写${mainRole}模型的服务地址。" }
             require(result.model.isNotEmpty()) { "请填写${mainRole}模型 ID。" }
@@ -569,12 +622,14 @@ data class ModelProfileSummary(
  */
 object LiveModelRouting {
     fun sharedVoice(profile: ModelProfile): Boolean =
-        profile.usesRealtimeVoiceSession &&
+        !profile.isChatGptSubscription &&
+            profile.usesRealtimeVoiceSession &&
             profile.model.trim() == profile.effectiveVoiceModel.trim() &&
             EndpointValidator.sameEndpoint(profile.activeEndpoint, profile.effectiveVoiceEndpoint)
 
     fun canWarm(profile: ModelProfile): Boolean =
-        profile.apiProtocol.isRealtimeProtocol &&
+        !profile.isChatGptSubscription &&
+            profile.apiProtocol.isRealtimeProtocol &&
             profile.activeProvider.capabilities.supportsVision &&
             ModelCatalog.classify(profile.model) != ModelCapability.TEXT_ONLY &&
             profile.model.isNotBlank() &&
@@ -584,6 +639,7 @@ object LiveModelRouting {
         canWarm(profile) && (!sharedVoice(profile) || voiceCanSee != false)
 
     fun hasDedicatedGroundingVL(profile: ModelProfile): Boolean {
+        if (profile.isChatGptSubscription) return false
         val grounding = profile.effectiveGroundingModel.trim()
         if (grounding.isEmpty() ||
             ModelCatalog.isRealtimeVision(grounding) ||

@@ -242,12 +242,19 @@ class ActionBatchAndEngineGuardsTest {
         assertEquals(0, det.record(Action.Click(500, 500), progressed = false))
         assertEquals(1, det.record(Action.Click(502, 501), progressed = false))
 
-        // Progressing scrolls exempted below ceiling (5).
+        // Progressing non-high-risk scrolls exempted below ceiling (12).
         det.reset()
-        repeat(4) {
+        repeat(11) {
             assertEquals(0, det.record(Action.Scroll(500, 500, dy = -300), progressed = true, windowKey = "list", axDigest = it + 1))
         }
-        assertEquals(1, det.record(Action.Scroll(500, 500, dy = -300), progressed = true, windowKey = "list", axDigest = 5))
+        assertEquals(1, det.record(Action.Scroll(500, 500, dy = -300), progressed = true, windowKey = "list", axDigest = 12))
+
+        // High-risk repeats still cap at 5.
+        det.reset()
+        repeat(4) {
+            assertEquals(0, det.record(Action.Click(500, 500), progressed = true, windowKey = "list", axDigest = it + 1, highRisk = true))
+        }
+        assertEquals(1, det.record(Action.Click(500, 500), progressed = true, windowKey = "list", axDigest = 5, highRisk = true))
 
         // 2-step oscillation (open -> close -> open -> close) -> cycle 2.
         det.reset()
@@ -488,5 +495,66 @@ class ActionBatchAndEngineGuardsTest {
             "Provider late event must wait full quietMs (expected 255..285ms, got ${lateWithProvider.elapsedMs}ms)",
             lateWithProvider.elapsedMs in 255L..285L,
         )
+    }
+
+    @Test
+    fun actionBatchTightensFocusConfirmedAndIdleWaiterHandlesQuietSampleDuringAnimation() = runBlocking {
+        val f1 = node(1, focused = true, bounds = IntRect(10, 100, 400, 160))
+        val s1 = snap(nodes = listOf(f1))
+        // Unrelated changed=true after clicking a NON-editable region must NOT pass focusConfirmed for Text.
+        val batch = ActionBatch.tryCreate(listOf(Action.Click(900, 900), Action.Text("hi")), s1, epoch = 1L)!!
+        batch.recordFeedback(Action.Click(900, 900), changed = true, focusMoved = false, focusReady = false, clickedEditable = false)
+        assertNull(batch.next(s1, currentEpoch = 1L, baseReviewContext = baseCtx(), safetyReview = DestructiveGuard::review))
+        assertTrue(batch.isEmpty)
+
+        // Clicking an editable box with changed=true OR focusReady=true passes cleanly.
+        val batchEditable = ActionBatch.tryCreate(listOf(Action.Click(100, 120), Action.Text("hi")), s1, epoch = 1L)!!
+        batchEditable.recordFeedback(Action.Click(100, 120), changed = true, focusMoved = false, focusReady = false, clickedEditable = true)
+        assertEquals(Action.Text("hi"), batchEditable.next(s1, currentEpoch = 1L, baseReviewContext = baseCtx(), safetyReview = DestructiveGuard::review))
+
+        // IdleWaiter: single quiet delta sample between animation frames MUST NOT reset animatingSinceNs.
+        val mono = AtomicLong(0L)
+        var calls = 0
+        val waiter = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 300L,
+            hardCapMs = 1500L,
+            pollIntervalMs = 20L,
+            nanoClock = { mono.get() },
+            sleeper = { ms -> mono.addAndGet(ms * 1_000_000L) },
+        )
+        val outcome = waiter.awaitSettle(
+            sampleDelta = {
+                calls++
+                // Alternate high delta and single quiet sample so quietSoFar never reaches 150ms.
+                if (calls % 2 == 1) 0.05 else 0.0
+            },
+        )
+        assertEquals(SettleExitReason.ANIM_CAP, outcome.exitReason)
+        assertTrue("Expected exit near animCap 300ms, got ${outcome.elapsedMs}", outcome.elapsedMs <= 360L)
+
+        // IdleWaiter hardCapOverrideMs allows Wait(3000) to dwell accurately past default 1500ms.
+        val monoWait = AtomicLong(0L)
+        val longWaiter = IdleWaiter(
+            quietMs = 150L,
+            animCapMs = 700L,
+            hardCapMs = 1500L,
+            pollIntervalMs = 20L,
+            nanoClock = { monoWait.get() },
+            sleeper = { ms -> monoWait.addAndGet(ms * 1_000_000L) },
+        )
+        val waited = longWaiter.awaitSettle(
+            minInitialWaitMs = 3000L,
+            quietMsOverrideMs = 0L,
+            animCapOverrideMs = 3000L,
+            hardCapOverrideMs = 3000L,
+        )
+        assertEquals(SettleExitReason.QUIET, waited.exitReason)
+        assertTrue("Expected >= 3000ms wait, got ${waited.elapsedMs}", waited.elapsedMs >= 3000L)
+
+        // FastBurstCycleDetector bin20 distinguishes coordinates >=20 apart.
+        val det = FastBurstCycleDetector()
+        assertEquals(0, det.record(Action.Click(100, 100), progressed = false))
+        assertEquals(0, det.record(Action.Click(125, 100), progressed = false))
     }
 }

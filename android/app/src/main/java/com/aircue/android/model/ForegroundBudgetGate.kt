@@ -30,17 +30,27 @@ class ForegroundBudgetGate(
     private val rateLimitedUntilNanos = mutableMapOf<String, Long>()
     private val backgroundCancels = mutableMapOf<String, BackgroundEntry>()
 
-    suspend fun <T> withForeground(endpoint: String, block: suspend () -> T): T {
-        beginForeground(endpoint)
+    private fun bucketKey(endpoint: String, authScope: String): String {
+        val ep = normalizeKey(endpoint)
+        val scope = authScope.trim().lowercase()
+        return if (scope.isEmpty() || scope == DEFAULT_AUTH_SCOPE) ep else "$scope|$ep"
+    }
+
+    suspend fun <T> withForeground(
+        endpoint: String,
+        authScope: String = DEFAULT_AUTH_SCOPE,
+        block: suspend () -> T
+    ): T {
+        beginForeground(endpoint, authScope)
         try {
             return block()
         } finally {
-            endForeground(endpoint)
+            endForeground(endpoint, authScope)
         }
     }
 
-    suspend fun beginForeground(endpoint: String) {
-        val ep = normalizeKey(endpoint)
+    suspend fun beginForeground(endpoint: String, authScope: String = DEFAULT_AUTH_SCOPE) {
+        val ep = bucketKey(endpoint, authScope)
         val toCancel = mutex.withLock {
             foregroundByEndpoint[ep] = (foregroundByEndpoint[ep] ?: 0) + 1
             backgroundCancels.values
@@ -50,8 +60,8 @@ class ForegroundBudgetGate(
         toCancel.forEach { it() }
     }
 
-    suspend fun endForeground(endpoint: String) {
-        val ep = normalizeKey(endpoint)
+    suspend fun endForeground(endpoint: String, authScope: String = DEFAULT_AUTH_SCOPE) {
+        val ep = bucketKey(endpoint, authScope)
         mutex.withLock {
             val remaining = ((foregroundByEndpoint[ep] ?: 0) - 1).coerceAtLeast(0)
             if (remaining == 0) foregroundByEndpoint.remove(ep) else foregroundByEndpoint[ep] = remaining
@@ -61,8 +71,8 @@ class ForegroundBudgetGate(
         }
     }
 
-    suspend fun recordRateLimit(endpoint: String) {
-        val ep = normalizeKey(endpoint)
+    suspend fun recordRateLimit(endpoint: String, authScope: String = DEFAULT_AUTH_SCOPE) {
+        val ep = bucketKey(endpoint, authScope)
         val toCancel = mutex.withLock {
             rateLimitedUntilNanos[ep] = clockNanos() + rateLimitCooldownMs * 1_000_000L
             backgroundCancels.values
@@ -72,8 +82,8 @@ class ForegroundBudgetGate(
         toCancel.forEach { it() }
     }
 
-    suspend fun isRateLimited(endpoint: String): Boolean {
-        val ep = normalizeKey(endpoint)
+    suspend fun isRateLimited(endpoint: String, authScope: String = DEFAULT_AUTH_SCOPE): Boolean {
+        val ep = bucketKey(endpoint, authScope)
         return mutex.withLock {
             val until = rateLimitedUntilNanos[ep] ?: return@withLock false
             if (clockNanos() >= until) {
@@ -85,8 +95,12 @@ class ForegroundBudgetGate(
         }
     }
 
-    suspend fun canStartBackground(endpoint: String, globalQuiet: Boolean = true): Boolean {
-        val ep = normalizeKey(endpoint)
+    suspend fun canStartBackground(
+        endpoint: String,
+        globalQuiet: Boolean = true,
+        authScope: String = DEFAULT_AUTH_SCOPE
+    ): Boolean {
+        val ep = bucketKey(endpoint, authScope)
         return mutex.withLock {
             val now = clockNanos()
             val until = rateLimitedUntilNanos[ep]
@@ -108,10 +122,11 @@ class ForegroundBudgetGate(
     suspend fun <T> runBackground(
         endpoint: String,
         globalQuiet: Boolean = true,
+        authScope: String = DEFAULT_AUTH_SCOPE,
         onPreempt: () -> Unit,
         block: suspend () -> T
     ): T? {
-        val ep = normalizeKey(endpoint)
+        val ep = bucketKey(endpoint, authScope)
         val id = UUID.randomUUID().toString()
         val registered = mutex.withLock {
             val now = clockNanos()
@@ -165,5 +180,9 @@ class ForegroundBudgetGate(
                 if (waitMs > 0L) sleepFn(waitMs)
             }
         }
+    }
+
+    companion object {
+        const val DEFAULT_AUTH_SCOPE = "api_key"
     }
 }

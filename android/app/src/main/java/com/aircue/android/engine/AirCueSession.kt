@@ -2,6 +2,8 @@ package com.aircue.android.engine
 
 import com.aircue.android.model.ApiProtocol
 import com.aircue.android.model.ModelPromptBuilder
+import com.aircue.android.model.ModelTransportException
+import com.aircue.android.model.RateLimitException
 import com.aircue.android.safety.Action
 import com.aircue.android.safety.ActionValidator
 import com.aircue.android.safety.CloseIdempotencyGuard
@@ -102,6 +104,8 @@ sealed interface SessionLocalProposal {
 
 fun interface SessionLocalPlanner {
     fun tryPlan(utterance: String, snapshot: WindowSnapshot?): SessionLocalProposal?
+    fun onScrollExecuted(action: Action.Scroll, snapshot: WindowSnapshot?) {}
+    fun resetContinuation() {}
 }
 
 interface SessionVoicePort {
@@ -117,6 +121,7 @@ interface SessionProfilePort {
     fun loadUiState(): ModelConfigUiState
     fun activeCoordinateMode(): CoordinateMode
     fun activeModelSignature(): SharedVisionKVSession.KvSignature
+    fun activeAuthMode(): String? = null
     fun isGuideModeSupported(): Boolean = true
     fun isStrictMode(): Boolean
     fun isControlledPasteEnabled(): Boolean
@@ -131,7 +136,12 @@ interface SessionProfilePort {
     fun deleteProfile(name: String): ModelConfigUiState
     fun switchProfile(name: String): ModelConfigUiState
     fun toggleCoordinateMode(mode: CoordinateMode): ModelConfigUiState
+    fun selectProvider(providerId: String): ModelConfigUiState = loadUiState()
     fun migrateArkSpeechToOfficial(): ModelConfigUiState = loadUiState()
+    suspend fun loginChatGptSubscription(fresh: Boolean = false): ModelConfigUiState = loadUiState()
+    fun cancelChatGptLogin(): ModelConfigUiState = loadUiState()
+    suspend fun logoutChatGptSubscription(): ModelConfigUiState = loadUiState()
+    suspend fun refreshChatGptModels(): ModelConfigUiState = loadUiState()
     fun addMemory(content: String): ModelConfigUiState
     fun deleteMemory(id: String): ModelConfigUiState
     fun clearMemories(): ModelConfigUiState
@@ -227,6 +237,9 @@ class AirCueSession(
     @Volatile private var kvSentAppsGen: Long = -1L
     @Volatile private var pendingVoiceWindow: PendingVoiceWindow? = null
     @Volatile private var hardMutedByPrivacy: Boolean = false
+    @Volatile private var blockedBySystemGuard: Boolean = false
+    @Volatile private var blockedByFrameSurface: Boolean = false
+    @Volatile private var lastGuardActivePackage: String = ""
     @Volatile private var lastRecordedKvResets: Int = 0
     @Volatile private var lastKvSignature: SharedVisionKVSession.KvSignature? = null
     private val closeGuard = CloseIdempotencyGuard()
@@ -609,6 +622,7 @@ class AirCueSession(
                                 isBusyOrQueued.set(false)
                                 activeRunJob = null
                                 activeTurnId = 0L
+                                activeGoalText = null
                                 continuationQueue.clear()
                                 completedSubgoals.clear()
                                 completedAtomically.set(true)
@@ -675,6 +689,7 @@ class AirCueSession(
                         isBusyOrQueued.set(false)
                         activeRunJob = null
                         activeTurnId = 0L
+                        activeGoalText = null
                         continuationQueue.clear()
                         completedSubgoals.clear()
                         completedAtomically.set(true)
@@ -710,6 +725,7 @@ class AirCueSession(
                             isBusyOrQueued.set(false)
                             activeRunJob = null
                             activeTurnId = 0L
+                            activeGoalText = null
                             continuationQueue.clear()
                             completedSubgoals.clear()
                         }
@@ -798,9 +814,10 @@ class AirCueSession(
         var reusableStep1Snap: WindowSnapshot? = lastSnapshot
         var lastWindowSig = lastSnapshot?.signature ?: ""
 
-        // Step 0: L0 local fast-path (<50ms, 0 tokens). Skip when continuing a prior subgoal so
-        // the VLM always receives `continuationContext` rather than guessing from the old screen.
-        val l0Proposal = if (continuationContext == null) localPlanner.tryPlan(goal, lastSnapshot) else null
+        val guideMode = _homeState.value.guideMode
+        // Step 0: L0 local fast-path (<50ms, 0 tokens). Bypass completely when continuing a prior subgoal
+        // or in guideMode so the VLM draws guidance annotations instead of returning an error.
+        val l0Proposal = if (continuationContext == null && !guideMode) localPlanner.tryPlan(goal, lastSnapshot) else null
         if (l0Proposal != null) {
             ensureEpoch(runEpoch)
             val l0Result = executeL0Proposal(
@@ -817,13 +834,16 @@ class AirCueSession(
             if (l0Result != null) return l0Result
         }
 
-        val guideMode = _homeState.value.guideMode
         deadPointGuard.reset()
         var activeBatch: ActionBatch? = null
         var lastFrameLuma = ByteArray(0)
         var lastFrameWasRestricted = false
         var consecutiveIncompleteSteps = 0
+        var consecutiveIncompleteDoneCount = 0
+        var consecutiveFocusReadyResets = 0
         var consecutiveStaleWindowRetries = 0
+        var captureFailedRetries = 0
+        var captureRateLimitRetries = 0
         var lastStepFeedback: String? = null
         var lastStepWasMutating = false
         var lastStepHadDomOrFocusChange = false
@@ -832,6 +852,7 @@ class AirCueSession(
         var lastStepBeforeSnap: WindowSnapshot? = null
         var consecutiveCycleHits = 0
         var lastDispatchedAction: Action? = null
+        var lastActionWasHighRisk = false
         var lastActionBeforePkg = ""
         val homophoneSoftInterceptedQueries = mutableSetOf<String>()
         var currentHomophoneMatches: List<PhoneticMatch> = emptyList()
@@ -864,6 +885,7 @@ class AirCueSession(
                     val homeOutcome = dispatchHomeEscape(runId, step, runEpoch)
                     return GoalLoopResult(SessionPhase.IDLE, if (homeOutcome.dispatched) "已返回桌面" else "敏感页面已拦截", succeeded = false)
                 } else {
+                    blockedByFrameSurface = preHasPwd || preIsSecure
                     interruptTtsOnHardBlock()
                     return GoalLoopResult(SessionPhase.BLOCKED, "检测到锁屏/密码/敏感界面，已阻止截帧并清空时间轴", succeeded = false)
                 }
@@ -968,7 +990,7 @@ class AirCueSession(
                         coordMode = loopCoordMode,
                         homophoneConfirmTarget = batchHomophoneConfirm,
                     )
-                    if (outcome.homophoneConfirmed) {
+                    if (outcome.homophoneConfirmed && !outcome.retryWithoutProgress) {
                         homophoneTargetConfirmed = true
                     }
                     if (outcome.retryWithoutProgress) {
@@ -1043,14 +1065,17 @@ class AirCueSession(
                         afterSnap?.nodes?.firstOrNull { it.focused && it.editable && !it.isPassword }?.bounds ==
                         focusedEditableBeforeBatch?.bounds
                     val batchProgressed = outcome.changed || batchSettle.changed || moved || focusMoved || toggleChanged
+                    val abortReasonBeforeFeedback = activeBatch?.lastAbortReason
                     val droppedAfter = activeBatch?.recordFeedback(
                         batchedAction,
                         changed = batchProgressed,
                         focusMoved = focusMoved,
                         focusReady = batchFocusReady,
+                        clickedEditable = batchTargetNode?.editable == true,
                     ) ?: emptyList()
+                    val abortReasonForReceipt = activeBatch?.lastAbortReason ?: abortReasonBeforeFeedback
                     if (droppedAfter.isNotEmpty() || activeBatch?.isEmpty == true) {
-                        if (droppedAfter.isNotEmpty()) activeBatch = null
+                        activeBatch = null
                     }
                     lastStepWasMutating = false
                     lastStepProgressed = batchProgressed || batchFocusReady
@@ -1070,7 +1095,7 @@ class AirCueSession(
                             append("；输入框已聚焦可输入，请直接调用 text 输入文字，勿重复点击")
                         }
                     }
-                    val dropReceipt = formatDroppedBatchReceipt(droppedAfter, activeBatch?.lastAbortReason, loopCoordMode, geom)
+                    val dropReceipt = formatDroppedBatchReceipt(droppedAfter, abortReasonForReceipt, loopCoordMode, geom)
                     lastStepFeedback = appendFeedback(baseBatchFb, dropReceipt)
                     lastSnapshot = afterSnap ?: lastSnapshot
                     lastWindowSig = afterSnap?.signature ?: lastWindowSig
@@ -1095,12 +1120,12 @@ class AirCueSession(
                 reusableStep1Snap = null
                 null
             }
-            val captureStart = telemetry.startAnchor()
-            val a11yStart = telemetry.startAnchor()
+            val src = CaptureSource.fromWireName(captureProvider.activeSource)
             val frameOwnershipRef = AtomicReference<PlatformFrame?>(null)
             val (frameResult, parallelSnap) = try {
                 coroutineScope {
                     val frameDeferred = async(Dispatchers.IO) {
+                        val captureStart = telemetry.startAnchor()
                         val res = overlayController.withHiddenForCapture(
                             includeApplicationOverlay = captureProvider.activeSource != CaptureSource.A11Y_WINDOW.wireName
                         ) {
@@ -1109,13 +1134,29 @@ class AirCueSession(
                         if (res is CaptureResult.Success) {
                             frameOwnershipRef.set(res.frame)
                         }
+                        telemetry.record(
+                            stage = LatencyStage.T4_CAPTURE_SCREEN,
+                            anchor = captureStart,
+                            runId = runId,
+                            step = step,
+                            captureSource = src
+                        )
                         res
                     }
                     val snapDeferred = if (reuseSnap != null) {
                         null
                     } else {
                         async(Dispatchers.IO) {
-                            captureProvider.snapshotWindow(activeReadBudget)
+                            val a11yStart = telemetry.startAnchor()
+                            val snap = captureProvider.snapshotWindow(activeReadBudget)
+                            telemetry.record(
+                                stage = LatencyStage.T4_A11Y_TREE,
+                                anchor = a11yStart,
+                                runId = runId,
+                                step = step,
+                                app = snap?.packageName.orEmpty()
+                            )
+                            snap
                         }
                     }
                     val captured = frameDeferred.await()
@@ -1126,23 +1167,6 @@ class AirCueSession(
                 frameOwnershipRef.getAndSet(null)?.close()
                 throw t
             }
-            val src = CaptureSource.fromWireName(captureProvider.activeSource)
-            telemetry.record(
-                stage = LatencyStage.T4_CAPTURE_SCREEN,
-                anchor = captureStart,
-                runId = runId,
-                step = step,
-                captureSource = src
-            )
-            if (reuseSnap == null) {
-                telemetry.record(
-                    stage = LatencyStage.T4_A11Y_TREE,
-                    anchor = a11yStart,
-                    runId = runId,
-                    step = step,
-                    app = parallelSnap?.packageName.orEmpty()
-                )
-            }
 
             if (frameResult !is CaptureResult.Success) {
                 frameOwnershipRef.getAndSet(null)?.close()
@@ -1152,6 +1176,7 @@ class AirCueSession(
             when (frameResult) {
                 CaptureResult.SecureBlocked -> {
                     voiceOnsetTimeline.purge()
+                    blockedByFrameSurface = true
                     updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "安全窗口（FLAG_SECURE）· 已暂停并清空缓存")
                     telemetry.recordRiskBlock("flag_secure_capture", "HIGH", systemGuard.state.value.activePackage, "capture")
                     // Only explicit home escape can bypass screen-content blocking.
@@ -1164,6 +1189,14 @@ class AirCueSession(
                     }
                 }
                 CaptureResult.RateLimited -> {
+                    captureRateLimitRetries++
+                    if (captureRateLimitRetries > MAX_CAPTURE_RATE_LIMIT_RETRIES) {
+                        return GoalLoopResult(
+                            SessionPhase.IDLE,
+                            "屏幕采集过于频繁（已重试 $captureRateLimitRetries 次），请稍后重试",
+                            succeeded = false,
+                        )
+                    }
                     val waitMs = telemetry.frameDeltaGate.recordRateLimited(nanoClock.nowNanos())
                     val outcome = idleWaiter.awaitSettle(
                         uiChangeCount = systemGuard.uiChangeCount,
@@ -1174,9 +1207,17 @@ class AirCueSession(
                     continue
                 }
                 is CaptureResult.Failed -> {
+                    if (captureFailedRetries < MAX_CAPTURE_FAILED_RETRIES) {
+                        captureFailedRetries++
+                        delayWithEpochCheck(CAPTURE_FAILED_RETRY_DELAY_MS, runEpoch)
+                        continue
+                    }
                     return GoalLoopResult(SessionPhase.IDLE, "屏幕采集失败：${TextSecurity.redactSensitive(frameResult.message)}", succeeded = false)
                 }
-                is CaptureResult.Success -> Unit
+                is CaptureResult.Success -> {
+                    captureFailedRetries = 0
+                    captureRateLimitRetries = 0
+                }
             }
 
             val windowSnapshot: WindowSnapshot?
@@ -1198,9 +1239,10 @@ class AirCueSession(
                 telemetry.frameDeltaGate.recordCaptureSuccess(src, nanoClock.nowNanos())
                 val geom = frame.geometry
 
-                val pkg = snap?.packageName ?: systemGuard.state.value.activePackage
-                val act = snap?.activityName ?: systemGuard.state.value.activeActivity
-                val title = snap?.title ?: systemGuard.state.value.activeWindowTitle
+                val guardSnap = systemGuard.state.value
+                val pkg = snap?.packageName?.ifBlank { guardSnap.activePackage } ?: guardSnap.activePackage
+                val act = snap?.activityName?.ifBlank { guardSnap.activeActivity } ?: guardSnap.activeActivity
+                val title = snap?.title?.ifBlank { guardSnap.activeWindowTitle } ?: guardSnap.activeWindowTitle
                 val hasPwd = snap?.nodes?.any { it.isPassword && it.focused } == true
                 val hasUnfocusedPwd = !hasPwd && snap?.nodes?.any { it.isPassword } == true
                 val isSecure = snap?.isSecureWindow == true
@@ -1218,10 +1260,14 @@ class AirCueSession(
                 if (hasPwd || isSecure || pkgPolicy == RiskPolicy.HARD_BLOCK) {
                     voiceOnsetTimeline.purge()
                     lastFrameWasRestricted = true
+                    if (hasPwd || isSecure) {
+                        blockedByFrameSurface = true
+                    }
                     updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "敏感页面 · 已静音并清空缓存")
                     telemetry.recordRiskBlock("hard_block_surface", "HIGH", pkg, "frame_gate")
                     return@use null
                 }
+                blockedByFrameSurface = false
                 if (pauseForApp) {
                     updatePrivacyUi(PrivacyLevel.PRIVACY_PAUSE_AMBER, "隐私保护 · 仅实时帧")
                 } else if (hasUnfocusedPwd) {
@@ -1287,13 +1333,21 @@ class AirCueSession(
                     }
                     val trulyProgressed = if (isFocusReady) true else (domOrFocusChangedNow || visualProgressed)
                     lastStepProgressed = trulyProgressed
-                    if (isFocusReady) {
+                    if (isFocusReady && consecutiveFocusReadyResets < MAX_CONSECUTIVE_FOCUS_READY_RESETS) {
+                        consecutiveFocusReadyResets++
                         ineffectiveSteps = 0
                         val readyHint = "；输入框已聚焦可输入，请直接调用 text 输入文字，勿重复点击该输入框"
                         if (!lastStepFeedback.orEmpty().contains("已聚焦可输入")) {
                             lastStepFeedback = lastStepFeedback.orEmpty() + readyHint
                         }
+                    } else if (isFocusReady) {
+                        ineffectiveSteps++
+                        val readyHint = "；输入框已处于聚焦状态，连续重复点击无进展，请直接调用 text 输入文字"
+                        if (!lastStepFeedback.orEmpty().contains("连续重复点击无进展")) {
+                            lastStepFeedback = lastStepFeedback.orEmpty() + readyHint
+                        }
                     } else if (trulyProgressed) {
+                        consecutiveFocusReadyResets = 0
                         ineffectiveSteps = 0
                         val changeSuffix = when {
                             pkgChangedNow -> "，页面切换至 ${snap.packageName}"
@@ -1333,6 +1387,7 @@ class AirCueSession(
                             windowKey = FastBurstCycleDetector.windowKey(snap),
                             axDigest = FastBurstCycleDetector.axDigest(snap),
                             packageName = pkg,
+                            highRisk = lastActionWasHighRisk,
                         )
                         if (cycleLen > 0) {
                             consecutiveCycleHits++
@@ -1538,11 +1593,12 @@ class AirCueSession(
                 !currentFrameRestricted &&
                 !lastFrameWasRestricted &&
                 previousFrameJpeg != null
+            val prevSize = previousFrameSize
             val prevSizeNote = if (includePrevImage &&
-                previousFrameSize != null &&
-                previousFrameSize != (geometry.captureWidth to geometry.captureHeight)
+                prevSize != null &&
+                prevSize != (geometry.captureWidth to geometry.captureHeight)
             ) {
-                val (pw, ph) = previousFrameSize!!
+                val (pw, ph) = prevSize
                 "【上一帧尺寸提示】previousFrame 缩放尺寸为 ${pw}x${ph}，仅用于对比画面变化；当前最新帧为 ${geometry.captureWidth}x${geometry.captureHeight}，输出坐标请一律以当前最新帧为准。"
             } else {
                 null
@@ -1602,20 +1658,24 @@ class AirCueSession(
                     extraImages = if (currentFrameRestricted) emptyList() else temporalWindow?.toLabeledImages().orEmpty()
                 )
             )
-            if (probeBuild.includedUserPreferences) {
-                kvSentPrefsGen = kvSnapshot.generation
-            }
-            if (probeBuild.includedInstalledApps) {
-                kvSentAppsGen = kvSnapshot.generation
-            }
             if (kvSnapshot.kvResetCount > lastRecordedKvResets) {
                 lastRecordedKvResets = kvSnapshot.kvResetCount
-                if (!probeBuild.includedUserPreferences) kvSentPrefsGen = -1L
-                if (!probeBuild.includedInstalledApps) kvSentAppsGen = -1L
+                kvSentPrefsGen = -1L
+                kvSentAppsGen = -1L
                 telemetry.recordKvReset("kv_compacted_or_reset")
             }
 
-            // 4. Call planner (L1 fast or reflection with tools enabled!)
+            fun stampKvProbeMetadataIfCommitted(committed: Boolean) {
+                if (!committed) return
+                if (probeBuild.includedUserPreferences) {
+                    kvSentPrefsGen = kvSnapshot.generation
+                }
+                if (probeBuild.includedInstalledApps) {
+                    kvSentAppsGen = kvSnapshot.generation
+                }
+            }
+
+            // 4. Call planner (L1 fast or reflection with tools enabled!) with 1x bounded transient retry.
             val focusedMultiLine = windowSnapshot?.nodes?.firstOrNull { it.focused }?.isMultiLine == true
             val thinkingModeRaw = _modelConfigState.value.thinkingMode.trim().lowercase()
             val isStrictForRun = profilePort?.isStrictMode() == true
@@ -1626,20 +1686,48 @@ class AirCueSession(
                 kvSig.useToolCalls &&
                 thinkingModeRaw == "off"
             val isFollowUpKV = kvSnapshot.committedTurns.isNotEmpty()
-            val modelAnchor = telemetry.startAnchor()
-            val planned = modelPlanner.planStep(
-                ModelStepRequest(
-                    kvSnapshot = kvSnapshot,
-                    geometry = geometry,
-                    coordinateMode = coordMode,
-                    isReflection = shouldReflect,
-                    guideMode = guideMode,
-                    hasWindowElements = lockedWithElements,
-                    isFocusedMultiLine = focusedMultiLine,
-                    allowMicroBatch = allowMicroBatch,
-                    isFollowUpKV = isFollowUpKV,
-                )
+            val modelReq = ModelStepRequest(
+                kvSnapshot = kvSnapshot,
+                geometry = geometry,
+                coordinateMode = coordMode,
+                isReflection = shouldReflect,
+                guideMode = guideMode,
+                hasWindowElements = lockedWithElements,
+                isFocusedMultiLine = focusedMultiLine,
+                allowMicroBatch = allowMicroBatch,
+                isFollowUpKV = isFollowUpKV,
             )
+            val modelAnchor = telemetry.startAnchor()
+            var plannedResult: PlannedModelStep? = null
+            var attempt = 0
+            while (plannedResult == null) {
+                ensureEpoch(runEpoch)
+                try {
+                    plannedResult = modelPlanner.planStep(modelReq)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: RateLimitException) {
+                    if (attempt == 0) {
+                        attempt++
+                        val backoffMs = e.retryAfterSeconds
+                            ?.let { (it * 1000.0).toLong().coerceIn(100L, MAX_MODEL_RATE_LIMIT_BACKOFF_MS) }
+                            ?: MODEL_RETRY_BACKOFF_MS
+                        delayWithEpochCheck(backoffMs, runEpoch)
+                        continue
+                    }
+                    val safeMsg = TextSecurity.redactSensitive(e.message ?: "请求过于频繁")
+                    return GoalLoopResult(SessionPhase.IDLE, "模型服务限流，请稍后重试（$safeMsg）", succeeded = false)
+                } catch (e: ModelTransportException) {
+                    if (e.retryable && attempt == 0) {
+                        attempt++
+                        delayWithEpochCheck(MODEL_RETRY_BACKOFF_MS, runEpoch)
+                        continue
+                    }
+                    val safeMsg = TextSecurity.redactSensitive(e.message ?: "网络异常")
+                    return GoalLoopResult(SessionPhase.IDLE, "模型请求失败：$safeMsg", succeeded = false)
+                }
+            }
+            val planned = plannedResult
             if (planned.ttftMs > 0L) {
                 telemetry.recordDurationNanos(LatencyStage.T6_MODEL_TTFT, planned.ttftMs * 1_000_000L, runId = runId, step = step)
             }
@@ -1717,13 +1805,14 @@ class AirCueSession(
                     homophoneSoftInterceptedQueries.add(interceptKey)
                     val coordDesc = formatHomophoneLocation(softInterceptMatch, coordMode, geometry)
                     lastStepFeedback = "[未执行 · 同音直点提示] 当前画面已有唯一精确同音候选「${softInterceptMatch.label}」$coordDesc，已跳过一次搜索。请核对是否直接点击「${softInterceptMatch.label}」；若确认需按原字词搜索，请再次发起。"
-                    sharedKv.commitTurn(
+                    val committed = sharedKv.commitTurn(
                         userText = cleanCommittedProbe,
                         assistantReply = pureSafeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
                         timestampNanos = nanoClock.nowNanos()
                     )
+                    stampKvProbeMetadataIfCommitted(committed)
                     previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
                     previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
                     lastFrameWasRestricted = currentFrameRestricted
@@ -1750,13 +1839,14 @@ class AirCueSession(
                         packageName = windowSnapshot.packageName,
                     )
                     if (cycleLen > 0) consecutiveCycleHits++
-                    sharedKv.commitTurn(
+                    val committed = sharedKv.commitTurn(
                         userText = cleanCommittedProbe,
                         assistantReply = pureSafeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
                         timestampNanos = nanoClock.nowNanos()
                     )
+                    stampKvProbeMetadataIfCommitted(committed)
                     if (consecutiveCycleHits >= MAX_CONSECUTIVE_CYCLES) {
                         return GoalLoopResult(SessionPhase.IDLE, "检测到反复循环卡顿（已拦截重复无效落点），请告诉我下一步或手动协助一下。", succeeded = false)
                     }
@@ -1794,7 +1884,7 @@ class AirCueSession(
                 coordMode = coordMode,
                 homophoneConfirmTarget = homophoneConfirmForStep,
             )
-            if (stepResult.homophoneConfirmed) {
+            if (stepResult.homophoneConfirmed && !stepResult.retryWithoutProgress) {
                 homophoneTargetConfirmed = true
             }
 
@@ -1821,16 +1911,46 @@ class AirCueSession(
             }
             consecutiveStaleWindowRetries = 0
 
-            if (stepResult.terminalMessage != null) {
-                // Never persist raw/unredacted replies from blocked or secret-containing turns onto SharedKV.
+            if (stepResult.continueLoopFromDone) {
+                consecutiveIncompleteDoneCount++
                 if (!stepResult.skipKvCommit) {
-                    sharedKv.commitTurn(
+                    val committed = sharedKv.commitTurn(
                         userText = cleanCommittedProbe,
                         assistantReply = pureSafeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
                         timestampNanos = nanoClock.nowNanos()
                     )
+                    stampKvProbeMetadataIfCommitted(committed)
+                }
+                if (consecutiveIncompleteDoneCount >= MAX_CONSECUTIVE_INCOMPLETE_DONES) {
+                    val finalMsg = stepResult.terminalMessage ?: "任务未完成验证，请确认当前进度"
+                    if (allowSpokenFeedback && finalMsg.isNotBlank()) {
+                        val spokenMsg = if (currentFrameRestricted) "任务尚未完全完成，请查看屏幕" else finalMsg
+                        speakFeedbackAsync(spokenMsg, runEpoch)
+                    }
+                    return GoalLoopResult(SessionPhase.IDLE, finalMsg, succeeded = false)
+                }
+                lastStepFeedback = stepResult.feedbackNote ?: "上一步仅上报阶段性进展，请继续完成剩余步骤并在确认完成后调用 done(completion=verified)"
+                previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
+                previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
+                lastFrameWasRestricted = currentFrameRestricted
+                lastFrameLuma = currentLuma
+                continue
+            }
+            consecutiveIncompleteDoneCount = 0
+
+            if (stepResult.terminalMessage != null) {
+                // Never persist raw/unredacted replies from blocked or secret-containing turns onto SharedKV.
+                if (!stepResult.skipKvCommit) {
+                    val committed = sharedKv.commitTurn(
+                        userText = cleanCommittedProbe,
+                        assistantReply = pureSafeReply,
+                        stepTag = "step_$step",
+                        expectedGeneration = kvSnapshot.generation,
+                        timestampNanos = nanoClock.nowNanos()
+                    )
+                    stampKvProbeMetadataIfCommitted(committed)
                 }
                 return GoalLoopResult(
                     stepResult.terminalPhase ?: SessionPhase.IDLE,
@@ -1861,13 +1981,14 @@ class AirCueSession(
                 }
                 // Commit pure probe + pure reply (feedback goes in NEXT turn's probeText header, never polluting assistantReply!).
                 if (!stepResult.skipKvCommit) {
-                    sharedKv.commitTurn(
+                    val committed = sharedKv.commitTurn(
                         userText = cleanCommittedProbe,
                         assistantReply = pureSafeReply,
                         stepTag = "step_$step",
                         expectedGeneration = kvSnapshot.generation,
                         timestampNanos = nanoClock.nowNanos()
                     )
+                    stampKvProbeMetadataIfCommitted(committed)
                 }
                 previousFrameJpeg = if (currentFrameRestricted) null else prevCandidateJpeg
                 previousFrameSize = if (currentFrameRestricted) null else prevCandidateSize
@@ -2027,13 +2148,14 @@ class AirCueSession(
             }
             lastStepFeedback = feedbackNote
             // Commit EXACT sent probe (stripped of [OBSERVATION_ONLY]) + PURE assistantReply (zero feedback suffix!).
-            sharedKv.commitTurn(
+            val committed = sharedKv.commitTurn(
                 userText = cleanCommittedProbe,
                 assistantReply = pureSafeReply,
                 stepTag = "step_$step",
                 expectedGeneration = kvSnapshot.generation,
                 timestampNanos = nanoClock.nowNanos()
             )
+            stampKvProbeMetadataIfCommitted(committed)
 
             if (isMutatingAction) {
                 lastNonWaitActionNanos = nanoClock.nowNanos()
@@ -2059,13 +2181,19 @@ class AirCueSession(
                 lastStepBeforeAxDigest = beforeAxDigest
                 lastStepBeforeSnap = windowSnapshot
                 lastDispatchedAction = dispatchedAction
+                lastActionWasHighRisk = dispatchedAction is Action.Close ||
+                    DestructiveGuard.isIrreversibleLabel(lastActionTargetLabel)
             } else {
-                // Non-mutating Wait/Annotate must NOT reset ineffectiveSteps, but clear stale red cross if UI changed.
+                // Non-mutating Wait/Annotate must NOT reset ineffectiveSteps; repeated Wait increments it safely.
+                if (isWaitAction) {
+                    ineffectiveSteps++
+                }
                 lastStepWasMutating = false
                 lastStepHadDomOrFocusChange = false
                 lastStepWasScrollLike = false
                 lastActionUnitPoint = null
                 lastActionWasAlreadyFocusedEditable = false
+                lastActionWasHighRisk = false
                 if (domOrFocusChanged) {
                     lastActionRedCross = null
                 }
@@ -2095,12 +2223,16 @@ class AirCueSession(
                     changed = domOrFocusChanged,
                     focusMoved = focusMoved,
                     focusReady = focusReadyNow,
+                    clickedEditable = dispatchedTargetNode?.editable == true,
                 ) ?: emptyList()
                 if (droppedByFeedback.isNotEmpty()) {
+                    val abortReason = activeBatch?.lastAbortReason
+                    activeBatch = null
                     lastStepFeedback = appendFeedback(
                         lastStepFeedback,
-                        formatDroppedBatchReceipt(droppedByFeedback, activeBatch?.lastAbortReason, coordMode, geometry)
+                        formatDroppedBatchReceipt(droppedByFeedback, abortReason, coordMode, geometry)
                     )
+                } else if (activeBatch?.isEmpty == true) {
                     activeBatch = null
                 }
             }
@@ -2143,6 +2275,9 @@ class AirCueSession(
                     allowSpokenFeedback = allowSpokenFeedback,
                 )
                 if (res.executed) {
+                    if (proposal.action is Action.Scroll) {
+                        localPlanner.onScrollExecuted(proposal.action, snapshot)
+                    }
                     val ga = (proposal.action as? Action.GlobalAction)?.action
                     if (allowSpokenFeedback && !_homeState.value.isMuted) {
                         when (ga) {
@@ -2152,6 +2287,7 @@ class AirCueSession(
                         }
                     }
                     if (proposal.action is Action.Activate) {
+                        localPlanner.resetContinuation()
                         val hasQueued = synchronized(runLock) { continuationQueue.isNotEmpty() }
                         if (hasQueued) {
                             val beforePkg = snapshot?.packageName ?: systemGuard.state.value.activePackage
@@ -2171,8 +2307,12 @@ class AirCueSession(
                     }
                     GoalLoopResult(res.terminalPhase ?: SessionPhase.IDLE, res.terminalMessage ?: proposal.reason, succeeded = true)
                 } else if (res.terminalMessage != null) {
+                    localPlanner.resetContinuation()
                     GoalLoopResult(res.terminalPhase ?: SessionPhase.IDLE, res.terminalMessage, succeeded = res.terminalSucceeded)
-                } else null
+                } else {
+                    localPlanner.resetContinuation()
+                    null
+                }
             }
             is SessionLocalProposal.DeviceProposal -> {
                 if (_homeState.value.guideMode) {
@@ -2185,9 +2325,30 @@ class AirCueSession(
                     return GoalLoopResult(SessionPhase.IDLE, "引导标注模式下仅绘制标注，不调节音量或媒体控制", succeeded = false)
                 }
                 val guard = systemGuard.state.value
-                if (guard.isScreenLocked || guard.isScreenOff) {
+                val pkg = snapshot?.packageName?.ifBlank { guard.activePackage } ?: guard.activePackage
+                val act = snapshot?.activityName?.ifBlank { guard.activeActivity } ?: guard.activeActivity
+                val title = snapshot?.title?.ifBlank { guard.activeWindowTitle } ?: guard.activeWindowTitle
+                val hasPwd = snapshot?.nodes?.any { it.isPassword && it.focused } == true
+                val isSecure = snapshot?.isSecureWindow == true
+                val pkgPolicy = PasswordManagerBlocklist.evaluate(pkg, act, title, customHardBlockPackages)
+                if (guard.isScreenLocked || guard.isScreenOff || hasPwd || isSecure || pkgPolicy == RiskPolicy.HARD_BLOCK) {
+                    voiceOnsetTimeline.purge()
+                    if (hasPwd || isSecure) {
+                        blockedByFrameSurface = true
+                    }
                     interruptTtsOnHardBlock()
-                    return GoalLoopResult(SessionPhase.BLOCKED, "设备已锁屏，已拦截控制", succeeded = false)
+                    updatePrivacyUi(PrivacyLevel.HARD_BLOCK_RED, "敏感页面 · 已静音并清空缓存")
+                    telemetry.recordRiskBlock("l0_device_hard_block", "HIGH", pkg, "device_control")
+                    return GoalLoopResult(SessionPhase.BLOCKED, "检测到锁屏/密码/敏感界面，已拦截设备控制", succeeded = false)
+                }
+                val deviceReview = DestructiveGuard.review(
+                    Action.GlobalAction(GlobalActionType.BACK),
+                    buildReviewContext(snapshot, null, goal, userRequestedHomeEscape),
+                    customHardBlockPackages,
+                )
+                if (deviceReview.verdict == ReviewVerdict.BLOCK) {
+                    telemetry.recordRiskBlock(deviceReview.ruleName.ifEmpty { "l0_device_block" }, deviceReview.risk.name, pkg, "device_control")
+                    return GoalLoopResult(SessionPhase.BLOCKED, deviceReview.reason, succeeded = false)
                 }
                 val execAnchor = telemetry.startAnchor()
                 val outcome = actionMutex.withLock {
@@ -2223,6 +2384,7 @@ class AirCueSession(
         val retryWithoutProgress: Boolean = false,
         val feedbackNote: String? = null,
         val homophoneConfirmed: Boolean = false,
+        val continueLoopFromDone: Boolean = false,
     )
 
     private suspend fun dispatchWithSafetyAndConfirm(
@@ -2271,16 +2433,62 @@ class AirCueSession(
             }
         }
 
-        // Terminal pure actions
+        // Terminal pure actions (5-state Action.Done contract)
         if (validated is Action.Done) {
-            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "done")
-            val msg = validated.summary.ifEmpty { "已完成" }
-            val isIgnored = validated.completion == "ambient_ignored"
-            if (allowSpokenFeedback && !isIgnored && msg.isNotBlank()) {
-                val spokenMsg = if (isRestrictedSurface) "操作已完成，请查看屏幕" else msg
-                speakFeedbackAsync(spokenMsg, runEpoch)
+            val comp = validated.completion?.trim()?.lowercase().orEmpty()
+            val rem = validated.remaining?.trim()?.takeIf { it.isNotEmpty() }
+            telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "done_${comp.ifEmpty { "verified" }}")
+            return when (comp) {
+                "ambient_ignored" -> {
+                    DispatchStepResult(
+                        executed = false,
+                        terminalPhase = SessionPhase.IDLE,
+                        terminalMessage = "",
+                        terminalSucceeded = false,
+                        skipKvCommit = true,
+                    )
+                }
+                "progress", "replan" -> {
+                    val base = validated.summary.ifEmpty { "尚未完成" }
+                    val remSuffix = if (rem != null) "（待完成：$rem）" else ""
+                    val msg = "$base$remSuffix"
+                    DispatchStepResult(
+                        executed = false,
+                        terminalMessage = msg,
+                        terminalSucceeded = false,
+                        feedbackNote = "第${step}步模型返回了未最终完成的 done($comp)：$msg；请继续执行剩余步骤，全部完成后再调用 done(completion=verified)",
+                        continueLoopFromDone = true,
+                    )
+                }
+                "unverified" -> {
+                    val base = validated.summary.ifEmpty { "操作结果待确认" }
+                    val msg = if (rem != null) "$base（待确认：$rem）" else base
+                    if (allowSpokenFeedback && msg.isNotBlank()) {
+                        val spokenMsg = if (isRestrictedSurface) "操作结果待确认，请查看屏幕" else msg
+                        speakFeedbackAsync(spokenMsg, runEpoch)
+                    }
+                    DispatchStepResult(
+                        executed = false,
+                        terminalPhase = SessionPhase.IDLE,
+                        terminalMessage = msg,
+                        terminalSucceeded = false,
+                    )
+                }
+                else -> {
+                    // "verified" or blank/omitted
+                    val msg = validated.summary.ifEmpty { "已完成" }
+                    if (allowSpokenFeedback && msg.isNotBlank()) {
+                        val spokenMsg = if (isRestrictedSurface) "操作已完成，请查看屏幕" else msg
+                        speakFeedbackAsync(spokenMsg, runEpoch)
+                    }
+                    DispatchStepResult(
+                        executed = false,
+                        terminalPhase = SessionPhase.IDLE,
+                        terminalMessage = msg,
+                        terminalSucceeded = true,
+                    )
+                }
             }
-            return DispatchStepResult(false, terminalPhase = SessionPhase.IDLE, terminalMessage = msg, terminalSucceeded = !isIgnored)
         }
         if (validated is Action.Ask) {
             telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "ask")
@@ -2297,10 +2505,14 @@ class AirCueSession(
         }
         if (validated is Action.Wait) {
             telemetry.record(LatencyStage.T7_SAFETY_AND_MAP, safetyAnchor, runId = runId, step = step, outcome = "wait")
+            val waitMs = validated.ms.toLong().coerceIn(0L, 10_000L)
             val outcome = idleWaiter.awaitSettle(
                 uiChangeCount = systemGuard.uiChangeCount,
-                minInitialWaitMs = validated.ms.toLong().coerceIn(0L, 10_000L),
-                isCancelled = { sessionEpoch.get() != runEpoch }
+                minInitialWaitMs = waitMs,
+                isCancelled = { sessionEpoch.get() != runEpoch },
+                animCapOverrideMs = waitMs,
+                quietMsOverrideMs = 0L,
+                hardCapOverrideMs = waitMs.coerceIn(1_500L, 10_000L),
             )
             if (outcome.exitReason == SettleExitReason.CANCELLED) throw CancellationException("Epoch changed")
             return DispatchStepResult(true, changed = false, normalizedAction = validated, feedbackNote = "等待 ${validated.ms}ms")
@@ -2681,13 +2893,22 @@ class AirCueSession(
         }
         _homeState.update { it.copy(permissions = _permissionsState.value) }
 
+        if (snap.activePackage.isNotBlank()) {
+            if (lastGuardActivePackage.isNotEmpty() && lastGuardActivePackage != snap.activePackage) {
+                localPlanner.resetContinuation()
+                blockedByFrameSurface = false
+            }
+            lastGuardActivePackage = snap.activePackage
+        }
         val pkgPolicy = PasswordManagerBlocklist.evaluate(
             snap.activePackage, snap.activeActivity, snap.activeWindowTitle, customHardBlockPackages
         )
         val hardBlock = snap.isScreenLocked || snap.isScreenOff || pkgPolicy == RiskPolicy.HARD_BLOCK
         if (hardBlock) {
+            blockedBySystemGuard = true
             interruptTtsOnHardBlock()
             voiceOnsetTimeline.purge()
+            localPlanner.resetContinuation()
             previousFrameJpeg = null
             previousFrameSize = null
             pendingVoiceWindow = null
@@ -2715,13 +2936,16 @@ class AirCueSession(
                     "提示：当前在社交/购物应用，涉及密码或支付请手动接管"
                 }
                 updatePrivacyUi(PrivacyLevel.PRIVACY_PAUSE_AMBER, hint)
-            } else {
+            } else if (!blockedByFrameSurface) {
                 updatePrivacyUi(PrivacyLevel.NONE, "")
             }
-            if (_homeState.value.sessionPhase == SessionPhase.BLOCKED) {
-                val restored = if (_homeState.value.isListening) SessionPhase.LISTENING else SessionPhase.IDLE
-                _homeState.update { it.copy(sessionPhase = restored) }
-                pushSteeringPill { it.copy(phase = restored) }
+            if (blockedBySystemGuard) {
+                blockedBySystemGuard = false
+                if (_homeState.value.sessionPhase == SessionPhase.BLOCKED && !blockedByFrameSurface) {
+                    val restored = if (_homeState.value.isListening) SessionPhase.LISTENING else SessionPhase.IDLE
+                    _homeState.update { it.copy(sessionPhase = restored) }
+                    pushSteeringPill { it.copy(phase = restored) }
+                }
             }
         }
     }
@@ -2741,6 +2965,7 @@ class AirCueSession(
         pendingConfirmDeferred = null
         isBusyOrQueued.set(false)
         activeGoalText = null
+        localPlanner.resetContinuation()
         continuationQueue.clear()
         completedSubgoals.clear()
         return AbortHandles(job, confirm)
@@ -3034,10 +3259,69 @@ class AirCueSession(
         }
     }
 
+    override fun onSelectProvider(providerId: String) {
+        profilePort?.let {
+            syncProfileState(it.selectProvider(providerId))
+            sharedKv.reset()
+            telemetry.recordKvReset("provider_switched")
+        }
+    }
+
     override fun onMigrateArkSpeechToOfficial() {
         profilePort?.let {
             syncProfileState(it.migrateArkSpeechToOfficial())
             sharedKv.reset()
+        }
+    }
+
+    override fun onLoginChatGptSubscription(fresh: Boolean) {
+        val port = profilePort ?: return
+        _modelConfigState.update { it.copy(chatGptIsAuthenticating = true, chatGptActionError = null) }
+        scope.launch {
+            val updated = try {
+                port.loginChatGptSubscription(fresh)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                port.loadUiState().copy(chatGptActionError = e.message ?: "ChatGPT 登录失败")
+            }
+            syncProfileState(updated)
+            sharedKv.reset()
+        }
+    }
+
+    override fun onCancelChatGptLogin() {
+        profilePort?.let {
+            syncProfileState(it.cancelChatGptLogin())
+        }
+    }
+
+    override fun onLogoutChatGptSubscription() {
+        val port = profilePort ?: return
+        scope.launch {
+            val updated = try {
+                port.logoutChatGptSubscription()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                port.loadUiState().copy(chatGptActionError = e.message ?: "退出登录失败")
+            }
+            syncProfileState(updated)
+            sharedKv.reset()
+        }
+    }
+
+    override fun onRefreshChatGptModels() {
+        val port = profilePort ?: return
+        scope.launch {
+            val updated = try {
+                port.refreshChatGptModels()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                port.loadUiState().copy(chatGptModelsError = e.message ?: "拉取模型失败")
+            }
+            syncProfileState(updated)
         }
     }
 
@@ -3438,6 +3722,44 @@ class AirCueSession(
         }
     }
 
+    /**
+     * Ranks installed app labels so exact name matches and task-category candidates (e.g. map apps
+     * for navigation goals, music apps for playback goals) always appear before truncation, even on
+     * devices with 100+ apps sorted ASCII-before-CJK.
+     */
+    private fun prioritizeInstalledAppsForGoal(goal: String, installedApps: List<String>): List<String> {
+        val norm = goal.trim().lowercase()
+        if (norm.isEmpty()) return installedApps
+        val categoryHints = ArrayList<String>(8)
+        for ((triggers, appTokens) in TASK_CATEGORY_APP_HINTS) {
+            if (triggers.any { norm.contains(it) }) {
+                categoryHints.addAll(appTokens)
+            }
+        }
+        return installedApps.withIndex()
+            .sortedBy { (idx, rawLabel) ->
+                val label = rawLabel.trim().lowercase()
+                val tier = when {
+                    label.length >= 2 && norm.contains(label) -> 0
+                    categoryHints.isNotEmpty() && categoryHints.any { label.contains(it) } -> 1
+                    else -> 2
+                }
+                tier * 100_000 + idx
+            }
+            .map { it.value }
+    }
+
+    private suspend fun delayWithEpochCheck(totalMs: Long, expectedEpoch: Long) {
+        var remaining = totalMs.coerceAtLeast(0L)
+        while (remaining > 0L) {
+            ensureEpoch(expectedEpoch)
+            val slice = minOf(remaining, 50L)
+            delay(slice)
+            remaining -= slice
+        }
+        ensureEpoch(expectedEpoch)
+    }
+
     private fun ensureEpoch(expected: Long) {
         if (sessionEpoch.get() != expected) {
             throw CancellationException("Session epoch superseded ($expected != ${sessionEpoch.get()})")
@@ -3472,6 +3794,7 @@ class AirCueSession(
         if (phase == SessionPhase.BLOCKED) {
             interruptTtsOnHardBlock()
         }
+        localPlanner.resetContinuation()
         synchronized(runLock) {
             if (expectedEpoch != null && sessionEpoch.get() != expectedEpoch) return
             val resolved = if (phase == SessionPhase.IDLE && _homeState.value.isListening) SessionPhase.LISTENING else phase
@@ -3585,11 +3908,13 @@ class AirCueSession(
         speakWhileExecuting: Boolean = _modelConfigState.value.speakWhileExecuting,
     ): SharedVisionKVSession.KvSignature {
         val base = profilePort?.activeModelSignature()
+        val authMode = profilePort?.activeAuthMode()?.takeIf { it.isNotBlank() } ?: base?.authMode ?: "api_key"
         return base?.copy(
             guideMode = guideMode,
             withElements = withElements,
             coordinateMode = coordMode.name,
             speakWhileExecuting = speakWhileExecuting,
+            authMode = authMode,
         ) ?: SharedVisionKVSession.KvSignature(
             endpoint = "",
             model = "",
@@ -3600,6 +3925,7 @@ class AirCueSession(
             coordinateMode = coordMode.name,
             toolsJsonHash = IMMUTABLE_TOOLS_HASH,
             speakWhileExecuting = speakWhileExecuting,
+            authMode = authMode,
         )
     }
 
@@ -3669,11 +3995,20 @@ class AirCueSession(
             }
         }
         val pkg = windowSnapshot?.packageName.orEmpty()
-        val isLauncher = pkg.contains("home", ignoreCase = true) || pkg.contains("launcher", ignoreCase = true)
+        val isLauncher = pkg.contains("home", ignoreCase = true) ||
+            pkg.contains("launcher", ignoreCase = true) ||
+            pkg == "com.aircue.android"
         if (!isRestrictedSurface && allowInstalledApps) {
-            val apps = profilePort?.installedAppLabels().orEmpty().take(60)
-            if (apps.isNotEmpty() && (isLauncher || goalMatchesAppSwitchIntent(goal, apps))) {
-                sb.appendLine(PromptSanitizer.sanitizeUntrustedBlock("installed_apps", "打开应用优先使用 activate(app)：" + apps.joinToString("、"), 500))
+            val allApps = profilePort?.installedAppLabels().orEmpty()
+            if (allApps.isNotEmpty() && (isLauncher || goalMatchesAppSwitchIntent(goal, allApps))) {
+                val ranked = prioritizeInstalledAppsForGoal(goal, allApps).take(MAX_INSTALLED_APPS_IN_PROMPT)
+                sb.appendLine(
+                    PromptSanitizer.sanitizeUntrustedBlock(
+                        "installed_apps",
+                        "打开或主动切换匹配应用优先使用 activate(app)：" + ranked.joinToString("、"),
+                        MAX_INSTALLED_APPS_CHARS,
+                    ),
+                )
                 includedApps = true
             }
         }
@@ -4209,10 +4544,13 @@ class AirCueSession(
     )
 
     private class DeadPointGuard {
+        private val lock = Any()
         private val points = ArrayList<DeadPoint>()
 
         fun reset() {
-            points.clear()
+            synchronized(lock) {
+                points.clear()
+            }
         }
 
         fun recordDeadPoint(
@@ -4242,33 +4580,35 @@ class AirCueSession(
             val digest = FastBurstCycleDetector.axDigest(currentSnap)
             val lowerLabel = targetLabel.trim().lowercase()
             val protected = lowerLabel.isNotEmpty() && PROTECTED_DEAD_POINT_TERMS.any { lowerLabel.contains(it) }
-            val existing = points.firstOrNull {
-                it.packageName == currentSnap.packageName &&
-                    it.windowId == currentSnap.windowId &&
-                    kotlin.math.hypot((it.physX - phys.x).toDouble(), (it.physY - phys.y).toDouble()) <= it.radiusPx
-            }
-            if (existing != null) {
-                existing.hits++
-                existing.axDigest = digest
-                return
-            }
-            points.add(
-                DeadPoint(
-                    packageName = currentSnap.packageName,
-                    windowId = currentSnap.windowId,
-                    axDigest = digest,
-                    physX = phys.x,
-                    physY = phys.y,
-                    unitX = unit.first,
-                    unitY = unit.second,
-                    radiusPx = radiusPx,
-                    targetLabel = targetLabel,
-                    isToggleOrProtected = protected,
+            synchronized(lock) {
+                val existing = points.firstOrNull {
+                    it.packageName == currentSnap.packageName &&
+                        it.windowId == currentSnap.windowId &&
+                        kotlin.math.hypot((it.physX - phys.x).toDouble(), (it.physY - phys.y).toDouble()) <= it.radiusPx
+                }
+                if (existing != null) {
+                    existing.hits++
+                    existing.axDigest = digest
+                    return
+                }
+                points.add(
+                    DeadPoint(
+                        packageName = currentSnap.packageName,
+                        windowId = currentSnap.windowId,
+                        axDigest = digest,
+                        physX = phys.x,
+                        physY = phys.y,
+                        unitX = unit.first,
+                        unitY = unit.second,
+                        radiusPx = radiusPx,
+                        targetLabel = targetLabel,
+                        isToggleOrProtected = protected,
+                    )
                 )
-            )
-            if (points.size > MAX_DEAD_POINTS) {
-                val evictIdx = points.indexOfFirst { !it.isToggleOrProtected }
-                if (evictIdx >= 0) points.removeAt(evictIdx) else points.removeAt(0)
+                if (points.size > MAX_DEAD_POINTS) {
+                    val evictIdx = points.indexOfFirst { !it.isToggleOrProtected }
+                    if (evictIdx >= 0) points.removeAt(evictIdx) else points.removeAt(0)
+                }
             }
         }
 
@@ -4293,16 +4633,22 @@ class AirCueSession(
             }
             val phys = CoordinateMapper.toPhysicalPoint(unit.first, unit.second, geometry) ?: return null
             val currentDigest = FastBurstCycleDetector.axDigest(snapshot)
-            return points.firstOrNull { dp ->
-                dp.packageName == snapshot.packageName &&
-                    dp.windowId == snapshot.windowId &&
-                    dp.axDigest == currentDigest &&
-                    kotlin.math.hypot((dp.physX - phys.x).toDouble(), (dp.physY - phys.y).toDouble()) <= dp.radiusPx
+            return synchronized(lock) {
+                points.firstOrNull { dp ->
+                    // Exempt protected/toggle controls (send/submit/pay/delete/play) from hard blocking.
+                    !dp.isToggleOrProtected &&
+                        dp.packageName == snapshot.packageName &&
+                        dp.windowId == snapshot.windowId &&
+                        dp.axDigest == currentDigest &&
+                        kotlin.math.hypot((dp.physX - phys.x).toDouble(), (dp.physY - phys.y).toDouble()) <= dp.radiusPx
+                }
             }
         }
 
         fun recordBlockedHit(dp: DeadPoint) {
-            dp.hits++
+            synchronized(lock) {
+                dp.hits++
+            }
         }
 
         fun formatHint(
@@ -4311,10 +4657,12 @@ class AirCueSession(
             geometry: ScreenGeometry,
         ): String? {
             val currentDigest = FastBurstCycleDetector.axDigest(snapshot)
-            val active = points.filter { dp ->
-                dp.packageName == snapshot.packageName &&
-                    dp.windowId == snapshot.windowId &&
-                    dp.axDigest == currentDigest
+            val active = synchronized(lock) {
+                points.filter { dp ->
+                    dp.packageName == snapshot.packageName &&
+                        dp.windowId == snapshot.windowId &&
+                        dp.axDigest == currentDigest
+                }
             }
             if (active.isEmpty()) return null
             val coords = active.joinToString("、") { dp ->
@@ -4429,7 +4777,7 @@ class AirCueSession(
     )
 
     companion object {
-        const val DEFAULT_MAX_STEPS = 12
+        const val DEFAULT_MAX_STEPS = 50
         const val DEFAULT_CONFIRM_TIMEOUT_MS = 30_000L
         const val DEFAULT_MAX_IMAGE_EDGE = 1280
         const val DEFAULT_JPEG_QUALITY = 72
@@ -4442,6 +4790,13 @@ class AirCueSession(
         private const val LOCAL_ROI_LUMA_DELTA_THRESHOLD = 0.008
         private const val SCROLL_PROGRESS_LUMA_DELTA_THRESHOLD = 0.025
         private const val MAX_CONSECUTIVE_CYCLES = 2
+        private const val MAX_CONSECUTIVE_INCOMPLETE_DONES = 2
+        private const val MAX_CONSECUTIVE_FOCUS_READY_RESETS = 1
+        private const val MAX_CAPTURE_FAILED_RETRIES = 1
+        private const val CAPTURE_FAILED_RETRY_DELAY_MS = 120L
+        private const val MAX_CAPTURE_RATE_LIMIT_RETRIES = 5
+        private const val MODEL_RETRY_BACKOFF_MS = 600L
+        private const val MAX_MODEL_RATE_LIMIT_BACKOFF_MS = 2_000L
         private const val MAX_CONTINUATION_QUEUE = 3
         private const val MAX_CONSECUTIVE_STALE_WINDOW_RETRIES = 3
         private const val CALIBRATION_AUTO_CLEAR_MS = 4_000L
@@ -4452,7 +4807,10 @@ class AirCueSession(
         private val SCROLL_READ_BUDGET = ReadBudget(deadlineMs = 25L, maxNodes = 220, maxDepth = 40)
 
         private val SEARCH_FIELD_KEYWORDS = listOf("search", "query", "搜索", "查找", "找人", "et_search")
-        private val HOMOPHONE_HIGH_RISK_LABELS = listOf("发送", "send", "呼叫", "拨打", "通话", "转账", "红包", "付款", "支付")
+        private val HOMOPHONE_HIGH_RISK_LABELS = listOf(
+            "发送", "send", "呼叫", "拨打", "通话", "转账", "红包", "付款", "支付",
+            "提交", "发布", "回复", "submit", "publish", "付款码", "语音通话", "视频通话", "发红包",
+        )
 
         private val TEMPORAL_REF_REGEX = Regex(
             """刚才|刚刚|上一个|上一条|那个|闪过|之前|\b(just now|previous|earlier|last one)\b""",
@@ -4495,8 +4853,40 @@ class AirCueSession(
             "completed",
         )
 
-        private val APP_SWITCH_KEYWORDS_CJK = listOf("打开", "启动", "切换", "切到", "去")
-        private val APP_SWITCH_KEYWORDS_EN_REGEX = Regex("""\b(open|launch)\b""")
+        private const val MAX_INSTALLED_APPS_IN_PROMPT = 80
+        private const val MAX_INSTALLED_APPS_CHARS = 900
+        private val APP_SWITCH_KEYWORDS_CJK = listOf(
+            // Explicit launch / switch verbs
+            "打开", "启动", "切换", "切到", "去", "进入", "跳转到", "回到", "换到",
+            // Implicit cross-app task intents (let the model pick the best app from <installed_apps>)
+            "导航", "路线", "怎么走", "开车", "驾车", "步行", "骑行", "公交", "地铁", "地图", "附近",
+            "打车", "叫车", "外卖", "点餐", "点杯", "听歌", "放歌", "音乐", "视频", "电影",
+            "发消息", "发微信", "联系", "打电话", "拨打", "闹钟", "定个", "提醒", "日程", "备忘",
+            "天气", "翻译", "扫一扫", "付款码", "收款码", "拍照", "相册", "买", "下单", "查一下", "搜索",
+        )
+        private val APP_SWITCH_KEYWORDS_EN_REGEX = Regex(
+            """\b(open|launch|switch|navigate|route|directions?|map|music|song|taxi|ride|uber|call|message|alarm|timer|weather|camera|translate|search)\b""",
+        )
+        private val TASK_CATEGORY_APP_HINTS: List<Pair<List<String>, List<String>>> = listOf(
+            listOf("导航", "路线", "怎么走", "开车", "驾车", "步行", "骑行", "公交", "地铁", "地图", "附近", "navigate", "route", "direction", "map") to
+                listOf("高德", "百度地图", "腾讯地图", "地图", "导航", "map", "amap"),
+            listOf("打车", "叫车", "taxi", "ride", "uber") to
+                listOf("滴滴", "高德", "花小猪", "享道", "t3", "曹操", "打车", "出行"),
+            listOf("听歌", "放歌", "音乐", "music", "song") to
+                listOf("网易云", "qq音乐", "酷狗", "酷我", "汽水音乐", "音乐", "spotify", "music"),
+            listOf("外卖", "点餐", "点杯") to
+                listOf("美团", "饿了么", "淘宝", "京东", "外卖", "瑞幸", "星巴克"),
+            listOf("天气", "weather") to
+                listOf("天气", "墨迹", "weather"),
+            listOf("闹钟", "定个", "提醒", "日程", "alarm", "timer") to
+                listOf("时钟", "闹钟", "日历", "提醒", "clock", "calendar"),
+            listOf("拍照", "相册", "camera") to
+                listOf("相机", "相册", "图库", "camera", "gallery"),
+            listOf("翻译", "translate") to
+                listOf("翻译", "有道", "translate"),
+            listOf("打电话", "拨打", "call") to
+                listOf("电话", "拨号", "phone"),
+        )
 
         /**
          * Strictly immutable Message 0 prefix (RFC-v2 SharedKV invariant).

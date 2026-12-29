@@ -164,7 +164,8 @@ open class ModelTransportException(
     val httpStatus: Int = 0,
     val retryable: Boolean = false,
     val retryAfterSeconds: Double? = null,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val rawErrorBody: ByteArray? = null
 ) : RuntimeException(message, cause)
 
 class RateLimitException(
@@ -179,11 +180,13 @@ class RateLimitException(
 
 class HttpStatusRejectedException(
     statusCode: Int,
-    message: String
+    message: String,
+    rawErrorBody: ByteArray? = null
 ) : ModelTransportException(
     message = message,
     httpStatus = statusCode,
-    retryable = false
+    retryable = false,
+    rawErrorBody = rawErrorBody
 )
 
 class ModelFormatException(

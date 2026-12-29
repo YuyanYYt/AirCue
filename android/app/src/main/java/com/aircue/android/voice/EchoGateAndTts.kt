@@ -622,11 +622,22 @@ class EchoAwareTtsManager(
         if (candidates.isEmpty()) return false
 
         for (cand in candidates) {
-            if (cand.str.contains(normStr)) return true
+            if (isShortCommandEchoProtected(normStr, normCps.size)) {
+                if (cand.str == normStr) return true
+            } else if (normCps.size >= 6) {
+                if (cand.str.contains(normStr)) return true
+            } else if (cand.str == normStr ||
+                cand.str.startsWith(normStr) ||
+                (cand.str.contains(normStr) && normCps.size.toDouble() / cand.cps.size.coerceAtLeast(1) >= 0.70)
+            ) {
+                return true
+            }
         }
         if (normCps.size < 4) return false
+        val shortActionable = isShortCommandEchoProtected(normStr, normCps.size)
         val requiredMatches = ceil(normCps.size * ECHO_SIMILARITY_THRESHOLD).toInt()
         for (cand in candidates) {
+            if (shortActionable && cand.cps.size > normCps.size + 1) continue
             if (matchesSlidingWindowLcs(normCps, cand.cps, requiredMatches)) return true
         }
         return false
@@ -665,6 +676,7 @@ class EchoAwareTtsManager(
 
             val matched = candidates.any { cand ->
                 when {
+                    isFullUtterance && isShortCommandEchoProtected(prefix, len) -> cand.str == prefix
                     len >= 4 -> cand.str.contains(prefix)
                     isFullUtterance -> cand.str.contains(prefix)
                     len >= 3 && cand.str.endsWith(prefix) -> true
@@ -903,10 +915,28 @@ class EchoAwareTtsManager(
                         break
                     }
                 }
-                val digits = convertChineseNumeralRun(raw.substring(i, j))
-                for (k in digits.indices) {
-                    sb.append(digits[k])
-                    endOffsets.add(j)
+                val run = raw.substring(i, j)
+                val nextChar = if (j < raw.length) raw[j] else '\u0000'
+                val isLexicalCompound =
+                    run == "万一" ||
+                        (run == "千万" && (nextChar == '别' || nextChar == '不' || nextChar == '要' || nextChar == '记' || nextChar == '没')) ||
+                        (run == "一" && (nextChar == '下' || nextChar == '起')) ||
+                        (run == "十" && nextChar == '分')
+                if (isLexicalCompound) {
+                    var k = i
+                    while (k < j) {
+                        val lcp = raw.codePointAt(k)
+                        val lNext = k + Character.charCount(lcp)
+                        sb.appendCodePoint(Character.toLowerCase(lcp))
+                        endOffsets.add(lNext)
+                        k = lNext
+                    }
+                } else {
+                    val digits = convertChineseNumeralRun(run)
+                    for (k in digits.indices) {
+                        sb.append(digits[k])
+                        endOffsets.add(j)
+                    }
                 }
                 i = j
                 continue
@@ -1002,8 +1032,17 @@ class EchoAwareTtsManager(
             return merged
         }
 
+        private val SHORT_ACTION_PREFIXES = listOf(
+            "打开", "关闭", "关掉", "切到", "切换到", "回到", "返回", "搜索", "播放",
+            "暂停", "继续", "点击", "点开", "发送", "删除", "删掉", "清空", "截图",
+            "滑动", "下滑", "上滑", "搜", "点",
+        )
+
+        private fun isShortCommandEchoProtected(normStr: String, normCpCount: Int): Boolean =
+            normCpCount in 2..5 && SHORT_ACTION_PREFIXES.any { normStr.startsWith(it) }
+
         private fun isChineseNumeral(ch: Char): Boolean = when (ch) {
-            '零', '〇', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万' -> true
+            '零', '〇', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿' -> true
             else -> false
         }
 
@@ -1023,7 +1062,8 @@ class EchoAwareTtsManager(
 
         internal fun convertChineseNumeralRun(run: String): String {
             if (run.isEmpty()) return run
-            val hasUnit = run.any { it == '十' || it == '百' || it == '千' || it == '万' }
+            if (run == "万一" || run == "千万" || run == "一下" || run == "一起" || run == "十分") return run
+            val hasUnit = run.any { it == '十' || it == '百' || it == '千' || it == '万' || it == '亿' }
             if (!hasUnit || run.length > 18) {
                 val sb = StringBuilder(run.length)
                 for (ch in run) {
@@ -1035,23 +1075,34 @@ class EchoAwareTtsManager(
             var total = 0L
             var section = 0L
             var digit = -1L
+            var lastUnit = 0L
+            var sawZeroAfterUnit = false
             for (ch in run) {
                 val d = chineseDigitValue(ch)
                 if (d >= 0) {
-                    digit = d.toLong()
+                    if (d == 0) {
+                        sawZeroAfterUnit = true
+                        digit = -1L
+                    } else {
+                        digit = d.toLong()
+                    }
                 } else {
+                    sawZeroAfterUnit = false
                     when (ch) {
                         '十' -> {
                             section += (if (digit < 0L) 1L else digit) * 10L
                             digit = -1L
+                            lastUnit = 10L
                         }
                         '百' -> {
                             section += (if (digit < 0L) 1L else digit) * 100L
                             digit = -1L
+                            lastUnit = 100L
                         }
                         '千' -> {
                             section += (if (digit < 0L) 1L else digit) * 1_000L
                             digit = -1L
+                            lastUnit = 1_000L
                         }
                         '万' -> {
                             if (digit >= 0L) section += digit
@@ -1059,12 +1110,33 @@ class EchoAwareTtsManager(
                             total += section * 10_000L
                             section = 0L
                             digit = -1L
+                            lastUnit = 10_000L
+                        }
+                        '亿' -> {
+                            if (digit >= 0L) section += digit
+                            if (total > 0L) {
+                                total = (total + section) * 100_000_000L
+                            } else {
+                                if (section == 0L) section = 1L
+                                total = section * 100_000_000L
+                            }
+                            section = 0L
+                            digit = -1L
+                            lastUnit = 100_000_000L
                         }
                     }
                 }
             }
-            if (digit >= 0L) section += digit
-            total += section
+            if (digit >= 0L) {
+                // Spoken shorthand: "两万五" -> 25000, "三千五" -> 3500, "两百五" -> 250, "一千二" -> 1200.
+                if (!sawZeroAfterUnit && lastUnit >= 100L) {
+                    total += section + digit * (lastUnit / 10L)
+                } else {
+                    total += section + digit
+                }
+            } else {
+                total += section
+            }
             return total.toString()
         }
 

@@ -2,6 +2,7 @@ package com.aircue.android.voice
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -11,6 +12,8 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
@@ -33,6 +36,7 @@ interface AudioFrameSource {
     fun start(): AudioRouteMode
     fun read(buffer: ByteArray, offset: Int, maxLength: Int): Int
     fun downgradeHardwareAecToP2()
+    fun setRouteChangeListener(listener: ((AudioRouteMode) -> Unit)?) {}
     fun stop()
     fun release()
 }
@@ -46,8 +50,10 @@ class AndroidAudioRecordSource(
     private val config: VoiceConfig = VoiceConfig(),
     private val hardwareAecWhitelistEnabled: Boolean = config.enableHardwareAecExperimental,
     private val preferPureTextSilentFeedback: Boolean = false,
+    private val onRouteChanged: ((AudioRouteMode) -> Unit)? = null,
 ) : AudioFrameSource {
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val stateLock = Any()
     private var recorder: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
@@ -55,11 +61,37 @@ class AndroidAudioRecordSource(
     private var agc: AutomaticGainControl? = null
     private var changedAudioMode = false
     private var changedCommunicationDevice = false
+    private var deviceCallbackRegistered = false
+    @Volatile private var routeChangeListener: ((AudioRouteMode) -> Unit)? = onRouteChanged
     @Volatile private var currentMode: AudioRouteMode = AudioRouteMode.P2_SPEAKER_ECHO_GATE
     @Volatile private var effectsLabel: String = "none"
 
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = refreshRouteLocked()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = refreshRouteLocked()
+    }
+
     override val activeRouteMode: AudioRouteMode get() = currentMode
     override val attachedEffectsSummary: String get() = effectsLabel
+
+    override fun setRouteChangeListener(listener: ((AudioRouteMode) -> Unit)?) {
+        routeChangeListener = listener ?: onRouteChanged
+    }
+
+    private fun refreshRouteLocked() {
+        val next = resolveRouteMode()
+        val changed = synchronized(stateLock) {
+            if (!deviceCallbackRegistered || next == currentMode) {
+                false
+            } else {
+                currentMode = next
+                true
+            }
+        }
+        if (changed) {
+            routeChangeListener?.invoke(next)
+        }
+    }
 
     fun resolveRouteMode(): AudioRouteMode {
         if (preferPureTextSilentFeedback) return AudioRouteMode.P0_DIRECT_PASSTHROUGH
@@ -68,7 +100,6 @@ class AndroidAudioRecordSource(
             d.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 d.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
                 d.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                d.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
                 d.type == AudioDeviceInfo.TYPE_HEARING_AID ||
                 d.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && d.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
@@ -140,6 +171,12 @@ class AndroidAudioRecordSource(
             if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 throw IllegalStateException("AudioRecord 启动录音失败。")
             }
+            if (!deviceCallbackRegistered) {
+                runCatching {
+                    audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+                    deviceCallbackRegistered = true
+                }
+            }
             currentMode
         } catch (t: Throwable) {
             releaseLocked()
@@ -205,6 +242,7 @@ class AndroidAudioRecordSource(
 
     override fun stop() {
         synchronized(stateLock) {
+            unregisterDeviceCallbackLocked()
             runCatching { recorder?.stop() }
             restoreAudioMode()
         }
@@ -217,11 +255,19 @@ class AndroidAudioRecordSource(
     }
 
     private fun releaseLocked() {
+        unregisterDeviceCallbackLocked()
         releaseEffects()
         runCatching { recorder?.stop() }
         runCatching { recorder?.release() }
         recorder = null
         restoreAudioMode()
+    }
+
+    private fun unregisterDeviceCallbackLocked() {
+        if (deviceCallbackRegistered) {
+            deviceCallbackRegistered = false
+            runCatching { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) }
+        }
     }
 
     private fun releaseEffects() {
@@ -369,7 +415,13 @@ class AudioCaptureEngine(
                 callbacks.onHardMuteChanged(false, SuppressionReason.NONE)
             }
 
-            source = sourceFactory()
+            source = sourceFactory().also { src ->
+                src.setRouteChangeListener { nextMode ->
+                    if (running.get() && generation.get() == gen && activeSource === src) {
+                        callbacks.onRouteChanged(nextMode)
+                    }
+                }
+            }
             activeSource = source
             val routeMode = source.start()
             callbacks.onRouteChanged(routeMode)
@@ -389,7 +441,13 @@ class AudioCaptureEngine(
                     if (!running.get() || generation.get() != gen) break
                     lastHardMute = false
                     callbacks.onHardMuteChanged(false, SuppressionReason.NONE)
-                    source = sourceFactory()
+                    source = sourceFactory().also { src ->
+                        src.setRouteChangeListener { nextMode ->
+                            if (running.get() && generation.get() == gen && activeSource === src) {
+                                callbacks.onRouteChanged(nextMode)
+                            }
+                        }
+                    }
                     activeSource = source
                     currentRoute = source.start()
                     callbacks.onRouteChanged(currentRoute)
@@ -421,7 +479,13 @@ class AudioCaptureEngine(
                     if (!running.get() || generation.get() != gen) break
                     lastHardMute = false
                     callbacks.onHardMuteChanged(false, SuppressionReason.NONE)
-                    source = sourceFactory()
+                    source = sourceFactory().also { src ->
+                        src.setRouteChangeListener { nextMode ->
+                            if (running.get() && generation.get() == gen && activeSource === src) {
+                                callbacks.onRouteChanged(nextMode)
+                            }
+                        }
+                    }
                     activeSource = source
                     currentRoute = source.start()
                     callbacks.onRouteChanged(currentRoute)
@@ -464,7 +528,7 @@ class AudioCaptureEngine(
 
                 // Detect silent mic hijacking (120 consecutive unsuppressed zero frames).
                 val allZero = Pcm16Utils.isAllZero(frameBuf, 0, readBytes)
-                when (val hijack = hijackDetector.onFrame(allZero, suppressed = false, nowNanos = nowNanos)) {
+                when (val hijack = hijackDetector.onFrame(allZero, suppressed = false, nowNanos = nowNanos, rms = rms)) {
                     ZeroFrameHijackDetector.Action.None -> Unit
                     is ZeroFrameHijackDetector.Action.RequestReopen -> {
                         val ev = VoiceEvent.MicPreempted(
@@ -477,20 +541,72 @@ class AudioCaptureEngine(
                         runCatching { source?.release() }
                         activeSource = null
                         source = null
-                        delay(hijack.backoffMs)
-                        if (!running.get() || generation.get() != gen) break
-                        // Re-check HARD_MUTE after backoff so we never reopen mic during lockscreen/sensitive apps.
-                        val postBackoffReason = suppressionSource.evaluate(false)
-                        if (postBackoffReason.isHardMute) {
-                            handleHardMute(clock.nowNanos(), postBackoffReason, callbacks)
-                            waitUntilHardMuteClears(gen)
+                        var reopened: AudioFrameSource? = null
+                        var reopenRoute: AudioRouteMode = currentRoute
+                        var attemptNumber = hijack.attempt
+                        var waitMs = hijack.backoffMs
+                        val maxTotalAttempts = maxOf(hijack.attempt, config.maxZeroFrameReopens)
+                        while (running.get() && generation.get() == gen && attemptNumber <= maxTotalAttempts) {
+                            delay(waitMs)
                             if (!running.get() || generation.get() != gen) break
-                            lastHardMute = false
-                            callbacks.onHardMuteChanged(false, SuppressionReason.NONE)
+                            // Re-check HARD_MUTE after backoff so we never reopen mic during lockscreen/sensitive apps.
+                            val postBackoffReason = suppressionSource.evaluate(false)
+                            if (postBackoffReason.isHardMute) {
+                                handleHardMute(clock.nowNanos(), postBackoffReason, callbacks)
+                                waitUntilHardMuteClears(gen)
+                                if (!running.get() || generation.get() != gen) break
+                                lastHardMute = false
+                                callbacks.onHardMuteChanged(false, SuppressionReason.NONE)
+                            }
+                            val candidate = sourceFactory().also { src ->
+                                src.setRouteChangeListener { nextMode ->
+                                    if (running.get() && generation.get() == gen && activeSource === src) {
+                                        callbacks.onRouteChanged(nextMode)
+                                    }
+                                }
+                            }
+                            try {
+                                activeSource = candidate
+                                reopenRoute = candidate.start()
+                                reopened = candidate
+                                break
+                            } catch (ce: CancellationException) {
+                                runCatching { candidate.stop() }
+                                runCatching { candidate.release() }
+                                if (activeSource === candidate) activeSource = null
+                                throw ce
+                            } catch (_: Throwable) {
+                                runCatching { candidate.stop() }
+                                runCatching { candidate.release() }
+                                if (activeSource === candidate) activeSource = null
+                                if (attemptNumber >= maxTotalAttempts) break
+                                val nextIdx = attemptNumber
+                                waitMs = config.zeroFrameReopenBackoffMs.getOrElse(nextIdx) {
+                                    config.zeroFrameReopenBackoffMs.lastOrNull() ?: 1_000L
+                                }
+                                attemptNumber++
+                                callbacks.onMicPreempted(
+                                    VoiceEvent.MicPreempted(
+                                        attempt = attemptNumber,
+                                        exhausted = false,
+                                        message = "麦克风重开失败，${waitMs}ms 后尝试第 $attemptNumber 次重开。",
+                                    ),
+                                )
+                            }
                         }
-                        source = sourceFactory()
-                        activeSource = source
-                        currentRoute = source.start()
+                        if (!running.get() || generation.get() != gen) break
+                        if (reopened == null) {
+                            callbacks.onMicPreempted(
+                                VoiceEvent.MicPreempted(
+                                    attempt = attemptNumber,
+                                    exhausted = true,
+                                    message = "麦克风持续无法重开（可能正在通话或被其他应用占用）。",
+                                ),
+                            )
+                            break
+                        }
+                        source = reopened
+                        currentRoute = reopenRoute
                         callbacks.onRouteChanged(currentRoute)
                         continue
                     }

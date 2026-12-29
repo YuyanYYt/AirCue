@@ -1040,6 +1040,7 @@ class AndroidSpeechRecognizerAdapter(
     private val nextSentenceId = AtomicLong(1L)
     private val busyRetries = AtomicInteger(0)
     private val lastError = AtomicInteger(0)
+    private val pendingText = java.util.concurrent.atomic.AtomicReference<String?>(null)
     @Volatile private var settleJob: Job? = null
     @Volatile private var restartJob: Job? = null
     @Volatile private var active = false
@@ -1055,6 +1056,7 @@ class AndroidSpeechRecognizerAdapter(
         }
         val gen = generation.incrementAndGet()
         busyRetries.set(0)
+        pendingText.set(null)
         active = true
         mainRunner.run {
             if (!closed.get() && generation.get() == gen) {
@@ -1070,6 +1072,7 @@ class AndroidSpeechRecognizerAdapter(
             override fun onPartial(text: String) {
                 if (closed.get() || generation.get() != gen || attemptGen.get() != myAttempt || text.isBlank()) return
                 busyRetries.set(0)
+                pendingText.set(text)
                 queue.emit(SpeechPacket(text = text, last = false, sentenceId = sid, settled = false))
                 scheduleSettle(text, gen, myAttempt, sid)
             }
@@ -1077,9 +1080,13 @@ class AndroidSpeechRecognizerAdapter(
             override fun onFinal(text: String) {
                 if (closed.get() || generation.get() != gen || attemptGen.get() != myAttempt) return
                 settleJob?.cancel()
+                val uncommitted = pendingText.getAndSet(null)
                 if (text.isNotBlank()) {
                     busyRetries.set(0)
                     queue.emit(SpeechPacket(text = text, last = false, sentenceId = sid, sentenceEnded = true, settled = true))
+                } else if (!uncommitted.isNullOrBlank()) {
+                    busyRetries.set(0)
+                    queue.emit(SpeechPacket(text = uncommitted, last = false, sentenceId = sid, sentenceEnded = true, settled = true))
                 }
                 scheduleRestart(gen, config.speechRecognizerRestartDebounceMs)
             }
@@ -1088,6 +1095,7 @@ class AndroidSpeechRecognizerAdapter(
                 if (closed.get() || generation.get() != gen || attemptGen.get() != myAttempt) return
                 lastError.set(code)
                 settleJob?.cancel()
+                pendingText.set(null)
                 when (code) {
                     ERROR_RECOGNIZER_BUSY -> {
                         val attempt = busyRetries.getAndIncrement()
@@ -1102,6 +1110,11 @@ class AndroidSpeechRecognizerAdapter(
                     ERROR_NO_MATCH,
                     ERROR_SPEECH_TIMEOUT,
                     -> scheduleRestart(gen, config.speechRecognizerRestartDebounceMs)
+                    ERROR_NETWORK_TIMEOUT,
+                    ERROR_NETWORK,
+                    ERROR_AUDIO,
+                    ERROR_SERVER,
+                    -> queue.fail(IOException("系统听写临时中断（错误码 $code）。"))
                     else -> queue.fail(AsrProtocolException("系统听写中断（错误码 $code）。", code))
                 }
             }
@@ -1119,6 +1132,7 @@ class AndroidSpeechRecognizerAdapter(
     }
 
     private fun scheduleRestart(gen: Long, delayMs: Long) {
+        pendingText.set(null)
         val restartAttempt = attemptGen.incrementAndGet()
         restartJob?.cancel()
         restartJob = scope.launch {
@@ -1144,6 +1158,7 @@ class AndroidSpeechRecognizerAdapter(
     override suspend fun pushAudio(pcm16: ByteArray, last: Boolean) {
         if (last && !closed.get()) {
             active = false
+            pendingText.set(null)
             settleJob?.cancel()
             restartJob?.cancel()
             mainRunner.run { runCatching { backend.stop() } }
@@ -1153,6 +1168,7 @@ class AndroidSpeechRecognizerAdapter(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         active = false
+        pendingText.set(null)
         generation.incrementAndGet()
         attemptGen.incrementAndGet()
         settleJob?.cancel()
@@ -1166,6 +1182,10 @@ class AndroidSpeechRecognizerAdapter(
     }
 
     companion object {
+        const val ERROR_NETWORK_TIMEOUT = 1
+        const val ERROR_NETWORK = 2
+        const val ERROR_AUDIO = 3
+        const val ERROR_SERVER = 4
         const val ERROR_SPEECH_TIMEOUT = 6
         const val ERROR_NO_MATCH = 7
         const val ERROR_RECOGNIZER_BUSY = 8

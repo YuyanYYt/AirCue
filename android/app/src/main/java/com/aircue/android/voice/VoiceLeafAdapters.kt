@@ -39,9 +39,8 @@ class TelemetryVoiceSink(
 
     override fun recordEvent(stageName: String, detail: String) {
         val stage = mapStage(stageName) ?: return
-        timeline.recordDurationNanos(
+        timeline.recordEvent(
             stage = stage,
-            durationNanos = 0L,
             outcome = "event",
             details = if (detail.isEmpty()) emptyMap() else mapOf("detail" to detail),
         )
@@ -50,9 +49,8 @@ class TelemetryVoiceSink(
     override fun recordError(stageName: String, code: Int, message: String) {
         val stage = mapStage(stageName) ?: LatencyStage.T2_ASR_PARTIAL
         val safeMsg = UnicodeCodePointUtils.takeCodePoints(TextSecurity.redactSensitive(message), 160)
-        timeline.recordDurationNanos(
+        timeline.recordEvent(
             stage = stage,
-            durationNanos = 0L,
             outcome = "error_$code",
             details = mapOf("msg" to safeMsg),
         )

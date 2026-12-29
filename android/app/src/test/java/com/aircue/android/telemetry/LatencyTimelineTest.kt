@@ -401,4 +401,29 @@ class LatencyTimelineTest {
         assertFalse("event details must redact bearer token", eventLine.contains("tok12345"))
         assertTrue(eventLine.contains("\"seq\":2"))
     }
+
+    @Test
+    fun sanitizeTextRedactsJwtBasicAuthOAuthFieldsAndCookies() {
+        val fakeJwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123"
+        assertEquals("[REDACTED]", LatencyTimeline.sanitizeText(fakeJwt, 128))
+        assertEquals("[REDACTED]", LatencyTimeline.sanitizeText("Basic dXNlcjpwYXNz", 128))
+        assertEquals("id_token=[REDACTED]", LatencyTimeline.sanitizeText("""id_token="abc.def.ghi"""", 128))
+        assertEquals("refresh_token=[REDACTED]", LatencyTimeline.sanitizeText("refresh_token=rt_secret_123", 128))
+        assertEquals("client_secret=[REDACTED]", LatencyTimeline.sanitizeText("client_secret: cs_secret_999", 128))
+        assertFalse(LatencyTimeline.sanitizeText("Set-Cookie: sid=topsecretvalue; HttpOnly", 128).contains("topsecretvalue"))
+        assertFalse(LatencyTimeline.sanitizeText("Cookie: session=mycookie123", 128).contains("mycookie123"))
+    }
+
+    @Test
+    fun snapshotTimestampNeverRegressesWhenClockMovesBackwards() {
+        val mono = AtomicLong(5_000_000_000L)
+        val timeline = LatencyTimeline(nanoClock = { mono.get() }, snapshotMinIntervalMs = 0L)
+        timeline.use {
+            timeline.recordDurationNanos(LatencyStage.T6_MODEL_TOTAL, 10_000_000L)
+            assertEquals(5_000_000_000L, timeline.snapshot.value.snapshotAtNanos)
+            mono.set(3_000_000_000L)
+            timeline.publishSnapshotNow()
+            assertEquals(5_000_000_000L, timeline.snapshot.value.snapshotAtNanos)
+        }
+    }
 }

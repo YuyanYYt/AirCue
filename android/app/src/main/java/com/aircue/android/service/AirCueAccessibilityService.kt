@@ -2,8 +2,10 @@ package com.aircue.android.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,10 +29,12 @@ import com.aircue.android.safety.TextSecurity
 import com.aircue.android.safety.WindowSnapshot
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -328,6 +332,22 @@ object WindowPrivacyHelper {
         hasLivePasswordFocus: Boolean,
     ): Boolean = !hasActiveSecureOrOpaqueWindow && !hasLivePasswordFocus
 
+    /**
+     * Avoids clearing `windowPrivacyStates[eventWindowId].isSecure` solely because an in-app
+     * Dialog/PopupWindow changed `cls` inside the same `windowId` and package.
+     */
+    fun shouldClearWindowSecureOnStateChange(
+        eventWindowId: Int,
+        prevWindowId: Int?,
+        eventPackage: String,
+        prevPackage: String,
+    ): Boolean {
+        if (eventWindowId > 0 && prevWindowId != null && eventWindowId == prevWindowId) {
+            return eventPackage.isNotEmpty() && prevPackage.isNotEmpty() && eventPackage != prevPackage
+        }
+        return eventPackage.isNotEmpty() && eventPackage != prevPackage
+    }
+
     /** Verifies unlock rescan sees at least one real application window (not just SystemUI/keyguard exit). */
     fun hasVerifiableAppWindow(windowTypes: List<Int>): Boolean =
         windowTypes.any { it == WINDOW_TYPE_APPLICATION }
@@ -419,9 +439,62 @@ class AirCueAccessibilityService : AccessibilityService() {
     private val activeGestureToken = AtomicLong(0L)
     private val inFlightGestureDone = AtomicReference<CompletableDeferred<Unit>?>(null)
     private val activeGestureContinuations = ConcurrentHashMap<CancellableContinuation<Boolean>, () -> Unit>()
+    private val geometryEpoch = AtomicLong(0L)
+    @Volatile private var cachedScreenRectEpoch = Long.MIN_VALUE
+    @Volatile private var cachedScreenRect: IntRect? = null
+    @Volatile private var cachedRotation = -1
+    @Volatile private var cachedDmWidth = -1
+    @Volatile private var cachedDmHeight = -1
+    private val displayListenerRegistered = AtomicBoolean(false)
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val dm = getSystemService(DisplayManager::class.java)
+            val rot = runCatching { dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: -1 }.getOrDefault(-1)
+            val metrics = resources.displayMetrics
+            if (rot != cachedRotation || metrics.widthPixels != cachedDmWidth || metrics.heightPixels != cachedDmHeight) {
+                invalidateGeometryCache()
+            }
+        }
+    }
 
     @Volatile
     private var destroyed = false
+
+    fun invalidateGeometryCache() {
+        cachedScreenRect = null
+        cachedScreenRectEpoch = Long.MIN_VALUE
+        geometryEpoch.incrementAndGet()
+    }
+
+    private fun getCachedScreenRect(): IntRect {
+        val curEpoch = geometryEpoch.get()
+        val cached = cachedScreenRect
+        if (cached != null && cachedScreenRectEpoch == curEpoch) {
+            return cached
+        }
+        val wmBounds = runCatching {
+            getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+        }.getOrNull()
+        val dm = resources.displayMetrics
+        val rect = IntRect(
+            0,
+            0,
+            (wmBounds?.width() ?: dm.widthPixels).coerceAtLeast(1),
+            (wmBounds?.height() ?: dm.heightPixels).coerceAtLeast(1),
+        )
+        val rot = runCatching {
+            getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: -1
+        }.getOrDefault(-1)
+        cachedRotation = rot
+        cachedDmWidth = dm.widthPixels
+        cachedDmHeight = dm.heightPixels
+        cachedScreenRect = rect
+        cachedScreenRectEpoch = curEpoch
+        return rect
+    }
 
     data class ActiveWindowIdentity(val packageName: String, val windowId: Int)
 
@@ -448,6 +521,12 @@ class AirCueAccessibilityService : AccessibilityService() {
 
     private fun teardownPrivacyState() {
         destroyed = true
+        if (displayListenerRegistered.compareAndSet(true, false)) {
+            runCatching {
+                getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayListener)
+            }
+        }
+        invalidateGeometryCache()
         synchronized(recheckLock) {
             recheckEpoch.incrementAndGet()
             activeRecheckRunnable?.let { privacyCheckHandler.removeCallbacks(it) }
@@ -465,7 +544,20 @@ class AirCueAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         destroyed = false
+        invalidateGeometryCache()
+        if (displayListenerRegistered.compareAndSet(false, true)) {
+            runCatching {
+                getSystemService(DisplayManager::class.java)?.registerDisplayListener(displayListener, privacyCheckHandler)
+            }.onFailure {
+                displayListenerRegistered.set(false)
+            }
+        }
         ServiceRuntimeBridge.attachAccessibility(this)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        invalidateGeometryCache()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -598,7 +690,14 @@ class AirCueAccessibilityService : AccessibilityService() {
                 val winChanged = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
                     ((eventPkg.isNotEmpty() && eventPkg != prev?.packageName.orEmpty()) ||
                         (cls.isNotEmpty() && cls != prev?.activityName.orEmpty()))
-                val nextSecure = if (winChanged) hintSecure else (prev?.isSecure == true || hintSecure)
+                val shouldResetSecure = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    WindowPrivacyHelper.shouldClearWindowSecureOnStateChange(
+                        eventWindowId = eventWindowId,
+                        prevWindowId = prev?.windowId,
+                        eventPackage = eventPkg,
+                        prevPackage = prev?.packageName.orEmpty(),
+                    )
+                val nextSecure = if (shouldResetSecure) hintSecure else (prev?.isSecure == true || hintSecure)
                 val nextPkg = eventPkg.ifEmpty { prev?.packageName.orEmpty() }
                 val nextAct = if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && cls.isNotEmpty()) {
                     cls
@@ -670,8 +769,15 @@ class AirCueAccessibilityService : AccessibilityService() {
             val (focusedWinId, focusedIsPwd) = queryFocusedPasswordState()
             val isPwd = event.isPassword || focusedIsPwd
             val prevWinState = if (eventWindowId > 0) windowPrivacyStates[eventWindowId] else null
-            // Never latch based on arbitrary text; clear on window change so transient secure flags cannot deadlock.
-            val winSecure = if (windowChanged) hintSecure else ((prevWinState?.isSecure == true) || hintSecure)
+            // Do not clear isSecure solely because an in-app Dialog/PopupWindow changed cls inside the same windowId.
+            val shouldResetSecure = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                WindowPrivacyHelper.shouldClearWindowSecureOnStateChange(
+                    eventWindowId = eventWindowId,
+                    prevWindowId = prevWinState?.windowId,
+                    eventPackage = eventPkg,
+                    prevPackage = prevWinState?.packageName.orEmpty(),
+                )
+            val winSecure = if (shouldResetSecure) hintSecure else ((prevWinState?.isSecure == true) || hintSecure)
             val activePolicy = PasswordManagerBlocklist.evaluate(lastPackageName, lastActivityName, lastWindowTitle)
             if (eventWindowId > 0) {
                 windowPrivacyStates[eventWindowId] = WindowPrivacyState(
@@ -822,7 +928,6 @@ class AirCueAccessibilityService : AccessibilityService() {
                         val root = runCatching { win.root }.getOrNull()
                         val cached = windowPrivacyStates[win.id]
                         val knownPkg = root?.packageName?.toString().orEmpty().ifEmpty { cached?.packageName.orEmpty() }
-                        val rootClass = root?.className?.toString().orEmpty().ifEmpty { cached?.activityName.orEmpty() }
                         val winTitle = win.title?.toString()?.trim().orEmpty().ifEmpty { cached?.windowTitle.orEmpty() }
                         val hasRoot = root != null
                         if (root != null) recycleQuietly(root)
@@ -835,14 +940,16 @@ class AirCueAccessibilityService : AccessibilityService() {
                             selfPackage = packageName,
                         )
                         val winChanged = knownPkg.isNotEmpty() && knownPkg != cached?.packageName.orEmpty()
+                        // Never overwrite activityName with win.root.className (View class like FrameLayout).
+                        val preservedActivity = if (winChanged) "" else cached?.activityName.orEmpty()
                         // ADV-R2-He01: Clear transient null-root opaque flag once win.root returns non-null.
                         val nextSecure = opaqueSecure || (!winChanged && cached?.isSecure == true && !(hasRoot && cached.isOpaqueNullRoot))
-                        val policy = PasswordManagerBlocklist.evaluate(knownPkg, rootClass, winTitle)
+                        val policy = PasswordManagerBlocklist.evaluate(knownPkg, preservedActivity, winTitle)
                         val updated = WindowPrivacyState(
                             windowId = win.id,
                             type = win.type,
                             packageName = knownPkg,
-                            activityName = rootClass,
+                            activityName = preservedActivity,
                             windowTitle = winTitle,
                             isActive = win.isActive,
                             isSecure = nextSecure,
@@ -867,8 +974,13 @@ class AirCueAccessibilityService : AccessibilityService() {
 
                     val livePrimary = activeAppWin ?: focusedAppWin
                     if (livePrimary != null && livePrimary.packageName.isNotEmpty()) {
+                        val pkgChanged = livePrimary.packageName != lastPackageName
                         lastPackageName = livePrimary.packageName
-                        if (livePrimary.activityName.isNotEmpty()) lastActivityName = livePrimary.activityName
+                        if (livePrimary.activityName.isNotEmpty()) {
+                            lastActivityName = livePrimary.activityName
+                        } else if (pkgChanged) {
+                            lastActivityName = ""
+                        }
                         lastWindowTitle = livePrimary.windowTitle
                     }
 
@@ -1103,16 +1215,7 @@ class AirCueAccessibilityService : AccessibilityService() {
         )
         val isSecure = privacyEval.shouldHardBlockFullFrame
 
-        val wmBounds = runCatching {
-            getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
-        }.getOrNull()
-        val dm = resources.displayMetrics
-        val screenRect = IntRect(
-            0,
-            0,
-            (wmBounds?.width() ?: dm.widthPixels).coerceAtLeast(1),
-            (wmBounds?.height() ?: dm.heightPixels).coerceAtLeast(1),
-        )
+        val screenRect = getCachedScreenRect()
         val labeledInteractiveBuf = ArrayList<ScreenNode>(160)
         val iconInteractiveBuf = ArrayList<ScreenNode>(80)
         val labelBuf = ArrayList<ScreenNode>(128)
@@ -1186,7 +1289,20 @@ class AirCueAccessibilityService : AccessibilityService() {
                         var desc = if (isPassword) "" else node.contentDescription?.toString().orEmpty()
                         // Merge non-clickable descendant text into empty clickable containers (e.g. QQ/WeChat/Settings rows).
                         if (WindowPrivacyHelper.shouldMergeDescendantLabel(isPassword, isClickable, isLongClickable, isCheckable, text, desc)) {
-                            desc = collectDescendantLabel(node, maxDepth = 3, maxSegments = 3, maxChars = 48)
+                            val remainingBudget = (budget.maxNodes - visitedCount).coerceIn(0, 24)
+                            if (remainingBudget > 0 && SystemClock.elapsedRealtime() < deadlineMs) {
+                                val visitedCounter = IntArray(1)
+                                desc = collectDescendantLabel(
+                                    container = node,
+                                    maxDepth = 3,
+                                    maxSegments = 3,
+                                    maxChars = 48,
+                                    deadlineMs = deadlineMs,
+                                    maxVisited = remainingBudget,
+                                    visitedOut = visitedCounter,
+                                )
+                                visitedCount += visitedCounter[0]
+                            }
                         }
                         // Lazy IPC reads: skip viewIdResourceName / hintText on non-interactive empty containers.
                         if (WindowPrivacyHelper.shouldReadExtraNodeMetadata(isInteractive, text, desc)) {
@@ -1699,20 +1815,34 @@ class AirCueAccessibilityService : AccessibilityService() {
             if (node.isPassword) return false
             val cur = node.text?.toString().orEmpty()
             if (cur.isEmpty()) return true
-            val start = node.textSelectionStart.coerceIn(0, cur.length)
-            val end = node.textSelectionEnd.coerceIn(start, cur.length)
+            val rawStart = node.textSelectionStart
+            val rawEnd = node.textSelectionEnd
+            if (rawStart < 0) return false
+            val start = rawStart.coerceIn(0, cur.length)
+            val end = if (rawEnd >= start) rawEnd.coerceIn(start, cur.length) else start
+            val newCursor: Int
             val updated = if (end > start) {
+                newCursor = start
                 cur.removeRange(start, end)
             } else if (start > 0) {
                 val prevCp = cur.offsetByCodePoints(start, -1)
+                newCursor = prevCp
                 cur.removeRange(prevCp, start)
             } else {
-                cur
+                return false
             }
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
             }
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (ok) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCursor)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCursor)
+                }
+                runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs) }
+            }
+            ok
         } finally {
             recycleQuietly(node)
         }
@@ -1730,20 +1860,31 @@ class AirCueAccessibilityService : AccessibilityService() {
             if (node.isPassword) return false
             val cur = node.text?.toString().orEmpty()
             if (cur.isEmpty()) return true
-            val start = node.textSelectionStart.coerceIn(0, cur.length)
-            val end = node.textSelectionEnd.coerceIn(start, cur.length)
+            val rawStart = node.textSelectionStart
+            val rawEnd = node.textSelectionEnd
+            if (rawStart < 0) return false
+            val start = rawStart.coerceIn(0, cur.length)
+            val end = if (rawEnd >= start) rawEnd.coerceIn(start, cur.length) else start
             val updated = if (end > start) {
                 cur.removeRange(start, end)
             } else if (start < cur.length) {
                 val nextCp = cur.offsetByCodePoints(start, 1)
                 cur.removeRange(start, nextCp)
             } else {
-                cur
+                return false
             }
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
             }
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (ok) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, start)
+                }
+                runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs) }
+            }
+            ok
         } finally {
             recycleQuietly(node)
         }
@@ -1804,19 +1945,25 @@ class AirCueAccessibilityService : AccessibilityService() {
     fun performTabForward(
         expectedPkg: String = "",
         expectedWindowId: Int = 0,
+        expectedViewId: String = "",
+        expectedClassName: String = "",
     ): Boolean {
         if (!isServiceAlive() || hasPasswordFocus() || isCurrentWindowLikelySecure()) return false
-        val current = findFocusedEditableNode(expectedPkg, expectedWindowId)
+        val current = findFocusedEditableNode(expectedPkg, expectedWindowId, expectedViewId, expectedClassName)
             ?: run {
                 val focused = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
                     ?: return false
                 val pkg = focused.packageName?.toString().orEmpty()
+                val viewId = focused.viewIdResourceName.orEmpty()
+                val cls = focused.className?.toString().orEmpty()
                 if (pkg == packageName ||
                     focused.isPassword ||
                     !focused.isEnabled ||
                     !focused.isVisibleToUser ||
                     (expectedPkg.isNotEmpty() && pkg != expectedPkg) ||
-                    (expectedWindowId > 0 && focused.windowId > 0 && focused.windowId != expectedWindowId)
+                    (expectedWindowId > 0 && focused.windowId > 0 && focused.windowId != expectedWindowId) ||
+                    (expectedViewId.isNotBlank() && viewId != expectedViewId) ||
+                    (expectedClassName.isNotBlank() && cls != expectedClassName)
                 ) {
                     recycleQuietly(focused)
                     return false
@@ -1858,30 +2005,39 @@ class AirCueAccessibilityService : AccessibilityService() {
         maxDepth: Int = 3,
         maxSegments: Int = 3,
         maxChars: Int = 48,
+        deadlineMs: Long = Long.MAX_VALUE,
+        maxVisited: Int = 24,
+        visitedOut: IntArray? = null,
     ): String {
-        if (container.isPassword) return ""
+        val nodeCap = maxVisited.coerceAtMost(24)
+        if (container.isPassword || nodeCap <= 0 || SystemClock.elapsedRealtime() >= deadlineMs) return ""
         val parts = ArrayList<String>(maxSegments)
         var totalLen = 0
         var visited = 0
-        val maxVisited = 24
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>(12)
         try {
             val initialCount = container.childCount
             for (i in 0 until initialCount) {
-                if (visited + queue.size >= maxVisited) break
+                if (visited + queue.size >= nodeCap || SystemClock.elapsedRealtime() >= deadlineMs) break
                 val child = runCatching { container.getChild(i) }.getOrNull() ?: continue
                 queue.addLast(child to 1)
             }
-            while (queue.isNotEmpty() && parts.size < maxSegments && totalLen < maxChars && visited < maxVisited) {
+            while (queue.isNotEmpty() &&
+                parts.size < maxSegments &&
+                totalLen < maxChars &&
+                visited < nodeCap &&
+                SystemClock.elapsedRealtime() < deadlineMs
+            ) {
                 val (child, depth) = queue.removeFirst()
                 visited++
                 try {
                     if (child.isPassword) return ""
                     if (!child.isVisibleToUser) continue
                     val childClass = child.className?.toString().orEmpty()
-                    // Stop descending at another clickable/editable/scrollable boundary so rows stay distinct.
-                    if (child.isClickable || child.isEditable || hasActionClick(child) ||
-                        WindowPrivacyHelper.isScrollableContainer(childClass, child.isScrollable)
+                    // Stop descending at another clickable/editable/scrollable boundary; check cheaper flags before actionList IPC.
+                    if (child.isClickable || child.isEditable ||
+                        WindowPrivacyHelper.isScrollableContainer(childClass, child.isScrollable) ||
+                        hasActionClick(child)
                     ) {
                         continue
                     }
@@ -1895,7 +2051,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                     if (depth < maxDepth && parts.size < maxSegments && totalLen < maxChars) {
                         val subCount = child.childCount
                         for (i in 0 until subCount) {
-                            if (visited + queue.size >= maxVisited) break
+                            if (visited + queue.size >= nodeCap || SystemClock.elapsedRealtime() >= deadlineMs) break
                             val sub = runCatching { child.getChild(i) }.getOrNull() ?: continue
                             queue.addLast(sub to depth + 1)
                         }
@@ -1905,6 +2061,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                 }
             }
         } finally {
+            visitedOut?.set(0, visited)
             while (queue.isNotEmpty()) {
                 recycleQuietly(queue.removeFirst().first)
             }
@@ -1983,7 +2140,8 @@ class AirCueAccessibilityService : AccessibilityService() {
                     if (node.isEnabled && !node.isPassword && (node.isClickable || hasActionClick(node))) {
                         val t = node.text?.toString().orEmpty()
                         val d = node.contentDescription?.toString().orEmpty()
-                        if (WindowPrivacyHelper.isImeActionLabel(t, d)) {
+                        // Restrict IME auto-click fallback strictly to safe search/go labels (never send/confirm/done/enter).
+                        if (WindowPrivacyHelper.isSafeSiblingSearchLabel(t, d)) {
                             node.getBoundsInScreen(rectBuf)
                             if (rectBuf.centerX() >= minActionX && rectBuf.centerY() >= minActionY) {
                                 val score = rectBuf.bottom + rectBuf.right
@@ -2008,7 +2166,9 @@ class AirCueAccessibilityService : AccessibilityService() {
                     if (!keepNode) recycleQuietly(node)
                 }
             }
-            return bestNode?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            val target = bestNode ?: return false
+            if (!isServiceAlive() || hasPasswordFocus() || isCurrentWindowLikelySecure()) return false
+            return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         } finally {
             bestNode?.let { recycleQuietly(it) }
             while (queue.isNotEmpty()) {
@@ -2203,7 +2363,17 @@ class AirCueAccessibilityService : AccessibilityService() {
                     boundsTolerancePx = boundsTolPx,
                 )
             ) {
-                val mergedDesc = collectDescendantLabel(node, maxDepth = 3, maxSegments = 3, maxChars = 48)
+                val visitedCounter = IntArray(1)
+                val mergedDesc = collectDescendantLabel(
+                    container = node,
+                    maxDepth = 3,
+                    maxSegments = 3,
+                    maxChars = 48,
+                    deadlineMs = deadline,
+                    maxVisited = (maxNodes - visited).coerceIn(0, 24),
+                    visitedOut = visitedCounter,
+                )
+                visited += visitedCounter[0]
                 if (mergedDesc.isNotBlank() &&
                     WindowPrivacyHelper.textsMatchNormalized(target.contentDescription, mergedDesc)
                 ) {
@@ -2364,9 +2534,49 @@ class AirCueAccessibilityService : AccessibilityService() {
         val myDone = CompletableDeferred<Unit>()
         inFlightGestureDone.set(myDone)
         val timeoutMs = segments.sumOf { it.durationMs.coerceAtLeast(0L) } + 1500L
+        val heldStrokeRef = AtomicReference<Pair<GestureDescription.StrokeDescription, GesturePointF>?>(null)
+        val liftDispatched = AtomicBoolean(false)
+
+        fun dispatchLiftIfHeld(onSettled: () -> Unit): Boolean {
+            if (activeGestureToken.get() != myToken || !isServiceAlive()) return false
+            val held = heldStrokeRef.get() ?: return false
+            if (!liftDispatched.compareAndSet(false, true)) return false
+            val liftPath = Path().apply { moveTo(held.second.x, held.second.y) }
+            val liftStroke = runCatching {
+                held.first.continueStroke(liftPath, 0L, 10L, false)
+            }.getOrNull()
+            if (liftStroke == null) {
+                liftDispatched.set(false)
+                return false
+            }
+            val liftGesture = GestureDescription.Builder().addStroke(liftStroke).build()
+            val accepted = runCatching {
+                dispatchGesture(
+                    liftGesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gd: GestureDescription?) {
+                            heldStrokeRef.set(null)
+                            onSettled()
+                        }
+
+                        override fun onCancelled(gd: GestureDescription?) {
+                            heldStrokeRef.set(null)
+                            onSettled()
+                        }
+                    },
+                    gestureCallbackHandler,
+                )
+            }.getOrDefault(false)
+            if (!accepted) {
+                liftDispatched.set(false)
+            } else {
+                heldStrokeRef.set(null)
+            }
+            return accepted
+        }
 
         return try {
-            withTimeoutOrNull(timeoutMs) {
+            val completedResult = withTimeoutOrNull(timeoutMs) {
                 suspendCancellableCoroutine { cont ->
                     val coroutineCancelled = AtomicBoolean(false)
                     val finished = AtomicBoolean(false)
@@ -2374,8 +2584,6 @@ class AirCueAccessibilityService : AccessibilityService() {
                     fun complete(result: Boolean) {
                         if (finished.compareAndSet(false, true)) {
                             activeGestureContinuations.remove(cont)
-                            myDone.complete(Unit)
-                            inFlightGestureDone.compareAndSet(myDone, null)
                             if (cont.isActive) cont.resume(result)
                         }
                     }
@@ -2398,6 +2606,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                     fun dispatchSegment(index: Int, prevStroke: GestureDescription.StrokeDescription?) {
                         val seg = segments[index]
                         if (isCancelledNow()) {
+                            if (dispatchLiftIfHeld { complete(false) }) return
                             complete(false)
                             return
                         }
@@ -2410,42 +2619,29 @@ class AirCueAccessibilityService : AccessibilityService() {
                             }
                         }.getOrNull()
                         if (stroke == null) {
+                            if (dispatchLiftIfHeld { complete(false) }) return
                             complete(false)
                             return
                         }
                         val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                        if (seg.willContinue) {
+                            heldStrokeRef.set(stroke to seg.points.last())
+                        } else {
+                            heldStrokeRef.set(null)
+                        }
                         val accepted = try {
                             dispatchGesture(
                                 gesture,
                                 object : GestureResultCallback() {
                                     override fun onCompleted(gestureDescription: GestureDescription?) {
                                         if (!seg.willContinue) {
+                                            heldStrokeRef.set(null)
                                             complete(!isCancelledNow())
                                             return
                                         }
                                         if (isCancelledNow()) {
                                             // ADV-R2-He02: Emit a clean lift ONLY when cancelled without a newer gesture taking over.
-                                            if (activeGestureToken.get() == myToken && isServiceAlive()) {
-                                                val lastPt = seg.points.last()
-                                                val liftPath = Path().apply { moveTo(lastPt.x, lastPt.y) }
-                                                val liftStroke = runCatching {
-                                                    stroke.continueStroke(liftPath, 0L, 10L, false)
-                                                }.getOrNull()
-                                                if (liftStroke != null) {
-                                                    val liftGesture = GestureDescription.Builder().addStroke(liftStroke).build()
-                                                    val liftAccepted = runCatching {
-                                                        dispatchGesture(
-                                                            liftGesture,
-                                                            object : GestureResultCallback() {
-                                                                override fun onCompleted(gd: GestureDescription?) = complete(false)
-                                                                override fun onCancelled(gd: GestureDescription?) = complete(false)
-                                                            },
-                                                            gestureCallbackHandler,
-                                                        )
-                                                    }.getOrDefault(false)
-                                                    if (liftAccepted) return
-                                                }
-                                            }
+                                            if (dispatchLiftIfHeld { complete(false) }) return
                                             complete(false)
                                             return
                                         }
@@ -2453,6 +2649,7 @@ class AirCueAccessibilityService : AccessibilityService() {
                                     }
 
                                     override fun onCancelled(gestureDescription: GestureDescription?) {
+                                        heldStrokeRef.set(null)
                                         complete(false)
                                     }
                                 },
@@ -2462,14 +2659,29 @@ class AirCueAccessibilityService : AccessibilityService() {
                             false
                         }
                         if (!accepted) {
+                            heldStrokeRef.set(null)
                             complete(false)
                         }
                     }
 
                     dispatchSegment(0, null)
                 }
-            } ?: false
+            }
+            completedResult ?: false
         } finally {
+            // Hold inFlightGestureDone until any safe lift callback finishes (or bounded fallback elapses),
+            // covering both timeout and outer coroutine cancellation.
+            if (heldStrokeRef.get() != null &&
+                activeGestureToken.get() == myToken &&
+                isServiceAlive()
+            ) {
+                val liftDone = CompletableDeferred<Unit>()
+                if (dispatchLiftIfHeld { liftDone.complete(Unit) }) {
+                    withContext(NonCancellable) {
+                        withTimeoutOrNull(250L) { liftDone.await() }
+                    }
+                }
+            }
             myDone.complete(Unit)
             inFlightGestureDone.compareAndSet(myDone, null)
         }

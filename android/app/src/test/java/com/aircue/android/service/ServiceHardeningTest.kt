@@ -840,4 +840,170 @@ class ServiceHardeningTest {
         val topSplit = IntRect(0, 0, 1080, 900)
         assertEquals(topSplit, ScreenContentRectHelper.deriveContentRect(1080, 2400, 1080, 900, activeWindowBounds = topSplit))
     }
+
+    // ---- Batch 1B & 2C: projection scaling/cache, window secure dialog, clipboard session, annotation direction, grant race ----
+
+    @Test
+    fun projectionFrameCachePolicyScalesEvenAlignedAndValidatesReuse() {
+        val (projW, projH) = ProjectionFrameCachePolicy.computeProjectionDimensions(1220, 2712, maxEdge = 1280)
+        assertTrue(projW > 0 && projW % 2 == 0)
+        assertTrue(projH > 0 && projH % 2 == 0)
+        assertTrue(projW <= 1280 && projH <= 1280)
+        assertEquals(
+            IntRect(0, 0, 1220, 2712),
+            ScreenContentRectHelper.deriveContentRect(1220, 2712, projW, projH),
+        )
+        assertTrue(ProjectionFrameCachePolicy.isSameAspectAsScreen(1220, 2712, projW, projH))
+        assertFalse(ProjectionFrameCachePolicy.isSameAspectAsScreen(1220, 2712, 1220, 1356))
+
+        val baseTime = 10_000_000_000L
+        assertTrue(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                cachedGeneration = 7L,
+                requestedGeneration = 7L,
+                cachedGeometryEpoch = 2L,
+                currentGeometryEpoch = 2L,
+                isKeyguardLocked = false,
+                isWindowSecure = false,
+                cachedAtNanos = baseTime,
+                nowNanos = baseTime + 200_000_000L,
+                lastUiEventNanos = baseTime - 500_000_000L,
+                overlayHidden = true,
+                requireOverlayHidden = true,
+            ),
+        )
+        // Rejects non-hidden overlay when clean frame is required
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                7L, 7L, 2L, 2L, false, false,
+                baseTime, baseTime + 100_000_000L, baseTime,
+                overlayHidden = false, requireOverlayHidden = true,
+            ),
+        )
+        // Rejects stale privacy generation, geometry epoch, lockscreen, secure window, expired age, or newer UI event
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                6L, 7L, 2L, 2L, false, false, baseTime, baseTime + 100_000_000L, baseTime, true, true,
+            ),
+        )
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                7L, 7L, 1L, 2L, false, false, baseTime, baseTime + 100_000_000L, baseTime, true, true,
+            ),
+        )
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                7L, 7L, 2L, 2L, true, false, baseTime, baseTime + 100_000_000L, baseTime, true, true,
+            ),
+        )
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                7L, 7L, 2L, 2L, false, true, baseTime, baseTime + 100_000_000L, baseTime, true, true,
+            ),
+        )
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                7L, 7L, 2L, 2L, false, false, baseTime,
+                baseTime + ProjectionFrameCachePolicy.MAX_STATIC_REUSE_AGE_NANOS + 1L,
+                baseTime, true, true,
+            ),
+        )
+        assertFalse(
+            ProjectionFrameCachePolicy.canReuseCachedFrame(
+                7L, 7L, 2L, 2L, false, false, baseTime,
+                baseTime + 200_000_000L,
+                baseTime + ProjectionFrameCachePolicy.UI_EVENT_SKEW_TOLERANCE_NANOS + 1L,
+                true, true,
+            ),
+        )
+    }
+
+    @Test
+    fun shouldClearWindowSecurePreservesFlagForInAppDialogInSameWindow() {
+        assertFalse(
+            WindowPrivacyHelper.shouldClearWindowSecureOnStateChange(
+                eventWindowId = 12,
+                prevWindowId = 12,
+                eventPackage = "com.bank.app",
+                prevPackage = "com.bank.app",
+            ),
+        )
+        assertTrue(
+            WindowPrivacyHelper.shouldClearWindowSecureOnStateChange(
+                eventWindowId = 12,
+                prevWindowId = 12,
+                eventPackage = "com.example.launcher",
+                prevPackage = "com.bank.app",
+            ),
+        )
+        assertTrue(
+            WindowPrivacyHelper.shouldClearWindowSecureOnStateChange(
+                eventWindowId = 15,
+                prevWindowId = 12,
+                eventPackage = "com.example.launcher",
+                prevPackage = "com.bank.app",
+            ),
+        )
+    }
+
+    @Test
+    fun clipboardSessionHashGuardRejectsMismatchedOrEmptyHashes() {
+        assertTrue(ClipboardRestoreGuard.matchesExpectedSessionHash("abc123", "abc123"))
+        assertFalse(ClipboardRestoreGuard.matchesExpectedSessionHash("abc123", "xyz789"))
+        assertFalse(ClipboardRestoreGuard.matchesExpectedSessionHash(null, "abc123"))
+        assertFalse(ClipboardRestoreGuard.matchesExpectedSessionHash("", ""))
+    }
+
+    @Test
+    fun annotationGeometryHelperPreservesSegmentDirectionAndNormalizesBoxes() {
+        val rtlUp = AnnotationGeometryHelper.clampSegment(800, 1800, 200, 400, 1080, 2400)
+        assertEquals(800f, rtlUp.x1, 0.01f)
+        assertEquals(1800f, rtlUp.y1, 0.01f)
+        assertEquals(200f, rtlUp.x2, 0.01f)
+        assertEquals(400f, rtlUp.y2, 0.01f)
+
+        val clamped = AnnotationGeometryHelper.clampSegment(-50, 2600, 1500, -20, 1080, 2400)
+        assertEquals(0f, clamped.x1, 0.01f)
+        assertEquals(2400f, clamped.y1, 0.01f)
+        assertEquals(1080f, clamped.x2, 0.01f)
+        assertEquals(0f, clamped.y2, 0.01f)
+
+        val box = AnnotationGeometryHelper.clampBox(700, 900, 100, 300, 1080, 2400)
+        assertEquals(100f, box.left, 0.01f)
+        assertEquals(300f, box.top, 0.01f)
+        assertEquals(700f, box.right, 0.01f)
+        assertEquals(900f, box.bottom, 0.01f)
+    }
+
+    @Test
+    fun pillSafeBoundsRespectsImeInsetHeight() {
+        val safe = PillLayoutHelper.resolveSafePillBounds(
+            screenWidth = 1080,
+            screenHeight = 2400,
+            insets = PillLayoutHelper.SafeInsets(left = 0, top = 80, right = 0, bottom = 920),
+            extraEdgeMarginX = 20,
+            extraTopMarginY = 16,
+            extraBottomMarginY = 24,
+        )
+        assertEquals(2400 - 920 - 24, safe.maxBottom)
+        val (_, clampedY) = PillLayoutHelper.clampPillCoords(20, 2000, 260, 100, true, safe)
+        assertEquals(safe.maxBottom - 100, clampedY)
+    }
+
+    @Test
+    fun projectionGrantGuardDoesNotClearNewerGrantOrAdvanceEpochUnexpectedly() {
+        val grant1 = MediaProjectionGrant(1, android.content.Intent(), 100L)
+        val grant2 = MediaProjectionGrant(2, android.content.Intent(), 200L)
+        try {
+            ServiceRuntimeBridge.stageProjectionGrant(grant2)
+            ServiceRuntimeBridge.clearPendingProjectionGrant(grant1)
+            val epochBefore = ServiceRuntimeBridge.currentProjectionEpoch()
+            ServiceRuntimeBridge.clearActiveProjection(clearPendingGrant = false)
+            assertTrue(ServiceRuntimeBridge.currentProjectionEpoch() > epochBefore)
+            val consumed = ServiceRuntimeBridge.consumeProjectionGrant()
+            assertEquals(grant2, consumed)
+        } finally {
+            ServiceRuntimeBridge.clearPendingProjectionGrant()
+        }
+    }
 }

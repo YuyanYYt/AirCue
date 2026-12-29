@@ -183,6 +183,7 @@ class ZeroFrameHijackDetector(
     private val zeroFrameThreshold: Int = 120,
     private val backoffMs: List<Long> = listOf(500L, 1_500L, 4_000L),
     private val maxReopens: Int = 3,
+    private val nonZeroResetThreshold: Int = 2,
 ) {
     sealed interface Action {
         data object None : Action
@@ -193,28 +194,36 @@ class ZeroFrameHijackDetector(
     init {
         require(zeroFrameThreshold > 0) { "zeroFrameThreshold must be positive" }
         require(maxReopens >= 0) { "maxReopens must be non-negative" }
+        require(nonZeroResetThreshold > 0) { "nonZeroResetThreshold must be positive" }
     }
 
     private val lock = Any()
     private var consecutiveZeroFrames = 0
+    private var consecutiveNonZeroFrames = 0
     private var reopenAttempts = 0
     private var nextAllowedReopenNanos = 0L
     private var exhaustedReported = false
 
-    fun onFrame(isAllZero: Boolean, suppressed: Boolean, nowNanos: Long): Action {
+    fun onFrame(isAllZero: Boolean, suppressed: Boolean, nowNanos: Long, rms: Double? = null): Action {
         synchronized(lock) {
             if (suppressed) {
                 // Do not interpret intentional mute/suppression as mic hijacking.
                 consecutiveZeroFrames = 0
+                consecutiveNonZeroFrames = 0
                 return Action.None
             }
-            if (!isAllZero) {
+            val effectivelyZero = isAllZero || (rms != null && (!rms.isFinite() || rms < MIN_MEANINGFUL_RMS))
+            if (!effectivelyZero) {
                 consecutiveZeroFrames = 0
-                reopenAttempts = 0
-                nextAllowedReopenNanos = 0L
-                exhaustedReported = false
+                consecutiveNonZeroFrames++
+                if (consecutiveNonZeroFrames >= nonZeroResetThreshold) {
+                    reopenAttempts = 0
+                    nextAllowedReopenNanos = 0L
+                    exhaustedReported = false
+                }
                 return Action.None
             }
+            consecutiveNonZeroFrames = 0
             consecutiveZeroFrames++
             if (consecutiveZeroFrames < zeroFrameThreshold) {
                 return Action.None
@@ -241,10 +250,15 @@ class ZeroFrameHijackDetector(
     fun reset() {
         synchronized(lock) {
             consecutiveZeroFrames = 0
+            consecutiveNonZeroFrames = 0
             reopenAttempts = 0
             nextAllowedReopenNanos = 0L
             exhaustedReported = false
         }
+    }
+
+    companion object {
+        const val MIN_MEANINGFUL_RMS = 1e-4
     }
 }
 

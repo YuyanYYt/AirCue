@@ -71,13 +71,36 @@ class LocalActionPlanner(
     }
 
     /**
+     * Records a dispatched scroll action so same-window continuation ("再滚一下") is only primed
+     * AFTER execution succeeds.
+     */
+    fun recordScrollExecuted(
+        action: Action.Scroll,
+        snapshot: WindowSnapshot?,
+        epoch: Long,
+    ) {
+        if (snapshot == null || snapshot.isSecureWindow) return
+        synchronized(lock) {
+            lastScroll = ScrollMemory(
+                packageName = snapshot.packageName,
+                windowSignature = snapshot.signature,
+                epoch = epoch,
+                dx = action.dx,
+                dy = action.dy,
+                updatedAtNanos = nanoClock.nowNanos()
+            )
+        }
+    }
+
+    /**
      * Matches unambiguous L0 commands. Returns `null` when the command requires VLM/L1 planning.
      */
     fun plan(
         rawGoal: String,
         snapshot: WindowSnapshot?,
         epoch: Long,
-        installedApps: List<InstalledAppInfo> = emptyList()
+        installedApps: List<InstalledAppInfo> = emptyList(),
+        recordScrollImmediately: Boolean = false,
     ): LocalPlanResult? {
         val cleaned = cleanGoal(rawGoal)
         if (cleaned.isEmpty()) return null
@@ -92,7 +115,7 @@ class LocalActionPlanner(
         matchOpenApp(cleaned, installedApps)?.let { return it }
 
         // 4. Scroll / page turn (plus 15s same-window continuation).
-        matchScroll(cleaned, snapshot, epoch)?.let { return it }
+        matchScroll(cleaned, snapshot, epoch, recordScrollImmediately)?.let { return it }
 
         // Everything touching current window content requires a valid non-secure snapshot.
         if (snapshot == null || snapshot.isSecureWindow) return null
@@ -107,6 +130,7 @@ class LocalActionPlanner(
     }
 
     private fun matchGlobalAction(goal: String): LocalPlanResult.ActionProposal? {
+        if (hasAmbiguousRoutingMarker(goal)) return null
         val rawKey = normalizeKey(stripTrailingPunct(goal))
         val key = normalizeKey(stripTrailingParticles(goal))
         val action = globalActionForKey(rawKey) ?: globalActionForKey(key) ?: return null
@@ -128,6 +152,7 @@ class LocalActionPlanner(
     }
 
     private fun matchDeviceControl(goal: String): LocalPlanResult.DeviceControl? {
+        if (hasAmbiguousRoutingMarker(goal)) return null
         val rawKey = normalizeKey(stripTrailingPunct(goal))
         val key = normalizeKey(stripTrailingParticles(goal))
         val type = deviceControlForKey(rawKey) ?: deviceControlForKey(key) ?: return null
@@ -148,7 +173,7 @@ class LocalActionPlanner(
     }
 
     private fun matchOpenApp(goal: String, installedApps: List<InstalledAppInfo>): LocalPlanResult.ActionProposal? {
-        if (installedApps.isEmpty()) return null
+        if (installedApps.isEmpty() || hasAmbiguousRoutingMarker(goal)) return null
         val trimmed = stripTrailingPunct(goal)
         return matchOpenAppExact(trimmed, installedApps)
             ?: stripTrailingParticles(trimmed).takeIf { it != trimmed }?.let { matchOpenAppExact(it, installedApps) }
@@ -157,7 +182,14 @@ class LocalActionPlanner(
     private fun matchOpenAppExact(trimmed: String, installedApps: List<InstalledAppInfo>): LocalPlanResult.ActionProposal? {
         // Reject compound commands so L1 handles multi-step instructions.
         if (COMPOUND_MARKERS.any { trimmed.contains(it) }) return null
-        val verb = OPEN_APP_VERBS.firstOrNull { trimmed.startsWith(it) } ?: return null
+        val lowerTrimmed = trimmed.lowercase(Locale.ROOT)
+        val verb = OPEN_APP_VERBS.firstOrNull { v ->
+            if (v.all { it.code < 128 }) {
+                lowerTrimmed.startsWith("$v ")
+            } else {
+                trimmed.startsWith(v)
+            }
+        } ?: return null
         val target = trimmed.substring(verb.length).trim()
         if (target.isEmpty() || target.contains('/') || target.contains('\\') || target.contains("..")) return null
         val targetKey = normalizeKey(target)
@@ -176,14 +208,20 @@ class LocalActionPlanner(
         )
     }
 
-    private fun matchScroll(goal: String, snapshot: WindowSnapshot?, epoch: Long): LocalPlanResult.ActionProposal? {
+    private fun matchScroll(
+        goal: String,
+        snapshot: WindowSnapshot?,
+        epoch: Long,
+        recordScrollImmediately: Boolean = false,
+    ): LocalPlanResult.ActionProposal? {
+        if (hasAmbiguousRoutingMarker(goal)) return null
         val rawKey = normalizeKey(stripTrailingPunct(goal))
         val key = normalizeKey(stripTrailingParticles(goal))
 
         // Explicit scroll direction.
         val delta: Pair<Int, Int>? = scrollDeltaForKey(rawKey) ?: scrollDeltaForKey(key)
         if (delta != null) {
-            if (snapshot != null && !snapshot.isSecureWindow) {
+            if (recordScrollImmediately && snapshot != null && !snapshot.isSecureWindow) {
                 synchronized(lock) {
                     lastScroll = ScrollMemory(
                         packageName = snapshot.packageName,
@@ -201,7 +239,7 @@ class LocalActionPlanner(
             )
         }
 
-        // 15s same-window continuation phrase ("再滚一下" / "再翻一页" / "继续").
+        // 15s same-window continuation phrase ("再滚一下" / "再翻一页" / "继续滑").
         if (rawKey in CONTINUATION_SCROLL_PHRASES || key in CONTINUATION_SCROLL_PHRASES) {
             val now = nanoClock.nowNanos()
             val validMemory = synchronized(lock) {
@@ -216,8 +254,10 @@ class LocalActionPlanner(
                 if (!sameWindow) {
                     lastScroll = null
                     null
-                } else {
+                } else if (recordScrollImmediately) {
                     mem.copy(updatedAtNanos = now).also { lastScroll = it }
+                } else {
+                    mem
                 }
             } ?: return null
 
@@ -234,10 +274,15 @@ class LocalActionPlanner(
             0 to -DEFAULT_SCROLL_DELTA
         "上滑", "向上滚", "往上滚", "向上滑", "往上滑", "向上滑动", "往上滑动", "上一页", "上翻", "往上翻", "scrollup", "pageup" ->
             0 to DEFAULT_SCROLL_DELTA
-        "左滑", "向左滑", "往左滑", "向左滚", "往左滚", "scrollleft" ->
+        // Finger swipe direction vs content/viewport scroll direction:
+        "左滑", "向左滑", "往左滑" ->
             -DEFAULT_SCROLL_DELTA to 0
-        "右滑", "向右滑", "往右滑", "向右滚", "往右滚", "scrollright" ->
+        "右滑", "向右滑", "往右滑" ->
             DEFAULT_SCROLL_DELTA to 0
+        "向左滚", "往左滚", "scrollleft" ->
+            DEFAULT_SCROLL_DELTA to 0
+        "向右滚", "往右滚", "scrollright" ->
+            -DEFAULT_SCROLL_DELTA to 0
         else -> null
     }
 
@@ -416,7 +461,7 @@ class LocalActionPlanner(
         private val TRAILING_PARTICLES = listOf("一下", "吧", "啊", "呢", "呀")
         private val TRAILING_PARTICLES_NO_NE = listOf("一下", "吧", "啊", "呀")
         private val CONTINUATION_SCROLL_PHRASES = setOf(
-            "再滚一下", "再滚一点", "再滑一下", "再滑一点", "再翻一页", "继续滚", "继续滑", "继续翻", "再来一页", "继续"
+            "再滚一下", "再滚一点", "再滑一下", "再滑一点", "再翻一页", "继续滚", "继续滑", "继续翻", "继续往下", "继续往上", "再来一页"
         )
         private val AMBIGUOUS_ROUTING_MARKERS = listOf(
             "不要", "别点", "不用", "不是", "算了", "改成", "改点", "换成", "换点",

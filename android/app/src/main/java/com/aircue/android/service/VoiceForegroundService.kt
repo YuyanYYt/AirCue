@@ -25,6 +25,9 @@ class VoiceForegroundService : Service() {
 
     private val stopNotified = AtomicBoolean(false)
 
+    @Volatile
+    private var foregroundStarted = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -39,18 +42,18 @@ class VoiceForegroundService : Service() {
                         ServiceRuntimeBridge.emitEmergencyStop(SystemClock.elapsedRealtimeNanos())
                     }
                 } finally {
-                    stopForegroundCleanly()
-                    stopSelf()
+                    ServiceRuntimeBridge.setVoiceServiceRunning(false)
+                    stopAfterMinimalForeground()
                 }
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
                 stopNotified.set(true)
-                stopForegroundCleanly()
+                ServiceRuntimeBridge.setVoiceServiceRunning(false)
                 try {
                     ServiceRuntimeBridge.onNotificationStopVoice?.invoke()
                 } finally {
-                    stopSelf()
+                    stopAfterMinimalForeground()
                 }
                 return START_NOT_STICKY
             }
@@ -62,7 +65,7 @@ class VoiceForegroundService : Service() {
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             ServiceRuntimeBridge.reportServiceError("缺少麦克风权限，无法启动语音监听服务")
             ServiceRuntimeBridge.setVoiceServiceRunning(false)
-            stopSelf()
+            stopAfterMinimalForeground()
             return START_NOT_STICKY
         }
 
@@ -75,6 +78,7 @@ class VoiceForegroundService : Service() {
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
+            foregroundStarted = true
             true
         } catch (e: SecurityException) {
             ServiceRuntimeBridge.reportServiceError("系统拒绝启动麦克风前台服务：请回到前台后重试")
@@ -90,7 +94,7 @@ class VoiceForegroundService : Service() {
 
         if (!started) {
             ServiceRuntimeBridge.setVoiceServiceRunning(false)
-            stopSelf()
+            stopAfterMinimalForeground()
             return START_NOT_STICKY
         }
 
@@ -100,6 +104,7 @@ class VoiceForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        foregroundStarted = false
         ServiceRuntimeBridge.setVoiceServiceRunning(false)
         if (stopNotified.compareAndSet(false, true)) {
             ServiceRuntimeBridge.onVoiceServiceDestroyed?.invoke()
@@ -109,7 +114,25 @@ class VoiceForegroundService : Service() {
 
     private fun stopForegroundCleanly() {
         ServiceRuntimeBridge.setVoiceServiceRunning(false)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        foregroundStarted = false
+    }
+
+    /**
+     * Avoids Android 12–15 `ForegroundServiceDidNotStartInTimeException` when aborting right
+     * after `startForegroundService()` by attempting a minimal `startForeground(...)` inside
+     * try/catch before removing the notification and stopping self.
+     */
+    private fun stopAfterMinimalForeground() {
+        if (!foregroundStarted) {
+            runCatching {
+                ensureNotificationChannel(this)
+                startForeground(NOTIFICATION_ID, buildNotification(this))
+                foregroundStarted = true
+            }
+        }
+        stopForegroundCleanly()
+        stopSelf()
     }
 
     companion object {

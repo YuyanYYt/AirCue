@@ -34,14 +34,25 @@ data class ModelPreset(
     val endpoint: String,
     val modelId: String,
     val coordinateMode: String,
-    val thinkingMode: String = "off"
+    val thinkingMode: String = "off",
+    val authMode: String = "api_key"
 )
 
 val DefaultModelPresets: List<ModelPreset> = listOf(
     ModelPreset(
+        id = "gpt-subscription",
+        label = "GPT 订阅",
+        primaryProtocol = "responses",
+        endpoint = "https://api.openai.com/v1",
+        modelId = "",
+        coordinateMode = "IMAGE_PIXELS",
+        thinkingMode = "off",
+        authMode = "chatgpt_subscription"
+    ),
+    ModelPreset(
         id = "deepseek-v4",
         label = "DeepSeek V4 视觉",
-        primaryProtocol = "responses",
+        primaryProtocol = "chat_completions",
         endpoint = "https://api.deepseek.com/v1",
         modelId = "deepseek-v4-flash",
         coordinateMode = "IMAGE_PIXELS"
@@ -59,7 +70,7 @@ val DefaultModelPresets: List<ModelPreset> = listOf(
         label = "火山 Doubao",
         primaryProtocol = "chat_completions",
         endpoint = "https://ark.cn-beijing.volces.com/api/v3",
-        modelId = "doubao-seed-1-6-vision",
+        modelId = "doubao-seed-2.1-lite",
         coordinateMode = "NORMALIZED_1000"
     ),
     ModelPreset(

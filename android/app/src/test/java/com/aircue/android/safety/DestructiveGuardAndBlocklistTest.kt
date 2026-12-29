@@ -338,6 +338,27 @@ class DestructiveGuardAndBlocklistTest {
             ReviewVerdict.CONFIRM,
             DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = "允许")).verdict,
         )
+        // English & expanded Chinese dangerous Settings labels + irreversible check before system_settings_nav.
+        for (danger in listOf(
+            "Accessibility", "Developer options", "USB debugging", "Factory reset",
+            "Clear storage", "Force stop", "Uninstall", "Unknown sources",
+            "Screen lock", "Set PIN", "Face unlock", "Permissions", "Always allow",
+            "删除账号", "注销账号", "注销账户", "双清", "移除账号", "清除缓存", "确认支付",
+        )) {
+            assertEquals(
+                "Expected CONFIRM for dangerous Settings label: $danger",
+                ReviewVerdict.CONFIRM,
+                DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = danger)).verdict,
+            )
+        }
+        // Safe English Settings navigation labels remain allowed (no false positives from "lock"/"face").
+        for (safe in listOf("Display", "Sound", "About phone", "Clock", "Interface")) {
+            assertEquals(
+                "Expected ALLOW for safe Settings label: $safe",
+                ReviewVerdict.ALLOW,
+                DestructiveGuard.review(Action.Click(500, 500), secCtx.copy(targetLabel = safe)).verdict,
+            )
+        }
         // Leaving Settings / Security Center to open an everyday app needs no extra "允许" popup
         // (hard-blocked apps stay BLOCK and strictMode still confirms).
         assertEquals(ReviewVerdict.ALLOW, DestructiveGuard.review(Action.Activate("高德地图"), secCtx).verdict)

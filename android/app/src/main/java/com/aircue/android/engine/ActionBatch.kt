@@ -37,6 +37,8 @@ class ActionBatch private constructor(
     private var lastDispatchedKind: String? = null
     private var lastFeedbackChanged: Boolean = true
     private var lastFeedbackFocusMoved: Boolean = false
+    private var lastFeedbackFocusReady: Boolean = false
+    private var lastFeedbackClickedEditable: Boolean = false
     private var tabOriginFocusedBounds: IntRect? = initialTabOrigin
     private var pendingPostTabCheck: Boolean = initialTabOrigin != null
     private val droppedLog = ArrayList<Action>()
@@ -60,6 +62,8 @@ class ActionBatch private constructor(
         }
         remaining.clear()
         awaitingFeedback = false
+        lastFeedbackFocusReady = false
+        lastFeedbackClickedEditable = false
         tabOriginFocusedBounds = null
         pendingPostTabCheck = false
         return dropped
@@ -82,6 +86,8 @@ class ActionBatch private constructor(
             remaining.clear()
         }
         awaitingFeedback = false
+        lastFeedbackFocusReady = false
+        lastFeedbackClickedEditable = false
         tabOriginFocusedBounds = null
         pendingPostTabCheck = false
         return null
@@ -95,12 +101,15 @@ class ActionBatch private constructor(
         action: Action,
         changed: Boolean,
         focusMoved: Boolean,
-        focusReady: Boolean = false
+        focusReady: Boolean = false,
+        clickedEditable: Boolean = false
     ): List<Action> {
         awaitingFeedback = false
         lastDispatchedKind = action::class.simpleName
         lastFeedbackChanged = changed
-        lastFeedbackFocusMoved = focusMoved || focusReady
+        lastFeedbackFocusMoved = focusMoved
+        lastFeedbackFocusReady = focusReady
+        lastFeedbackClickedEditable = clickedEditable
         if (!changed && !focusMoved && !focusReady) {
             if ((action is Action.Click || action is Action.ClickElement) && remaining.firstOrNull() !is Action.Wait) {
                 return abortBatch("前置点击未产生变化，已中止后续微批动作")
@@ -156,7 +165,7 @@ class ActionBatch private constructor(
         if (pendingPostTabCheck) {
             val origin = tabOriginFocusedBounds
             val currentBounds = focusedNode?.bounds
-            if (!lastFeedbackFocusMoved || focusedNode == null || !focusedNode.editable ||
+            if ((!lastFeedbackFocusMoved && !lastFeedbackFocusReady) || focusedNode == null || !focusedNode.editable ||
                 origin == null || currentBounds == null || sameBounds(origin, currentBounds)
             ) {
                 return abortWithCandidate(candidate, "TAB 后焦点未移动到新输入框，已中止后续动作")
@@ -165,7 +174,7 @@ class ActionBatch private constructor(
         } else if (candidate is Action.Text) {
             val editableFocused = focusedNode?.editable == true
             val focusConfirmed = when (lastDispatchedKind) {
-                "Click", "ClickElement" -> lastFeedbackFocusMoved || lastFeedbackChanged
+                "Click", "ClickElement" -> lastFeedbackFocusMoved || lastFeedbackFocusReady || (lastFeedbackClickedEditable && lastFeedbackChanged)
                 "Key" -> lastFeedbackChanged || lastFeedbackFocusMoved
                 "Text" -> lastFeedbackChanged
                 else -> lastFeedbackFocusMoved

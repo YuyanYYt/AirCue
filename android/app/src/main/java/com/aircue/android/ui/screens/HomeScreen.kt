@@ -245,7 +245,7 @@ fun HomeScreen(
                             keyboardActions = KeyboardActions(
                                 onSend = {
                                     val trimmed = draft.trim()
-                                    if (trimmed.isNotEmpty() && !isBlocked) {
+                                    if (trimmed.isNotEmpty() && !isBlocked && activeProfile != null) {
                                         onSubmitInstruction(trimmed)
                                         draft = ""
                                     }
@@ -271,7 +271,7 @@ fun HomeScreen(
                             )
                         }
                     }
-                    val canSend = draft.trim().isNotEmpty() && !isBlocked
+                    val canSend = draft.trim().isNotEmpty() && !isBlocked && activeProfile != null
                     Box(
                         modifier = Modifier
                             .size(36.dp)

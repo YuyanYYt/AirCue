@@ -86,6 +86,64 @@ internal object ScreenContentRectHelper {
     }
 }
 
+/** Pure Kotlin policy for projection scaling and static-screen frame reuse. */
+internal object ProjectionFrameCachePolicy {
+    const val MAX_STATIC_REUSE_AGE_NANOS = 5_000_000_000L
+    const val UI_EVENT_SKEW_TOLERANCE_NANOS = 50_000_000L
+
+    fun computeProjectionDimensions(
+        screenWidth: Int,
+        screenHeight: Int,
+        maxEdge: Int,
+    ): Pair<Int, Int> {
+        val (w, h) = CoordinateMapper.scaledDimensions(
+            sourceWidth = screenWidth,
+            sourceHeight = screenHeight,
+            maxEdge = maxEdge.coerceIn(320, 2048),
+            alignment = 14,
+        )
+        val evenW = if (w % 2 == 0) w else (w - 1).coerceAtLeast(2)
+        val evenH = if (h % 2 == 0) h else (h - 1).coerceAtLeast(2)
+        return evenW to evenH
+    }
+
+    fun isSameAspectAsScreen(
+        screenWidth: Int,
+        screenHeight: Int,
+        width: Int,
+        height: Int,
+        tolerance: Double = 0.025,
+    ): Boolean {
+        if (screenWidth <= 0 || screenHeight <= 0 || width <= 0 || height <= 0) return false
+        val screenAspect = screenWidth.toDouble() / screenHeight.toDouble()
+        val targetAspect = width.toDouble() / height.toDouble()
+        return kotlin.math.abs(targetAspect - screenAspect) / screenAspect <= tolerance
+    }
+
+    fun canReuseCachedFrame(
+        cachedGeneration: Long,
+        requestedGeneration: Long,
+        cachedGeometryEpoch: Long,
+        currentGeometryEpoch: Long,
+        isKeyguardLocked: Boolean,
+        isWindowSecure: Boolean,
+        cachedAtNanos: Long,
+        nowNanos: Long,
+        lastUiEventNanos: Long,
+        overlayHidden: Boolean,
+        requireOverlayHidden: Boolean,
+        maxAgeNanos: Long = MAX_STATIC_REUSE_AGE_NANOS,
+    ): Boolean {
+        if (isKeyguardLocked || isWindowSecure) return false
+        if (cachedGeneration != requestedGeneration) return false
+        if (cachedGeometryEpoch != currentGeometryEpoch) return false
+        if (requireOverlayHidden && !overlayHidden) return false
+        if (nowNanos < cachedAtNanos || nowNanos - cachedAtNanos > maxAgeNanos) return false
+        if (lastUiEventNanos > cachedAtNanos + UI_EVENT_SKEW_TOLERANCE_NANOS) return false
+        return true
+    }
+}
+
 /**
  * Dual-path ScreenCaptureProvider (RFC-v2 §4.6):
  * 1. High-frequency `MediaProjection` + `VirtualDisplay` + `ImageReader` (API 34+ strict ordering:
@@ -109,14 +167,25 @@ class ScreenCaptureManager(
 
     private val lock = Any()
     private val readerLock = Any()
+    private val frameCacheLock = Any()
     private val closed = AtomicBoolean(false)
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var projectionWidth = 0
     private var projectionHeight = 0
+    private var isSingleAppCapture = false
+    private var lastCleanProjectionFrame: CachedProjectionFrame? = null
     private val nextFrameSignal = AtomicReference<CompletableDeferred<Unit>?>(null)
     @Volatile private var lastSecureProbeNanos = 0L
+
+    private data class CachedProjectionFrame(
+        val frame: BitmapPlatformFrame,
+        val generation: Long,
+        val geometryEpoch: Long,
+        val cachedAtNanos: Long,
+        val overlayHidden: Boolean,
+    )
 
     private val lastSourceRef = AtomicReference("none")
 
@@ -133,19 +202,43 @@ class ScreenCaptureManager(
                 releaseProjectionLocked()
                 p
             }
-            ServiceRuntimeBridge.clearActiveProjection(stoppedProj)
+            if (stoppedProj != null) {
+                ServiceRuntimeBridge.clearActiveProjection(stoppedProj)
+            }
         }
 
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (width <= 0 || height <= 0) return
-            synchronized(lock) {
+            val geom = currentScreenGeometry()
+            val singleApp = geom != null && !ProjectionFrameCachePolicy.isSameAspectAsScreen(
+                screenWidth = geom.screenWidth,
+                screenHeight = geom.screenHeight,
+                width = width,
+                height = height,
+            )
+            val (targetW, targetH) = ProjectionFrameCachePolicy.computeProjectionDimensions(
+                screenWidth = width,
+                screenHeight = height,
+                maxEdge = maxEdgeProvider(),
+            )
+            val resized = synchronized(lock) {
                 val vd = virtualDisplay ?: return
-                if (width == projectionWidth && height == projectionHeight) return
-                projectionWidth = width
-                projectionHeight = height
-                recreateImageReaderLocked(width, height, vd)
+                if (targetW == projectionWidth && targetH == projectionHeight) {
+                    isSingleAppCapture = singleApp
+                    return
+                }
+                if (!recreateImageReaderLocked(targetW, targetH, vd)) {
+                    return
+                }
+                projectionWidth = targetW
+                projectionHeight = targetH
+                isSingleAppCapture = singleApp
+                true
             }
-            lifecycleGuard.bumpGeometryEpoch()
+            if (resized) {
+                clearCachedProjectionFrame()
+                lifecycleGuard.bumpGeometryEpoch()
+            }
         }
     }
 
@@ -154,40 +247,55 @@ class ScreenCaptureManager(
             runCatching { projection.stop() }
             return
         }
-        val geom = currentScreenGeometry() ?: return
+        val geom = currentScreenGeometry()
+        if (geom == null) {
+            runCatching { projection.stop() }
+            return
+        }
+        val (targetW, targetH) = ProjectionFrameCachePolicy.computeProjectionDimensions(
+            screenWidth = geom.screenWidth,
+            screenHeight = geom.screenHeight,
+            maxEdge = maxEdgeProvider(),
+        )
         synchronized(lock) {
             releaseProjectionLocked()
             mediaProjection = projection
-            projectionWidth = geom.screenWidth
-            projectionHeight = geom.screenHeight
+            projectionWidth = targetW
+            projectionHeight = targetH
+            isSingleAppCapture = false
 
-            // Android 14+ HARD REQUIREMENT: registerCallback MUST run BEFORE createVirtualDisplay.
-            projection.registerCallback(projectionCallback, captureHandler)
+            try {
+                // Android 14+ HARD REQUIREMENT: registerCallback MUST run BEFORE createVirtualDisplay.
+                projection.registerCallback(projectionCallback, captureHandler)
 
-            val reader = ImageReader.newInstance(
-                projectionWidth,
-                projectionHeight,
-                PixelFormat.RGBA_8888,
-                2,
-            ).apply {
-                setOnImageAvailableListener({ nextFrameSignal.getAndSet(null)?.complete(Unit) }, captureHandler)
+                val reader = ImageReader.newInstance(
+                    projectionWidth,
+                    projectionHeight,
+                    PixelFormat.RGBA_8888,
+                    2,
+                ).apply {
+                    setOnImageAvailableListener({ nextFrameSignal.getAndSet(null)?.complete(Unit) }, captureHandler)
+                }
+                synchronized(readerLock) {
+                    imageReader = reader
+                }
+
+                val density = context.resources.displayMetrics.densityDpi
+                virtualDisplay = projection.createVirtualDisplay(
+                    "AirCueCapture",
+                    projectionWidth,
+                    projectionHeight,
+                    density,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.surface,
+                    null,
+                    captureHandler,
+                )
+                lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)
+            } catch (t: Throwable) {
+                releaseProjectionLocked()
+                ServiceRuntimeBridge.reportServiceError("屏幕共享初始化失败：${t.javaClass.simpleName}")
             }
-            synchronized(readerLock) {
-                imageReader = reader
-            }
-
-            val density = context.resources.displayMetrics.densityDpi
-            virtualDisplay = projection.createVirtualDisplay(
-                "AirCueCapture",
-                projectionWidth,
-                projectionHeight,
-                density,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                captureHandler,
-            )
-            lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)
         }
     }
 
@@ -200,18 +308,29 @@ class ScreenCaptureManager(
     /** Fallback resize for rotation on API <34 or OEMs where onCapturedContentResize does not fire. */
     fun resizeProjectionIfNeeded() {
         val geom = currentScreenGeometry() ?: return
-        synchronized(lock) {
+        val (targetW, targetH) = ProjectionFrameCachePolicy.computeProjectionDimensions(
+            screenWidth = geom.screenWidth,
+            screenHeight = geom.screenHeight,
+            maxEdge = maxEdgeProvider(),
+        )
+        val resized = synchronized(lock) {
             val vd = virtualDisplay ?: return
-            if (geom.screenWidth == projectionWidth && geom.screenHeight == projectionHeight) return
-            projectionWidth = geom.screenWidth
-            projectionHeight = geom.screenHeight
-            recreateImageReaderLocked(geom.screenWidth, geom.screenHeight, vd)
+            if (isSingleAppCapture) return
+            if (targetW == projectionWidth && targetH == projectionHeight) return
+            if (!recreateImageReaderLocked(targetW, targetH, vd)) return
+            projectionWidth = targetW
+            projectionHeight = targetH
+            true
+        }
+        if (resized) {
+            clearCachedProjectionFrame()
         }
     }
 
     fun release() {
         if (!closed.compareAndSet(false, true)) return
         detachProjection()
+        clearCachedProjectionFrame()
         captureThread.quitSafely()
     }
 
@@ -347,15 +466,33 @@ class ScreenCaptureManager(
             return CaptureResult.Failed(-1, "projection_inactive")
         }
         val nowNs = SystemClock.elapsedRealtimeNanos()
-        val frame = acquireLatestFrameSafely(startGen, nowNs)
-            ?: return CaptureResult.Failed(-3, "no_frame_available")
-        if (generationProvider() != startGen || lifecycleGuard.isKeyguardLocked) {
-            frame.close()
-            return CaptureResult.Failed(-2, "privacy_generation_stale")
-        }
-        if (frame.isEffectivelyUniformBlack() && a11y?.isCurrentWindowLikelySecure() == true) {
-            frame.close()
-            return CaptureResult.SecureBlocked
+        val freshFrame = acquireLatestFrameSafely(startGen, nowNs)
+        val frame = if (freshFrame != null) {
+            if (generationProvider() != startGen || lifecycleGuard.isKeyguardLocked) {
+                freshFrame.close()
+                clearCachedProjectionFrame()
+                return CaptureResult.Failed(-2, "privacy_generation_stale")
+            }
+            if (a11y?.isCurrentWindowLikelySecure() == true && freshFrame.isEffectivelyUniformBlack()) {
+                freshFrame.close()
+                clearCachedProjectionFrame()
+                return CaptureResult.SecureBlocked
+            }
+            // Keep a retained copy so background sampling never starves the next foreground capture.
+            updateCachedProjectionFrame(
+                frame = freshFrame,
+                generation = startGen,
+                overlayHidden = !overlayManager.hasVisibleOverlayContent(),
+            )
+            freshFrame
+        } else {
+            peekCachedProjectionFrame(
+                requestedGen = startGen,
+                nowNanos = nowNs,
+                lastUiEventNanos = a11y?.lastUiEventNanos ?: 0L,
+                isWindowSecure = a11y?.isCurrentWindowLikelySecure() == true,
+                requireOverlayHidden = false,
+            ) ?: return CaptureResult.Failed(-3, "no_frame_available")
         }
         frameDeltaGate.recordCaptureSuccess(CaptureSource.MEDIA_PROJECTION, nowNs)
         lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)
@@ -367,36 +504,151 @@ class ScreenCaptureManager(
         if (synchronized(readerLock) { imageReader } == null) {
             return CaptureResult.Failed(-1, "no_image_reader")
         }
+        val a11y = ServiceRuntimeBridge.getAccessibility()
+        var fromFreshReader = false
         val frame = overlayManager.withHiddenForCapture(hideAnnotations = true, hidePillPixels = true) {
-            // withHiddenForCapture already waited 2 frames if any annotation or pill pixels were visible.
-            // Acquire the latest clean frame directly; only block waiting up to 180ms if the buffer is empty.
-            acquireLatestFrameSafely(startGen, SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs))
-                ?: run {
-                    val signal = CompletableDeferred<Unit>()
-                    nextFrameSignal.getAndSet(signal)?.complete(Unit)
-                    withTimeoutOrNull(180L) { signal.await() }
-                    acquireLatestFrameSafely(startGen, SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs))
-                }
+            // withHiddenForCapture already waited 2 frames if any annotation or pill pixels transitioned.
+            val immediate = acquireLatestFrameSafely(startGen, SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs))
+            if (immediate != null) {
+                fromFreshReader = true
+                return@withHiddenForCapture immediate
+            }
+            // On a static screen with no pending ImageReader update, reuse a clean retained frame immediately.
+            val cleanCached = peekCachedProjectionFrame(
+                requestedGen = startGen,
+                nowNanos = SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs),
+                lastUiEventNanos = a11y?.lastUiEventNanos ?: 0L,
+                isWindowSecure = a11y?.isCurrentWindowLikelySecure() == true,
+                requireOverlayHidden = true,
+            )
+            if (cleanCached != null) {
+                return@withHiddenForCapture cleanCached
+            }
+            val signal = CompletableDeferred<Unit>()
+            nextFrameSignal.getAndSet(signal)?.complete(Unit)
+            withTimeoutOrNull(180L) { signal.await() }
+            val waited = acquireLatestFrameSafely(startGen, SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs))
+            if (waited != null) {
+                fromFreshReader = true
+                return@withHiddenForCapture waited
+            }
+            peekCachedProjectionFrame(
+                requestedGen = startGen,
+                nowNanos = SystemClock.elapsedRealtimeNanos().coerceAtLeast(nowNs),
+                lastUiEventNanos = a11y?.lastUiEventNanos ?: 0L,
+                isWindowSecure = a11y?.isCurrentWindowLikelySecure() == true,
+                requireOverlayHidden = false,
+            )
         } ?: return CaptureResult.Failed(-3, "no_frame_available")
 
         // Guard against privacy generation flip mid-capture.
         if (generationProvider() != startGen || lifecycleGuard.isKeyguardLocked) {
             frame.close()
+            clearCachedProjectionFrame()
             return CaptureResult.Failed(-2, "privacy_generation_stale")
         }
 
         // MediaProjection silently returns black frames on FLAG_SECURE windows instead of erroring.
         // Never clear the secure flag based solely on a non-black MediaProjection frame (ADV-He03);
         // only AccessibilityService.takeScreenshot() success conclusively proves FLAG_SECURE cleared.
-        val a11y = ServiceRuntimeBridge.getAccessibility()
-        if (frame.isEffectivelyUniformBlack() && a11y?.isCurrentWindowLikelySecure() == true) {
+        val liveA11y = ServiceRuntimeBridge.getAccessibility()
+        if (liveA11y?.isCurrentWindowLikelySecure() == true && frame.isEffectivelyUniformBlack()) {
             frame.close()
+            clearCachedProjectionFrame()
             return CaptureResult.SecureBlocked
+        }
+
+        if (fromFreshReader) {
+            updateCachedProjectionFrame(frame = frame, generation = startGen, overlayHidden = true)
         }
 
         frameDeltaGate.recordCaptureSuccess(CaptureSource.MEDIA_PROJECTION, SystemClock.elapsedRealtimeNanos())
         lastSourceRef.set(CaptureSource.MEDIA_PROJECTION.wireName)
         return CaptureResult.Success(frame)
+    }
+
+    private fun updateCachedProjectionFrame(
+        frame: BitmapPlatformFrame,
+        generation: Long,
+        overlayHidden: Boolean,
+    ) {
+        if (closed.get() || lifecycleGuard.isKeyguardLocked) return
+        val curEpoch = lifecycleGuard.geometryEpoch
+        if (generationProvider() != generation || frame.geometry.geometryEpoch != curEpoch) {
+            clearCachedProjectionFrame()
+            return
+        }
+        if (!frame.retain()) return
+        val toClose = synchronized(frameCacheLock) {
+            if (closed.get() || generationProvider() != generation || frame.geometry.geometryEpoch != curEpoch) {
+                frame
+            } else {
+                val prev = lastCleanProjectionFrame?.frame
+                lastCleanProjectionFrame = CachedProjectionFrame(
+                    frame = frame,
+                    generation = generation,
+                    geometryEpoch = curEpoch,
+                    cachedAtNanos = frame.captureNanos,
+                    overlayHidden = overlayHidden,
+                )
+                prev
+            }
+        }
+        toClose?.close()
+    }
+
+    private fun peekCachedProjectionFrame(
+        requestedGen: Long,
+        nowNanos: Long,
+        lastUiEventNanos: Long,
+        isWindowSecure: Boolean,
+        requireOverlayHidden: Boolean,
+    ): BitmapPlatformFrame? {
+        val curEpoch = lifecycleGuard.geometryEpoch
+        var staleToClose: BitmapPlatformFrame? = null
+        val retained = synchronized(frameCacheLock) {
+            val entry = lastCleanProjectionFrame ?: return@synchronized null
+            val expiredOrInvalid = lifecycleGuard.isKeyguardLocked ||
+                isWindowSecure ||
+                entry.generation != requestedGen ||
+                entry.geometryEpoch != curEpoch ||
+                nowNanos < entry.cachedAtNanos ||
+                nowNanos - entry.cachedAtNanos > ProjectionFrameCachePolicy.MAX_STATIC_REUSE_AGE_NANOS ||
+                lastUiEventNanos > entry.cachedAtNanos + ProjectionFrameCachePolicy.UI_EVENT_SKEW_TOLERANCE_NANOS
+            if (expiredOrInvalid) {
+                lastCleanProjectionFrame = null
+                staleToClose = entry.frame
+                return@synchronized null
+            }
+            if (!ProjectionFrameCachePolicy.canReuseCachedFrame(
+                    cachedGeneration = entry.generation,
+                    requestedGeneration = requestedGen,
+                    cachedGeometryEpoch = entry.geometryEpoch,
+                    currentGeometryEpoch = curEpoch,
+                    isKeyguardLocked = false,
+                    isWindowSecure = false,
+                    cachedAtNanos = entry.cachedAtNanos,
+                    nowNanos = nowNanos,
+                    lastUiEventNanos = lastUiEventNanos,
+                    overlayHidden = entry.overlayHidden,
+                    requireOverlayHidden = requireOverlayHidden,
+                )
+            ) {
+                return@synchronized null
+            }
+            if (entry.frame.retain()) entry.frame else null
+        }
+        staleToClose?.close()
+        return retained
+    }
+
+    private fun clearCachedProjectionFrame() {
+        val old = synchronized(frameCacheLock) {
+            val prev = lastCleanProjectionFrame?.frame
+            lastCleanProjectionFrame = null
+            prev
+        }
+        old?.close()
     }
 
     private fun acquireLatestFrameSafely(
@@ -488,85 +740,92 @@ class ScreenCaptureManager(
         }
 
         val result = overlayManager.withHiddenForCapture(hideAnnotations = true, hidePillPixels = true) {
-            suspendCancellableCoroutine<CaptureResult> { cont ->
-                val callback = object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        val captureNanos = SystemClock.elapsedRealtimeNanos()
-                        val hwBuffer = screenshot.hardwareBuffer
-                        var hwBitmap: Bitmap? = null
-                        var swBitmap: Bitmap? = null
-                        try {
-                            hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                            swBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
-                        } catch (_: Throwable) {
-                            swBitmap?.recycle()
-                            swBitmap = null
-                        } finally {
-                            hwBitmap?.let { if (!it.isRecycled) it.recycle() }
-                            hwBuffer.close()
+            withTimeoutOrNull(1_500L) {
+                suspendCancellableCoroutine<CaptureResult> { cont ->
+                    val callback = object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                            val captureNanos = SystemClock.elapsedRealtimeNanos()
+                            val hwBuffer = screenshot.hardwareBuffer
+                            var hwBitmap: Bitmap? = null
+                            var swBitmap: Bitmap? = null
+                            try {
+                                hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                                swBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                            } catch (_: Throwable) {
+                                swBitmap?.recycle()
+                                swBitmap = null
+                            } finally {
+                                hwBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                hwBuffer.close()
+                            }
+
+                            if (swBitmap == null) {
+                                if (cont.isActive) cont.resume(CaptureResult.Failed(-11, "hardware_buffer_copy_failed"))
+                                return
+                            }
+                            if (generationProvider() != startGen || lifecycleGuard.isKeyguardLocked) {
+                                swBitmap.recycle()
+                                if (cont.isActive) cont.resume(CaptureResult.Failed(-2, "privacy_generation_stale"))
+                                return
+                            }
+                            val geom = currentScreenGeometry(sourceW = swBitmap.width, sourceH = swBitmap.height)
+                            if (geom == null) {
+                                swBitmap.recycle()
+                                if (cont.isActive) cont.resume(CaptureResult.Failed(-12, "invalid_geometry"))
+                                return
+                            }
+                            a11y.markSecureWindowDetected(false)
+                            frameDeltaGate.recordCaptureSuccess(CaptureSource.A11Y_SCREENSHOT, captureNanos)
+                            lastSourceRef.set(CaptureSource.A11Y_SCREENSHOT.wireName)
+                            val frame = BitmapPlatformFrame(
+                                bitmap = swBitmap,
+                                geometry = geom,
+                                captureNanos = captureNanos,
+                                generation = startGen,
+                                source = CaptureSource.A11Y_SCREENSHOT.wireName,
+                            )
+                            if (cont.isActive) {
+                                cont.resume(CaptureResult.Success(frame))
+                            } else {
+                                frame.close()
+                            }
                         }
 
-                        if (swBitmap == null) {
-                            if (cont.isActive) cont.resume(CaptureResult.Failed(-11, "hardware_buffer_copy_failed"))
-                            return
-                        }
-                        if (generationProvider() != startGen || lifecycleGuard.isKeyguardLocked) {
-                            swBitmap.recycle()
-                            if (cont.isActive) cont.resume(CaptureResult.Failed(-2, "privacy_generation_stale"))
-                            return
-                        }
-                        val geom = currentScreenGeometry(sourceW = swBitmap.width, sourceH = swBitmap.height)
-                        if (geom == null) {
-                            swBitmap.recycle()
-                            if (cont.isActive) cont.resume(CaptureResult.Failed(-12, "invalid_geometry"))
-                            return
-                        }
-                        a11y.markSecureWindowDetected(false)
-                        frameDeltaGate.recordCaptureSuccess(CaptureSource.A11Y_SCREENSHOT, captureNanos)
-                        lastSourceRef.set(CaptureSource.A11Y_SCREENSHOT.wireName)
-                        val frame = BitmapPlatformFrame(
-                            bitmap = swBitmap,
-                            geometry = geom,
-                            captureNanos = captureNanos,
-                            generation = startGen,
-                            source = CaptureSource.A11Y_SCREENSHOT.wireName,
-                        )
-                        if (cont.isActive) {
-                            cont.resume(CaptureResult.Success(frame))
-                        } else {
-                            frame.close()
+                        override fun onFailure(errorCode: Int) {
+                            val failNs = SystemClock.elapsedRealtimeNanos()
+                            val mapped = when (errorCode) {
+                                AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> {
+                                    a11y.markSecureWindowDetected(true)
+                                    CaptureResult.SecureBlocked
+                                }
+                                AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> {
+                                    frameDeltaGate.recordRateLimited(failNs)
+                                    CaptureResult.RateLimited
+                                }
+                                else -> CaptureResult.Failed(errorCode, "a11y_screenshot_error_$errorCode")
+                            }
+                            if (cont.isActive) cont.resume(mapped)
                         }
                     }
-
-                    override fun onFailure(errorCode: Int) {
-                        val failNs = SystemClock.elapsedRealtimeNanos()
-                        val mapped = when (errorCode) {
-                            AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> {
-                                a11y.markSecureWindowDetected(true)
-                                CaptureResult.SecureBlocked
-                            }
-                            AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> {
-                                frameDeltaGate.recordRateLimited(failNs)
-                                CaptureResult.RateLimited
-                            }
-                            else -> CaptureResult.Failed(errorCode, "a11y_screenshot_error_$errorCode")
-                        }
-                        if (cont.isActive) cont.resume(mapped)
+                    try {
+                        a11y.requestDisplayScreenshot(captureExecutor, callback)
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resume(CaptureResult.Failed(-13, e.javaClass.simpleName))
                     }
                 }
-                try {
-                    a11y.requestDisplayScreenshot(captureExecutor, callback)
-                } catch (e: Exception) {
-                    if (cont.isActive) cont.resume(CaptureResult.Failed(-13, e.javaClass.simpleName))
-                }
-            }
+            } ?: CaptureResult.Failed(-14, "a11y_screenshot_timeout")
         }
         return result
     }
 
-    private fun recreateImageReaderLocked(width: Int, height: Int, vd: VirtualDisplay) {
-        val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).apply {
-            setOnImageAvailableListener({ nextFrameSignal.getAndSet(null)?.complete(Unit) }, captureHandler)
+    private fun recreateImageReaderLocked(width: Int, height: Int, vd: VirtualDisplay): Boolean {
+        val newReader = try {
+            ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2).apply {
+                setOnImageAvailableListener({ nextFrameSignal.getAndSet(null)?.complete(Unit) }, captureHandler)
+            }
+        } catch (t: Throwable) {
+            ServiceRuntimeBridge.reportServiceError("屏幕共享缓冲区重建失败：${t.javaClass.simpleName}")
+            return false
         }
         val oldReader: ImageReader?
         try {
@@ -578,15 +837,19 @@ class ScreenCaptureManager(
             }
         } catch (t: Throwable) {
             runCatching { newReader.close() }
-            throw t
+            ServiceRuntimeBridge.reportServiceError("屏幕共享尺寸切换失败：${t.javaClass.simpleName}")
+            return false
         }
         runCatching { oldReader?.close() }
+        return true
     }
 
     private fun releaseProjectionLocked() {
         nextFrameSignal.getAndSet(null)?.complete(Unit)
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
+        isSingleAppCapture = false
+        clearCachedProjectionFrame()
         val oldReader: ImageReader?
         synchronized(readerLock) {
             oldReader = imageReader

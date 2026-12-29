@@ -105,6 +105,18 @@ class StrictJsonAndSecurityTest {
             """{"token":"abcdefghij"}""",
             "api-key: 1234567890",
             "password: myrealpass",
+            // Bare JWT, extended GitHub/Slack prefixes, and OAuth/secret query keys.
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "gho_1234567890abcdef",
+            "ghu_1234567890abcdef",
+            "ghs_1234567890abcdef",
+            "ghr_1234567890abcdef",
+            "xoxa-1234567890abcdef",
+            "xoxr-1234567890abcdef",
+            "xoxs-1234567890abcdef",
+            "refresh_token=abc123def456",
+            "id_token=abc123def456",
+            "client_secret=abc123def456",
         )
         for (s in evasiveSecrets) {
             assertTrue("Expected secret detection for: $s", TextSecurity.containsSecret(s))
@@ -112,6 +124,9 @@ class StrictJsonAndSecurityTest {
             assertFalse("Expected secret removed in: $redacted", TextSecurity.containsSecret(redacted.replace("=[REDACTED]", "")))
             assertTrue("Expected [REDACTED] marker in: $redacted", redacted.contains("[REDACTED]"))
         }
+        // Vertical tab and form feed line-break smuggling caught by containsSecretAcrossLineBreaks.
+        assertTrue(TextSecurity.containsSecretAcrossLineBreaks("sk-\u000B1234567890abcdef"))
+        assertTrue(TextSecurity.containsSecretAcrossLineBreaks("sk-\u000C1234567890abcdef"))
         // Quoted secrets (including JSON-style key/value & escaped quotes, BUG-013) must be redacted cleanly.
         val quoted = listOf(
             """api_key="supersecret123"""",

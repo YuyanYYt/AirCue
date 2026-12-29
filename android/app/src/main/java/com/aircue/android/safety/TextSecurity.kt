@@ -21,11 +21,21 @@ object TextSecurity {
         "-----begin ec private key",
         "-----begin openssh private key",
         "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
         "api_key=",
         "access_token=",
+        "refresh_token=",
+        "id_token=",
+        "client_secret=",
         "password=",
         "secret=",
     )
@@ -33,12 +43,13 @@ object TextSecurity {
     private val REDACT_REGEXES = listOf(
         Regex("(?i)-----begin [a-z0-9 ]*private key-----[\\s\\S]*?(?:-----end [a-z0-9 ]*private key-----|$)"),
         Regex("(?i)bearer\\s+[A-Za-z0-9._~+/=-]{4,}"),
+        Regex("(?i)(?<![A-Za-z0-9_-])eyj[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{3,}\\.[A-Za-z0-9_-]{6,}"),
         Regex("(?i)(?:^|(?<![A-Za-z0-9_-]))(?:sk|ark)-[A-Za-z0-9_.-]{8,}"),
-        Regex("(?i)(?:^|(?<![A-Za-z0-9_-]))ghp_[A-Za-z0-9]{8,}"),
+        Regex("(?i)(?:^|(?<![A-Za-z0-9_-]))gh[pousr]_[A-Za-z0-9]{8,}"),
         Regex("(?i)(?:^|(?<![A-Za-z0-9_-]))github_pat_[A-Za-z0-9_]{8,}"),
-        Regex("(?i)(?:^|(?<![A-Za-z0-9_-]))xox[bp]-[A-Za-z0-9-]{8,}"),
+        Regex("(?i)(?:^|(?<![A-Za-z0-9_-]))xox[baprs]-[A-Za-z0-9-]{8,}"),
         Regex("(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{16,}"),
-        Regex("(?i)([\"']?)(api[_-]?key|access[_-]?token|password|secret|token)\\1\\s*[=:]\\s*(?:\"(?:\\\\.|[^\"\\\\])+\"|'(?:\\\\.|[^'\\\\])+'|[^\\s,;\"'&]+)"),
+        Regex("(?i)([\"']?)(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|password|secret|token)\\1\\s*[=:]\\s*(?:\"(?:\\\\.|[^\"\\\\])+\"|'(?:\\\\.|[^'\\\\])+'|[^\\s,;\"'&]+)"),
     )
 
     fun isEvasionChar(cp: Int): Boolean = when (cp) {
@@ -191,8 +202,7 @@ object TextSecurity {
         if (containsSecret(s)) return true
         var hasBreak = false
         for (i in s.indices) {
-            val c = s[i]
-            if (c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029') {
+            if (isLineBreak(s[i].code)) {
                 hasBreak = true
                 break
             }
@@ -201,7 +211,7 @@ object TextSecurity {
         val joined = buildString(s.length) {
             for (i in s.indices) {
                 val c = s[i]
-                if (c != '\n' && c != '\r' && c != '\u0085' && c != '\u2028' && c != '\u2029') append(c)
+                if (!isLineBreak(c.code)) append(c)
             }
         }
         return containsSecret(joined)

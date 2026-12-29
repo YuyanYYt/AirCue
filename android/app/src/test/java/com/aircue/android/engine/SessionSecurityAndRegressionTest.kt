@@ -177,6 +177,7 @@ class SessionSecurityAndRegressionTest {
         windowId: Int = 10,
         sig: String = "sig-1",
         nodes: List<ScreenNode> = listOf(payNode(windowId = windowId)),
+        isSecureWindow: Boolean = false,
     ) = WindowSnapshot(
         packageName = pkg,
         activityName = "PayActivity",
@@ -187,7 +188,7 @@ class SessionSecurityAndRegressionTest {
         truncatedByBudget = false,
         timestampNanos = 1_000_000L,
         signature = sig,
-        isSecureWindow = false,
+        isSecureWindow = isSecureWindow,
     )
 
     private fun makeSession(
@@ -1137,8 +1138,11 @@ class SessionSecurityAndRegressionTest {
     }
 
     @Test
-    fun guideModeBlocksLocalDeviceControlProposal() = runBlocking {
+    fun guideModeBypassesLocalPlannerSoVlmDrawsAnnotations() = runBlocking {
         val deviceCalls = AtomicInteger(0)
+        val localCalls = AtomicInteger(0)
+        val vlmCalls = AtomicInteger(0)
+        val drawn = CopyOnWriteArrayList<AnnotationOverlayItem>()
         val guard = FakeGuard(
             SystemGuardSnapshot(
                 activePackage = "com.example.demo",
@@ -1156,22 +1160,43 @@ class SessionSecurityAndRegressionTest {
             }
             override fun cancelActiveGestures() = Unit
         }
+        val overlay = object : OverlayController {
+            override fun showAnnotations(items: List<AnnotationOverlayItem>, geometry: ScreenGeometry) = Unit
+            override suspend fun showAnnotationsChecked(items: List<AnnotationOverlayItem>, geometry: ScreenGeometry): Boolean {
+                drawn.addAll(items)
+                return true
+            }
+            override fun clearAnnotations() = Unit
+            override suspend fun glidePointer(fromX: Int, fromY: Int, toX: Int, toY: Int, durationMs: Long) = Unit
+            override fun pulseClick(x: Int, y: Int) = Unit
+            override fun hidePointer() = Unit
+            override fun updateSteeringPill(state: SteeringPillState) = Unit
+            override suspend fun <T> withHiddenForCapture(includeApplicationOverlay: Boolean, block: suspend () -> T): T = block()
+        }
         val session = AirCueSession(
             captureProvider = object : ScreenCaptureProvider {
                 override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
                 override val isProjectionActive = true
-                override suspend fun captureFrame(expectedGeneration: Long?) = CaptureResult.Failed(-1, "unused")
+                override suspend fun captureFrame(expectedGeneration: Long?) =
+                    CaptureResult.Success(DummyFrame(geom, 1000L, expectedGeneration ?: 0L, 1.toByte()))
                 override suspend fun snapshotWindow(budget: ReadBudget) =
                     snap(pkg = "com.example.demo", title = "演示", nodes = listOf(payNode(label = "普通按钮")))
                 override fun currentGeometry() = geom
             },
             actionExecutor = executor,
-            overlayController = FakeOverlay(),
+            overlayController = overlay,
             systemGuard = guard,
             permissionNavigator = FakeNav(),
             telemetry = telemetry,
-            modelPlanner = SessionModelPlanner { error("Should not reach VLM") },
+            modelPlanner = SessionModelPlanner {
+                if (vlmCalls.incrementAndGet() == 1) {
+                    PlannedModelStep(listOf(Action.Annotate(100, 100, 200, 100, label = "这里")), "{}")
+                } else {
+                    PlannedModelStep(listOf(Action.Done("已为您标注")), "{}")
+                }
+            },
             localPlanner = SessionLocalPlanner { _, _ ->
+                localCalls.incrementAndGet()
                 SessionLocalProposal.DeviceProposal(DeviceControlType.VOLUME_UP, "调大音量")
             },
         )
@@ -1179,8 +1204,10 @@ class SessionSecurityAndRegressionTest {
             session.onSetGuideMode(true)
             session.submitUtterance("大声点")
             assertEquals(SessionPhase.IDLE, awaitTerminal(session))
+            assertEquals(0, localCalls.get())
             assertEquals(0, deviceCalls.get())
-            assertTrue(session.homeState.value.bubbleReply.contains("引导标注模式下仅绘制标注"))
+            assertTrue(vlmCalls.get() >= 2)
+            assertEquals(1, drawn.size)
         } finally {
             session.close(); telemetry.close()
         }
@@ -1914,7 +1941,7 @@ class SessionSecurityAndRegressionTest {
                 override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
                 override val isProjectionActive = true
                 override suspend fun captureFrame(expectedGeneration: Long?) =
-                    CaptureResult.Success(DummyFrame(geom, 1000L, expectedGeneration ?: 0L, 1))
+                    CaptureResult.Success(DummyFrame(geom, 1000L, expectedGeneration ?: 0L, 1.toByte()))
                 override suspend fun snapshotWindow(budget: ReadBudget) = snap(pkg = "com.example.demo", title = "演示")
                 override fun currentGeometry() = geom
             },
@@ -1953,6 +1980,165 @@ class SessionSecurityAndRegressionTest {
             sRace.close()
             telemetry2.close()
             manualScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
+    fun actionDoneFiveStatesAndTransientRetriesAndBlockedGuardBehavior() = runBlocking {
+        val guard = FakeGuard(
+            SystemGuardSnapshot(
+                activePackage = "com.example.demo",
+                isAccessibilityConnected = true,
+                isProjectionActive = true,
+            )
+        )
+        val telemetry = LatencyTimeline(snapshotMinIntervalMs = 0L)
+        val clock = FakeNanoClock()
+        val steps = AtomicInteger(0)
+        val captureCalls = AtomicInteger(0)
+        val planCalls = AtomicInteger(0)
+        val spoken = CopyOnWriteArrayList<String>()
+        val seenMode = AtomicInteger(0)
+        val session = AirCueSession(
+            captureProvider = object : ScreenCaptureProvider {
+                override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
+                override val isProjectionActive = true
+                override suspend fun captureFrame(expectedGeneration: Long?): CaptureResult {
+                    val c = captureCalls.incrementAndGet()
+                    return when (seenMode.get()) {
+                        3 -> if (c == 1) CaptureResult.Failed(-1, "transient") else CaptureResult.Success(DummyFrame(geom, 1000L, expectedGeneration ?: 0L, c.toByte()))
+                        4 -> CaptureResult.RateLimited
+                        else -> CaptureResult.Success(DummyFrame(geom, 1000L, expectedGeneration ?: 0L, c.toByte()))
+                    }
+                }
+                override suspend fun snapshotWindow(budget: ReadBudget) = snap(pkg = "com.example.demo", title = "演示")
+                override fun currentGeometry() = geom
+            },
+            actionExecutor = object : ActionExecutor {
+                override suspend fun execute(action: Action, snapshot: WindowSnapshot?, geometry: ScreenGeometry, isSingleLineEditable: Boolean, controlledPasteAllowed: Boolean) =
+                    ExecutionOutcome(true, "gesture")
+                override suspend fun executeDeviceControl(type: DeviceControlType) = ExecutionOutcome(true, "device")
+                override fun cancelActiveGestures() = Unit
+            },
+            overlayController = FakeOverlay(),
+            systemGuard = guard,
+            permissionNavigator = FakeNav(),
+            telemetry = telemetry,
+            modelPlanner = SessionModelPlanner {
+                val p = planCalls.incrementAndGet()
+                when (seenMode.get()) {
+                    // Mode 0: progress -> verified continues loop instead of prematurely finishing.
+                    0 -> if (steps.incrementAndGet() == 1) {
+                        PlannedModelStep(listOf(Action.Done("阶段进展", completion = "progress", remaining = "点发送")), "{}")
+                    } else {
+                        PlannedModelStep(listOf(Action.Done("全部完成", completion = "verified")), "{}")
+                    }
+                    // Mode 1: 2 consecutive replan dones -> exits gracefully with remaining and no false success.
+                    1 -> PlannedModelStep(listOf(Action.Done("仍需重试", completion = "replan", remaining = "等待加载")), "{}")
+                    // Mode 2: unverified -> mentions remaining and does NOT pop continuation.
+                    2 -> PlannedModelStep(listOf(Action.Done("已尝试", completion = "unverified", remaining = "未看到确认页")), "{}")
+                    // Mode 3: transient CaptureResult.Failed retries 1x and transient ModelTransportException retries 1x.
+                    3 -> if (p == 1) {
+                        throw com.aircue.android.model.ModelTransportException("503", retryable = true)
+                    } else {
+                        PlannedModelStep(listOf(Action.Done("恢复完成")), "{}")
+                    }
+                    // Mode 4: CaptureResult.RateLimited caps at 5 retries instead of burning 50 steps.
+                    else -> PlannedModelStep(listOf(Action.Done("never")), "{}")
+                }
+            },
+            nanoClock = clock,
+            idleWaiter = IdleWaiter(quietMs = 5L, animCapMs = 20L, hardCapMs = 30L, pollIntervalMs = 5L, nanoClock = { clock.nowNanos() }, sleeper = { clock.advanceMs(it) }),
+            onSpeakFeedbackGuarded = { text, stillValid -> if (stillValid()) spoken.add(text) },
+        )
+        try {
+            suspend fun awaitBubble(match: (String) -> Boolean) = withTimeout(5_000L) {
+                while (true) {
+                    val st = session.homeState.value
+                    if (st.sessionPhase == SessionPhase.IDLE && match(st.bubbleReply)) return@withTimeout
+                    delay(10L)
+                }
+            }
+
+            // Mode 0: progress feeds back once, then verified finishes (no premature TTS for progress).
+            seenMode.set(0); steps.set(0); spoken.clear()
+            session.submitUtterance("发消息")
+            awaitBubble { it.contains("全部完成") }
+            assertEquals(2, steps.get())
+            assertFalse("progress done must not announce completion", spoken.any { it.contains("阶段进展") })
+
+            // Mode 1: 2 consecutive replan dones finish gracefully with remaining.
+            seenMode.set(1); steps.set(0)
+            session.submitUtterance("重试任务")
+            awaitBubble { it.contains("等待加载") }
+
+            // Mode 2: unverified does NOT announce false completion and includes remaining.
+            seenMode.set(2); spoken.clear()
+            session.submitUtterance("确认结果")
+            awaitBubble { it.contains("未看到确认页") }
+
+            // Mode 3: CaptureResult.Failed retries 1x and ModelTransportException(retryable=true) retries 1x.
+            seenMode.set(3); captureCalls.set(0); planCalls.set(0)
+            session.submitUtterance("恢复测试")
+            awaitBubble { it.contains("恢复完成") }
+            assertEquals(2, captureCalls.get())
+            assertEquals(2, planCalls.get())
+
+            // Mode 4: RateLimited stops cleanly after bounded retries without claiming 50-step limit.
+            seenMode.set(4); captureCalls.set(0)
+            session.submitUtterance("限流测试")
+            awaitBubble { it.contains("过于频繁") }
+            assertTrue("Expected <= 6 rate-limited captures, got ${captureCalls.get()}", captureCalls.get() <= 6)
+        } finally {
+            session.close(); telemetry.close()
+        }
+    }
+
+    @Test
+    fun kvAuthModeDefaultAndHandleSystemGuardPreservesFrameSurfaceBlock() = runBlocking {
+        val sig = SharedVisionKVSession.KvSignature("https://e", "m", "responses", false, true, true, "NORMALIZED_1000", "h")
+        assertEquals("api_key", sig.authMode)
+        val oauthSig = sig.copy(authMode = "chatgpt_subscription")
+        assertFalse(sig == oauthSig)
+
+        val guard = FakeGuard(
+            SystemGuardSnapshot(
+                activePackage = "com.example.secure",
+                isAccessibilityConnected = true,
+                isProjectionActive = true,
+            )
+        )
+        val telemetry = LatencyTimeline(snapshotMinIntervalMs = 0L)
+        val session = AirCueSession(
+            captureProvider = object : ScreenCaptureProvider {
+                override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
+                override val isProjectionActive = true
+                override suspend fun captureFrame(expectedGeneration: Long?) = CaptureResult.SecureBlocked
+                override suspend fun snapshotWindow(budget: ReadBudget) =
+                    snap(pkg = "com.example.secure", title = "安全", isSecureWindow = true)
+                override fun currentGeometry() = geom
+            },
+            actionExecutor = object : ActionExecutor {
+                override suspend fun execute(action: Action, snapshot: WindowSnapshot?, geometry: ScreenGeometry, isSingleLineEditable: Boolean, controlledPasteAllowed: Boolean) =
+                    ExecutionOutcome(true, "gesture")
+                override suspend fun executeDeviceControl(type: DeviceControlType) = ExecutionOutcome(true, "device")
+                override fun cancelActiveGestures() = Unit
+            },
+            overlayController = FakeOverlay(),
+            systemGuard = guard,
+            permissionNavigator = FakeNav(),
+            telemetry = telemetry,
+            modelPlanner = SessionModelPlanner { PlannedModelStep(listOf(Action.Done("never")), "{}") },
+        )
+        try {
+            session.submitUtterance("看看屏幕")
+            assertEquals(SessionPhase.BLOCKED, awaitTerminal(session))
+            // Benign permission refresh on the SAME secure package MUST NOT flip BLOCKED back to IDLE!
+            guard.state.value = guard.state.value.copy(notificationsGranted = true)
+            delay(50)
+            assertEquals(SessionPhase.BLOCKED, session.homeState.value.sessionPhase)
+        } finally {
+            session.close(); telemetry.close()
         }
     }
 }

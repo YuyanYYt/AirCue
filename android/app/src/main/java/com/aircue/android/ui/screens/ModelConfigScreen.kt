@@ -104,8 +104,49 @@ private data class LocalConfigDraft(
     val allowRealtimeScreen: Boolean = false,
     val longTermMemoryEnabled: Boolean = true,
     val speakWhileExecuting: Boolean = false,
-    val pace: String = "balanced"
+    val pace: String = "balanced",
+    val authMode: String = "api_key",
+    val selectedProviderId: String? = null
 )
+
+private data class AuthModeFieldsSnapshot(
+    val authMode: String,
+    val selectedProviderId: String?,
+    val primaryEndpoint: String,
+    val primaryModel: String,
+    val primaryProtocol: String,
+)
+
+private fun LocalConfigDraft.toAuthSnapshot(): AuthModeFieldsSnapshot = AuthModeFieldsSnapshot(
+    authMode = authMode,
+    selectedProviderId = selectedProviderId,
+    primaryEndpoint = primaryEndpoint,
+    primaryModel = primaryModel,
+    primaryProtocol = primaryProtocol,
+)
+
+private fun LocalConfigDraft.applyAuthSnapshot(snap: AuthModeFieldsSnapshot): LocalConfigDraft = copy(
+    authMode = snap.authMode,
+    selectedProviderId = snap.selectedProviderId,
+    primaryEndpoint = snap.primaryEndpoint,
+    primaryModel = snap.primaryModel,
+    primaryProtocol = snap.primaryProtocol,
+)
+
+private fun endpointOriginForKey(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+    val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: return null
+    val port = when {
+        uri.port <= 0 -> -1
+        (scheme == "https" || scheme == "wss") && uri.port == 443 -> -1
+        (scheme == "http" || scheme == "ws") && uri.port == 80 -> -1
+        else -> uri.port
+    }
+    return if (port > 0) "$scheme://$host:$port" else "$scheme://$host"
+}
 
 private val KNOWN_ENDPOINT_SUFFIXES = listOf(
     "/chat/completions", "/responses", "/models", "/audio/transcriptions"
@@ -190,7 +231,9 @@ private fun ModelConfigUiState.toLocalDraft(): LocalConfigDraft = LocalConfigDra
     allowRealtimeScreen = allowRealtimeScreen,
     longTermMemoryEnabled = longTermMemoryEnabled,
     speakWhileExecuting = speakWhileExecuting,
-    pace = pace.trim().lowercase(Locale.ROOT).takeIf { it in setOf("fast", "balanced", "precise") } ?: "balanced"
+    pace = pace.trim().lowercase(Locale.ROOT).takeIf { it in setOf("fast", "balanced", "precise") } ?: "balanced",
+    authMode = if (authMode == "chatgpt_subscription") "chatgpt_subscription" else "api_key",
+    selectedProviderId = activeProviderId.takeIf { it.isNotBlank() }
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -204,7 +247,12 @@ fun ModelConfigScreen(
     onDeleteProfile: (String) -> Unit,
     onSaveProfile: (ProfileEditDraft) -> Unit,
     onToggleCoordinateMode: (String) -> Unit,
+    onSelectProvider: (String) -> Unit = {},
     onMigrateArkSpeechToOfficial: () -> Unit = {},
+    onLoginChatGptSubscription: (fresh: Boolean) -> Unit = {},
+    onCancelChatGptLogin: () -> Unit = {},
+    onLogoutChatGptSubscription: () -> Unit = {},
+    onRefreshChatGptModels: () -> Unit = {},
     onRunCalibrationTest: () -> Unit,
     onReportCalibrationFeedback: (offsetSuspected: Boolean) -> Unit,
     onAddMemory: (String) -> Unit,
@@ -230,8 +278,17 @@ fun ModelConfigScreen(
     var confirmClearKeySlot by remember { mutableStateOf<String?>(null) }
     var newMemoryText by remember { mutableStateOf("") }
     var pendingCoordToggleTarget by remember { mutableStateOf<String?>(null) }
+    var savedApiKeyDraftSnapshot by remember { mutableStateOf<AuthModeFieldsSnapshot?>(null) }
+    var savedSubDraftSnapshot by remember { mutableStateOf<AuthModeFieldsSnapshot?>(null) }
+    var hideSaveError by remember { mutableStateOf(false) }
 
-    // Resync local draft whenever any persisted profile field or saveSuccess updates externally
+    LaunchedEffect(state.saveError) {
+        if (state.saveError != null) hideSaveError = false
+    }
+
+    // Resync local draft whenever persisted profile fields or saveSuccess update externally.
+    // Intentionally excludes hasSavedPrimaryKey / hasDedicatedSpeechKey so ChatGPT login/logout
+    // never wipes unrelated unsaved edits or typed API keys.
     LaunchedEffect(
         state.activeProfileName,
         state.modeId,
@@ -253,8 +310,8 @@ fun ModelConfigScreen(
         state.longTermMemoryEnabled,
         state.speakWhileExecuting,
         state.pace,
-        state.hasSavedPrimaryKey,
-        state.hasDedicatedSpeechKey,
+        state.authMode,
+        state.activeProviderId,
         state.saveSuccess
     ) {
         val synced = state.toLocalDraft()
@@ -266,7 +323,7 @@ fun ModelConfigScreen(
             draft = draft.copy(coordinateMode = synced.coordinateMode)
             baseline = baseline.copy(coordinateMode = synced.coordinateMode)
             pendingCoordToggleTarget = null
-        } else if (state.saveError != null) {
+        } else if (state.saveError != null && !hideSaveError) {
             // Preserve user's in-progress draft and typed API keys when a subsequent save fails after an earlier saveSuccess.
             pendingCoordToggleTarget = null
         } else {
@@ -277,6 +334,8 @@ fun ModelConfigScreen(
             speechKeyDraft = ""
             clearPrimaryKeyFlag = false
             clearSpeechKeyFlag = false
+            savedApiKeyDraftSnapshot = null
+            savedSubDraftSnapshot = null
         }
     }
 
@@ -500,16 +559,23 @@ fun ModelConfigScreen(
                         coordinateMode = draft.coordinateMode,
                         calibrationState = state.calibrationState,
                         calibrationMessage = state.calibrationMessage,
+                        isSessionLocked = isSessionLocked,
                         onSelectMode = { mode ->
                             draft = draft.copy(coordinateMode = mode)
-                            if (!hasChanges) onToggleCoordinateMode(mode)
+                            hideSaveError = true
+                            if (!hasChanges && !isSessionLocked) {
+                                pendingCoordToggleTarget = mode
+                                onToggleCoordinateMode(mode)
+                            }
                         },
                         onSwitchAndReportOffset = { nextMode ->
-                            pendingCoordToggleTarget = nextMode
-                            draft = draft.copy(coordinateMode = nextMode)
-                            baseline = baseline.copy(coordinateMode = nextMode)
-                            onToggleCoordinateMode(nextMode)
-                            onReportCalibrationFeedback(true)
+                            if (!isSessionLocked) {
+                                pendingCoordToggleTarget = nextMode
+                                draft = draft.copy(coordinateMode = nextMode)
+                                baseline = baseline.copy(coordinateMode = nextMode)
+                                onToggleCoordinateMode(nextMode)
+                                onReportCalibrationFeedback(true)
+                            }
                         },
                         onRunCalibration = onRunCalibrationTest,
                         onFeedback = onReportCalibrationFeedback
@@ -525,7 +591,7 @@ fun ModelConfigScreen(
                         val isRealtimeMode = draft.modeId == "omni_shared" || draft.modeId == "realtime_plus_vision"
                         val protocols = listOf(
                             Triple("realtime_ws", "Realtime WS", true),
-                            Triple("openai_audio", "HTTP 分段", true),
+                            Triple("openai_audio", "HTTP 分段", !isRealtimeMode),
                             Triple("system", "系统听写", !isRealtimeMode),
                             Triple("webrtc_realtime", "WebRTC（未接入）", false)
                         )
@@ -538,7 +604,10 @@ fun ModelConfigScreen(
                                     label = label,
                                     selected = draft.speechProtocol == id,
                                     enabled = enabled,
-                                    onClick = { draft = draft.copy(speechProtocol = id) }
+                                    onClick = {
+                                        draft = draft.copy(speechProtocol = id)
+                                        hideSaveError = true
+                                    }
                                 )
                             }
                         }
@@ -548,16 +617,16 @@ fun ModelConfigScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.statusAmber
                             )
-                        } else if (isRealtimeMode && draft.speechProtocol == "system") {
+                        } else if (isRealtimeMode && draft.speechProtocol in setOf("system", "openai_audio")) {
                             Text(
-                                text = "当前实时语音组合模式不支持系统听写，请改选 Realtime WS 或 HTTP 分段后保存。",
+                                text = "当前实时语音组合模式不支持系统听写或 HTTP 分段，请改选 Realtime WS 后保存。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.statusAmber
                             )
                         } else {
                             Text(
                                 text = if (isRealtimeMode) {
-                                    "当前为实时语音组合模式，系统听写已禁用；且预览版暂不支持 WebRTC 实时传输。"
+                                    "当前为实时语音组合模式，HTTP 分段与系统听写已禁用；且预览版暂不支持 WebRTC 实时传输。"
                                 } else {
                                     "当前预览版暂不支持 WebRTC 实时传输（WebRTC 选项已置灰），请使用 Realtime WS 或 HTTP 分段。"
                                 },
@@ -596,7 +665,14 @@ fun ModelConfigScreen(
                             }
                             OutlinedTextField(
                                 value = draft.speechEndpoint,
-                                onValueChange = { draft = draft.copy(speechEndpoint = it) },
+                                onValueChange = { nextUrl ->
+                                    if (endpointOriginForKey(draft.speechEndpoint) != endpointOriginForKey(nextUrl)) {
+                                        speechKeyDraft = ""
+                                        clearSpeechKeyFlag = false
+                                    }
+                                    draft = draft.copy(speechEndpoint = nextUrl)
+                                    hideSaveError = true
+                                },
                                 label = { Text("语音服务地址（留空复用视觉地址）") },
                                 placeholder = { Text("https://…") },
                                 singleLine = true,
@@ -631,7 +707,10 @@ fun ModelConfigScreen(
                             }
                             OutlinedTextField(
                                 value = draft.speechModel,
-                                onValueChange = { draft = draft.copy(speechModel = it) },
+                                onValueChange = {
+                                    draft = draft.copy(speechModel = it)
+                                    hideSaveError = true
+                                },
                                 label = { Text("语音模型 ID") },
                                 placeholder = { Text("例如 qwen-audio-3.1-asr-flash-streaming") },
                                 singleLine = true,
@@ -654,6 +733,7 @@ fun ModelConfigScreen(
                                 onValueChange = {
                                     speechKeyDraft = it
                                     clearSpeechKeyFlag = false
+                                    hideSaveError = true
                                 },
                                 statusHint = when {
                                     clearSpeechKeyFlag -> "保存后将清除独立语音密钥"
@@ -682,15 +762,38 @@ fun ModelConfigScreen(
                             DefaultModelPresets.forEach { preset ->
                                 OptionChip(
                                     label = preset.label,
-                                    selected = draft.primaryModel == preset.modelId && draft.primaryEndpoint == preset.endpoint,
+                                    selected = if (preset.authMode == "chatgpt_subscription") {
+                                        draft.authMode == "chatgpt_subscription"
+                                    } else {
+                                        draft.authMode != "chatgpt_subscription" &&
+                                            draft.primaryModel == preset.modelId &&
+                                            draft.primaryEndpoint == preset.endpoint
+                                    },
                                     onClick = {
+                                        if (preset.authMode == "chatgpt_subscription" && draft.authMode != "chatgpt_subscription") {
+                                            savedApiKeyDraftSnapshot = draft.toAuthSnapshot()
+                                        } else if (preset.authMode != "chatgpt_subscription" && draft.authMode == "chatgpt_subscription") {
+                                            savedSubDraftSnapshot = draft.toAuthSnapshot()
+                                        }
+                                        if (endpointOriginForKey(draft.primaryEndpoint) != endpointOriginForKey(preset.endpoint)) {
+                                            primaryKeyDraft = ""
+                                            clearPrimaryKeyFlag = false
+                                        }
                                         draft = draft.copy(
+                                            authMode = preset.authMode,
+                                            selectedProviderId = null,
                                             primaryProtocol = preset.primaryProtocol,
                                             primaryEndpoint = preset.endpoint,
-                                            primaryModel = preset.modelId,
+                                            primaryModel = if (preset.authMode == "chatgpt_subscription") {
+                                                draft.primaryModel.takeIf { it.isNotBlank() && draft.authMode == "chatgpt_subscription" }
+                                                    ?: state.chatGptAvailableModels.firstOrNull().orEmpty()
+                                            } else {
+                                                preset.modelId
+                                            },
                                             coordinateMode = preset.coordinateMode,
                                             thinkingMode = preset.thinkingMode
                                         )
+                                        hideSaveError = true
                                     }
                                 )
                             }
@@ -703,70 +806,289 @@ fun ModelConfigScreen(
                             iconRes = R.drawable.ic_target,
                             title = "视觉模型接口"
                         )
-                        val allowsRealtimeVisionProto = draft.modeId == "realtime_plus_vision"
+                        val isSubscription = draft.authMode == "chatgpt_subscription"
+                        if (state.savedProviders.isNotEmpty()) {
+                            Text(
+                                text = "已保存的模型（点按直接切换，互不覆盖）：",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.quiet
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                state.savedProviders.forEach { sp ->
+                                    val chipLabel = sp.model.ifBlank { sp.name } +
+                                        if (sp.authMode == "chatgpt_subscription") " (订阅)" else ""
+                                    val chipMatchesDraft = sp.isActive &&
+                                        draft.authMode == sp.authMode &&
+                                        draft.selectedProviderId == sp.id
+                                    OptionChip(
+                                        label = chipLabel,
+                                        selected = chipMatchesDraft,
+                                        enabled = !isSessionLocked,
+                                        onClick = {
+                                            if (!sp.isActive) {
+                                                runOrConfirmDiscard { onSelectProvider(sp.id) }
+                                            } else if (!chipMatchesDraft) {
+                                                if (draft.authMode == "chatgpt_subscription") {
+                                                    savedSubDraftSnapshot = draft.toAuthSnapshot()
+                                                } else {
+                                                    savedApiKeyDraftSnapshot = draft.toAuthSnapshot()
+                                                }
+                                                if (endpointOriginForKey(draft.primaryEndpoint) != endpointOriginForKey(sp.endpoint)) {
+                                                    primaryKeyDraft = ""
+                                                    clearPrimaryKeyFlag = false
+                                                }
+                                                draft = draft.copy(
+                                                    authMode = sp.authMode,
+                                                    selectedProviderId = sp.id,
+                                                    primaryEndpoint = sp.endpoint,
+                                                    primaryModel = sp.model,
+                                                    primaryProtocol = sp.protocol,
+                                                    coordinateMode = sp.coordinateMode,
+                                                    thinkingMode = sp.thinkingMode
+                                                )
+                                                hideSaveError = true
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                            HorizontalDivider(color = palette.rule, thickness = 0.7.dp)
+                        }
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            listOf(
-                                Triple("chat_completions", "Chat", true),
-                                Triple("responses", "Responses", true),
-                                Triple("realtime_stream", "WebSocket", allowsRealtimeVisionProto)
-                            ).forEach { (id, label, enabled) ->
-                                OptionChip(
-                                    label = label,
-                                    selected = draft.primaryProtocol == id,
-                                    enabled = enabled,
-                                    onClick = { draft = draft.copy(primaryProtocol = id) }
-                                )
-                            }
-                        }
-                        if (!allowsRealtimeVisionProto) {
-                            Text(
-                                text = if (draft.primaryProtocol == "realtime_stream") {
-                                    "当前方案选择了 WebSocket 实时视觉协议，但未处于「实时语音 + 独立视觉」模式。请改选 Chat / Responses，或切至「实时语音 + 独立视觉」并配合独立 HTTP 定位模型。"
-                                } else {
-                                    "WebSocket 仅在「实时语音 + 独立视觉」模式下可选，需配合独立 HTTP 定位模型。"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (draft.primaryProtocol == "realtime_stream") palette.statusAmber else palette.quiet
+                            OptionChip(
+                                label = "API 密钥",
+                                selected = !isSubscription,
+                                onClick = {
+                                    if (isSubscription) {
+                                        savedSubDraftSnapshot = draft.toAuthSnapshot()
+                                        val restored = savedApiKeyDraftSnapshot?.let { draft.applyAuthSnapshot(it) }
+                                            ?: state.savedProviders.firstOrNull { it.authMode == "api_key" }?.let { sp ->
+                                                draft.copy(
+                                                    authMode = "api_key",
+                                                    selectedProviderId = sp.id,
+                                                    primaryEndpoint = sp.endpoint,
+                                                    primaryModel = sp.model,
+                                                    primaryProtocol = sp.protocol,
+                                                    coordinateMode = sp.coordinateMode,
+                                                    thinkingMode = sp.thinkingMode
+                                                )
+                                            }
+                                        draft = restored ?: draft.copy(authMode = "api_key", selectedProviderId = null)
+                                        hideSaveError = true
+                                    }
+                                }
+                            )
+                            OptionChip(
+                                label = "GPT 订阅",
+                                selected = isSubscription,
+                                onClick = {
+                                    if (!isSubscription) {
+                                        savedApiKeyDraftSnapshot = draft.toAuthSnapshot()
+                                        val existingSub = state.savedProviders.firstOrNull { it.authMode == "chatgpt_subscription" }
+                                        draft = savedSubDraftSnapshot?.let { draft.applyAuthSnapshot(it).copy(thinkingMode = "off") }
+                                            ?: draft.copy(
+                                                authMode = "chatgpt_subscription",
+                                                selectedProviderId = existingSub?.id,
+                                                primaryProtocol = "responses",
+                                                primaryEndpoint = "https://api.openai.com/v1",
+                                                primaryModel = existingSub?.model ?: state.chatGptAvailableModels.firstOrNull().orEmpty(),
+                                                thinkingMode = "off"
+                                            )
+                                        hideSaveError = true
+                                    }
+                                }
                             )
                         }
-                        OutlinedTextField(
-                            value = draft.primaryEndpoint,
-                            onValueChange = { draft = draft.copy(primaryEndpoint = it) },
-                            label = { Text("服务地址（HTTPS，本机调试仅限 127.0.0.1）") },
-                            placeholder = { Text("https://…/v1") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(11.dp)
-                        )
-                        OutlinedTextField(
-                            value = draft.primaryModel,
-                            onValueChange = { draft = draft.copy(primaryModel = it) },
-                            label = { Text("模型 ID") },
-                            placeholder = { Text("例如 deepseek-v4-flash / qwen3-vl-plus") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(11.dp)
-                        )
-                        MaskedApiKeyField(
-                            label = "API 密钥（仅写入，永不回显）",
-                            draftValue = primaryKeyDraft,
-                            onValueChange = {
-                                primaryKeyDraft = it
-                                clearPrimaryKeyFlag = false
-                            },
-                            statusHint = when {
-                                clearPrimaryKeyFlag -> "保存后将清除已保存主密钥"
-                                state.hasSavedPrimaryKey -> "已在本机 Keystore 加密保存，留空保留"
-                                draft.primaryEndpoint.contains("127.0.0.1") || draft.primaryEndpoint.contains("localhost") ->
-                                    "本机调试服务可留空"
-                                else -> "密钥仅存本机私有存储，不进入日志、备份或剪贴板"
-                            },
-                            canClearSaved = state.hasSavedPrimaryKey && primaryKeyDraft.isEmpty() && !clearPrimaryKeyFlag,
-                            onClearSaved = { confirmClearKeySlot = "primary" }
-                        )
+                        if (isSubscription) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.tile)
+                                    .border(0.7.dp, palette.rule, RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val statusText = when {
+                                    state.chatGptIsAuthenticating -> "等待浏览器完成授权…"
+                                    state.chatGptStoppedReason != null -> "已暂停"
+                                    state.chatGptSignedIn && state.chatGptHasDirectScope -> "已登录" + if (state.chatGptEmail.isNotBlank()) " · ${state.chatGptEmail}" else ""
+                                    state.chatGptSignedIn -> "缺少订阅调用授权"
+                                    else -> "未登录 ChatGPT"
+                                }
+                                Text(
+                                    text = "订阅状态：$statusText",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = when {
+                                        state.chatGptStoppedReason != null -> palette.statusAmber
+                                        state.chatGptSignedIn && state.chatGptHasDirectScope -> palette.link
+                                        else -> palette.ink
+                                    }
+                                )
+                                Text(
+                                    text = "点击登录将打开系统浏览器完成授权（回调 127.0.0.1），完成后返回 AirCue；令牌由 Android Keystore 加密保存，仅直连官方 api.openai.com/v1/responses。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.quiet
+                                )
+                                (state.chatGptStoppedReason ?: state.chatGptActionError ?: state.chatGptModelsError)?.let { err ->
+                                    Text(
+                                        text = err,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.statusAmber
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (state.chatGptIsAuthenticating) {
+                                        SoftButton(
+                                            text = "取消登录",
+                                            danger = true,
+                                            onClick = onCancelChatGptLogin
+                                        )
+                                    } else {
+                                        PrimaryButton(
+                                            text = if (state.chatGptSignedIn) "重新登录" else "浏览器登录 ChatGPT",
+                                            enabled = !isSessionLocked,
+                                            onClick = { onLoginChatGptSubscription(false) }
+                                        )
+                                        if (state.chatGptSignedIn) {
+                                            SoftButton(
+                                                text = "切换账号",
+                                                enabled = !isSessionLocked,
+                                                onClick = { onLoginChatGptSubscription(true) }
+                                            )
+                                            SoftButton(
+                                                text = "拉取订阅模型",
+                                                enabled = !isSessionLocked,
+                                                onClick = onRefreshChatGptModels
+                                            )
+                                            SoftButton(
+                                                text = "退出登录",
+                                                danger = true,
+                                                enabled = !isSessionLocked,
+                                                onClick = onLogoutChatGptSubscription
+                                            )
+                                        }
+                                    }
+                                }
+                                if (state.chatGptAvailableModels.isNotEmpty()) {
+                                    Text(
+                                        text = "可选订阅模型（点击填入）：",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.quiet
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        state.chatGptAvailableModels.forEach { slug ->
+                                            OptionChip(
+                                                label = slug,
+                                                selected = draft.primaryModel == slug,
+                                                onClick = { draft = draft.copy(primaryModel = slug) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            OutlinedTextField(
+                                value = draft.primaryModel,
+                                onValueChange = {
+                                    draft = draft.copy(primaryModel = it, selectedProviderId = null)
+                                    hideSaveError = true
+                                },
+                                label = { Text("订阅模型 ID（登录后可点击拉取）") },
+                                placeholder = { Text("例如 gpt-6.1-terra") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(11.dp)
+                            )
+                        } else {
+                            val allowsRealtimeVisionProto = draft.modeId == "realtime_plus_vision"
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    Triple("chat_completions", "Chat", true),
+                                    Triple("responses", "Responses", true),
+                                    Triple("realtime_stream", "WebSocket", allowsRealtimeVisionProto)
+                                ).forEach { (id, label, enabled) ->
+                                    OptionChip(
+                                        label = label,
+                                        selected = draft.primaryProtocol == id,
+                                        enabled = enabled,
+                                        onClick = { draft = draft.copy(primaryProtocol = id) }
+                                    )
+                                }
+                            }
+                            if (!allowsRealtimeVisionProto) {
+                                Text(
+                                    text = if (draft.primaryProtocol == "realtime_stream") {
+                                        "当前方案选择了 WebSocket 实时视觉协议，但未处于「实时语音 + 独立视觉」模式。请改选 Chat / Responses，或切至「实时语音 + 独立视觉」并配合独立 HTTP 定位模型。"
+                                    } else {
+                                        "WebSocket 仅在「实时语音 + 独立视觉」模式下可选，需配合独立 HTTP 定位模型。"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (draft.primaryProtocol == "realtime_stream") palette.statusAmber else palette.quiet
+                                )
+                            }
+                            OutlinedTextField(
+                                value = draft.primaryEndpoint,
+                                onValueChange = { nextUrl ->
+                                    if (endpointOriginForKey(draft.primaryEndpoint) != endpointOriginForKey(nextUrl)) {
+                                        primaryKeyDraft = ""
+                                        clearPrimaryKeyFlag = false
+                                    }
+                                    draft = draft.copy(primaryEndpoint = nextUrl, selectedProviderId = null)
+                                    hideSaveError = true
+                                },
+                                label = { Text("服务地址（HTTPS，本机调试仅限 127.0.0.1）") },
+                                placeholder = { Text("https://…/v1") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(11.dp)
+                            )
+                            OutlinedTextField(
+                                value = draft.primaryModel,
+                                onValueChange = {
+                                    draft = draft.copy(primaryModel = it, selectedProviderId = null)
+                                    hideSaveError = true
+                                },
+                                label = { Text("模型 ID") },
+                                placeholder = { Text("例如 deepseek-v4-flash / qwen3-vl-plus") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(11.dp)
+                            )
+                            MaskedApiKeyField(
+                                label = "API 密钥（仅写入，永不回显）",
+                                draftValue = primaryKeyDraft,
+                                onValueChange = {
+                                    primaryKeyDraft = it
+                                    clearPrimaryKeyFlag = false
+                                    hideSaveError = true
+                                },
+                                statusHint = when {
+                                    clearPrimaryKeyFlag -> "保存后将清除已保存主密钥"
+                                    state.hasSavedPrimaryKey -> "已在本机 Keystore 加密保存，留空保留"
+                                    draft.primaryEndpoint.contains("127.0.0.1") || draft.primaryEndpoint.contains("localhost") ->
+                                        "本机调试服务可留空"
+                                    else -> "密钥仅存本机私有存储，不进入日志、备份或剪贴板"
+                                },
+                                canClearSaved = state.hasSavedPrimaryKey && primaryKeyDraft.isEmpty() && !clearPrimaryKeyFlag,
+                                onClearSaved = { confirmClearKeySlot = "primary" }
+                            )
+                        }
 
                         if (draft.modeId == "realtime_plus_vision") {
                             HorizontalDivider(color = palette.rule, thickness = 0.7.dp)
@@ -821,15 +1143,19 @@ fun ModelConfigScreen(
                         coordinateMode = draft.coordinateMode,
                         calibrationState = state.calibrationState,
                         calibrationMessage = state.calibrationMessage,
+                        isSessionLocked = isSessionLocked,
                         onSelectMode = { mode ->
                             draft = draft.copy(coordinateMode = mode)
+                            hideSaveError = true
                         },
                         onSwitchAndReportOffset = { nextMode ->
-                            pendingCoordToggleTarget = nextMode
-                            draft = draft.copy(coordinateMode = nextMode)
-                            baseline = baseline.copy(coordinateMode = nextMode)
-                            onToggleCoordinateMode(nextMode)
-                            onReportCalibrationFeedback(true)
+                            if (!isSessionLocked) {
+                                pendingCoordToggleTarget = nextMode
+                                draft = draft.copy(coordinateMode = nextMode)
+                                baseline = baseline.copy(coordinateMode = nextMode)
+                                onToggleCoordinateMode(nextMode)
+                                onReportCalibrationFeedback(true)
+                            }
                         },
                         onRunCalibration = onRunCalibrationTest,
                         onFeedback = onReportCalibrationFeedback
@@ -848,6 +1174,7 @@ fun ModelConfigScreen(
                         ) {
                             listOf(
                                 "off" to "关闭（快）",
+                                "providerDefault" to "服务默认",
                                 "low" to "低思考",
                                 "medium" to "中思考",
                                 "high" to "高思考"
@@ -855,7 +1182,10 @@ fun ModelConfigScreen(
                                 OptionChip(
                                     label = label,
                                     selected = draft.thinkingMode == id,
-                                    onClick = { draft = draft.copy(thinkingMode = id) }
+                                    onClick = {
+                                        draft = draft.copy(thinkingMode = id)
+                                        hideSaveError = true
+                                    }
                                 )
                             }
                         }
@@ -910,7 +1240,11 @@ fun ModelConfigScreen(
                                 SoftButton(
                                     text = "清空",
                                     danger = true,
-                                    onClick = onClearMemories
+                                    enabled = !isSessionLocked,
+                                    onClick = {
+                                        hideSaveError = true
+                                        onClearMemories()
+                                    }
                                 )
                             }
                         }
@@ -933,7 +1267,11 @@ fun ModelConfigScreen(
                         ) {
                             OutlinedTextField(
                                 value = newMemoryText,
-                                onValueChange = { newMemoryText = it },
+                                onValueChange = {
+                                    newMemoryText = it
+                                    hideSaveError = true
+                                },
+                                enabled = !isSessionLocked,
                                 placeholder = { Text("例如：打开视频时默认调小音量") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
@@ -942,8 +1280,9 @@ fun ModelConfigScreen(
                             SoftButton(
                                 text = "添加",
                                 emphasis = true,
-                                enabled = newMemoryText.trim().length >= 3,
+                                enabled = !isSessionLocked && newMemoryText.trim().length >= 3,
                                 onClick = {
+                                    hideSaveError = false
                                     onAddMemory(newMemoryText.trim())
                                     newMemoryText = ""
                                 }
@@ -975,7 +1314,10 @@ fun ModelConfigScreen(
                                         modifier = Modifier
                                             .size(32.dp)
                                             .clip(CircleShape)
-                                            .clickable(role = Role.Button) { onDeleteMemory(item.id) }
+                                            .clickable(enabled = !isSessionLocked, role = Role.Button) {
+                                                hideSaveError = true
+                                                onDeleteMemory(item.id)
+                                            }
                                             .semantics { contentDescription = "删除该条记忆" },
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -1006,17 +1348,18 @@ fun ModelConfigScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            val visibleSaveError = if (hideSaveError) null else state.saveError
             Text(
                 text = when {
                     isSessionLocked -> "停止聆听或任务后可保存"
-                    state.saveError != null -> state.saveError
+                    visibleSaveError != null -> visibleSaveError
                     state.saveSuccess != null -> state.saveSuccess
                     hasChanges -> "有未保存的修改"
                     else -> "密钥仅存本机加密区"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = when {
-                    isSessionLocked || state.saveError != null -> palette.statusAmber
+                    isSessionLocked || visibleSaveError != null -> palette.statusAmber
                     state.saveSuccess != null -> palette.link
                     else -> palette.quiet
                 },
@@ -1033,6 +1376,9 @@ fun ModelConfigScreen(
                     speechKeyDraft = ""
                     clearPrimaryKeyFlag = false
                     clearSpeechKeyFlag = false
+                    savedApiKeyDraftSnapshot = null
+                    savedSubDraftSnapshot = null
+                    hideSaveError = true
                 }
             )
             PrimaryButton(
@@ -1063,10 +1409,13 @@ fun ModelConfigScreen(
                         clearSpeechApiKey = clearSpeechKeyFlag,
                         longTermMemoryEnabled = draft.longTermMemoryEnabled,
                         speakWhileExecuting = draft.speakWhileExecuting,
-                        pace = draft.pace
+                        pace = draft.pace,
+                        authMode = draft.authMode,
+                        selectedProviderId = draft.selectedProviderId
                     )
                     // Do not prematurely wipe key drafts or clear flags here: LaunchedEffect clears
                     // them only after state.saveSuccess / persisted fields update, so saveError keeps user input.
+                    hideSaveError = false
                     onSaveProfile(submitted)
                 }
             )
@@ -1087,6 +1436,11 @@ fun ModelConfigScreen(
                     confirmDiscardAction = null
                     primaryKeyDraft = ""
                     speechKeyDraft = ""
+                    clearPrimaryKeyFlag = false
+                    clearSpeechKeyFlag = false
+                    savedApiKeyDraftSnapshot = null
+                    savedSubDraftSnapshot = null
+                    hideSaveError = true
                     action()
                 }) { Text("放弃修改") }
             }
@@ -1187,7 +1541,8 @@ private fun CoordinateCalibrationCard(
     onSelectMode: (String) -> Unit,
     onSwitchAndReportOffset: (nextMode: String) -> Unit,
     onRunCalibration: () -> Unit,
-    onFeedback: (offsetSuspected: Boolean) -> Unit
+    onFeedback: (offsetSuspected: Boolean) -> Unit,
+    isSessionLocked: Boolean = false
 ) {
     val palette = AirCueThemeDefaults.palette
     val isPixels = coordinateMode == "IMAGE_PIXELS"
@@ -1205,12 +1560,14 @@ private fun CoordinateCalibrationCard(
             OptionChip(
                 label = "0..1000 归一化",
                 selected = !isPixels,
+                enabled = !isSessionLocked,
                 onClick = { onSelectMode("NORMALIZED_1000") },
                 modifier = Modifier.weight(1f)
             )
             OptionChip(
                 label = "原图像素 W×H",
                 selected = isPixels,
+                enabled = !isSessionLocked,
                 onClick = { onSelectMode("IMAGE_PIXELS") },
                 modifier = Modifier.weight(1f)
             )
@@ -1320,7 +1677,7 @@ private fun CoordinateCalibrationCard(
                 text = "试标测试（只标不点）",
                 iconRes = R.drawable.ic_target,
                 emphasis = true,
-                enabled = calibrationState != CalibrationTestState.RUNNING,
+                enabled = !isSessionLocked && calibrationState != CalibrationTestState.RUNNING,
                 onClick = onRunCalibration
             )
         }
@@ -1343,12 +1700,14 @@ private fun CoordinateCalibrationCard(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SoftButton(
                 text = "标注准确",
+                enabled = !isSessionLocked,
                 onClick = { onFeedback(false) },
                 modifier = Modifier.weight(1f)
             )
             SoftButton(
                 text = "偏移了，换坐标系",
                 emphasis = true,
+                enabled = !isSessionLocked,
                 onClick = {
                     val nextMode = if (isPixels) "NORMALIZED_1000" else "IMAGE_PIXELS"
                     onSwitchAndReportOffset(nextMode)

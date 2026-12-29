@@ -23,7 +23,9 @@ class ReplyAccumulator(
     private val coordinateMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
     private val imageWidth: Int? = null,
     private val imageHeight: Int? = null,
-    private val maxTotalBytes: Int = MAX_TOTAL_BYTES
+    private val maxTotalBytes: Int = MAX_TOTAL_BYTES,
+    private val allowPcNamespace: Boolean = false,
+    private val allowRespondJson: Boolean = false
 ) {
     private class ToolSlot(
         val index: Int,
@@ -57,8 +59,36 @@ class ReplyAccumulator(
     val hasVisibleActionOrText: Boolean
         get() = toolSlots.any { it.arguments.toString().isNotBlank() } || textBuf.toString().isNotBlank()
 
+    private fun normalizedToolName(raw: String): String =
+        if (allowPcNamespace && raw.startsWith("pc.")) raw.removePrefix("pc.") else raw
+
+    private fun isAllowedToolName(raw: String): Boolean {
+        val norm = normalizedToolName(raw)
+        return norm == ModelPromptBuilder.TOOL_NAME ||
+            (allowRespondJson && norm == ChatGptSubscriptionManager.RESPOND_JSON_TOOL_NAME)
+    }
+
+    private fun isAllowedToolNamePrefix(candidate: String): Boolean {
+        if (ModelPromptBuilder.TOOL_NAME.startsWith(candidate)) return true
+        if (allowPcNamespace && "pc.${ModelPromptBuilder.TOOL_NAME}".startsWith(candidate)) return true
+        if (allowRespondJson) {
+            if (ChatGptSubscriptionManager.RESPOND_JSON_TOOL_NAME.startsWith(candidate)) return true
+            if (allowPcNamespace && "pc.${ChatGptSubscriptionManager.RESPOND_JSON_TOOL_NAME}".startsWith(candidate)) return true
+        }
+        return false
+    }
+
     val rawAssistantReply: String
         get() {
+            if (allowRespondJson) {
+                val respondSlot = toolSlots.firstOrNull {
+                    normalizedToolName(it.name.toString()) == ChatGptSubscriptionManager.RESPOND_JSON_TOOL_NAME
+                }
+                if (respondSlot != null) {
+                    ChatGptSubscriptionManager.unwrapRespondJsonArguments(respondSlot.arguments.toString())
+                        ?.let { return it }
+                }
+            }
             val nonEmptyArgs = toolSlots.map { it.arguments.toString().trim() }.filter { it.isNotEmpty() }
             if (nonEmptyArgs.isEmpty()) {
                 return SpokenDeltaFilter.stripThinkingBlocks(textBuf.toString())
@@ -72,7 +102,7 @@ class ReplyAccumulator(
             index = it.index,
             itemId = it.itemId,
             callId = it.callId,
-            name = it.name.toString(),
+            name = normalizedToolName(it.name.toString()),
             argumentsJson = it.arguments.toString()
         )
     }
@@ -180,8 +210,22 @@ class ReplyAccumulator(
      */
     fun peekEarlyClick(): Pair<Int, Int>? {
         if (ended || emittedEarlyClick) return null
+        if (toolSlots.isNotEmpty()) {
+            val slotName = toolSlots[0].name.toString().trim()
+            if (slotName.isNotEmpty() &&
+                slotName != ModelPromptBuilder.TOOL_NAME &&
+                slotName != "pc.${ModelPromptBuilder.TOOL_NAME}"
+            ) {
+                return null
+            }
+        }
         val buf = if (toolSlots.isNotEmpty()) toolSlots[0].arguments.toString() else textBuf.toString()
-        if (buf.length < 24 || !KIND_CLICK_REGEX.containsMatchIn(buf)) return null
+        if (buf.length < 24 ||
+            !KIND_CLICK_REGEX.containsMatchIn(buf) ||
+            NON_CLICK_GEOMETRY_REGEX.containsMatchIn(buf)
+        ) {
+            return null
+        }
         val rawX = delimitedInt("x", buf) ?: return null
         val rawY = delimitedInt("y", buf) ?: return null
         val (nx, ny) = if (coordinateMode == CoordinateMode.IMAGE_PIXELS) {
@@ -321,21 +365,23 @@ class ReplyAccumulator(
                 val trimmedWhole = rawName?.trim()
                 val n = if (currentName.isEmpty()) trimmedWhole else rawName
                 if (!n.isNullOrEmpty()) {
-                    if (trimmedWhole == ModelPromptBuilder.TOOL_NAME && currentName == ModelPromptBuilder.TOOL_NAME) {
+                    if (isAllowedToolName(trimmedWhole.orEmpty()) && isAllowedToolName(currentName) &&
+                        normalizedToolName(trimmedWhole.orEmpty()) == normalizedToolName(currentName)
+                    ) {
                         // Exact repeated full tool name is safe across deltas.
                     } else {
                         val candidate = currentName + n
                         val validName = if (isFullMessage) {
-                            candidate == ModelPromptBuilder.TOOL_NAME
+                            isAllowedToolName(candidate)
                         } else {
-                            ModelPromptBuilder.TOOL_NAME.startsWith(candidate)
+                            isAllowedToolNamePrefix(candidate)
                         }
                         if (!validName) {
                             throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(candidate)}）。")
                         }
                         slot.name.append(n)
                     }
-                } else if (isFullMessage && currentName != ModelPromptBuilder.TOOL_NAME) {
+                } else if (isFullMessage && !isAllowedToolName(currentName)) {
                     throw ModelFormatException("模型未提供有效动作工具名。")
                 }
                 fn["arguments"]?.asStringOrNull()?.let { slot.arguments.append(it) }
@@ -427,6 +473,16 @@ class ReplyAccumulator(
                 val resp = root["response"]?.asObjOrNull()
                 if (resp != null) {
                     parseUsageIfPresent(resp["usage"]?.asObjOrNull())
+                }
+                val errObj = resp?.get("error")?.asObjOrNull() ?: root["error"]?.asObjOrNull()
+                if (errObj != null) {
+                    val detail = formatResponsesError(errObj, fallbackMessage = root["message"]?.asStringOrNull())
+                    throw ModelTransportException(
+                        if (detail.isNotEmpty()) "模型响应未完成：$detail" else "模型响应未完成或失败，已阻止执行。",
+                        retryable = false
+                    )
+                }
+                if (resp != null) {
                     resp["output"]?.asArrOrNull()?.items?.forEach {
                         val item = it.asObjOrNull()
                         if (item?.get("type")?.asStringOrNull() == "reasoning") extractReasoningFromItem(item)
@@ -445,10 +501,9 @@ class ReplyAccumulator(
                 throw ModelFormatException("模型响应未完成或失败，已阻止执行。")
             }
             "response.failed", "error" -> {
-                val msg = root["response"]?.asObjOrNull()?.get("error")?.asObjOrNull()?.get("message")?.asStringOrNull()
-                    ?: root["error"]?.asObjOrNull()?.get("message")?.asStringOrNull()
-                    ?: root["message"]?.asStringOrNull()
-                val detail = msg?.let { EndpointValidator.redactErrorSnippet(it, 120) }.orEmpty()
+                val errObj = root["response"]?.asObjOrNull()?.get("error")?.asObjOrNull()
+                    ?: root["error"]?.asObjOrNull()
+                val detail = formatResponsesError(errObj, fallbackMessage = root["message"]?.asStringOrNull())
                 throw ModelTransportException(
                     if (detail.isNotEmpty()) "模型响应失败：$detail" else "模型响应失败，已阻止执行。",
                     retryable = false
@@ -541,7 +596,7 @@ class ReplyAccumulator(
     private fun assertFinalToolNamesValid() {
         for (slot in toolSlots) {
             val name = slot.name.toString()
-            if (name != ModelPromptBuilder.TOOL_NAME) {
+            if (!isAllowedToolName(name)) {
                 throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(name)}）。")
             }
         }
@@ -582,13 +637,15 @@ class ReplyAccumulator(
                 slot.callId = cleanCallId
             }
             if (cleanFnName != null) {
-                if (cleanFnName != ModelPromptBuilder.TOOL_NAME || (slot.name.isNotEmpty() && slot.name.toString() != cleanFnName)) {
+                if (!isAllowedToolName(cleanFnName) ||
+                    (slot.name.isNotEmpty() && normalizedToolName(slot.name.toString()) != normalizedToolName(cleanFnName))
+                ) {
                     throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(cleanFnName)}）。")
                 }
                 if (slot.name.isEmpty()) slot.name.append(cleanFnName)
             }
         } else {
-            if (cleanFnName != null && cleanFnName != ModelPromptBuilder.TOOL_NAME) {
+            if (cleanFnName != null && !isAllowedToolName(cleanFnName)) {
                 throw ModelFormatException("模型返回了未声明的工具名（${sanitizeToolNameForError(cleanFnName)}）。")
             }
             val itemMatch = cleanItemId?.let { id -> toolSlots.indexOfFirst { it.itemId == id }.takeIf { it >= 0 } }
@@ -782,7 +839,26 @@ class ReplyAccumulator(
         const val MAX_TOTAL_BYTES = 384_000
         const val MAX_MICRO_BATCH_STEPS = 4
         private val KIND_CLICK_REGEX = Regex("\"kind\"\\s*:\\s*\"click\"")
+        private val NON_CLICK_GEOMETRY_REGEX = Regex("\"(?:from|to|points)\"\\s*:")
         private val VALID_SITE_STATUSES = setOf("matched", "different", "uncertain")
+
+        private fun formatResponsesError(errObj: JsonValue.Obj?, fallbackMessage: String?): String {
+            val code = errObj?.get("code")?.asStringOrNull()
+                ?: errObj?.get("type")?.asStringOrNull()
+            val param = errObj?.get("param")?.asStringOrNull()
+            val msg = errObj?.get("message")?.asStringOrNull() ?: fallbackMessage
+            val parts = mutableListOf<String>()
+            if (!code.isNullOrBlank()) {
+                parts.add("code=${EndpointValidator.redactErrorSnippet(code, 48)}")
+            }
+            if (!param.isNullOrBlank()) {
+                parts.add("param=${EndpointValidator.redactErrorSnippet(param, 48)}")
+            }
+            if (!msg.isNullOrBlank()) {
+                parts.add(EndpointValidator.redactErrorSnippet(msg, 120))
+            }
+            return parts.joinToString(" ")
+        }
 
         private fun sanitizeToolNameForError(raw: String?): String {
             val input = raw.orEmpty().trim()

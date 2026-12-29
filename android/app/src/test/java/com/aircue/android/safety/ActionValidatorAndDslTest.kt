@@ -85,6 +85,39 @@ class ActionValidatorAndDslTest {
     }
 
     @Test
+    fun parsesStrictSchemaNullAndEmptyPlaceholdersFromSiwcResponses() {
+        // Exact shape captured from Redmi K60 Ultra running gpt-6.1-terra via OpenAI SIWC Responses API.
+        val dummyFields = """
+            "action":"BACK","close_target":"window","completion":"verified","count":1,
+            "decision_required":true,"duration_ms":0,"dx":0,"dy":0,"evidence":"",
+            "from":{"x":0,"y":0},"hold_end_ms":0,"id":1,"intent":"打开设置",
+            "keys":[],"ms":0,"points":[{"x":0,"y":0},{"x":0,"y":0}],
+            "question":"","remaining":"","smooth":true,"summary":"","target":"","text":"","to":{"x":0,"y":0}
+        """.trimIndent()
+        val actJson = """{"kind":"activate","app":"设置","x":0,"y":0,$dummyFields}"""
+        val actRes = ActionValidator.validateJson(actJson)
+        assertTrue(actRes is ValidationResult.Valid)
+        assertEquals(Action.Activate("设置"), (actRes as ValidationResult.Valid).action)
+
+        val clickJson = """{"kind":"click","app":"","x":512,"y":380,$dummyFields}"""
+        val clickRes = ActionValidator.validateJson(clickJson)
+        assertTrue(clickRes is ValidationResult.Valid)
+        assertEquals(Action.Click(x = 512, y = 380), (clickRes as ValidationResult.Valid).action)
+
+        val doneJson = """{"kind":"done","app":"","completion":"verified","evidence":"已打开","summary":"已完成","text":"","x":0,"y":0,"action":"BACK","close_target":"window","count":1,"decision_required":false,"duration_ms":0,"dx":0,"dy":0,"from":{"x":0,"y":0},"hold_end_ms":0,"id":1,"intent":"完成","keys":[],"ms":0,"points":[{"x":0,"y":0},{"x":0,"y":0}],"question":"","remaining":"","smooth":true,"target":"","to":{"x":0,"y":0}}"""
+        val doneRes = ActionValidator.validateJson(doneJson)
+        assertTrue(doneRes is ValidationResult.Valid)
+        assertEquals(Action.Done(summary = "已完成", completion = "verified", evidence = "已打开"), (doneRes as ValidationResult.Valid).action)
+
+        // Security invariants remain strict: untrusted keys and cross-kind shell payloads are ALWAYS rejected.
+        assertTrue(ActionValidator.validateJson("""{"kind":"click","x":10,"y":10,"confirmed":null}""") is ValidationResult.Invalid)
+        assertTrue(ActionValidator.validateJson("""{"kind":"click","x":10,"y":10,"command":"ls"}""") is ValidationResult.Invalid)
+        val askRes = ActionValidator.validateJson("""{"kind":"ask","question":"确认?","decision_required":true}""")
+        assertTrue(askRes is ValidationResult.Valid)
+        assertEquals(true, ((askRes as ValidationResult.Valid).action as Action.Ask).decisionRequired)
+    }
+
+    @Test
     fun repairsOnlyUnambiguousCompatibleCallsAndParsesShellForHardBlock() {
         val repaired = listOf(
             """{"kind":"click","x":50.0,"y":"50","count":null,"reason":"定位"}""",
@@ -299,6 +332,9 @@ class ActionValidatorAndDslTest {
             """{"kind":"click","bbox":[0,0,100001,100]}""",
             """{"kind":"text","text":"a\nsk-1234567890abcdef"}""",
             """{"kind":"text","text":"sk-\n1234567890abcdef"}""",
+            """{"kind":"text","text":"sk-\u000B1234567890abcdef"}""",
+            """{"kind":"done","summary":"sk-\n1234567890abcdef"}""",
+            """{"kind":"ask","question":"sk-\u000C1234567890abcdef"}""",
             """{"kind":"text","text":"hello\u0000world"}""",
             """{"kind":"text","text":"hello\u202Eworld"}""",
             """{"kind":"click","x":287,"\u0078":1,"y":637}""",
@@ -308,6 +344,20 @@ class ActionValidatorAndDslTest {
         for (raw in rejected) {
             assertTrue("Expected invalid: $raw", ActionValidator.validateModelJson(raw, normFn) is ValidationResult.Invalid)
         }
+        // Split secrets MUST also be rejected when allowMultilineText == true.
+        assertTrue(
+            ActionValidator.validateModelJson(
+                """{"kind":"text","text":"sk-\n1234567890abcdef"}""",
+                normalizer = normFn,
+                allowMultilineText = true,
+            ) is ValidationResult.Invalid
+        )
+        // Empty `kind` must fall through to `action` cleanly when preserving scroll semantics.
+        val emptyKindScroll = ActionValidator.validateModelJson(
+            """{"kind":"","action":"scroll","from":{"x":287,"y":800},"to":{"x":287,"y":400}}""",
+            normFn,
+        ) as ValidationResult.Valid
+        assertTrue(emptyKindScroll.action is Action.Scroll)
     }
 
     @Test

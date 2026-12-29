@@ -129,7 +129,8 @@ object ActionValidator {
         val normalizedRaw = normalizer(rawAction) ?: return ValidationResult.Invalid(ERR_PARAMS)
         // Preserve explicit `scroll` semantics after pixel->unit normalization so Settings safety
         // guards and FastBurstCycleDetector treat `scroll(from,to)` identically to `scroll(x,y,dx,dy)`.
-        val rawKind = (obj["kind"] ?: obj["action"] ?: obj["type"])?.asStringOrNull()?.trim()?.lowercase(Locale.ROOT)
+        val rawKind = (nonEmpty(obj["kind"]) ?: nonEmpty(obj["action"]) ?: nonEmpty(obj["type"]))
+            ?.asStringOrNull()?.trim()?.lowercase(Locale.ROOT)
         val normalized = if (rawKind == "scroll" && normalizedRaw is Action.Drag) {
             val dx = (normalizedRaw.to.x - normalizedRaw.from.x).coerceIn(-1000, 1000)
             val dy = (normalizedRaw.to.y - normalizedRaw.from.y).coerceIn(-1000, 1000)
@@ -138,11 +139,20 @@ object ActionValidator {
         } else {
             normalizedRaw
         }
-        // Check secrets BEFORE and AFTER single-line line-break normalization so split or glued tokens cannot bypass.
+        // Check secrets across line breaks BEFORE single-line stripping or Done/Ask folding
+        // so split tokens cannot bypass even when allowMultilineText == true.
+        val hasSplitSecret = when (normalized) {
+            is Action.Text -> TextSecurity.containsSecretAcrossLineBreaks(normalized.text)
+            is Action.Done -> TextSecurity.containsSecretAcrossLineBreaks(normalized.summary) ||
+                (normalized.evidence != null && TextSecurity.containsSecretAcrossLineBreaks(normalized.evidence)) ||
+                (normalized.remaining != null && TextSecurity.containsSecretAcrossLineBreaks(normalized.remaining))
+            is Action.Ask -> TextSecurity.containsSecretAcrossLineBreaks(normalized.question)
+            else -> false
+        }
+        if (hasSplitSecret) {
+            return ValidationResult.Invalid(ERR_PARAMS)
+        }
         val prepared = if (!allowMultilineText && normalized is Action.Text) {
-            if (TextSecurity.containsSecretAcrossLineBreaks(normalized.text)) {
-                return ValidationResult.Invalid(ERR_PARAMS)
-            }
             normalized.copy(text = TextSecurity.stripLineBreaksForSingleLine(normalized.text))
         } else {
             normalized
@@ -273,7 +283,7 @@ object ActionValidator {
                 } else {
                     TextSecurity.clean(rawAction.text, 4096)
                 }
-                if (!textOk || TextSecurity.containsSecret(rawAction.text)) {
+                if (!textOk || TextSecurity.containsSecretAcrossLineBreaks(rawAction.text)) {
                     return ValidationResult.Invalid(ERR_PARAMS)
                 }
                 rawAction
@@ -311,6 +321,12 @@ object ActionValidator {
                 rawAction
             }
             is Action.Done -> {
+                if (TextSecurity.containsSecretAcrossLineBreaks(rawAction.summary) ||
+                    (rawAction.evidence != null && TextSecurity.containsSecretAcrossLineBreaks(rawAction.evidence)) ||
+                    (rawAction.remaining != null && TextSecurity.containsSecretAcrossLineBreaks(rawAction.remaining))
+                ) {
+                    return ValidationResult.Invalid(ERR_PARAMS)
+                }
                 val summary = TextSecurity.foldLineBreaksToSpace(rawAction.summary)
                 val ev = rawAction.evidence?.let { folded -> if (folded.isBlank()) "" else TextSecurity.foldLineBreaksToSpace(folded) }
                 val rem = rawAction.remaining?.let { folded -> if (folded.isBlank()) "" else TextSecurity.foldLineBreaksToSpace(folded) }
@@ -328,6 +344,9 @@ object ActionValidator {
                 rawAction.copy(summary = summary, evidence = ev, remaining = rem)
             }
             is Action.Ask -> {
+                if (TextSecurity.containsSecretAcrossLineBreaks(rawAction.question)) {
+                    return ValidationResult.Invalid(ERR_PARAMS)
+                }
                 val question = TextSecurity.foldLineBreaksToSpace(rawAction.question)
                 if (!TextSecurity.clean(question, 500) ||
                     TextSecurity.containsSecret(question)
@@ -664,6 +683,7 @@ object ActionValidator {
         for (k in keys) {
             val v = obj[k] ?: continue
             if (v is JsonValue.Null) continue
+            if (v is JsonValue.Str && v.value.isBlank()) continue
             if (found != null) return null // conflicting aliases!
             found = k to v
         }
@@ -672,14 +692,34 @@ object ActionValidator {
 
     private fun nonNull(v: JsonValue?): JsonValue? = if (v == null || v is JsonValue.Null) null else v
 
+    private fun isEmptyDefault(v: JsonValue?): Boolean = when (v) {
+        null, JsonValue.Null -> true
+        is JsonValue.Str -> v.value.isBlank()
+        is JsonValue.Arr -> v.items.isEmpty()
+        is JsonValue.Obj -> v.fields.isEmpty()
+        else -> false
+    }
+
+    private fun nonEmpty(v: JsonValue?): JsonValue? = if (isEmptyDefault(v)) null else v
+
     private fun parseCompatible(obj: JsonValue.Obj): Action? {
         // Strictly reject ANY unknown/untrusted field (e.g. confirmed, userConfirmed, risk, strict).
         if (!ALLOWED_COMPAT_KEYS.containsAll(obj.fields.keys)) return null
 
-        val kindPair = firstPresentNonNull(obj, "kind", "action", "type") ?: return null
+        // When `kind` is explicitly provided (e.g. strict-schema Responses models emitting all props),
+        // `kind` is canonical and `action` is reserved for `global_action`'s enum payload rather than a conflicting alias.
+        val explicitKind = nonEmpty(obj["kind"])
+        val kindPair = if (explicitKind != null) {
+            "kind" to explicitKind
+        } else {
+            firstPresentNonNull(obj, "action", "type") ?: return null
+        }
         val kindKey = kindPair.first
         val rawKind = kindPair.second.asStringOrNull()?.trim()?.lowercase(Locale.ROOT) ?: return null
 
+        val rawXField = nonNull(obj["x"])
+        val rawYField = nonNull(obj["y"])
+        val hasDirectXY = rawXField != null && rawYField != null
         val idVal = when {
             nonNull(obj["id"]) != null && nonNull(obj["element_id"]) != null -> return null
             else -> nonNull(obj["id"]) ?: nonNull(obj["element_id"])
@@ -705,7 +745,7 @@ object ActionValidator {
                 kind = "clear_annotations"; impliedButton = null; impliedCount = null
             }
             "click" -> {
-                kind = if (idVal != null && nonNull(obj["x"]) == null && nonNull(obj["y"]) == null) "click_element" else "click"
+                kind = if (idVal != null && !hasDirectXY) "click_element" else "click"
                 impliedButton = null; impliedCount = null
             }
             "click_point", "tap", "left_click" -> { kind = "click"; impliedButton = null; impliedCount = null }
@@ -723,41 +763,58 @@ object ActionValidator {
             else -> { kind = rawKind; impliedButton = null; impliedCount = null }
         }
 
+        // Strict-schema Responses models (e.g. gpt-6.1-terra via SIWC namespace tools) fill every property
+        // in the flat operate schema with dummy values matching enum/minimum/minItems constraints.
+        // Mirror macOS `Connection.swift` by projecting only fields belonging to `kind` (while keeping
+        // `ALLOWED_COMPAT_KEYS` + shell isolation strictly enforced above).
+        val isClickKind = kind == "click" || kind == "click_element"
+        val isStrokeKind = kind == "stroke"
+        val isScrollKind = kind == "scroll"
+        val isMoveKind = kind == "move"
+        val isDragKind = kind == "drag"
+        val isAnnotateKind = kind == "annotate"
+        val isLongPressKind = kind == "long_press"
+        val isKeyKind = kind == "key"
+        val isShellKind = kind == "shell"
+        val isDoneKind = kind == "done"
+        val isAskKind = kind == "ask"
+        val isSearchKind = kind == "search"
+        val isCloseKind = kind == "close"
+        val isActivateKind = kind == "activate"
+        val isGlobalActionKind = kind == "global_action"
+        val isMouseBtnKind = kind in setOf("click", "mouse_down", "mouse_up", "confirm", "stroke")
+        val coordTakesXY = kind in setOf(
+            "click", "long_press", "move", "mouse_down", "mouse_up", "confirm", "inspect", "scroll", "annotate",
+        )
+
         val out = LinkedHashMap<String, JsonValue>()
         out["kind"] = JsonValue.Str(kind)
 
-        // Handle completion/evidence/remaining scoped to `done`.
-        var completion = nonNull(obj["completion"])?.let { it.asStringOrNull() ?: return null }
-        if (rawKind == "progress" || rawKind == "replan") {
-            if (completion != null && completion != rawKind) return null
-            completion = rawKind
-        } else if (rawKind in setOf("noop", "no_op", "ignore", "ambient_ignored")) {
-            if (completion != null && completion != "ambient_ignored") return null
-            completion = "ambient_ignored"
-        }
-        val evidence = nonNull(obj["evidence"])?.let { it.asStringOrNull() ?: return null }
-        val remaining = nonNull(obj["remaining"])?.let { it.asStringOrNull() ?: return null }
-        if (kind == "done") {
+        if (isDoneKind) {
+            var completion = nonNull(obj["completion"])?.let { it.asStringOrNull() ?: return null }
+            if (rawKind == "progress" || rawKind == "replan") {
+                if (completion != null && completion != rawKind) return null
+                completion = rawKind
+            } else if (rawKind in setOf("noop", "no_op", "ignore", "ambient_ignored")) {
+                if (completion != null && completion != "ambient_ignored") return null
+                completion = "ambient_ignored"
+            }
+            val evidence = nonNull(obj["evidence"])?.let { it.asStringOrNull() ?: return null }
+            val remaining = nonNull(obj["remaining"])?.let { it.asStringOrNull() ?: return null }
             if (!completion.isNullOrBlank()) out["completion"] = JsonValue.Str(completion)
             if (!evidence.isNullOrBlank()) out["evidence"] = JsonValue.Str(evidence)
             if (!remaining.isNullOrBlank()) out["remaining"] = JsonValue.Str(remaining)
         }
 
-        val decisionReq = nonNull(obj["decision_required"])
-        if (decisionReq != null) {
-            if (kind != "ask") return null
-            val b = decisionReq.asBoolOrNull() ?: return null
-            out["decision_required"] = JsonValue.Bool(b)
+        if (isAskKind) {
+            nonNull(obj["decision_required"])?.let { v ->
+                out["decision_required"] = JsonValue.Bool(v.asBoolOrNull() ?: return null)
+            }
         }
 
         if (impliedButton != null) out["button"] = JsonValue.Str(impliedButton)
         if (impliedCount != null) out["count"] = JsonValue.NumInt(impliedCount.toLong())
 
-        // Unpack dual coordinates occasionally packed into string "x" (e.g. doubao-seed: {"x":"842 935"})
-        // or Qwen-style array "x": [px, py] / [x1, y1, x2, y2] strictly for point-based kinds when "y" is omitted,
-        // then run normal bounds/safety checks.
-        val rawXField = nonNull(obj["x"])
-        val rawYField = nonNull(obj["y"])
         var packedXVal: JsonValue? = null
         var packedYVal: JsonValue? = null
         val isPointKind = kind in setOf("click", "long_press", "move", "mouse_down", "mouse_up", "confirm", "inspect", "scroll")
@@ -785,92 +842,103 @@ object ActionValidator {
             }
         }
 
-        val intPairs = listOf(
-            "x" to (packedXVal ?: rawXField),
-            "y" to (packedYVal ?: rawYField),
-            "w" to nonNull(obj["w"]),
-            "h" to nonNull(obj["h"]),
-            "id" to idVal,
-            "count" to nonNull(obj["count"]),
-            "ms" to nonNull(obj["ms"]),
-            "duration_ms" to nonNull(obj["duration_ms"]),
-            "dx" to nonNull(obj["dx"]),
-            "dy" to nonNull(obj["dy"]),
-        )
-        for ((key, v) in intPairs) {
-            if (v == null) continue
-            val n = parseCompatInt(v) ?: return null
-            if (key == "count" && n == 1 && impliedCount == null) continue
-            if (n == 0 && (
-                    ((key == "dx" || key == "dy") && kind != "scroll" && kind != "move") ||
-                        ((key == "w" || key == "h") && kind != "annotate") ||
-                        (key == "ms" && kind != "wait") ||
-                        (key == "duration_ms" && kind != "drag" && kind != "stroke" && kind != "long_press")
-                    )
-            ) continue
-            out[key] = JsonValue.NumInt(n.toLong())
+        if (coordTakesXY) {
+            (packedXVal ?: rawXField)?.takeIf { !isEmptyDefault(it) }?.let {
+                out["x"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong())
+            }
+            (packedYVal ?: rawYField)?.takeIf { !isEmptyDefault(it) }?.let {
+                out["y"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong())
+            }
+        }
+        if (isAnnotateKind) {
+            nonEmpty(obj["w"])?.let { out["w"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong()) }
+            nonEmpty(obj["h"])?.let { out["h"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong()) }
+        }
+        if (kind == "click_element") {
+            idVal?.takeIf { !isEmptyDefault(it) }?.let {
+                out["id"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong())
+            }
+        }
+        if (kind == "click" && impliedCount == null) {
+            nonEmpty(obj["count"])?.let {
+                val n = parseCompatInt(it) ?: return null
+                if (n != 1) out["count"] = JsonValue.NumInt(n.toLong())
+            }
+        }
+        if (kind == "wait" || kind == "confirm") {
+            nonEmpty(obj["ms"])?.let { out["ms"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong()) }
+        }
+        if (isDragKind || isStrokeKind || isLongPressKind) {
+            nonEmpty(obj["duration_ms"])?.let { out["duration_ms"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong()) }
+        }
+        if (isScrollKind || isMoveKind) {
+            nonEmpty(obj["dx"])?.let { out["dx"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong()) }
+            nonEmpty(obj["dy"])?.let { out["dy"] = JsonValue.NumInt((parseCompatInt(it) ?: return null).toLong()) }
         }
 
-        nonNull(obj["relative"])?.let { relV ->
-            val b = parseCompatBool(relV) ?: return null
-            out["relative"] = JsonValue.Bool(b)
-            if (b && kind == "move") {
-                out.putIfAbsent("x", JsonValue.NumInt(0))
-                out.putIfAbsent("y", JsonValue.NumInt(0))
+        if (isMoveKind) {
+            nonNull(obj["relative"])?.let { relV ->
+                val b = parseCompatBool(relV) ?: return null
+                out["relative"] = JsonValue.Bool(b)
+                if (b) {
+                    out.putIfAbsent("x", JsonValue.NumInt(0))
+                    out.putIfAbsent("y", JsonValue.NumInt(0))
+                }
             }
-        }
-        nonNull(obj["speed"])?.let { spdV ->
-            val d = when (spdV) {
-                is JsonValue.NumInt -> spdV.value.toDouble()
-                is JsonValue.NumDouble -> spdV.value
-                is JsonValue.Str -> spdV.value.trim().toDoubleOrNull() ?: return null
-                else -> return null
+            nonNull(obj["speed"])?.let { spdV ->
+                val d = when (spdV) {
+                    is JsonValue.NumInt -> spdV.value.toDouble()
+                    is JsonValue.NumDouble -> spdV.value
+                    is JsonValue.Str -> spdV.value.trim().toDoubleOrNull() ?: return null
+                    else -> return null
+                }
+                if (!d.isFinite()) return null
+                out["speed"] = JsonValue.NumDouble(d)
             }
-            if (!d.isFinite()) return null
-            out["speed"] = JsonValue.NumDouble(d)
         }
 
-        val keysVal = when {
-            nonNull(obj["keys"]) != null && nonNull(obj["key"]) != null -> return null
-            else -> nonNull(obj["keys"]) ?: nonNull(obj["key"])
-        }
-        if (keysVal != null) {
-            val arr = when (keysVal) {
-                is JsonValue.Str -> JsonValue.Arr(keysVal.value.split('+').map { JsonValue.Str(it) })
-                is JsonValue.Arr -> keysVal
-                else -> return null
+        if (isKeyKind) {
+            val keysVal = when {
+                nonEmpty(obj["keys"]) != null && nonEmpty(obj["key"]) != null -> return null
+                else -> nonEmpty(obj["keys"]) ?: nonEmpty(obj["key"])
             }
-            out["keys"] = arr
+            if (keysVal != null) {
+                val arr = when (keysVal) {
+                    is JsonValue.Str -> JsonValue.Arr(keysVal.value.split('+').map { JsonValue.Str(it) })
+                    is JsonValue.Arr -> keysVal
+                    else -> return null
+                }
+                out["keys"] = arr
+            }
         }
 
         // Handle point aliases (`from`, `to`, `point`, `coordinate`, `coordinates`, `position`, `location`, `bbox`).
         val pointAlias = listOfNotNull(
-            nonNull(obj["point"]),
-            nonNull(obj["coordinate"]),
-            nonNull(obj["coordinates"]),
-            nonNull(obj["position"]),
-            nonNull(obj["location"]),
-            nonNull(obj["bbox"]),
+            nonEmpty(obj["point"]),
+            nonEmpty(obj["coordinate"]),
+            nonEmpty(obj["coordinates"]),
+            nonEmpty(obj["position"]),
+            nonEmpty(obj["location"]),
+            nonEmpty(obj["bbox"]),
         )
-        if (pointAlias.size > 1) return null
-        val singlePoint = pointAlias.firstOrNull()
-        val fromVal = nonNull(obj["from"])
-        val toVal = nonNull(obj["to"])
+        val singlePoint = if (pointAlias.size == 1) pointAlias.first() else if (pointAlias.size > 1 && coordTakesXY) return null else null
+        val fromVal = nonEmpty(obj["from"])
+        val toVal = nonEmpty(obj["to"])
+        val hasNonZeroDelta = (out["dx"]?.asExactIntOrNull() ?: 0) != 0 || (out["dy"]?.asExactIntOrNull() ?: 0) != 0
 
-        if (kind == "scroll" && fromVal != null && toVal != null && singlePoint == null &&
-            nonNull(obj["x"]) == null && nonNull(obj["y"]) == null &&
-            nonNull(obj["dx"]) == null && nonNull(obj["dy"]) == null
-        ) {
-            // Vision models commonly emit `scroll` with pixel `from`+`to` swipe endpoints.
-            val pf = parseCompatPoint(fromVal) ?: return null
-            val pt = parseCompatPoint(toVal) ?: return null
-            kind = "drag"
-            out["kind"] = JsonValue.Str("drag")
-            out["from"] = StrictJson.objOf("x" to JsonValue.NumInt(pf.x.toLong()), "y" to JsonValue.NumInt(pf.y.toLong()))
-            out["to"] = StrictJson.objOf("x" to JsonValue.NumInt(pt.x.toLong()), "y" to JsonValue.NumInt(pt.y.toLong()))
-            out.putIfAbsent("duration_ms", JsonValue.NumInt(300L))
-        } else if (kind == "drag" || kind == "annotate") {
-            if (singlePoint != null) return null
+        if (isScrollKind && !hasNonZeroDelta && fromVal != null && toVal != null && singlePoint == null) {
+            val pf = parseCompatPoint(fromVal)
+            val pt = parseCompatPoint(toVal)
+            if (pf != null && pt != null && (pf.x != pt.x || pf.y != pt.y)) {
+                // Vision models occasionally emit `scroll` with `from`+`to` swipe endpoints instead of dx/dy.
+                kind = "drag"
+                out["kind"] = JsonValue.Str("drag")
+                out.remove("x"); out.remove("y"); out.remove("dx"); out.remove("dy")
+                out["from"] = StrictJson.objOf("x" to JsonValue.NumInt(pf.x.toLong()), "y" to JsonValue.NumInt(pf.y.toLong()))
+                out["to"] = StrictJson.objOf("x" to JsonValue.NumInt(pt.x.toLong()), "y" to JsonValue.NumInt(pt.y.toLong()))
+                out.putIfAbsent("duration_ms", JsonValue.NumInt(300L))
+            }
+        } else if (isDragKind) {
             if (fromVal != null) {
                 val p = parseCompatPoint(fromVal) ?: return null
                 out["from"] = StrictJson.objOf("x" to JsonValue.NumInt(p.x.toLong()), "y" to JsonValue.NumInt(p.y.toLong()))
@@ -879,39 +947,34 @@ object ActionValidator {
                 val p = parseCompatPoint(toVal) ?: return null
                 out["to"] = StrictJson.objOf("x" to JsonValue.NumInt(p.x.toLong()), "y" to JsonValue.NumInt(p.y.toLong()))
             }
-        } else if (kind in setOf("click", "long_press", "move", "mouse_down", "mouse_up", "confirm", "inspect", "scroll")) {
+        } else if (isPointKind && (!out.containsKey("x") || !out.containsKey("y"))) {
             val provided = listOfNotNull(fromVal, toVal, singlePoint)
-            if (provided.size > 1) return null
-            provided.firstOrNull()?.let { pv ->
-                val p = parseCompatPoint(pv) ?: return null
-                val cx = out["x"]?.asExactIntOrNull()
-                val cy = out["y"]?.asExactIntOrNull()
-                if ((cx != null && cx != p.x) || (cy != null && cy != p.y)) return null
+            if (provided.size == 1) {
+                val p = parseCompatPoint(provided[0]) ?: return null
                 out["x"] = JsonValue.NumInt(p.x.toLong())
                 out["y"] = JsonValue.NumInt(p.y.toLong())
+            } else if (provided.size > 1) {
+                return null
             }
-        } else if (fromVal != null || toVal != null || singlePoint != null) {
-            return null
         }
 
-        nonNull(obj["points"])?.let { ptsVal ->
-            if (kind != "stroke") return null
-            val arr = ptsVal.asArrOrNull() ?: return null
-            val pts = arr.items.map { item ->
-                val p = parseCompatPoint(item) ?: return null
-                StrictJson.objOf("x" to JsonValue.NumInt(p.x.toLong()), "y" to JsonValue.NumInt(p.y.toLong()))
+        if (isStrokeKind) {
+            nonEmpty(obj["points"])?.let { ptsVal ->
+                val arr = ptsVal.asArrOrNull() ?: return null
+                val pts = arr.items.map { item ->
+                    val p = parseCompatPoint(item) ?: return null
+                    StrictJson.objOf("x" to JsonValue.NumInt(p.x.toLong()), "y" to JsonValue.NumInt(p.y.toLong()))
+                }
+                out["points"] = JsonValue.Arr(pts)
             }
-            out["points"] = JsonValue.Arr(pts)
-        }
-        nonNull(obj["smooth"])?.let { sm ->
-            if (kind != "stroke") return null
-            out["smooth"] = JsonValue.Bool(parseCompatBool(sm) ?: return null)
-        }
-        nonNull(obj["hold_end_ms"])?.let { hold ->
-            if (kind != "stroke") return null
-            val n = parseCompatInt(hold) ?: return null
-            if (n < 0 || n > 65535) return null
-            out["hold_end_ms"] = JsonValue.NumInt(n.toLong())
+            nonNull(obj["smooth"])?.let { sm ->
+                out["smooth"] = JsonValue.Bool(parseCompatBool(sm) ?: return null)
+            }
+            nonEmpty(obj["hold_end_ms"])?.let { hold ->
+                val n = parseCompatInt(hold) ?: return null
+                if (n < 0 || n > 65535) return null
+                out["hold_end_ms"] = JsonValue.NumInt(n.toLong())
+            }
         }
 
         // Shell aliases (still parsed strictly so DestructiveGuard HARD_BLOCKs them cleanly).
@@ -920,20 +983,20 @@ object ActionValidator {
             else -> nonNull(obj["command"]) ?: nonNull(obj["cmd"])
         }
         if (cmdVal != null) {
-            if (kind != "shell") return null
+            if (!isShellKind) return null
             out["command"] = JsonValue.Str(cmdVal.asStringOrNull() ?: return null)
         }
         val tsVal = listOfNotNull(nonNull(obj["timeout_s"]), nonNull(obj["timeout_sec"]), nonNull(obj["timeout"]))
         val tmVal = nonNull(obj["timeout_ms"])
         if (tsVal.size > 1 || (tsVal.isNotEmpty() && tmVal != null)) return null
         if (tsVal.isNotEmpty()) {
-            if (kind != "shell") return null
+            if (!isShellKind) return null
             val n = parseCompatInt(tsVal[0]) ?: return null
             if (n < 0 || n > 65535) return null
             out["timeout_s"] = JsonValue.NumInt(n.toLong())
         }
         if (tmVal != null) {
-            if (kind != "shell") return null
+            if (!isShellKind) return null
             val n = parseCompatInt(tmVal) ?: return null
             if (n <= 0) return null
             val secs = (n.toLong() + 999L) / 1000L
@@ -941,43 +1004,38 @@ object ActionValidator {
             out["timeout_s"] = JsonValue.NumInt(secs)
         }
         nonNull(obj["cwd"])?.let { dir ->
-            if (kind != "shell") return null
+            if (!isShellKind) return null
             out["cwd"] = JsonValue.Str(dir.asStringOrNull() ?: return null)
         }
 
-        nonNull(obj["button"])?.let { btnV ->
-            val b = (btnV.asStringOrNull() ?: return null).trim().lowercase(Locale.ROOT)
-            val takesBtn = kind in setOf("click", "mouse_down", "mouse_up", "confirm", "stroke")
-            if (!(b.isEmpty() || (!takesBtn && b == "left"))) {
-                out["button"] = JsonValue.Str(b)
+        if (isMouseBtnKind) {
+            nonNull(obj["button"])?.let { btnV ->
+                val b = (btnV.asStringOrNull() ?: return null).trim().lowercase(Locale.ROOT)
+                if (b.isNotEmpty()) out["button"] = JsonValue.Str(b)
             }
         }
 
-        if (kind == "global_action") {
-            val gAct = nonNull(obj["global_action"])?.asStringOrNull()
-                ?: if (kindKey != "action") nonNull(obj["action"])?.asStringOrNull() else null
+        if (isGlobalActionKind) {
+            val gAct = nonEmpty(obj["global_action"])?.asStringOrNull()
+                ?: if (kindKey != "action") nonEmpty(obj["action"])?.asStringOrNull() else null
             if (gAct != null) out["action"] = JsonValue.Str(gAct)
-        } else if (nonNull(obj["global_action"]) != null) {
-            return null
         }
 
-        if (kind == "close") {
+        if (isCloseKind) {
             val inferred = when (rawKind) {
                 "close_tab" -> "tab"
                 "close_window" -> "window"
                 "close_app", "quit_app" -> "app"
                 else -> null
             }
-            val explicit = (nonNull(obj["close_target"]) ?: nonNull(obj["target"]))
+            val explicit = (nonEmpty(obj["close_target"]) ?: nonEmpty(obj["target"]))
                 ?.let { it.asStringOrNull() ?: return null }
                 ?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
             val resolved = explicit ?: inferred
             if (resolved != null) out["close_target"] = JsonValue.Str(resolved)
-        } else if (nonNull(obj["close_target"]) != null) {
-            return null
         }
 
-        if (kind == "annotate") {
+        if (isAnnotateKind) {
             nonNull(obj["shape"])?.let { sv ->
                 val s = (sv.asStringOrNull() ?: return null).trim().lowercase(Locale.ROOT)
                 if (s.isNotEmpty()) out["shape"] = JsonValue.Str(if (s == "rect") "rectangle" else s)
@@ -993,40 +1051,33 @@ object ActionValidator {
             }
         }
 
-        nonNull(obj["scope"])?.let { sv ->
-            if (kind != "search") return null
-            val s = (sv.asStringOrNull() ?: return null).trim().lowercase(Locale.ROOT)
-            if (s.isNotEmpty()) out["scope"] = JsonValue.Str(s)
-        }
-        nonNull(obj["site"])?.let { sv ->
-            if (kind != "search") return null
-            val s = (sv.asStringOrNull() ?: return null).trim()
-            if (s.isNotEmpty()) out["site"] = JsonValue.Str(s)
-        }
-
-        for (name in listOf("text", "app", "summary", "question")) {
-            val raw = nonNull(obj[name]) ?: continue
-            val s = raw.asStringOrNull() ?: return null
-            if (s.isBlank()) continue
-            if (name == "summary" && kind != "done") continue
-            if (name == "question" && kind != "ask") continue
-            val targetKey = when {
-                kind == "ask" && name == "text" -> "question"
-                kind == "done" && name == "text" -> "summary"
-                else -> name
+        if (isSearchKind) {
+            nonEmpty(obj["scope"])?.let { sv ->
+                val s = (sv.asStringOrNull() ?: return null).trim().lowercase(Locale.ROOT)
+                if (s.isNotEmpty()) out["scope"] = JsonValue.Str(s)
             }
-            if (out.containsKey(targetKey)) return null
-            out[targetKey] = JsonValue.Str(s)
+            nonEmpty(obj["site"])?.let { sv ->
+                val s = (sv.asStringOrNull() ?: return null).trim()
+                if (s.isNotEmpty()) out["site"] = JsonValue.Str(s)
+            }
         }
 
-        if (kind == "click" && out.containsKey("id") && out.containsKey("x") && out.containsKey("y")) {
-            // Flat operate schema exposes both `id` and `x/y`; prefer explicit visual coords for `click`.
+        if (isActivateKind || isCloseKind) {
+            nonEmpty(obj["app"])?.let { out["app"] = JsonValue.Str(it.asStringOrNull() ?: return null) }
+        }
+        if (kind == "text" || isSearchKind) {
+            nonEmpty(obj["text"])?.let { out["text"] = JsonValue.Str(it.asStringOrNull() ?: return null) }
+        } else if (isDoneKind) {
+            val s = nonEmpty(obj["summary"])?.asStringOrNull() ?: nonEmpty(obj["text"])?.asStringOrNull()
+            if (s != null) out["summary"] = JsonValue.Str(s)
+        } else if (isAskKind) {
+            val q = nonEmpty(obj["question"])?.asStringOrNull() ?: nonEmpty(obj["text"])?.asStringOrNull()
+            if (q != null) out["question"] = JsonValue.Str(q)
+        }
+
+        if (isClickKind && kind == "click" && out.containsKey("x") && out.containsKey("y")) {
             out.remove("id")
-        } else if (kind == "click_element" && out.containsKey("id")) {
-            out.remove("x")
-            out.remove("y")
         }
-
         return parseStrict(JsonValue.Obj(out))
     }
 }

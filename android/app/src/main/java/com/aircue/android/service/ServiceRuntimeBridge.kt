@@ -31,6 +31,8 @@ object ServiceRuntimeBridge {
     private val accessibilityRef = AtomicReference<WeakReference<AirCueAccessibilityService>?>(null)
     private val pendingProjectionGrant = AtomicReference<MediaProjectionGrant?>(null)
     private val activeProjection = AtomicReference<MediaProjection?>(null)
+    private val projectionLock = Any()
+    private var projectionStopEpoch: Long = 0L
 
     private val _accessibilityConnected = MutableStateFlow(false)
     val accessibilityConnected: StateFlow<Boolean> = _accessibilityConnected.asStateFlow()
@@ -124,25 +126,62 @@ object ServiceRuntimeBridge {
 
     fun consumeProjectionGrant(): MediaProjectionGrant? = pendingProjectionGrant.getAndSet(null)
 
-    fun clearPendingProjectionGrant() {
-        pendingProjectionGrant.set(null)
-    }
-
-    fun setActiveProjection(projection: MediaProjection?) {
-        activeProjection.set(projection)
-        _projectionActive.value = projection != null
-        if (projection != null) {
-            onProjectionReady?.invoke(projection)
+    fun clearPendingProjectionGrant(expectedGrant: MediaProjectionGrant? = null) {
+        if (expectedGrant == null) {
+            pendingProjectionGrant.set(null)
+        } else {
+            pendingProjectionGrant.compareAndSet(expectedGrant, null)
         }
     }
 
-    fun clearActiveProjection(target: MediaProjection? = null) {
-        val transitioned = synchronized(this) {
+    fun currentProjectionEpoch(): Long = synchronized(projectionLock) { projectionStopEpoch }
+
+    fun setActiveProjection(projection: MediaProjection?) {
+        val notifyReady = synchronized(projectionLock) {
+            activeProjection.set(projection)
+            _projectionActive.value = projection != null
+            projection
+        }
+        if (notifyReady != null) {
+            onProjectionReady?.invoke(notifyReady)
+        }
+    }
+
+    /**
+     * Atomically attaches [projection] only if no explicit stop occurred since [expectedStopEpoch].
+     * Returns `false` if a stop raced ahead so the caller can immediately stop the orphan projection.
+     */
+    fun setActiveProjectionIfCurrent(projection: MediaProjection, expectedStopEpoch: Long): Boolean {
+        val attached = synchronized(projectionLock) {
+            if (expectedStopEpoch != projectionStopEpoch) {
+                false
+            } else {
+                activeProjection.set(projection)
+                _projectionActive.value = true
+                true
+            }
+        }
+        if (attached) {
+            onProjectionReady?.invoke(projection)
+        }
+        return attached
+    }
+
+    fun clearActiveProjection(
+        target: MediaProjection? = null,
+        clearPendingGrant: Boolean = false,
+    ) {
+        val transitioned = synchronized(projectionLock) {
             val prev = activeProjection.get()
+            if (target == null) {
+                projectionStopEpoch += 1L
+            }
+            if (clearPendingGrant) {
+                pendingProjectionGrant.set(null)
+            }
             if (target == null || prev === target) {
                 activeProjection.set(null)
                 _projectionActive.value = false
-                pendingProjectionGrant.set(null)
                 prev != null
             } else {
                 false

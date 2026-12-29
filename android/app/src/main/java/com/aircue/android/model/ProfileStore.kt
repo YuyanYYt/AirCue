@@ -242,13 +242,35 @@ class ProfileStore(
     fun exportProfileJson(profile: ModelProfile): String =
         StrictJson.stringify(encodeProfile(profile.copy(allowRealtimeScreen = null)), sortObjectKeys = true)
 
+    private class CorruptBackupMap : LinkedHashMap<String, String>()
+
+    fun isCredentialsCorrupt(): Boolean = synchronized(lock) {
+        loadEncryptedMapLocked()
+        credentialsCorrupt
+    }
+
+    /** Returns a snapshot copy of Base64-encoded encrypted credential slots, or `null` when corrupt. */
+    fun snapshotEncryptedCredentialsOrNull(): Map<String, String>? = synchronized(lock) {
+        val map = loadEncryptedMapLocked()
+        if (credentialsCorrupt) null else LinkedHashMap(map)
+    }
+
     /** Returns a snapshot copy of Base64-encoded encrypted credential slots (zero plaintext exposure). */
     fun snapshotEncryptedCredentials(): Map<String, String> = synchronized(lock) {
-        LinkedHashMap(loadEncryptedMapLocked())
+        val map = loadEncryptedMapLocked()
+        if (credentialsCorrupt) CorruptBackupMap() else LinkedHashMap(map)
+    }
+
+    /** Restores previously captured encrypted credential slots when non-null. */
+    fun restoreEncryptedCredentialsIfNotNull(backup: Map<String, String>?) {
+        if (backup == null) return
+        restoreEncryptedCredentials(backup)
     }
 
     /** Restores previously captured Base64-encoded encrypted credential slots on disk and in memory. */
     fun restoreEncryptedCredentials(backup: Map<String, String>) = synchronized(lock) {
+        // Never overwrite a corrupt credentials.enc.json file with an empty rollback snapshot.
+        if (backup is CorruptBackupMap || (credentialsCorrupt && backup.isEmpty())) return
         persistEncryptedMapLocked(LinkedHashMap(backup))
     }
 
@@ -256,7 +278,12 @@ class ProfileStore(
         val clean = validateApiKey(apiKey)
         val normalized = EndpointValidator.normalize(endpoint)
         val nextMap = LinkedHashMap(loadEncryptedMapLocked())
-        val encrypted = cipher.encrypt(clean.toByteArray(StandardCharsets.UTF_8), aadFor(normalized))
+        val plain = clean.toByteArray(StandardCharsets.UTF_8)
+        val encrypted = try {
+            cipher.encrypt(plain, aadFor(normalized))
+        } finally {
+            plain.fill(0)
+        }
         nextMap[normalized] = encrypted.encodeBase64()
         persistEncryptedMapLocked(nextMap)
     }
@@ -301,7 +328,12 @@ class ProfileStore(
         val normalized = EndpointValidator.normalize(endpoint)
         val slot = speechSlot(normalized)
         val nextMap = LinkedHashMap(loadEncryptedMapLocked())
-        val encrypted = cipher.encrypt(clean.toByteArray(StandardCharsets.UTF_8), aadFor(slot))
+        val plain = clean.toByteArray(StandardCharsets.UTF_8)
+        val encrypted = try {
+            cipher.encrypt(plain, aadFor(slot))
+        } finally {
+            plain.fill(0)
+        }
         nextMap[slot] = encrypted.encodeBase64()
         persistEncryptedMapLocked(nextMap)
     }
@@ -649,6 +681,7 @@ class ProfileStore(
         map["realtimeUrlOverride"] = p.realtimeUrlOverride?.let { JsonValue.Str(it) } ?: JsonValue.Null
         map["visionWebSocketUrl"] = p.visionWebSocketUrl?.let { JsonValue.Str(it) } ?: JsonValue.Null
         map["groundingProviderId"] = p.groundingProviderId?.let { JsonValue.Str(it) } ?: JsonValue.Null
+        map["authMode"] = JsonValue.Str(p.authMode.wireName)
         map["capabilities"] = StrictJson.objOf(
             "supportsToolCalls" to JsonValue.Bool(p.capabilities.supportsToolCalls),
             "forcedToolChoiceSupported" to JsonValue.Bool(p.capabilities.forcedToolChoiceSupported),
@@ -694,7 +727,11 @@ class ProfileStore(
                 supportsVision = capsObj["supportsVision"]?.asBoolOrNull() ?: defaultCaps.supportsVision,
                 supportsTextActionDsl = capsObj["supportsTextActionDsl"]?.asBoolOrNull() ?: defaultCaps.supportsTextActionDsl,
                 audioOutputSupported = capsObj["audioOutputSupported"]?.asBoolOrNull() ?: defaultCaps.audioOutputSupported,
-                fixedTemperature = capsObj["fixedTemperature"]?.asDoubleOrNull() ?: defaultCaps.fixedTemperature,
+                fixedTemperature = when {
+                    !capsObj.fields.containsKey("fixedTemperature") -> defaultCaps.fixedTemperature
+                    capsObj["fixedTemperature"] is JsonValue.Null -> null
+                    else -> capsObj["fixedTemperature"]?.asDoubleOrNull() ?: defaultCaps.fixedTemperature
+                },
                 supportsThinkingDisable = capsObj["supportsThinkingDisable"]?.asBoolOrNull() ?: defaultCaps.supportsThinkingDisable,
                 coordinateMode = coordMode,
                 coordinateModeOverridden = effectiveOverridden
@@ -713,7 +750,8 @@ class ProfileStore(
             realtimeUrlOverride = obj["realtimeUrlOverride"]?.asStringOrNull(),
             visionWebSocketUrl = obj["visionWebSocketUrl"]?.asStringOrNull(),
             groundingProviderId = obj["groundingProviderId"]?.asStringOrNull(),
-            capabilities = caps
+            capabilities = caps,
+            authMode = ProviderAuthMode.fromWireName(obj["authMode"]?.asStringOrNull())
         )
     }
 

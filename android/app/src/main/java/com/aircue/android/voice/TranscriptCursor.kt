@@ -120,7 +120,7 @@ class TranscriptCursor(
             out.add(Clause(text = line, continuation = sentenceHasEmittedClause))
             sentenceHasEmittedClause = true
         }
-        if (event.sentenceEnded || event.last || lastEventEndedSentence) {
+        if (event.settled || event.sentenceEnded || event.last || lastEventEndedSentence) {
             sentenceHasEmittedClause = false
         }
         return UpdateResult(
@@ -230,8 +230,15 @@ class TranscriptCursor(
         }
         if (repeated >= 2) {
             val pieceNorm = normCps(piece)
-            consume(concat(partialPrefix, pieceNorm), raw = null)
+            val savedPrefix = concat(partialPrefix, pieceNorm)
+            consume(savedPrefix, raw = null)
             output.add(piece)
+            // Preserve uncommitted trailing text in livePartial instead of clearing it to null.
+            val remaining = uncommitted(event.text, settled = false)
+            if (!remaining.isNullOrBlank() && normCps(remaining).isNotEmpty()) {
+                partialPrefix = savedPrefix
+                setLivePartial(remaining.trim())
+            }
         }
         return output
     }
@@ -258,8 +265,16 @@ class TranscriptCursor(
         val same = if (current != null && isTimestampId == estimated) {
             val withinDrift = estimated && absDiff(number, current) <= 350L
             val matched = (current == number) || withinDrift
-            if (!matched && number < current) return false
-            matched
+            if (!matched && number < current) {
+                // Guard backward start_time revision (>350ms) without dropping finalized utterances.
+                if (estimated && event.sentenceEnded && !normCps(event.text).contentEquals(completedTimeNorm)) {
+                    true
+                } else {
+                    return false
+                }
+            } else {
+                matched
+            }
         } else {
             false
         }
@@ -487,7 +502,8 @@ class TranscriptCursor(
             }
 
             val piece = UnicodeCodePointUtils.fromCodePoints(cps, 0, i).trim()
-            if (PROTECTED_TOKENS.any { piece.contains(it) }) return null
+            val pieceLower = piece.lowercase(java.util.Locale.ROOT)
+            if (PROTECTED_TOKENS.any { pieceLower.contains(it) }) return null
             val effectivePiece = UnicodeCodePointUtils.normalized(SpokenPrefixHelper.clean(piece), sanitizer::stripInvisibleChars)
             if (UnicodeCodePointUtils.codePointCount(piece) < 3 ||
                 UnicodeCodePointUtils.codePointCount(effectivePiece) < 3 ||
@@ -496,8 +512,10 @@ class TranscriptCursor(
                 continue
             }
 
+            val followingRaw = UnicodeCodePointUtils.fromCodePoints(cps, restStart, cps.size).trim()
+            val followingRawStripped = stripLeadingRawConnectorsAndPolite(followingRaw)
             var following = UnicodeCodePointUtils.normalized(
-                UnicodeCodePointUtils.fromCodePoints(cps, restStart, cps.size),
+                followingRaw,
                 sanitizer::stripInvisibleChars,
             )
             for (word in FOLLOWING_CONNECTORS) {
@@ -510,6 +528,15 @@ class TranscriptCursor(
 
             val f1 = stripPolite(UnicodeCodePointUtils.normalized(piece, sanitizer::stripInvisibleChars))
             val f2 = stripPolite(following)
+            // Never early-dispatch the first clause if the following clause contains a stop/cancel/correction.
+            if (CORRECTION_PREFIXES.any { f2.startsWith(it) } ||
+                SpeechBargeIn.isStop(f2, partial = false) ||
+                SpeechBargeIn.isTtsOnlyStop(f2, partial = false) ||
+                SpeechBargeIn.splitStop(followingRawStripped, partial = false) != null ||
+                SpeechBargeIn.splitStop(followingRaw, partial = false) != null
+            ) {
+                return null
+            }
             // A stammer or restart is not a second action.
             if (f2.isNotEmpty() && (f2.startsWith(f1) || f1.startsWith(f2))) return null
             return piece
@@ -526,6 +553,23 @@ class TranscriptCursor(
                 if (out.startsWith(p)) {
                     out = out.substring(p.length)
                     progressed = true
+                }
+            }
+        }
+        return out
+    }
+
+    private fun stripLeadingRawConnectorsAndPolite(s: String): String {
+        var out = s.trim()
+        var progressed = true
+        val leads = FOLLOWING_CONNECTORS + POLITE_PREFIXES
+        while (progressed && out.isNotEmpty()) {
+            progressed = false
+            for (p in leads) {
+                if (out.startsWith(p)) {
+                    out = out.substring(p.length).trimStart(' ', '\t', '，', ',', '、')
+                    progressed = true
+                    break
                 }
             }
         }
@@ -563,7 +607,20 @@ class TranscriptCursor(
             .map { UnicodeCodePointUtils.toCodePoints(it) }
         private val EXPLICIT_LAUNCH_LEADS = listOf("打开一下", "帮我打开", "请打开", "给我打开", "替我打开", "切换到", "切换至", "启动", "打开")
         private val CORRECTION_PREFIXES = listOf("不对", "不是", "说错", "不要", "不用", "别", "取消", "算了", "停", "改成", "换成", "纠正")
-        private val PROTECTED_TOKENS = listOf("发送", "输入", "回复", "提交", "删除", "转发", "粘贴", "内容", "写下", "写入", "发给") + CORRECTION_PREFIXES
+        private val PROTECTED_TOKENS = listOf(
+            "发送", "输入", "回复", "提交", "删除", "转发", "粘贴", "内容", "写下", "写入", "发给",
+            // Payment / purchase / transfer
+            "支付", "付款", "付钱", "结账", "结算", "下单", "购买", "买单", "充值",
+            "转账", "转给", "转钱", "汇款", "打款", "提现",
+            // Destructive / lifecycle
+            "删掉", "删了", "清空", "移除", "废纸篓", "清理", "清除",
+            "关闭", "关掉", "关上", "退出", "卸载", "格式化", "注销", "关机", "重启",
+            // Messaging / publishing
+            "发消息", "发微信", "发邮件", "发短信", "发出去", "直接发", "私信", "群发", "发布", "发表",
+            // ASCII irreversible verbs (matched lowercase)
+            "send", "delete", "remove", "submit", "publish", "pay", "purchase",
+            "close", "quit", "uninstall", "transfer",
+        ) + CORRECTION_PREFIXES
         private val POLITE_PREFIXES = listOf("你好呀", "你好啊", "您好", "你好", "嗨", "喂", "麻烦你", "请你", "帮我", "给我", "替我", "麻烦", "请")
 
         private fun startsWithAny(cps: IntArray, start: Int, prefixes: List<IntArray>): Boolean {

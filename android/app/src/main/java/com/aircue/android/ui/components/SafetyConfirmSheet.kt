@@ -378,6 +378,8 @@ fun SteeringPillPreview(
             if (inline != null) {
                 val inlineHardBlock = inline.isHardBlock ||
                     inline.actionKind.uppercase() in setOf("BLOCK", "SHELL", "HARD_BLOCK")
+                val inlineRisk = RiskLevelBadge.fromRaw(inline.riskLevel)
+                val inlineDetail = inline.detail.trim().takeIf { it.isNotEmpty() && it != inline.title.trim() }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -390,14 +392,43 @@ fun SteeringPillPreview(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = if (inlineHardBlock) "已拦截 · ${inline.title}" else inline.title,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (inlineHardBlock) Color(0xFFFF8A80) else Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = inlineRisk.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = when {
+                                    inlineHardBlock || inlineRisk == RiskLevelBadge.HIGH -> Color(0xFFFF8A80)
+                                    inlineRisk == RiskLevelBadge.MEDIUM -> Color(0xFFFFB020)
+                                    else -> Color(0xFF9CA3B0)
+                                }
+                            )
+                            Text(
+                                text = if (inlineHardBlock) "已拦截 · ${inline.title}" else inline.title,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (inlineHardBlock) Color(0xFFFF8A80) else Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (inlineDetail != null) {
+                            Text(
+                                text = inlineDetail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFD1D5DB),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                     Surface(
                         onClick = { onConfirmDecision(inline.cardId, false) },
                         shape = RoundedCornerShape(7.dp),

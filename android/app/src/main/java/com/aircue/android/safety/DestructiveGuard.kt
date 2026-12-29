@@ -52,6 +52,7 @@ object DestructiveGuard {
     )
 
     private val DANGEROUS_SETTINGS_MARKERS = listOf(
+        // Chinese
         "无障碍",
         "开发者",
         "usb调试",
@@ -62,6 +63,7 @@ object DestructiveGuard {
         "卸载",
         "清除数据",
         "清除全部",
+        "清除缓存",
         "强制停止",
         "停用",
         "未知应用",
@@ -69,7 +71,11 @@ object DestructiveGuard {
         "始终允许",
         "仅使用期间",
         "设备管理员",
-        "root",
+        "删除账号",
+        "注销账号",
+        "注销账户",
+        "双清",
+        "移除账号",
         "密钥",
         "密码",
         "指纹",
@@ -78,7 +84,29 @@ object DestructiveGuard {
         "权限管理",
         "授权",
         "允许",
+        // English
+        "accessibility",
+        "developer",
+        "usb debugging",
+        "factory reset",
+        "erase",
+        "format",
+        "reset",
+        "uninstall",
+        "clear data",
+        "clear storage",
+        "force stop",
+        "disable",
+        "unknown sources",
+        "device admin",
+        "password",
+        "biometric",
+        "fingerprint",
+        "permission",
+        "always allow",
     )
+
+    private val DANGEROUS_SETTINGS_WORD_REGEX = Regex("""\b(?:root|pin|face|lock)\b""")
 
     private val PURE_TEXT_FIELD_CLASSES = setOf(
         "android.widget.EditText",
@@ -330,8 +358,11 @@ object DestructiveGuard {
                 ))
             if (!isSafeNavigation) {
                 val isNavAction = action is Action.Click || action is Action.ClickElement
-                val labelNorm = TextSecurity.normalizeForSecurity(ctx.targetLabel.orEmpty())
-                val hitsDangerousSetting = DANGEROUS_SETTINGS_MARKERS.any { labelNorm.contains(it) }
+                val labelRaw = ctx.targetLabel.orEmpty()
+                val labelNorm = TextSecurity.normalizeForSecurity(labelRaw)
+                val hitsDangerousSetting = isIrreversibleLabel(labelRaw) ||
+                    DANGEROUS_SETTINGS_MARKERS.any { labelNorm.contains(it) } ||
+                    DANGEROUS_SETTINGS_WORD_REGEX.containsMatchIn(labelNorm)
                 if (!ctx.strictMode && isNavAction && labelNorm.isNotBlank() && !hitsDangerousSetting) {
                     return ReviewResult(
                         verdict = ReviewVerdict.ALLOW,

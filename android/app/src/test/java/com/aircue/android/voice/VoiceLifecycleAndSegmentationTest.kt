@@ -1318,7 +1318,8 @@ class VoiceLifecycleAndSegmentationTest {
         val r2 = nullIdCursor.update(SpeechPacket("回到桌面", sentenceId = null, sentenceEnded = true))
         assertEquals(listOf("回到桌面"), r2.clauses.map { it.text })
 
-        // A03: non-terminal settled=true, sentenceEnded=false must NOT clear sentenceHasEmittedClause.
+        // A03 updated: settled=true (e.g. >900ms pause in SYSTEM mode) resets sentenceHasEmittedClause so
+        // the next spoken command is not falsely tagged as continuation = true.
         val contCursor = TranscriptCursor()
         val p1 = SpeechPacket("打开浏览器，然后搜索春天", sentenceId = 7L, sentenceEnded = false)
         assertTrue(contCursor.update(p1, settled = false).clauses.isEmpty())
@@ -1326,7 +1327,7 @@ class VoiceLifecycleAndSegmentationTest {
         assertEquals(listOf("打开浏览器"), early.clauses.map { it.text })
         assertFalse(early.clauses.first().continuation)
 
-        // Non-terminal settled flush of middle clause stays continuation = true and keeps flag set!
+        // Settled flush of middle clause stays continuation = true, then resets flag for the next utterance.
         val midSettled = contCursor.update(
             SpeechPacket("打开浏览器，然后搜索春天", sentenceId = 7L, sentenceEnded = false, settled = true),
             settled = true,
@@ -1334,13 +1335,13 @@ class VoiceLifecycleAndSegmentationTest {
         assertEquals(listOf("然后搜索春天"), midSettled.clauses.map { it.text })
         assertTrue(midSettled.clauses.first().continuation)
 
-        // Subsequent terminal clause in the SAME sentence MUST still have continuation = true!
+        // Subsequent utterance after settled pause starts fresh with continuation = false.
         val finalClause = contCursor.update(
             SpeechPacket("打开浏览器，然后搜索春天，再播放音乐", sentenceId = 7L, sentenceEnded = true),
             settled = true,
         )
         assertEquals(listOf("再播放音乐"), finalClause.clauses.map { it.text })
-        assertTrue(finalClause.clauses.first().continuation)
+        assertFalse(finalClause.clauses.first().continuation)
 
         // Next sentence starts fresh with continuation = false.
         val nextSentence = contCursor.update(SpeechPacket("关闭浏览器", sentenceId = 8L, sentenceEnded = true), settled = true)

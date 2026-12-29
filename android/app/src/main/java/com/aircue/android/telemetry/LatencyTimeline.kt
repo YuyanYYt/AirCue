@@ -84,6 +84,8 @@ class LatencyTimeline(
     private val lastActiveSource = AtomicReference(CaptureSource.A11Y_SCREENSHOT)
     private val lastFrameDeltaIntervalMs = AtomicInteger(FrameDeltaGate.A11Y_IDLE_MS)
     private val lastSnapshotNanos = AtomicLong(Long.MIN_VALUE)
+    private val snapshotEmitLock = Any()
+    private var hasEmittedSnapshot = false
     private val closed = AtomicBoolean(false)
 
     private val recentLock = Any()
@@ -107,6 +109,12 @@ class LatencyTimeline(
     private val writerExceptionHandler = CoroutineExceptionHandler { _, _ ->
         // Never crash the app process due to diagnostic log disk/SELinux errors.
         writerRef.set(null)
+        val pending = synchronized(queueLock) {
+            val count = logQueue.size.toLong()
+            logQueue.clear()
+            count
+        }
+        droppedCount.addAndGet(if (pending > 0L) pending else 1L)
     }
     private val writerScope = CoroutineScope(SupervisorJob() + ioDispatcher + writerExceptionHandler)
     private val writerJob: Job?
@@ -592,7 +600,7 @@ class LatencyTimeline(
             val minIntervalNs = snapshotMinIntervalMs * 1_000_000L
             while (true) {
                 val prev = lastSnapshotNanos.get()
-                if (prev != Long.MIN_VALUE && nowNanos >= prev && (nowNanos - prev) < minIntervalNs) {
+                if (prev != Long.MIN_VALUE && (nowNanos < prev || (nowNanos - prev) < minIntervalNs)) {
                     return
                 }
                 if (lastSnapshotNanos.compareAndSet(prev, nowNanos)) {
@@ -600,41 +608,46 @@ class LatencyTimeline(
                 }
             }
         } else {
-            lastSnapshotNanos.set(nowNanos)
+            lastSnapshotNanos.accumulateAndGet(nowNanos, ::maxOf)
         }
         emitSnapshotWithTimestamp(nowNanos)
     }
 
     private fun buildAndEmitSnapshot(nowNanos: Long): MetricsSnapshot {
-        lastSnapshotNanos.set(nowNanos)
+        lastSnapshotNanos.accumulateAndGet(nowNanos, ::maxOf)
         return emitSnapshotWithTimestamp(nowNanos)
     }
 
     private fun emitSnapshotWithTimestamp(nowNanos: Long): MetricsSnapshot {
-        val tokens = report.tokenTotals()
-        val (logsCopy, risksCopy) = synchronized(recentLock) {
-            recentLogs.toList() to recentRiskBlocks.toList()
+        synchronized(snapshotEmitLock) {
+            val tokens = report.tokenTotals()
+            val (logsCopy, risksCopy) = synchronized(recentLock) {
+                recentLogs.toList() to recentRiskBlocks.toList()
+            }
+            val current = _snapshot.value
+            val safeNowNanos = if (hasEmittedSnapshot) maxOf(nowNanos, current.snapshotAtNanos) else nowNanos
+            val snap = MetricsSnapshot(
+                stageStats = report.stageStats(),
+                visualTokens = tokens.visualTokens,
+                voiceTokens = tokens.voiceTokens,
+                promptTokens = tokens.promptTokens,
+                completionTokens = tokens.completionTokens,
+                cachedTokens = tokens.cachedTokens,
+                cacheMissTokens = tokens.cacheMissTokens,
+                usageAvailable = tokens.usageAvailable,
+                cacheHitRate = tokens.cacheHitRate,
+                kvResetCount = tokens.kvResetCount,
+                frameDeltaIntervalMs = lastFrameDeltaIntervalMs.get(),
+                lastExitReason = lastExitReasonRef.get(),
+                droppedLogCount = droppedCount.get(),
+                recentLogs = logsCopy,
+                recentRiskBlocks = risksCopy,
+                snapshotAtNanos = safeNowNanos
+            )
+            hasEmittedSnapshot = true
+            _snapshot.value = snap
+            return snap
         }
-        val snap = MetricsSnapshot(
-            stageStats = report.stageStats(),
-            visualTokens = tokens.visualTokens,
-            voiceTokens = tokens.voiceTokens,
-            promptTokens = tokens.promptTokens,
-            completionTokens = tokens.completionTokens,
-            cachedTokens = tokens.cachedTokens,
-            cacheMissTokens = tokens.cacheMissTokens,
-            usageAvailable = tokens.usageAvailable,
-            cacheHitRate = tokens.cacheHitRate,
-            kvResetCount = tokens.kvResetCount,
-            frameDeltaIntervalMs = lastFrameDeltaIntervalMs.get(),
-            lastExitReason = lastExitReasonRef.get(),
-            droppedLogCount = droppedCount.get(),
-            recentLogs = logsCopy,
-            recentRiskBlocks = risksCopy,
-            snapshotAtNanos = nowNanos
-        )
-        _snapshot.value = snap
-        return snap
     }
 
     private fun formatRecentEventLog(
@@ -1068,7 +1081,7 @@ class LatencyTimeline(
         )
 
         private val SECRET_VALUE_PATTERN = Regex(
-            pattern = """(?i)(sk-(?:ws-|proj-|ant-)?[A-Za-z0-9._-]{8,}|ark-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[bp]-[A-Za-z0-9-]{8,}|bearer\s+[A-Za-z0-9._~+/=-]{6,}|(["']?)(api[_-]?key|access[_-]?token|token|password|secret)\2\s*[=:]\s*(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|[^\s,;"'&]+))"""
+            pattern = """(?i)(sk-(?:ws-|proj-|ant-)?[A-Za-z0-9._-]{8,}|ark-[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[bp]-[A-Za-z0-9-]{8,}|bearer\s+[A-Za-z0-9._~+/=-]{6,}|basic\s+[A-Za-z0-9+/=]{8,}|(?-i:eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?)|(["']?)(api[_-]?key|access[_-]?token|id[_-]?token|refresh[_-]?token|client[_-]?secret|set[-_]cookie|cookie|token|password|secret)\2\s*[=:]\s*(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|[^\s,;"'&]+))"""
         )
 
         private val PRIVATE_KEY_PATTERN = Regex(

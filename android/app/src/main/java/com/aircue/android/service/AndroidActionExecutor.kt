@@ -465,7 +465,7 @@ class AndroidActionExecutor(
                 if (a11y == null) return finish(false, "set_text", error = "无障碍服务未连接")
                 verifyLiveWindowForSnapshot(a11y, snapshot)?.let { return it }
                 if (a11y.hasPasswordFocus()) return finish(false, "blocked", error = "禁止向密码框输入文本")
-                if (TextSecurity.containsSecret(action.text)) return finish(false, "blocked", error = "检测到疑似密钥或令牌，已拦截输入")
+                if (TextSecurity.containsSecretAcrossLineBreaks(action.text)) return finish(false, "blocked", error = "检测到疑似密钥或令牌，已拦截输入")
                 val (livePkg, liveAct, liveTitle) = a11y.currentSurface()
                 val snapPkg = snapshot?.packageName.orEmpty()
                 val snapWinId = snapshot?.windowId ?: 0
@@ -487,6 +487,9 @@ class AndroidActionExecutor(
                     TextSecurity.stripLineBreaksForSingleLine(action.text)
                 } else {
                     action.text
+                }
+                if (TextSecurity.containsSecretAcrossLineBreaks(sanitized)) {
+                    return finish(false, "blocked", error = "检测到疑似密钥或令牌，已拦截输入")
                 }
                 // Level 1: ACTION_SET_TEXT + strict AddressBarGuard readback (with 45ms retry for async UI refresh)
                 val setRes = a11y.setTextOnFocused(
@@ -525,6 +528,23 @@ class AndroidActionExecutor(
                 }
                 // Level 3: Explicit opt-in controlled paste with sensitive pre-check & fast restore
                 if (controlledPasteAllowed) {
+                    // Re-verify privacy/focus invariants after any earlier suspension (e.g. delay(45L)) before writing clipboard.
+                    verifyLiveWindowForSnapshot(a11y, snapshot)?.let { return it }
+                    if (a11y.hasPasswordFocus()) {
+                        return finish(false, "blocked", error = "禁止向密码框粘贴文本")
+                    }
+                    val (pasteSurfPkg, pasteSurfAct, pasteSurfTitle) = a11y.currentSurface()
+                    val pasteLivePkg = a11y.currentActiveWindowIdentity()?.packageName.orEmpty()
+                    if (WindowMatchHelper.isLiveHostBlocked(
+                            livePackage = pasteLivePkg,
+                            surfacePackage = pasteSurfPkg,
+                            surfaceActivity = pasteSurfAct,
+                            surfaceTitle = pasteSurfTitle,
+                            customHardBlockPackages = customHardBlockPackages,
+                        )
+                    ) {
+                        return finish(false, "blocked", error = "当前处于敏感或支付应用，已中止受控粘贴")
+                    }
                     if (clipboardPort.isCurrentClipSensitive()) {
                         return finish(false, "paste_controlled", error = "原剪贴板含敏感内容，已中止受控粘贴")
                     }
@@ -577,22 +597,25 @@ class AndroidActionExecutor(
                 verifyLiveWindowForSnapshot(a11y, snapshot)?.let { return it }
                 val snapPkg = snapshot?.packageName.orEmpty()
                 val snapWinId = snapshot?.windowId ?: 0
+                val snapFocused = snapshot?.nodes?.firstOrNull { it.focused && it.editable }
+                val expectedViewId = snapFocused?.viewId.orEmpty()
+                val expectedClass = snapFocused?.className.orEmpty()
                 val norm = action.keys.map { it.trim().uppercase(Locale.ROOT) }
                 when {
                     norm == listOf("BACKSPACE") -> {
-                        val ok = a11y.backspaceOnFocused(snapPkg, snapWinId)
+                        val ok = a11y.backspaceOnFocused(snapPkg, snapWinId, expectedViewId, expectedClass)
                         finish(ok, "set_text", error = if (ok) null else "当前无聚焦可编辑输入框")
                     }
                     norm == listOf("FORWARD_DELETE") -> {
-                        val ok = a11y.forwardDeleteOnFocused(snapPkg, snapWinId)
+                        val ok = a11y.forwardDeleteOnFocused(snapPkg, snapWinId, expectedViewId, expectedClass)
                         finish(ok, "set_text", error = if (ok) null else "当前无聚焦可编辑输入框")
                     }
                     norm == listOf("CTRL", "A") || norm == listOf("CTRL+A") -> {
-                        val ok = a11y.selectAllOnFocused(snapPkg, snapWinId)
+                        val ok = a11y.selectAllOnFocused(snapPkg, snapWinId, expectedViewId, expectedClass)
                         finish(ok, "set_text", error = if (ok) null else "全选动作失败")
                     }
                     norm == listOf("RETURN") || norm == listOf("ENTER") -> {
-                        val ok = a11y.performImeEnterOnFocused(snapPkg, snapWinId)
+                        val ok = a11y.performImeEnterOnFocused(snapPkg, snapWinId, expectedViewId, expectedClass)
                         finish(
                             ok,
                             "ime_enter",
@@ -600,7 +623,7 @@ class AndroidActionExecutor(
                         )
                     }
                     norm == listOf("TAB") -> {
-                        val ok = a11y.performTabForward(snapPkg, snapWinId)
+                        val ok = a11y.performTabForward(snapPkg, snapWinId, expectedViewId, expectedClass)
                         finish(ok, "focus_tab", error = if (ok) null else "当前无下一个可聚焦控件")
                     }
                     else -> {

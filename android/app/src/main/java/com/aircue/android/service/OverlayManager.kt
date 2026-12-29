@@ -35,6 +35,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -298,6 +299,47 @@ internal object PillLayoutHelper {
     }
 }
 
+/** Pure Kotlin clamping helper preserving direction for right-to-left / bottom-to-top lines and arrows. */
+internal object AnnotationGeometryHelper {
+    data class SegmentCoords(val x1: Float, val y1: Float, val x2: Float, val y2: Float)
+    data class BoxCoords(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    fun clampSegment(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): SegmentCoords {
+        val maxX = screenWidth.coerceAtLeast(1).toFloat()
+        val maxY = screenHeight.coerceAtLeast(1).toFloat()
+        return SegmentCoords(
+            x1 = x1.toFloat().coerceIn(0f, maxX),
+            y1 = y1.toFloat().coerceIn(0f, maxY),
+            x2 = x2.toFloat().coerceIn(0f, maxX),
+            y2 = y2.toFloat().coerceIn(0f, maxY),
+        )
+    }
+
+    fun clampBox(
+        leftPx: Int,
+        topPx: Int,
+        rightPx: Int,
+        bottomPx: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+    ): BoxCoords {
+        val maxX = screenWidth.coerceAtLeast(1).toFloat()
+        val maxY = screenHeight.coerceAtLeast(1).toFloat()
+        val l = minOf(leftPx, rightPx).toFloat().coerceIn(0f, (maxX - 1f).coerceAtLeast(0f))
+        val t = minOf(topPx, bottomPx).toFloat().coerceIn(0f, (maxY - 1f).coerceAtLeast(0f))
+        val r = maxOf(leftPx, rightPx).toFloat().coerceIn(l, maxX)
+        val b = maxOf(topPx, bottomPx).toFloat().coerceIn(t, maxY)
+        return BoxCoords(l, t, r, b)
+    }
+}
+
 /**
  * Native View+Canvas overlay manager:
  * - Click-through annotation / virtual pointer / red-cross calibration layer uses `TYPE_ACCESSIBILITY_OVERLAY`
@@ -313,8 +355,12 @@ class OverlayManager(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hideLock = Any()
-    private var hiddenRefCount = 0
+    private val activeHideDepth = AtomicInteger(0)
     private var hideReadyGate: CompletableDeferred<Unit>? = null
+    @Volatile private var annotationsHiddenForCapture = false
+    @Volatile private var pillHiddenForCapture = false
+    private var lastScreenWidth = 0
+    private var lastScreenHeight = 0
 
     private var annotationWindowManager: WindowManager? = null
     private var annotationView: AnnotationCanvasView? = null
@@ -451,53 +497,107 @@ class OverlayManager(
      * Reference-counted overlay suppression for full-display captures.
      * Avoids setting `TYPE_APPLICATION_OVERLAY` to `INVISIBLE` (preserves Android 15 FGS visibility
      * check) by transiently dropping alpha to 0 while hiding the annotation/pointer layer.
+     * Nested calls reuse the outer hide without waiting two extra Choreographer frames, and the
+     * two-frame wait runs ONLY when visible overlay pixels actually transition visible -> hidden.
      */
     suspend fun <T> withHiddenForCapture(
         hideAnnotations: Boolean = true,
         hidePillPixels: Boolean = true,
         block: suspend () -> T,
     ): T {
-        val hasVisibleContent = (hideAnnotations && annotationAttached && (annotationView?.hasDrawableContent() == true)) ||
-            (hidePillPixels && pillAttached && pillRoot?.visibility == View.VISIBLE)
-        if (!hasVisibleContent) {
-            return block()
-        }
         val gateToAwait: CompletableDeferred<Unit>
         val isLeader: Boolean
+        val needExtraAnnotations: Boolean
+        val needExtraPill: Boolean
         synchronized(hideLock) {
-            hiddenRefCount += 1
-            if (hiddenRefCount == 1) {
+            val depth = activeHideDepth.incrementAndGet()
+            if (depth == 1) {
                 val created = CompletableDeferred<Unit>()
                 hideReadyGate = created
                 gateToAwait = created
                 isLeader = true
+                needExtraAnnotations = false
+                needExtraPill = false
             } else {
                 gateToAwait = hideReadyGate ?: CompletableDeferred<Unit>().also { it.complete(Unit) }
                 isLeader = false
+                needExtraAnnotations = hideAnnotations && !annotationsHiddenForCapture
+                needExtraPill = hidePillPixels && !pillHiddenForCapture
             }
         }
         return try {
             if (isLeader) {
-                withContext(Dispatchers.Main.immediate) {
-                    if (hideAnnotations) annotationView?.visibility = View.INVISIBLE
-                    if (hidePillPixels) pillRoot?.alpha = 0f
-                }
-                try {
-                    awaitTwoFrames()
-                } finally {
+                val hasCandidate = (hideAnnotations && annotationAttached) || (hidePillPixels && pillAttached)
+                if (hasCandidate) {
+                    val transitioned = withContext(Dispatchers.Main.immediate) {
+                        var didHide = false
+                        val annView = annotationView
+                        if (hideAnnotations && annotationAttached && annView != null &&
+                            annView.visibility == View.VISIBLE && annView.hasDrawableContent()
+                        ) {
+                            annView.visibility = View.INVISIBLE
+                            annotationsHiddenForCapture = true
+                            didHide = true
+                        }
+                        val root = pillRoot
+                        if (hidePillPixels && pillAttached && root != null &&
+                            root.visibility == View.VISIBLE && root.alpha > 0f
+                        ) {
+                            root.alpha = 0f
+                            pillHiddenForCapture = true
+                            didHide = true
+                        }
+                        didHide
+                    }
+                    try {
+                        if (transitioned) {
+                            awaitTwoFrames()
+                        }
+                    } finally {
+                        gateToAwait.complete(Unit)
+                    }
+                } else {
                     gateToAwait.complete(Unit)
                 }
             } else {
                 gateToAwait.await()
+                if (needExtraAnnotations || needExtraPill) {
+                    val transitioned = withContext(Dispatchers.Main.immediate) {
+                        var didHide = false
+                        val annView = annotationView
+                        if (needExtraAnnotations && annotationAttached && annView != null &&
+                            annView.visibility == View.VISIBLE && annView.hasDrawableContent()
+                        ) {
+                            annView.visibility = View.INVISIBLE
+                            annotationsHiddenForCapture = true
+                            didHide = true
+                        }
+                        val root = pillRoot
+                        if (needExtraPill && pillAttached && root != null &&
+                            root.visibility == View.VISIBLE && root.alpha > 0f
+                        ) {
+                            root.alpha = 0f
+                            pillHiddenForCapture = true
+                            didHide = true
+                        }
+                        didHide
+                    }
+                    if (transitioned) {
+                        awaitTwoFrames()
+                    }
+                }
             }
             block()
         } finally {
             val shouldRestore = synchronized(hideLock) {
-                hiddenRefCount -= 1
-                if (hiddenRefCount <= 0) {
-                    hiddenRefCount = 0
+                val remaining = activeHideDepth.decrementAndGet()
+                if (remaining <= 0) {
+                    activeHideDepth.set(0)
                     hideReadyGate = null
-                    true
+                    val needRestore = annotationsHiddenForCapture || pillHiddenForCapture
+                    annotationsHiddenForCapture = false
+                    pillHiddenForCapture = false
+                    needRestore
                 } else {
                     false
                 }
@@ -628,6 +728,13 @@ class OverlayManager(
                     WindowInsets.Type.displayCutout(),
             )
         }.getOrNull()
+        // IME insets cannot be queried with getInsetsIgnoringVisibility; read live visibility so keyboard doesn't cover Emergency Stop.
+        val imeBottom = runCatching {
+            val liveIme = pillRoot?.rootWindowInsets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0
+            val curIme = wm.currentWindowMetrics.windowInsets.getInsets(WindowInsets.Type.ime()).bottom
+            val maxIme = metrics?.windowInsets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0
+            maxOf(liveIme, curIme, maxIme)
+        }.getOrDefault(0)
         return PillLayoutHelper.resolveSafePillBounds(
             screenWidth = screenW,
             screenHeight = screenH,
@@ -635,7 +742,7 @@ class OverlayManager(
                 left = sysInsets?.left ?: 0,
                 top = sysInsets?.top ?: 0,
                 right = sysInsets?.right ?: 0,
-                bottom = sysInsets?.bottom ?: 0,
+                bottom = maxOf(sysInsets?.bottom ?: 0, imeBottom),
             ),
             extraEdgeMarginX = dp(context, 10),
             extraTopMarginY = dp(context, 8),
@@ -651,6 +758,13 @@ class OverlayManager(
             val root = pillRoot ?: return@runOnMain
             val params = pillParams ?: return@runOnMain
             val safe = resolveSafePillBounds(root.context, wm)
+            if (lastScreenWidth > 0 && lastScreenHeight > 0 &&
+                (safe.screenWidth != lastScreenWidth || safe.screenHeight != lastScreenHeight)
+            ) {
+                annotationView?.clearAnnotations()
+            }
+            lastScreenWidth = safe.screenWidth
+            lastScreenHeight = safe.screenHeight
             val w = if (root.width > 0) root.width else {
                 root.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
                 root.measuredWidth
@@ -840,6 +954,13 @@ class OverlayManager(
                 clampPillToScreen()
             }
         }
+        // Re-clamp when soft keyboard (IME) insets appear or hide so Emergency Stop stays reachable.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (!pillUserDragging) {
+                clampPillToScreen()
+            }
+            v.onApplyWindowInsets(insets)
+        }
         return try {
             wm.addView(root, params)
             pillWindowManager = wm
@@ -847,6 +968,8 @@ class OverlayManager(
             pillRoot = root
             pillAttached = true
             pillUsingFallback = fallback
+            lastScreenWidth = safeInit.screenWidth
+            lastScreenHeight = safeInit.screenHeight
             root
         } catch (_: Exception) {
             null
@@ -1096,13 +1219,25 @@ class OverlayManager(
             }
             if (isHardBlock) {
                 pillConfirmTitle?.setTextColor(Color.rgb(255, 69, 58))
-                pillConfirmTitle?.text = "已拦截 · ${confirm.title}"
+                pillConfirmTitle?.text = if (confirm.reason.isNotBlank()) {
+                    "已拦截 · ${confirm.title}：${confirm.reason}"
+                } else {
+                    "已拦截 · ${confirm.title}"
+                }
                 pillAllowBtn?.visibility = View.GONE
                 pillDenyBtn?.text = "知道了"
             } else {
                 pillConfirmTitle?.setTextColor(Color.rgb(255, 214, 10))
-                pillConfirmTitle?.text = "${confirm.title}：${confirm.reason}"
+                pillConfirmTitle?.text = if (confirm.reason.isNotBlank()) {
+                    "${confirm.title}：${confirm.reason}"
+                } else {
+                    confirm.title
+                }
                 pillAllowBtn?.visibility = View.VISIBLE
+                val isHighRisk = confirm.riskLevel.equals("HIGH", ignoreCase = true)
+                (pillAllowBtn?.background as? GradientDrawable)?.setColor(
+                    if (isHighRisk) Color.rgb(255, 59, 48) else Color.rgb(52, 199, 89),
+                )
                 pillDenyBtn?.text = "取消"
             }
             if (confirm.detail.isBlank()) {
@@ -1184,6 +1319,11 @@ class OverlayManager(
         }
         private val pointerPath = Path()
         private val screenLoc = IntArray(2)
+        private val autoExpireRunnable = Runnable {
+            items = emptyList()
+            redCrossVisible = false
+            invalidate()
+        }
 
         val annotationCount: Int
             get() = items.size
@@ -1192,15 +1332,33 @@ class OverlayManager(
             items.isNotEmpty() || pointerVisible || rippleVisible || redCrossVisible
 
         fun setAnnotations(newItems: List<OverlayAnnotationItem>, newGeometry: ScreenGeometry) {
+            removeCallbacks(autoExpireRunnable)
             items = newItems
             geometry = newGeometry
+            if (newItems.isNotEmpty()) {
+                postDelayed(autoExpireRunnable, ANNOTATION_AUTO_EXPIRE_MS)
+            }
             invalidate()
         }
 
         fun clearAnnotations() {
+            removeCallbacks(autoExpireRunnable)
             items = emptyList()
             redCrossVisible = false
             invalidate()
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (oldw > 0 && oldh > 0 && (w != oldw || h != oldh)) {
+                clearAnnotations()
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(autoExpireRunnable)
+            stopAnimations()
+            super.onDetachedFromWindow()
         }
 
         fun glidePointer(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long) {
@@ -1269,37 +1427,66 @@ class OverlayManager(
             if (geom != null) {
                 for (item in items) {
                     val color = parseColor(item.colorHex)
-                    val px = item.leftPx.toFloat().coerceIn(0f, (geom.screenWidth - 1).coerceAtLeast(0).toFloat())
-                    val py = item.topPx.toFloat().coerceIn(0f, (geom.screenHeight - 1).coerceAtLeast(0).toFloat())
-                    val rx = item.rightPx.toFloat().coerceIn(px, geom.screenWidth.coerceAtLeast(1).toFloat())
-                    val by = item.bottomPx.toFloat().coerceIn(py, geom.screenHeight.coerceAtLeast(1).toFloat())
-                    val pw = (rx - px).coerceAtLeast(0f)
-                    val ph = (by - py).coerceAtLeast(0f)
                     strokePaint.color = color
+                    val labelX: Float
+                    val labelY: Float
                     when (item.shape.lowercase()) {
                         "circle" -> {
+                            val box = AnnotationGeometryHelper.clampBox(
+                                item.leftPx, item.topPx, item.rightPx, item.bottomPx,
+                                geom.screenWidth, geom.screenHeight,
+                            )
+                            val pw = (box.right - box.left).coerceAtLeast(0f)
+                            val ph = (box.bottom - box.top).coerceAtLeast(0f)
                             val r = (maxOf(pw, ph) * 0.5f).coerceAtLeast(28f)
-                            val cx = px + pw * 0.5f
-                            val cy = py + ph * 0.5f
+                            val cx = box.left + pw * 0.5f
+                            val cy = box.top + ph * 0.5f
                             canvas.drawCircle(cx, cy, r, strokePaint)
+                            labelX = box.left
+                            labelY = box.top
                         }
                         "arrow", "line" -> {
-                            canvas.drawLine(px, py, rx, by, strokePaint)
+                            val seg = AnnotationGeometryHelper.clampSegment(
+                                item.leftPx, item.topPx, item.rightPx, item.bottomPx,
+                                geom.screenWidth, geom.screenHeight,
+                            )
+                            canvas.drawLine(seg.x1, seg.y1, seg.x2, seg.y2, strokePaint)
                             if (item.shape.equals("arrow", ignoreCase = true)) {
-                                drawArrowHead(canvas, px, py, rx, by, color)
+                                drawArrowHead(canvas, seg.x1, seg.y1, seg.x2, seg.y2, color)
                             }
+                            labelX = minOf(seg.x1, seg.x2)
+                            labelY = minOf(seg.y1, seg.y2)
                         }
                         "cross" -> {
-                            drawRedCross(canvas, px + pw * 0.5f, py + ph * 0.5f)
+                            val box = AnnotationGeometryHelper.clampBox(
+                                item.leftPx, item.topPx, item.rightPx, item.bottomPx,
+                                geom.screenWidth, geom.screenHeight,
+                            )
+                            drawRedCross(canvas, (box.left + box.right) * 0.5f, (box.top + box.bottom) * 0.5f)
+                            labelX = box.left
+                            labelY = box.top
                         }
-                        "label" -> Unit
+                        "label" -> {
+                            val box = AnnotationGeometryHelper.clampBox(
+                                item.leftPx, item.topPx, item.rightPx, item.bottomPx,
+                                geom.screenWidth, geom.screenHeight,
+                            )
+                            labelX = box.left
+                            labelY = box.top
+                        }
                         else -> {
-                            val rect = RectF(px, py, maxOf(rx, px + 36f), maxOf(by, py + 28f))
+                            val box = AnnotationGeometryHelper.clampBox(
+                                item.leftPx, item.topPx, item.rightPx, item.bottomPx,
+                                geom.screenWidth, geom.screenHeight,
+                            )
+                            val rect = RectF(box.left, box.top, maxOf(box.right, box.left + 36f), maxOf(box.bottom, box.top + 28f))
                             canvas.drawRoundRect(rect, 14f, 14f, strokePaint)
+                            labelX = box.left
+                            labelY = box.top
                         }
                     }
                     if (item.label.isNotBlank()) {
-                        drawLabelBubble(canvas, px, (py - 16f).coerceAtLeast(48f), item.label, color)
+                        drawLabelBubble(canvas, labelX, (labelY - 16f).coerceAtLeast(48f), item.label, color)
                     }
                 }
             }
@@ -1403,5 +1590,9 @@ class OverlayManager(
                 else -> runCatching { Color.parseColor(cleaned) }.getOrDefault(Color.rgb(10, 132, 255))
             }
         }
+    }
+
+    companion object {
+        private const val ANNOTATION_AUTO_EXPIRE_MS = 12_000L
     }
 }

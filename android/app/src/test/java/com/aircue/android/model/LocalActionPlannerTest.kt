@@ -100,25 +100,36 @@ class LocalActionPlannerTest {
         val first = planner.plan("往下滑", s1, epoch = 10) as LocalPlanResult.ActionProposal
         assertEquals(Action.Scroll(500, 500, 0, -LocalActionPlanner.DEFAULT_SCROLL_DELTA), first.action)
 
+        // Planning alone MUST NOT prime continuation until recordScrollExecuted is called after dispatch succeeds!
+        assertNull(planner.plan("再滚一下", s1, epoch = 10))
+        planner.recordScrollExecuted(first.action as Action.Scroll, s1, epoch = 10)
+
         // Same window, same epoch, +10s -> allowed.
         now.addAndGet(10_000_000_000L)
         val second = planner.plan("再滚一下", s1, epoch = 10) as LocalPlanResult.ActionProposal
         assertEquals(first.action, second.action)
+        planner.recordScrollExecuted(second.action as Action.Scroll, s1, epoch = 10)
+
+        // Bare "继续" alone must NOT trigger continuation scrolling.
+        assertNull(planner.plan("继续", s1, epoch = 10))
 
         // Different window signature -> rejected.
         assertNull(planner.plan("再翻一页", snapshot(pkg = "com.feed", sig = "list_2"), epoch = 10))
 
         // Re-prime and test epoch change invalidation.
-        planner.plan("往上滑", s1, epoch = 10)
+        val up = planner.plan("往上滑", s1, epoch = 10) as LocalPlanResult.ActionProposal
+        planner.recordScrollExecuted(up.action as Action.Scroll, s1, epoch = 10)
         assertNull(planner.plan("再滑一下", s1, epoch = 11))
 
         // Re-prime and test TTL expiry (>15s).
-        planner.plan("往下滚", s1, epoch = 12)
+        val down = planner.plan("往下滚", s1, epoch = 12) as LocalPlanResult.ActionProposal
+        planner.recordScrollExecuted(down.action as Action.Scroll, s1, epoch = 12)
         now.addAndGet(16_000_000_000L)
-        assertNull(planner.plan("继续", s1, epoch = 12))
+        assertNull(planner.plan("继续滑", s1, epoch = 12))
 
         // Re-prime and test explicit resetContinuation().
-        planner.plan("往下滚", s1, epoch = 13)
+        val down2 = planner.plan("往下滚", s1, epoch = 13) as LocalPlanResult.ActionProposal
+        planner.recordScrollExecuted(down2.action as Action.Scroll, s1, epoch = 13)
         planner.resetContinuation()
         assertNull(planner.plan("再滚一下", s1, epoch = 13))
     }
@@ -188,5 +199,24 @@ class LocalActionPlannerTest {
         // Dictation keeps trailing particles verbatim
         val editSnap = snapshot(nodes = listOf(node(1, "", editable = true, focused = true)))
         assertEquals(Action.Text("你好呀"), (planner.plan("原样输入你好呀", editSnap, 1) as LocalPlanResult.ActionProposal).action)
+
+        // Question marks block global/device/open/scroll L0 routing, while dictation preserves them.
+        assertNull(planner.plan("返回？", null, 1))
+        assertNull(planner.plan("静音?", null, 1))
+        assertNull(planner.plan("打开设置？", null, 1, apps))
+        assertNull(planner.plan("下滑？", null, 1))
+        assertEquals(Action.Text("你好吗？"), (planner.plan("原样输入「你好吗？」", editSnap, 1) as LocalPlanResult.ActionProposal).action)
+
+        // Case-insensitive ASCII open/launch verbs with space boundary.
+        val enApps = listOf(InstalledAppInfo("com.android.chrome", "Chrome"))
+        assertEquals(Action.Activate("com.android.chrome"), (planner.plan("Open Chrome", null, 1, enApps) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Activate("com.android.chrome"), (planner.plan("LAUNCH Chrome", null, 1, enApps) as LocalPlanResult.ActionProposal).action)
+        assertNull(planner.plan("OpenChrome", null, 1, enApps))
+
+        // Horizontal scroll sign: finger swipe vs viewport scroll.
+        assertEquals(Action.Scroll(500, 500, LocalActionPlanner.DEFAULT_SCROLL_DELTA, 0), (planner.plan("向左滚", null, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Scroll(500, 500, LocalActionPlanner.DEFAULT_SCROLL_DELTA, 0), (planner.plan("scroll left", null, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Scroll(500, 500, -LocalActionPlanner.DEFAULT_SCROLL_DELTA, 0), (planner.plan("向右滚", null, 1) as LocalPlanResult.ActionProposal).action)
+        assertEquals(Action.Scroll(500, 500, -LocalActionPlanner.DEFAULT_SCROLL_DELTA, 0), (planner.plan("scroll right", null, 1) as LocalPlanResult.ActionProposal).action)
     }
 }

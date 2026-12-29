@@ -575,4 +575,120 @@ class EndpointAndProfileTest {
         )
         assertTrue(tools.contains("外放/杂音/自言自语"))
     }
+
+    @Test
+    fun validatedEnforcesSiwcOfficialHostClearsExtrasPreservesThinkingNoneAndRejectsRealtimeSystem() {
+        val badSub = ModelProfile(
+            name = "非法订阅地址",
+            providers = listOf(
+                ProviderPreset(
+                    id = "sub",
+                    name = "GPT 订阅",
+                    baseUrl = "https://evil.example/v1",
+                    apiProtocol = ApiProtocol.RESPONSES,
+                    model = "gpt-6.1-terra",
+                    authMode = ProviderAuthMode.CHATGPT_SUBSCRIPTION,
+                )
+            ),
+            activeProviderId = "sub",
+        )
+        var rejectedBadHost = false
+        try {
+            badSub.validated(allowIncomplete = false)
+        } catch (_: IllegalArgumentException) {
+            rejectedBadHost = true
+        }
+        assertTrue("SIWC non-official baseUrl must throw", rejectedBadHost)
+
+        val dirtySub = ModelProfile(
+            name = "订阅清理",
+            providers = listOf(
+                ProviderPreset(id = "vl", name = "VL", baseUrl = "https://api.openai.com/v1", model = "gpt-4o"),
+                ProviderPreset(
+                    id = "sub",
+                    name = "GPT 订阅",
+                    baseUrl = ChatGptSubscriptionManager.RESOURCE,
+                    apiProtocol = ApiProtocol.CHAT,
+                    model = "gpt-6.1-terra",
+                    authMode = ProviderAuthMode.CHATGPT_SUBSCRIPTION,
+                    groundingProviderId = "vl",
+                    realtimeUrlOverride = "wss://api.openai.com/v1/realtime",
+                    visionWebSocketUrl = "wss://api.openai.com/v1/realtime",
+                    capabilities = ProviderCapabilities(thinkingParameterStyle = ThinkingStyle.NONE),
+                ),
+            ),
+            activeProviderId = "sub",
+            useRealtimeVoiceChannel = true,
+            allowRealtimeScreen = true,
+        )
+        val cleaned = dirtySub.validated(allowIncomplete = false)
+        assertEquals(ApiProtocol.RESPONSES, cleaned.apiProtocol)
+        assertNull(cleaned.activeProvider.groundingProviderId)
+        assertNull(cleaned.activeProvider.realtimeUrlOverride)
+        assertNull(cleaned.activeProvider.visionWebSocketUrl)
+        assertFalse(cleaned.useRealtimeVoiceChannel)
+        assertEquals(ThinkingStyle.NONE, cleaned.activeProvider.capabilities.thinkingParameterStyle)
+        assertFalse(LiveModelRouting.sharedVoice(cleaned))
+        assertFalse(LiveModelRouting.canWarm(cleaned))
+        assertFalse(LiveModelRouting.hasDedicatedGroundingVL(cleaned))
+
+        val badRtSystem = ModelProfile(
+            name = "实时配系统听写",
+            providers = listOf(
+                ProviderPreset(id = "vl", name = "VL", baseUrl = "https://api.openai.com/v1", model = "gpt-4o")
+            ),
+            activeProviderId = "vl",
+            recognition = SpeechSource.SYSTEM,
+            useRealtimeVoiceChannel = true,
+            speechModel = "gpt-4o-realtime-preview",
+        )
+        var rejectedRtSystem = false
+        try {
+            badRtSystem.validated(allowIncomplete = false)
+        } catch (_: IllegalArgumentException) {
+            rejectedRtSystem = true
+        }
+        assertTrue("useRealtimeVoiceChannel=true with SYSTEM recognition must throw", rejectedRtSystem)
+    }
+
+    @Test
+    fun profileStoreProtectsCorruptCredentialsOnRollbackAndPreservesExplicitNullFixedTemperature() {
+        val dir = tempFolder.newFolder("corrupt-rollback-store")
+        val credsFile = java.io.File(dir, ProfileStore.CREDENTIALS_FILE_NAME)
+        val corruptText = "{corrupt-do-not-overwrite"
+        credsFile.writeText(corruptText)
+        val store = ProfileStore(dir, TestCipher())
+        assertTrue(store.isCredentialsCorrupt())
+        assertNull(store.snapshotEncryptedCredentialsOrNull())
+        val legacyBackup = store.snapshotEncryptedCredentials()
+        store.restoreEncryptedCredentials(legacyBackup)
+        store.restoreEncryptedCredentialsIfNotNull(null)
+        assertEquals("corrupt credentials file must never be overwritten with {}", corruptText, credsFile.readText())
+
+        val nullTempJson = """
+            {
+              "version": 1,
+              "activeProfile": {
+                "name": "空温度",
+                "providers": [
+                  {
+                    "id": "k",
+                    "name": "Kimi",
+                    "baseUrl": "https://api.moonshot.cn/v1",
+                    "apiProtocol": "chat_completions",
+                    "model": "kimi-k3-turbo",
+                    "capabilities": {
+                      "fixedTemperature": null
+                    }
+                  }
+                ],
+                "activeProviderId": "k"
+              },
+              "otherProfiles": []
+            }
+        """.trimIndent()
+        java.io.File(dir, ProfileStore.PROFILES_FILE_NAME).writeText(nullTempJson)
+        val reloaded = ProfileStore(dir, TestCipher()).loadSnapshot().activeProfile.activeProvider
+        assertNull("explicit fixedTemperature: null must stay null", reloaded.capabilities.fixedTemperature)
+    }
 }

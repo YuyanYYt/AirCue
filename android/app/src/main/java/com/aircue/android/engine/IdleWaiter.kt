@@ -74,9 +74,11 @@ class IdleWaiter(
         earlyExitPredicate: (suspend () -> Boolean)? = null,
         animCapOverrideMs: Long? = null,
         quietMsOverrideMs: Long? = null,
+        hardCapOverrideMs: Long? = null,
     ): SettleOutcome {
-        val effectiveQuietMs = (quietMsOverrideMs ?: quietMs).coerceIn(0L, hardCapMs)
-        val effectiveAnimCapMs = (animCapOverrideMs ?: animCapMs).coerceIn(effectiveQuietMs, hardCapMs)
+        val effectiveHardCapMs = (hardCapOverrideMs ?: hardCapMs).coerceAtLeast(0L)
+        val effectiveQuietMs = (quietMsOverrideMs ?: quietMs).coerceIn(0L, effectiveHardCapMs)
+        val effectiveAnimCapMs = (animCapOverrideMs ?: animCapMs).coerceIn(effectiveQuietMs, effectiveHardCapMs)
         val startNs = nanoClock()
         var lastActivityNs = startNs
         var sawChange = false
@@ -101,7 +103,7 @@ class IdleWaiter(
         try {
             // Observe uiChangeCount during initial dwell so early events stamp their arrival time
             // instead of resetting lastActivityNs to initialWaitDoneNs (double-sleep bug).
-            val initialWaitDoneNs = startNs + minInitialWaitMs.coerceIn(0L, hardCapMs) * 1_000_000L
+            val initialWaitDoneNs = startNs + minInitialWaitMs.coerceIn(0L, effectiveHardCapMs) * 1_000_000L
             while (true) {
                 if (isCancelled()) {
                     return SettleOutcome(SettleExitReason.CANCELLED, elapsedMsNow(), samples, sawChange, lastDelta)
@@ -154,7 +156,10 @@ class IdleWaiter(
                         lastActivityNs = nowNs
                         if (animatingSinceNs == null) animatingSinceNs = nowNs
                     } else if (!eventMoved) {
-                        animatingSinceNs = null
+                        val quietSoFar = (nanoClock() - lastActivityNs) / 1_000_000L
+                        if (quietSoFar >= effectiveQuietMs) {
+                            animatingSinceNs = null
+                        }
                     }
                 } else if (!eventMoved) {
                     val quietSoFar = (nanoClock() - lastActivityNs) / 1_000_000L
@@ -176,11 +181,11 @@ class IdleWaiter(
                     return SettleOutcome(SettleExitReason.ANIM_CAP, elapsedMs, samples, sawChange, lastDelta)
                 }
 
-                if (elapsedMs >= hardCapMs) {
+                if (elapsedMs >= effectiveHardCapMs) {
                     return SettleOutcome(SettleExitReason.HARD_CAP, elapsedMs, samples, sawChange, lastDelta)
                 }
 
-                val remainingToHard = (hardCapMs - elapsedMs).coerceAtLeast(1L)
+                val remainingToHard = (effectiveHardCapMs - elapsedMs).coerceAtLeast(1L)
                 var waitLeft = minOf(pollIntervalMs, remainingToHard)
                 while (waitLeft > 0L) {
                     if (isCancelled()) {

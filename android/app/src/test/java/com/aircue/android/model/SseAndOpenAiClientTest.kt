@@ -1062,4 +1062,92 @@ class SseAndOpenAiClientTest {
         assertFalse("tool error must not leak API key", secretErr.contains("sk-proj-"))
         assertTrue("tool error must mark secret as redacted: $secretErr", secretErr.contains("redacted"))
     }
+
+    @Test
+    fun replyAccumulatorGuardsEarlyClickNormalizesPcPrefixAndPreservesErrorCodeParam() {
+        // Reject non-operate tool name and drag/path payloads containing from/to/points.
+        val dragAcc = ReplyAccumulator(allowMicroBatch = false)
+        dragAcc.addJsonChunk("""{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"operate","arguments":"{\"kind\":\"click\",\"from\":{\"x\":10,\"y\":20},\"x\":30,\"y\":40,"}}]}}]}""")
+        assertNull(dragAcc.peekEarlyClick())
+
+        // Mixed pc.operate and operate across SSE events in single-action mode must not throw.
+        val mixedAcc = ReplyAccumulator(allowMicroBatch = false, allowPcNamespace = true)
+        mixedAcc.addJsonChunk("""{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"pc.operate"}}""")
+        mixedAcc.addJsonChunk("""{"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","call_id":"call_1","name":"operate","arguments":"{\"kind\":\"wait\",\"ms\":50}"}""")
+        mixedAcc.addJsonChunk("""{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","status":"completed","id":"fc_1","call_id":"call_1","name":"pc.operate","arguments":"{\"kind\":\"wait\",\"ms\":50}"}]}}""")
+        assertTrue(mixedAcc.ended)
+        assertEquals("operate", mixedAcc.toolCalls().single().name)
+
+        // response.incomplete checks explicit error object before max_output_tokens.
+        val incErrAcc = ReplyAccumulator()
+        var incErr = ""
+        try {
+            incErrAcc.addJsonChunk("""{"type":"response.incomplete","response":{"error":{"code":"quota_err","param":"model","message":"blocked"},"incomplete_details":{"reason":"max_output_tokens"}}}""")
+        } catch (e: ModelTransportException) {
+            incErr = e.message.orEmpty()
+        }
+        assertTrue("Expected error code/param preserved: $incErr", incErr.contains("code=quota_err") && incErr.contains("param=model"))
+
+        // response.failed preserves code and param (redacted).
+        var failedErr = ""
+        try {
+            ReplyAccumulator().addJsonChunk("""{"type":"response.failed","response":{"error":{"code":"invalid_request_error","param":"service_tier","message":"bad sk-proj-secret12345678"}}}""")
+        } catch (e: ModelTransportException) {
+            failedErr = e.message.orEmpty()
+        }
+        assertTrue(failedErr.contains("code=invalid_request_error"))
+        assertTrue(failedErr.contains("param=service_tier"))
+        assertFalse(failedErr.contains("sk-proj-secret12345678"))
+    }
+
+    @Test
+    fun thinkRescueSumsPriorUsageAndBudgetGateSeparatesAuthScopes() = runBlocking {
+        // 1) Think-Rescue sums prompt/completion/cached/miss tokens across pass 1 and pass 2.
+        var callCount = 0
+        val http = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                callCount++
+                val body = if (callCount == 1) {
+                    "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":30}},\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"text\":\"draft\"}]}]}}\n\n"
+                } else {
+                    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":80}},\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+                }
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("text/event-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+        val profile = ModelProfile(
+            name = "rescue-usage",
+            providers = listOf(
+                ProviderPreset(
+                    id = "p",
+                    name = "Local",
+                    baseUrl = "http://127.0.0.1:8080/v1",
+                    apiProtocol = ApiProtocol.RESPONSES,
+                    model = "thinker",
+                    thinking = ThinkingMode.MEDIUM,
+                )
+            ),
+            activeProviderId = "p",
+        )
+        val env = ModelRequestEnvelope(immutableSystemPrompt = "sys", probeTurn = ProbeTurn(text = "go"))
+        val completed = OpenAiCompatibleClient(httpClient = http).streamTurn(profile, "", env)
+        assertEquals(220, completed.usage.promptTokens)
+        assertEquals(60, completed.usage.completionTokens)
+        assertEquals(110, completed.usage.cachedPromptTokens)
+        assertEquals(110, completed.usage.cacheMissTokens)
+        assertTrue(completed.usage.usageAvailable)
+
+        // 2) ForegroundBudgetGate separates SIWC and api_key buckets on the same endpoint.
+        val gate = ForegroundBudgetGate()
+        gate.recordRateLimit("https://api.openai.com/v1", authScope = "siwc")
+        assertTrue(gate.isRateLimited("https://api.openai.com/v1", authScope = "siwc"))
+        assertFalse(gate.isRateLimited("https://api.openai.com/v1", authScope = "api_key"))
+        assertFalse(gate.isRateLimited("https://api.openai.com/v1"))
+    }
 }

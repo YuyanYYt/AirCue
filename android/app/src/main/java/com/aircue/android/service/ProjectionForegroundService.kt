@@ -24,6 +24,9 @@ import com.aircue.android.R
  */
 class ProjectionForegroundService : Service() {
 
+    @Volatile
+    private var foregroundStarted = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -37,22 +40,23 @@ class ProjectionForegroundService : Service() {
                         ServiceRuntimeBridge.emitEmergencyStop(SystemClock.elapsedRealtimeNanos())
                     }
                 } finally {
-                    teardown()
-                    stopSelf()
+                    teardown(clearPendingGrant = true)
+                    stopAfterMinimalForeground()
                 }
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                teardown()
-                stopSelf()
+                teardown(clearPendingGrant = true)
+                stopAfterMinimalForeground()
                 return START_NOT_STICKY
             }
         }
 
+        val grantEpoch = ServiceRuntimeBridge.currentProjectionEpoch()
         val grant = ServiceRuntimeBridge.consumeProjectionGrant()
         if (grant == null) {
             ServiceRuntimeBridge.reportServiceError("屏幕共享授权已失效或已被使用，请重新授权")
-            stopSelf()
+            stopAfterMinimalForeground()
             return START_NOT_STICKY
         }
 
@@ -65,6 +69,7 @@ class ProjectionForegroundService : Service() {
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
             )
+            foregroundStarted = true
             true
         } catch (e: SecurityException) {
             ServiceRuntimeBridge.reportServiceError("系统拒绝启动屏幕共享前台服务，请重新授予单次权限")
@@ -79,8 +84,8 @@ class ProjectionForegroundService : Service() {
         }
 
         if (!fgStarted) {
-            ServiceRuntimeBridge.clearActiveProjection()
-            stopSelf()
+            ServiceRuntimeBridge.clearActiveProjection(clearPendingGrant = false)
+            stopAfterMinimalForeground()
             return START_NOT_STICKY
         }
 
@@ -96,25 +101,52 @@ class ProjectionForegroundService : Service() {
         }
 
         if (projection == null) {
-            ServiceRuntimeBridge.clearActiveProjection()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            ServiceRuntimeBridge.clearActiveProjection(clearPendingGrant = false)
+            stopForegroundSafely()
             stopSelf()
             return START_NOT_STICKY
         }
 
         ServiceRuntimeBridge.reportServiceError(null)
-        ServiceRuntimeBridge.setActiveProjection(projection)
+        if (!ServiceRuntimeBridge.setActiveProjectionIfCurrent(projection, grantEpoch)) {
+            runCatching { projection.stop() }
+            stopForegroundSafely()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        teardown()
+        teardown(clearPendingGrant = false)
         super.onDestroy()
     }
 
-    private fun teardown() {
-        ServiceRuntimeBridge.clearActiveProjection()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+    private fun teardown(clearPendingGrant: Boolean) {
+        ServiceRuntimeBridge.clearActiveProjection(clearPendingGrant = clearPendingGrant)
+        stopForegroundSafely()
+    }
+
+    private fun stopForegroundSafely() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        foregroundStarted = false
+    }
+
+    /**
+     * Avoids Android 12–15 `ForegroundServiceDidNotStartInTimeException` when `onStartCommand`
+     * must abort after `startForegroundService()`: attempts a minimal `startForeground(...)`
+     * before immediately removing the notification and stopping self.
+     */
+    private fun stopAfterMinimalForeground() {
+        if (!foregroundStarted) {
+            runCatching {
+                VoiceForegroundService.ensureNotificationChannel(this)
+                startForeground(NOTIFICATION_ID, buildNotification(this))
+                foregroundStarted = true
+            }
+        }
+        stopForegroundSafely()
+        stopSelf()
     }
 
     companion object {
@@ -132,11 +164,11 @@ class ProjectionForegroundService : Service() {
                 context.startForegroundService(intent)
                 true
             } catch (e: SecurityException) {
-                ServiceRuntimeBridge.clearPendingProjectionGrant()
+                ServiceRuntimeBridge.clearPendingProjectionGrant(grant)
                 ServiceRuntimeBridge.reportServiceError("无法启动屏幕共享服务：权限被拒绝")
                 false
             } catch (e: Exception) {
-                ServiceRuntimeBridge.clearPendingProjectionGrant()
+                ServiceRuntimeBridge.clearPendingProjectionGrant(grant)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
                     ServiceRuntimeBridge.reportServiceError("后台无法启动屏幕共享，请回到前台授权")
                 } else {
@@ -151,7 +183,7 @@ class ProjectionForegroundService : Service() {
                 action = ACTION_STOP
             }
             runCatching { context.stopService(intent) }
-            ServiceRuntimeBridge.clearActiveProjection()
+            ServiceRuntimeBridge.clearActiveProjection(clearPendingGrant = true)
         }
 
         private fun buildNotification(context: Context): Notification {

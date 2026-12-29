@@ -49,7 +49,8 @@ class OpenAiCompatibleClient(
     private val nanoClock: NanoClock = NanoClock.SYSTEM,
     private val frameEncoder: FrameImageEncoder = DefaultFrameImageEncoder,
     private val sleepFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
-    private val onDiagnosticEvent: ((LatencyStage, String, Map<String, String>) -> Unit)? = null
+    private val onDiagnosticEvent: ((LatencyStage, String, Map<String, String>) -> Unit)? = null,
+    private val siwcManager: ChatGptSubscriptionManager? = null
 ) {
     private val client: OkHttpClient = AirCueHttpClient.withTimeouts(
         base = httpClient,
@@ -82,7 +83,7 @@ class OpenAiCompatibleClient(
     fun warmUp(profile: ModelProfile, apiKey: String) {
         try {
             val preset = profile.activeProvider
-            if (preset.apiProtocol.isRealtimeProtocol || preset.baseUrl.isBlank()) return
+            if (preset.isChatGptSubscription || preset.apiProtocol.isRealtimeProtocol || preset.baseUrl.isBlank()) return
             val normalizedEndpoint = EndpointValidator.normalize(preset.baseUrl)
             val apiBase = EndpointValidator.httpApiBase(normalizedEndpoint)
             if (apiBase.lowercase(Locale.ROOT).contains("/plan")) return
@@ -163,29 +164,51 @@ class OpenAiCompatibleClient(
     ): ModelStreamEvent.Completed {
         val preset = profile.activeProvider
         require(!preset.apiProtocol.isRealtimeProtocol) { "实时流 / WebRTC 模式不走 HTTP 请求。" }
-        val normalizedEndpoint = EndpointValidator.normalize(preset.baseUrl)
-        val cleanKey = apiKey.trim()
-        if (!EndpointValidator.isLocalEndpoint(normalizedEndpoint)) {
-            require(cleanKey.isNotEmpty() && cleanKey.none { it.isWhitespace() }) {
-                "请提供当前供应商的有效 API 密钥。"
-            }
+        val isSubscription = preset.isChatGptSubscription
+        val activeSiwc = if (isSubscription) {
+            siwcManager ?: throw SiwcException("GPT 订阅模块未初始化。")
+        } else {
+            null
         }
-        val apiBase = EndpointValidator.httpApiBase(normalizedEndpoint)
-        val targetUrl = apiBase + preset.apiProtocol.pathSuffix
-        val useTools = envelope.useTools && preset.useToolCalls && preset.capabilities.supportsToolCalls
+        val normalizedEndpoint: String
+        val targetUrl: String
+        val cleanKey: String
+        if (isSubscription) {
+            require(preset.apiProtocol == ApiProtocol.RESPONSES) { "GPT 订阅仅支持 Responses 协议。" }
+            targetUrl = activeSiwc!!.resolvedResponsesEndpoint()
+            normalizedEndpoint = ChatGptSubscriptionManager.RESOURCE
+            cleanKey = activeSiwc.bearerHeaderValue().removePrefix("Bearer ").trim()
+        } else {
+            normalizedEndpoint = EndpointValidator.normalize(preset.baseUrl)
+            cleanKey = apiKey.trim()
+            if (!EndpointValidator.isLocalEndpoint(normalizedEndpoint)) {
+                require(cleanKey.isNotEmpty() && cleanKey.none { it.isWhitespace() }) {
+                    "请提供当前供应商的有效 API 密钥。"
+                }
+            }
+            val apiBase = EndpointValidator.httpApiBase(normalizedEndpoint)
+            targetUrl = apiBase + preset.apiProtocol.pathSuffix
+        }
+        val useTools = if (isSubscription) {
+            envelope.useTools && preset.useToolCalls && preset.capabilities.supportsToolCalls
+        } else {
+            envelope.useTools && preset.useToolCalls && preset.capabilities.supportsToolCalls
+        }
         val enableParallel = useTools && envelope.allowMicroBatch && !envelope.guideMode &&
             !envelope.isReflection && preset.thinking == ThinkingMode.OFF
-        val includeStreamOptions = preset.apiProtocol == ApiProtocol.CHAT &&
+        val authScope = if (isSubscription) "siwc" else "api_key"
+        val cacheEndpointKey = if (isSubscription) "siwc:$normalizedEndpoint" else normalizedEndpoint
+        val includeStreamOptions = !isSubscription && preset.apiProtocol == ApiProtocol.CHAT &&
             supportsChatStreamIncludeUsage(normalizedEndpoint) &&
             normalizedEndpoint !in streamOptionsRejectedEndpoints
-        val includeParallelField = normalizedEndpoint !in parallelToolCallsRejectedEndpoints
-        val includeResponsesStore = preset.apiProtocol == ApiProtocol.RESPONSES &&
-            normalizedEndpoint !in responsesStoreRejectedEndpoints
-        val includePromptCacheKey = preset.apiProtocol == ApiProtocol.RESPONSES &&
+        val includeParallelField = isSubscription || normalizedEndpoint !in parallelToolCallsRejectedEndpoints
+        val includeResponsesStore = isSubscription || (preset.apiProtocol == ApiProtocol.RESPONSES &&
+            normalizedEndpoint !in responsesStoreRejectedEndpoints)
+        val includePromptCacheKey = !isSubscription && preset.apiProtocol == ApiProtocol.RESPONSES &&
             normalizedEndpoint !in responsesCacheKeyRejectedEndpoints
-        val thinkingKey = thinkingDisableKey(normalizedEndpoint, preset.model)
+        val thinkingKey = thinkingDisableKey(cacheEndpointKey, preset.model)
         val includeThinkingDisable = thinkingKey !in thinkingDisableRejectedEndpoints
-        val cacheKey = if (preset.apiProtocol == ApiProtocol.RESPONSES) {
+        val cacheKey = if (!isSubscription && preset.apiProtocol == ApiProtocol.RESPONSES) {
             computePromptCacheKey(
                 endpointKey = normalizedEndpoint,
                 model = preset.model,
@@ -196,13 +219,16 @@ class OpenAiCompatibleClient(
             null
         }
 
-        return budgetGate.withForeground(normalizedEndpoint) {
+        return budgetGate.withForeground(normalizedEndpoint, authScope = authScope) {
             val downgradeState = DowngradeState(
                 usedStreamOptions = includeStreamOptions,
                 usedParallelField = includeParallelField,
                 usedResponsesStore = includeResponsesStore,
                 usedPromptCacheKey = includePromptCacheKey,
-                usedThinkingDisable = includeThinkingDisable
+                usedThinkingDisable = includeThinkingDisable,
+                siwcManager = activeSiwc,
+                currentApiKey = cleanKey,
+                authScope = authScope
             )
             val initialAttempt = executeWithDowngradeLoop(
                 targetUrl = targetUrl,
@@ -227,11 +253,12 @@ class OpenAiCompatibleClient(
             val needsRescue = initial.reasoningText.isNotBlank() &&
                 (initial.finishReason == "length" || !initial.hasVisibleActionOrText)
             if (needsRescue) {
+                val priorUsage = initial.usage
                 val rescueEnvelope = envelope.copy(
                     allowMicroBatch = false,
                     maxOutputTokens = THINK_RESCUE_MAX_TOKENS
                 )
-                initial = executeWithDowngradeLoop(
+                val rescued = executeWithDowngradeLoop(
                     targetUrl = targetUrl,
                     apiKey = cleanKey,
                     normalizedEndpoint = normalizedEndpoint,
@@ -246,11 +273,13 @@ class OpenAiCompatibleClient(
                     state = downgradeState,
                     onEvent = onEvent
                 ).result
+                initial = rescued.copy(usage = mergeUsage(priorUsage, rescued.usage))
             } else if (initial.finishReason == "length") {
                 val currentLimit = defaultMaxOutputTokens(preset, envelope)
                 val expandedLimit = if (preset.thinking != ThinkingMode.OFF) 6144 else 1536
                 if (expandedLimit > currentLimit) {
-                    initial = executeWithDowngradeLoop(
+                    val priorUsage = initial.usage
+                    val expanded = executeWithDowngradeLoop(
                         targetUrl = targetUrl,
                         apiKey = cleanKey,
                         normalizedEndpoint = normalizedEndpoint,
@@ -265,6 +294,7 @@ class OpenAiCompatibleClient(
                         state = downgradeState,
                         onEvent = onEvent
                     ).result
+                    initial = expanded.copy(usage = mergeUsage(priorUsage, expanded.usage))
                 }
             }
 
@@ -316,31 +346,57 @@ class OpenAiCompatibleClient(
         includePromptCacheKey: Boolean = true,
         promptCacheKey: String? = null,
         includeThinkingDisable: Boolean = true,
-    ): String {
-        val obj = when (preset.apiProtocol) {
-            ApiProtocol.CHAT -> buildChatBody(
-                preset, envelope, useTools, enableParallel, includeStreamOptions,
-                includeParallelToolCalls, includeThinkingDisable, rescueReasoningText
-            )
-            ApiProtocol.RESPONSES -> {
-                val resolvedCacheKey = if (includePromptCacheKey) {
-                    promptCacheKey ?: computePromptCacheKey(
-                        endpointKey = runCatching { EndpointValidator.normalize(preset.baseUrl) }.getOrDefault(preset.baseUrl),
-                        model = preset.model,
-                        systemPrompt = envelope.immutableSystemPrompt,
-                        toolsJson = envelope.immutableToolsJson.orEmpty()
-                    )
-                } else {
-                    null
-                }
-                buildResponsesBody(
-                    preset, envelope, useTools, enableParallel, includeParallelToolCalls,
-                    includeResponsesStore, resolvedCacheKey, includeThinkingDisable, rescueReasoningText
+        siwc: ChatGptSubscriptionManager? = null,
+    ): String = buildRequestBodyObj(
+        preset = preset,
+        envelope = envelope,
+        useTools = useTools,
+        enableParallel = enableParallel,
+        includeStreamOptions = includeStreamOptions,
+        rescueReasoningText = rescueReasoningText,
+        includeParallelToolCalls = includeParallelToolCalls,
+        includeResponsesStore = includeResponsesStore,
+        includePromptCacheKey = includePromptCacheKey,
+        promptCacheKey = promptCacheKey,
+        includeThinkingDisable = includeThinkingDisable,
+        siwc = siwc
+    ).let { StrictJson.stringify(it, sortObjectKeys = true) }
+
+    private fun buildRequestBodyObj(
+        preset: ProviderPreset,
+        envelope: ModelRequestEnvelope,
+        useTools: Boolean,
+        enableParallel: Boolean,
+        includeStreamOptions: Boolean,
+        rescueReasoningText: String? = null,
+        includeParallelToolCalls: Boolean = true,
+        includeResponsesStore: Boolean = true,
+        includePromptCacheKey: Boolean = true,
+        promptCacheKey: String? = null,
+        includeThinkingDisable: Boolean = true,
+        siwc: ChatGptSubscriptionManager? = null,
+    ): JsonValue.Obj = when (preset.apiProtocol) {
+        ApiProtocol.CHAT -> buildChatBody(
+            preset, envelope, useTools, enableParallel, includeStreamOptions,
+            includeParallelToolCalls, includeThinkingDisable, rescueReasoningText
+        )
+        ApiProtocol.RESPONSES -> {
+            val resolvedCacheKey = if (includePromptCacheKey && siwc == null) {
+                promptCacheKey ?: computePromptCacheKey(
+                    endpointKey = runCatching { EndpointValidator.normalize(preset.baseUrl) }.getOrDefault(preset.baseUrl),
+                    model = preset.model,
+                    systemPrompt = envelope.immutableSystemPrompt,
+                    toolsJson = envelope.immutableToolsJson.orEmpty()
                 )
+            } else {
+                null
             }
-            ApiProtocol.REALTIME, ApiProtocol.WEBRTC -> throw IllegalArgumentException("实时协议不走 HTTP 请求。")
+            buildResponsesBody(
+                preset, envelope, useTools, enableParallel, includeParallelToolCalls,
+                includeResponsesStore, resolvedCacheKey, includeThinkingDisable, rescueReasoningText, siwc
+            )
         }
-        return StrictJson.stringify(obj, sortObjectKeys = true)
+        ApiProtocol.REALTIME, ApiProtocol.WEBRTC -> throw IllegalArgumentException("实时协议不走 HTTP 请求。")
     }
 
     private fun defaultMaxOutputTokens(preset: ProviderPreset, envelope: ModelRequestEnvelope): Int =
@@ -444,7 +500,8 @@ class OpenAiCompatibleClient(
         includeResponsesStore: Boolean,
         promptCacheKey: String?,
         includeThinkingDisable: Boolean,
-        rescueReasoningText: String?
+        rescueReasoningText: String?,
+        siwc: ChatGptSubscriptionManager? = null
     ): JsonValue.Obj {
         val input = mutableListOf<JsonValue>()
         for (turn in envelope.committedTurns) {
@@ -484,7 +541,7 @@ class OpenAiCompatibleClient(
         fields["temperature"] = JsonValue.NumDouble(preset.capabilities.fixedTemperature ?: 0.0)
         val maxTok = defaultMaxOutputTokens(preset, envelope)
         fields["max_output_tokens"] = JsonValue.NumInt(maxTok.toLong())
-        attachResponsesThinking(preset, fields, includeThinkingDisable)
+        attachResponsesThinking(preset, fields, includeThinkingDisable, isSubscription = siwc != null)
         if (useTools) {
             fields["tools"] = parseOrBuildTools(
                 rawToolsJson = envelope.immutableToolsJson,
@@ -514,6 +571,15 @@ class OpenAiCompatibleClient(
         } else {
             fields["text"] = StrictJson.objOf(
                 "format" to StrictJson.objOf("type" to JsonValue.Str("json_object"))
+            )
+        }
+        if (siwc != null) {
+            val isStructuredJson = envelope.requireStructuredJsonOutput || !useTools
+            siwc.fitResponsesBody(
+                fields = fields,
+                enableParallelToolCalls = enableParallel,
+                isStructuredJson = isStructuredJson,
+                usePriorityTier = true
             )
         }
         return JsonValue.Obj(fields)
@@ -654,8 +720,21 @@ class OpenAiCompatibleClient(
     private fun attachResponsesThinking(
         preset: ProviderPreset,
         fields: LinkedHashMap<String, JsonValue>,
-        includeThinkingDisable: Boolean
+        includeThinkingDisable: Boolean,
+        isSubscription: Boolean = false
     ) {
+        if (isSubscription) {
+            when (preset.thinking) {
+                ThinkingMode.PROVIDER_DEFAULT -> Unit
+                ThinkingMode.OFF -> if (includeThinkingDisable) {
+                    fields["reasoning"] = StrictJson.objOf("effort" to JsonValue.Str("none"))
+                }
+                ThinkingMode.ON -> fields["reasoning"] = StrictJson.objOf("effort" to JsonValue.Str("medium"))
+                ThinkingMode.LOW, ThinkingMode.MEDIUM, ThinkingMode.HIGH ->
+                    fields["reasoning"] = StrictJson.objOf("effort" to JsonValue.Str(preset.thinking.wireName))
+            }
+            return
+        }
         if (!preset.capabilities.supportsThinking) return
         val style = preset.capabilities.thinkingParameterStyle
         if (style == ThinkingStyle.NONE) return
@@ -700,18 +779,48 @@ class OpenAiCompatibleClient(
         val totalMs: Long
     )
 
+    private data class SentFlags(
+        val sentServiceTier: Boolean = false,
+        val sentReasoning: Boolean = false,
+        val sentParallelField: Boolean = false,
+        val sentResponsesStore: Boolean = false,
+        val sentPromptCacheKey: Boolean = false,
+        val sentStreamOptions: Boolean = false
+    )
+
     private data class DowngradeState(
         var usedStreamOptions: Boolean,
         var usedParallelField: Boolean,
         var usedResponsesStore: Boolean,
         var usedPromptCacheKey: Boolean,
-        var usedThinkingDisable: Boolean
+        var usedThinkingDisable: Boolean,
+        val siwcManager: ChatGptSubscriptionManager? = null,
+        var currentApiKey: String = "",
+        val authScope: String = "api_key",
+        var siwcRenewed: Boolean = false,
+        var siwcStreamRetriedTier: Boolean = false,
+        var siwcStreamRetriedReasoning: Boolean = false,
+        var lastSentFlags: SentFlags = SentFlags()
     )
 
     private data class AttemptResult(
         val result: StreamResult,
         val effectiveEnableParallel: Boolean
     )
+
+    private fun mergeUsage(first: TokenUsage, second: TokenUsage): TokenUsage {
+        if (!first.usageAvailable && !second.usageAvailable) return TokenUsage()
+        if (!first.usageAvailable) return second
+        if (!second.usageAvailable) return first
+        return TokenUsage(
+            promptTokens = first.promptTokens + second.promptTokens,
+            completionTokens = first.completionTokens + second.completionTokens,
+            totalTokens = first.totalTokens + second.totalTokens,
+            cachedPromptTokens = first.cachedPromptTokens + second.cachedPromptTokens,
+            cacheMissTokens = first.cacheMissTokens + second.cacheMissTokens,
+            usageAvailable = true
+        )
+    }
 
     private suspend fun executeWithDowngradeLoop(
         targetUrl: String,
@@ -737,25 +846,12 @@ class OpenAiCompatibleClient(
         var didParallelFormatFallback = false
         var attemptsLeft = 4
         while (true) {
-            val sentParallelField = useTools && state.usedParallelField && (
-                effectiveEnableParallel ||
-                    envelope.isReflection ||
-                    !(preset.thinking == ThinkingMode.OFF && preset.capabilities.forcedToolChoiceSupported)
-                )
-            val sentResponsesStore = preset.apiProtocol == ApiProtocol.RESPONSES && state.usedResponsesStore
-            val sentPromptCacheKey = preset.apiProtocol == ApiProtocol.RESPONSES && state.usedPromptCacheKey && cacheKey != null
-            val style = preset.capabilities.thinkingParameterStyle
-            val sentThinkingDisable = state.usedThinkingDisable &&
-                preset.capabilities.supportsThinking &&
-                preset.thinking == ThinkingMode.OFF &&
-                preset.capabilities.supportsThinkingDisable &&
-                (style == ThinkingStyle.REASONING_EFFORT ||
-                    (preset.apiProtocol == ApiProtocol.RESPONSES && style == ThinkingStyle.ENABLE_THINKING))
             try {
                 val result = executeWithRetry(
                     url = targetUrl,
-                    apiKey = apiKey,
+                    apiKey = if (state.siwcManager != null) state.currentApiKey else apiKey,
                     endpointKey = normalizedEndpoint,
+                    authScope = state.authScope,
                     preset = preset,
                     envelope = envelope,
                     useTools = useTools,
@@ -767,17 +863,25 @@ class OpenAiCompatibleClient(
                     promptCacheKey = cacheKey,
                     includeThinkingDisable = state.usedThinkingDisable,
                     rescueReasoningText = rescueReasoningText,
+                    siwc = state.siwcManager,
+                    onBuiltFlags = { state.lastSentFlags = it },
                     onEvent = onEvent
                 )
                 // Only persist the specific explicitly-named field(s) that recovered a successful request.
-                if (downgradedStreamOptions) streamOptionsRejectedEndpoints.add(normalizedEndpoint)
-                if (downgradedParallelField) parallelToolCallsRejectedEndpoints.add(normalizedEndpoint)
-                if (downgradedResponsesStore) responsesStoreRejectedEndpoints.add(normalizedEndpoint)
-                if (downgradedPromptCacheKey) responsesCacheKeyRejectedEndpoints.add(normalizedEndpoint)
-                if (downgradedThinkingDisable) thinkingDisableRejectedEndpoints.add(thinkingKey)
+                if (state.siwcManager == null) {
+                    if (downgradedStreamOptions) streamOptionsRejectedEndpoints.add(normalizedEndpoint)
+                    if (downgradedParallelField) parallelToolCallsRejectedEndpoints.add(normalizedEndpoint)
+                    if (downgradedResponsesStore) responsesStoreRejectedEndpoints.add(normalizedEndpoint)
+                    if (downgradedPromptCacheKey) responsesCacheKeyRejectedEndpoints.add(normalizedEndpoint)
+                    if (downgradedThinkingDisable) thinkingDisableRejectedEndpoints.add(thinkingKey)
+                } else if (downgradedThinkingDisable) {
+                    // thinkingKey for SIWC is prefixed with "siwc:" so it cannot contaminate non-SIWC caches.
+                    thinkingDisableRejectedEndpoints.add(thinkingKey)
+                }
                 return AttemptResult(result = result, effectiveEnableParallel = effectiveEnableParallel)
             } catch (e: ModelFormatException) {
-                val safeMsg = EndpointValidator.redactErrorSnippet(e.message ?: "format_error", 96)
+                val rawSafe = state.siwcManager?.redact(e.message ?: "format_error") ?: (e.message ?: "format_error")
+                val safeMsg = EndpointValidator.redactErrorSnippet(rawSafe, 96)
                 if (allowParallelFormatFallback && effectiveEnableParallel && !didParallelFormatFallback &&
                     isRecoverableToolFormatError(e.message, preset.capabilities.forcedToolChoiceSupported)
                 ) {
@@ -791,30 +895,55 @@ class OpenAiCompatibleClient(
                 val errDetails = mapOf("msg" to safeMsg)
                 telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "format_error", details = errDetails)
                 onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "format_error", errDetails)
+                if (state.siwcManager != null && rawSafe != e.message) {
+                    throw ModelFormatException(rawSafe, e)
+                }
                 throw e
             } catch (e: HttpStatusRejectedException) {
+                val siwc = state.siwcManager
+                val sentFlags = state.lastSentFlags
+                if (siwc != null && attemptsLeft > 0) {
+                    val (resolution, renewed) = siwc.handleHttpRefusal(
+                        statusCode = e.httpStatus,
+                        responseBytes = e.rawErrorBody ?: ByteArray(0),
+                        usedBearer = "Bearer ${state.currentApiKey}",
+                        alreadyRenewed = state.siwcRenewed,
+                        sentServiceTier = sentFlags.sentServiceTier,
+                        sentReasoning = sentFlags.sentReasoning
+                    )
+                    state.siwcRenewed = renewed
+                    if (resolution == ChatGptSubscriptionManager.RefusalResolution.RETRY) {
+                        state.currentApiKey = siwc.bearerHeaderValue().removePrefix("Bearer ").trim()
+                        attemptsLeft--
+                        continue
+                    }
+                }
                 val msg = e.message.orEmpty().lowercase(Locale.ROOT)
                 val nonDowngradeable = isNonDowngradeableHttp400(msg)
                 if (e.httpStatus != 400 || attemptsLeft <= 0 || nonDowngradeable) {
-                    val httpDetails = mapOf("msg" to EndpointValidator.redactErrorSnippet(e.message ?: "http_${e.httpStatus}", 96))
+                    val safeMsg = siwc?.redact(e.message ?: "http_${e.httpStatus}") ?: (e.message ?: "http_${e.httpStatus}")
+                    val httpDetails = mapOf("msg" to EndpointValidator.redactErrorSnippet(safeMsg, 96))
                     telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "http_${e.httpStatus}", details = httpDetails)
                     onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "http_${e.httpStatus}", httpDetails)
                     throw e
                 }
+                val sentThinkingDisable = state.usedThinkingDisable &&
+                    preset.thinking == ThinkingMode.OFF &&
+                    sentFlags.sentReasoning
                 when {
-                    state.usedStreamOptions && ("stream_options" in msg || "include_usage" in msg) -> {
+                    siwc == null && sentFlags.sentStreamOptions && ("stream_options" in msg || "include_usage" in msg) -> {
                         state.usedStreamOptions = false
                         downgradedStreamOptions = true
                     }
-                    sentParallelField && "parallel_tool_calls" in msg -> {
+                    siwc == null && sentFlags.sentParallelField && "parallel_tool_calls" in msg -> {
                         state.usedParallelField = false
                         downgradedParallelField = true
                     }
-                    sentPromptCacheKey && ("prompt_cache_key" in msg || "cache_key" in msg) -> {
+                    siwc == null && sentFlags.sentPromptCacheKey && ("prompt_cache_key" in msg || "cache_key" in msg) -> {
                         state.usedPromptCacheKey = false
                         downgradedPromptCacheKey = true
                     }
-                    sentResponsesStore && STORE_PARAM_REGEX.containsMatchIn(msg) -> {
+                    siwc == null && sentFlags.sentResponsesStore && STORE_PARAM_REGEX.containsMatchIn(msg) -> {
                         state.usedResponsesStore = false
                         downgradedResponsesStore = true
                     }
@@ -830,13 +959,46 @@ class OpenAiCompatibleClient(
                     }
                     else -> {
                         // Never blindly strip `store: false` or poison caches on generic HTTP 400s.
-                        val httpDetails = mapOf("msg" to EndpointValidator.redactErrorSnippet(e.message ?: "http_${e.httpStatus}", 96))
+                        val safeMsg = siwc?.redact(e.message ?: "http_${e.httpStatus}") ?: (e.message ?: "http_${e.httpStatus}")
+                        val httpDetails = mapOf("msg" to EndpointValidator.redactErrorSnippet(safeMsg, 96))
                         telemetry?.recordEvent(stage = LatencyStage.T6_MODEL_TOTAL, outcome = "http_${e.httpStatus}", details = httpDetails)
                         onDiagnosticEvent?.invoke(LatencyStage.T6_MODEL_TOTAL, "http_${e.httpStatus}", httpDetails)
                         throw e
                     }
                 }
                 attemptsLeft--
+            } catch (e: ModelTransportException) {
+                val siwc = state.siwcManager
+                if (siwc != null && e.httpStatus == 401 && attemptsLeft > 0) {
+                    val (resolution, renewed) = siwc.handleHttpRefusal(
+                        statusCode = 401,
+                        responseBytes = e.rawErrorBody ?: ByteArray(0),
+                        usedBearer = "Bearer ${state.currentApiKey}",
+                        alreadyRenewed = state.siwcRenewed,
+                        sentServiceTier = false,
+                        sentReasoning = state.lastSentFlags.sentReasoning
+                    )
+                    state.siwcRenewed = renewed
+                    if (resolution == ChatGptSubscriptionManager.RefusalResolution.RETRY) {
+                        state.currentApiKey = siwc.bearerHeaderValue().removePrefix("Bearer ").trim()
+                        attemptsLeft--
+                        continue
+                    }
+                }
+                if (siwc != null && e.httpStatus == 0 && e.rawErrorBody != null && attemptsLeft > 0) {
+                    val trouble = ChatGptSubscriptionManager.parseTrouble(e.rawErrorBody)
+                    val canRetryTier = trouble.param.contains("service_tier", ignoreCase = true) &&
+                        state.lastSentFlags.sentServiceTier && !state.siwcStreamRetriedTier
+                    val canRetryReasoning = trouble.param.contains("reasoning", ignoreCase = true) &&
+                        state.lastSentFlags.sentReasoning && !state.siwcStreamRetriedReasoning
+                    if (canRetryTier || canRetryReasoning) {
+                        if (canRetryTier) state.siwcStreamRetriedTier = true
+                        if (canRetryReasoning) state.siwcStreamRetriedReasoning = true
+                        attemptsLeft--
+                        continue
+                    }
+                }
+                throw e
             }
         }
     }
@@ -845,6 +1007,7 @@ class OpenAiCompatibleClient(
         url: String,
         apiKey: String,
         endpointKey: String,
+        authScope: String,
         preset: ProviderPreset,
         envelope: ModelRequestEnvelope,
         useTools: Boolean,
@@ -856,6 +1019,8 @@ class OpenAiCompatibleClient(
         promptCacheKey: String? = null,
         includeThinkingDisable: Boolean = true,
         rescueReasoningText: String? = null,
+        siwc: ChatGptSubscriptionManager? = null,
+        onBuiltFlags: (SentFlags) -> Unit = {},
         onEvent: suspend (ModelStreamEvent) -> Unit
     ): StreamResult {
         var transportRetriesLeft = 1
@@ -867,7 +1032,7 @@ class OpenAiCompatibleClient(
                     budgetMs = 4_000L,
                     sleepFn = sleepFn
                 ) {
-                    val bodyJson = buildRequestBodyJson(
+                    val bodyObj = buildRequestBodyObj(
                         preset = preset,
                         envelope = envelope,
                         useTools = useTools,
@@ -879,15 +1044,29 @@ class OpenAiCompatibleClient(
                         includePromptCacheKey = includePromptCacheKey,
                         promptCacheKey = promptCacheKey,
                         includeThinkingDisable = includeThinkingDisable,
+                        siwc = siwc,
                     )
+                    onBuiltFlags(
+                        SentFlags(
+                            sentServiceTier = bodyObj.fields.containsKey("service_tier"),
+                            sentReasoning = bodyObj.fields.containsKey("reasoning") || bodyObj.fields.containsKey("reasoning_effort"),
+                            sentParallelField = bodyObj.fields.containsKey("parallel_tool_calls"),
+                            sentResponsesStore = bodyObj.fields.containsKey("store"),
+                            sentPromptCacheKey = bodyObj.fields.containsKey("prompt_cache_key"),
+                            sentStreamOptions = bodyObj.fields.containsKey("stream_options")
+                        )
+                    )
+                    val bodyJson = StrictJson.stringify(bodyObj, sortObjectKeys = true)
                     executeSingleStream(
                         url = url,
                         apiKey = apiKey,
                         endpointKey = endpointKey,
+                        authScope = authScope,
                         bodyJson = bodyJson,
                         envelope = envelope,
                         allowMicroBatch = enableParallel,
                         sentIncludeStreamOptions = includeStreamOptions,
+                        siwc = siwc,
                         onEvent = onEvent
                     )
                 }
@@ -901,14 +1080,47 @@ class OpenAiCompatibleClient(
         }
     }
 
+    private fun handleStreamJsonChunk(
+        acc: ReplyAccumulator,
+        payload: String,
+        siwc: ChatGptSubscriptionManager?
+    ) {
+        try {
+            acc.addJsonChunk(payload)
+        } catch (e: ModelTransportException) {
+            if (siwc != null) {
+                val payloadBytes = payload.toByteArray(StandardCharsets.UTF_8)
+                val trouble = ChatGptSubscriptionManager.parseTrouble(payloadBytes)
+                if (trouble.code.isNotEmpty() || trouble.param.isNotEmpty()) {
+                    siwc.recordStreamError(trouble.code, trouble.param)
+                }
+                throw ModelTransportException(
+                    siwc.redact(e.message ?: "模型响应失败"),
+                    httpStatus = e.httpStatus,
+                    retryable = false,
+                    rawErrorBody = payloadBytes,
+                    cause = e
+                )
+            }
+            throw e
+        } catch (e: ModelFormatException) {
+            if (siwc != null) {
+                throw ModelFormatException(siwc.redact(e.message ?: "模型响应格式异常"), e)
+            }
+            throw e
+        }
+    }
+
     private suspend fun executeSingleStream(
         url: String,
         apiKey: String,
         endpointKey: String,
+        authScope: String,
         bodyJson: String,
         envelope: ModelRequestEnvelope,
         allowMicroBatch: Boolean,
         sentIncludeStreamOptions: Boolean,
+        siwc: ChatGptSubscriptionManager? = null,
         onEvent: suspend (ModelStreamEvent) -> Unit
     ): StreamResult {
         val reqBuilder = Request.Builder()
@@ -932,31 +1144,53 @@ class OpenAiCompatibleClient(
                     val status = resp.code
                     when (status) {
                         in 200..299 -> Unit
-                        401, 403 -> throw ModelTransportException(
-                            "密钥无效或没有该模型权限（$status）。",
-                            httpStatus = status,
-                            retryable = false
-                        )
+                        401, 403 -> {
+                            val rawErr = readBoundedErrorBytes(resp)
+                            val redacted = siwc?.redact("密钥无效或没有该模型权限（$status）。") ?: "密钥无效或没有该模型权限（$status）。"
+                            throw ModelTransportException(
+                                redacted,
+                                httpStatus = status,
+                                retryable = false,
+                                rawErrorBody = rawErr
+                            )
+                        }
                         429 -> {
+                            val rawErr = readBoundedErrorBytes(resp)
+                            if (siwc != null) {
+                                // Check terminal/quota SIWC codes (e.g. subscription_sharing_usage_limit_exceeded)
+                                // BEFORE recording a generic 120s rate-limit cooldown.
+                                siwc.handleHttpRefusal(
+                                    statusCode = 429,
+                                    responseBytes = rawErr,
+                                    usedBearer = "Bearer $apiKey",
+                                    alreadyRenewed = false,
+                                    sentServiceTier = false,
+                                    sentReasoning = false
+                                )
+                            }
                             val retryAfter = parseRetryAfterSeconds(resp.header("Retry-After"))
-                            budgetGate.recordRateLimit(endpointKey)
+                            budgetGate.recordRateLimit(endpointKey, authScope = authScope)
                             throw RateLimitException(endpointKey, retryAfter)
                         }
                         400, 404, 422 -> {
-                            val snippet = readErrorSnippet(resp)
+                            val rawErr = readBoundedErrorBytes(resp)
+                            val snippet = formatErrorSnippet(rawErr, siwc)
                             val detail = if (snippet.isNotEmpty()) "：$snippet" else ""
                             throw HttpStatusRejectedException(
                                 status,
-                                "服务拒绝了请求（HTTP $status）$detail"
+                                "服务拒绝了请求（HTTP $status）$detail",
+                                rawErrorBody = rawErr
                             )
                         }
                         else -> {
-                            val snippet = readErrorSnippet(resp)
+                            val rawErr = readBoundedErrorBytes(resp)
+                            val snippet = formatErrorSnippet(rawErr, siwc)
                             val detail = if (snippet.isNotEmpty()) "：$snippet" else ""
                             throw ModelTransportException(
                                 "模型服务返回 HTTP $status$detail",
                                 httpStatus = status,
-                                retryable = LiveModelRouting.isRetryableHttpStatus(status)
+                                retryable = LiveModelRouting.isRetryableHttpStatus(status),
+                                rawErrorBody = rawErr
                             )
                         }
                     }
@@ -966,7 +1200,9 @@ class OpenAiCompatibleClient(
                         allowMicroBatch = allowMicroBatch,
                         coordinateMode = envelope.coordinateMode,
                         imageWidth = envelope.probeTurn.imageWidth,
-                        imageHeight = envelope.probeTurn.imageHeight
+                        imageHeight = envelope.probeTurn.imageHeight,
+                        allowPcNamespace = siwc != null,
+                        allowRespondJson = siwc != null && (envelope.requireStructuredJsonOutput || !envelope.useTools)
                     )
                     var ttftRecorded = false
                     var ttftMs = 0L
@@ -988,7 +1224,7 @@ class OpenAiCompatibleClient(
                         val bytes = readBoundedBytes(body.byteStream(), ReplyAccumulator.MAX_TOTAL_BYTES)
                         currentCoroutineContext().ensureActive()
                         markFirstToken()
-                        acc.addJsonChunk(String(bytes, StandardCharsets.UTF_8))
+                        handleStreamJsonChunk(acc, String(bytes, StandardCharsets.UTF_8), siwc)
                         if (envelope.speakWhileExecuting) {
                             acc.drainSpokenDelta()?.takeIf { it.isNotEmpty() }?.let { onEvent(ModelStreamEvent.SpokenDelta(it)) }
                         }
@@ -1011,7 +1247,7 @@ class OpenAiCompatibleClient(
                                     }
                                     val wasFinished = acc.ended || acc.finishReason == "length"
                                     markFirstToken()
-                                    acc.addJsonChunk(payload)
+                                    handleStreamJsonChunk(acc, payload, siwc)
                                     if (!wasFinished) {
                                         acc.peekEarlyClick()?.let { (x, y) ->
                                             onEvent(ModelStreamEvent.EarlyClickPreview(x, y))
@@ -1047,7 +1283,7 @@ class OpenAiCompatibleClient(
                                         break
                                     }
                                     markFirstToken()
-                                    acc.addJsonChunk(payload)
+                                    handleStreamJsonChunk(acc, payload, siwc)
                                 }
                             }
                         }
@@ -1159,24 +1395,31 @@ class OpenAiCompatibleClient(
         return out.toByteArray()
     }
 
-    private fun readErrorSnippet(response: Response): String {
-        val body = response.body ?: return ""
+    private fun readBoundedErrorBytes(response: Response): ByteArray {
+        val body = response.body ?: return ByteArray(0)
         return try {
             val out = ByteArrayOutputStream()
             val buf = ByteArray(1024)
             var total = 0
             body.byteStream().use { input ->
-                while (total < 2048) {
-                    val n = input.read(buf, 0, minOf(buf.size, 2048 - total))
+                while (total < 4096) {
+                    val n = input.read(buf, 0, minOf(buf.size, 4096 - total))
                     if (n < 0) break
                     out.write(buf, 0, n)
                     total += n
                 }
             }
-            EndpointValidator.redactErrorSnippet(String(out.toByteArray(), StandardCharsets.UTF_8), 200)
+            out.toByteArray()
         } catch (_: Exception) {
-            ""
+            ByteArray(0)
         }
+    }
+
+    private fun formatErrorSnippet(bytes: ByteArray, siwc: ChatGptSubscriptionManager?): String {
+        if (bytes.isEmpty()) return ""
+        val raw = String(bytes, StandardCharsets.UTF_8)
+        val safe = siwc?.redact(raw) ?: raw
+        return EndpointValidator.redactErrorSnippet(safe, 200)
     }
 
     internal fun parseRetryAfterSeconds(raw: String?): Double? {

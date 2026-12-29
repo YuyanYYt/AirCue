@@ -2,6 +2,7 @@ package com.aircue.android.engine
 
 import com.aircue.android.model.LocalActionPlanner
 import com.aircue.android.model.LocalPlanResult
+import com.aircue.android.model.ModelPromptBuilder
 import com.aircue.android.safety.Action
 import com.aircue.android.safety.CoordinateMode
 import com.aircue.android.safety.DestructiveGuard
@@ -222,6 +223,85 @@ class HomophoneAndProgressGuardTest {
         }
         @Suppress("UNREACHABLE_CODE")
         SessionPhase.IDLE
+    }
+
+    @Test
+    fun proactiveNavigationIntentInjectsAndPrioritizesMapAppEvenFromUnrelatedApp() = runBlocking {
+        val manyAsciiApps = (1..75).map { "AppTool$it" } + listOf("微信", "网易云音乐", "高德地图", "百度地图")
+        val seenProbes = CopyOnWriteArrayList<String>()
+        var currentPkg = "com.example.reader"
+        val clock = FakeClock()
+        val kv = SharedVisionKVSession()
+        val profile = object : SessionProfilePort by TestProfilePort() {
+            override fun installedAppLabels(): List<String> = manyAsciiApps
+        }
+        val session = AirCueSession(
+            captureProvider = object : ScreenCaptureProvider {
+                override val activeSource = CaptureSource.A11Y_SCREENSHOT.wireName
+                override val isProjectionActive = false
+                override suspend fun captureFrame(expectedGeneration: Long?) =
+                    CaptureResult.Success(FakeFrame(geom, clock.advanceMs(10), expectedGeneration ?: 0L))
+                override suspend fun snapshotWindow(budget: ReadBudget) =
+                    snap(pkg = currentPkg, nodes = listOf(node(1, label = "发现")))
+                override fun currentGeometry() = geom
+            },
+            actionExecutor = object : ActionExecutor {
+                override suspend fun execute(action: Action, snapshot: WindowSnapshot?, geometry: ScreenGeometry, isSingleLineEditable: Boolean, controlledPasteAllowed: Boolean) =
+                    ExecutionOutcome(true, "gesture")
+                override suspend fun executeDeviceControl(type: DeviceControlType) = ExecutionOutcome(true, "device")
+                override fun cancelActiveGestures() = Unit
+            },
+            overlayController = FakeOverlay(),
+            systemGuard = FakeGuard(SystemGuardSnapshot(activePackage = currentPkg, isAccessibilityConnected = true)),
+            permissionNavigator = FakeNav(),
+            telemetry = LatencyTimeline(nanoClock = clock, snapshotMinIntervalMs = 0L),
+            modelPlanner = SessionModelPlanner { req ->
+                seenProbes.add(req.kvSnapshot.probeTurn.text)
+                PlannedModelStep(listOf(Action.Done("完成")), "OK")
+            },
+            localPlanner = SessionLocalPlanner { _, _ -> null },
+            profilePort = profile,
+            nanoClock = clock,
+            sharedKv = kv,
+            idleWaiter = IdleWaiter(quietMs = 1L, animCapMs = 5L, hardCapMs = 10L, pollIntervalMs = 1L, nanoClock = { clock.nowNanos() }, sleeper = { clock.advanceMs(it) }),
+        )
+        try {
+            // Implicit navigation goal from WeChat MUST include installed_apps with 高德地图 prioritized ahead of truncation.
+            session.submitUtterance("导航到虹桥机场")
+            assertEquals(SessionPhase.IDLE, awaitIdle(session))
+        val navProbe = seenProbes.first()
+        assertTrue("Navigation goal must inject installed_apps", navProbe.contains("installed_apps"))
+        assertTrue("高德地图 must not be truncated out", navProbe.contains("高德地图"))
+        assertTrue("高德地图 should rank ahead of unrelated ASCII apps", navProbe.indexOf("高德地图") < navProbe.indexOf("AppTool1"))
+
+        // Pure scroll inside a normal non-launcher app should still omit installed_apps.
+        kv.reset()
+        seenProbes.clear()
+        session.submitUtterance("向下滚动")
+        withTimeout(2_000L) { while (seenProbes.isEmpty()) delay(5) }
+        assertEquals(SessionPhase.IDLE, awaitIdle(session))
+        assertFalse("Pure scroll must not inject installed_apps", seenProbes.first().contains("installed_apps"))
+
+        // Goal started on AirCue itself should also expose installed_apps.
+        kv.reset()
+        currentPkg = "com.aircue.android"
+        seenProbes.clear()
+        session.submitUtterance("看看这个")
+        withTimeout(2_000L) { while (seenProbes.isEmpty()) delay(5) }
+        assertEquals(SessionPhase.IDLE, awaitIdle(session))
+        assertTrue("AirCue home screen should expose installed_apps", seenProbes.first().contains("installed_apps"))
+
+        val sysPrompt = ModelPromptBuilder.buildImmutableSystemPrompt(
+            guideMode = false,
+            useTools = true,
+            withElements = true,
+            speakWhileExecuting = false,
+            coordinateMode = CoordinateMode.NORMALIZED_1000,
+        )
+        assertTrue(sysPrompt.contains("主动判断并直接调用 activate"))
+        } finally {
+            session.close()
+        }
     }
 
     @Test
@@ -693,9 +773,62 @@ class HomophoneAndProgressGuardTest {
         try {
             sDead.submitUtterance("点发送")
             assertEquals(SessionPhase.IDLE, awaitIdle(sDead))
-            assertEquals("protected '发送' dead point must unblock when axDigest changes", 2, execSend.size)
+            assertEquals("protected '发送' must remain exempted from dead-point hard blocking", 3, execSend.size)
         } finally {
             sDead.close(); telemetry.close()
+        }
+
+        // 1b) Unprotected button ("详情") MUST be dead-point blocked on unchanged axDigest and unblock once axDigest changes.
+        val digestVersion2 = AtomicInteger(0)
+        val execDetail = CopyOnWriteArrayList<Action>()
+        val stepDetail = AtomicInteger(0)
+        val telemetryDetail = LatencyTimeline(nanoClock = clock, snapshotMinIntervalMs = 0L)
+        val sDetail = AirCueSession(
+            captureProvider = object : ScreenCaptureProvider {
+                override val activeSource = CaptureSource.MEDIA_PROJECTION.wireName
+                override val isProjectionActive = true
+                override suspend fun captureFrame(expectedGeneration: Long?) =
+                    CaptureResult.Success(FakeFrame(geom, clock.advanceMs(10), expectedGeneration ?: 0L))
+                override suspend fun snapshotWindow(budget: ReadBudget): WindowSnapshot {
+                    val v = digestVersion2.get()
+                    val extra = if (v > 0) listOf(node(99, label = "状态已更新_$v", bounds = IntRect(100, 100, 400, 160), clickable = false)) else emptyList()
+                    return snap(nodes = listOf(node(1, label = "详情", bounds = IntRect(400, 1000, 700, 1150))) + extra)
+                }
+                override fun currentGeometry() = geom
+            },
+            actionExecutor = object : ActionExecutor {
+                override suspend fun execute(action: Action, snapshot: WindowSnapshot?, geometry: ScreenGeometry, isSingleLineEditable: Boolean, controlledPasteAllowed: Boolean): ExecutionOutcome {
+                    execDetail.add(action)
+                    return ExecutionOutcome(true, "a11y_node")
+                }
+                override suspend fun executeDeviceControl(type: DeviceControlType) = ExecutionOutcome(true, "device")
+                override fun cancelActiveGestures() = Unit
+            },
+            overlayController = FakeOverlay(),
+            systemGuard = guard,
+            permissionNavigator = FakeNav(),
+            telemetry = telemetryDetail,
+            modelPlanner = SessionModelPlanner {
+                when (stepDetail.incrementAndGet()) {
+                    1 -> PlannedModelStep(listOf(Action.ClickElement(1)), "s1", targetLabel = "详情")
+                    2 -> {
+                        digestVersion2.set(1)
+                        PlannedModelStep(listOf(Action.ClickElement(1)), "s2", targetLabel = "详情")
+                    }
+                    3 -> PlannedModelStep(listOf(Action.ClickElement(1)), "s3", targetLabel = "详情")
+                    else -> PlannedModelStep(listOf(Action.Done("完成")), "done")
+                }
+            },
+            localPlanner = SessionLocalPlanner { _, _ -> null },
+            nanoClock = clock,
+            idleWaiter = IdleWaiter(quietMs = 5L, animCapMs = 20L, hardCapMs = 30L, pollIntervalMs = 5L, nanoClock = { clock.nowNanos() }, sleeper = { clock.advanceMs(it) }),
+        )
+        try {
+            sDetail.submitUtterance("点详情")
+            assertEquals(SessionPhase.IDLE, awaitIdle(sDetail))
+            assertEquals("unprotected '详情' dead point must unblock when axDigest changes", 2, execDetail.size)
+        } finally {
+            sDetail.close(); telemetryDetail.close()
         }
 
         // 2) Micro-batch [Click(searchBox), Text("陈涛"), Key("RETURN")] MUST trigger 4.5a soft intercept on Text("陈涛").

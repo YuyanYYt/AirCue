@@ -25,12 +25,16 @@ class FastBurstCycleDetector(
         val windowKey: String,
         val axDigest: Int,
         val packageName: String = "",
+        val highRisk: Boolean = false,
     )
 
+    private val lock = Any()
     private val entries = ArrayList<Entry>()
 
     fun reset() {
-        entries.clear()
+        synchronized(lock) {
+            entries.clear()
+        }
     }
 
     /**
@@ -42,15 +46,18 @@ class FastBurstCycleDetector(
         windowKey: String = "",
         axDigest: Int = 0,
         packageName: String = "",
+        highRisk: Boolean = false,
     ): Int {
         if (!hasSideEffect(action)) return 0
         val sig = signature(action)
         val pkg = packageName.ifBlank { windowKey.substringBefore('|', "") }
-        entries.add(Entry(action, sig, progressed, windowKey, axDigest, pkg))
-        if (entries.size > maxHistory) {
-            entries.removeAt(0)
+        synchronized(lock) {
+            entries.add(Entry(action, sig, progressed, windowKey, axDigest, pkg, highRisk))
+            if (entries.size > maxHistory) {
+                entries.removeAt(0)
+            }
+            return detectCycleLengthLocked()
         }
-        return detectCycleLength()
     }
 
     /**
@@ -61,15 +68,15 @@ class FastBurstCycleDetector(
     fun lastForbiddenHint(
         coordMode: CoordinateMode = CoordinateMode.NORMALIZED_1000,
         geometry: ScreenGeometry? = null,
-    ): String? {
-        val len = detectCycleLength()
-        if (len <= 0 || entries.isEmpty()) return null
+    ): String? = synchronized(lock) {
+        val len = detectCycleLengthLocked()
+        if (len <= 0 || entries.isEmpty()) return@synchronized null
         val recent = entries.takeLast(len)
             .map { formatActionHint(it.action, it.sig, coordMode, geometry) }
             .distinct()
             .joinToString(" / ")
-        val pkgPingPong = hasPackagePingPong()
-        return if (pkgPingPong) {
+        val pkgPingPong = hasPackagePingPongLocked()
+        if (pkgPingPong) {
             "检测到在两个应用之间反复切换循环（涉及：$recent），禁止继续按 BACK/HOME 或重复点击同一桌面图标；请直接调用 activate(app) 或换用页面内入口。"
         } else {
             "检测到重复无效动作循环（周期 $len，动作：$recent），请不要重复该操作，换用其他控件、坐标或先确认当前页面状态。"
@@ -132,7 +139,7 @@ class FastBurstCycleDetector(
         }
     }
 
-    private fun hasPackagePingPong(): Boolean {
+    private fun hasPackagePingPongLocked(): Boolean {
         if (entries.size < 4) return false
         val lastPkg = entries.last().packageName
         val prevPkg = entries[entries.lastIndex - 1].packageName
@@ -159,7 +166,9 @@ class FastBurstCycleDetector(
             distinctRun[m - 1] != distinctRun[m - 2]
     }
 
-    fun detectCycleLength(): Int {
+    fun detectCycleLength(): Int = synchronized(lock) { detectCycleLengthLocked() }
+
+    private fun detectCycleLengthLocked(): Int {
         val n = entries.size
         if (n < 2) return 0
 
@@ -179,18 +188,22 @@ class FastBurstCycleDetector(
             ) {
                 return 1
             }
-            // Rule 1C: Runaway ceiling
+            // Rule 1C: Runaway ceiling (12 for productive non-high-risk repeats, 5 for unprogressed/high-risk)
             var sameRun = 1
             for (idx in n - 2 downTo 0) {
                 if (entries[idx].sig == entries[n - 1].sig) sameRun++ else break
             }
-            if (sameRun >= PRODUCTIVE_PERIOD_1_CEILING) {
+            val anyUnprogressedOrHighRisk = (n - sameRun until n).any { idx ->
+                entries[idx].highRisk || !entries[idx].progressed
+            }
+            val ceiling = if (anyUnprogressedOrHighRisk) HIGH_RISK_PERIOD_1_CEILING else PRODUCTIVE_PERIOD_1_CEILING
+            if (sameRun >= ceiling) {
                 return 1
             }
         }
 
         // Surface package ping-pong guard (e.g. lark -> home -> lark -> home) resilient to bin/axDigest jitter
-        if (hasPackagePingPong()) {
+        if (hasPackagePingPongLocked()) {
             return 2
         }
 
@@ -214,8 +227,9 @@ class FastBurstCycleDetector(
     }
 
     companion object {
-        const val DEFAULT_MAX_HISTORY = 8
-        const val PRODUCTIVE_PERIOD_1_CEILING = 5
+        const val DEFAULT_MAX_HISTORY = 14
+        const val PRODUCTIVE_PERIOD_1_CEILING = 12
+        const val HIGH_RISK_PERIOD_1_CEILING = 5
 
         fun hasSideEffect(action: Action): Boolean = when (action) {
             is Action.Inspect,
@@ -254,9 +268,9 @@ class FastBurstCycleDetector(
         }
 
         fun signature(action: Action): String = when (action) {
-            is Action.Click -> "click:${action.button.lowercase()}:${action.count}@${bin40(action.x)},${bin40(action.y)}"
-            is Action.LongPress -> "long_press@${bin40(action.x)},${bin40(action.y)}"
-            is Action.Move -> "move@${bin40(action.x)},${bin40(action.y)}"
+            is Action.Click -> "click:${action.button.lowercase()}:${action.count}@${bin20(action.x)},${bin20(action.y)}"
+            is Action.LongPress -> "long_press@${bin20(action.x)},${bin20(action.y)}"
+            is Action.Move -> "move@${bin20(action.x)},${bin20(action.y)}"
             is Action.Scroll -> {
                 if (kotlin.math.abs(action.dy) >= kotlin.math.abs(action.dx)) {
                     if (action.dy >= 0) "vscroll:up" else "vscroll:dn"
@@ -281,7 +295,7 @@ class FastBurstCycleDetector(
                 } else if (kotlin.math.abs(dx) >= 150 && kotlin.math.abs(dy) * 2 <= kotlin.math.abs(dx)) {
                     if (dx >= 0) "hscroll:rt" else "hscroll:lt"
                 } else {
-                    "drag:${bin40(action.from.x)},${bin40(action.from.y)}->${bin40(action.to.x)},${bin40(action.to.y)}"
+                    "drag:${bin20(action.from.x)},${bin20(action.from.y)}->${bin20(action.to.x)},${bin20(action.to.y)}"
                 }
             }
             is Action.Stroke -> {
@@ -292,7 +306,7 @@ class FastBurstCycleDetector(
             else -> action::class.simpleName ?: "unknown"
         }
 
-        private fun bin40(v: Int): Int = (v / 40) * 40
+        private fun bin20(v: Int): Int = (v / 20) * 20
 
         private val TIMER_PATTERN = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?$")
         private fun looksLikeTimer(label: String): Boolean = TIMER_PATTERN.matches(label)

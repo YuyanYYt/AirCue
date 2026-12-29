@@ -42,6 +42,7 @@ class VoiceSessionController(
     private val usesSystemSpeechRecognizer: () -> Boolean = { false },
     private val onFatalStopRequested: ((reason: String) -> Unit)? = null,
     private val onRouteChanged: ((AudioRouteMode) -> Unit)? = null,
+    private val onTtsBargeIn: (() -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val generation = AtomicLong(0L)
@@ -81,6 +82,7 @@ class VoiceSessionController(
         },
         onTtsOnlyStop = { _, _ ->
             ttsManager.stopSpeaking(bargeIn = true)
+            onTtsBargeIn?.invoke()
         },
     )
 
@@ -212,6 +214,7 @@ class VoiceSessionController(
         sessionWithoutCapture.set(false)
         val now = clock.nowNanos()
         sessionStartedNanos.set(now)
+        lastOnsetNanos.set(0L)
         lastWordNanos.set(now)
 
         var createdSystemRecognizer = false
@@ -246,6 +249,8 @@ class VoiceSessionController(
                     if (generation.get() != gen) return
                     if (active) {
                         lastOnsetNanos.set(onsetNanos)
+                    } else {
+                        lastOnsetNanos.set(0L)
                     }
                     _events.tryEmit(VoiceEvent.SpeechActivity(active, onsetNanos))
                 }
@@ -424,18 +429,24 @@ class VoiceSessionController(
         if (generation.get() != gen) return
         val now = clock.nowNanos()
         packet.speechActivity?.let { active ->
-            if (active) lastOnsetNanos.set(now)
+            if (active) {
+                lastOnsetNanos.set(now)
+            } else {
+                lastOnsetNanos.set(0L)
+            }
             _events.tryEmit(VoiceEvent.SpeechActivity(active, now))
         }
         if (packet.text.isEmpty() && packet.parts.isEmpty()) return
+        val onsetForTelemetry = lastOnsetNanos.get()
         if (didHear.compareAndSet(false, true)) {
             reconnectAttempts.set(0L)
-            val onsetRef = lastOnsetNanos.get().takeIf { it > 0L } ?: sessionStartedNanos.get()
-            telemetry.recordDurationNanos("t2.asr_partial", (now - onsetRef).coerceAtLeast(0L))
+            if (onsetForTelemetry > 0L && now >= onsetForTelemetry) {
+                telemetry.recordDurationNanos("t2.asr_partial", now - onsetForTelemetry)
+            }
         }
         lastWordNanos.set(now)
 
-        val onset = lastOnsetNanos.get().takeIf { it > 0L } ?: now
+        val onset = onsetForTelemetry.takeIf { it > 0L } ?: now
         val result = transcriptProcessor.process(
             packet = packet,
             settled = packet.settled,
@@ -445,16 +456,17 @@ class VoiceSessionController(
         result.partialStop?.let { stopEvent ->
             _events.tryEmit(stopEvent)
         }
+        val dictationProtected = isDictationProtectedProvider()
         for (clause in result.clauses) {
             if (generation.get() != gen) return
             if (clause.text.isBlank()) continue
-            val stripped = ttsManager.stripLeadingSelfEcho(clause.text)
+            val stripped = if (dictationProtected) clause.text else ttsManager.stripLeadingSelfEcho(clause.text)
             if (stripped.isBlank()) continue
-            val dictationProtected = isDictationProtectedProvider()
             if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = false, dictationProtected = dictationProtected) &&
                 ttsManager.isSpeaking
             ) {
                 ttsManager.stopSpeaking(bargeIn = true)
+                onTtsBargeIn?.invoke()
                 continue
             }
             if (SpeechBargeIn.isStop(stripped, partial = false, dictationProtected = dictationProtected) &&
@@ -464,8 +476,8 @@ class VoiceSessionController(
                 onEmergencyStopSync(stripped, 0L, onset)
                 continue
             }
-            if (ttsManager.isLikelySelfEcho(stripped)) continue
-            if (stripped != clause.text && UnicodeCodePointUtils.normalized(stripped).length < 2) continue
+            if (!dictationProtected && ttsManager.isLikelySelfEcho(stripped)) continue
+            if (!dictationProtected && stripped != clause.text && UnicodeCodePointUtils.normalized(stripped).length < 2) continue
             _events.tryEmit(
                 VoiceEvent.FinalClause(
                     text = stripped,
@@ -476,16 +488,17 @@ class VoiceSessionController(
             )
         }
         result.livePartial?.let { lp ->
-            val stripped = ttsManager.stripLeadingSelfEcho(lp.tail)
+            val stripped = if (dictationProtected) lp.tail else ttsManager.stripLeadingSelfEcho(lp.tail)
             if (stripped.isBlank()) return@let
-            if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = true, dictationProtected = isDictationProtectedProvider()) &&
+            if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = true, dictationProtected = dictationProtected) &&
                 ttsManager.isSpeaking
             ) {
                 ttsManager.stopSpeaking(bargeIn = true)
+                onTtsBargeIn?.invoke()
                 return@let
             }
-            if (ttsManager.isLikelySelfEcho(stripped)) return@let
-            if (stripped != lp.tail && UnicodeCodePointUtils.normalized(stripped).length < 2) return@let
+            if (!dictationProtected && ttsManager.isLikelySelfEcho(stripped)) return@let
+            if (!dictationProtected && stripped != lp.tail && UnicodeCodePointUtils.normalized(stripped).length < 2) return@let
             _events.tryEmit(if (stripped == lp.tail) lp else lp.copy(tail = stripped))
         }
     }
@@ -617,13 +630,14 @@ class VoiceSessionController(
         }
         val tail = transcriptProcessor.finishPending()
         if (!tail.isNullOrBlank()) {
-            val stripped = ttsManager.stripLeadingSelfEcho(tail)
+            val dictationProtected = isDictationProtectedProvider()
+            val stripped = if (dictationProtected) tail else ttsManager.stripLeadingSelfEcho(tail)
             if (stripped.isNotBlank()) {
-                val dictationProtected = isDictationProtectedProvider()
                 if (SpeechBargeIn.isTtsOnlyStop(stripped, partial = false, dictationProtected = dictationProtected) &&
                     ttsManager.isSpeaking
                 ) {
                     ttsManager.stopSpeaking(bargeIn = true)
+                    onTtsBargeIn?.invoke()
                 } else if (SpeechBargeIn.isStop(stripped, partial = false, dictationProtected = dictationProtected) &&
                     (isBusyOrQueuedProvider() || ttsManager.isSpeaking)
                 ) {
@@ -631,8 +645,8 @@ class VoiceSessionController(
                     val onset = lastOnsetNanos.get().takeIf { it > 0L } ?: now
                     ttsManager.stopSpeaking(bargeIn = true)
                     onEmergencyStopSync(stripped, 0L, onset)
-                } else if (!ttsManager.isLikelySelfEcho(stripped) &&
-                    (stripped == tail || UnicodeCodePointUtils.normalized(stripped).length >= 2)
+                } else if ((dictationProtected || !ttsManager.isLikelySelfEcho(stripped)) &&
+                    (dictationProtected || stripped == tail || UnicodeCodePointUtils.normalized(stripped).length >= 2)
                 ) {
                     val now = clock.nowNanos()
                     val onset = lastOnsetNanos.get().takeIf { it > 0L } ?: now
@@ -669,6 +683,7 @@ class VoiceSessionController(
         consecutiveDroppedChunks.set(0L)
         cleanSendStreak.set(0L)
         reconnectAttempts.set(0L)
+        lastOnsetNanos.set(0L)
 
         val oldClient: StreamingAsrClient?
         val oldSend: Job?

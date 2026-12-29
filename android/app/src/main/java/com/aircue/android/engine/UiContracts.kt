@@ -90,6 +90,19 @@ data class MemoryEntryUi(
     val updatedAtMs: Long
 )
 
+data class SavedProviderUi(
+    val id: String,
+    val name: String,
+    val authMode: String,
+    val endpoint: String,
+    val model: String,
+    val protocol: String,
+    val coordinateMode: String,
+    val thinkingMode: String,
+    val isActive: Boolean,
+    val hasSavedKey: Boolean
+)
+
 data class ModelConfigUiState(
     val profiles: List<ProfileSummaryUi> = emptyList(),
     val activeProfileName: String = "",
@@ -103,7 +116,7 @@ data class ModelConfigUiState(
     val groundingEndpoint: String = "",
     val groundingModel: String = "",
     val coordinateMode: String = "NORMALIZED_1000", // "NORMALIZED_1000" | "IMAGE_PIXELS"
-    val thinkingMode: String = "off",               // "off" | "low" | "medium" | "high" | "provider_default"
+    val thinkingMode: String = "off",               // "off" | "low" | "medium" | "high" | "providerDefault"
     val dualBrainEnabled: Boolean = true,
     val strictMode: Boolean = false,
     val controlledPasteEnabled: Boolean = false,
@@ -121,7 +134,18 @@ data class ModelConfigUiState(
     val saveSuccess: String? = null,
     val longTermMemoryEnabled: Boolean = true,
     val speakWhileExecuting: Boolean = false,
-    val pace: String = "balanced"
+    val pace: String = "balanced",
+    val authMode: String = "api_key",
+    val chatGptSignedIn: Boolean = false,
+    val chatGptHasDirectScope: Boolean = false,
+    val chatGptEmail: String = "",
+    val chatGptIsAuthenticating: Boolean = false,
+    val chatGptStoppedReason: String? = null,
+    val chatGptAvailableModels: List<String> = emptyList(),
+    val chatGptModelsError: String? = null,
+    val chatGptActionError: String? = null,
+    val savedProviders: List<SavedProviderUi> = emptyList(),
+    val activeProviderId: String = ""
 )
 
 data class SafetyConfirmCardUi(
@@ -257,7 +281,9 @@ data class ProfileEditDraft(
     val clearSpeechApiKey: Boolean = false,
     val longTermMemoryEnabled: Boolean = true,
     val speakWhileExecuting: Boolean = false,
-    val pace: String = "balanced"
+    val pace: String = "balanced",
+    val authMode: String = "api_key",
+    val selectedProviderId: String? = null
 )
 
 /**
@@ -297,7 +323,12 @@ interface EngineUiController {
     fun onDuplicateActiveProfile()
     fun onDeleteProfile(name: String)
     fun onToggleCoordinateMode(coordinateMode: String)
+    fun onSelectProvider(providerId: String) {}
     fun onMigrateArkSpeechToOfficial() {}
+    fun onLoginChatGptSubscription(fresh: Boolean = false) {}
+    fun onCancelChatGptLogin() {}
+    fun onLogoutChatGptSubscription() {}
+    fun onRefreshChatGptModels() {}
     fun onRunCalibrationTest()
     fun onReportCalibrationFeedback(offsetSuspected: Boolean)
     fun onClearCalibrationOverlay() {}
