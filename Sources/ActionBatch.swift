@@ -36,6 +36,7 @@ struct ActionBatch: Sendable {
     ]
 
     private var remaining: [Action]
+    private var droppedRemaining: [Action] = []
     private let bundle: String
     private let pid: pid_t
     private let windowID: CGWindowID
@@ -155,31 +156,58 @@ struct ActionBatch: Sendable {
 
     mutating func invalidate() {
         remaining.removeAll()
+        droppedRemaining.removeAll()
         awaitingFeedback = false
         lastDispatchedChord = nil
         tabOriginFocusedFrame = nil
         pendingPostTabCheck = false
     }
 
+    private mutating func abortBatch() {
+        let dropped = remaining
+        invalidate()
+        droppedRemaining = dropped
+    }
+
+    /// Returns all remaining unexecuted actions (including any preserved when a guard in `next(...)`
+    /// aborted the batch) and calls `invalidate()`. Returns `[]` with zero allocations when already empty.
+    mutating func drainRemaining() -> [Action] {
+        if remaining.isEmpty && droppedRemaining.isEmpty {
+            invalidate()
+            return []
+        }
+        let drained: [Action]
+        if !remaining.isEmpty && !droppedRemaining.isEmpty {
+            drained = droppedRemaining + remaining
+        } else {
+            drained = !remaining.isEmpty ? remaining : droppedRemaining
+        }
+        invalidate()
+        return drained
+    }
+
     /// Circuit Breaker 1 & 2 (feedback + focus): record result of the just-dispatched action.
-    mutating func observed(_ feedback: ActionFeedback, action: Action) {
+    /// Returns any dropped remaining actions when an internal circuit breaker trips.
+    @discardableResult
+    mutating func observed(_ feedback: ActionFeedback, action: Action) -> [Action] {
         awaitingFeedback = false
         lastDispatchedKind = action.kind
         lastDispatchedChord = Self.normalizedChord(of: action)
         // A distant output is progress, but does not authorize queued key presses.
-        if feedback.evidence == .output { invalidate(); return }
+        if feedback.evidence == .output {
+            return drainRemaining()
+        }
         lastFeedbackEvidence = feedback.evidence
         lastFeedbackChanged = feedback.changed
         if !feedback.changed && feedback.evidence != .focusReady {
             if [.click, .clickElement].contains(action.kind) && remaining.first?.kind != .wait {
-                invalidate()
-                return
+                return drainRemaining()
             }
             if action.kind == .text || action.kind == .key {
-                invalidate()
-                return
+                return drainRemaining()
             }
         }
+        return []
     }
 
     /// Pops the next micro-batch action only if all 5 circuit breakers and form TAB guards pass on the fresh `Observation`.
@@ -192,13 +220,13 @@ struct ActionBatch: Sendable {
         guard !awaitingFeedback, !remaining.isEmpty else { return nil }
 
         guard TextInputGate.classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
-            invalidate()
+            abortBatch()
             return nil
         }
 
         // Circuit Breaker 1: Voice gate generation change (any pause/resume invalidates batch).
         if startGateGeneration != currentGateGeneration {
-            invalidate()
+            abortBatch()
             return nil
         }
 
@@ -208,37 +236,39 @@ struct ActionBatch: Sendable {
               frame.windowID == windowID,
               frame.ax.windowTitle == windowTitle,
               frame.effectiveWindowBounds.close(to: windowBounds, tolerance: 2) else {
-            invalidate()
+            abortBatch()
             return nil
         }
 
         // Circuit Breaker 3: Secure / password input protection (including Web/Electron protected items).
         guard !frame.ax.secure, !secureEventInput,
               frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
-            invalidate()
+            abortBatch()
             return nil
         }
         if let focused = frame.ax.focusedFrame,
            frame.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(focused) }) {
-            invalidate()
+            abortBatch()
             return nil
         }
 
-        var candidate = remaining.removeFirst()
+        // Peek BEFORE popping so a guard invalidation never loses `candidate` from `drainRemaining()`.
+        guard var candidate = remaining.first else { return nil }
         let candidateChord = Self.normalizedChord(of: candidate)
+        let hadPendingPostTabCheck = pendingPostTabCheck
+        var nextTabOrigin: CGRect?
 
         // Sticky Post-TAB Guard + Circuit Breaker 4: ANY action following a dispatched TAB must pass full focus-move verification.
-        if pendingPostTabCheck {
+        if hadPendingPostTabCheck {
             guard lastFeedbackEvidence == .focus,
                   Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
                   let curr = frame.ax.focusedFrame,
                   let origin = tabOriginFocusedFrame,
                   windowBounds.insetBy(dx: -2, dy: -2).contains(curr),
                   !origin.close(to: curr, tolerance: 4) else {
-                invalidate()
+                abortBatch()
                 return nil
             }
-            pendingPostTabCheck = false
         } else if candidate.kind == .text {
             let decision = TextInputGate.evaluate(
                 text: candidate.text ?? "",
@@ -248,7 +278,7 @@ struct ActionBatch: Sendable {
             )
             guard case .allow(let src, _) = decision,
                   src != .visualCaretFocus, src != .opaqueLocalEditState else {
-                invalidate()
+                abortBatch()
                 return nil
             }
             if src != .positiveKeypadWindow {
@@ -266,7 +296,7 @@ struct ActionBatch: Sendable {
                     focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
                 }
                 guard focusConfirmed else {
-                    invalidate()
+                    abortBatch()
                     return nil
                 }
             }
@@ -276,17 +306,16 @@ struct ActionBatch: Sendable {
         if candidateChord == "TAB" {
             guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
                   let origin = frame.ax.focusedFrame else {
-                invalidate()
+                abortBatch()
                 return nil
             }
-            tabOriginFocusedFrame = origin
-            pendingPostTabCheck = true
+            nextTabOrigin = origin
         }
 
         // Circuit Breaker 5: Re-bind any `clickElement` uniquely (defensive even though batch bans 2nd clicks).
         if candidate.kind == .clickElement, let id = candidate.id {
             guard let requested = controls.first(where: { $0.id == id }) else {
-                invalidate()
+                abortBatch()
                 return nil
             }
             let matches = frame.ax.items.filter { requested.corresponds(to: $0) }
@@ -300,18 +329,26 @@ struct ActionBatch: Sendable {
                 }
                 guard !requested.label.isEmpty,
                       controls.filter(sameIdentity).count == 1 else {
-                    invalidate()
+                    abortBatch()
                     return nil
                 }
                 let relocated = frame.ax.items.filter(sameIdentity)
                 guard relocated.count == 1 else {
-                    invalidate()
+                    abortBatch()
                     return nil
                 }
                 candidate.id = relocated[0].id
             }
         }
 
+        remaining.removeFirst()
+        if hadPendingPostTabCheck {
+            pendingPostTabCheck = false
+        }
+        if let nextTabOrigin {
+            tabOriginFocusedFrame = nextTabOrigin
+            pendingPostTabCheck = true
+        }
         awaitingFeedback = candidate.effect
         return candidate
     }

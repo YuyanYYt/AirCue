@@ -588,11 +588,17 @@ final class AXInspector: Sendable {
                          nonWindowControlCount: nonWindowControlCount)
     }
 
-    func hitTest(pid: pid_t, point: CGPoint) -> AXItem? {
+    func hitTest(pid: pid_t, point: CGPoint, allowSystemWideFallback: Bool = true) -> AXItem? {
         guard canRead(pid), !IsSecureEventInputEnabled(),
               let window = focusedWindow(pid: pid) else { return nil }
         var protected = false
-        let target = control(at: point, pid: pid, window: window, onProtected: { protected = true })
+        let target = control(
+            at: point,
+            pid: pid,
+            window: window,
+            allowSystemWideFallback: allowSystemWideFallback,
+            onProtected: { protected = true }
+        )
         return protected ? .protectedInput(at:point) : target?.item
     }
 
@@ -1021,10 +1027,15 @@ final class AXInspector: Sendable {
         return false
     }
 
-    private func control(at point: CGPoint, pid: pid_t, window: AXUIElement, onProtected: (() -> Void)? = nil)
-        -> (item: AXItem, element: AXUIElement)? {
+    private func control(
+        at point: CGPoint,
+        pid: pid_t,
+        window: AXUIElement,
+        allowSystemWideFallback: Bool = true,
+        onProtected: (() -> Void)? = nil
+    ) -> (item: AXItem, element: AXUIElement)? {
         let deadline = DispatchTime.now() + .milliseconds(140)
-        guard var current = topmost(at: point, pid: pid) else { return nil }
+        guard var current = topmost(at: point, pid: pid, allowSystemWideFallback: allowSystemWideFallback) else { return nil }
         for _ in 0..<5 {
             guard DispatchTime.now() < deadline, !Task.isCancelled,
                   !CFEqual(current, window), let node = readNode(current),

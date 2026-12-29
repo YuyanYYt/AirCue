@@ -15,15 +15,25 @@ struct LiveModelRouting: Sendable {
         return a == b
     }
 
+    static func sameEndpoint(_ lhs: ProviderPreset, _ rhs: ProviderPreset) -> Bool {
+        lhs.authMode == rhs.authMode && sameEndpoint(lhs.baseURL, rhs.baseURL)
+    }
+
+    static func sameEndpoint(_ lhs: Preferences, _ rhs: Preferences) -> Bool {
+        sameEndpoint(lhs.activeProvider, rhs.activeProvider)
+    }
+
     /// A separately configured visual WebSocket is independent of the speech
     /// channel. A shared recipient must additionally have permission to see.
     private static func sharedVoice(_ p: Preferences) -> Bool {
-        p.usesWebRTCVoiceSession && p.model.trimmed == p.effectiveWebRTCModel.trimmed &&
+        !p.isChatGPTSubscription &&
+            p.usesWebRTCVoiceSession && p.model.trimmed == p.effectiveWebRTCModel.trimmed &&
             sameEndpoint(p.activeEndpoint, p.effectiveWebRTCEndpoint)
     }
 
     static func canWarm(_ p: Preferences) -> Bool {
-        p.apiProtocol.isRealtimeProtocol && p.activeProvider.capabilities.supportsVision &&
+        !p.isChatGPTSubscription &&
+            p.apiProtocol.isRealtimeProtocol && p.activeProvider.capabilities.supportsVision &&
             DiscoveredModel.classify(p.model) != .textOnly &&
             !p.model.trimmed.isEmpty && (!sharedVoice(p) || p.allowsWebRTCScreen)
     }
@@ -99,6 +109,7 @@ struct LiveModelRouting: Sendable {
     /// True when the user configured a non-realtime HTTP visual grounding model
     /// distinct from the realtime stream, without forcing a thinking Director serially on Turn 1.
     static func hasDedicatedGroundingVL(_ source: Preferences) -> Bool {
+        guard !source.activeProvider.isChatGPTSubscription else { return false }
         let grounding = source.effectiveGroundingModel.trimmed
         guard !grounding.isEmpty,
               !DiscoveredModel.isRealtimeVision(grounding),
@@ -111,12 +122,12 @@ struct LiveModelRouting: Sendable {
               candidate.activeProvider.capabilities.supportsVision,
               !candidate.activeEndpoint.trimmed.isEmpty else { return false }
         if candidate.model.trimmed == source.model.trimmed &&
-            sameEndpoint(candidate.activeEndpoint, source.activeEndpoint) {
+            sameEndpoint(candidate, source) {
             return false
         }
         if let director = source.directorPreferences(),
            director.model.trimmed == candidate.model.trimmed,
-           sameEndpoint(director.activeEndpoint, candidate.activeEndpoint),
+           sameEndpoint(director, candidate),
            candidate.activeProvider.thinking != .off {
             return false
         }
@@ -125,10 +136,15 @@ struct LiveModelRouting: Sendable {
 
     init(_ source: Preferences, voiceCanSee: Bool? = nil, requireSiteEvidence: Bool = false,
          deepSelection: Bool = false, directorModel: String? = nil, practice: Bool = false) {
+        if source.activeProvider.isChatGPTSubscription {
+            reason = .http
+            stages = [source]
+            return
+        }
         let streaming = source.apiProtocol.isRealtimeProtocol
         let allowStream = Self.canStream(source, voiceCanSee: voiceCanSee)
         let independent = source.activeGroundingProvider.map {
-            !Self.sameEndpoint($0.baseURL, source.activeEndpoint)
+            !Self.sameEndpoint($0, source.activeProvider)
         } ?? false
         var alternatives = [Preferences]()
         func add(_ p: Preferences) {
@@ -136,7 +152,7 @@ struct LiveModelRouting: Sendable {
                   DiscoveredModel.classify(p.model) != .textOnly,
                   !p.model.trimmed.isEmpty, !p.activeEndpoint.trimmed.isEmpty else { return }
             let matches: (Preferences) -> Bool = {
-                $0.model.trimmed == p.model.trimmed && Self.sameEndpoint($0.activeEndpoint, p.activeEndpoint)
+                $0.model.trimmed == p.model.trimmed && Self.sameEndpoint($0, p)
             }
             guard !matches(source), !alternatives.contains(where: matches) else { return }
             alternatives.append(p)
@@ -214,8 +230,8 @@ struct LiveModelRouting: Sendable {
                   resolve: @escaping @Sendable (Preferences) throws -> Provider) async throws -> Provider? {
         guard stages.indices.contains(index) else { return nil }
         let next = stages[index]
-        if Self.sameEndpoint(current.preferences.activeEndpoint, next.activeEndpoint) {
-            return try Provider(next, token: current.token)
+        if Self.sameEndpoint(current.preferences, next) {
+            return try Provider(next, token: next.isChatGPTSubscription ? nil : current.token)
         }
         return try await Task.detached(priority: .userInitiated) { try resolve(next) }.value
     }

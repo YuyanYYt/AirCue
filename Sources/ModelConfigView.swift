@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 struct ModelConfigView: View {
     @ObservedObject var state: Session
@@ -42,7 +43,10 @@ struct ModelConfigView: View {
             saveBar
         }
         .frame(maxWidth: .infinity)
-        .onAppear { viewModel.loadIfNeeded(from: state) }
+        .onAppear {
+            viewModel.loadIfNeeded(from: state)
+            viewModel.refreshChatGPTStatus()
+        }
         .alert("放弃未保存的修改？", isPresented: $confirmDiscard) {
             Button("取消", role: .cancel) { nextAction = nil }
             Button("放弃修改", role: .destructive) { nextAction?(); nextAction = nil }
@@ -187,7 +191,10 @@ struct ModelConfigView: View {
                       value: form.speechTitle, badge: usesRealtimeWS ? "Realtime WS" : form.speechRoute.title)
             Divider().padding(.leading, 48)
             detailRow(.brain, icon: "viewfinder", title: "视觉模型",
-                      value: form.visionTitle, badge: visionBadge)
+                      value: form.visionTitle.isEmpty && form.activeProvider.isChatGPTSubscription
+                        ? (viewModel.chatgptStatus.ready ? "选择模型" : "待登录 GPT 订阅")
+                        : form.visionTitle,
+                      badge: visionBadge)
             Divider().padding(.leading, 48)
             detailRow(.advanced, icon: "slider.horizontal.3", title: "高级设置",
                       value: "动作输出、思考等级与任务规划", badge: form.effectiveOutputMode.shortBadge)
@@ -196,6 +203,10 @@ struct ModelConfigView: View {
 
     private var visionBadge: String {
         if viewModel.linked && form.activeGroundingProvider == nil { return "共用模型" }
+        if form.activeProvider.isChatGPTSubscription { return "GPT 订阅" }
+        if form.apiProtocol.isRealtimeProtocol && form.activeGroundingProvider?.isChatGPTSubscription == true {
+            return "GPT 订阅"
+        }
         let proto = form.apiProtocol.isRealtimeProtocol ? (form.activeGroundingProvider?.apiProtocol ?? form.apiProtocol) : form.apiProtocol
         return proto.isRealtimeProtocol ? "WebSocket" : proto.shortTitle
     }
@@ -322,6 +333,20 @@ struct ModelConfigView: View {
                 .buttonStyle(Soft(emphasis: true))
         } else {
             Card(10, padding: 12) {
+                HStack {
+                    SectionTitleBadge(icon: "waveform", title: "语音识别")
+                    Spacer(minLength: 1)
+                    Menu("常用语音预设") {
+                        ForEach(SpeechQuickPreset.allCases) { preset in
+                            if preset == .customWebSocket { Divider() }
+                            Button(preset.title) {
+                                viewModel.applySpeechPreset(preset)
+                            }
+                        }
+                    }
+                    .fixedSize()
+                    .controlSize(.small)
+                }
                 Picker("识别方式", selection: Binding(get: { form.speechRoute }, set: { viewModel.selectSpeech($0) })) {
                     ForEach(SpeechRoute.allCases.filter { $0 != .webRTC }) { route in
                         Text(route.title).tag(route)
@@ -374,23 +399,197 @@ struct ModelConfigView: View {
             }
         } else {
             Card(9, padding: 12) {
-                providerPicker
-                Picker("视觉协议", selection: Binding(get: { form.apiProtocol }, set: { viewModel.setVisualProtocol($0) })) {
-                    Text("Chat").tag(APIProtocol.chat)
-                    Text("Responses").tag(APIProtocol.responses)
-                    Text("WebSocket").tag(APIProtocol.realtime)
-                }.labelsHidden().pickerStyle(.segmented)
-                serviceFields(.primary)
-                if !form.apiProtocol.isRealtimeProtocol {
-                    labeledField("备用模型") { input("选填，同一接口的模型 ID", text: $viewModel.form.activeProvider.fallbackModel) }
-                    coordinateSpaceFields(coordinateSpaceBinding(for: .primary))
+                Picker("认证方式", selection: Binding(
+                    get: { form.activeProvider.authMode },
+                    set: { viewModel.setVisionAuthMode($0) }
+                )) {
+                    Text("API 接口").tag(ProviderAuthMode.apiKey)
+                    Text("GPT 订阅").tag(ProviderAuthMode.chatgptSubscription)
                 }
-                hint(form.apiProtocol.isRealtimeProtocol
-                     ? "需要支持实时图像输入与工具调用的 WebSocket 服务。"
-                     : "使用支持图片输入的 \(form.apiProtocol.pathSuffix) 接口。")
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .accessibilityLabel("视觉认证方式")
+
+                if form.activeProvider.isChatGPTSubscription {
+                    chatgptSubscriptionSection(for: .primary)
+                } else {
+                    providerPicker
+                    Picker("视觉协议", selection: Binding(get: { form.apiProtocol }, set: { viewModel.setVisualProtocol($0) })) {
+                        Text("Chat").tag(APIProtocol.chat)
+                        Text("Responses").tag(APIProtocol.responses)
+                        Text("WebSocket").tag(APIProtocol.realtime)
+                    }.labelsHidden().pickerStyle(.segmented)
+                    serviceFields(.primary)
+                    if !form.apiProtocol.isRealtimeProtocol {
+                        labeledField("备用模型") { input("选填，同一接口的模型 ID", text: $viewModel.form.activeProvider.fallbackModel) }
+                        coordinateSpaceFields(coordinateSpaceBinding(for: .primary))
+                    }
+                    hint(form.apiProtocol.isRealtimeProtocol
+                         ? "需要支持实时图像输入与工具调用的 WebSocket 服务。"
+                         : "使用支持图片输入的 \(form.apiProtocol.pathSuffix) 接口。")
+                }
             }
         }
-        if form.apiProtocol.isRealtimeProtocol { groundingEditor }
+        if form.apiProtocol.isRealtimeProtocol && !form.activeProvider.isChatGPTSubscription { groundingEditor }
+    }
+
+    @ViewBuilder private func chatgptSubscriptionSection(for slot: ModelSlot) -> some View {
+        let isGrounding = slot == .grounding
+        let currentModel = isGrounding ? (form.activeGroundingProvider?.model ?? form.activeProvider.fallbackModel) : form.model
+        VStack(alignment: .leading, spacing: 9) {
+            if viewModel.chatgptBusy {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(viewModel.chatgptMessage.isEmpty ? "正在处理 GPT 订阅登录…" : viewModel.chatgptMessage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button("取消") {
+                        viewModel.cancelChatGPTLogin()
+                    }
+                    .buttonStyle(Soft())
+                }
+            } else if viewModel.chatgptStatus.signedIn {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(viewModel.chatgptStatus.ready ? Color.green.opacity(0.85) : Color.orange)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(viewModel.chatgptStatus.email.trimmed.isEmpty ? "已登录" : viewModel.chatgptStatus.email.trimmed)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button("查看额度") {
+                        if let url = URL(string: ChatGPTSubscriptionManager.usageURL) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(Soft())
+                    Button("切换账号") {
+                        viewModel.loginChatGPT(fresh: true)
+                    }
+                    .buttonStyle(Soft())
+                    .disabled(blocked)
+                    Button("退出登录") {
+                        viewModel.logoutChatGPT()
+                    }
+                    .buttonStyle(Soft())
+                    .disabled(blocked)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("GPT 订阅账号")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("通过官方浏览器授权登录")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color.quiet)
+                    }
+                    Spacer(minLength: 4)
+                    Button("登录 GPT 订阅") {
+                        viewModel.loginChatGPT(fresh: false)
+                    }
+                    .buttonStyle(Filled(small: true))
+                    .disabled(blocked)
+                }
+            }
+
+            if !viewModel.chatgptBusy {
+                if let halted = viewModel.chatgptStatus.stoppedReason?.trimmed, !halted.isEmpty {
+                    HStack(spacing: 6) {
+                        Text(halted)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("重新登录") {
+                            viewModel.loginChatGPT(fresh: false)
+                        }
+                        .controlSize(.small)
+                        .disabled(blocked)
+                        Button("切换账号") {
+                            viewModel.loginChatGPT(fresh: true)
+                        }
+                        .controlSize(.small)
+                        .disabled(blocked)
+                    }
+                } else if viewModel.chatgptStatus.signedIn && !viewModel.chatgptStatus.hasDirectScope {
+                    HStack(spacing: 6) {
+                        Text("登录未授权 GPT 订阅调用权限，请重新登录并同意授权。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("重新授权") {
+                            viewModel.loginChatGPT(fresh: false)
+                        }
+                        .controlSize(.small)
+                        .disabled(blocked)
+                    }
+                } else if !viewModel.chatgptMessage.trimmed.isEmpty {
+                    Text(viewModel.chatgptMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Divider()
+
+            let fetchedModels = viewModel.catalogSlot == slot ? viewModel.discoveredModels : []
+            let modelBinding = providerText(slot, \.model)
+            let isFetching = viewModel.catalogSlot == slot && viewModel.fetchingModels
+            let modelLabel = isGrounding ? "定位模型" : "视觉模型"
+            labeledField(modelLabel) {
+                HStack(spacing: 6) {
+                    if !fetchedModels.isEmpty {
+                        let matchedCanonical = fetchedModels.first(where: { $0.id.caseInsensitiveCompare(currentModel) == .orderedSame })?.id
+                        Picker(modelLabel, selection: Binding(
+                            get: { matchedCanonical ?? currentModel },
+                            set: { modelBinding.wrappedValue = $0 }
+                        )) {
+                            if currentModel.trimmed.isEmpty {
+                                Text("选择模型").tag(currentModel)
+                            } else if !fetchedModels.contains(where: { $0.id.caseInsensitiveCompare(currentModel) == .orderedSame }) {
+                                Text(currentModel).tag(currentModel)
+                            }
+                            ForEach(fetchedModels) { item in
+                                Text(item.id).tag(item.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .accessibilityLabel(modelLabel)
+                    } else {
+                        input("登录后自动获取或输入模型 ID", text: modelBinding)
+                            .accessibilityLabel(modelLabel)
+                    }
+                    Button(isFetching ? "刷新中" : "刷新") {
+                        viewModel.fetchCatalog(slot)
+                    }
+                    .disabled(!viewModel.chatgptStatus.ready || isFetching || viewModel.chatgptBusy)
+                    .help("刷新 GPT 订阅可用模型列表")
+                }
+            }
+
+            if viewModel.catalogSlot == slot && !isFetching && fetchedModels.isEmpty && !viewModel.catalogStatus.trimmed.isEmpty {
+                hint(viewModel.catalogStatus)
+            }
+
+            hint(isGrounding
+                 ? "视觉定位使用 GPT 订阅，与实时语音通道独立鉴权。"
+                 : "视觉推理使用 GPT 订阅；语音识别独立使用下方所选服务。")
+        }
+        .onAppear {
+            viewModel.refreshChatGPTStatus()
+            if viewModel.chatgptStatus.ready &&
+                (viewModel.catalogSlot != slot || viewModel.discoveredModels.isEmpty) &&
+                !viewModel.fetchingModels {
+                viewModel.fetchCatalog(slot)
+            }
+        }
     }
 
     private var providerPicker: some View {
@@ -433,15 +632,31 @@ struct ModelConfigView: View {
                     .frame(maxWidth: 185)
             }
             if let gp = form.activeGroundingProvider {
-                labeledField("接口名称") { input("名称", text: providerText(.grounding, \.name)) }
-                Picker("定位协议", selection: Binding(get: { gp.apiProtocol }, set: { proto in
-                    viewModel.updateProvider(.grounding) { $0.apiProtocol = proto }
-                })) {
-                    Text("Chat").tag(APIProtocol.chat)
-                    Text("Responses").tag(APIProtocol.responses)
-                }.labelsHidden().pickerStyle(.segmented)
-                serviceFields(.grounding)
-                coordinateSpaceFields(coordinateSpaceBinding(for: .grounding))
+                Picker("定位认证", selection: Binding(
+                    get: { gp.authMode },
+                    set: { viewModel.setGroundingAuthMode($0) }
+                )) {
+                    Text("API 接口").tag(ProviderAuthMode.apiKey)
+                    Text("GPT 订阅").tag(ProviderAuthMode.chatgptSubscription)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .accessibilityLabel("定位认证方式")
+
+                if gp.isChatGPTSubscription {
+                    chatgptSubscriptionSection(for: .grounding)
+                    coordinateSpaceFields(coordinateSpaceBinding(for: .grounding))
+                } else {
+                    labeledField("接口名称") { input("名称", text: providerText(.grounding, \.name)) }
+                    Picker("定位协议", selection: Binding(get: { gp.apiProtocol }, set: { proto in
+                        viewModel.updateProvider(.grounding) { $0.apiProtocol = proto }
+                    })) {
+                        Text("Chat").tag(APIProtocol.chat)
+                        Text("Responses").tag(APIProtocol.responses)
+                    }.labelsHidden().pickerStyle(.segmented)
+                    serviceFields(.grounding)
+                    coordinateSpaceFields(coordinateSpaceBinding(for: .grounding))
+                }
             } else {
                 labeledField("定位模型") {
                     input("选填，留空由实时模型定位", text: Binding(
@@ -534,8 +749,19 @@ struct ModelConfigView: View {
                 ? (form.activeGroundingProvider != nil ? providerText(.grounding, \.model) : $viewModel.form.activeProvider.fallbackModel)
                 : providerText(.primary, \.model)
         )
+        let addressPrompt: String = {
+            if speech {
+                if form.activeProvider.isChatGPTSubscription {
+                    return "请输入语音服务 WebSocket / HTTP 地址（独立于 GPT 订阅）"
+                }
+                if !form.activeEndpoint.trimmed.isEmpty {
+                    return "留空复用视觉服务地址"
+                }
+            }
+            return "https://…/v1"
+        }()
         labeledField("服务地址") {
-            input(speech && !form.activeEndpoint.trimmed.isEmpty ? "留空复用视觉服务地址" : "https://…/v1", text: address)
+            input(addressPrompt, text: address)
                 .accessibilityLabel("服务地址")
         }
         if speech && form.usesArkPlanASR {
@@ -579,9 +805,10 @@ struct ModelConfigView: View {
     private func keyField(_ slot: ModelSlot, label: String) -> some View {
         let endpoint = viewModel.endpoint(slot)
         let speech = slot == .speech
+        let isChatGPTVision = form.activeProvider.isChatGPTSubscription
         let hasKey = speech ? Vault.hasDedicatedSpeechKey(endpoint) : Vault.hasSavedKey(endpoint)
         let shares = speech && (Vault.speechConfigured(endpoint) ||
-            (!viewModel.apiKeyInput.isEmpty && endpoint == form.activeEndpoint))
+            (!isChatGPTVision && !viewModel.apiKeyInput.isEmpty && endpoint == form.activeEndpoint))
         let prompt = hasKey ? "已在本机保存，留空保留" : (Endpoint.isLocal(endpoint) ? "本地服务可留空" : (shares ? "留空复用同地址密钥" : "粘贴 API Key"))
         let key = speech ? $viewModel.speechKeyInput : (slot == .grounding ? $viewModel.groundingKeyInput : $viewModel.apiKeyInput)
         return VStack(alignment: .leading, spacing: 5) {
@@ -591,7 +818,9 @@ struct ModelConfigView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5))
                         .accessibilityLabel(label)
-                        .help(speech ? "独立语音密钥优先，留空可复用相同地址的模型密钥" : "使用相同服务地址的方案共用密钥")
+                        .help(speech
+                              ? (isChatGPTVision ? "语音服务 API 密钥（独立于 GPT 订阅）" : "独立语音密钥优先，留空可复用相同地址的模型密钥")
+                              : "使用相同服务地址的方案共用密钥")
                         .onChange(of: key.wrappedValue) { _, _ in viewModel.feedback = nil }
                     if hasKey && key.wrappedValue.isEmpty {
                         Button("清除") { clearSlot = slot }
@@ -599,7 +828,7 @@ struct ModelConfigView: View {
                     }
                 }
             }
-            if speech && Vault.hasDedicatedSpeechKey(endpoint) && Vault.hasSavedKey(endpoint) {
+            if speech && !isChatGPTVision && Vault.hasDedicatedSpeechKey(endpoint) && Vault.hasSavedKey(endpoint) {
                 HStack(spacing: 6) {
                     Label("独立语音密钥生效中", systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5, weight: .medium))
@@ -740,39 +969,47 @@ struct ModelConfigView: View {
         let director = form.directorPreferences()
         let liveOnly = form.apiProtocol.isRealtimeProtocol && (form.effectiveGroundingModel.isEmpty ||
                                                                DiscoveredModel.isRealtimeVision(form.effectiveGroundingModel))
+        let isChatGPT = target.isChatGPTSubscription
+        let eligibleDirectors = form.providers.filter { !$0.isChatGPTSubscription && $0.apiProtocol != .webrtc }
         return VStack(spacing: 10) {
             Card(9, padding: 12) {
                 SectionTitleBadge(icon: "curlybraces", title: "动作输出与思考")
                 if liveOnly {
                     hint("实时模型通过工具调用输出动作。配置独立定位模型后可以调整输出格式和思考等级。")
                 } else {
-                    labeledField("输出格式") {
-                        Picker("输出格式", selection: Binding(get: {
-                            target.useToolCalls && target.capabilities.supportsToolCalls
-                        }, set: { useTools in
-                            viewModel.updateProvider(slot) {
-                                $0.useToolCalls = useTools
-                                if useTools { $0.capabilities.supportsToolCalls = true }
-                            }
-                        })) {
-                            Text("工具调用").tag(true)
-                            Text("JSON").tag(false)
-                        }.pickerStyle(.segmented).labelsHidden()
+                    if !isChatGPT {
+                        labeledField("输出格式") {
+                            Picker("输出格式", selection: Binding(get: {
+                                target.useToolCalls && target.capabilities.supportsToolCalls
+                            }, set: { useTools in
+                                viewModel.updateProvider(slot) {
+                                    $0.useToolCalls = useTools
+                                    if useTools { $0.capabilities.supportsToolCalls = true }
+                                }
+                            })) {
+                                Text("工具调用").tag(true)
+                                Text("JSON").tag(false)
+                            }.pickerStyle(.segmented).labelsHidden()
+                        }
                     }
                     labeledField("思考等级") {
                         thinkingPicker(Binding(get: { target.thinking }, set: { mode in
                             viewModel.updateProvider(slot) { $0.thinking = mode }
-                        })).disabled(!info.supported)
+                        })).disabled(!isChatGPT && !info.supported)
                     }
-                    labeledField("参数字段") {
-                        Picker("参数字段", selection: Binding(get: { target.capabilities.thinkingParameterStyle }, set: { style in
-                            viewModel.updateProvider(slot) {
-                                $0.capabilities.thinkingParameterStyle = style
-                                $0.capabilities.supportsThinking = style != .none
-                            }
-                        })) {
-                            ForEach(ProviderCapabilities.ThinkingStyle.allCases) { style in Text(style.shortLabel).tag(style) }
-                        }.labelsHidden()
+                    if isChatGPT {
+                        hint("GPT 订阅模式自动使用 Responses 工具调用与 reasoning.effort 参数。")
+                    } else {
+                        labeledField("参数字段") {
+                            Picker("参数字段", selection: Binding(get: { target.capabilities.thinkingParameterStyle }, set: { style in
+                                viewModel.updateProvider(slot) {
+                                    $0.capabilities.thinkingParameterStyle = style
+                                    $0.capabilities.supportsThinking = style != .none
+                                }
+                            })) {
+                                ForEach(ProviderCapabilities.ThinkingStyle.allCases) { style in Text(style.shortLabel).tag(style) }
+                            }.labelsHidden()
+                        }
                     }
                 }
             }
@@ -784,11 +1021,11 @@ struct ModelConfigView: View {
                 if form.dualBrainEnabled {
                     labeledField("规划接口") {
                         Picker("规划接口", selection: Binding(
-                            get: { form.directorProviderID ?? "" },
+                            get: { eligibleDirectors.contains(where: { $0.id == form.directorProviderID }) ? (form.directorProviderID ?? "") : "" },
                             set: { viewModel.form.directorProviderID = $0.isEmpty ? nil : $0 }
                         )) {
                             Text("自动选择").tag("")
-                            ForEach(form.providers) { preset in Text(preset.name).tag(preset.id) }
+                            ForEach(eligibleDirectors) { preset in Text(preset.name).tag(preset.id) }
                         }.labelsHidden()
                     }
                     labeledField("规划模型") {

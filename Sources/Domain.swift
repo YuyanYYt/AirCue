@@ -26,6 +26,8 @@ enum TargetMoved:LocalizedError {
 extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Layer A firewall: zero-false-positive structured secret redaction ONLY.
+    /// Never matches 13-19 digit order IDs/timestamps, UUIDs/Git SHAs, `ep-`/`pk-`, or natural-language phrases.
     var redacted: String {
         let scalars = Array(self.unicodeScalars)
         let n = scalars.count
@@ -33,15 +35,28 @@ extension String {
         out.reserveCapacity(self.utf8.count)
         var i = 0
 
-        func isIdentChar(_ u: UnicodeScalar) -> Bool {
+        func isASCIIAlnum(_ u: UnicodeScalar) -> Bool {
             (u.value >= 97 && u.value <= 122) || (u.value >= 65 && u.value <= 90)
-                || (u.value >= 48 && u.value <= 57) || u == "_" || u == "-"
+                || (u.value >= 48 && u.value <= 57)
+        }
+        func isIdentChar(_ u: UnicodeScalar) -> Bool {
+            isASCIIAlnum(u) || u == "_" || u == "-"
+        }
+        func isGitHubTokenChar(_ u: UnicodeScalar) -> Bool {
+            isASCIIAlnum(u) || u == "_"
+        }
+        func isSlackTokenChar(_ u: UnicodeScalar) -> Bool {
+            isASCIIAlnum(u) || u == "-"
         }
         func isTokenBodyChar(_ u: UnicodeScalar) -> Bool {
             isIdentChar(u) || u == "."
         }
         func isSpaceOrTab(_ u: UnicodeScalar) -> Bool {
             u == " " || u == "\t"
+        }
+        func isValueStop(_ u: UnicodeScalar) -> Bool {
+            u == "\"" || u == "'" || u == "," || u == "}" || u == "&"
+                || CharacterSet.whitespacesAndNewlines.contains(u)
         }
         func isWordBoundaryBefore(_ idx: Int) -> Bool {
             idx == 0 || !isIdentChar(scalars[idx - 1])
@@ -66,8 +81,14 @@ extension String {
 
         let skPrefix: [UnicodeScalar] = ["s", "k", "-"]
         let arkPrefix: [UnicodeScalar] = ["a", "r", "k", "-"]
+        let eyJPrefix: [UnicodeScalar] = ["e", "y", "J"]
+        let githubPatPrefix: [UnicodeScalar] = Array("github_pat_".unicodeScalars)
         let bearerPrefix: [UnicodeScalar] = ["b", "e", "a", "r", "e", "r"]
         let keyWords: [[UnicodeScalar]] = [
+            Array("access_token".unicodeScalars),
+            Array("refresh_token".unicodeScalars),
+            Array("id_token".unicodeScalars),
+            Array("client_secret".unicodeScalars),
             Array("api_key".unicodeScalars),
             Array("api-key".unicodeScalars),
             Array("api key".unicodeScalars),
@@ -91,13 +112,71 @@ extension String {
                 }
             }
 
+            // 1b. Multi-segment bare JWT: word boundary + case-sensitive eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]*)?
+            if isWordBoundaryBefore(i) && matchExact(i, eyJPrefix) {
+                var j = i + 3
+                let seg1Start = j
+                while j < n && isIdentChar(scalars[j]) { j += 1 }
+                if j - seg1Start >= 10, j < n, scalars[j] == "." {
+                    j += 1
+                    let seg2Start = j
+                    while j < n && isIdentChar(scalars[j]) { j += 1 }
+                    if j - seg2Start >= 10 {
+                        if j < n && scalars[j] == "." {
+                            j += 1
+                            while j < n && isIdentChar(scalars[j]) { j += 1 }
+                        }
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 1c. GitHub prefixed tokens: gh[pousr]_[A-Za-z0-9_]{16,} and github_pat_[A-Za-z0-9_]{16,} (case-sensitive)
+            if isWordBoundaryBefore(i) {
+                var ghPrefixLen: Int?
+                if i + 4 <= n && scalars[i] == "g" && scalars[i + 1] == "h" && scalars[i + 3] == "_" {
+                    let c = scalars[i + 2]
+                    if c == "p" || c == "o" || c == "u" || c == "s" || c == "r" {
+                        ghPrefixLen = 4
+                    }
+                } else if matchExact(i, githubPatPrefix) {
+                    ghPrefixLen = githubPatPrefix.count
+                }
+                if let pLen = ghPrefixLen {
+                    var j = i + pLen
+                    while j < n && isGitHubTokenChar(scalars[j]) { j += 1 }
+                    if j - (i + pLen) >= 16 {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 1d. Slack prefixed tokens: xox[abprs]-[A-Za-z0-9\-]{10,} (case-sensitive)
+            if isWordBoundaryBefore(i) && i + 5 <= n
+                && scalars[i] == "x" && scalars[i + 1] == "o" && scalars[i + 2] == "x" && scalars[i + 4] == "-" {
+                let c = scalars[i + 3]
+                if c == "a" || c == "b" || c == "p" || c == "r" || c == "s" {
+                    var j = i + 5
+                    while j < n && isSlackTokenChar(scalars[j]) { j += 1 }
+                    if j - (i + 5) >= 10 {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
             // 2. bearer <non-whitespace>
             if isWordBoundaryBefore(i) && matchASCIICaseInsensitive(i, bearerPrefix) {
                 var j = i + bearerPrefix.count
                 if j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) {
                     while j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
                     let valStart = j
-                    while j < n && !CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                    while j < n && !isValueStop(scalars[j]) { j += 1 }
                     if j > valStart {
                         out += "［已隐藏］"
                         i = j
@@ -106,7 +185,7 @@ extension String {
                 }
             }
 
-            // 3. (api_key|password|token|密码|验证码) [:|=|：] <non-whitespace>
+            // 3. (access_token|refresh_token|id_token|client_secret|api_key|password|token|密码|验证码)["|']? [:|=|：] <value>
             var matchedKeyLen: Int?
             if isWordBoundaryBefore(i) {
                 for kw in keyWords {
@@ -120,13 +199,42 @@ extension String {
             }
             if let klen = matchedKeyLen {
                 var j = i + klen
+                var keyClosedQuote: UnicodeScalar?
+                if j < n && (scalars[j] == "\"" || scalars[j] == "'") {
+                    keyClosedQuote = scalars[j]
+                    j += 1
+                }
                 while j < n && isSpaceOrTab(scalars[j]) { j += 1 }
                 if j < n && (scalars[j] == ":" || scalars[j] == "=" || scalars[j] == "：") {
                     j += 1
                     while j < n && isSpaceOrTab(scalars[j]) { j += 1 }
+                    var valQuote: UnicodeScalar?
+                    if j < n && (scalars[j] == "\"" || scalars[j] == "'") {
+                        valQuote = scalars[j]
+                        j += 1
+                    }
                     let valStart = j
-                    while j < n && !CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                    if let valQuote {
+                        var escaped = false
+                        while j < n {
+                            let ch = scalars[j]
+                            if ch == "\n" || ch == "\r" { break }
+                            if escaped {
+                                escaped = false
+                            } else if ch == "\\" {
+                                escaped = true
+                            } else if ch == valQuote {
+                                break
+                            }
+                            j += 1
+                        }
+                    } else {
+                        while j < n && !isValueStop(scalars[j]) { j += 1 }
+                    }
                     if j > valStart {
+                        if let valQuote, j < n, scalars[j] == valQuote, keyClosedQuote == nil {
+                            j += 1
+                        }
                         out += "［已隐藏］"
                         i = j
                         continue
@@ -138,6 +246,58 @@ extension String {
             i += 1
         }
         return out
+    }
+
+    private static let spokenCredentialRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:密码|口令|验证码|密钥|\b(?:passcode|passwd|password))(?:(?:\s*(?:就是|是|为|就|叫|改成|设成|换成|等于)(?:\s*[:：=]\s*|\s*)|\s+is(?:\s*[:：=]\s*|\s+)|\s*[:：=]\s*)|\s+)([A-Za-z0-9!@#$%^&*_.\-]{4,}|[零〇一二两三四五六七八九十幺]{4,})"#,
+        options: [.caseInsensitive]
+    )
+    private static let compactVerifyCodeRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"验证码\s*(\d{4,8}|[零〇一二两三四五六七八九十幺]{4,8})"#
+    )
+    private static let nonSecretStatusWords: Set<String> = [
+        "invalid", "incorrect", "wrong", "required", "expired", "empty",
+        "error", "failed", "settings", "reset", "null", "none", "missing",
+        "changed", "updated"
+    ]
+
+    /// Layer B firewall: applied ONLY at persistence & diagnostic output sinks.
+    /// Runs Layer A (`redacted`) first, then masks spoken Chinese/English credential phrases
+    /// while preserving non-secret status messages (e.g. "password is invalid").
+    var redactedForLog: String {
+        let base = self.redacted
+        guard !base.isEmpty else { return base }
+        let mutable = NSMutableString(string: base)
+
+        if let regex = Self.spokenCredentialRegex {
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            let matches = regex.matches(in: base, range: fullRange)
+            for match in matches.reversed() {
+                guard match.numberOfRanges >= 2 else { continue }
+                let valueRange = match.range(at: 1)
+                guard valueRange.location != NSNotFound, valueRange.length > 0 else { continue }
+                let captured = mutable.substring(with: valueRange)
+                let normalized = captured.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                if Self.nonSecretStatusWords.contains(normalized) {
+                    continue
+                }
+                mutable.replaceCharacters(in: valueRange, with: "［已隐藏］")
+            }
+        }
+
+        if let regex = Self.compactVerifyCodeRegex {
+            let current = mutable as String
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            let matches = regex.matches(in: current, range: fullRange)
+            for match in matches.reversed() {
+                guard match.numberOfRanges >= 2 else { continue }
+                let valueRange = match.range(at: 1)
+                guard valueRange.location != NSNotFound, valueRange.length > 0 else { continue }
+                mutable.replaceCharacters(in: valueRange, with: "［已隐藏］")
+            }
+        }
+
+        return mutable as String
     }
 
     var compact: String { String(split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120)) }

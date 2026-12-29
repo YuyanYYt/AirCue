@@ -647,6 +647,11 @@ enum LiveLongHorizonTests {
         try rs.add(Data(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"operate","arguments":"{\"kind\":\"click\",\"x\":420,\"y\":310,"}}]}}]}"#.utf8))
         let early = rs.peekEarlyClick()
         try check(early?.x == 420 && early?.y == 310 && rs.peekEarlyClick() == nil, "peekEarlyClick emits once on delimited ints")
+        var rsPx = ReplyStream(coordinateSpace: .imagePixels, imagePixelSize: CGSize(width: 1280, height: 720))
+        try rsPx.add(Data(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"pc.operate","arguments":"{\"kind\":\"click\",\"x\":640,\"y\":360,"}}]}}]}"#.utf8))
+        let earlyPx = rsPx.peekEarlyClick()
+        try check(earlyPx?.x == 500 && earlyPx?.y == 500 && rsPx.peekEarlyClick() == nil,
+                  "peekEarlyClick normalizes imagePixels coordinates to 0..1000 and handles pc.operate")
 
         let rescueMsgs = ModelClient.buildThinkRescueMessages(
             baseMessages: [["role": "system", "content": "sys"], ["role": "user", "content": "u1"]],

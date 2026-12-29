@@ -257,8 +257,74 @@ fn has_prefixed_token(s: &str, prefix: &str, min_tail_len: usize) -> bool {
     false
 }
 
+fn has_exact_prefixed_token(
+    s: &str,
+    prefix: &str,
+    min_tail_len: usize,
+    is_tail: impl Fn(u8) -> bool,
+) -> bool {
+    let bytes = s.as_bytes();
+    let pbytes = prefix.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0;
+    while i + pbytes.len() <= bytes.len() {
+        let boundary_ok = i == 0 || !is_ident(bytes[i - 1]);
+        if boundary_ok && &bytes[i..i + pbytes.len()] == pbytes {
+            let mut j = i + pbytes.len();
+            while j < bytes.len() && is_tail(bytes[j]) {
+                j += 1;
+            }
+            if j - (i + pbytes.len()) >= min_tail_len {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_jwt_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let boundary_ok = i == 0 || !is_b64url(bytes[i - 1]);
+        if boundary_ok && &bytes[i..i + 3] == b"eyJ" {
+            let mut j = i + 3;
+            let seg1_start = j;
+            while j < bytes.len() && is_b64url(bytes[j]) {
+                j += 1;
+            }
+            if j - seg1_start >= 10 && j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+                let seg2_start = j;
+                while j < bytes.len() && is_b64url(bytes[j]) {
+                    j += 1;
+                }
+                if j - seg2_start >= 10 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn secret(s: &str) -> bool {
     if has_prefixed_token(s, "sk-", 8) || has_prefixed_token(s, "ark-", 8) {
+        return true;
+    }
+    let is_gh_tail = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_slack_tail = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"]
+        .iter()
+        .any(|p| has_exact_prefixed_token(s, p, 16, is_gh_tail))
+        || ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"]
+            .iter()
+            .any(|p| has_exact_prefixed_token(s, p, 10, is_slack_tail))
+        || has_jwt_token(s)
+    {
         return true;
     }
     contains_any(
@@ -272,6 +338,9 @@ pub(crate) fn secret(s: &str) -> bool {
             "ghp_",
             "api_key=",
             "access_token=",
+            "refresh_token=",
+            "id_token=",
+            "client_secret=",
         ],
     )
 }
@@ -3296,6 +3365,61 @@ clearAnnotations
                 err.contains(expected_detail),
                 "missing actionable hint '{expected_detail}' for {raw}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn secret_firewall_structured_tokens_and_zero_false_positives() {
+        // Must detect: GitHub tokens, Slack tokens, and multi-segment bare JWTs
+        for leaked in [
+            "ghp_1234567890abcdef",
+            "gho_1234567890abcdef",
+            "ghu_1234567890abcdef",
+            "ghs_1234567890abcdef",
+            "ghr_1234567890abcdef",
+            "github_pat_11ABCDEF0123456789_xyz",
+            "token gho_1234567890abcdef done",
+            "xoxa-1234567890-abcdef",
+            "xoxb-1234567890-abcdef",
+            "xoxp-1234567890-abcdef",
+            "xoxr-1234567890-abcdef",
+            "xoxs-1234567890-abcdef",
+            "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "eyJ0eXAiOiJKV1Qi.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "eyJ0eXAiOiJKV1Qi.eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "{\"jwt\":\"eyJ0eXAiOiJKV1Qi.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123\"}",
+            "refresh_token=abc123",
+            "id_token=abc123",
+            "client_secret=abc123",
+        ] {
+            assert!(secret(leaked), "structured secret MUST be detected: {leaked}");
+        }
+
+        // Must NOT false-positive: 13-19 digit order IDs / timestamps, UUIDs / Git SHAs,
+        // ep- / pk- identifiers, natural language password phrases, single-segment eyJ, wrong case / short tails
+        for safe in [
+            "1711234567890",
+            "订单号 2026122812345678901",
+            "SF1234567890123456",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
+            "ep-20250101123456-abcde",
+            "pk-live-1234567890abcdef",
+            "the password is wrong",
+            "password is 123456",
+            "我的密码是 123456",
+            "eyJsingleSegmentWithoutDot1234567890",
+            "eyJshort.eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9",
+            "eyJ0eXAiOiJKV1Qi.short",
+            "eyj0eXAiOiJKV1Qi.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "fooeyJ0eXAiOiJKV1Qi.eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "GHO_1234567890abcdef",
+            "gho_short",
+            "XOXB-1234567890-abcdef",
+            "xoxz-1234567890-abcdef",
+            "xoxb-short",
+        ] {
+            assert!(!secret(safe), "benign text MUST NOT trigger Core::secret: {safe}");
         }
     }
 }

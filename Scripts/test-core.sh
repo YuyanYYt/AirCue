@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source Scripts/env.sh
 bash Scripts/bootstrap-webrtc.sh
-if [[ "${1:-}" != "--model-config" && "${1:-}" != "--app-routing" && "${1:-}" != "--click-alignment" && "${1:-}" != "--live" ]]; then
+if [[ "${1:-}" != "--model-config" && "${1:-}" != "--app-routing" && "${1:-}" != "--click-alignment" && "${1:-}" != "--live" && "${1:-}" != "--wave8" && "${1:-}" != "--filter" ]]; then
   cargo test --locked --offline --manifest-path Core/Cargo.toml
 fi
 cargo build --release --locked --offline --manifest-path Core/Cargo.toml

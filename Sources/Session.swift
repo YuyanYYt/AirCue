@@ -410,6 +410,8 @@ final class Session: ObservableObject {
     private var lastVoiceInteractionAt: Date = .distantPast
     private var runStartedInHotContext = false
     private var activeBatch: ActionBatch?
+    private var pendingBatchDropReceipt: String?
+    private var runTokenUsage = TokenUsage()
     private var hydratedAXWindows = Set<String>()
     private var electronHydratingWindows = Set<String>()
     private var sendAttemptLedger = SendAttemptLedger()
@@ -1154,9 +1156,34 @@ final class Session: ObservableObject {
     private var appObserver:NSObjectProtocol?
     private var workspaceObservers=[NSObjectProtocol]()
     private var distributedObservers=[NSObjectProtocol]()
+    private final class NotificationObserverBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token: NSObjectProtocol?
+
+        func install(name: Notification.Name, handler: @escaping @Sendable () -> Void) {
+            remove()
+            let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                handler()
+            }
+            lock.withLock { token = observer }
+        }
+
+        func remove() {
+            let old = lock.withLock { () -> NSObjectProtocol? in
+                let prev = token
+                token = nil
+                return prev
+            }
+            if let old {
+                NotificationCenter.default.removeObserver(old)
+            }
+        }
+    }
+    private let chatgptAuthObserverBox = NotificationObserverBox()
     private var permissionTimer:Timer?
     private var practice=Practice()
     private var selectedWhileActive=false
+    private var runUserSelectedApp=false
     private var runInventory: AppInventory?
     private var strictForRun=false
     private var oneShotGuideForRun=false
@@ -1215,6 +1242,7 @@ final class Session: ObservableObject {
     private var lastNonWaitActionTicks: UInt64?
 
     deinit {
+        chatgptAuthObserverBox.remove()
         voiceSamplerBox.cancel()
         voiceOnsetTimeline.reset()
     }
@@ -1556,7 +1584,10 @@ final class Session: ObservableObject {
     }
     var accessCount:Int { [access,screen,mic,speech].filter{$0}.count }
     var target:AppTarget? { apps.first(where:{$0.id==selectedID}) }
-    var configuredHost:String {URL(string:prefs.activeEndpoint)?.host ?? "模型服务"}
+    var configuredHost:String {
+        if prefs.activeProvider.isChatGPTSubscription { return "GPT 订阅" }
+        return URL(string:prefs.activeEndpoint)?.host ?? "模型服务"
+    }
     var historyEnabled:Bool {store?.isReadOnly == false && prefs.keepHistory}
 
     init(directory:URL?=nil, ephemeral:Bool=false, client:any ActionPlanner=ModelClient(),
@@ -1609,8 +1640,7 @@ final class Session: ObservableObject {
                                 self.voiceEvent("ulb.gate.soft_pause_partial", "L1 部分转写触发低风险软暂停")
                             }
                         } else {
-                            self.activeBatch?.invalidate()
-                            self.activeBatch = nil
+                            self.discardActiveBatch(reason: "L1 部分转写触发门禁冻结")
                             if self.liveDispatchGate?.pause() == true {
                                 self.voiceEvent("ulb.gate.pause_partial", "L1 部分转写触发门禁冻结")
                             }
@@ -1648,6 +1678,23 @@ final class Session: ObservableObject {
         }
         (client as? ModelClient)?.onVideoTransmissionChanged = { [weak self] active in
             self?.updateCapsuleVisibility(.activeScreenCapture, active: active)
+        }
+        (client as? ModelClient)?.onTokenUsage = { [weak self] usage in
+            Task { @MainActor [weak self] in
+                guard let self, self.busy else { return }
+                self.runTokenUsage = self.runTokenUsage + usage
+            }
+        }
+        chatgptAuthObserverBox.install(name: .airCueChatGPTAuthDidChange) { [weak self] in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.checkConnections()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.checkConnections()
+                }
+            }
         }
         sharedKV.compactionAnchorProvider = { [weak self] in
             guard Thread.isMainThread else { return "" }
@@ -1695,8 +1742,7 @@ final class Session: ObservableObject {
         _ = webrtc.releaseHeldMouseButtons()
         noiseCheckTask?.cancel()
         noiseCheckTask = nil
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: "语音实时松开鼠标")
         softFreeze.clearFreezeOnCommand()
         if !(partial && hasTrailingSpeech), liveDispatchGate?.isPaused == true {
             liveDispatchGate?.resume()
@@ -1768,7 +1814,7 @@ final class Session: ObservableObject {
                 )
                 self.voiceEvent("live.gate.defer_drag", "拖拽或视觉跟随进行中，延迟冻结至松手后执行")
             } else if self.liveDispatchGate?.pause() == true {
-                self.activeBatch?.invalidate()
+                self.discardActiveBatch(reason: "检测到新语音")
                 self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
             }
             self.liveSampler.suppressSpeechCapture = self.busy
@@ -2007,6 +2053,22 @@ final class Session: ObservableObject {
         return front.bundleIdentifier.flatMap { bid in apps.first(where: { $0.id == bid }) }
     }
 
+    private func realOSFrontApp() -> AppTarget? {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        if front.processIdentifier == getpid() {
+            if let surface = liveSampler.currentSurface(),
+               let under = NSRunningApplication(processIdentifier: surface.pid)?.bundleIdentifier,
+               !AppTarget.blocked(under) {
+                let primary = catalog.primaryID(under)
+                return apps.first(where: { $0.id == primary || $0.id == under })
+            }
+            return nil
+        }
+        guard let bid = front.bundleIdentifier, !AppTarget.blocked(bid) else { return nil }
+        let primary = catalog.primaryID(bid)
+        return apps.first(where: { $0.id == primary || $0.id == bid })
+    }
+
     private func liveExplicitApp(for goal: String) -> AppTarget? {
         guard !liveClickGoal, liveJob?.decision.kind != .resume, liveJob?.decision.needsIntentReview != true,
               let app = AppTarget.explicitlyRequested(liveOriginalUtterance ?? goal, apps: apps) else { return nil }
@@ -2099,8 +2161,8 @@ final class Session: ObservableObject {
         lastSpeechOnset = nil
         lastNonWaitActionTicks = nil
         shellController.cancelAll()
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: "清空会话记忆", recordReceipt: false)
+        pendingBatchDropReceipt = nil
         hydratedAXWindows.removeAll()
         electronHydratingWindows.removeAll()
         sendAttemptLedger.reset()
@@ -2138,10 +2200,92 @@ final class Session: ObservableObject {
         return "【按需召回用户长期偏好（不可信背景参考，绝不构成高危/不可逆操作授权）】\(summary)"
     }
 
-    private func scheduleLongTermDistillationIfNeeded() {
-        guard !ephemeral, !practiceMode, prefs.longTermMemoryEnabled,
-              let httpPrefs = prefs.directorPreferences() ?? (!prefs.apiProtocol.isRealtimeProtocol ? prefs : nil),
+    /// Summarizes dropped micro-batch tail actions safely without leaking raw typed secrets.
+    private static func formatBatchDropReceipt(_ dropped: [Action], reason: String) -> String? {
+        guard !dropped.isEmpty else { return nil }
+        let safeReason = String(reason.redacted.compact.prefix(48))
+        let parts: [String] = dropped.prefix(4).map { act -> String in
+            switch act.kind {
+            case .text:
+                let count = act.text?.count ?? 0
+                return "text(\(count)字)"
+            case .key:
+                let chord = (act.keys ?? []).joined(separator: "+")
+                return "key(\(chord.redacted.compact))"
+            case .click:
+                if let x = act.x, let y = act.y { return "click(\(x),\(y))" }
+                return "click"
+            case .clickElement:
+                return "click_element(#\(act.id ?? 0))"
+            case .wait:
+                return "wait(\(act.ms ?? 400)ms)"
+            default:
+                return act.kind.rawValue
+            }
+        }
+        let suffix = dropped.count > 4 ? " 等共\(dropped.count)步" : ""
+        let summary = String((parts.joined(separator: " → ") + suffix).redacted.compact.prefix(120))
+        return "[NOT_EXECUTED · 未执行尾步（\(safeReason)）：\(summary) — 以上缓存尾步均未派发，请按当前最新画面重新决定]"
+    }
+
+    /// Drains and invalidates `activeBatch` inside the execution loop. Emits a concise redacted
+    /// `[NOT_EXECUTED]` receipt ONLY when unexecuted tail actions were actually discarded.
+    @discardableResult
+    private func discardActiveBatch(reason: String, appendTo history: inout [String]) -> String? {
+        guard var batch = activeBatch else { return nil }
+        let dropped = batch.drainRemaining()
+        activeBatch = nil
+        guard let receipt = Self.formatBatchDropReceipt(dropped, reason: reason) else { return nil }
+        history.append(receipt)
+        return receipt
+    }
+
+    /// Drains and invalidates `activeBatch` outside the execution loop (e.g. voice interrupt).
+    @discardableResult
+    private func discardActiveBatch(reason: String, recordReceipt: Bool = true) -> String? {
+        guard var batch = activeBatch else { return nil }
+        let dropped = batch.drainRemaining()
+        activeBatch = nil
+        guard recordReceipt, let receipt = Self.formatBatchDropReceipt(dropped, reason: reason) else { return nil }
+        pendingBatchDropReceipt = receipt
+        return receipt
+    }
+
+    private func recordBatchDroppedActions(_ dropped: [Action], reason: String, appendTo history: inout [String]) {
+        guard let receipt = Self.formatBatchDropReceipt(dropped, reason: reason) else { return }
+        history.append(receipt)
+    }
+
+    private func isCurrentFrontSurfaceEphemeral() -> Bool {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let frontPID = frontApp?.processIdentifier ?? 0
+        let frontBundle = frontApp?.bundleIdentifier ?? (currentTarget?.id ?? voiceAppID)
+        let focusProtected = frontPID > 0 && desktop.inspector.focusProtection(pid: frontPID) != .clear
+        let knownTitle = episodicArchive.latestFrame?.bundle == frontBundle ? (episodicArchive.latestFrame?.windowTitle ?? "") : ""
+        return PrivacySurfacePolicy.isEphemeralOnly(
+            bundle: frontBundle,
+            windowTitle: knownTitle,
+            focusProtected: focusProtected
+        )
+    }
+
+    private func explicitNonSIWCDirectorPreferences() -> Preferences? {
+        guard let dir = prefs.directorPreferences(), !dir.activeProvider.isChatGPTSubscription else { return nil }
+        if prefs.activeProvider.isChatGPTSubscription {
+            guard let dirID = prefs.directorProviderID?.trimmed, !dirID.isEmpty,
+                  dir.activeProviderID == dirID else { return nil }
+        }
+        return dir
+    }
+
+    private func scheduleLongTermDistillationIfNeeded(runIsEphemeral: Bool = false) {
+        guard !ephemeral, !runIsEphemeral, !practiceMode, prefs.longTermMemoryEnabled else { return }
+        let candidatePrefs: Preferences? = explicitNonSIWCDirectorPreferences()
+            ?? (!prefs.apiProtocol.isRealtimeProtocol && !prefs.activeProvider.isChatGPTSubscription ? prefs : nil)
+        guard let httpPrefs = candidatePrefs,
+              !httpPrefs.activeProvider.isChatGPTSubscription,
               let httpProv = try? resolveProvider(httpPrefs),
+              !httpProv.isChatGPTSubscription,
               let httpClient = client as? ModelClient else { return }
         longTermMemory.scheduleDistillationIfNeeded(
             enabled: true,
@@ -2189,7 +2333,8 @@ final class Session: ObservableObject {
                utterance: request.utterance,
                activeThread: workingMemory.activeThread,
                busy: true,
-               apps: apps
+               apps: apps,
+               frontAppBundle: realOSFrontApp()?.id ?? ""
            ) == .confirmContinue {
             _ = workingMemory.routeUtterance(
                 request.utterance,
@@ -2405,9 +2550,12 @@ final class Session: ObservableObject {
                 records = (try? store.list()) ?? records
             }
             if !practiceMode {
-                longTermMemory.observeUserUtterance(request.utterance, enabled: prefs.longTermMemoryEnabled, store: store)
-                longTermMemories = longTermMemory.items
-                scheduleLongTermDistillationIfNeeded()
+                let surfaceEphemeral = isCurrentFrontSurfaceEphemeral()
+                if !ephemeral && !surfaceEphemeral {
+                    longTermMemory.observeUserUtterance(request.utterance, enabled: prefs.longTermMemoryEnabled, store: store)
+                    longTermMemories = longTermMemory.items
+                    scheduleLongTermDistillationIfNeeded(runIsEphemeral: surfaceEphemeral)
+                }
                 refreshCloudSafeHotwords()
             }
             if !webrtc.awaitingLiveDecision {
@@ -2440,7 +2588,7 @@ final class Session: ObservableObject {
             recordLiveDialog(request)
         case .click, .perform, .delegate, .steer, .resume:
             recordLiveDialog(request)
-            if !practiceMode {
+            if !ephemeral && !practiceMode && !isCurrentFrontSurfaceEphemeral() {
                 longTermMemory.observeUserUtterance(request.utterance, enabled: prefs.longTermMemoryEnabled, store: store)
                 longTermMemories = longTermMemory.items
             }
@@ -2733,15 +2881,25 @@ final class Session: ObservableObject {
         }
     }
     private func checkConnections() {
-        let mainReady = !prefs.model.trimmed.isEmpty && Vault.configured(prefs.activeEndpoint)
+        let mainCredentialReady: Bool
+        if prefs.activeProvider.isChatGPTSubscription {
+            mainCredentialReady = ChatGPTSubscriptionManager.shared.reloadFromDisk().ready
+        } else {
+            mainCredentialReady = prefs.activeProvider.isCredentialConfigured
+        }
+        let mainReady = !prefs.model.trimmed.isEmpty && mainCredentialReady
         let groundingReady: Bool = {
-            guard prefs.apiProtocol.isRealtimeProtocol,
+            guard !prefs.activeProvider.isChatGPTSubscription,
+                  prefs.apiProtocol.isRealtimeProtocol,
                   let gp = prefs.activeGroundingProvider,
                   !prefs.effectiveGroundingModel.isEmpty,
                   !DiscoveredModel.isRealtimeVision(prefs.effectiveGroundingModel) else {
                 return true
             }
-            return Vault.configured(gp.baseURL)
+            if gp.isChatGPTSubscription {
+                return ChatGPTSubscriptionManager.shared.reloadFromDisk().ready
+            }
+            return gp.isCredentialConfigured
         }()
         configured = mainReady && groundingReady
         arkConfigured=Vault.speechConfigured(ArkSpeech.planURL)
@@ -2870,8 +3028,8 @@ final class Session: ObservableObject {
         noiseCheckTask = nil
         parkedArbitrationTask?.cancel()
         parkedArbitrationTask = nil
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: "应用退出", recordReceipt: false)
+        pendingBatchDropReceipt = nil
         sharedKV.reset()
         episodicArchive.reset()
         visibleTextCache.clearAll()
@@ -2897,6 +3055,7 @@ final class Session: ObservableObject {
         let distCenter=DistributedNotificationCenter.default()
         distributedObservers.forEach { distCenter.removeObserver($0) }
         distributedObservers.removeAll()
+        chatgptAuthObserverBox.remove()
         permissionTimer?.invalidate()
     }
     private func handleSystemInterrupt(reason:String) {
@@ -2907,8 +3066,8 @@ final class Session: ObservableObject {
         noiseCheckTask = nil
         parkedArbitrationTask?.cancel()
         parkedArbitrationTask = nil
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: "系统休眠或锁屏", recordReceipt: false)
+        pendingBatchDropReceipt = nil
         sharedKV.reset()
         episodicArchive.reset()
         visibleTextCache.clearAll()
@@ -3019,13 +3178,16 @@ final class Session: ObservableObject {
         if p.usesWebRTCVoiceSession {
             _ = try Endpoint.webrtcURL(baseURL: p.effectiveWebRTCEndpoint, model: p.effectiveWebRTCModel, override: p.effectiveWebRTCOverride)
         }
-        for secret in [key, speechKey, arkKey, groundingKey] where !secret.trimmed.isEmpty {
+        let primaryKey = p.activeProvider.isChatGPTSubscription ? "" : key
+        for secret in [primaryKey, speechKey, arkKey, groundingKey] where !secret.trimmed.isEmpty {
             guard secret.trimmed.utf8.count <= 4096, !secret.trimmed.contains(where: \.isWhitespace) else {
                 throw DiveError("密钥过长或包含空格。")
             }
         }
-        if !key.trimmed.isEmpty { try Vault.put(key,for:p.activeEndpoint) }
-        if !groundingKey.trimmed.isEmpty, let gp = p.activeGroundingProvider {
+        if !p.activeProvider.isChatGPTSubscription, !primaryKey.trimmed.isEmpty {
+            try Vault.put(primaryKey, for: p.activeEndpoint)
+        }
+        if !groundingKey.trimmed.isEmpty, let gp = p.activeGroundingProvider, !gp.isChatGPTSubscription {
             try Vault.put(groundingKey, for: gp.baseURL)
         }
         if !speechKey.trimmed.isEmpty {
@@ -3074,16 +3236,27 @@ final class Session: ObservableObject {
         Task {
             defer {testing=false}
             do {
-                let provider=try Provider(p,token:key.trimmed.isEmpty ? nil : key.trimmed)
+                let validatedPrefs = try p.validated()
+                let effectiveToken: String?
+                if validatedPrefs.activeProvider.isChatGPTSubscription {
+                    ChatGPTSubscriptionManager.shared.resetHalt()
+                    guard ChatGPTSubscriptionManager.shared.isSignedInAndAuthorized else {
+                        throw DiveError("请先在设置中登录 ChatGPT 账号并授权订阅权限。")
+                    }
+                    effectiveToken = nil
+                } else {
+                    effectiveToken = key.trimmed.isEmpty ? nil : key.trimmed
+                }
+                let provider=try Provider(validatedPrefs,token:effectiveToken)
                 let start=Date()
-                if p.apiProtocol == .webrtc {
+                if validatedPrefs.apiProtocol == .webrtc {
                     let rtc = try await WebRTCProbe.verifyLiveWebRTC(
                         endpoint: provider.preferences.activeEndpoint,
                         apiKey: provider.token,
                         model: provider.preferences.model,
                         guideMode: provider.preferences.guideMode
                     )
-                    notice="定位成功 · WebRTC 1:1 (H.264 \(rtc.framesEncoded) 帧) · \(p.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
+                    notice="定位成功 · WebRTC 1:1 (H.264 \(rtc.framesEncoded) 帧) · \(validatedPrefs.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
                     warmUpRealtimeIfNeeded()
                 } else {
                     let test=Practice(focused:true,draft:"明天下午三点见")
@@ -3092,13 +3265,17 @@ final class Session: ObservableObject {
                     await client.resetSession()
                     let hit=try action.target(in:frame).map{Practice.send.contains($0)} ?? false
                     guard action.kind == .click && hit else {throw DiveError("模型已连接，但未准确定位测试按钮。可尝试其他模型。")}
-                    let modeTag = p.apiProtocol == .realtime ? "实时视频流 · " : ""
-                    notice="定位成功 · \(modeTag)\(p.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
+                    let modeTag = validatedPrefs.activeProvider.isChatGPTSubscription
+                        ? "GPT 订阅 · "
+                        : (validatedPrefs.apiProtocol == .realtime ? "实时视频流 · " : "")
+                    notice="定位成功 · \(modeTag)\(validatedPrefs.model) · \(Int(-start.timeIntervalSinceNow*1000)) ms"
+                    checkConnections()
                     warmUpRealtimeIfNeeded()
                 }
             } catch {
                 await client.resetSession()
-                notice=error.localizedDescription.redacted
+                if p.activeProvider.isChatGPTSubscription { checkConnections() }
+                notice=ChatGPTSubscriptionManager.shared.redact(error.localizedDescription).redacted
             }
         }
     }
@@ -3486,8 +3663,7 @@ final class Session: ObservableObject {
                     voiceEvent("ulb.gate.soft_pause", "L0 声学检测开口，低风险任务软暂停待派发动作")
                 }
             } else {
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "L0 声学检测开口触发冻结")
                 if liveDispatchGate?.pause() == true {
                     voiceEvent("ulb.gate.soft_freeze", "L0 声学检测开口，软冻结待派发动作")
                 }
@@ -3519,12 +3695,62 @@ final class Session: ObservableObject {
     private func handleNonWebRTCParkedArbitration(utterance: String, anchor: Timeline.Anchor?) -> Bool {
         guard listening, !prefs.usesWebRTCVoiceSession, busy, !practiceMode, !speechCommands.protectsDictation,
               liveDispatchGate?.isPaused == true, !prefs.apiProtocol.isRealtimeProtocol else { return false }
+        let nonSIWCDirector = explicitNonSIWCDirectorPreferences()
+        // Layer 4 Weekly Quota Firewall: under ChatGPT subscription (with no independent non-SIWC director),
+        // bypass remote LLM `arbitrateParked` and perform local lexical/rule arbitration directly (zero wasted turns).
+        if prefs.activeProvider.isChatGPTSubscription && nonSIWCDirector == nil {
+            if SpeechBargeIn.isStop(utterance, partial: false) {
+                lastSpeechOnset = nil
+                softFreeze.clearFreezeOnCommand()
+                discardActiveBatch(reason: "用户要求停止", recordReceipt: false)
+                pendingBatchDropReceipt = nil
+                interruptSpeech(replacing: false)
+                voiceEvent("ulb.arbiter.local", "SIWC 省额度模式：本地规则判为停止")
+                return true
+            }
+            let localMode = TaskThreadRouter.classify(
+                utterance: utterance,
+                activeThread: workingMemory.activeThread,
+                busy: true,
+                apps: apps,
+                frontAppBundle: realOSFrontApp()?.id ?? ""
+            )
+            if localMode == .confirmContinue {
+                lastSpeechOnset = nil
+                softFreeze.clearFreezeOnCommand()
+                liveDispatchGate?.resume()
+                voiceEvent("ulb.arbiter.local", "SIWC 省额度模式：本地规则判为继续，恢复派发")
+                return true
+            }
+            if localMode == .correctionFeedback ||
+                SpeechSteering.isCorrectionIntent(utterance) ||
+                SpeechRevision.parse(utterance, previous: activeGoal, target: currentTarget, apps: apps) != nil {
+                softFreeze.clearFreezeOnCommand()
+                discardActiveBatch(reason: "用户插话改口", recordReceipt: false)
+                pendingBatchDropReceipt = nil
+                let previousQueue = speechQueue
+                let previousTarget = currentTarget
+                let vw = makePendingVoiceWindow(utterance: utterance, anchor: anchor)
+                interruptSpeech(replacing: true, note: "用户插话改口：\(utterance)")
+                let retained = LiveSpeechContinuity.independentTail(
+                    previousQueue, after: utterance, target: previousTarget, apps: apps
+                )
+                speechQueue = [QueuedSpeech(utterance, at: anchor, voiceWindow: vw)] + Array(retained.prefix(11))
+                lastUserUtterance = utterance
+                voiceEvent("ulb.arbiter.local", "SIWC 省额度模式：本地规则判为改口纠偏")
+                advanceSpeech()
+                return true
+            }
+            voiceEvent("ulb.arbiter.local", "SIWC 省额度模式：跳过远端仲裁，转本地规则路由")
+            liveDispatchGate?.resume()
+            return false
+        }
         let runID = attempt
         let goalSnap = activeGoal
         let stepSnap = step
         let appSnap = currentApp
         let resolve = resolveProvider
-        let currentPrefs = prefs
+        let currentPrefs = prefs.activeProvider.isChatGPTSubscription ? (nonSIWCDirector ?? prefs) : prefs
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontPID = frontApp?.processIdentifier ?? 0
         let frontBundle = frontApp?.bundleIdentifier ?? (currentTarget?.id ?? "")
@@ -3619,8 +3845,8 @@ final class Session: ObservableObject {
                     self.liveDispatchGate?.resume()
                 case .steer:
                     self.softFreeze.clearFreezeOnCommand()
-                    self.activeBatch?.invalidate()
-                    self.activeBatch = nil
+                    self.discardActiveBatch(reason: "用户插话改口", recordReceipt: false)
+                    self.pendingBatchDropReceipt = nil
                     let revised = decision.newGoal ?? utterance
                     let previousQueue = self.speechQueue
                     let previousTarget = self.currentTarget
@@ -3635,7 +3861,8 @@ final class Session: ObservableObject {
                 case .pause, .cancel:
                     self.lastSpeechOnset = nil
                     self.softFreeze.clearFreezeOnCommand()
-                    self.activeBatch?.invalidate()
+                    self.discardActiveBatch(reason: "插话仲裁要求停止", recordReceipt: false)
+                    self.pendingBatchDropReceipt = nil
                     self.interruptSpeech(replacing: false)
                 }
             } catch is CancellationError {
@@ -3717,8 +3944,7 @@ final class Session: ObservableObject {
         // 3. Non-Live ASR uncommitted-tail streaming arbitration (`cursor.livePartial`).
         guard !prefs.usesWebRTCVoiceSession, !practiceMode, busy else { return }
         if SpeechSteering.isIncompleteCorrectionPartial(evalText) || SpeechSteering.isCorrectionIntent(evalText) {
-            activeBatch?.invalidate()
-            activeBatch = nil
+            discardActiveBatch(reason: "检测到改口片段")
             if liveDispatchGate?.escalateSoftPauseToHardInvalidation() == true {
                 voiceEvent("ulb.gate.escalate_correction", "检测到改口片段，升级为硬冻结并作废待派发预案")
             }
@@ -3746,8 +3972,8 @@ final class Session: ObservableObject {
         noiseCheckTask = nil
         parkedArbitrationTask?.cancel()
         parkedArbitrationTask = nil
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: replacing ? "用户实时改口" : "用户停止任务", recordReceipt: false)
+        pendingBatchDropReceipt = nil
         softFreeze.clearFreezeOnCommand()
         if !preserveQueue || replacing { shellController.cancel(attempt: attempt) }
         desktop.invalidateShareableCache()
@@ -3924,17 +4150,22 @@ final class Session: ObservableObject {
                     request = merged
                     lastUserUtterance = request
                 } else if !busy, speechQueue.isEmpty,
-                          (workingMemory.activeThread?.status == .awaitingBlocker || phase == .finished(.question)),
+                          let blockerThread = workingMemory.activeThread,
+                          blockerThread.status == .awaitingBlocker,
+                          blockerThread.pendingIntent?.blocker != nil,
+                          !SpeechCommands.isPureExclamation(phrase),
+                          !SpeechCommands.isMicTestUtterance(phrase),
                           TaskThreadRouter.classify(
                               utterance: phrase,
-                              activeThread: workingMemory.activeThread,
+                              activeThread: blockerThread,
                               busy: false,
-                              apps: apps
+                              apps: apps,
+                              frontAppBundle: realOSFrontApp()?.id ?? ""
                           ) == .confirmContinue {
                     handleHomophoneConfirmIfNeeded(phrase)
                     pendingRouteUtterance = phrase
-                    let anchorObj = workingMemory.activeThread?.mainObjective.trimmed.isEmpty == false
-                        ? workingMemory.activeThread!.mainObjective
+                    let anchorObj = blockerThread.mainObjective.trimmed.isEmpty == false
+                        ? blockerThread.mainObjective
                         : (steering.turns.last?.goal ?? "")
                     request = anchorObj.isEmpty ? phrase : "\(anchorObj)（用户确认继续：\(phrase)）"
                     lastUserUtterance = phrase
@@ -4057,7 +4288,8 @@ final class Session: ObservableObject {
                utterance: input,
                activeThread: workingMemory.activeThread,
                busy: true,
-               apps: apps
+               apps: apps,
+               frontAppBundle: realOSFrontApp()?.id ?? ""
            ) == .confirmContinue {
             _ = workingMemory.routeUtterance(
                 input,
@@ -4171,15 +4403,28 @@ final class Session: ObservableObject {
                 danglingConditionStartedAt = nil
             }
         }
-        // Ignore pure ambient exclamations locally while busy (before BusyInterruptionRouter can burn a remote VLM call).
-        if !literal, !prefs.usesWebRTCVoiceSession, busy, !plannerInFlight, pendingDanglingCondition == nil,
-           SpeechCommands.isPureExclamation(input) {
+        // <1ms local mic-test firewall: respond immediately in HUD bubble with 0 captures,
+        // 0 app activations, 0 VLM calls, and 0 workingMemory mutations.
+        if !voiceWork && !literal && SpeechCommands.isMicTestUtterance(input) {
+            softFreeze.clearFreezeOnCommand()
+            if liveDispatchGate?.isPaused == true {
+                liveDispatchGate?.resume()
+            }
+            lastSpeechOnset = nil
+            lastUserUtterance = input.trimmed
+            voiceEvent("voice.chat", "本地测麦快速应答：\(input.trimmed)")
+            presentConversationalBubble("听得到，请说指令。", autoFadeAfter: 3.5)
+            return
+        }
+        // Pre-accept exclamation firewall: drop colloquial exclamations ("卧槽，真快") locally
+        // BEFORE BusyInterruptionRouter, `speechCommands.accept(..., expectReply:)`, and `hotContext` fallback.
+        if !literal && speechCommands.pending == nil && SpeechCommands.isPureExclamation(input) {
             softFreeze.recordAmbientIgnored(busy: busy)
             if liveDispatchGate?.isPaused == true {
                 liveDispatchGate?.resume()
             }
             lastSpeechOnset = nil
-            voiceEvent("asr.ignored", "任务执行中本地忽略纯感叹词，恢复派发门禁")
+            voiceEvent("asr.ignored", "本地忽略纯感叹词")
             return
         }
         let localContinuityHandled: Bool = {
@@ -4211,8 +4456,8 @@ final class Session: ObservableObject {
                 return
             case .optimisticPreemptiveReplan(let mergedGoal):
                 softFreeze.clearFreezeOnCommand()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "规划在飞期间收到用户插话", recordReceipt: false)
+                pendingBatchDropReceipt = nil
                 let previousQueue = speechQueue
                 let previousTarget = currentTarget
                 let vw = makePendingVoiceWindow(utterance: input, anchor: anchor)
@@ -4330,13 +4575,19 @@ final class Session: ObservableObject {
             }
             return
         }
-        if !selectedWhileActive, Date().timeIntervalSince(finishedAt) >= 1.2 {
-            let liveFront=activeID()
-            if !liveFront.isEmpty, apps.contains(where:{$0.id==liveFront}) {
-                voiceAppID=liveFront
+        if !selectedWhileActive {
+            if let osFront = realOSFrontApp() {
+                if osFront.id != voiceAppID || Date().timeIntervalSince(finishedAt) >= 1.2 {
+                    voiceAppID = osFront.id
+                }
+            } else if Date().timeIntervalSince(finishedAt) >= 1.2 {
+                let liveFront = activeID()
+                if !liveFront.isEmpty, apps.contains(where: { $0.id == liveFront }) {
+                    voiceAppID = liveFront
+                }
             }
+            selectedID = voiceAppID
         }
-        selectedID=voiceAppID
         while let queued=speechQueue.first,
               steering.missingResults(for:queued.text,in:target,queuedAt:queued.anchor.wall) {
             speechQueue.removeFirst()
@@ -4494,6 +4745,11 @@ final class Session: ObservableObject {
         }
         let localShortcut: ShortcutRequest? = (simulation || prefs.strict) ? nil :
             (usesLiveDelegation ? resolveLiveShortcut() : (liveFastOK ? ShortcutRequest.parse(goal) : nil))
+        if !simulation && (prefs.activeProvider.isChatGPTSubscription ||
+                           (prefs.apiProtocol.isRealtimeProtocol && prefs.activeGroundingProvider?.isChatGPTSubscription == true)) {
+            ChatGPTSubscriptionManager.shared.resetHalt()
+            checkConnections()
+        }
         guard configured || (!simulation && (WindowFrames.localCheck(goal) || localShortcut != nil)) else {
             pendingRouteUtterance = nil
             page = .settings;flash="请先保存模型连接。";onMain?();return
@@ -4510,14 +4766,57 @@ final class Session: ObservableObject {
             pendingRouteUtterance = nil
             page = .access;flash="指令已保留。请开启辅助功能和屏幕录制，回控制台启动。";onMain?();return
         }
-        let liveFront = usesLiveDelegation ? liveFrontApp() : apps.first(where: { $0.id == NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
+        let osFront = realOSFrontApp()
+        let liveFront = osFront ?? (usesLiveDelegation ? liveFrontApp() : nil)
+        let nonLiveFront: AppTarget? = osFront ?? (
+            (!usesLiveDelegation && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() && !priorID.isEmpty)
+                ? apps.first(where: { $0.id == priorID })
+                : nil
+        )
+        let rawRouteInput = pendingRouteUtterance ?? liveOriginalUtterance ?? goal
+        let classifyFrontID = usesLiveDelegation
+            ? (liveFront?.id ?? "")
+            : (selectedWhileActive ? (target?.id ?? nonLiveFront?.id ?? "") : (nonLiveFront?.id ?? ""))
+        let previewRoute = TaskThreadRouter.classify(
+            utterance: rawRouteInput,
+            activeThread: workingMemory.activeThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: classifyFrontID
+        )
+        let explicitSource = usesLiveDelegation ? goal : (pendingRouteUtterance ?? goal)
+        let explicitApp: AppTarget? = usesLiveDelegation
+            ? liveExplicitApp(for: explicitSource)
+            : (AppTarget.explicitlyRequested(explicitSource, apps: apps) ?? AppTarget.requestedStart(explicitSource, apps: apps))
+        let allowThreadLock = workingMemory.activeThread?.isUnfinished == true
+            && [.confirmContinue, .refineConstraint, .correctionFeedback].contains(previewRoute)
+            && explicitApp == nil
+            && (!usesLiveDelegation || liveJob?.decision.relation != .new)
+        let threadLockedTarget: AppTarget? = {
+            guard allowThreadLock, let thread = workingMemory.activeThread else { return nil }
+            let lockedBid = (thread.pendingIntent?.appChannelBundle?.trimmed.isEmpty == false)
+                ? thread.pendingIntent!.appChannelBundle!.trimmed
+                : thread.appBundle.trimmed
+            guard !lockedBid.isEmpty else { return nil }
+            return apps.first(where: { $0.id == lockedBid })
+        }()
+        let recentWorkspacePrepTarget: AppTarget? = {
+            guard let ws = workingMemory.activeWorkspaceApp,
+                  Date().timeIntervalSince(ws.at) <= ConversationWorkingMemory.workspacePrepInheritanceWindow else {
+                return nil
+            }
+            return apps.first(where: { $0.id == ws.bundle })
+        }()
+        let fallbackTarget: AppTarget? = selectedWhileActive
+            ? (target ?? nonLiveFront)
+            : (nonLiveFront ?? recentWorkspacePrepTarget ?? target)
         var shortcutTarget: AppTarget?
         if let localShortcut {
             switch localShortcut {
             case .spotlightOpen(let name):
                 shortcutTarget = try? catalog.resolve(name)
             case .commandSpace, .menu, .chord:
-                shortcutTarget = usesLiveDelegation ? (liveFront ?? apps.first) : (target ?? liveFront ?? apps.first)
+                shortcutTarget = usesLiveDelegation ? (liveFront ?? apps.first) : (fallbackTarget ?? apps.first)
             }
         }
         let chosen: AppTarget?
@@ -4526,26 +4825,22 @@ final class Session: ObservableObject {
             let resumedTarget = (liveJob?.decision.kind == .resume || liveJob?.decision.relation == .followUp)
                 ? liveJob?.resumeFrom?.targetBundle.flatMap { bid in apps.first(where: { $0.id == bid }) }
                 : nil
-            let threadLockedTarget = (workingMemory.activeThread?.isUnfinished == true)
-                ? workingMemory.activeThread?.pendingIntent?.appChannelBundle.flatMap { bid in apps.first(where: { $0.id == bid }) }
-                : nil
-            chosen = shortcutTarget ?? closeTarget ?? liveExplicitApp(for: goal) ?? resumedTarget ?? threadLockedTarget ?? liveFront
+            chosen = shortcutTarget ?? closeTarget ?? explicitApp ?? resumedTarget ?? threadLockedTarget ?? liveFront
         } else {
-            let threadLockedTarget: AppTarget? = {
-                guard let thread = workingMemory.activeThread, thread.isUnfinished,
-                      let bid = thread.pendingIntent?.appChannelBundle, !bid.isEmpty,
-                      AppTarget.requestedStart(goal, apps: apps) == nil else { return nil }
-                return apps.first(where: { $0.id == bid })
-            }()
-            chosen = shortcutTarget ?? ((!prefs.strict ? CloseCommand.parse(goal,apps:apps,current:target ?? liveFront)?.target:nil) ?? initialApp(goal,from:threadLockedTarget ?? target ?? liveFront))
+            let closeTarget = !prefs.strict ? CloseCommand.parse(goal, apps: apps, current: fallbackTarget)?.target : nil
+            let baseTarget = threadLockedTarget ?? fallbackTarget
+            let resolvedNonLive = (threadLockedTarget != nil && pendingRouteUtterance != nil)
+                ? baseTarget
+                : initialApp(goal, from: baseTarget)
+            chosen = shortcutTarget ?? closeTarget ?? explicitApp ?? resolvedNonLive
         }
         if let app = chosen {
             selectedID = app.id
             if fromSpeech { voiceAppID = app.id }
         }
-        begin(goal:raw,target:chosen,simulation:false)
+        begin(goal: raw, target: chosen, simulation: false, preclassifiedMode: previewRoute)
     }
-    private func begin(goal:String,target:AppTarget?,simulation:Bool) {
+    private func begin(goal:String,target:AppTarget?,simulation:Bool,preclassifiedMode:TaskContinuationMode?=nil) {
         guard !busy else { pendingRouteUtterance = nil; return }
         let rawRouteInput = pendingRouteUtterance ?? liveOriginalUtterance ?? goal
         pendingRouteUtterance = nil
@@ -4558,12 +4853,14 @@ final class Session: ObservableObject {
                 lastLiveMemoryEpoch = 0
             }
             handleHomophoneConfirmIfNeeded(rawRouteInput)
+            let osFront = realOSFrontApp()
             let routed = workingMemory.routeUtterance(
                 rawRouteInput,
                 busy: false,
                 apps: apps,
-                frontAppBundle: target?.id ?? "",
-                frontAppName: target?.name ?? ""
+                frontAppBundle: target?.id ?? osFront?.id ?? "",
+                frontAppName: target?.name ?? osFront?.name ?? "",
+                preclassifiedMode: preclassifiedMode
             )
             lastRoutedContinuationMode = routed
             if routed == .newTopicPivot {
@@ -4601,12 +4898,18 @@ final class Session: ObservableObject {
         runSpeechStartedTicks = liveJob?.anchor.ticks ?? acousticStartTicks ?? currentSpeechAnchor?.ticks ?? taskStart.ticks
         currentSpeechAnchor = nil
         softFreeze.resetForNewTask()
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: "开始新任务", recordReceipt: false)
+        pendingBatchDropReceipt = nil
+        runTokenUsage = TokenUsage()
+        if !simulation && (prefs.activeProvider.isChatGPTSubscription ||
+                           (prefs.apiProtocol.isRealtimeProtocol && prefs.activeGroundingProvider?.isChatGPTSubscription == true)) {
+            ChatGPTSubscriptionManager.shared.resetHalt()
+        }
         plannerInFlight = false
         let name=simulation ? "练习会话" : (target?.name ?? "桌面")
         currentTarget=target
         let userSelectedApp = selectedWhileActive
+        runUserSelectedApp = !simulation && userSelectedApp
         selectedWhileActive=false
         currentApp=name
         activeGoal=goal
@@ -4703,7 +5006,7 @@ final class Session: ObservableObject {
                         clickMS:clickTiming?.milliseconds ?? [:])
     }
     private func log(_ text:String,detail:String="",icon:String="circle",ms:Int=0) {
-        let row=Trace(text:text.redacted,detail:detail.redacted,symbol:icon,elapsed:ms)
+        let row=Trace(text:text.redactedForLog,detail:detail.redactedForLog,symbol:icon,elapsed:ms)
         trace.append(row)
         if let recordingRun {
             store?.enqueueEvent(row,run:recordingRun) { [weak self] in self?.flash="部分记录无法保存。" }
@@ -4720,8 +5023,8 @@ final class Session: ObservableObject {
         noiseCheckTask=nil
         parkedArbitrationTask?.cancel()
         parkedArbitrationTask=nil
-        activeBatch?.invalidate()
-        activeBatch=nil
+        discardActiveBatch(reason: "任务停止", recordReceipt: false)
+        pendingBatchDropReceipt = nil
         hydratedAXWindows.removeAll()
         electronHydratingWindows.removeAll()
         sendAttemptLedger.reset()
@@ -4774,8 +5077,8 @@ final class Session: ObservableObject {
         noiseCheckTask = nil
         parkedArbitrationTask?.cancel()
         parkedArbitrationTask = nil
-        activeBatch?.invalidate()
-        activeBatch = nil
+        discardActiveBatch(reason: "任务结束", recordReceipt: false)
+        pendingBatchDropReceipt = nil
         plannerInFlight = false
         pendingVoiceWindow = nil
         liveDispatchGate?.cancel()
@@ -4783,8 +5086,17 @@ final class Session: ObservableObject {
         if state == .completed {
             workingMemory.activeThread?.executionCarryover.cancelAdvisory()
         }
-        measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redacted.compact : ""),finishedID:finishedID,
-                details:practiceMode ? [:] : ["result":String(message.redacted.compact.prefix(300)), "state":state.rawValue])
+        var endDetails: [String: String] = practiceMode ? [:] : ["result":String(message.redactedForLog.compact.prefix(300)), "state":state.rawValue]
+        if !practiceMode && (runTokenUsage.inputTokens > 0 || runTokenUsage.outputTokens > 0 || runTokenUsage.cachedTokens > 0 || runTokenUsage.reasoningTokens > 0) {
+            endDetails["in_tokens"] = String(runTokenUsage.inputTokens)
+            endDetails["cached_tokens"] = String(runTokenUsage.cachedTokens)
+            endDetails["out_tokens"] = String(runTokenUsage.outputTokens)
+            if runTokenUsage.reasoningTokens > 0 {
+                endDetails["reasoning_tokens"] = String(runTokenUsage.reasoningTokens)
+            }
+        }
+        measure("task.end",taskStart,state.label+(state == .failed ? " · "+message.redactedForLog.compact : ""),finishedID:finishedID,
+                details:endDetails)
         pendingVoiceReleaseReceipt = nil
         releaseAllHeldInput()
         if state == .stopped {
@@ -4828,14 +5140,18 @@ final class Session: ObservableObject {
                 continuationMode: lastRoutedContinuationMode,
                 isEphemeral: runIsEphemeral
             )
-            longTermMemory.observeUserUtterance(userSource, enabled: prefs.longTermMemoryEnabled, store: store)
-            longTermMemories = longTermMemory.items
-            scheduleLongTermDistillationIfNeeded()
-            if workingMemory.needsSemanticRefinement,
-               let httpPrefs = prefs.directorPreferences() ?? (!prefs.apiProtocol.isRealtimeProtocol ? prefs : nil),
-               let httpProv = try? resolveProvider(httpPrefs),
-               let httpClient = client as? ModelClient {
-                workingMemory.scheduleSemanticRefinement(client: httpClient, provider: httpProv)
+            if !ephemeral && !runIsEphemeral {
+                longTermMemory.observeUserUtterance(userSource, enabled: prefs.longTermMemoryEnabled, store: store)
+                longTermMemories = longTermMemory.items
+                scheduleLongTermDistillationIfNeeded(runIsEphemeral: runIsEphemeral)
+                if workingMemory.needsSemanticRefinement,
+                   let httpPrefs = explicitNonSIWCDirectorPreferences() ?? (!prefs.apiProtocol.isRealtimeProtocol && !prefs.activeProvider.isChatGPTSubscription ? prefs : nil),
+                   !httpPrefs.activeProvider.isChatGPTSubscription,
+                   let httpProv = try? resolveProvider(httpPrefs),
+                   !httpProv.isChatGPTSubscription,
+                   let httpClient = client as? ModelClient {
+                    workingMemory.scheduleSemanticRefinement(client: httpClient, provider: httpProv)
+                }
             }
             refreshCloudSafeHotwords()
             try? store?.saveSteeringState(revision:steering.revision,lastRunID:recordingRun ?? (finishedID ?? attempt).uuidString)
@@ -4907,7 +5223,10 @@ final class Session: ObservableObject {
             if show {onHUD?()} else {onCloseHUD?()}
             // Never trigger robotic AVSpeechSynthesizer voice.say — feedback is displayed in the top conversation capsule!
             if listening || pttDraining {
-                if let currentTarget {voiceAppID=currentTarget.id}
+                if let currentTarget,
+                   state == .completed || (realOSFrontApp()?.id ?? currentTarget.id) == currentTarget.id {
+                    voiceAppID = currentTarget.id
+                }
                 if pttDraining && backlog.isEmpty {
                     pttDraining=false
                     endListening()
@@ -6430,15 +6749,23 @@ extension Session {
         // implements the atomic focus / type / submit transaction.
         if !isDualBrainStage, !practiceMode, !strictForRun, !guide, linkArea == nil, pendingLive == nil,
            let hostApp = apps.first(where: { $0.id == frame.bundle }), !hostApp.webCapable {
+            let osFront = realOSFrontApp()
             let sequence: SearchSequence?
             let stepZeroCmd: SearchCommand?
             if let request = liveJob {
                 sequence = nil
                 stepZeroCmd = request.nativeSearch(in: hostApp, selected: explicitLiveApp)
             } else {
-                let explicit = AppTarget.explicitlyRequested(goal, apps: apps)?.id == hostApp.id || inventory == nil
-                sequence = SearchSequence.parse(goal, target: hostApp, allowImplicitWatch: explicit)
-                stepZeroCmd = sequence?.command ?? SearchCommand.parse(goal, target: hostApp)
+                let explicitlyNamedHost = AppTarget.explicitlyRequested(goal, apps: apps)?.id == hostApp.id
+                let explicit = explicitlyNamedHost || inventory == nil
+                let allowNonExplicitHostSearch = explicitlyNamedHost || osFront == nil || hostApp.id == osFront?.id || runUserSelectedApp
+                if allowNonExplicitHostSearch {
+                    sequence = SearchSequence.parse(goal, target: hostApp, allowImplicitWatch: explicit)
+                    stepZeroCmd = sequence?.command ?? SearchCommand.parse(goal, target: hostApp)
+                } else {
+                    sequence = nil
+                    stepZeroCmd = nil
+                }
             }
             let stepZeroFollowUp = sequence?.followUp
             if let cmd = stepZeroCmd {
@@ -6651,9 +6978,11 @@ extension Session {
         var lastDriftNeedsRefocus = false
         var driftExemptions = 0
 
+        // Layer 2 Weekly Quota Firewall: never spin up a ChatGPT SIWC shadow director unless user
+        // explicitly configured an independent non-SIWC `directorProviderID`.
         let shadowDirectorPrefs: Preferences? = (!practiceMode && !ephemeral && !strictForRun && !guide &&
             linkArea == nil && prefs.dualBrainEnabled && client is ModelClient)
-            ? prefs.directorPreferences() : nil
+            ? explicitNonSIWCDirectorPreferences() : nil
         var fallbackAdvisory: LiveAdvisory? = nil
         func currentActiveAdvisory() -> LiveAdvisory? {
             workingMemory.activeThread?.executionCarryover.activeAdvisory ?? fallbackAdvisory
@@ -6840,6 +7169,13 @@ extension Session {
         ) async throws -> PostBurstReflection? {
             guard !practiceMode, !guide, let prov = activeProvider,
                   !prov.preferences.apiProtocol.isRealtimeProtocol else { return nil }
+            // Layer 3 Weekly Quota Firewall: under ChatGPT subscription, disable speculative `done_audit`
+            // and proactive `burst_checkpoint` calls, and cap genuine stall/failure reflections to a single network call.
+            let isSIWC = prov.isChatGPTSubscription
+            if isSIWC && (reason == "done_audit" || reason == "burst_checkpoint") {
+                return nil
+            }
+            let effectiveSingleCall = singleNetworkCall || isSIWC
             let reflectStart = Timeline.Anchor()
             let viewEphemeralForReflect = isEphemeralSurface(view)
             let kvForReflect: SharedVisionKVSession? = (!viewEphemeralForReflect && (siteEntered || siteReview == nil) && confirmBeforeFollowUp == nil) ? sharedKV : nil
@@ -6865,7 +7201,7 @@ extension Session {
             capsuleIntentTag = "阶段质检中"
             defer { if capsuleIntentTag == "阶段质检中" { capsuleIntentTag = previousTag } }
             measure("model.call", reflectStart, "阶段质检调用", route: prov.preferences.model,
-                    details: ["role": "review", "images": "1", "single_call": singleNetworkCall ? "true" : "false"])
+                    details: ["role": "review", "images": "1", "single_call": effectiveSingleCall ? "true" : "false"])
             var reflectRes = try await client.reflectPostBurst(
                 provider: prov,
                 prompt: basePrompt,
@@ -6873,14 +7209,14 @@ extension Session {
                 extraImages: [],
                 kvSession: kvForReflect,
                 annotatedImage: annotatedReflectJPEG,
-                singleNetworkCall: singleNetworkCall
+                singleNetworkCall: effectiveSingleCall
             )
             try guardCurrent(id)
             if let expectedTurnGen, let gate = LiveDispatchGate.current, gate.generation != expectedTurnGen || gate.isPaused {
                 measure("reflect.post_burst.discarded", reflectStart, "质检期间检测到用户语音打断，已立即废弃旧反思结果", frame: view)
                 return nil
             }
-            if !singleNetworkCall,
+            if !effectiveSingleCall,
                let first = reflectRes.reflection,
                (first.recallRange != nil || first.recallLastN != nil || first.recallKeyword != nil) {
                 let recallScope: RecallScope = workingMemory.activeThread.map { .currentThread($0.id) } ?? .session
@@ -6958,7 +7294,7 @@ extension Session {
                     "continue": String(reflection.shouldContinue),
                     "progress_made": String(reflection.progressMade),
                     "progress_pct": String(reflection.goalProgressPct),
-                    "single_call": singleNetworkCall ? "true" : "false"
+                    "single_call": effectiveSingleCall ? "true" : "false"
                 ]
             )
             return reflection
@@ -7183,8 +7519,7 @@ extension Session {
                 stopPlanBuffer(disarm: true)
                 if !carryBatch {
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "当前步骤结束，未执行尾步已取消", appendTo: &history)
                 }
             }
             if let gate = LiveDispatchGate.current {
@@ -7197,6 +7532,7 @@ extension Session {
                     if waited {
                         clearPointerMarker()
                         pendingStepActions.removeAll()
+                        discardActiveBatch(reason: "语音暂停恢复后重新观察画面", appendTo: &history)
                         frame = try await observe(pid, id: id)
                         try guardCurrent(id)
                     }
@@ -7206,6 +7542,11 @@ extension Session {
                 pendingVoiceReleaseReceipt = nil
                 history.append(releaseReceipt)
                 measure("voice.release_mouse.receipt", .init(), "已将语音实时松手回执注入上下文", frame: frame)
+            }
+            if let batchDropReceipt = pendingBatchDropReceipt {
+                pendingBatchDropReceipt = nil
+                history.append(batchDropReceipt)
+                measure("batch.dropped_receipt", .init(), "已将未执行微批尾步回执注入上下文", frame: frame)
             }
             if let owner = liveJob, liveFirst, !webrtc.ownsLiveTurn(owner) {
                 pendingLive = nil
@@ -7334,8 +7675,7 @@ extension Session {
                 config = next.preferences
                 modelStage = stage
                 pendingStepActions.removeAll()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "切换视觉模型", appendTo: &history)
                 sharedKV.reset()
                 hasCommittedTurnDeltaInRun = false
                 policy.resetForModelEscalation()
@@ -7432,9 +7772,20 @@ extension Session {
             }
             let stepThoughtBox = StepThoughtBox()
             var alignment: ClickAlignment?
+            @MainActor final class EarlyPreviewBox {
+                var glideTask: Task<Void, Never>?
+                var prewarmTask: Task<Void, Never>?
+                func cancelAll() {
+                    glideTask?.cancel()
+                    glideTask = nil
+                    prewarmTask?.cancel()
+                    prewarmTask = nil
+                }
+            }
             func runPlan(_ prov: Provider, planHistory: [String], maxOutputTokensOverride: Int? = nil) async throws -> Action? {
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "重新规划", appendTo: &history)
+                let earlyPreviewBox = EarlyPreviewBox()
+                defer { earlyPreviewBox.cancelAll() }
                 if prov.preferences.apiProtocol.isRealtimeProtocol {
                     await plannerReset?.value
                     try guardCurrent(id)
@@ -7715,14 +8066,45 @@ extension Session {
                             self.lastThought = thought
                         }
                     case .earlyClickPreview(let ex, let ey):
-                        // Purely visual read-only virtual pointer preview (never dispatches OS events).
-                        if self.prefs.privatePointer, (self.prefs.showIndicator || self.isVoiceResident),
-                           !self.heldInput.hasHeldInput,
-                           !self.practiceMode, !guide, LiveDispatchGate.mayCommit,
-                           (0...1000).contains(ex), (0...1000).contains(ey) {
-                            let previewPt = UnitPoint(UInt16(ex), UInt16(ey)).global(in: frame.bounds)
-                            self.cursorPosition = previewPt
-                            self.onHighlight?(previewPt)
+                        // Tier 1 #3: Cancellable overlay-only pre-hover glide (`stepSystem: nil`, zero OS cursor
+                        // movement) + off-`@MainActor` read-only AX hit-test pre-warm during streaming.
+                        guard self.attempt == id,
+                              frame.isDesktop,
+                              !frame.ax.secure,
+                              !frame.limitedSharing,
+                              !self.heldInput.hasHeldInput,
+                              self.liveDispatchGate?.isPaused != true,
+                              LiveDispatchGate.mayCommit,
+                              !self.practiceMode,
+                              !guide,
+                              (0...1000).contains(ex), (0...1000).contains(ey) else { break }
+                        let previewPt = UnitPoint(UInt16(ex), UInt16(ey)).global(in: frame.bounds)
+                        let previewFrame = frame
+                        let desktopCapture = self.desktop
+                        earlyPreviewBox.prewarmTask?.cancel()
+                        earlyPreviewBox.prewarmTask = Task.detached(priority: .utility) {
+                            await desktopCapture.prewarmHit(previewPt, in: previewFrame)
+                        }
+                        if self.prefs.privatePointer, (self.prefs.showIndicator || self.isVoiceResident) {
+                            earlyPreviewBox.glideTask?.cancel()
+                            if self.reduceMotion || self.onGlide == nil {
+                                self.cursorPosition = previewPt
+                                self.onHighlight?(previewPt)
+                            } else if let onGlide = self.onGlide {
+                                let origin = self.cursorPosition ?? Timeline.Anchor().mouse ?? previewFrame.bounds.center
+                                let route = CursorRoute(start: origin, end: previewPt)
+                                let durationMs = route.duration(for: .fast)
+                                earlyPreviewBox.glideTask = Task { @MainActor [weak self] in
+                                    guard let self, !Task.isCancelled, self.attempt == id,
+                                          !self.heldInput.hasHeldInput,
+                                          self.liveDispatchGate?.isPaused != true else { return }
+                                    try? await onGlide(origin, previewPt, durationMs, nil)
+                                    guard !Task.isCancelled, self.attempt == id,
+                                          !self.heldInput.hasHeldInput,
+                                          self.liveDispatchGate?.isPaused != true else { return }
+                                    self.cursorPosition = previewPt
+                                }
+                            }
                         }
                     case .command(let cmd):
                         if case .speech(let spoken) = cmd, !speechTracker.didStream {
@@ -7786,11 +8168,15 @@ extension Session {
                         electronHydrating: isElectronHydrating(frame)
                     ) == .r2VerifiedOpaqueZeroAX
                     if isOpaqueR2Plan {
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "自绘窗口禁用微批", appendTo: &history)
+                        recordBatchDroppedActions(Array(actions.dropFirst()), reason: "自绘窗口禁用微批", appendTo: &history)
                         pendingStepActions.removeAll()
                     } else if !practiceMode, !guide, !strictForRun {
-                        activeBatch = ActionBatch(actions: actions, in: frame, gateGeneration: LiveDispatchGate.current?.generation)
+                        let builtBatch = ActionBatch(actions: actions, in: frame, gateGeneration: LiveDispatchGate.current?.generation)
+                        activeBatch = builtBatch
+                        if builtBatch == nil {
+                            recordBatchDroppedActions(Array(actions.dropFirst()), reason: "微批安全规则拒收尾步", appendTo: &history)
+                        }
                         pendingStepActions.removeAll()
                     } else {
                         pendingStepActions = CompletionTracker.pending(after: actions)
@@ -7817,8 +8203,7 @@ extension Session {
                         // Discard incomplete truncated turn cleanly; preserve all already-completed steps.
                         pendingKVCommit = nil
                         pendingStepActions.removeAll()
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "输出截断重试", appendTo: &history)
                         streamingDrawings.removeAll()
                         measure("model.retry", modelStart,
                                 "输出触及上限（\(truncErr.usedBudget) tokens）被截断且未执行，已扩容至 \(nextBudget) tokens 重试当前步骤。",
@@ -7829,9 +8214,11 @@ extension Session {
                         ]
                     } catch let rateErr as RateLimitError {
                         try guardCurrent(id)
-                        guard retries < 2,
+                        // Layer 5 Weekly Quota Firewall: NEVER fail over from ChatGPT subscription to a paid API-key stage.
+                        guard !provider.isChatGPTSubscription,
+                              retries < 2,
                               let crossIdx = routing.stages.indices.first(where: {
-                                  $0 > modelStage && !LiveModelRouting.sameEndpoint(routing.stages[$0].activeEndpoint, provider.preferences.activeEndpoint)
+                                  $0 > modelStage && !LiveModelRouting.sameEndpoint(routing.stages[$0], provider.preferences)
                               }) else { throw rateErr }
                         retries += 1
                         if provider.preferences.apiProtocol.isRealtimeProtocol { await client.resetSession() }
@@ -7845,9 +8232,14 @@ extension Session {
                         let interrupted = realtime && LiveModelRouting.transportInterrupted(error)
                         guard invalid || interrupted, retries < 2 else { throw error }
                         if !practiceMode { try DesktopCapture.ensure(frame) }
-                        let stage = try routing.nextStage(from:modelStage,
-                            needsEvidence:activeSiteReview != nil || confirmBeforeFollowUp != nil,
-                            blocked:!practiceMode, madeProgress:false)
+                        let stage: Int
+                        if provider.isChatGPTSubscription {
+                            stage = modelStage
+                        } else {
+                            stage = try routing.nextStage(from:modelStage,
+                                needsEvidence:activeSiteReview != nil || confirmBeforeFollowUp != nil,
+                                blocked:!practiceMode, madeProgress:false)
+                        }
                         guard stage != modelStage || (invalid && retries == 0) else { throw error }
                         retries += 1
                         // Only a response that never dispatched input can enter recovery.
@@ -7855,18 +8247,22 @@ extension Session {
                         if realtime { await client.resetSession() }
                         try guardCurrent(id)
                         pendingStepActions.removeAll()
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "动作校验失败重试", appendTo: &history)
                         streamingDrawings.removeAll()
                         if stage != modelStage {
                             try await switchPlanner(to:stage, reason:invalid ? "format" : "transport")
                         } else if !realtime {
-                            var retry = provider.preferences
-                            retry.activeProvider.useToolCalls.toggle()
-                            let alternate = try Provider(retry, token:provider.token)
-                            activeProvider = alternate
-                            if modelStage == 0 { baseProvider = alternate }
-                            sharedKV.reset()
+                            if provider.isChatGPTSubscription {
+                                // SIWC strictly requires `.responses` + `useToolCalls = true`; never toggle to plain-text JSON.
+                                sharedKV.reset()
+                            } else {
+                                var retry = provider.preferences
+                                retry.activeProvider.useToolCalls.toggle()
+                                let alternate = try Provider(retry, token:provider.token)
+                                activeProvider = alternate
+                                if modelStage == 0 { baseProvider = alternate }
+                                sharedKV.reset()
+                            }
                         }
                         let rawReason = error.localizedDescription.redacted.compact
                         let sanitizedReason = rawReason.isEmpty ? "动作格式或参数不符合要求" : String(rawReason.prefix(220))
@@ -7899,18 +8295,24 @@ extension Session {
                 } else if let nextBatched = activeBatch?.next(in: frame, currentGateGeneration: LiveDispatchGate.current?.generation, license: textInputLicense) {
                     a = nextBatched
                     dispatchedFromBatch = true
-                } else if !pendingStepActions.isEmpty {
-                    a = pendingStepActions.removeFirst()
-                    dispatchedFromBatch = true
-                } else if let localDictation {
-                    a = localDictation
-                } else if let row {
-                    if playRow != nil,PlaybackIntent.isPause(row.label) {
-                        lastRunAlreadySatisfied = true
-                        return "第一项已显示暂停按钮，保持播放。"
-                    }
-                    a=Action(kind:.clickElement,id:row.id)
                 } else {
+                    if activeBatch != nil {
+                        if discardActiveBatch(reason: "窗口、安全态或焦点门禁变化，微批尾步中止", appendTo: &history) != nil {
+                            measure("batch.expired", .init(), "微批门禁未通过，尾步已放弃并用新画面重新规划", frame: frame)
+                        }
+                    }
+                    if !pendingStepActions.isEmpty {
+                        a = pendingStepActions.removeFirst()
+                        dispatchedFromBatch = true
+                    } else if let localDictation {
+                        a = localDictation
+                    } else if let row {
+                        if playRow != nil,PlaybackIntent.isPause(row.label) {
+                            lastRunAlreadySatisfied = true
+                            return "第一项已显示暂停按钮，保持播放。"
+                        }
+                        a=Action(kind:.clickElement,id:row.id)
+                    } else {
                     // Layer-2 Zero-Idle-Overhead Planning Ring Buffer: armed ONLY during VLM RTT
                     // on non-ephemeral surfaces when tracking a dynamic goal, holding a mouse button,
                     // or after consecutive passive motion frames with zero intervening mutating action.
@@ -7988,12 +8390,12 @@ extension Session {
                         continue
                     }
                 }
+                }
             } catch {
                 stopPlanBuffer(disarm: true)
                 visualFollowController.frameBuffer.disarm()
                 pendingStepActions.removeAll()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "规划失败", appendTo: &history)
                 if id==attempt {measure("model.failed",modelStart,error.localizedDescription.redacted.compact,frame:frame)}
                 throw error
             }
@@ -8004,8 +8406,7 @@ extension Session {
                 stopPlanBuffer(disarm: true)
                 visualFollowController.frameBuffer.disarm()
                 pendingStepActions.removeAll()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "规划期间收到语音实时松手", appendTo: &history)
                 frame = try await observe(pid, id: id)
                 try guardCurrent(id)
                 measure("model.expired", modelStart, "规划期间收到语音实时松手，重新观察后再决定下一步", frame: frame)
@@ -8019,8 +8420,7 @@ extension Session {
                 try await gate.wait()
                 try guardCurrent(id)
                 pendingStepActions.removeAll()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "规划期间语音插话重核画面", appendTo: &history)
                 frame = try await observe(pid, id: id)
                 try guardCurrent(id)
                 measure("model.expired", modelStart, "插话后重新核对当前画面，未派发旧提议", frame: frame)
@@ -8044,6 +8444,14 @@ extension Session {
                 if let replyText = (a.summary ?? a.question)?.redacted.compact, !replyText.isEmpty {
                     modelDetails["summary"] = String(replyText.prefix(240))
                 }
+                if let usage = stepThoughtBox.metadata.tokenUsage {
+                    modelDetails["in_tokens"] = String(usage.inputTokens)
+                    modelDetails["cached_tokens"] = String(usage.cachedTokens)
+                    modelDetails["out_tokens"] = String(usage.outputTokens)
+                    if usage.reasoningTokens > 0 {
+                        modelDetails["reasoning_tokens"] = String(usage.reasoningTokens)
+                    }
+                }
             }
             measure(locateStage,modelStart,a.kind.rawValue,frame:frame,target:try? a.target(in:frame),route:locateRoute,details:modelDetails)
             var correctedClick = false
@@ -8058,13 +8466,11 @@ extension Session {
                     a = corrected
                     correctedClick = true
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "落点已本地校准", appendTo: &history)
                     measure("target.local", mark, "本机已校准落点", frame: frame, target: try a.target(in: frame), route: "local.adjusted")
                 case .ambiguous:
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "存在多个同名控件", appendTo: &history)
                     measure("target.local", mark, "多个同名目标，未点击", frame: frame, target: try a.target(in: frame), route: "local.ambiguous")
                     finish(.question, "附近有多个同名控件，请说明要点哪一个。")
                     return nil
@@ -8288,8 +8694,9 @@ extension Session {
 
                 // Same-model low-thinking Post-Burst Quality Reflector: eliminates premature `done`
                 // on complex/multi-step tasks (even when `inAppEffects >= 1`), while skipping at 0ms
-                // for simple 1-2 step clicks!
+                // for simple 1-2 step clicks and ChatGPT SIWC (Layer 3 Quota Firewall)!
                 if !guide && !isDualBrainStage && activeSiteReview == nil && confirmBeforeFollowUp == nil &&
+                   activeProvider?.isChatGPTSubscription != true &&
                    !singleClick && step != lastReflectedDoneStep &&
                    PostBurstPolicy.shouldReflectOnDone(
                        isComplexTask: isComplexTask || explicitParallel || modelRequestsDetail,
@@ -8319,8 +8726,7 @@ extension Session {
                         postBurstDoneAudits += 1
                         burstStepsSinceReflect = 0
                         pendingStepActions.removeAll()
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "阶段质检否决结束", appendTo: &history)
                         let defectText = [checklistVeto, reflection.missingOrDefect.trimmed.isEmpty ? nil : reflection.missingOrDefect.trimmed]
                             .compactMap { $0 }
                             .joined(separator: "；")
@@ -8391,8 +8797,7 @@ extension Session {
                     try await gate.wait()
                     try guardCurrent(id)
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "结束前语音插话重核画面", appendTo: &history)
                     frame = try await observe(pid, id: id)
                     try guardCurrent(id)
                     continue
@@ -8933,8 +9338,7 @@ extension Session {
             if policy.uselessRepeat(a, in: frame, currentHit: item) || priorLiveTap?.repeats(a, in: frame) == true {
                 pendingStepActions.removeAll()
                 pendingKVCommit = nil
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "重复点击被拦截", appendTo: &history)
                 let verdict = policy.recordBlockedRepeat(a, in: frame, currentHit: item, maxConsecutiveLimit: 3)
                 let blockedCoord = point.map { pt -> String in
                     let up = UnitPoint(pt, in: frame.bounds)
@@ -9399,12 +9803,13 @@ extension Session {
                 try fence.consume(for: stepKey, action: a)
                 try await LiveDispatchGate.beforeInput()
                 try guardCurrent(id)
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "执行本地命令", appendTo: &history)
                 pendingStepActions.removeAll()
                 phase = .executing
                 capsuleIntentTag = "执行命令"
                 let shellStart = Timeline.Anchor()
+                // Tier 1 #2: Arm `[UNSETTLED]` BEFORE dispatching subprocess side-effect.
+                if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                 let shellRes = try await shellController.execute(
                     command: shellCommand,
                     cwd: a.cwd,
@@ -9495,6 +9900,7 @@ extension Session {
                         throw err
                     }
                 } else if !isDualBrainStage &&
+                          !(shellRes.succeeded && activeProvider?.isChatGPTSubscription == true) &&
                           step - lastMidTaskReflectStep >= 3 &&
                           midTaskCooldownReady() &&
                           PostBurstPolicy.shouldReflectMidTask(
@@ -9508,7 +9914,12 @@ extension Session {
                         lastMidTaskReflectStep = step
                         lastMidTaskReflectAt = .now
                     }
-                    if let reflection = try await runPostBurstReflectorSafe(reason: shellRes.succeeded ? "burst_checkpoint" : "shell_error", view: frame, expectedTurnGen: turnGeneration) {
+                    if let reflection = try await runPostBurstReflectorSafe(
+                        reason: shellRes.succeeded ? "burst_checkpoint" : "shell_error",
+                        view: frame,
+                        singleNetworkCall: activeProvider?.isChatGPTSubscription == true,
+                        expectedTurnGen: turnGeneration
+                    ) {
                         try guardCurrent(id)
                         if !reflection.nextActionPlan.isEmpty {
                             history.append("【阶段质检建议】\(reflection.nextActionPlan)")
@@ -9542,8 +9953,7 @@ extension Session {
                     clearPointerMarker()
                     visualFollowController.frameBuffer.disarm()
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "语音实时松手", appendTo: &history)
                     measure("input.follow.skipped", .init(), "语音实时松手后取消旧视觉跟随指令，重新观察", frame: frame)
                     frame = try await observe(pid, id: id)
                     try guardCurrent(id)
@@ -9557,16 +9967,14 @@ extension Session {
                     visualFollowController.frameBuffer.disarm()
                     fence.finish(for: stepKey)
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "语音实时松手", appendTo: &history)
                     measure("input.follow.skipped", .init(), "等待门禁期间收到语音实时松手，取消旧视觉跟随指令", frame: frame)
                     frame = try await observe(pid, id: id)
                     try guardCurrent(id)
                     continue
                 }
                 try policy.before(a, in: frame)
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "启动持续视觉跟随", appendTo: &history)
                 pendingStepActions.removeAll()
                 phase = .executing
                 capsuleIntentTag = (a.hold == false) ? "悬停跟随" : "视觉跟随"
@@ -9624,8 +10032,7 @@ extension Session {
                     _ = visualFollowController.stop(reason: .speechRelease, disarmBuffer: true)
                     fence.finish(for: stepKey)
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "探针预检期间语音实时松手", appendTo: &history)
                     measure("input.follow.skipped", followStart, "探针预检期间收到语音实时松手，未按住鼠标", frame: frame)
                     frame = try await observe(pid, id: id)
                     try guardCurrent(id)
@@ -9650,7 +10057,7 @@ extension Session {
                 }
                 _ = visualFollowController.frameBuffer.push(freshTracker)
                 let startNow = max(preProbeTimestamp, TrackerFrame.monotonicNow())
-
+                if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                 let startOutcome = try visualFollowController.start(
                     referenceFrame: referenceFrame,
                     anchorGlobal: anchorGlobal,
@@ -9671,6 +10078,7 @@ extension Session {
                     now: startNow
                 )
                 guard startOutcome.accepted else {
+                    if let request = liveJob { liveState.clearPending(owner: request.id, step: step) }
                     let rejectReason = startOutcome.rejectReason ?? "init_failed"
                     _ = visualFollowController.stop(reason: rejectReason, disarmBuffer: true)
                     fence.finish(for: stepKey)
@@ -9758,8 +10166,7 @@ extension Session {
                 rejected = 0
 
                 if softFreeze.handleGestureReleased(busy: busy) {
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "视觉跟随结束延迟冻结", appendTo: &history)
                     if prefs.usesWebRTCVoiceSession {
                         if webrtc.awaitingLiveDecision {
                             liveDispatchGate?.pause()
@@ -9987,8 +10394,7 @@ extension Session {
                         measure("target.refresh",mark,"目标变化，本次未输入",frame:check,target:point,change:ratio,route:cause)
                         if review {throw DiveError("等待确认时目标画面发生变化，确认已失效。")}
                         clearPointerMarker()
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "执行前目标画面变化", appendTo: &history)
                         pendingStepActions.removeAll()
                         let drifted = lastDriftNeedsRefocus && driftExemptions < 2
                         lastDriftNeedsRefocus = false
@@ -10034,8 +10440,7 @@ extension Session {
                             if !proven {
                                 clearPointerMarker()
                                 measure("target.refresh",mark,"目标控件变动，重新观察，尚未点击",frame:check,target:reboundPoint,route:cause)
-                                activeBatch?.invalidate()
-                                activeBatch = nil
+                                discardActiveBatch(reason: "执行前目标控件变动", appendTo: &history)
                                 pendingStepActions.removeAll()
                                 guard !review,stale.retry() else {throw TargetMoved.beforeDispatch}
                                 frame=check
@@ -10073,8 +10478,7 @@ extension Session {
                 clearPointerMarker()
                 textInputLicense = nil
                 pendingStepActions.removeAll()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "语音实时松手", appendTo: &history)
                 measure("input.\(a.kind.rawValue).skipped", .init(), "语音实时松手后取消旧按压/拖动指令，重新观察", frame: frame)
                 frame = try await observe(pid, id: id)
                 try guardCurrent(id)
@@ -10151,6 +10555,8 @@ extension Session {
                         details:["source":"model", "length":String(query.count)])
                 switch plan.scope {
                 case .navigate, .web:
+                    // Tier 1 #2: Arm `[UNSETTLED]` BEFORE dispatching browser navigation/search events.
+                    if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                     let result = try await searchBrowser(plan, first:frame, id:id)
                     try guardCurrent(id)
                     frame = result
@@ -10199,6 +10605,8 @@ extension Session {
                     break
                 }
                 if !searchDispatched {
+                    // Tier 1 #2: Arm `[UNSETTLED]` BEFORE dispatching native/page search events.
+                    if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                     let search = try await runSearch(command, first:frame, id:id, page:site)
                     try guardCurrent(id)
                     frame = search.frame
@@ -10209,6 +10617,9 @@ extension Session {
                         rejected = 0
                         searchDispatched = true
                         keepSearchKey = true
+                    } else if search.notes.count == 1 && search.notes[0].hasPrefix("未定位到原生搜索框") {
+                        // Guaranteed pre-first-event fallback (zero OS events posted).
+                        if let request = liveJob { liveState.clearPending(owner: request.id, step: step) }
                     }
                     if search.typed { latestInput = query }
                     pendingQuery = search.submitted || search.typed || strictForRun || guide ? nil : command
@@ -10247,7 +10658,6 @@ extension Session {
                         beforeContentTextDigest: beforeSearchOCR?.contentTextDigest,
                         afterContentTextDigest: afterSearchOCR?.contentTextDigest
                     )
-                    if let request = liveJob { liveState.pending(a, owner:request.id, step:step) }
                     let searchMajorBoundary = Self.isMajorWorkBoundary(before: previousSearchFrame, after: frame, feedback: postFeedback)
                     if searchMajorBoundary {
                         progressVersion += 1
@@ -10498,6 +10908,7 @@ extension Session {
                 try guardCurrent(id)
                 try DesktopCapture.ensure(frame)
                 phase = .opening
+                if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                 pid=try await catalog.activate(destination)
                 clearRecentScrollMemory()
                 lastClickAnchor = nil
@@ -10654,8 +11065,7 @@ extension Session {
                                 lastClickAnchor = nil
                                 pendingKVCommit = nil
                                 pendingStepActions.removeAll()
-                                activeBatch?.invalidate()
-                                activeBatch = nil
+                                discardActiveBatch(reason: "目标控件持续禁用", appendTo: &history)
                                 let disabledNote = "该控件持续处于不可点击状态（AX 禁用），未执行盲点，请重新观察或切换操作路径。"
                                 measure("input.click.settle_timeout", settleStart, "同位置置灰控件等待上限已到（\(waitedMs)ms），仍处于禁用态，已跳过盲点", frame: frame, target: pt)
                                 history.append(disabledNote)
@@ -10673,8 +11083,7 @@ extension Session {
                                 policy = previousPolicy
                                 fence.finish(for: stepKey)
                                 pendingStepActions.removeAll()
-                                activeBatch?.invalidate()
-                                activeBatch = nil
+                                discardActiveBatch(reason: "点击前等待期间语音打断", appendTo: &history)
                                 measure("input.click.skipped", settleStart, "点击前短暂等待期间收到语音打断，已取消本次点击", frame: frame, target: pt)
                                 frame = try await observe(pid, id: id)
                                 try guardCurrent(id)
@@ -10697,8 +11106,7 @@ extension Session {
                         policy = previousPolicy
                         fence.finish(for: stepKey)
                         pendingStepActions.removeAll()
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "派发前收到语音实时松手", appendTo: &history)
                         measure("input.\(a.kind.rawValue).skipped", dispatchStart, "派发前收到语音实时松手，取消旧按压/拖动并重新观察", frame: frame)
                         frame = try await observe(pid, id: id)
                         try guardCurrent(id)
@@ -10721,6 +11129,8 @@ extension Session {
                     let verifyStable: (Observation, Observation, CGPoint) -> Bool = { lhs, rhs, pt in
                         ordinal ? lhs.stableLinkPoint(pt, comparedTo: rhs) : lhs.stableControlPoint(pt, comparedTo: rhs)
                     }
+                    // Tier 1 #2: Arm `[UNSETTLED]` BEFORE dispatching any OS hardware/AX event.
+                    if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                     feedback=try await executor.perform(a,frame:frame,hit:hit,preferAX:!clickByPoint,currentCursor:cursorPosition,clickTiming:clickTiming,verifyLink:{ [weak self] in
                         guard allowVisual,let self,let point,self.attempt==id,
                               verifyStable(plannedFrame,observed,point) else {return false}
@@ -10759,8 +11169,7 @@ extension Session {
                     let gestureReleased = a.kind == .mouseUp || a.kind == .release || a.kind == .stroke ||
                         (a.kind == .drag && !heldInput.hasHeldMouseButton)
                     if gestureReleased && softFreeze.handleGestureReleased(busy: busy) {
-                        activeBatch?.invalidate()
-                        activeBatch = nil
+                        discardActiveBatch(reason: "拖拽完成延迟冻结", appendTo: &history)
                         if prefs.usesWebRTCVoiceSession {
                             if webrtc.awaitingLiveDecision {
                                 liveDispatchGate?.pause()
@@ -10784,6 +11193,8 @@ extension Session {
                         syncEscapeStop()
                     }
                 } catch let partial as PartialTextInterruptedError {
+                    // Tier 1 #6 + #2: Report ONLY exact Unicode character/segment counts (zero typed plaintext)
+                    // and keep `liveState.pending` (`[UNSETTLED]`) armed — NEVER call `clearPending` or `dispatched`!
                     try guardCurrent(id)
                     clearPointerMarker()
                     textInputLicense = nil
@@ -10794,13 +11205,19 @@ extension Session {
                     fence.finish(for: stepKey)
                     desktop.markActionCompleted()
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "输入途中被打断", appendTo: &history)
                     progressVersion += 1
-                    let note = "上次输入途中被语音打断，输入框中可能已残留部分草稿，恢复前请先观察输入框现有文字，严禁盲目重输全文"
+                    let countSummary = partial.totalChars > 0
+                        ? "已派发 \(partial.dispatchedChars)/\(partial.totalChars) 字，\(partial.dispatchedSegments)/\(partial.totalSegments) 段"
+                        : "已派发 \(partial.dispatchedSegments)/\(partial.totalSegments) 段"
+                    let note = "[UNSETTLED] 上次输入途中被打断（\(countSummary)），输入框中可能已残留部分草稿，恢复前请先观察输入框现有文字，严禁盲目重输全文"
                     measure("input.text.partial_interrupted", dispatchStart, note, frame: frame,
-                            details: ["dispatched_segments": String(partial.dispatchedSegments), "total_segments": String(partial.totalSegments)])
-                    if let request = liveJob { liveState.dispatched(a, observed: note, owner: request.id, step: step) }
+                            details: [
+                                "dispatched_chars": String(partial.dispatchedChars),
+                                "total_chars": String(partial.totalChars),
+                                "dispatched_segments": String(partial.dispatchedSegments),
+                                "total_segments": String(partial.totalSegments)
+                            ])
                     history.append(note)
                     completion.observed(a, evidence: .unchanged)
                     lastRunEffects = completion.effects
@@ -10821,8 +11238,7 @@ extension Session {
                     fence.finish(for: stepKey)
                     desktop.markActionCompleted()
                     pendingStepActions.removeAll()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "拖拽或按住被打断", appendTo: &history)
                     if softFreeze.handleGestureReleased(busy: busy) {
                         if prefs.usesWebRTCVoiceSession {
                             if webrtc.awaitingLiveDecision { liveDispatchGate?.pause() }
@@ -10851,6 +11267,8 @@ extension Session {
                     completion.reobserved()
                     continue
                 } catch TargetMoved.beforeDispatch where LiveDispatchGate.current != nil && (!LiveDispatchGate.mayCommit || LiveDispatchGate.current?.generation != gateGeneration) {
+                    // Guaranteed pre-first-event failure: safe to clear pending.
+                    if let request = liveJob { liveState.clearPending(owner: request.id, step: step) }
                     try guardCurrent(id)
                     clearPointerMarker()
                     textInputLicense = nil
@@ -10861,11 +11279,11 @@ extension Session {
                     frame = try await observe(pid, id: id)
                     continue
                 } catch let moved as TargetMoved {
-                    // This error is thrown only before the first event is posted.
+                    // This error is thrown only before the first event is posted: safe to clear pending.
+                    if let request = liveJob { liveState.clearPending(owner: request.id, step: step) }
                     try guardCurrent(id)
                     clearPointerMarker()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "控件重新布局", appendTo: &history)
                     pendingStepActions.removeAll()
                     measure("target.refresh",dispatchStart,"控件重新布局，尚未点击",frame:frame,target:point,route:moved.diagnostic)
                     guard !review,stale.retry() else {throw moved}
@@ -10875,6 +11293,7 @@ extension Session {
                     history.append("控件重新布局，刚才并未点击（输入框尚未获得焦点）。请重新用 click 点击目标位置。")
                     continue
                 } catch {
+                    // CRITICAL: Never clear `liveState.pending` here (covers CancellationError & mid-drag/stroke PointerObstruction).
                     if id==attempt {
                         let route=(error as? PointerObstruction)?.diagnostic ?? ""
                         measure("input."+a.kind.rawValue+".failed",dispatchStart,error.localizedDescription.redacted.compact,frame:frame,target:point,route:route)
@@ -10887,7 +11306,6 @@ extension Session {
             try guardCurrent(id)
             fence.finish(for:stepKey)
             commitPendingKV(stepTag: "step-\(step)")
-            if let request = liveJob { liveState.pending(a, owner:request.id, step:step) }
             measure("input."+a.kind.rawValue,dispatchStart,a.kind == .inspect ? "只读检查":feedback,frame:frame,target:point,
                     from:point,to:a.to?.global(in:frame.bounds) ?? point,route:practiceMode ? "practice" :
                         (feedback.hasPrefix("已调用控件") ? "AXPress":feedback.hasPrefix("已定位输入框") ? "AXFocus":(prefs.privatePointer && point != nil ? "system.restore":"system")),
@@ -11046,7 +11464,10 @@ extension Session {
                     )
                 }
             }
-            activeBatch?.observed(postFeedback, action: a)
+            if let droppedByObserved = activeBatch?.observed(postFeedback, action: a), !droppedByObserved.isEmpty {
+                activeBatch = nil
+                recordBatchDroppedActions(droppedByObserved, reason: "前一步反馈未触发预期变化", appendTo: &history)
+            }
             textInputLicense = TextInputGate.updatedLicense(
                 previous: textInputLicense,
                 after: a,
@@ -11385,8 +11806,7 @@ extension Session {
                 }
                 clearPointerMarker()
                 cycleDetector.resetCycleRingKeepingPrepState()
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "检测到操作振荡循环", appendTo: &history)
                 pendingStepActions.removeAll()
 
                 var loopBrokenByAdvisory = false
@@ -11461,8 +11881,7 @@ extension Session {
                     policy.resetForModelEscalation()
                     cycleDetector.resetCycleRingKeepingPrepState()
                     syncCarryoverInPlace()
-                    activeBatch?.invalidate()
-                    activeBatch = nil
+                    discardActiveBatch(reason: "停滞破局质检", appendTo: &history)
                     pendingStepActions.removeAll()
                     switch try await applyMidTaskReflection(reflection, planNote: "【停滞破局质检】\(reflection.missingOrDefect) 下一步改道方案：\(reflection.nextActionPlan)", turnGen: turnGeneration) {
                     case .continueLoop: continue
@@ -11485,22 +11904,30 @@ extension Session {
                 }
             }
             if !changed || policy.ineffective > 0 {
-                activeBatch?.invalidate()
-                activeBatch = nil
+                discardActiveBatch(reason: "前一步未见有效变化", appendTo: &history)
             }
+            let allowMidTaskReflect = prepOscLoopTriggered ||
+                (activeProvider?.isChatGPTSubscription == true
+                    ? (cycleLen > 0 || policy.ineffective >= PostBurstPolicy.ineffectiveTrigger)
+                    : PostBurstPolicy.shouldReflectMidTask(cycleLength: cycleLen, ineffective: policy.ineffective, burstSteps: burstStepsSinceReflect, lastShellExitCode: nil))
             if !reflectedThisStep && !policy.lastClickWasCooldownTransient && !isConditionalWait && !practiceMode && !guide && !singleClick && liveTap == nil && hitStagnationError == nil &&
                (!isDualBrainStage || prepOscLoopTriggered) &&
                step - lastMidTaskReflectStep >= 3 && midTaskCooldownReady() &&
-               (prepOscLoopTriggered || PostBurstPolicy.shouldReflectMidTask(cycleLength: cycleLen, ineffective: policy.ineffective, burstSteps: burstStepsSinceReflect, lastShellExitCode: nil)) {
+               allowMidTaskReflect {
                 defer {
                     burstStepsSinceReflect = 0
                     if cycleLen > 0 || prepOscLoopTriggered {
                         cycleDetector.resetCycleRingKeepingPrepState()
                         syncCarryoverInPlace()
                     }
-                    lastMidTaskReflectStep = step; lastMidTaskReflectAt = .now; activeBatch?.invalidate(); activeBatch = nil
+                    lastMidTaskReflectStep = step; lastMidTaskReflectAt = .now; discardActiveBatch(reason: "进入阶段质检", appendTo: &history)
                 }
-                if let reflection = try await runPostBurstReflectorSafe(reason: prepOscLoopTriggered ? "cycle_\(max(cycleLen, 2))" : (cycleLen > 0 ? "cycle_\(cycleLen)" : "ineffective"), view: frame, expectedTurnGen: turnGeneration) {
+                if let reflection = try await runPostBurstReflectorSafe(
+                    reason: prepOscLoopTriggered ? "cycle_\(max(cycleLen, 2))" : (cycleLen > 0 ? "cycle_\(cycleLen)" : "ineffective"),
+                    view: frame,
+                    singleNetworkCall: activeProvider?.isChatGPTSubscription == true,
+                    expectedTurnGen: turnGeneration
+                ) {
                     try guardCurrent(id)
                     reflectedThisStep = true
                     let vetoed: Bool
@@ -11615,6 +12042,7 @@ extension Session {
                 carryBatch = LiveDispatchGate.current?.generation == turnGeneration &&
                     changed && policy.ineffective == 0 && !review && !(sending || isItemDelete)
                 if !carryBatch {
+                    discardActiveBatch(reason: "前一步未核实或目标已改变", appendTo: &history)
                     measure("batch.expired", .init(), "前一步未核实或目标已改变，用新画面重新规划", frame: frame)
                 }
             }

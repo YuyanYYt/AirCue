@@ -145,13 +145,13 @@ final class Timeline {
         var row:[String:Any]=["seq":ordinal,"run":run,"step":step,"stage":stage,"mode":mode,
             "started":formatter.string(from:wallStart ?? start.wall),"ended":formatter.string(from:end.wall),
             "duration_ms":(ms*1000).rounded()/1000,"bundle":app,
-            "outcome":effect.redacted,"mouse_before_pt":Self.xy(wallStart==nil ? start.mouse : nil),
+            "outcome":effect.redactedForLog,"mouse_before_pt":Self.xy(wallStart==nil ? start.mouse : nil),
             "mouse_after_pt":Self.xy(end.mouse),"target_pt":Self.xy(target)]
         if let voiceRun {row["voice_run"]=voiceRun}
         if let cursorFrom {row["cursor_from_pt"]=Self.xy(cursorFrom)}
         if let cursorTo {row["cursor_to_pt"]=Self.xy(cursorTo)}
         if let route {row["input_route"]=route}
-        if !details.isEmpty { row["live_meta"] = details.mapValues { $0.redacted } }
+        if !details.isEmpty { row["live_meta"] = details.mapValues { $0.redactedForLog } }
         if !clickMS.isEmpty { row["click_ms"] = clickMS.mapValues { ($0 * 1000).rounded() / 1000 } }
         if let frame {
             row["window_id"]=frame.windowID

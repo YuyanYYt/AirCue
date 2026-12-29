@@ -103,7 +103,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                         "我想","我要","你来","你","能不能","能否","试着","尝试一下","尝试","试试","帮我","给我","替我","让他","让它"]) {break}
         }
         let explicit=remove(["打开一下","切换到","切换至","启动","打开","切到","进入","open ","switch to "])
-        if explicit { _=remove(["我的","一下","一个","那个","这个"]) } else { _=remove(["去","在","使用","用","那个","这个"]) }
+        if explicit { _=remove(["我的","一下","一个","那个","这个"]) } else { _=remove(["改用","换成","改成","换用","通过","去","在","使用","用","那个","这个"]) }
         return (s,explicit)
     }
     func onlyLaunch(_ goal:String) -> Bool {
@@ -170,10 +170,11 @@ struct AppTarget: Identifiable, Hashable, Sendable {
     /// rejects file/folder/UI object nouns following the app name, and never hijacks website requests.
     static func explicitlyRequested(_ goal: String, apps: [Self]) -> Self? {
         let raw = SpokenPrefix.clean(goal).trimmed
-        guard !raw.isEmpty, !hasAmbiguousRoutingMarker(raw) else { return nil }
+        guard !raw.isEmpty else { return nil }
         if let firstChar = raw.first, "“「『《\"‘".contains(firstChar) { return nil }
         let (rest, explicit) = launchText(raw)
         guard !rest.isEmpty else { return nil }
+        var allowLeadingRedirectMarker = false
         if !explicit {
             var s = raw.lowercased().trimmingCharacters(in: .punctuationCharacters)
             let courtesy = ["接下来","然后","接着","现在","再","麻烦你","麻烦","请你","请","please ",
@@ -182,8 +183,14 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                 guard let prefix = courtesy.first(where: { s.hasPrefix($0) }) else { break }
                 s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
             }
-            guard ["去","在","使用","用","通过"].contains(where: { s.hasPrefix($0) }) else { return nil }
+            guard let prep = ["改用","换成","改成","换用","通过","去","在","使用","用"].first(where: { s.hasPrefix($0) }) else { return nil }
+            if prep == "换成" || prep == "改成" {
+                let afterPrep = String(s.dropFirst(prep.count))
+                guard !hasAmbiguousRoutingMarker(afterPrep) else { return nil }
+                allowLeadingRedirectMarker = true
+            }
         }
+        guard allowLeadingRedirectMarker || !hasAmbiguousRoutingMarker(raw) else { return nil }
         guard let app = requestedStart(raw, apps: apps) else { return nil }
         if BrowserTask.requestedWebsite(raw) && !app.webCapable { return nil }
         // Verify the token right after the matched app alias (+ optional app-type suffix) is a valid boundary,
@@ -208,9 +215,9 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                     break
                 }
                 if forbiddenObjects.contains(where: { after.hasPrefix($0) || checkAfter.hasPrefix($0) }) { return nil }
-                let validBoundaries = ["里面","里","中","上","然后","接着","接下来","并且","并","再","去",
-                                       "搜","搜索","查找","检索","看","想看","要看","我想看","我要看","我需要看",
-                                       "播放","点播","点","点击","点开","输入","新建","发","打开","关","退","按","滚"]
+                let validBoundaries = ["里面","里","中","上","然后","接着","接下来","并且","并","再","去","给","帮","把","将",
+                                       "搜","搜索","查找","检索","查","找","看","想看","要看","我想看","我要看","我需要看",
+                                       "播放","点播","点","点击","点开","输入","新建","发","回","转","重","打开","关","退","按","滚"]
                 let startsWithPunct = after.first.map { "，,。；;！! ".contains($0) } ?? false
                 if !startsWithPunct && !validBoundaries.contains(where: { after.hasPrefix($0) }) {
                     return nil
@@ -1211,6 +1218,29 @@ struct DesktopCapture: Sendable {
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
         guard targetPID > 0 else { return nil }
         return inspector.hitTest(pid:targetPID,point:point)
+    }
+
+    /// Pure read-only AX tree warm-up at `point` off `@MainActor`.
+    /// Uses `allowSystemWideFallback: false` to avoid blocking `@MainActor` and performs zero
+    /// cache mutation so live pre-click TOCTOU security checks remain unaffected.
+    func prewarmHit(_ point: CGPoint, in frame: Observation) async {
+        guard !Task.isCancelled,
+              !frame.ax.secure,
+              !frame.limitedSharing,
+              point.x.isFinite, point.y.isFinite,
+              frame.bounds.contains(point) else { return }
+        let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+        guard targetPID > 0, targetPID != getpid() else { return }
+        let inspector = self.inspector
+        let probe = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return }
+            _ = inspector.hitTest(pid: targetPID, point: point, allowSystemWideFallback: false)
+        }
+        await withTaskCancellationHandler {
+            await probe.value
+        } onCancel: {
+            probe.cancel()
+        }
     }
 }
 

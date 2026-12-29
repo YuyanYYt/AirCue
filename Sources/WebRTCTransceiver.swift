@@ -903,6 +903,10 @@ enum WebRTCProbe {
         do {
             let files = try LocalFiles()
             let prefs = try files.read()
+            if prefs.activeProvider.isChatGPTSubscription {
+                log("WEBRTC PROBE SKIP: ChatGPT 订阅模式仅支持官方 HTTPS Responses，不支持 WebRTC 探针。")
+                return
+            }
             let endpoint = prefs.activeEndpoint
             let key = try Vault.key(for: endpoint)
             let model = (modelArg?.trimmed.isEmpty == false ? modelArg!.trimmed : "qwen3.8-omni-flash-realtime")

@@ -49,10 +49,27 @@ struct MenuPopoverView: View {
     @ObservedObject var state: Session
     @ObservedObject var modelConfigVM: ModelConfigViewModel
 
+    private var chatgptStatus: ChatGPTSubscriptionManager.Status {
+        _ = modelConfigVM.chatgptStatus
+        return ChatGPTSubscriptionManager.shared.currentStatus
+    }
+
+    private var usesChatGPTSubscription: Bool {
+        state.prefs.activeProvider.isChatGPTSubscription ||
+            (state.prefs.apiProtocol.isRealtimeProtocol && state.prefs.activeGroundingProvider?.isChatGPTSubscription == true)
+    }
+
+    private var chatgptNeedsLogin: Bool {
+        usesChatGPTSubscription && !chatgptStatus.ready
+    }
+
     private var statusLabel: String {
         if state.busy { return "执行中" }
         if state.listening { return "聆听中" }
         if !state.prefs.hasModelSettings { return "待导入" }
+        if chatgptNeedsLogin {
+            return chatgptStatus.stoppedReason != nil ? "重新登录 GPT 订阅" : "登录 GPT 订阅"
+        }
         if !state.configured { return "待配置" }
         if !state.hasModelPermissions { return "待授权" }
         return state.voiceReady ? "就绪" : "待配置"
@@ -98,9 +115,9 @@ struct MenuPopoverView: View {
                     }
                     .buttonStyle(.plain)
 
-                    HStack(spacing: 4) {
+                    let statusBadge = HStack(spacing: 4) {
                         Circle()
-                            .fill((state.listening || state.busy) ? Color.menuLink : (state.ready && state.voiceReady ? Color.green.opacity(0.85) : Color.orange))
+                            .fill((state.listening || state.busy) ? Color.menuLink : (state.ready && state.voiceReady && !chatgptNeedsLogin ? Color.green.opacity(0.85) : Color.orange))
                             .frame(width: 5.5, height: 5.5)
                         Text(statusLabel)
                             .font(.system(size: 10, weight: .medium))
@@ -109,6 +126,17 @@ struct MenuPopoverView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background((state.listening || state.busy) ? Color.lightSea : Color.pane.opacity(0.85), in: Capsule())
+
+                    if chatgptNeedsLogin {
+                        Button {
+                            selectSection(.models, focusChannel: .brain)
+                        } label: {
+                            statusBadge
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        statusBadge
+                    }
 
                     Spacer()
 
@@ -237,6 +265,7 @@ struct MenuPopoverView: View {
         .tint(Color.accentBlue)
         .onAppear {
             modelConfigVM.loadIfNeeded(from: state)
+            modelConfigVM.refreshChatGPTStatus()
             state.permissions()
         }
     }
@@ -279,8 +308,44 @@ private struct ConsoleView: View {
         return "说出桌面操作指令，或在下方输入文字。"
     }
 
+    private var chatgptStatus: ChatGPTSubscriptionManager.Status {
+        _ = modelConfigVM.chatgptStatus
+        return ChatGPTSubscriptionManager.shared.currentStatus
+    }
+
+    private var chatgptReady: Bool {
+        chatgptStatus.ready
+    }
+
+    private var usesChatGPTSubscription: Bool {
+        state.prefs.activeProvider.isChatGPTSubscription ||
+            (state.prefs.apiProtocol.isRealtimeProtocol && state.prefs.activeGroundingProvider?.isChatGPTSubscription == true)
+    }
+
+    private var chatgptNeedsLogin: Bool {
+        usesChatGPTSubscription && !chatgptReady
+    }
+
+    private var chatgptActionTitle: String {
+        chatgptStatus.stoppedReason != nil ? "重新登录 GPT 订阅" : "登录 GPT 订阅"
+    }
+
     private var profileCard: some View {
         let p = state.prefs
+        let isChatGPTPrimary = p.activeProvider.isChatGPTSubscription
+        let isChatGPTGrounding = p.apiProtocol.isRealtimeProtocol && p.activeGroundingProvider?.isChatGPTSubscription == true
+        let isChatGPT = isChatGPTPrimary || isChatGPTGrounding
+        let proto = p.apiProtocol.isRealtimeProtocol ? p.activeGroundingProvider?.apiProtocol ?? p.apiProtocol : p.apiProtocol
+        let visionCaption = isChatGPTPrimary
+            ? "GPT 订阅"
+            : (isChatGPTGrounding ? "GPT 定位" : "视觉 · \(proto.isRealtimeProtocol ? "WebSocket" : proto.shortTitle)")
+        let visionValue: String = {
+            if isChatGPT && !chatgptReady {
+                return chatgptActionTitle
+            }
+            return p.visionTitle.isEmpty ? (isChatGPT ? "选择视觉模型" : "添加视觉模型") : p.visionTitle
+        }()
+        let visionHighlighted = isChatGPT ? (state.configured && chatgptReady) : state.configured
         return Card(8, padding: 10) {
             HStack(spacing: 6) {
                 Button(action: onOpenOverview) {
@@ -315,9 +380,8 @@ private struct ConsoleView: View {
                                 value: p.speechTitle.isEmpty ? "添加语音模型" : p.speechTitle, highlighted: state.voiceReady,
                                 action: onOpenSpeechConfig)
                 Divider().frame(height: 26)
-                let proto = p.apiProtocol.isRealtimeProtocol ? p.activeGroundingProvider?.apiProtocol ?? p.apiProtocol : p.apiProtocol
-                consoleSpecCell(icon: "viewfinder", caption: "视觉 · \(proto.isRealtimeProtocol ? "WebSocket" : proto.shortTitle)",
-                                value: p.visionTitle.isEmpty ? "添加视觉模型" : p.visionTitle, highlighted: state.configured,
+                consoleSpecCell(icon: "viewfinder", caption: visionCaption,
+                                value: visionValue, highlighted: visionHighlighted,
                                 action: onOpenBrainConfig)
             }
         }
@@ -457,10 +521,21 @@ private struct ConsoleView: View {
 
             // Compact Footer Bar
             HStack(spacing: 6) {
-                if !state.configured || !state.hasModelPermissions || !state.voiceReady {
+                if chatgptNeedsLogin {
+                    Button(action: onOpenBrainConfig) {
+                        Label(chatgptActionTitle, systemImage: "person.crop.circle.badge.exclamationmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.orange)
+                    }.buttonStyle(.plain)
+                } else if !state.configured || !state.hasModelPermissions || !state.voiceReady {
                     let needsAccess = state.configured && !state.hasModelPermissions
-                    Button(action: needsAccess ? onOpenPermissions : onOpenOverview) {
-                        Label(needsAccess ? "检查系统权限" : "配置模型与密钥", systemImage: needsAccess ? "lock.shield" : "key")
+                    let needsChatGPTModel = state.prefs.activeProvider.isChatGPTSubscription && state.prefs.model.trimmed.isEmpty
+                    let needsVoiceOnly = state.prefs.activeProvider.isChatGPTSubscription && state.configured && state.hasModelPermissions && !state.voiceReady
+                    Button(action: needsAccess ? onOpenPermissions : (needsChatGPTModel ? onOpenBrainConfig : (needsVoiceOnly ? onOpenSpeechConfig : onOpenOverview))) {
+                        Label(
+                            needsAccess ? "检查系统权限" : (needsChatGPTModel ? "选择 GPT 模型" : (needsVoiceOnly ? "配置语音服务" : "配置模型与密钥")),
+                            systemImage: needsAccess ? "lock.shield" : (needsChatGPTModel ? "viewfinder" : (needsVoiceOnly ? "waveform" : "key"))
+                        )
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color.orange)
                     }.buttonStyle(.plain)

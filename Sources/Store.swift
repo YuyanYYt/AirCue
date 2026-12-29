@@ -197,7 +197,7 @@ private final class HistoryDatabase: @unchecked Sendable {
     }
     func event(_ trace:Trace,run id:String) throws {
         try run("INSERT INTO events(run,text,detail,icon,ms) VALUES(?,?,?,?,?)",
-                [id,trace.text.redacted,trace.detail.redacted,trace.symbol,String(trace.elapsed)])
+                [id,trace.text.redactedForLog,trace.detail.redactedForLog,trace.symbol,String(trace.elapsed)])
     }
 }
 
@@ -222,7 +222,7 @@ final class RunStore {
     }
     func start(_ id:String,goal:String,model:String,app:String) throws {
         try run("INSERT INTO sessions(id,goal,model,app,started,state,result) VALUES(?,?,?,?,?,'running','')",
-                [id,goal.redacted,model,app,String(Date().timeIntervalSince1970)])
+                [id,goal.redactedForLog,model,app,String(Date().timeIntervalSince1970)])
     }
     func event(_ trace:Trace,run id:String) throws {
         try queue.sync { try database.event(trace,run:id) }
@@ -234,10 +234,10 @@ final class RunStore {
         }
     }
     func finish(_ id:String,state:RunState,result:String) throws {
-        try run("UPDATE sessions SET state=?, result=? WHERE id=?",[state.rawValue,result.redacted,id])
+        try run("UPDATE sessions SET state=?, result=? WHERE id=?",[state.rawValue,result.redactedForLog,id])
     }
     func note(_ note:String, for id:String) throws {
-        try run("UPDATE sessions SET note=? WHERE id=?",[String(note.redacted.prefix(5000)),id])
+        try run("UPDATE sessions SET note=? WHERE id=?",[String(note.redactedForLog.prefix(5000)),id])
     }
     func list() throws -> [RunRecord] {
         try rows("SELECT id,goal,model,app,started,state,result,note FROM sessions ORDER BY started DESC LIMIT 300").map {
@@ -257,7 +257,7 @@ final class RunStore {
             INSERT INTO tasks(id,run_id,title,state,priority,created) VALUES(?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id, title=excluded.title, state=excluded.state, priority=excluded.priority
             """,
-            [task.id, task.runID, String(task.title.redacted.prefix(500)), task.state.rawValue,
+            [task.id, task.runID, String(task.title.redactedForLog.prefix(500)), task.state.rawValue,
              String(task.priority), String(task.created.timeIntervalSince1970)]
         )
     }
@@ -286,8 +286,8 @@ final class RunStore {
             INSERT INTO notes(id,task_id,path,contents,touched) VALUES(?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id, path=excluded.path, contents=excluded.contents, touched=excluded.touched
             """,
-            [note.id, note.taskID ?? "", String(note.path.redacted.prefix(240)),
-             String(note.contents.redacted.prefix(8000)), String(note.touched.timeIntervalSince1970)]
+            [note.id, note.taskID ?? "", String(note.path.redactedForLog.prefix(240)),
+             String(note.contents.redactedForLog.prefix(8000)), String(note.touched.timeIntervalSince1970)]
         )
     }
 
@@ -319,7 +319,7 @@ final class RunStore {
             INSERT INTO state(singleton,steering_rev,last_run_id,updated) VALUES(1,?,?,?)
             ON CONFLICT(singleton) DO UPDATE SET steering_rev=excluded.steering_rev, last_run_id=excluded.last_run_id, updated=excluded.updated
             """,
-            [String(revision), lastRunID.redacted, String(Date().timeIntervalSince1970)]
+            [String(revision), lastRunID.redactedForLog, String(Date().timeIntervalSince1970)]
         )
     }
 
@@ -334,7 +334,7 @@ final class RunStore {
             INSERT INTO rtc_reservation(singleton,id,pid,endpoint,model,created) VALUES(1,?,?,?,?,?)
             ON CONFLICT(singleton) DO UPDATE SET id=excluded.id, pid=excluded.pid, endpoint=excluded.endpoint, model=excluded.model, created=excluded.created
             """,
-            [id.redacted, String(pid), endpoint.redacted, model.redacted, String(created.timeIntervalSince1970)]
+            [id.redactedForLog, String(pid), endpoint.redactedForLog, model.redactedForLog, String(created.timeIntervalSince1970)]
         )
     }
 

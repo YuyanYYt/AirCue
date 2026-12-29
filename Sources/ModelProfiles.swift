@@ -147,8 +147,8 @@ extension Preferences {
     }
 
     var hasModelSettings: Bool {
-        !model.trimmed.isEmpty || !activeEndpoint.trimmed.isEmpty || !customSpeechModel.trimmed.isEmpty ||
-            !customSpeechEndpoint.trimmed.isEmpty || providers.count > 1
+        isChatGPTSubscription || !model.trimmed.isEmpty || !activeEndpoint.trimmed.isEmpty ||
+            !customSpeechModel.trimmed.isEmpty || !customSpeechEndpoint.trimmed.isEmpty || providers.count > 1
     }
 
     /// Keep the active profile in the original flat preferences format, so older
@@ -190,6 +190,21 @@ extension Preferences {
     /// configured installation or reading a legacy preferences file.
     func validatedModelSetup() throws -> Self {
         var p = try validated()
+        if p.activeProvider.isChatGPTSubscription {
+            guard let url = URL(string: p.activeEndpoint),
+                  ChatGPTSubscriptionManager.isAllowedInferenceURL(url) else {
+                throw DiveError("ChatGPT 订阅模式仅支持官方接口 https://api.openai.com/v1。")
+            }
+            p.activeProvider.baseURL = ChatGPTSubscriptionManager.resource
+            p.activeProvider.apiProtocol = .responses
+            p.activeProvider.useToolCalls = true
+            p.activeProvider.capabilities.supportsToolCalls = true
+            p.activeProvider.capabilities.supportsThinking = true
+            p.activeProvider.capabilities.thinkingParameterStyle = .reasoningEffort
+            p.activeProvider.realtimeURLOverride = nil
+            p.activeProvider.visionWebSocketURL = nil
+            p.activeProvider.groundingProviderID = nil
+        }
         p.profileName = p.profileTitle
         guard p.profileName.count <= 40, p.profileName == p.profileName.redacted,
               !p.profileName.contains(where: \.isNewline) else {
@@ -227,6 +242,9 @@ extension Preferences {
             p.customSpeechRealtimeURL = ""
             p.customTranscriptionModel = ""
         } else if p.recognition == .custom {
+            if p.activeProvider.isChatGPTSubscription && p.effectiveCustomSpeechEndpoint.isEmpty {
+                throw DiveError("ChatGPT 订阅模式不复用视觉服务地址作为语音识别接口，请填写自定义语音服务地址，或切换为豆包、百炼或系统听写。")
+            }
             guard !p.customSpeechModel.isEmpty else { throw DiveError("请填写 ASR 模型 ID。") }
             if p.customSpeechProtocol == .realtimeWS {
                 _ = try Endpoint.realtimeURL(baseURL: p.effectiveCustomSpeechEndpoint, model: p.customSpeechModel,
@@ -252,7 +270,7 @@ extension Preferences {
 
     /// Legacy combined-channel policy, never evidence of a live connection.
     var sendsScreenOverWebRTC: Bool {
-        allowWebRTCScreen != false && apiProtocol == .webrtc && effectiveWebRTCEndpoint == activeEndpoint &&
+        !isChatGPTSubscription && allowWebRTCScreen != false && apiProtocol == .webrtc && effectiveWebRTCEndpoint == activeEndpoint &&
             effectiveWebRTCModel == model && (effectiveGroundingModel.isEmpty || DiscoveredModel.isRealtimeVision(effectiveGroundingModel))
     }
 }

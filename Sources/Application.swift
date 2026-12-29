@@ -875,7 +875,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private func logTest(_ message: String) {
-        print(message)
+        print(message.redactedForLog)
         fflush(stdout)
     }
 
@@ -889,7 +889,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private func runVoiceGoalTest(_ goal: String) async {
-        func logLine(_ msg: String) { print(msg); fflush(stdout) }
+        func logLine(_ msg: String) { print(msg.redactedForLog); fflush(stdout) }
         func waitUntil(timeoutSec: Double, _ cond: @escaping @MainActor () -> Bool) async -> Bool {
             let deadline = Date().addingTimeInterval(timeoutSec)
             while Date() < deadline {
@@ -905,7 +905,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 self.state.webrtc.isConnected && self.state.listening && self.state.phase == .idle
             }
             guard up else {
-                logLine("VOICE-GOAL FAIL: WebRTC did not connect: phase=\(state.phase) flash=\(state.flash)")
+                logLine("VOICE-GOAL FAIL: WebRTC did not connect: phase=\(state.phase) flash=\(state.flash.redactedForLog)")
                 exit(1)
             }
             logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] WebRTC Dual-Channel Ready (300ms VAD + live stash)")
@@ -927,7 +927,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             while !Task.isCancelled {
                 if self.state.busy && !firstBusyLogged {
                     firstBusyLogged = true
-                    logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] >>> FIRST ACTION STARTED (activeGoal=\(self.state.activeGoal)) WHILE USER STILL SPEAKING!")
+                    logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] >>> FIRST ACTION STARTED (activeGoal=\(self.state.activeGoal.redactedForLog)) WHILE USER STILL SPEAKING!")
                 }
                 try? await Task.sleep(for: .milliseconds(40))
             }
@@ -963,7 +963,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         while Date() < deadline {
             if !state.activeGoal.isEmpty && state.activeGoal != lastGoalPrinted {
                 lastGoalPrinted = state.activeGoal
-                logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] STAGE GOAL: \(lastGoalPrinted)")
+                logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] STAGE GOAL: \(lastGoalPrinted.redactedForLog)")
             }
             if !state.busy && state.backlog.isEmpty && state.pending == nil {
                 idleStable += 1
@@ -974,9 +974,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             try? await Task.sleep(for: .milliseconds(150))
         }
         for row in state.trace {
-            logLine("  TRACE [\(row.elapsed)ms] \(row.text) | \(row.detail)")
+            logLine("  TRACE [\(row.elapsed)ms] \(row.text.redactedForLog) | \(row.detail.redactedForLog)")
         }
-        logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] DONE phase=\(state.phase) app=\(state.currentApp) result=\(state.result.compact)")
+        logLine("[t=\(Int(Date().timeIntervalSince(t0)*1000))ms] DONE phase=\(state.phase) app=\(state.currentApp) result=\(state.result.compact.redactedForLog)")
         state.stop("测试完成")
         try? await Task.sleep(for: .milliseconds(250))
         NSApp.terminate(nil)
@@ -1090,8 +1090,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 state.test(state.prefs, key: "")
                 let locateDone = await waitUntil(timeoutSec: 30) { !self.state.testing }
                 try checkTest(locateDone, "Locate test timed out")
-                logTest("[4/4] Live Locate: \(state.notice)")
-                try checkTest(state.notice.contains("定位成功"), "Locate failed: \(state.notice)")
+                logTest("[4/4] Live Locate: \(state.notice.redactedForLog)")
+                try checkTest(state.notice.contains("定位成功"), "Locate failed: \(state.notice.redactedForLog)")
             } else {
                 logTest("[4/4] Live Locate: skipped (configured=\(state.configured) screen=\(state.screen) access=\(state.access))")
             }
@@ -1099,7 +1099,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             logTest("SELF-TEST PASS")
             NSApp.terminate(nil)
         } catch {
-            logTest("SELF-TEST FAIL: \(error.localizedDescription.redacted)")
+            logTest("SELF-TEST FAIL: \(error.localizedDescription.redactedForLog)")
             exit(1)
         }
     }
@@ -1214,10 +1214,56 @@ struct AirCueApp {
                 }
                 print("Saved and verified in local credentials file.")
             } catch {
-                print(error.localizedDescription.redacted)
+                print(error.localizedDescription.redactedForLog)
                 exit(1)
             }
             return
+        }
+
+        if args.contains("--chatgpt-login") {
+            let fresh = args.contains("--fresh")
+            var exitCode: Int32 = 0
+            let semaphore = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                do {
+                    let status = try await ChatGPTSubscriptionManager.shared.login(fresh: fresh)
+                    let emailDisplay = status.email.trimmed.isEmpty ? "none" : status.email.trimmed
+                    print("ChatGPT Subscription Login OK")
+                    print("SignedIn:", status.signedIn, "DirectScope:", status.hasDirectScope, "Ready:", status.ready, "Email:", emailDisplay)
+                } catch {
+                    let safeErr = ChatGPTSubscriptionManager.shared.redact(error.localizedDescription).redactedForLog
+                    print("ChatGPT Subscription Login Failed:", safeErr)
+                    exitCode = 1
+                }
+                fflush(stdout)
+                semaphore.signal()
+            }
+            while semaphore.wait(timeout: .now() + .milliseconds(25)) == .timedOut {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.025))
+            }
+            exit(exitCode)
+        }
+
+        if args.contains("--chatgpt-logout") {
+            let semaphore = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                let result = await ChatGPTSubscriptionManager.shared.logout()
+                print("ChatGPT Subscription Logout Complete (LocalCleared: \(result.localCleared), RemoteRevoked: \(result.remoteRevoked))")
+                fflush(stdout)
+                semaphore.signal()
+            }
+            while semaphore.wait(timeout: .now() + .milliseconds(25)) == .timedOut {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.025))
+            }
+            exit(0)
+        }
+
+        if args.contains("--chatgpt-status") {
+            let status = ChatGPTSubscriptionManager.shared.reloadFromDisk()
+            let emailDisplay = status.email.trimmed.isEmpty ? "none" : status.email.trimmed
+            print("SignedIn:", status.signedIn, "DirectScope:", status.hasDirectScope, "Ready:", status.ready, "Email:", emailDisplay, "Halted:", status.stoppedReason != nil)
+            fflush(stdout)
+            exit(0)
         }
 
         if args.contains("--probe-webrtc") {
@@ -1261,10 +1307,18 @@ struct AirCueApp {
             let p = (try? LocalFiles().read()) ?? Preferences()
             #endif
             let active = p.activeProvider
-            let visionKeyOK = Vault.configured(p.activeEndpoint)
+            let visionKeyOK = active.isCredentialConfigured
             let asrKeyOK = p.speechRoute == .system || Vault.speechConfigured(p.speechService)
             let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             print("Provider:", active.name, "Protocol:", active.apiProtocol.rawValue, "Model:", active.model.isEmpty ? "(unset)" : active.model, "Fallback:", active.fallbackModel.isEmpty ? "(none)" : active.fallbackModel)
+            if active.isChatGPTSubscription {
+                let chatgptStatus = ChatGPTSubscriptionManager.shared.reloadFromDisk()
+                let visionReady = !active.model.trimmed.isEmpty && chatgptStatus.ready
+                print("Auth:", active.authMode.rawValue, "SignedIn:", chatgptStatus.signedIn, "VisionReady:", visionReady)
+            } else {
+                let visionReady = !active.model.trimmed.isEmpty && visionKeyOK
+                print("Auth:", active.authMode.rawValue, "VisionReady:", visionReady)
+            }
             print("Credentials:", "local(0600)", "VisionKey:", visionKeyOK, "Voice:", p.speechRoute.title, "VoiceKey:", asrKeyOK, "GuideMode:", p.guideMode)
             print("Screen:", CGPreflightScreenCaptureAccess(), "Accessibility:", AXIsProcessTrusted(), "Microphone:", micOK)
             return

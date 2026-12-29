@@ -601,11 +601,28 @@ final class ClickTiming {
 }
 
 struct PartialTextInterruptedError: LocalizedError, Equatable, Sendable {
+    let dispatchedChars: Int
+    let totalChars: Int
     let dispatchedSegments: Int
     let totalSegments: Int
 
+    init(
+        dispatchedChars: Int = 0,
+        totalChars: Int = 0,
+        dispatchedSegments: Int,
+        totalSegments: Int
+    ) {
+        self.dispatchedChars = max(0, dispatchedChars)
+        self.totalChars = max(0, totalChars)
+        self.dispatchedSegments = max(0, dispatchedSegments)
+        self.totalSegments = max(0, totalSegments)
+    }
+
     var errorDescription: String? {
-        "输入途中被打断（已派发 \(dispatchedSegments)/\(totalSegments) 段），输入框可能已残留部分草稿。"
+        if totalChars > 0 {
+            return "输入途中被打断（已派发 \(dispatchedChars)/\(totalChars) 字，\(dispatchedSegments)/\(totalSegments) 段），输入框可能已残留部分草稿。"
+        }
+        return "输入途中被打断（已派发 \(dispatchedSegments)/\(totalSegments) 段），输入框可能已残留部分草稿。"
     }
 }
 
@@ -2240,7 +2257,15 @@ struct InputExecutor {
                     try ready(frame, requiresTextFocus: true)
                 } catch {
                     if index > 0 {
-                        throw PartialTextInterruptedError(dispatchedSegments: index, totalSegments: parts.count)
+                        let dispatchedSegments = index
+                        let dispatchedChars = String(decoding: parts.prefix(dispatchedSegments).joined(), as: UTF16.self).count
+                        let totalChars = text.count
+                        throw PartialTextInterruptedError(
+                            dispatchedChars: min(dispatchedChars, totalChars),
+                            totalChars: totalChars,
+                            dispatchedSegments: dispatchedSegments,
+                            totalSegments: parts.count
+                        )
                     }
                     throw error
                 }
@@ -2250,7 +2275,15 @@ struct InputExecutor {
                     do {
                         try await Task.sleep(for: delay)
                     } catch {
-                        throw PartialTextInterruptedError(dispatchedSegments: index + 1, totalSegments: parts.count)
+                        let dispatchedSegments = index + 1
+                        let dispatchedChars = String(decoding: parts.prefix(dispatchedSegments).joined(), as: UTF16.self).count
+                        let totalChars = text.count
+                        throw PartialTextInterruptedError(
+                            dispatchedChars: min(dispatchedChars, totalChars),
+                            totalChars: totalChars,
+                            dispatchedSegments: dispatchedSegments,
+                            totalSegments: parts.count
+                        )
                     }
                 }
             }

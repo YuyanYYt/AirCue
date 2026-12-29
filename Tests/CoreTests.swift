@@ -37,7 +37,62 @@ actor Stub:ActionPlanner {
 @main @MainActor struct CoreTests {
     static func main() async throws {
         let base=URL(fileURLWithPath:".build/test-\(UUID().uuidString)",isDirectory:true)
+        if CommandLine.arguments.contains("--wave8") {
+            try every_example_can_be_carried_out()
+            try await LiveWave8SubscriptionAndPrecisionTests.run()
+            return
+        }
+        if let filterIdx = CommandLine.arguments.firstIndex(of: "--filter"),
+           filterIdx + 1 < CommandLine.arguments.count {
+            let query = CommandLine.arguments[filterIdx + 1].lowercased()
+            defer { try? FileManager.default.removeItem(at: base) }
+            let suites: [(name: String, offline: Bool, run: @MainActor () async throws -> Void)] = [
+                ("every_example_can_be_carried_out", true, { try every_example_can_be_carried_out() }),
+                ("LiveWave8SubscriptionAndPrecisionTests", true, { try await LiveWave8SubscriptionAndPrecisionTests.run() }),
+                ("LiveReceiptLogTests", true, { try LiveReceiptLogTests.run() }),
+                ("LiveLogRetentionTests", true, { try await LiveLogRetentionTests.run() }),
+                ("LiveModeConfigTests", true, { try LiveModeConfigTests.run() }),
+                ("LiveTaskStateTests", true, { try await LiveTaskStateTests.run() }),
+                ("LiveDelegationTests", true, { try await LiveDelegationTests.run() }),
+                ("LiveClickTests", true, { try await LiveClickTests.run() }),
+                ("LiveClickTimingTests", true, { try await LiveClickTimingTests.run() }),
+                ("LivePointerRouteTests", true, { try await LivePointerRouteTests.run() }),
+                ("LiveSpeechContinuityTests", true, { try await LiveSpeechContinuityTests.run() }),
+                ("LiveSiteTests", true, { try await LiveSiteTests.run() }),
+                ("LiveSceneTests", false, { try await LiveSceneTests.run() }),
+                ("LiveModelRoutingTests", true, { try await LiveModelRoutingTests.run() }),
+                ("LiveLongHorizonTests", true, { try await LiveLongHorizonTests.run() }),
+                ("LiveWave1Tests", true, { try await LiveWave1Tests.run() }),
+                ("LiveWave2Tests", false, { try await LiveWave2Tests.run() }),
+                ("LiveWave3Tests", true, { try await LiveWave3Tests.run() }),
+                ("LiveWave4Tests", true, { try await LiveWave4Tests.run() }),
+                ("LiveWave5Tests", true, { try await LiveWave5Tests.run() }),
+                ("LiveWave6ATests", true, { try await LiveWave6ATests.run() }),
+                ("LiveWave6BTests", true, { try await LiveWave6BTests.run() }),
+                ("LiveWave6CTrackerTests", false, { try await LiveWave6CTrackerTests.run() }),
+                ("LiveWave7UnifiedTests", true, { try await LiveWave7UnifiedTests.run() }),
+                ("ActionFeedbackTests", true, { try await ActionFeedbackTests.run() }),
+                ("AppRoutingTests", true, { try AppRoutingTests.run() }),
+                ("SpeechCommandsTests", true, { try SpeechCommandsTests.run() }),
+                ("WebScopeTests", true, { try WebScopeTests.run() }),
+                ("PageInputTests", true, { try await PageInputTests.run() }),
+                ("SteeringTests", true, { try SteeringTests.run() }),
+                ("ClickAlignmentTests", true, { try await ClickAlignmentTests.run() }),
+                ("SkydiveParityTests", true, { try await SkydiveParityTests.run(base: base, key: "fake-token") }),
+                ("CoreProtocolsAndCatalog", true, { try testProtocolsAndCatalog(key: "fake-token") })
+            ]
+            let matched = query == "offline"
+                ? suites.filter(\.offline)
+                : suites.filter { $0.name.lowercased().contains(query) }
+            try check(!matched.isEmpty, "no test suite matched --filter \(query)")
+            for suite in matched {
+                try await suite.run()
+            }
+            print("PASS --filter \(query) (\(matched.count) suites)")
+            return
+        }
         if CommandLine.arguments.contains("--live") {
+            try every_example_can_be_carried_out()
             try LiveReceiptLogTests.run()
             try await LiveLogRetentionTests.run()
             try LiveModeConfigTests.run()
@@ -59,6 +114,7 @@ actor Stub:ActionPlanner {
             try await LiveWave6BTests.run()
             try await LiveWave6CTrackerTests.run()
             try await LiveWave7UnifiedTests.run()
+            try await LiveWave8SubscriptionAndPrecisionTests.run()
             try WebScopeTests.run()
             return
         }
@@ -716,6 +772,7 @@ actor Stub:ActionPlanner {
         try await SteeringTests.sessionSteering(directory:base,key:key)
         try await SteeringTests.voiceDisconnectAndResidency(directory:base,key:key)
         try testProtocolsAndCatalog(key:key)
+        try every_example_can_be_carried_out()
         try testP0TranscriptAndHotkeys()
         try await testP1EscalationVoiceAndTokenizers(base:base,key:key)
         try await testP2FrameSlotRiskBannerAndGlide(base:base,key:key)
@@ -734,6 +791,7 @@ actor Stub:ActionPlanner {
         try await LiveWave6BTests.run()
         try await LiveWave6CTrackerTests.run()
         try await LiveWave7UnifiedTests.run()
+        try await LiveWave8SubscriptionAndPrecisionTests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
@@ -741,6 +799,124 @@ actor Stub:ActionPlanner {
 }
 
 private extension CoreTests {
+    /// Prompt self-test: extracts every concrete JSON action example in `ModelClient.directive`
+    /// and `ModelClient.guideDirective` and verifies every single one parses cleanly via Rust `Core.parse`.
+    static func every_example_can_be_carried_out() throws {
+        func extractJSONExamples(from prompt: String) -> [String] {
+            var results = [String]()
+            let chars = Array(prompt)
+            var i = 0
+            while i < chars.count {
+                if chars[i] == "{" {
+                    var depth = 0
+                    var inString = false
+                    var escaped = false
+                    var j = i
+                    while j < chars.count {
+                        let c = chars[j]
+                        if inString {
+                            if escaped {
+                                escaped = false
+                            } else if c == "\\" {
+                                escaped = true
+                            } else if c == "\"" {
+                                inString = false
+                            }
+                        } else {
+                            if c == "\"" {
+                                inString = true
+                            } else if c == "{" {
+                                depth += 1
+                            } else if c == "}" {
+                                depth -= 1
+                                if depth == 0 {
+                                    let candidate = String(chars[i...j])
+                                    if candidate.contains("\"kind\"") {
+                                        let normalized = candidate.replacingOccurrences(of: ":...", with: ":500")
+                                        if normalized.contains("\"tab|window|app\"") {
+                                            for choice in ["tab", "window", "app"] {
+                                                results.append(normalized.replacingOccurrences(of: "\"tab|window|app\"", with: "\"\(choice)\""))
+                                            }
+                                        } else {
+                                            results.append(normalized)
+                                        }
+                                    }
+                                    i = j
+                                    break
+                                }
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                i += 1
+            }
+            return results
+        }
+
+        let normalPrompts = [
+            ModelClient.directive(withElements: true, speakWhileExecuting: false, includeClickTarget: false),
+            ModelClient.directive(withElements: true, speakWhileExecuting: true, includeClickTarget: true)
+        ]
+        var normalCount = 0
+        for prompt in normalPrompts {
+            let examples = extractJSONExamples(from: prompt)
+            try check(examples.count >= 18, "expected >= 18 JSON examples in ModelClient.directive, got \(examples.count)")
+            for ex in examples {
+                do {
+                    let sanitized = ReplyStream.sanitizeOperateArguments(ex)
+                    _ = try Core.parse(sanitized)
+                    normalCount += 1
+                } catch {
+                    throw Failure.failed("ModelClient.directive example failed Core.parse: \(ex) -> \(error)")
+                }
+            }
+        }
+        let guideExamples = extractJSONExamples(from: ModelClient.guideDirective)
+        try check(guideExamples.count >= 6, "expected >= 6 JSON examples in ModelClient.guideDirective, got \(guideExamples.count)")
+        for ex in guideExamples {
+            do {
+                let sanitized = ReplyStream.sanitizeOperateArguments(ex)
+                _ = try Core.parse(sanitized)
+            } catch {
+                throw Failure.failed("ModelClient.guideDirective example failed Core.parse: \(ex) -> \(error)")
+            }
+        }
+        let pixelDirective = ModelClient.directive(
+            withElements: true,
+            speakWhileExecuting: false,
+            includeClickTarget: false,
+            coordinateSpace: .imagePixels
+        )
+        let pixelGuideDirective = ModelClient.guideDirective(coordinateSpace: .imagePixels)
+        try check(pixelDirective.contains("真实图像像素整数坐标") && !pixelDirective.contains("0 到 1000"),
+                  "imagePixels directive specifies pixel coordinates instead of 0..1000")
+        try check(pixelGuideDirective.contains("真实图像像素整数坐标") && !pixelGuideDirective.contains("0 到 1000"),
+                  "imagePixels guideDirective specifies pixel coordinates instead of 0..1000")
+        let pixelSize = CGSize(width: 1280, height: 800)
+        let pixelExamples = extractJSONExamples(from: pixelDirective)
+        try check(pixelExamples.count >= 18, "expected >= 18 JSON examples in imagePixels directive, got \(pixelExamples.count)")
+        for ex in pixelExamples {
+            do {
+                let sanitized = ReplyStream.sanitizeOperateArguments(ex, coordinateSpace: .imagePixels, imagePixelSize: pixelSize)
+                _ = try Core.parse(sanitized)
+            } catch {
+                throw Failure.failed("imagePixels ModelClient.directive example failed Core.parse: \(ex) -> \(error)")
+            }
+        }
+        let pixelGuideExamples = extractJSONExamples(from: pixelGuideDirective)
+        try check(pixelGuideExamples.count >= 6, "expected >= 6 JSON examples in imagePixels guideDirective, got \(pixelGuideExamples.count)")
+        for ex in pixelGuideExamples {
+            do {
+                let sanitized = ReplyStream.sanitizeOperateArguments(ex, coordinateSpace: .imagePixels, imagePixelSize: pixelSize)
+                _ = try Core.parse(sanitized)
+            } catch {
+                throw Failure.failed("imagePixels ModelClient.guideDirective example failed Core.parse: \(ex) -> \(error)")
+            }
+        }
+        print("PASS every_example_can_be_carried_out (\(normalCount) directive + \(guideExamples.count) guide + \(pixelExamples.count + pixelGuideExamples.count) imagePixels examples)")
+    }
+
     static func testProtocolsAndCatalog(key: String) throws {
         let client = ModelClient()
 

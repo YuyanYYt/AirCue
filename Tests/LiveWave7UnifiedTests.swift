@@ -146,8 +146,9 @@ import Foundation
         try testWave3CloudSafeASRHotwordsFirewall()
         try testPostReviewP0P1Regressions()
         try testPlanV21HomophonePixelCoordsChannel1PrivacyAndPendingRoute()
+        try testIncidentThreadRoutingMicTestAndExclamationFirewall()
 
-        print("PASS LiveWave7UnifiedTests (Wave 1 Unified Memory Fabric + SharedKV v2 + Channel 1 Live + 6-Layer Privacy Wall, Wave 2 Dual-Track Cycle Detector v2 + ProgressGuard + Two-Tier LiveAdvisory, Wave 3 PhoneticMatcher + VisibleTextCache + 3-Tier Homophone Gate + One-Shot Search Guard + Cloud ASR Hotwords Firewall + Post-Review P0/P1 & Plan v2.1 Regressions)")
+        print("PASS LiveWave7UnifiedTests (Wave 1 Unified Memory Fabric + SharedKV v2 + Channel 1 Live + 6-Layer Privacy Wall, Wave 2 Dual-Track Cycle Detector v2 + ProgressGuard + Two-Tier LiveAdvisory, Wave 3 PhoneticMatcher + VisibleTextCache + 3-Tier Homophone Gate + One-Shot Search Guard + Cloud ASR Hotwords Firewall + Post-Review P0/P1 & Plan v2.1 Regressions + Thread-Routing/Firewall Regressions)")
     }
 
     // MARK: - Wave 1 Tests
@@ -1654,5 +1655,378 @@ import Foundation
         try check(session.pendingRouteUtterance == nil,
                   "Session.clearWorkingMemory() clears pendingRouteUtterance")
         session.tearDown()
+    }
+
+    // MARK: - Incident Replay & Protected Thread-Routing / Mic-Test / Exclamation Firewall Regressions
+
+    private static func testIncidentThreadRoutingMicTestAndExclamationFirewall() throws {
+        let youku = makeApp("com.youku.mac", "优酷", aliases: ["优酷视频", "youku"])
+        let chrome = makeApp("com.google.Chrome", "Google Chrome", aliases: ["Chrome", "谷歌浏览器", "浏览器"], web: true)
+        let qq = makeApp("com.tencent.qq", "QQ", aliases: ["qq", "腾讯qq"])
+        let wechat = makeApp("com.tencent.xinWeChat", "微信", aliases: ["wechat"])
+        let paint = makeApp("com.example.Paint", "画板", aliases: ["画图"])
+        let apps = [youku, chrome, qq, wechat, paint]
+        let t0 = Date(timeIntervalSince1970: 1_710_000_000)
+
+        // 1. Mic-test firewall: auditory/presence checks -> isMicTestUtterance == true, canInterpretVisually == false, classify == .conversationalQA
+        for mic in [
+            "听得到吧", "听得到我说话吧", "听得到我说话吗", "听得见吗", "能听到吗", "能听见吧",
+            "测麦", "试麦", "测试麦克风", "麦克风有声音吗", "收音正常吗", "在听吗", "在不在"
+        ] {
+            try check(SpeechCommands.isMicTestUtterance(mic), "expected mic test utterance: \(mic)")
+            try check(!SpeechCommands.canInterpretVisually(mic), "mic test must NOT be visually interpreted: \(mic)")
+            let mode = TaskThreadRouter.classify(utterance: mic, activeThread: nil, busy: false, apps: apps, frontAppBundle: youku.id, now: t0)
+            try check(mode == .conversationalQA, "mic test must classify as .conversationalQA: \(mic) -> \(mode)")
+        }
+        // Negative controls: screen observation / desktop action verbs must NOT trigger mic test
+        for nonMic in ["你能看到屏幕吗", "帮我打开屏幕看看", "画面上面有什么", "搜索听得到", "视频听得到声音吗"] {
+            try check(!SpeechCommands.isMicTestUtterance(nonMic), "must NOT be mic test: \(nonMic)")
+        }
+        // Bare "吧" must NOT have leaked into chatMarkers (song lyrics / ordinary statements)
+        try check(!SpeechCommands.isConversationalSpeech("假如把犯得起的错能错的都错过") &&
+                  !SpeechCommands.isConversationalSpeech("今天天气真不错吧"),
+                  "bare '吧' must NOT pollute SpeechCommands.chatMarkers")
+
+        // 2. Colloquial exclamation firewall & strict disjointness from confirmations/commands
+        for ex in [
+            "卧槽", "我靠", "我去", "好家伙", "牛逼", "真快", "好快", "太快了", "太慢了",
+            "真厉害", "厉害", "太牛了", "绝了", "天哪", "哇塞", "哈哈",
+            "卧槽，真快", "我去太快了", "哈哈真快", "卧槽，真快！", "好家伙太牛了"
+        ] {
+            try check(SpeechCommands.isPureExclamation(ex), "expected pure exclamation: \(ex)")
+        }
+        for keep in ["好", "好了", "太好了", "好吧", "行", "可以", "对", "确定", "停", "发", "继续", "播放", "点暂停", "快点"] {
+            try check(!SpeechCommands.isPureExclamation(keep), "confirmation/command must NOT be pure exclamation: \(keep)")
+        }
+        // Even on .awaitingBlocker with an explicit blocker, "卧槽，真快" NEVER triggers .confirmContinue!
+        let blockerThread = TaskThread(
+            mainObjective: "在 QQ 给陈涛发 CS",
+            appBundle: qq.id,
+            appName: "QQ",
+            status: .awaitingBlocker,
+            pendingIntent: PendingTaskIntent(
+                appChannel: "QQ",
+                appChannelBundle: qq.id,
+                appChannelLocked: true,
+                targetSpoken: "陈涛",
+                payload: "CS",
+                blocker: "请扫码登录"
+            ),
+            lastTouchedAt: t0
+        )
+        let exMode = TaskThreadRouter.classify(
+            utterance: "卧槽，真快",
+            activeThread: blockerThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: qq.id,
+            now: t0.addingTimeInterval(5)
+        )
+        try check(exMode != .confirmContinue && exMode == .conversationalQA,
+                  "'卧槽，真快' must NEVER trigger .confirmContinue on .awaitingBlocker (got \(exMode))")
+
+        // 3. Split .failed out of .awaitingBlocker: Youku .stopped AND timeout .failed -> .paused with blocker == nil and NO fabricated pendingIntent
+        let memFail = ConversationWorkingMemory()
+        memFail.startNewSession(id: UUID())
+        _ = memFail.routeUtterance("奔跑吧兄弟", busy: false, apps: apps, frontAppBundle: youku.id, frontAppName: "优酷", now: t0)
+        memFail.recordTurn(
+            goal: "奔跑吧兄弟",
+            appName: "优酷",
+            appBundle: youku.id,
+            delivered: ["点击搜索"],
+            state: .failed,
+            outcome: "请求超时，未能在规定时间内完成",
+            inAppEffects: 1,
+            rawUtterance: "奔跑吧兄弟",
+            now: t0.addingTimeInterval(15)
+        )
+        try check(memFail.activeThread?.status == .paused, ".failed must transition thread to .paused, NOT .awaitingBlocker")
+        try check(memFail.activeThread?.pendingIntent == nil, ".failed must NEVER fabricate pendingIntent or blocker")
+
+        let memStopped = ConversationWorkingMemory()
+        memStopped.startNewSession(id: UUID())
+        _ = memStopped.routeUtterance("奔跑吧兄弟", busy: false, apps: apps, frontAppBundle: youku.id, frontAppName: "优酷", now: t0)
+        memStopped.recordTurn(
+            goal: "奔跑吧兄弟",
+            appName: "优酷",
+            appBundle: youku.id,
+            delivered: ["点击搜索"],
+            state: .stopped,
+            outcome: "任务已取消",
+            inAppEffects: 1,
+            rawUtterance: "奔跑吧兄弟",
+            now: t0.addingTimeInterval(10)
+        )
+        try check(memStopped.activeThread?.status == .paused && memStopped.activeThread?.pendingIntent == nil,
+                  ".stopped transitions thread to .paused without blocker")
+
+        // 4. Incident Replay: .workspacePrep(Chrome) archives .paused AND .completed Youku while preserving .awaitingBlocker QQ
+        let prepPaused = memStopped.routeUtterance("帮我打开谷歌浏览器", busy: false, apps: apps, frontAppBundle: youku.id, frontAppName: "优酷", now: t0.addingTimeInterval(14))
+        try check(prepPaused == .workspacePrep(bundle: chrome.id, name: chrome.name), "expected .workspacePrep(Chrome), got \(prepPaused)")
+        try check(memStopped.activeThread == nil && memStopped.archivedThreads.last?.status == .abandoned,
+                  ".workspacePrep(Chrome) archives cross-app .paused Youku thread as .abandoned")
+        try check(memStopped.activeWorkspaceApp?.bundle == chrome.id, "activeWorkspaceApp set to Chrome")
+
+        let memCompleted = ConversationWorkingMemory()
+        memCompleted.startNewSession(id: UUID())
+        _ = memCompleted.routeUtterance("奔跑吧兄弟", busy: false, apps: apps, frontAppBundle: youku.id, frontAppName: "优酷", now: t0)
+        memCompleted.recordTurn(
+            goal: "奔跑吧兄弟",
+            appName: "优酷",
+            appBundle: youku.id,
+            delivered: ["已播放"],
+            state: .completed,
+            outcome: "已开始播放",
+            inAppEffects: 1,
+            rawUtterance: "奔跑吧兄弟",
+            now: t0.addingTimeInterval(10)
+        )
+        try check(memCompleted.activeThread?.status == .completed, "Youku thread completed")
+        // Before workspacePrep: "然后搜索一下哔哩哔哩" on Chrome (<45s) AND same-app (<45s) MUST pivot cleanly!
+        let biliCrossCompleted = TaskThreadRouter.classify(
+            utterance: "然后搜索一下哔哩哔哩",
+            activeThread: memCompleted.activeThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: chrome.id,
+            now: t0.addingTimeInterval(18)
+        )
+        try check(biliCrossCompleted == .newTopicPivot,
+                  "cross-app '然后搜索一下哔哩哔哩' after .completed Youku <45s must pivot (got \(biliCrossCompleted))")
+        let biliSameCompleted = TaskThreadRouter.classify(
+            utterance: "然后搜索一下哔哩哔哩",
+            activeThread: memCompleted.activeThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: youku.id,
+            now: t0.addingTimeInterval(18)
+        )
+        try check(biliSameCompleted == .newTopicPivot,
+                  "same-app '然后搜索一下哔哩哔哩' after .completed Youku <45s must pivot (got \(biliSameCompleted))")
+        // .workspacePrep(Chrome) also archives .completed Youku
+        _ = memCompleted.routeUtterance("帮我打开谷歌浏览器", busy: false, apps: apps, frontAppBundle: youku.id, frontAppName: "优酷", now: t0.addingTimeInterval(20))
+        try check(memCompleted.activeThread == nil && memCompleted.archivedThreads.last?.status == .completed,
+                  ".workspacePrep(Chrome) archives cross-app .completed Youku thread")
+
+        // .workspacePrep(Chrome) preserves .awaitingBlocker on QQ!
+        let memQQBlocked = ConversationWorkingMemory()
+        memQQBlocked.startNewSession(id: UUID())
+        _ = memQQBlocked.routeUtterance("在 QQ 给陈涛发 CS", busy: false, apps: apps, frontAppBundle: qq.id, frontAppName: "QQ", now: t0)
+        memQQBlocked.recordTurn(
+            goal: "在 QQ 给陈涛发 CS",
+            appName: "QQ",
+            appBundle: qq.id,
+            delivered: [],
+            state: .question,
+            outcome: "请扫码登录",
+            inAppEffects: 0,
+            rawUtterance: "在 QQ 给陈涛发 CS",
+            now: t0.addingTimeInterval(5)
+        )
+        _ = memQQBlocked.routeUtterance("帮我打开谷歌浏览器", busy: false, apps: apps, frontAppBundle: qq.id, frontAppName: "QQ", now: t0.addingTimeInterval(8))
+        try check(memQQBlocked.activeThread?.status == .awaitingBlocker && memQQBlocked.activeThread?.appBundle == qq.id,
+                  ".workspacePrep preserves .awaitingBlocker QQ thread intact")
+        // Same-app .awaitingBlocker must NOT swallow short self-contained new tasks (<=10 chars) as .confirmContinue,
+        // while still accepting bare disambiguation entities like "陈韬" and keeping "查看这个" as a refinement.
+        for shortNewTask in ["帮我看一下明天天气", "帮我写个周报", "帮我画个太阳"] {
+            let m = TaskThreadRouter.classify(
+                utterance: shortNewTask,
+                activeThread: memQQBlocked.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: qq.id,
+                now: t0.addingTimeInterval(12)
+            )
+            try check(m == .newTopicPivot, "same-app .awaitingBlocker '\(shortNewTask)' must pivot (got \(m))")
+        }
+        for pureMathQAUtterance in ["算一下363乘178", "帮我算一下363乘178"] {
+            let pureMathQA = TaskThreadRouter.classify(
+                utterance: pureMathQAUtterance,
+                activeThread: memQQBlocked.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: qq.id,
+                now: t0.addingTimeInterval(12)
+            )
+            try check(pureMathQA != .confirmContinue, "same-app .awaitingBlocker pure math '\(pureMathQAUtterance)' must NOT hijack as .confirmContinue (got \(pureMathQA))")
+        }
+        let sameAppDisambig = TaskThreadRouter.classify(
+            utterance: "陈韬",
+            activeThread: memQQBlocked.activeThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: qq.id,
+            now: t0.addingTimeInterval(13)
+        )
+        try check(sameAppDisambig == .confirmContinue, "same-app .awaitingBlocker bare entity '陈韬' stays .confirmContinue (got \(sameAppDisambig))")
+        let sameAppAnaphoric = TaskThreadRouter.classify(
+            utterance: "查看这个",
+            activeThread: memFail.activeThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: youku.id,
+            now: t0.addingTimeInterval(14)
+        )
+        try check(sameAppAnaphoric == .refineConstraint, "same-app .paused '查看这个' stays .refineConstraint (got \(sameAppAnaphoric))")
+        try check(AppTarget.explicitlyRequested("改成微信发", apps: apps)?.id == wechat.id, "'改成微信发' resolves WeChat symmetrically")
+
+        // 5. "然后搜索一下哔哩哔哩", "帮我搜索一下明天的天气吧", "帮我看一下明天天气" after .paused Youku (cross-app Chrome AND same-app idle Youku) -> .newTopicPivot
+        for utterance in ["然后搜索一下哔哩哔哩", "帮我搜索一下明天的天气吧", "帮我看一下明天天气"] {
+            let cross = TaskThreadRouter.classify(
+                utterance: utterance,
+                activeThread: memFail.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: chrome.id,
+                now: t0.addingTimeInterval(25)
+            )
+            try check(cross == .newTopicPivot, "cross-app '\(utterance)' after .paused Youku must pivot (got \(cross))")
+            let same = TaskThreadRouter.classify(
+                utterance: utterance,
+                activeThread: memFail.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: youku.id,
+                now: t0.addingTimeInterval(25)
+            )
+            try check(same == .newTopicPivot, "same-app idle '\(utterance)' after .paused Youku must pivot (got \(same))")
+        }
+
+        // Cross-app .paused + generic "好的" / "ok" -> .newTopicPivot (NEVER resurrects stopped Youku!),
+        // while explicit "继续" / "继续刚才的" -> .confirmContinue
+        for generic in ["好的", "ok", "行", "可以"] {
+            let m = TaskThreadRouter.classify(
+                utterance: generic,
+                activeThread: memFail.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: chrome.id,
+                now: t0.addingTimeInterval(25)
+            )
+            try check(m == .newTopicPivot, "cross-app .paused + '\(generic)' must NOT resurrect stopped Youku (got \(m))")
+        }
+        for explicitResume in ["继续", "继续刚才的"] {
+            let m = TaskThreadRouter.classify(
+                utterance: explicitResume,
+                activeThread: memFail.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: chrome.id,
+                now: t0.addingTimeInterval(25)
+            )
+            try check(m == .confirmContinue, "cross-app .paused + '\(explicitResume)' resumes cleanly (got \(m))")
+        }
+
+        // 6. Manual Cmd+Tab within <20s of "打开微信": frontAppBundle == Chrome must NOT inherit WeChat into pendingIntent.appChannelBundle
+        let memCmdTab = ConversationWorkingMemory()
+        memCmdTab.startNewSession(id: UUID())
+        _ = memCmdTab.routeUtterance("打开微信", busy: false, apps: apps, frontAppBundle: wechat.id, frontAppName: "微信", now: t0)
+        try check(memCmdTab.activeWorkspaceApp?.bundle == wechat.id, "workspacePrep recorded WeChat")
+        _ = memCmdTab.routeUtterance("帮我搜索一下明天的天气吧", busy: false, apps: apps, frontAppBundle: chrome.id, frontAppName: "Google Chrome", now: t0.addingTimeInterval(6))
+        try check(memCmdTab.activeThread?.appBundle == chrome.id &&
+                  memCmdTab.activeThread?.pendingIntent?.appChannelBundle != wechat.id,
+                  "manual Cmd+Tab to Chrome within <20s must NOT stamp WeChat onto fresh Chrome thread")
+
+        // 7. Protected Continuation #1: "帮我画朵花" -> .stopped (.paused) -> same-app "用黑笔画就可以了" -> .refineConstraint
+        let memPaint = ConversationWorkingMemory()
+        memPaint.startNewSession(id: UUID())
+        _ = memPaint.routeUtterance("帮我画朵花", busy: false, apps: apps, frontAppBundle: paint.id, frontAppName: "画板", now: t0)
+        memPaint.recordTurn(
+            goal: "帮我画朵花",
+            appName: "画板",
+            appBundle: paint.id,
+            delivered: ["已落笔"],
+            state: .stopped,
+            outcome: "任务已取消",
+            inAppEffects: 1,
+            rawUtterance: "帮我画朵花",
+            now: t0.addingTimeInterval(5)
+        )
+        let paintMode = memPaint.routeUtterance("用黑笔画就可以了", busy: false, apps: apps, frontAppBundle: paint.id, frontAppName: "画板", now: t0.addingTimeInterval(12))
+        try check(paintMode == .refineConstraint && memPaint.activeThread?.mainObjective == "帮我画朵花",
+                  "same-app '用黑笔画就可以了' after .paused '帮我画朵花' must refineConstraint (got \(paintMode))")
+
+        // 8. Protected Continuation #2: "在 QQ 给陈涛发 CS" -> .question (.awaitingBlocker) -> cross-app "我登好了" -> .confirmContinue
+        let loginResumed = TaskThreadRouter.classify(
+            utterance: "我登好了",
+            activeThread: blockerThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: chrome.id,
+            now: t0.addingTimeInterval(35)
+        )
+        try check(loginResumed == .confirmContinue, "cross-app '我登好了' on .awaitingBlocker QQ must .confirmContinue (got \(loginResumed))")
+        // Same-app short bare disambiguation "陈韬" still works on .awaitingBlocker with blocker != nil
+        let disambigSame = TaskThreadRouter.classify(
+            utterance: "陈韬",
+            activeThread: blockerThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: qq.id,
+            now: t0.addingTimeInterval(35)
+        )
+        try check(disambigSame == .confirmContinue, "same-app short disambiguation '陈韬' on .awaitingBlocker must .confirmContinue (got \(disambigSame))")
+        // Cross-app self-contained desktop task on .awaitingBlocker pivots instead of hijacking back to QQ
+        let blockerPivot = TaskThreadRouter.classify(
+            utterance: "帮我搜索一下明天的天气吧",
+            activeThread: blockerThread,
+            busy: false,
+            apps: apps,
+            frontAppBundle: chrome.id,
+            now: t0.addingTimeInterval(35)
+        )
+        try check(blockerPivot == .newTopicPivot, "cross-app new desktop task on .awaitingBlocker must pivot (got \(blockerPivot))")
+
+        // 9. Protected Continuation #3: Channel-redirect prepositions ("改用微信发", "换成微信发", "换用微信发", "通过微信发")
+        for redirect in ["改用微信发", "换成微信发", "换用微信发", "通过微信发"] {
+            try check(AppTarget.explicitlyRequested(redirect, apps: apps)?.id == wechat.id,
+                      "AppTarget.explicitlyRequested('\(redirect)') must resolve WeChat")
+            let memRedir = ConversationWorkingMemory()
+            memRedir.startNewSession(id: UUID())
+            _ = memRedir.routeUtterance("在 QQ 给陈涛发 CS", busy: false, apps: apps, frontAppBundle: qq.id, frontAppName: "QQ", now: t0)
+            memRedir.recordTurn(
+                goal: "在 QQ 给陈涛发 CS",
+                appName: "QQ",
+                appBundle: qq.id,
+                delivered: ["已发送"],
+                state: .completed,
+                outcome: "已发送",
+                inAppEffects: 1,
+                rawUtterance: "在 QQ 给陈涛发 CS",
+                now: t0.addingTimeInterval(5)
+            )
+            let redirMode = memRedir.routeUtterance(
+                redirect,
+                busy: false,
+                apps: apps,
+                frontAppBundle: chrome.id,
+                frontAppName: "Google Chrome",
+                now: t0.addingTimeInterval(15)
+            )
+            try check(redirMode == .refineConstraint, "'\(redirect)' <45s after completed QQ must .refineConstraint (got \(redirMode))")
+            try check(memRedir.activeThread?.pendingIntent?.appChannelBundle == wechat.id &&
+                      memRedir.activeThread?.pendingIntent?.targetSpoken == "陈涛" &&
+                      memRedir.activeThread?.pendingIntent?.payload == "CS",
+                      "'\(redirect)' switches locked channel to WeChat while preserving 陈涛 + CS")
+        }
+        // Ambiguous markers after leading "换成" still stay rejected
+        try check(AppTarget.explicitlyRequested("换成微信还是QQ", apps: apps) == nil &&
+                  AppTarget.explicitlyRequested("换成微信吗？", apps: apps) == nil,
+                  "ambiguous alternatives/questions after leading '换成' stay rejected")
+
+        // 10. Single-pass preclassifiedMode respected by routeUtterance
+        let memPre = ConversationWorkingMemory()
+        memPre.startNewSession(id: UUID())
+        let mPre = memPre.routeUtterance(
+            "帮我打开谷歌浏览器",
+            busy: false,
+            apps: apps,
+            frontAppBundle: chrome.id,
+            frontAppName: "Google Chrome",
+            preclassifiedMode: .conversationalQA,
+            now: t0
+        )
+        try check(mPre == .conversationalQA && memPre.activeWorkspaceApp == nil,
+                  "routeUtterance uses non-nil preclassifiedMode directly without re-classifying")
     }
 }

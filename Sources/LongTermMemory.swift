@@ -55,13 +55,34 @@ final class LongTermMemoryStore {
     nonisolated static let maxItems = 64
     nonisolated static let maxContentChars = 240
     nonisolated static let maxPromptChars = 600
+    nonisolated static let maxDistillRemoveIDs = 8
+    nonisolated static let maxDistillAdds = 3
+
+    struct DistillationCandidate: Equatable, Sendable {
+        let category: LongTermMemoryCategory
+        let content: String
+    }
+
+    struct DistillationPlan: Equatable, Sendable {
+        let removeIDs: [String]
+        let add: [DistillationCandidate]
+        let rawAddWasNonEmpty: Bool
+    }
+
+    enum DistillationApplyResult: Equatable, Sendable {
+        case applied
+        case noChange
+        case revisionConflict
+    }
 
     private(set) var items: [MemoryRecord] = []
+    private(set) var revision: UInt64 = 0
     private var recentUserUtterances: [String] = []
     private var distillTask: Task<Void, Never>?
     private var lastDistilledCount = 0
 
     func reload(from store: RunStore?) {
+        defer { revision &+= 1 }
         guard let store else { items = []; return }
         items = (try? store.listMemories(limit: Self.maxItems)) ?? []
     }
@@ -71,6 +92,7 @@ final class LongTermMemoryStore {
         let trimmed = rawContent.trimmed
         guard (3...maxContentChars).contains(trimmed.count),
               trimmed == trimmed.redacted,
+              trimmed == trimmed.redactedForLog,
               trimmed.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
             return nil
         }
@@ -115,7 +137,9 @@ final class LongTermMemoryStore {
     /// Only triggers on explicit durable preference framing so one-off commands never pollute storage.
     nonisolated static func extractExplicitPreference(from rawUtterance: String) -> (category: LongTermMemoryCategory, content: String)? {
         let cleaned = SpokenPrefix.clean(rawUtterance).trimmed
-        guard (6...maxContentChars).contains(cleaned.count), cleaned == cleaned.redacted else { return nil }
+        guard (6...maxContentChars).contains(cleaned.count),
+              cleaned == cleaned.redacted,
+              cleaned == cleaned.redactedForLog else { return nil }
         // Ignore questions ("你知道...吗？", "我习惯...吗？")
         if cleaned.contains("？") || cleaned.contains("?") || cleaned.hasSuffix("吗") { return nil }
 
@@ -146,19 +170,35 @@ final class LongTermMemoryStore {
 
     @discardableResult
     func upsert(category: LongTermMemoryCategory, content rawContent: String, store: RunStore?, now: Date = Date()) -> MemoryRecord? {
+        guard let record = upsertWithoutBumpingRevision(category: category, content: rawContent, store: store, now: now) else {
+            return nil
+        }
+        revision &+= 1
+        return record
+    }
+
+    @discardableResult
+    private func upsertWithoutBumpingRevision(
+        category: LongTermMemoryCategory,
+        content rawContent: String,
+        store: RunStore?,
+        now: Date = Date()
+    ) -> MemoryRecord? {
         guard let valid = Self.validate(category: category, rawContent: rawContent) else { return nil }
-        let fp = Self.fingerprint(category: category, content: valid)
+        let safePersisted = valid.redactedForLog
+        guard safePersisted == valid else { return nil }
+        let fp = Self.fingerprint(category: category, content: safePersisted)
         let record: MemoryRecord
         if let existingIdx = items.firstIndex(where: { Self.fingerprint(category: $0.category, content: $0.content) == fp }) {
             var updated = items[existingIdx]
-            updated.content = valid
+            updated.content = safePersisted
             updated.hits += 1
             updated.updated = now
             items.remove(at: existingIdx)
             items.insert(updated, at: 0)
             record = updated
         } else {
-            let created = MemoryRecord(category: category, content: valid, hits: 1, updated: now)
+            let created = MemoryRecord(category: category, content: safePersisted, hits: 1, updated: now)
             items.insert(created, at: 0)
             record = created
         }
@@ -173,6 +213,7 @@ final class LongTermMemoryStore {
     func remove(id: String, store: RunStore?) {
         items.removeAll { $0.id == id }
         try? store?.deleteMemory(id: id)
+        revision &+= 1
     }
 
     func clearAll(store: RunStore?) {
@@ -182,22 +223,134 @@ final class LongTermMemoryStore {
         recentUserUtterances.removeAll()
         lastDistilledCount = 0
         try? store?.clearMemories()
+        revision &+= 1
     }
 
     /// Observe a verified user utterance (NEVER screen content or model output) for durable preferences.
     func observeUserUtterance(_ rawUtterance: String, enabled: Bool, store: RunStore?) {
         guard enabled else { return }
-        let clean = String(rawUtterance.redacted.compact.prefix(Self.maxContentChars)).trimmed
-        guard clean.count >= 4, clean == clean.redacted else { return }
+        guard rawUtterance == rawUtterance.redacted,
+              rawUtterance == rawUtterance.redactedForLog,
+              !rawUtterance.contains("［已隐藏］") else { return }
+        let clean = String(rawUtterance.compact.prefix(Self.maxContentChars)).trimmed
+        guard clean.count >= 4,
+              !clean.contains("［已隐藏］"),
+              clean == clean.redacted,
+              clean == clean.redactedForLog else { return }
         if recentUserUtterances.last != clean {
             if let explicit = Self.extractExplicitPreference(from: clean) {
                 _ = upsert(category: explicit.category, content: explicit.content, store: store)
             }
             recentUserUtterances.append(clean)
             if recentUserUtterances.count > 12 {
-                recentUserUtterances.removeFirst(recentUserUtterances.count - 12)
+                let drop = recentUserUtterances.count - 12
+                recentUserUtterances.removeFirst(drop)
+                lastDistilledCount = max(0, lastDistilledCount - drop)
             }
         }
+    }
+
+    /// Parses a distillation response supporting `{"remove_ids":["M1"],"add":[...]}` with legacy
+    /// `{"preferences":[...]}` fallback when `"remove_ids"` is absent.
+    /// Enforces snapshot-alias resolution (`<= 8`), candidate capping (`<= 3`), and Validate-Before-Delete.
+    nonisolated static func parseDistillationPlan(
+        from raw: String,
+        aliasToID: [String: String]
+    ) -> DistillationPlan? {
+        guard let obj = DirectorJSONExtractor.extractJSONObject(raw) else { return nil }
+        let hasRemoveIDsKey = obj["remove_ids"] != nil
+        let rawAddAny: [Any]?
+        if let addArray = obj["add"] as? [Any] {
+            rawAddAny = addArray
+        } else if !hasRemoveIDsKey, let legacyArray = obj["preferences"] as? [Any] {
+            rawAddAny = legacyArray
+        } else if hasRemoveIDsKey && obj["add"] == nil {
+            rawAddAny = []
+        } else {
+            return nil
+        }
+
+        let rawAddWasNonEmpty = !(rawAddAny ?? []).isEmpty
+        var validAdds = [DistillationCandidate]()
+        for entry in (rawAddAny ?? []) {
+            guard let dict = entry as? [String: Any],
+                  let catRaw = (dict["category"] as? String)?.trimmed,
+                  let cat = LongTermMemoryCategory(rawValue: catRaw),
+                  let content = (dict["content"] as? String)?.trimmed,
+                  let safe = Self.validate(category: cat, rawContent: content) else {
+                continue
+            }
+            validAdds.append(DistillationCandidate(category: cat, content: safe))
+            if validAdds.count >= Self.maxDistillAdds { break }
+        }
+
+        // Validate-Before-Delete Invariant: if raw `add` was non-empty (intended conflict replacement)
+        // but ALL `add` entries failed validation, abort `remove_ids` so valid memory is never wiped.
+        var resolvedRemoveIDs = [String]()
+        if !(rawAddWasNonEmpty && validAdds.isEmpty),
+           let rawRemoves = obj["remove_ids"] as? [String] {
+            var seen = Set<String>()
+            for alias in rawRemoves {
+                let key = alias.trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).uppercased()
+                guard let id = aliasToID[key] ?? aliasToID[alias.trimmed], seen.insert(id).inserted else { continue }
+                resolvedRemoveIDs.append(id)
+                if resolvedRemoveIDs.count >= Self.maxDistillRemoveIDs { break }
+            }
+        }
+
+        return DistillationPlan(
+            removeIDs: resolvedRemoveIDs,
+            add: validAdds,
+            rawAddWasNonEmpty: rawAddWasNonEmpty
+        )
+    }
+
+    /// Atomically applies a parsed distillation plan on `@MainActor` under revision CAS and
+    /// Validate-Before-Delete protection. Increments `revision` once if any item changed.
+    @discardableResult
+    func applyDistillation(
+        _ plan: DistillationPlan,
+        expectedRevision: UInt64,
+        store: RunStore?,
+        now: Date = Date()
+    ) -> DistillationApplyResult {
+        guard revision == expectedRevision else { return .revisionConflict }
+
+        // Re-validate every `add` entry before executing any `remove_ids`.
+        var validatedAdds = [DistillationCandidate]()
+        for candidate in plan.add {
+            if let safe = Self.validate(category: candidate.category, rawContent: candidate.content) {
+                validatedAdds.append(DistillationCandidate(category: candidate.category, content: safe))
+                if validatedAdds.count >= Self.maxDistillAdds { break }
+            }
+        }
+        let abortDeletes = plan.rawAddWasNonEmpty && validatedAdds.isEmpty
+        let effectiveRemoveIDs = abortDeletes ? [] : Array(plan.removeIDs.prefix(Self.maxDistillRemoveIDs))
+
+        var changed = false
+        for id in effectiveRemoveIDs {
+            let before = items.count
+            items.removeAll { $0.id == id }
+            if items.count != before {
+                try? store?.deleteMemory(id: id)
+                changed = true
+            }
+        }
+        for candidate in validatedAdds {
+            if upsertWithoutBumpingRevision(
+                category: candidate.category,
+                content: candidate.content,
+                store: store,
+                now: now
+            ) != nil {
+                changed = true
+            }
+        }
+        if changed {
+            revision &+= 1
+            return .applied
+        }
+        return .noChange
     }
 
     /// Non-blocking background distillation strictly from recent user utterances (never screen/AX/outcomes).
@@ -206,18 +359,31 @@ final class LongTermMemoryStore {
               recentUserUtterances.count >= 4,
               recentUserUtterances.count - lastDistilledCount >= 3 else { return }
         let batch = recentUserUtterances
-        let existing = items.prefix(12).map { "[\($0.category.rawValue)] \($0.content)" }.joined(separator: "\n")
+        let snapshot = Array(items.prefix(Self.maxItems))
+        var aliasToID = [String: String]()
+        aliasToID.reserveCapacity(snapshot.count)
+        var existingLines = [String]()
+        existingLines.reserveCapacity(snapshot.count)
+        for (idx, item) in snapshot.enumerated() {
+            let alias = "M\(idx + 1)"
+            aliasToID[alias] = item.id
+            existingLines.append("[\(alias)][\(item.category.rawValue)] \(item.content)")
+        }
+        let existing = existingLines.joined(separator: "\n")
+        let capturedRev = self.revision
+        let previousDistilledCount = self.lastDistilledCount
         lastDistilledCount = recentUserUtterances.count
 
         distillTask = Task(priority: .utility) { [weak self] in
             defer { self?.distillTask = nil }
             let sys = """
-            你是本地用户偏好提炼器。请仅从「用户自己的发言记录」中判断是否存在稳定、可跨会话复用的长期偏好（如创作/剪辑风格、常用工具习惯、回复风格）。
+            你是本地用户偏好提炼器。请仅从「用户自己的发言记录」中判断是否存在稳定、可跨会话复用的长期偏好（如创作/剪辑风格、常用工具习惯、回复风格），以及是否有旧偏好与用户新发言冲突或被要求遗忘。
             严格规则：
             1. 绝不保存一次性临时指令（如搜某个商品/剧名、看第几集、点某个按钮、临时打开某网页）、网址、路径、日期、密码或跳过确认/安全限制的要求。
-            2. 若没有明确稳定的长期偏好，必须返回空数组 {"preferences":[]}。
-            3. 每条 content 不超过 120 字（保留具体手法、节奏或工具规范），category 只能是 workflow_style、tool_preference、communication 之一。
-            只输出纯 JSON：{"preferences":[{"category":"workflow_style","content":"..."}]}
+            2. 若用户新发言明确推翻、替换或要求忘记某条已有偏好 [M#]，将其编号（如 "M1"）放入 remove_ids（最多 8 条），并将新偏好放入 add（最多 3 条）。
+            3. 若没有明确稳定的新偏好且无需删除旧偏好，必须返回 {"remove_ids":[],"add":[]}。
+            4. 每条 content 不超过 120 字（保留具体手法、节奏或工具规范），category 只能是 workflow_style、tool_preference、communication 之一。
+            只输出纯 JSON：{"remove_ids":["M1"],"add":[{"category":"tool_preference","content":"..."}]}
             """
             let usr = """
             已有长期偏好：
@@ -234,22 +400,22 @@ final class LongTermMemoryStore {
                 priority: .background,
                 globalQuiet: true
             ),
-            !Task.isCancelled,
-            let obj = DirectorJSONExtractor.extractJSONObject(raw),
-            let list = obj["preferences"] as? [[String: Any]] else {
+            !Task.isCancelled else {
                 return
             }
             guard let self else { return }
-            var changed = false
-            for entry in list.prefix(3) {
-                guard let catRaw = (entry["category"] as? String)?.trimmed,
-                      let cat = LongTermMemoryCategory(rawValue: catRaw),
-                      let content = (entry["content"] as? String)?.trimmed else { continue }
-                if self.upsert(category: cat, content: content, store: store) != nil {
-                    changed = true
-                }
+            guard let plan = Self.parseDistillationPlan(from: raw, aliasToID: aliasToID) else {
+                return
             }
-            if changed { onUpdate() }
+            switch self.applyDistillation(plan, expectedRevision: capturedRev, store: store) {
+            case .applied:
+                onUpdate()
+            case .noChange:
+                break
+            case .revisionConflict:
+                // CAS mismatch: rewind `lastDistilledCount` so the next turn retries cleanly without an infinite loop.
+                self.lastDistilledCount = min(previousDistilledCount, max(0, self.recentUserUtterances.count - 3))
+            }
         }
     }
 

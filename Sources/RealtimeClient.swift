@@ -719,8 +719,11 @@ actor RealtimeVideoPlanner {
 
     static func instructions(guideMode: Bool, speakWhileExecuting: Bool = false) -> String {
         _ = speakWhileExecuting
+        if guideMode {
+            return ModelClient.guideDirective(coordinateSpace: .norm1000)
+                + "\n当前处于极速实时视频流引导模式：不要输出前置口头播报文字，每一步直接且仅调用一次 operate 工具进行标注、清除或说明。"
+        }
         return ModelClient.directive(withElements: false, speakWhileExecuting: false)
-            + (guideMode ? "\n" + ModelClient.guideDirective : "")
             + "\n调用 operate 执行 click / move / scroll 时，必须直接传顶层整数 x 和 y（0..1000），严禁把点击坐标放进 to 或 from（from/to 仅用于 drag 拖拽），且确保 JSON 无多余逗号。"
             + "\n当前处于极速实时视频流模式：不要输出前置口头播报文字，每一步直接且仅调用一次 operate 工具；常规明确步骤省略 thought 或不超过 10 字，优先用原子 search 一步完成访问网址或搜索。"
     }
@@ -1226,6 +1229,10 @@ enum RealtimeProbe {
         do {
             let files = try LocalFiles()
             let prefs = try files.read()
+            if prefs.activeProvider.isChatGPTSubscription {
+                log("REALTIME PROBE SKIP: ChatGPT 订阅模式仅支持官方 HTTPS Responses，不支持 Realtime WS 探针。")
+                return
+            }
             let endpoint = prefs.activeEndpoint
             let key = try Vault.key(for: endpoint)
             let host = URLComponents(string: endpoint)?.host ?? "(unknown)"

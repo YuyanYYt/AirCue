@@ -21,10 +21,18 @@ enum SpeechSource: String, Codable, CaseIterable, Identifiable, Sendable {
         case .system:return nil
         case .ark:return ArkSpeech.planURL
         case .qwen,.fun:
-            _=try BailianSpeech.address(prefs.endpoint)
-            return prefs.endpoint
+            let ep = prefs.endpoint.trimmed
+            guard !ep.isEmpty else {
+                throw DiveError("请填写百炼语音服务地址，或切换为豆包、自定义语音识别或系统中文听写。")
+            }
+            _=try BailianSpeech.address(ep)
+            return ep
         case .custom:
-            let ep = try Endpoint.normalize(prefs.effectiveCustomSpeechEndpoint)
+            let raw = prefs.effectiveCustomSpeechEndpoint.trimmed
+            guard !raw.isEmpty else {
+                throw DiveError("请填写自定义语音服务地址，或切换为豆包、百炼或系统中文听写。")
+            }
+            let ep = try Endpoint.normalize(raw)
             return ep
         }
     }

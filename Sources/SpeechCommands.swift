@@ -310,24 +310,115 @@ struct SpeechCommands {
         return openQuote(held) || Self.dictationLeads.contains(where:held.hasSuffix)
     }
     private static let ambientMarkers = ["大家","各位","观众","小伙伴","看过了","欢迎来到","本期视频","点赞关注","一键三连","我跟你说","跟你讲","作词","作曲","编曲","歌词"]
-    private static let pureExclamations: Set<String> = [
-        "哎呀", "啊呀", "哈哈", "哈哈哈", "呵呵", "嗯嗯", "嗯",
-        "哦", "哦哦", "哇", "哇塞", "啧", "唉", "哎"
+    private static let pureExclamationInterjections: Set<String> = [
+        "哎呀", "啊呀", "哈哈", "哈哈哈", "哈哈哈哈", "呵呵", "嗯嗯", "嗯",
+        "哦", "哦哦", "哇", "哇塞", "哇哦", "啧", "啧啧", "唉", "哎",
+        "卧槽", "我擦", "我靠", "我去", "我天", "天哪", "天呐", "好家伙", "牛逼"
     ]
+    private static let pureExclamationReactions: Set<String> = [
+        "真快", "真快啊", "真快呀", "好快", "好快啊", "好快呀", "太快了", "这么快", "那么快", "挺快的",
+        "太慢了", "好慢", "好慢啊", "真慢",
+        "真厉害", "好厉害", "太厉害了", "厉害", "厉害了", "厉害啊",
+        "牛逼", "太牛了", "真牛", "好牛", "牛啊",
+        "绝了", "太绝了", "真绝", "好家伙", "天哪", "天呐", "哇塞"
+    ]
+    private static let pureExclamationSortedInterjections: [String] = pureExclamationInterjections
+        .sorted { $0.count > $1.count }
 
-    /// Matches standalone non-actionable exclamations / laughter / filler interjections
-    /// (with optional spaces or punctuation), NEVER matching real short commands like "好", "停", "对", "发".
-    static func isPureExclamation(_ text: String) -> Bool {
+    private static let micTestExact: Set<String> = [
+        "测麦", "试麦", "测一下麦", "试一下麦", "测试麦", "测试麦克风", "测一下麦克风", "试一下麦克风",
+        "麦克风有声音吗", "麦克风正常吗", "收音正常吗",
+        "在听吗", "你在听吗", "您在听吗", "在不在", "你在不在", "您在不在",
+        "听见了吗", "听到了吗"
+    ]
+    private static let micTestGreetingLeads = ["哈喽", "你好", "您好", "喂", "嗨", "哎", "诶", "嗯", "呃", "啊"]
+    private static let micTestActionBlocklist = [
+        "屏幕", "画面", "上面", "下面", "看到", "看见", "看得到",
+        "帮我", "给我", "替我", "请帮",
+        "打开", "启动", "切换", "切到", "切回", "进入", "退出", "关闭", "关掉",
+        "点击", "点一下", "点开", "搜索", "搜一下", "搜一搜", "搜", "查找", "查一下", "查", "检索",
+        "播放", "点播", "暂停", "输入", "写入", "填入", "写下",
+        "发送", "发给", "发消息", "回复", "转发", "删除", "删掉", "清空",
+        "拖动", "拖到", "移动", "新建", "创建", "保存", "下载", "上传",
+        "复制", "粘贴", "截图", "刷新", "滚动", "滑", "画", "剪", "登录", "登陆",
+        "视频", "音乐", "歌曲", "网页", "页面"
+    ]
+    private static let micTestRegex = try? NSRegularExpression(
+        pattern: #"^(?:你|您)?(?:现在)?(?:能|可以)?(?:听得见|听得到|听得清|听见|听到|听清)(?:我|我说话|我说的话|声音)?(?:了)?(?:吗|么|吧|呢|不|没|没有|嘛)?$"#
+    )
+
+    /// Matches short auditory / microphone presence checks (e.g. "听得到吧", "听得到我说话吧", "测麦", "在听吗")
+    /// while strictly rejecting screen-observation questions, desktop manipulation verbs, and imperative leads.
+    nonisolated static func isMicTestUtterance(_ text: String) -> Bool {
+        let trimmed = text.trimmed
+        guard !trimmed.isEmpty, trimmed == trimmed.redacted else { return false }
+        if trimmed.contains(where: { "“”「」『』《》\"".contains($0) }) { return false }
+        let compact = String(trimmed.filter { !$0.isWhitespace && !$0.isPunctuation })
+        guard compact.count >= 2 && compact.count <= 16 else { return false }
+        if AppTarget.launchText(trimmed).explicit { return false }
+        if micTestActionBlocklist.contains(where: { trimmed.contains($0) || compact.contains($0) }) {
+            return false
+        }
+        var candidate = compact
+        for _ in 0..<2 {
+            if let lead = micTestGreetingLeads.first(where: { candidate.hasPrefix($0) && candidate.count > $0.count + 1 }) {
+                candidate = String(candidate.dropFirst(lead.count))
+            } else {
+                break
+            }
+        }
+        if micTestExact.contains(candidate) || micTestExact.contains(compact) {
+            return true
+        }
+        if candidate == "听到" || candidate == "听见" || candidate == "听清" {
+            return false
+        }
+        if let regex = micTestRegex {
+            let range = NSRange(location: 0, length: (candidate as NSString).length)
+            if regex.firstMatch(in: candidate, range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Matches standalone non-actionable exclamations / laughter / colloquial reactions
+    /// (including compound `<interjection> + <reaction>` forms such as "卧槽，真快", "我去太快了", "哈哈真快"),
+    /// NEVER matching confirmations or short commands ("好", "好了", "太好了", "好吧", "行", "可以", "对", "确定", "停", "发", "继续", "播放", "点暂停", "快点").
+    nonisolated static func isPureExclamation(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
             .union(CharacterSet(charactersIn: "，,。！？!?；;…~～、·")))
         guard !trimmed.isEmpty else { return false }
+        if trimmed.contains(where: { "“”「」『』《》\"".contains($0) }) { return false }
         let compact = String(trimmed.filter { !$0.isWhitespace && !$0.isPunctuation })
-        guard !compact.isEmpty else { return false }
-        if pureExclamations.contains(compact) { return true }
+        guard !compact.isEmpty, compact.count <= 14 else { return false }
+        if pureExclamationInterjections.contains(compact) || pureExclamationReactions.contains(compact) {
+            return true
+        }
         if compact.count >= 2, compact.count <= 8,
            let first = compact.first, "哈呵嗯哦啧哇哎唉".contains(first),
            compact.allSatisfy({ $0 == first }) {
             return true
+        }
+        // Compound `<interjection> + <reaction>` (e.g. "卧槽真快", "我去太快了", "哈哈真快")
+        for head in pureExclamationSortedInterjections where compact.hasPrefix(head) && compact.count > head.count {
+            let tail = String(compact.dropFirst(head.count))
+            if pureExclamationReactions.contains(tail) {
+                return true
+            }
+            if head.count >= 2 && pureExclamationInterjections.contains(tail) {
+                return true
+            }
+        }
+        // Repeated laugh/sigh prefix (e.g. "哈哈哈哈哈真快") + reaction
+        if let first = compact.first, "哈呵哇哎唉".contains(first) {
+            let runCount = compact.prefix(while: { $0 == first }).count
+            if runCount >= 2 && runCount <= 8 && compact.count > runCount {
+                let tail = String(compact.dropFirst(runCount))
+                if pureExclamationReactions.contains(tail) {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -542,10 +633,11 @@ struct SpeechCommands {
 
     // An idle operator can disambiguate a complete utterance against the current
     // screen. Never use an unfamiliar verb as grounds for silently discarding it.
-    private static func canInterpretVisually(_ raw: String) -> Bool {
+    nonisolated static func canInterpretVisually(_ raw: String) -> Bool {
         let trimmed = raw.trimmed
         guard !trimmed.isEmpty, trimmed.count <= 400, trimmed == trimmed.redacted else { return false }
         guard !ambientMarkers.contains(where: trimmed.contains) else { return false }
+        guard !isMicTestUtterance(trimmed) else { return false }
         guard !isPureExclamation(trimmed) else { return false }
         let norm = TranscriptCursor.normalized(trimmed)
         return norm.count >= 2 && !fillers.contains(norm)

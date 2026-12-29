@@ -140,6 +140,26 @@ struct HUD: View {
     static let activeWidth: CGFloat = 328
     static let idleWidth: CGFloat = 224
 
+    private static let replyFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    private static let replyParagraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        style.lineBreakMode = .byWordWrapping
+        return (style.copy() as? NSParagraphStyle) ?? style
+    }()
+    private static let replyAttributes: [NSAttributedString.Key: Any] = [
+        .font: replyFont,
+        .paragraphStyle: replyParagraph
+    ]
+    private static let replySingleLineHeight: CGFloat = ceil(
+        ("Ag中文" as NSString).boundingRect(
+            with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: replyAttributes
+        ).height
+    )
+    private static let replyMaxTextHeight: CGFloat = ceil(replySingleLineHeight * 4 + 2 * 3)
+
     static func preferredSize(for state: Session) -> NSSize {
         let reply = state.bubbleReply.trimmed
         let banner = state.hudBanner.trimmed
@@ -149,25 +169,21 @@ struct HUD: View {
         }
         var height: CGFloat = 42
         if !banner.isEmpty || (state.slowConnection && state.busy) {
-            height += 26
+            height += 27
         }
         if !reply.isEmpty {
-            let lines = estimatedLines(for: reply, charsPerLine: 20, maxLines: 4)
-            height += 6 + 18 + CGFloat(lines) * 18
+            let sample = String(reply.prefix(400))
+            let measured = ceil(
+                (sample as NSString).boundingRect(
+                    with: NSSize(width: 278, height: CGFloat.greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: replyAttributes
+                ).height
+            )
+            let textHeight = min(replyMaxTextHeight, max(replySingleLineHeight, measured))
+            height += 5 + 17 + textHeight
         }
-        return NSSize(width: activeWidth, height: ceil(height + 4))
-    }
-
-    private static func estimatedLines(for text: String, charsPerLine: Int, maxLines: Int) -> Int {
-        let compact = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !compact.isEmpty else { return 0 }
-        var units = 0
-        for scalar in compact.unicodeScalars {
-            units += scalar.value > 0x2E7F ? 2 : 1
-        }
-        let perLineUnits = max(12, charsPerLine * 2)
-        let lines = max(1, Int(ceil(Double(units) / Double(perLineUnits))))
-        return min(maxLines, lines)
+        return NSSize(width: activeWidth, height: min(168, max(42, ceil(height + 2))))
     }
 
     private var liveLevel: CGFloat {

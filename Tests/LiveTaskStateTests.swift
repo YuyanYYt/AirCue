@@ -399,11 +399,29 @@ import Foundation
         try check(task.current?.receipts.count == 1 && task.current?.pendingStep == nil,
                   "post-action frame replaces the in-flight record")
         task.pending(scroll,owner:job.id,step:2)
+        try check(task.current?.receipts.last?.contains("[UNSETTLED]") == true &&
+                  task.current?.context.contains("[UNSETTLED]") == true,
+                  "pending emits [UNSETTLED] in both receipt and checkpoint context")
+        task.clearPending(owner: UUID(), step: 2)
+        task.clearPending(owner: job.id, step: 99)
+        try check(task.current?.pendingStep == 2 && task.current?.receipts.count == 2,
+                  "clearPending only clears matching owner and step")
         task.pause()
         task.finish(owner:job.id,state:.stopped,result:"暂停",steps:2)
         let resumed = task.resume(request(.init(kind:.resume,text:"")))
-        try check(resumed?.resumeFrom?.receipts.count == 2 && resumed?.hint.contains("结果待核实") == true,
-                  "interruption between dispatch and feedback retains the pending effect")
+        try check(resumed?.resumeFrom?.receipts.count == 2 &&
+                  resumed?.hint.contains("结果待核实") == true &&
+                  resumed?.hint.contains("[UNSETTLED]") == true,
+                  "interruption between dispatch and feedback retains the pending [UNSETTLED] effect")
+        var rollbackTask = LiveTaskState()
+        let rbJob = request(.init(kind: .delegate, text: "取消前检查"))
+        rollbackTask.begin(rbJob)
+        rollbackTask.pending(click, owner: rbJob.id, step: 1)
+        rollbackTask.clearPending(owner: rbJob.id, step: 1)
+        try check(rollbackTask.current?.pendingStep == nil &&
+                  rollbackTask.current?.receipts.isEmpty == true &&
+                  rollbackTask.current?.effectCount == 0,
+                  "clearPending rolls back exact pre-dispatch pending receipt")
         let finish = LiveDecision(kind:.finish,text:"已选定",evidence:"目标行被选中")
         try check(!LiveClickReview.canFinish(finish,evidence:.focus,refreshed:false,multiStep:false) &&
                   !LiveClickReview.canFinish(finish,evidence:.loading,refreshed:false,multiStep:true) &&

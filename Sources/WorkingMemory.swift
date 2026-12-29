@@ -454,7 +454,7 @@ final class TaskThread {
         lastTouchedAt: Date = Date()
     ) {
         self.id = id
-        self.mainObjective = String(mainObjective.redacted.compact.trimmed.prefix(Self.maxObjectiveChars))
+        self.mainObjective = String(mainObjective.redactedForLog.compact.trimmed.prefix(Self.maxObjectiveChars))
         self.appBundle = appBundle.trimmed
         self.appName = appName.trimmed
         self.status = status
@@ -474,8 +474,8 @@ final class TaskThread {
 
     @discardableResult
     func addConstraint(_ raw: String, at now: Date = Date()) -> Bool {
-        let clean = String(raw.redacted.compact.trimmed.prefix(Self.maxObjectiveChars))
-        guard !clean.isEmpty, clean == clean.redacted else { return false }
+        let clean = String(raw.redactedForLog.compact.trimmed.prefix(Self.maxObjectiveChars))
+        guard !clean.isEmpty, clean == clean.redacted, clean == clean.redactedForLog else { return false }
         constraints.removeAll { $0.text.localizedCaseInsensitiveCompare(clean) == .orderedSame }
         constraints.append(TaskConstraint(text: clean, createdAt: now))
         if constraints.count > Self.maxConstraints {
@@ -512,9 +512,9 @@ struct VerifiedDialogFact: Equatable, Sendable {
         createdAt: Date = Date()
     ) {
         self.turnIndex = turnIndex
-        self.goal = String(goal.redacted.compact.trimmed.prefix(100))
+        self.goal = String(goal.redactedForLog.compact.trimmed.prefix(100))
         self.appName = appName.trimmed.isEmpty ? "对话" : appName.trimmed
-        let cleanAns = answer.redacted.singleLine
+        let cleanAns = answer.redactedForLog.singleLine
         self.answer = cleanAns.count <= Self.recentAnswerLimit
             ? cleanAns
             : String(cleanAns.prefix(Self.recentAnswerLimit)) + "…"
@@ -786,7 +786,7 @@ struct SessionEntityLedger: Equatable, Sendable {
 
     private static func sanitizeHotword(_ raw: String) -> String? {
         let s = raw.trimmed
-        guard (2...20).contains(s.count), s == s.redacted else { return nil }
+        guard (2...20).contains(s.count), s == s.redacted, s == s.redactedForLog else { return nil }
         guard s.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
         let lower = s.lowercased()
         if lower.contains("http://") || lower.contains("https://") || lower.contains("www.")
@@ -857,7 +857,63 @@ enum TaskThreadRouter {
         "左边", "右边", "上面", "下面", "那个", "这个", "是的", "对的", "没错"
     ]
 
-    private static let channelRedirectLeads = ["用", "改用", "换成", "换", "通过", "在"]
+    private static let channelRedirectLeads = ["用", "改用", "换成", "换用", "换", "通过", "在"]
+
+    private static let crossAppPausedContinueNudges: Set<String> = [
+        "继续", "继续吧", "接着", "接着做", "恢复", "继续刚才", "继续刚才的", "接着刚才"
+    ]
+
+    private static let refinementModifierLeads = [
+        "改用", "换成", "改成", "换用", "换一个", "换个", "先别", "不要", "只要", "只看",
+        "按照", "优先", "用", "加", "减", "调", "别", "按", "多", "少"
+    ]
+
+    private static let refinementReferentMarkers = [
+        "它", "他", "她", "这个", "那个", "刚才", "刚刚",
+        "上面", "下面", "左边", "右边",
+        "第一", "第二", "第三", "第1", "第2", "第3",
+        "上一集", "下一集", "评论区", "详情", "全屏", "弹幕", "点赞", "收藏", "转发", "回复"
+    ]
+
+    private static let ellipticalRepeatVerbs: Set<String> = [
+        "再搜", "再搜一下", "重发", "再试", "继续", "接着发", "再发", "再发一次", "重新发", "重试", "再来"
+    ]
+
+    private static let deliverableSeqCourtesyLeads = [
+        "接下来", "然后", "接着", "顺便", "还有", "另外", "再",
+        "请你帮我", "请帮我", "麻烦帮我", "麻烦你", "请你", "帮我", "给我", "替我", "麻烦", "请"
+    ]
+
+    private static let deliverableTransitiveVerbs = [
+        "搜索一下", "搜一下", "搜下", "搜一搜", "搜索",
+        "查看一下", "查看", "查找", "查一下", "查下", "查询",
+        "看一下", "看下", "看看",
+        "算一下", "写个", "写一下", "写",
+        "画个", "画一下", "做个", "做一下",
+        "翻译", "总结", "下载", "播放", "点播", "新建", "创建",
+        "搜", "查"
+    ]
+
+    private static let deliverableAnaphoricStarts = [
+        "它", "他", "她", "这个", "那个", "刚才", "刚刚",
+        "上面", "下面", "左边", "右边",
+        "第一", "第二", "第三", "第1", "第2", "第3",
+        "上一集", "下一集", "评论区", "详情", "简介", "全屏", "弹幕"
+    ]
+
+    private static let overlapStopwords = [
+        "请你帮我", "请帮我", "麻烦帮我", "能不能", "麻烦你", "接下来",
+        "帮我", "给我", "替我", "请你", "麻烦", "然后", "接着", "顺便", "现在", "还有", "另外",
+        "搜索一下", "搜一下", "搜一搜", "搜索", "查找", "查一下", "查询", "看一下", "看看", "查看",
+        "打开", "启动", "切换到", "切换", "切到", "关闭", "关掉", "点击", "点开", "点一下",
+        "播放", "点播", "输入", "写入", "发送", "发给", "发消息", "回复", "转发", "删除",
+        "新建", "创建", "下载", "翻译", "总结", "算一下", "写一下", "画一下", "做一下",
+        "写个", "画个", "做个", "搜下", "查下", "看下",
+        "一下", "一个", "一点", "可以", "想要", "我想", "我要", "需要",
+        "浏览器", "应用", "软件", "页面", "网页", "网站", "视频", "消息", "东西", "内容", "事情",
+        "请", "再", "把", "将", "给", "搜", "查", "看", "发", "写", "画", "做", "算",
+        "的", "了", "吗", "呢", "吧", "啊", "呀", "哦"
+    ]
 
     private static let ellipticalContinuationMarkers = [
         "再发", "重发", "再试", "重试", "再来", "再点", "再看", "再搜", "再查", "再画",
@@ -874,7 +930,7 @@ enum TaskThreadRouter {
 
     private static let bareRedirectRemainders: Set<String> = [
         "", "发", "发吧", "发一下", "发送", "发送吧", "发过去", "发给他", "发给她", "发给它",
-        "发这个", "发那个", "重发", "再发", "再发一次", "重新发", "发一遍",
+        "发这个", "发那个", "重发", "再发", "再发一次", "重新发", "重新发送", "再发送", "发一遍",
         "查", "查一下", "搜", "搜一下", "看", "看看", "打开", "继续", "处理", "做", "做吧", "弄", "试一下"
     ]
 
@@ -883,12 +939,19 @@ enum TaskThreadRouter {
         "打开", "启动", "切换到", "切换至", "切到", "进入", "里面", "里", "中", "上", "吧", "一下"
     ]
 
+    nonisolated static func isCrossApp(front: String, prior: String) -> Bool {
+        let f = front.trimmed
+        let p = prior.trimmed
+        return !f.isEmpty && !p.isEmpty && f.caseInsensitiveCompare(p) != .orderedSame
+    }
+
     @MainActor
     static func classify(
         utterance rawUtterance: String,
         activeThread: TaskThread?,
         busy: Bool,
         apps: [AppTarget],
+        frontAppBundle: String = "",
         now: Date = Date()
     ) -> TaskContinuationMode {
         let trimmed = rawUtterance.trimmed
@@ -901,8 +964,8 @@ enum TaskThreadRouter {
             return .newTopicPivot
         }
 
-        // Rule 1: Pure conversational QA / greeting / mic check (never locks mainObjective)
-        if isPureConversationalQA(trimmed, apps: apps) {
+        // Rule 1: Pure conversational QA / greeting / mic check / pure exclamation (never locks mainObjective)
+        if SpeechCommands.isPureExclamation(trimmed) || isPureConversationalQA(trimmed, apps: apps) {
             return .conversationalQA
         }
 
@@ -918,35 +981,86 @@ enum TaskThreadRouter {
             return .newTopicPivot
         }
 
+        let priorBundle = thread.pendingIntent?.appChannelBundle?.trimmed.isEmpty == false
+            ? thread.pendingIntent!.appChannelBundle!.trimmed
+            : thread.appBundle.trimmed
+
         // Rule 4: Unfinished thread (.active / .awaitingBlocker / .paused) OR executor currently busy
         if thread.isUnfinished || busy {
+            let crossApp = !busy && isCrossApp(front: frontAppBundle, prior: priorBundle)
+            let explicitApp = AppTarget.explicitlyRequested(trimmed, apps: apps)
+                ?? AppTarget.requestedStart(trimmed, apps: apps)
+
             // 4A: Standalone different-app escape hatch (not elliptical channel redirects like "用 QQ 发")
-            let priorBundle = thread.pendingIntent?.appChannelBundle?.trimmed.isEmpty == false
-                ? thread.pendingIntent!.appChannelBundle!.trimmed
-                : thread.appBundle.trimmed
             if !priorBundle.isEmpty,
-               let reqApp = AppTarget.explicitlyRequested(trimmed, apps: apps) ?? AppTarget.requestedStart(trimmed, apps: apps),
-               reqApp.id != priorBundle,
+               let reqApp = explicitApp,
+               reqApp.id.caseInsensitiveCompare(priorBundle) != .orderedSame,
                isStandaloneDifferentAppGoal(trimmed, requestedApp: reqApp) {
                 return .newTopicPivot
             }
 
+            // Cross-app .paused escape: only continue on explicit prior-app reference, explicit channel redirect,
+            // or explicit continuation nudge (NEVER generic "好/好的/行/可以/ok"!).
+            if crossApp && thread.status == .paused {
+                let namesPriorApp = explicitApp?.id.caseInsensitiveCompare(priorBundle) == .orderedSame
+                let isChannelRedirect = explicitApp.map { !isStandaloneDifferentAppGoal(trimmed, requestedApp: $0) } ?? false
+                let isExplicitContinueNudge = crossAppPausedContinueNudges.contains(norm)
+                if !namesPriorApp && !isChannelRedirect && !isExplicitContinueNudge {
+                    return .newTopicPivot
+                }
+            }
+
             // 4B: Short confirm / nudge / blocker reply (no 45s cliff so 60s QR login works seamlessly)
-            if isConfirmOrBlockerReply(trimmed, cleaned: cleaned, norm: norm, thread: thread, apps: apps) {
+            if isConfirmOrBlockerReply(
+                trimmed,
+                cleaned: cleaned,
+                norm: norm,
+                thread: thread,
+                apps: apps,
+                frontAppBundle: frontAppBundle,
+                priorBundle: priorBundle
+            ) {
                 return .confirmContinue
             }
 
-            // 4C: Explicit correction vs default constraint refinement
+            // Cross-app .awaitingBlocker escape: self-contained new desktop task pivots instead of hijacking back to prior app.
+            if crossApp && thread.status == .awaitingBlocker {
+                let namesPriorApp = explicitApp?.id.caseInsensitiveCompare(priorBundle) == .orderedSame
+                let isChannelRedirect = explicitApp.map { !isStandaloneDifferentAppGoal(trimmed, requestedApp: $0) } ?? false
+                if !namesPriorApp && !isChannelRedirect {
+                    if isSelfContainedNewDeliverable(trimmed)
+                        || imperativeActionLeads.contains(where: { trimmed.contains($0) || cleaned.contains($0) })
+                        || desktopManipulationVerbs.contains(where: { trimmed.contains($0) || cleaned.contains($0) }) {
+                        return .newTopicPivot
+                    }
+                }
+            }
+
+            // 4C: Explicit correction vs idle self-contained deliverable pivot vs default constraint refinement
             if SpeechSteering.isCorrectionIntent(trimmed) {
                 return .correctionFeedback
+            }
+            if !busy,
+               !isThreadRefinementOrContinuation(trimmed, cleaned: cleaned, thread: thread, apps: apps),
+               isSelfContainedNewDeliverable(trimmed) {
+                return .newTopicPivot
             }
             return .refineConstraint
         }
 
         // Rule 5: Recently completed thread (<45s)
         if thread.status == .completed, now.timeIntervalSince(thread.lastTouchedAt) < recentCompletedWindow {
+            let crossApp = isCrossApp(front: frontAppBundle, prior: priorBundle)
+            if crossApp {
+                let reqApp = AppTarget.explicitlyRequested(trimmed, apps: apps)
+                    ?? AppTarget.requestedStart(trimmed, apps: apps)
+                let isExplicitChannelRedirect = reqApp.map { !isStandaloneDifferentAppGoal(trimmed, requestedApp: $0) } ?? false
+                if !isExplicitChannelRedirect {
+                    return .newTopicPivot
+                }
+            }
             // 5A: Elliptical / anaphoric / channel redirect continuation
-            if isEllipticalOrAnaphoricFollowUp(trimmed, cleaned: cleaned, apps: apps) {
+            if isEllipticalOrAnaphoricFollowUp(trimmed, cleaned: cleaned, thread: thread, apps: apps) {
                 return .refineConstraint
             }
             // 5B: Self-contained new deliverable
@@ -959,6 +1073,9 @@ enum TaskThreadRouter {
     nonisolated static func isPureConversationalQA(_ raw: String, apps: [AppTarget] = []) -> Bool {
         let trimmed = raw.trimmed
         guard !trimmed.isEmpty else { return false }
+        if SpeechCommands.isMicTestUtterance(trimmed) {
+            return true
+        }
         let cleaned = SpokenPrefix.clean(trimmed).trimmed
         let norm = TranscriptCursor.normalized(cleaned)
         if micTestPhrases.contains(where: { trimmed.contains($0) || norm.contains($0) }) {
@@ -1044,15 +1161,23 @@ enum TaskThreadRouter {
         cleaned: String,
         norm: String,
         thread: TaskThread,
-        apps: [AppTarget]
+        apps: [AppTarget],
+        frontAppBundle: String,
+        priorBundle: String
     ) -> Bool {
+        if SpeechCommands.isPureExclamation(raw) || SpeechCommands.isMicTestUtterance(raw) {
+            return false
+        }
         let lowerNorm = norm.lowercased()
         if confirmContinueExact.contains(lowerNorm) {
             return true
         }
+        if imperativeActionLeads.contains(where: { raw.contains($0) || cleaned.contains($0) }) {
+            return false
+        }
         if lowerNorm.count <= 16,
            !SpeechSteering.isCorrectionIntent(raw),
-           ["开始吧", "继续吧", "执行吧", "点登录", "可以直接登录", "已经登录", "登录好了", "我登好了", "扫好了", "确认发送"].contains(where: { lowerNorm.contains($0) }) {
+           ["开始吧", "继续吧", "执行吧", "点登录", "可以直接登录", "已经登录", "登录好了", "我登好了", "扫好了", "确认发送", "继续发"].contains(where: { lowerNorm.contains($0) }) {
             return true
         }
         guard thread.status == .awaitingBlocker else { return false }
@@ -1064,16 +1189,177 @@ enum TaskThreadRouter {
         if AppTarget.requestedStart(raw, apps: apps) != nil {
             return false
         }
+        let crossApp = isCrossApp(front: frontAppBundle, prior: priorBundle)
+        if isSelfContainedNewDeliverable(raw) {
+            return false
+        }
         if blockerReplyMarkers.contains(where: { cleaned.contains($0) || norm.contains($0) }) {
+            if crossApp && desktopManipulationVerbs.contains(where: { raw.contains($0) || cleaned.contains($0) }) {
+                return false
+            }
             return true
         }
-        // Short direct answer to a disambiguation / blocker ask (e.g. confirming a contact name "陈韬")
-        return norm.count <= 14 && !AppTarget.launchText(raw).explicit
+        // Short bare disambiguation reply (e.g. confirming a contact name "陈韬"):
+        // ONLY on .awaitingBlocker with an explicit blocker, same-app (or empty test bundle),
+        // non-exclamation/non-mic-test, zero manipulation verbs/imperatives/connectors/questions.
+        guard thread.pendingIntent?.blocker != nil,
+              !crossApp,
+              norm.count <= 10,
+              !AppTarget.launchText(raw).explicit else {
+            return false
+        }
+        if desktopManipulationVerbs.contains(where: { raw.contains($0) || cleaned.contains($0) }) {
+            return false
+        }
+        if ["然后", "接着", "顺便"].contains(where: { raw.contains($0) || cleaned.contains($0) }) {
+            return false
+        }
+        if ["吗", "呢", "吧", "？", "?"].contains(where: { raw.contains($0) }) {
+            return false
+        }
+        return true
     }
 
+    private nonisolated static func contentLexicalTokens(from raw: String, appName: String = "") -> Set<String> {
+        var s = SpokenPrefix.clean(raw).trimmed.lowercased()
+        guard !s.isEmpty else { return [] }
+        let appTrimmed = appName.trimmed.lowercased()
+        if appTrimmed.count >= 2 {
+            s = s.replacingOccurrences(of: appTrimmed, with: "|")
+        }
+        for stop in overlapStopwords {
+            if s.contains(stop) {
+                s = s.replacingOccurrences(of: stop, with: "|")
+            }
+        }
+        var tokens = Set<String>()
+        var cjkRun = [Character]()
+        var asciiRun = [Character]()
+        func flushCJK() {
+            if cjkRun.count >= 2 {
+                for i in 0..<(cjkRun.count - 1) {
+                    tokens.insert(String([cjkRun[i], cjkRun[i + 1]]))
+                }
+            }
+            cjkRun.removeAll(keepingCapacity: true)
+        }
+        func flushASCII() {
+            if asciiRun.count >= 2 {
+                tokens.insert(String(asciiRun))
+            }
+            asciiRun.removeAll(keepingCapacity: true)
+        }
+        for ch in s {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                flushCJK()
+                asciiRun.append(ch)
+            } else if ch.unicodeScalars.contains(where: { $0.properties.isIdeographic }) {
+                flushASCII()
+                cjkRun.append(ch)
+            } else {
+                flushCJK()
+                flushASCII()
+            }
+        }
+        flushCJK()
+        flushASCII()
+        return tokens
+    }
+
+    @MainActor
+    private static func isThreadRefinementOrContinuation(
+        _ raw: String,
+        cleaned: String,
+        thread: TaskThread,
+        apps: [AppTarget]
+    ) -> Bool {
+        let edgeSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;"))
+        var stripped = cleaned.trimmingCharacters(in: edgeSet)
+        let courtesyOnly = ["请你帮我", "请帮我", "麻烦帮我", "麻烦你", "请你", "帮我", "给我", "替我", "麻烦", "请"]
+        for _ in 0..<3 {
+            if let lead = courtesyOnly.first(where: { stripped.hasPrefix($0) }) {
+                let next = String(stripped.dropFirst(lead.count)).trimmingCharacters(in: edgeSet)
+                if !next.isEmpty { stripped = next } else { break }
+            } else {
+                break
+            }
+        }
+        if refinementModifierLeads.contains(where: { stripped.hasPrefix($0) }) {
+            return true
+        }
+        let threadApp = apps.first(where: { $0.id == thread.appBundle })
+        if SpeechRevision.parse(raw, previous: thread.mainObjective, target: threadApp, apps: apps) != nil
+            || SpeechSteering.isConditionalFollowUp(raw) {
+            return true
+        }
+        if refinementReferentMarkers.contains(where: { raw.contains($0) || cleaned.contains($0) }) {
+            return true
+        }
+        let norm = TranscriptCursor.normalized(stripped)
+        if ellipticalRepeatVerbs.contains(norm) {
+            return true
+        }
+        if let pending = thread.pendingIntent,
+           (pending.targetSpoken != nil || pending.payload != nil),
+           ["发给", "改发", "转给", "回复", "发"].contains(where: { stripped.hasPrefix($0) }) {
+            return true
+        }
+        let utteranceTokens = contentLexicalTokens(from: raw, appName: thread.appName)
+        if !utteranceTokens.isEmpty {
+            var anchorTokens = contentLexicalTokens(from: thread.mainObjective, appName: thread.appName)
+            if let target = thread.pendingIntent?.targetSpoken, !target.isEmpty {
+                anchorTokens.formUnion(contentLexicalTokens(from: target))
+            }
+            if let payload = thread.pendingIntent?.payload, !payload.isEmpty {
+                anchorTokens.formUnion(contentLexicalTokens(from: payload))
+            }
+            if !utteranceTokens.isDisjoint(with: anchorTokens) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func isSelfContainedNewDeliverable(_ raw: String) -> Bool {
+        let edgeSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;"))
+        var s = SpokenPrefix.clean(raw).trimmingCharacters(in: edgeSet)
+        guard !s.isEmpty else { return false }
+        for _ in 0..<5 {
+            if let lead = deliverableSeqCourtesyLeads.first(where: { s.hasPrefix($0) }) {
+                let next = String(s.dropFirst(lead.count)).trimmingCharacters(in: edgeSet)
+                if !next.isEmpty { s = next } else { break }
+            } else {
+                break
+            }
+        }
+        guard let verb = deliverableTransitiveVerbs.first(where: { s.hasPrefix($0) }) else {
+            return false
+        }
+        var obj = String(s.dropFirst(verb.count)).trimmingCharacters(in: edgeSet)
+        for leadNoise in ["一下", "下", "一个", "个"] where obj.hasPrefix(leadNoise) && obj.count > leadNoise.count {
+            obj = String(obj.dropFirst(leadNoise.count)).trimmingCharacters(in: edgeSet)
+            break
+        }
+        for _ in 0..<2 {
+            if let tail = ["一下", "吧", "啊", "呀", "呢"].first(where: { obj.hasSuffix($0) && obj.count >= $0.count }) {
+                obj = String(obj.dropLast(tail.count)).trimmingCharacters(in: edgeSet)
+            } else {
+                break
+            }
+        }
+        let normObj = TranscriptCursor.normalized(obj)
+        guard normObj.count >= 2 else { return false }
+        if deliverableAnaphoricStarts.contains(where: { obj.hasPrefix($0) || normObj.hasPrefix($0) }) {
+            return false
+        }
+        return true
+    }
+
+    @MainActor
     private static func isEllipticalOrAnaphoricFollowUp(
         _ raw: String,
         cleaned: String,
+        thread: TaskThread,
         apps: [AppTarget]
     ) -> Bool {
         // Explicit different-app standalone deliverable is always a new topic (Rule 5B).
@@ -1082,9 +1368,17 @@ enum TaskThreadRouter {
                 return false
             }
             if !reqApp.onlyLaunch(raw) {
-                // Elliptical channel redirect such as "用 QQ 发"
+                // Elliptical channel redirect such as "用 QQ 发" / "改用微信发" / "换成微信发"
                 return true
             }
+        }
+        // Bare sequential connector ("然后搜索一下哔哩哔哩") with a self-contained new deliverable
+        // must pivot cleanly instead of reactivating a completed thread!
+        let bareSeqConnectors = ["然后", "接着", "顺便", "还有"]
+        if bareSeqConnectors.contains(where: { cleaned.hasPrefix($0) || raw.hasPrefix($0) }),
+           isSelfContainedNewDeliverable(raw),
+           !isThreadRefinementOrContinuation(raw, cleaned: cleaned, thread: thread, apps: apps) {
+            return false
         }
         if ellipticalContinuationMarkers.contains(where: { cleaned.contains($0) || raw.contains($0) }) {
             return true
@@ -1146,6 +1440,7 @@ final class ConversationWorkingMemory {
     nonisolated static let maxArchivedThreads = 6
     /// Continuity window across brief mic toggles (10 minutes); cleared on expiry, lock/sleep, or explicit reset.
     nonisolated static let sessionIdleTTL: TimeInterval = 600
+    nonisolated static let workspacePrepInheritanceWindow: TimeInterval = TaskThreadRouter.workspacePrepInheritanceWindow
 
     private(set) var sessionID: UUID = UUID()
     private(set) var isSessionActive: Bool = false
@@ -1266,20 +1561,22 @@ final class ConversationWorkingMemory {
         apps: [AppTarget] = [],
         frontAppBundle: String = "",
         frontAppName: String = "",
+        preclassifiedMode: TaskContinuationMode? = nil,
         now: Date = Date()
     ) -> TaskContinuationMode {
         if isExpired(now: now) {
             startNewSession(id: sessionID)
         }
-        let cleanUtterance = String(rawUtterance.redacted.compact.prefix(140)).trimmed
+        let cleanUtterance = String(rawUtterance.redactedForLog.compact.prefix(140)).trimmed
         guard !cleanUtterance.isEmpty else { return .conversationalQA }
         if !isSessionActive { isSessionActive = true }
 
-        let mode = TaskThreadRouter.classify(
+        let mode = preclassifiedMode ?? TaskThreadRouter.classify(
             utterance: cleanUtterance,
             activeThread: activeThread,
             busy: busy,
             apps: apps,
+            frontAppBundle: frontAppBundle,
             now: now
         )
         lastActivityAt = now
@@ -1292,6 +1589,19 @@ final class ConversationWorkingMemory {
             return mode
 
         case .workspacePrep(let bundle, let name):
+            // Archive stale paused/completed threads from a different app when switching workspaces,
+            // while preserving .awaitingBlocker (S020/S024) and .active threads intact.
+            if let thread = activeThread,
+               thread.status == .paused || thread.status == .completed {
+                let priorBundle = thread.pendingIntent?.appChannelBundle?.trimmed.isEmpty == false
+                    ? thread.pendingIntent!.appChannelBundle!.trimmed
+                    : thread.appBundle.trimmed
+                if TaskThreadRouter.isCrossApp(front: bundle, prior: priorBundle) {
+                    archiveActiveThread(markAbandonedIfUnfinished: thread.status == .paused)
+                    macroObjective = ""
+                    constraints.removeAll()
+                }
+            }
             // Record pre-warmed app for 20s inheritance without touching any active/blocked thread.
             activeWorkspaceApp = (bundle: bundle, name: name, at: now)
             insertBoundedUnique(name, into: &keyEntities, limit: Self.maxEntities)
@@ -1390,8 +1700,8 @@ final class ConversationWorkingMemory {
         if isExpired(now: now) {
             startNewSession(id: sessionID)
         }
-        let cleanGoal = String(rawGoal.redacted.compact.trimmed.prefix(100))
-        let cleanAnswer = rawAnswer.redacted.singleLine
+        let cleanGoal = String(rawGoal.redactedForLog.compact.trimmed.prefix(100))
+        let cleanAnswer = rawAnswer.redactedForLog.singleLine
         guard !cleanGoal.isEmpty, !cleanAnswer.isEmpty else { return }
         if !isSessionActive { isSessionActive = true }
         lastActivityAt = now
@@ -1448,8 +1758,8 @@ final class ConversationWorkingMemory {
         if isExpired(now: now) {
             startNewSession(id: sessionID)
         }
-        let cleanGoal = String(rawGoal.redacted.compact.prefix(140)).trimmed
-        let cleanRaw = rawUtterance.map { String($0.redacted.compact.prefix(140)).trimmed } ?? ""
+        let cleanGoal = String(rawGoal.redactedForLog.compact.prefix(140)).trimmed
+        let cleanRaw = rawUtterance.map { String($0.redactedForLog.compact.prefix(140)).trimmed } ?? ""
         guard !cleanGoal.isEmpty else { return }
 
         // Ignore pure empty stop filler turns or incomplete verb stubs with zero action receipts
@@ -1465,8 +1775,8 @@ final class ConversationWorkingMemory {
 
         turnCounter += 1
         let appLabel = rawApp.trimmed.isEmpty ? (appBundle.isEmpty ? "桌面" : appBundle) : rawApp.trimmed
-        var compactReceipts = Array(delivered.map { String($0.redacted.compact.prefix(36)) }.suffix(3))
-        let cleanThought = String(rawThought.redacted.compact.prefix(48)).trimmed
+        var compactReceipts = Array(delivered.map { String($0.redactedForLog.compact.prefix(36)) }.suffix(3))
+        let cleanThought = String(rawThought.redactedForLog.compact.prefix(48)).trimmed
         if !cleanThought.isEmpty, !delivered.isEmpty {
             compactReceipts.append("意图:\(cleanThought)")
         }
@@ -1500,9 +1810,20 @@ final class ConversationWorkingMemory {
 
         if isBareLaunch {
             let prep = prepAppOverride ?? (bundle: appBundle.trimmed, name: appLabel)
+            if let thread = activeThread,
+               thread.status == .paused || thread.status == .completed {
+                let priorBundle = thread.pendingIntent?.appChannelBundle?.trimmed.isEmpty == false
+                    ? thread.pendingIntent!.appChannelBundle!.trimmed
+                    : thread.appBundle.trimmed
+                if TaskThreadRouter.isCrossApp(front: prep.bundle, prior: priorBundle) {
+                    archiveActiveThread(markAbandonedIfUnfinished: thread.status == .paused)
+                    macroObjective = ""
+                    constraints.removeAll()
+                }
+            }
             activeWorkspaceApp = (bundle: prep.bundle, name: prep.name, at: now)
         }
-        let cleanRawOutcome = rawOutcome.redacted.singleLine
+        let cleanRawOutcome = rawOutcome.redactedForLog.singleLine
         let hasSubstantiveOutcome = !cleanRawOutcome.isEmpty &&
             cleanRawOutcome != "WebRTC 会话已结束。" &&
             cleanRawOutcome != "已按新指令调整。"
@@ -1584,7 +1905,7 @@ final class ConversationWorkingMemory {
             startNewSession(id: sessionID)
         }
         guard !isEphemeral else { return }
-        let cleanUtterance = String(rawUtterance.redacted.compact.prefix(140)).trimmed
+        let cleanUtterance = String(rawUtterance.redactedForLog.compact.prefix(140)).trimmed
         guard cleanUtterance.count >= 2 else { return }
         if !isSessionActive { isSessionActive = true }
         lastActivityAt = now
@@ -1608,7 +1929,7 @@ final class ConversationWorkingMemory {
             now: now
         )
 
-        let rawAnswerClean = rawReply.redacted.singleLine
+        let rawAnswerClean = rawReply.redactedForLog.singleLine
         if !rawAnswerClean.isEmpty && rawAnswerClean != "WebRTC 会话已结束。" && rawAnswerClean != "已按新指令调整。" {
             let screenObs = isScreenObservation ?? Self.looksLikeScreenObservationQA(cleanUtterance)
             let fact = VerifiedDialogFact(
@@ -1774,7 +2095,7 @@ final class ConversationWorkingMemory {
             parts.append("偏好：\(String(pref.prefix(72)))")
         }
         guard !parts.isEmpty else { return nil }
-        let body = parts.joined(separator: "｜").redacted.singleLine
+        let body = parts.joined(separator: "｜").redactedForLog.singleLine
         let prefix = "[TURN_CONTEXT_DELTA] "
         let full = prefix + body
         return full.count <= maxChars ? full : String(full.prefix(maxChars - 1)) + "…"
@@ -1808,7 +2129,7 @@ final class ConversationWorkingMemory {
         if let fact = verifiedDialogFacts.last {
             parts.append("核实问答：\(fact.formattedAnswer(isRecent: false))")
         }
-        let joined = parts.joined(separator: "｜").redacted.singleLine
+        let joined = parts.joined(separator: "｜").redactedForLog.singleLine
         guard !joined.isEmpty else { return "" }
         return joined.count <= maxChars ? joined : String(joined.prefix(maxChars - 1)) + "…"
     }
@@ -1833,7 +2154,7 @@ final class ConversationWorkingMemory {
             parts.append("问答:\(fact.formattedAnswer(isRecent: false))")
         }
         guard !parts.isEmpty else { return nil }
-        let joined = parts.joined(separator: "｜").redacted.singleLine
+        let joined = parts.joined(separator: "｜").redactedForLog.singleLine
         return joined.count <= maxChars ? joined : String(joined.prefix(maxChars - 1)) + "…"
     }
 
@@ -1891,7 +2212,7 @@ final class ConversationWorkingMemory {
             return "「\(String(t.goal.prefix(36)))」→\(out)"
         }
         if !tail.isEmpty { parts.append("最近：\(tail.joined(separator: "；"))") }
-        let joined = parts.joined(separator: "｜").redacted.singleLine
+        let joined = parts.joined(separator: "｜").redactedForLog.singleLine
         return joined.count <= maxChars ? joined : String(joined.prefix(maxChars - 1)) + "…"
     }
 
@@ -1917,9 +2238,13 @@ final class ConversationWorkingMemory {
         frontAppName: String,
         now: Date
     ) {
+        let trimmedFront = frontAppBundle.trimmed
         let recentWorkspace: (bundle: String, name: String, at: Date)? = {
             guard let ws = activeWorkspaceApp,
                   now.timeIntervalSince(ws.at) <= TaskThreadRouter.workspacePrepInheritanceWindow else {
+                return nil
+            }
+            guard trimmedFront.isEmpty || trimmedFront.caseInsensitiveCompare(ws.bundle) == .orderedSame else {
                 return nil
             }
             return ws
@@ -1954,7 +2279,7 @@ final class ConversationWorkingMemory {
     /// Anti-Indirect-Prompt-Injection Extractor: scans **ONLY** user-authored redacted text.
     /// Model `thought`, `outcome`, OCR, and screen text are NEVER passed here.
     private func extractUserEntitiesOnly(from userText: String) {
-        let clean = userText.redacted.compact.trimmed
+        let clean = userText.redactedForLog.compact.trimmed
         guard !clean.isEmpty else { return }
 
         // 1. Extract user-quoted titles 《...》, 「...」, "..."
@@ -2066,9 +2391,9 @@ final class ConversationWorkingMemory {
             switch state {
             case .completed:
                 return (inAppEffects == 0 && isDisputed) ? .active : .completed
-            case .question, .failed:
+            case .question:
                 return .awaitingBlocker
-            case .stopped:
+            case .failed, .stopped:
                 return .paused
             case .running:
                 return .active
@@ -2143,9 +2468,13 @@ final class ConversationWorkingMemory {
         blocker: String?,
         now: Date
     ) {
+        let trimmedBundle = appBundle.trimmed
         let recentWS: (bundle: String, name: String, at: Date)? = {
             guard let ws = activeWorkspaceApp,
                   now.timeIntervalSince(ws.at) <= TaskThreadRouter.workspacePrepInheritanceWindow else {
+                return nil
+            }
+            guard trimmedBundle.isEmpty || trimmedBundle.caseInsensitiveCompare(ws.bundle) == .orderedSame else {
                 return nil
             }
             return ws
@@ -2206,7 +2535,7 @@ final class ConversationWorkingMemory {
         workspaceApp: (bundle: String, name: String, at: Date)?,
         now: Date
     ) -> PendingTaskIntent? {
-        let clean = rawUserText.redacted.compact.trimmed
+        let clean = rawUserText.redactedForLog.compact.trimmed
         guard !clean.isEmpty else { return nil }
 
         var appChannel: String? = nil
@@ -2396,15 +2725,16 @@ final class ConversationWorkingMemory {
     /// Optional non-blocking background LLM semantic summarization when >= 3 evicted turns accumulate.
     /// Never blocks UI/operator steps and verifies `sessionID` + `digestRevision` before committing.
     func scheduleSemanticRefinement(client: ModelClient, provider: Provider) {
-        guard isSessionActive, needsSemanticRefinement, semanticTask == nil else { return }
+        guard isSessionActive, needsSemanticRefinement, semanticTask == nil,
+              !provider.isChatGPTSubscription else { return }
         let capturedSession = sessionID
         let capturedRev = digestRevision
-        let oldSynopsis = compressedSynopsis
+        let oldSynopsis = compressedSynopsis.redactedForLog
         let batch = pendingSemanticTurns
-        let objective = activeThread?.mainObjective.isEmpty == false ? (activeThread?.mainObjective ?? macroObjective) : macroObjective
+        let objective = (activeThread?.mainObjective.isEmpty == false ? (activeThread?.mainObjective ?? macroObjective) : macroObjective).redactedForLog
 
         let batchText = batch.map { t in
-            "#\(t.index) [\(t.appName)] \(t.goal) -> \(t.state.label): \(t.outcome)"
+            "#\(t.index) [\(t.appName)] \(t.goal.redactedForLog) -> \(t.state.label): \(t.outcome.redactedForLog)"
         }.joined(separator: "\n")
 
         semanticTask = Task(priority: .utility) { [weak self] in
@@ -2428,7 +2758,7 @@ final class ConversationWorkingMemory {
             ),
             !Task.isCancelled,
             let obj = DirectorJSONExtractor.extractJSONObject(raw),
-            let syn = (obj["synopsis"] as? String)?.trimmed.redacted,
+            let syn = (obj["synopsis"] as? String)?.trimmed.redactedForLog,
             !syn.isEmpty else {
                 return
             }
@@ -2442,7 +2772,7 @@ final class ConversationWorkingMemory {
     }
 
     private static func compactOutcome(_ raw: String, state: RunState, isDialogQA: Bool = false) -> String {
-        let s = raw.redacted.singleLine
+        let s = raw.redactedForLog.singleLine
         if s.isEmpty || s == "WebRTC 会话已结束。" || s == "已按新指令调整。" {
             return ""
         }
