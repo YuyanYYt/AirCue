@@ -172,8 +172,8 @@ Measured on Apple Silicon (macOS 14+):
 
 Get the latest build from [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) (**macOS 14.0 Sonoma+**, **Apple Silicon**):
 
-- **Disk Image (Recommended)**: Download `AirCue-v0.6.3-macos-arm64.dmg` and drag `AirCue.app` into `Applications`.
-- **Archive**: Download `AirCue-v0.6.3-macos-arm64.zip`, unzip, and move `AirCue.app` to `/Applications`.
+- **Disk Image (Recommended)**: Download `AirCue-v0.6.7-macos-arm64.dmg` and drag `AirCue.app` into `Applications`.
+- **Archive**: Download `AirCue-v0.6.7-macos-arm64.zip`, unzip, and move `AirCue.app` to `/Applications`.
 - Verify integrity with the accompanying `SHA256SUMS.txt`.
 
 > **First Launch**: Release builds are locally signed (not Apple-notarized). After verifying the checksum, follow [Apple's guide](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security** to allow opening.
@@ -230,7 +230,7 @@ Open **AirCue menu bar icon → Model Profiles** to create, duplicate, and hot-s
 
 ## Android Release
 
-> **Release notice**: Android `v0.1.0` (`versionCode=2`, `debuggable=false`) is published from the [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) branch (commit `93cb507`) while keeping macOS `v0.6.3` as GitHub `Latest`. Signed with the same certificate as `preview.1`/`preview.2` for seamless in-place upgrades (open-source distribution key, not a Play Store certificate).
+> **Release notice**: Android `v0.1.0` (`versionCode=2`, `debuggable=false`) is published from the [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) branch (commit `93cb507`) while keeping macOS `v0.6.7` as GitHub `Latest`. Signed with the same certificate as `preview.1`/`preview.2` for seamless in-place upgrades (open-source distribution key, not a Play Store certificate).
 
 - **Release page**: [AirCue Android v0.1.0](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.0)
 - **Direct APK download**: [AirCue-Android-v0.1.0.apk](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.0/AirCue-Android-v0.1.0.apk) (`21,298,182` bytes, ~`20.3 MB`)

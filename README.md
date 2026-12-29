@@ -173,8 +173,8 @@
 
 前往 [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) 下载最新版（需要 **macOS 14.0 Sonoma 及以上**、**Apple Silicon**）：
 
-- **磁盘镜像（推荐）**：下载 `AirCue-v0.6.3-macos-arm64.dmg`，双击后将 `AirCue.app` 拖入 `Applications`。
-- **压缩包**：下载 `AirCue-v0.6.3-macos-arm64.zip`，解压后移入 `/Applications`。
+- **磁盘镜像（推荐）**：下载 `AirCue-v0.6.7-macos-arm64.dmg`，双击后将 `AirCue.app` 拖入 `Applications`。
+- **压缩包**：下载 `AirCue-v0.6.7-macos-arm64.zip`，解压后移入 `/Applications`。
 - 同页附有 `SHA256SUMS.txt` 可用于核验安装包完整性。
 
 > **首次打开提示**：当前发布包使用本地签名，未经 Apple 公证。如系统拦截，请先核对校验值，再参考 [Apple 支持文档](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。
@@ -239,7 +239,7 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 ## 安卓版下载与配置
 
-> **正式版说明**：安卓版首个正式版 `android-v0.1.0` 已发布，源码位于 [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) 分支（commit `93cb507`），不替换 macOS 正式版（`v0.6.3` 保持 GitHub `Latest`）。
+> **正式版说明**：安卓版首个正式版 `android-v0.1.0` 已发布，源码位于 [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) 分支（commit `93cb507`），不替换 macOS 正式版（`v0.6.7` 保持 GitHub `Latest`）。
 
 ### 1. 下载链接与文件校验
 

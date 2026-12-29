@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Strict Append-Only Multi-Turn Shared KV-Cache Memory
 
-/// Faithfully adapts MiniSkydive's `SharedKVCacheMemory` to AirCue's multi-protocol
+/// Append-only shared KV-cache memory for AirCue's multi-protocol
 /// HTTP vision stack (`/chat/completions` & `/responses`):
 /// 1. Immutable Message 0 (`system` / `instructions`) locked for the active signature -> 100% prefix stability.
 /// 2. Strict append-only `user -> assistant -> user -> assistant` turns across Fast (`thinking: .off`)
@@ -530,7 +530,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
 
 // MARK: - Offscreen Red Crosshair Pointer Marker (Zero-Token Visual Self-Correction)
 
-/// Faithfully adapts MiniSkydive's `_annotate_pointer_marker` using CoreGraphics.
+/// Offscreen CoreGraphics pointer marker annotation.
 /// Draws a crisp 14px red crosshair with white outer halo onto an OFFSCREEN JPEG copy sent
 /// only to the vision model after a pointer action had no observed effect (`!changed`),
 /// without ever mutating `Observation.picture.image` or touching the user's display.

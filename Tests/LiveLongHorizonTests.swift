@@ -201,8 +201,8 @@ enum LiveLongHorizonTests {
         try await testActiveShellController()
         try testArchivePolicyBudgetAndDriftMonitor()
         try await testModelClientThinkRescueKVStabilityAndReflect()
-        try testCodexCherryPickHardening()
-        print("PASS ULB + MiniSkydive Long-Horizon Engine + Codex Cherry-Pick Hardening")
+        try testExecutionHardening()
+        print("PASS ULB + Long-Horizon Engine + Execution Hardening")
     }
 
     private static func testLazyPictureAndRedCrosshair() throws {
@@ -758,7 +758,7 @@ enum LiveLongHorizonTests {
     }
 
     @MainActor
-    private static func testCodexCherryPickHardening() throws {
+    private static func testExecutionHardening() throws {
         // 1. ReplyStream Responses API hardening (poll snapshot, args consistency, non-doubling, inline <think> compat)
         var pollStream = ReplyStream()
         try pollStream.add(Data(#"{"status":"in_progress","output":[{"type":"function_call","id":"i1","call_id":"c1","name":"operate","arguments":"{\"kind\":\"click\",\"x\":10,\"y\":20}"}]}"#.utf8))

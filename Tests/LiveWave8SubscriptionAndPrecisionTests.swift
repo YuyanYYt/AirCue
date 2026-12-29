@@ -737,7 +737,7 @@ enum LiveWave8SubscriptionAndPrecisionTests {
         for bad in [
             "http://api.openai.com/v1/responses",
             "https://evil.com/v1/responses",
-            "https://chatgpt.com/backend-api/codex",
+            "https://chatgpt.com/backend-api/responses",
             "https://api.openai.com.evil.com/v1/responses",
             "https://user:pass@api.openai.com/v1/responses",
             "https://api.openai.com:8443/v1/responses"
