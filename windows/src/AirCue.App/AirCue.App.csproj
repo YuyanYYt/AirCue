@@ -23,7 +23,7 @@
     <TargetFramework>net9.0-windows10.0.22621.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>AirCue.App</RootNamespace>
-    <AssemblyName>AirCue.App</AssemblyName>
+    <AssemblyName>AirCue</AssemblyName>
     <LangVersion>13.0</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>

@@ -202,9 +202,9 @@ jobs:
 
           # Verify zero-prerequisite bundle invariants (self-contained .NET 9 + WinAppSDK + Rust Core + VC++ CRT)
           $requiredFiles = @(
-            "AirCue.App.exe",
-            "AirCue.App.dll",
-            "AirCue.App.runtimeconfig.json",
+            "AirCue.exe",
+            "AirCue.dll",
+            "AirCue.runtimeconfig.json",
             "coreclr.dll",
             "hostfxr.dll",
             "hostpolicy.dll",
@@ -224,7 +224,7 @@ jobs:
               throw "Zero-prerequisite verification FAILED: missing $rf in windows/artifacts/app-x64"
             }
           }
-          $rcJson = Get-Content "windows/artifacts/app-x64/AirCue.App.runtimeconfig.json" -Raw | ConvertFrom-Json
+          $rcJson = Get-Content "windows/artifacts/app-x64/AirCue.runtimeconfig.json" -Raw | ConvertFrom-Json
           if ($null -eq $rcJson.runtimeOptions.includedFrameworks) {
             throw "Zero-prerequisite verification FAILED: runtimeconfig.json lacks includedFrameworks (not self-contained .NET 9)."
           }

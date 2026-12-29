@@ -10,7 +10,7 @@
   - Debug builds and MSIX packages MUST stay asInvoker / uiAccess="false".
 -->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.6.5.0" name="AirCue.App" />
+  <assemblyIdentity version="0.6.5.0" name="AirCue" />
 
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
