@@ -5,6 +5,11 @@ import UniformTypeIdentifiers
 
 // MARK: - Strict Append-Only Multi-Turn Shared KV-Cache Memory
 
+enum PromptProfile: String, Sendable, Hashable, Equatable, Codable {
+    case standard
+    case berserkSlim
+}
+
 /// Immutable read-only snapshot of an initialized `SharedVisionKVSession` prefix so
 /// speculative or hedged lanes can build byte-identical requests without mutating live KV state.
 struct ReadOnlyKVPrefixSnapshot: Sendable {
@@ -30,7 +35,7 @@ struct ReadOnlyKVPrefixSnapshot: Sendable {
 ///    rolling turns or invalidate the KV prefix unless a real action commits.
 /// 5. Lossless interrupt commit so mid-task barge-in preserves exact executed history and strict alternation.
 final class SharedVisionKVSession: @unchecked Sendable {
-    struct Signature: Equatable, Sendable {
+    struct Signature: Equatable, Hashable, Sendable {
         let endpoint: String
         let model: String
         let apiProtocol: APIProtocol
@@ -41,6 +46,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
         let siteEvidence: Bool
         let coordinateSpace: ProviderCapabilities.CoordinateSpace
         let authMode: ProviderAuthMode
+        let promptProfile: PromptProfile
 
         init(
             endpoint: String,
@@ -52,7 +58,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
             withElements: Bool,
             siteEvidence: Bool = false,
             coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000,
-            authMode: ProviderAuthMode = .apiKey
+            authMode: ProviderAuthMode = .apiKey,
+            promptProfile: PromptProfile = .standard
         ) {
             self.endpoint = endpoint
             self.model = model
@@ -64,6 +71,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             self.siteEvidence = siteEvidence
             self.coordinateSpace = coordinateSpace
             self.authMode = authMode
+            self.promptProfile = promptProfile
         }
     }
 

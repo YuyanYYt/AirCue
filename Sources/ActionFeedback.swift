@@ -1341,3 +1341,297 @@ struct ActionFeedback: Sendable {
         }
     }
 }
+
+struct PostActionSettleResult: Sendable, Equatable {
+    let accepted: Bool
+    let reason: String
+    let wholeDelta: Double
+    let patchDelta: Double?
+    let axJaccard: Double
+}
+
+/// Deterministic `<0.5ms` 6-point gate deciding whether a speculative early post-action
+/// observation matches the settled frame closely enough to commit without re-planning.
+enum PostActionSettleGate {
+    private struct QuantizedAXKey: Hashable {
+        let role: String
+        let label: String
+        let x: Int
+        let y: Int
+        let w: Int
+        let h: Int
+    }
+
+    private static let tileCols = PopoverSpatialMask.gridCols // 20
+    private static let tileRows = PopoverSpatialMask.gridRows // 10
+    private static let tileWidth = PopoverSpatialMask.cellWidth // 16
+    private static let tileHeight = PopoverSpatialMask.cellHeight // 20
+    private static let tilePixels = PopoverSpatialMask.cellPixels // 320
+    private static let tileMotionPixelFloor = (tilePixels * 4 + 99) / 100 // 13 (>= 4% of tile)
+
+    static func hasEarlyPixelChange(
+        previous: Observation,
+        early: Observation,
+        expectedWindowTopologySeq: UInt64,
+        currentWindowTopologySeq: UInt64
+    ) -> Bool {
+        guard WindowFrames.hasContent(luma320x200: early.picture.sample) else {
+            return false
+        }
+        if currentWindowTopologySeq != expectedWindowTopologySeq {
+            return true
+        }
+        return Core.change(previous.picture.sample, early.picture.sample) >= 0.012
+    }
+
+    static func axJaccard(_ a: [AXItem], _ b: [AXItem]) -> Double {
+        if a.isEmpty && b.isEmpty { return 1.0 }
+        if a.isEmpty || b.isEmpty { return 0.0 }
+        func quantizedSet(_ items: [AXItem]) -> Set<QuantizedAXKey> {
+            var out = Set<QuantizedAXKey>()
+            out.reserveCapacity(items.count)
+            for item in items where !item.windowControl {
+                let x = item.frame.minX.isFinite ? Int((item.frame.minX / 8.0).rounded()) : 0
+                let y = item.frame.minY.isFinite ? Int((item.frame.minY / 8.0).rounded()) : 0
+                let w = item.frame.width.isFinite ? Int((item.frame.width / 8.0).rounded()) : 0
+                let h = item.frame.height.isFinite ? Int((item.frame.height / 8.0).rounded()) : 0
+                out.insert(QuantizedAXKey(role: item.role, label: item.label, x: x, y: y, w: w, h: h))
+            }
+            return out
+        }
+        let sa = quantizedSet(a)
+        let sb = quantizedSet(b)
+        if sa.isEmpty && sb.isEmpty { return 1.0 }
+        if sa.isEmpty || sb.isEmpty { return 0.0 }
+        let inter = sa.intersection(sb).count
+        let union = sa.count + sb.count - inter
+        guard union > 0 else { return 0.0 }
+        return Double(inter) / Double(union)
+    }
+
+    static func verify(
+        early: Observation,
+        settled: Observation,
+        settledEvidence: ActionFeedback.Evidence,
+        targetPoint: CGPoint?,
+        expectedWindowTopologySeq: UInt64,
+        currentWindowTopologySeq: UInt64,
+        earlyHasFreshAX: Bool = false,
+        checkLiveSecureInput: Bool = true
+    ) -> PostActionSettleResult {
+        // 1. Privacy / Secure Input Hard Abort
+        if (checkLiveSecureInput && AudioInputGuard.shared.isScreenLocked)
+            || early.ax.secure
+            || settled.ax.secure
+            || early.limitedSharing
+            || settled.limitedSharing
+            || PrivacySurfacePolicy.isEphemeralOnly(frame: early, checkLiveSecureInput: checkLiveSecureInput)
+            || PrivacySurfacePolicy.isEphemeralOnly(frame: settled, checkLiveSecureInput: checkLiveSecureInput) {
+            return PostActionSettleResult(
+                accepted: false,
+                reason: "privacy_or_secure",
+                wholeDelta: 1.0,
+                patchDelta: nil,
+                axJaccard: 0.0
+            )
+        }
+
+        // 2. Surface & Topology Identity
+        let titleMismatch = earlyHasFreshAX && early.ax.windowTitle != settled.ax.windowTitle
+        let modalMismatch = earlyHasFreshAX && early.ax.hasModalOrSheet != settled.ax.hasModalOrSheet
+        if early.pid != settled.pid
+            || early.bundle != settled.bundle
+            || early.windowID != settled.windowID
+            || early.isDesktop != settled.isDesktop
+            || expectedWindowTopologySeq != currentWindowTopologySeq
+            || !early.bounds.close(to: settled.bounds, tolerance: 2.0)
+            || !early.effectiveWindowBounds.close(to: settled.effectiveWindowBounds, tolerance: 2.0)
+            || titleMismatch
+            || modalMismatch {
+            return PostActionSettleResult(
+                accepted: false,
+                reason: "surface_mismatch",
+                wholeDelta: 1.0,
+                patchDelta: nil,
+                axJaccard: 0.0
+            )
+        }
+
+        let wholeDelta = Core.change(early.picture.sample, settled.picture.sample)
+
+        // 3. Loaded & Non-Blank
+        if settledEvidence == .loading
+            || !WindowFrames.hasContent(luma320x200: early.picture.sample)
+            || !WindowFrames.hasContent(luma320x200: settled.picture.sample) {
+            return PostActionSettleResult(
+                accepted: false,
+                reason: "loading_or_blank",
+                wholeDelta: wholeDelta,
+                patchDelta: nil,
+                axJaccard: 0.0
+            )
+        }
+
+        // 4. AX Digest Stability
+        let jaccard = axJaccard(early.ax.items, settled.ax.items)
+        if earlyHasFreshAX {
+            let focusedFrameStable: Bool
+            switch (early.ax.focusedFrame, settled.ax.focusedFrame) {
+            case (nil, nil): focusedFrameStable = true
+            case let (fa?, fb?): focusedFrameStable = fa.close(to: fb, tolerance: 2.0)
+            default: focusedFrameStable = false
+            }
+            if jaccard < 0.92
+                || early.ax.focusedRole != settled.ax.focusedRole
+                || !focusedFrameStable {
+                return PostActionSettleResult(
+                    accepted: false,
+                    reason: "ax_changed",
+                    wholeDelta: wholeDelta,
+                    patchDelta: nil,
+                    axJaccard: jaccard
+                )
+            }
+        }
+
+        // 5. Whole-Window Stability & Anti-Video Flicker
+        let wholeLimit = earlyHasFreshAX ? 0.008 : 0.006
+        if wholeDelta > wholeLimit {
+            return PostActionSettleResult(
+                accepted: false,
+                reason: "window_changed",
+                wholeDelta: wholeDelta,
+                patchDelta: nil,
+                axJaccard: jaccard
+            )
+        }
+        if hasNonTimerMovingTile(early: early, settled: settled) {
+            return PostActionSettleResult(
+                accepted: false,
+                reason: "moving_tiles",
+                wholeDelta: wholeDelta,
+                patchDelta: nil,
+                axJaccard: jaccard
+            )
+        }
+
+        // 6. Target-ROI Strict Patch Verification
+        var patchDelta: Double?
+        if let pt = targetPoint {
+            guard pt.x.isFinite, pt.y.isFinite,
+                  early.bounds.width > 0, early.bounds.height > 0,
+                  settled.bounds.width > 0, settled.bounds.height > 0,
+                  early.bounds.contains(pt), settled.bounds.contains(pt) else {
+                return PostActionSettleResult(
+                    accepted: false,
+                    reason: "target_roi_changed",
+                    wholeDelta: wholeDelta,
+                    patchDelta: nil,
+                    axJaccard: jaccard
+                )
+            }
+            let p1 = early.picture.patch(pt, in: early.bounds)
+            let p2 = settled.picture.patch(pt, in: settled.bounds)
+            guard !p1.isEmpty, !p2.isEmpty, p1.count == p2.count else {
+                return PostActionSettleResult(
+                    accepted: false,
+                    reason: "target_roi_changed",
+                    wholeDelta: wholeDelta,
+                    patchDelta: nil,
+                    axJaccard: jaccard
+                )
+            }
+            let pd = Core.change(p1, p2)
+            patchDelta = pd
+            if !Picture.samePatch(p1, p2, strict: true) || pd > 0.0030 {
+                return PostActionSettleResult(
+                    accepted: false,
+                    reason: "target_roi_changed",
+                    wholeDelta: wholeDelta,
+                    patchDelta: pd,
+                    axJaccard: jaccard
+                )
+            }
+        }
+
+        return PostActionSettleResult(
+            accepted: true,
+            reason: "accepted",
+            wholeDelta: wholeDelta,
+            patchDelta: patchDelta,
+            axJaccard: jaccard
+        )
+    }
+
+    private static func hasNonTimerMovingTile(early: Observation, settled: Observation) -> Bool {
+        let width = Picture.sampleWidth
+        let height = Picture.sampleHeight
+        let expectedCount = width * height
+        let a = early.picture.sample
+        let b = settled.picture.sample
+        guard a.count == expectedCount, b.count == expectedCount else { return true }
+
+        let bounds = early.bounds
+        let sx = bounds.width > 0 ? CGFloat(width) / bounds.width : 0
+        let sy = bounds.height > 0 ? CGFloat(height) / bounds.height : 0
+        var timerSampleRects = [CGRect]()
+        let readouts = early.ax.readouts + settled.ax.readouts
+        for readout in readouts where readout.isTimerLike {
+            let expanded = readout.frame.insetBy(dx: -4, dy: -4)
+            guard sx > 0, sy > 0, !expanded.isNull, !expanded.isEmpty else { continue }
+            timerSampleRects.append(CGRect(
+                x: (expanded.minX - bounds.minX) * sx,
+                y: (expanded.minY - bounds.minY) * sy,
+                width: expanded.width * sx,
+                height: expanded.height * sy
+            ))
+        }
+
+        let cols = tileCols
+        let rows = tileRows
+        let cw = tileWidth
+        let ch = tileHeight
+        let menuBarSampleY: Int
+        if early.isDesktop, bounds.height > 0 {
+            menuBarSampleY = min(ch, max(1, Int(ceil((38.0 / bounds.height) * CGFloat(height)))))
+        } else {
+            menuBarSampleY = 0
+        }
+        return a.withUnsafeBufferPointer { bufA in
+            b.withUnsafeBufferPointer { bufB in
+                for row in 0..<rows {
+                    let yStart = row * ch
+                    let yEnd = yStart + ch
+                    for col in 0..<cols {
+                        let xStart = col * cw
+                        let xEnd = xStart + cw
+                        if !timerSampleRects.isEmpty {
+                            let tileBox = CGRect(x: xStart, y: yStart, width: cw, height: ch)
+                            if timerSampleRects.contains(where: { $0.intersects(tileBox) }) {
+                                continue
+                            }
+                        }
+                        let maskMenuBarClock = menuBarSampleY > 0 && col >= cols - 4
+                        var changed = 0
+                        for y in yStart..<yEnd {
+                            if maskMenuBarClock && y < menuBarSampleY {
+                                continue
+                            }
+                            let rowOffset = y * width
+                            for x in xStart..<xEnd {
+                                let idx = rowOffset + x
+                                if abs(Int(bufA[idx]) - Int(bufB[idx])) > 20 {
+                                    changed += 1
+                                    if changed >= tileMotionPixelFloor {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        }
+    }
+}

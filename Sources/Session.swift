@@ -384,6 +384,7 @@ final class Session: ObservableObject {
     @Published var runningIDs=Set<String>()
     @Published var prefs=Preferences() {
         didSet {
+            speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
             syncImmediateVoiceInterruptArmed()
         }
     }
@@ -671,7 +672,31 @@ final class Session: ObservableObject {
         var lastLaunchedLength: Int = 0
         var lastLaunchedAt: ContinuousClock.Instant = .now
         var lastPartialText: String = ""
+        var lastSuggestedActivateTargetID: String = ""
     }
+    private struct PostActionSpecAnchor: Sendable {
+        let runID: UUID
+        let step: Int
+        let gateGen: UInt64?
+        let voiceReleaseEpoch: UInt64
+        let kvGen: UInt64
+        let promptProfile: PromptProfile
+        let earlyWindowSeq: UInt64
+    }
+    private struct PostActionSpecOutcome {
+        let earlyCapture: DesktopCapture.EarlyPostActionCapture
+        let earlyWindowSeq: UInt64
+        let commands: [DecodedCommand]
+        let rawAssistantReply: String
+        let userPrompt: String
+        let metadata: PlannerTurnMetadata
+        let kvGen: UInt64
+        let syncedMemoryEpoch: UInt64
+        let syncedScratchpadEpoch: UInt64
+        let firedAt: Timeline.Anchor
+    }
+    private var postActionSpecTask: Task<PostActionSpecOutcome?, Never>?
+    private var postActionSpecAnchor: PostActionSpecAnchor?
     private struct MidSpeechPreExecution {
         let epoch: Int
         let utteranceID: UInt64
@@ -1439,6 +1464,8 @@ final class Session: ObservableObject {
         let focusProtected = desktop.inspector.focusProtection(pid: frame.pid) != .clear
         let ephemeral = PrivacySurfacePolicy.isEphemeralOnly(frame: frame, focusProtected: focusProtected)
         if ephemeral {
+            cancelPostActionSpeculativeTurn()
+            speculativeBuffer.discardAll()
             pageHarvester.cancelAll()
             desktop.purgeCaptureRing()
             webrtc.visualWatchCoordinator.revoke(reason: .ephemeralSurface)
@@ -2290,6 +2317,17 @@ final class Session: ObservableObject {
                 if !ephemeral {VisualSearch.prepare();checkConnections();(client as? ModelClient)?.setIdleKeepAlive(false)}
             } catch { flash=error.localizedDescription }
         }
+        speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
+        let plannerForDiscard = client
+        speculativeBuffer.setOnDiscardAll {
+            if let httpClient = plannerForDiscard as? ModelClient {
+                httpClient.cancelAllIsolatedLanesSync()
+            } else {
+                Task(priority: .userInitiated) {
+                    await plannerForDiscard.cancelAllIsolatedLanes()
+                }
+            }
+        }
         if !ephemeral {
             if let app=NSWorkspace.shared.frontmostApplication, let bundle=app.bundleIdentifier, !AppTarget.blocked(bundle) {
                 priorID=bundle
@@ -2748,6 +2786,8 @@ final class Session: ObservableObject {
             self.epochClaimLedger.abortAllStreamingPlans()
             self.activeAdoptedSpeculativePlan?.cancel()
             self.activeAdoptedSpeculativePlan = nil
+            self.speculativeBuffer.discardAll()
+            self.cancelPostActionSpeculativeTurn()
             self.resetMidSpeechPreExecution()
             self.lastSpeechOnset = nil
             self.cancelEarlyLaunch()
@@ -4825,6 +4865,9 @@ final class Session: ObservableObject {
             self.lastUnifiedSpeechBeganEpoch = -1
             self.lastUnifiedTurnSettledEpoch = -1
             self.cancelEarlyLaunch()
+            self.speculativeBuffer.discardAll()
+            self.cancelPostActionSpeculativeTurn()
+            self.resetMidSpeechPreExecution()
             self.webrtc.visualWatchCoordinator.revoke(reason: .endListening)
             if self.liveJob != nil || !self.liveQueue.isEmpty {
                 self.interruptSpeech(replacing: false)
@@ -4940,21 +4983,59 @@ final class Session: ObservableObject {
         )
     }
 
-    private func makeCurrentKVSignature(for preferences: Preferences, withElements: Bool = true, siteEvidence: Bool = false) -> SharedVisionKVSession.Signature {
+    private func makeCurrentKVSignature(
+        for preferences: Preferences,
+        guideMode: Bool? = nil,
+        withElements: Bool = true,
+        siteEvidence: Bool = false
+    ) -> SharedVisionKVSession.Signature {
         let preset = preferences.activeProvider
+        let effectiveGuide = guideMode ?? preferences.guideMode
         let useTools = preset.isChatGPTSubscription || (preset.useToolCalls && preset.capabilities.supportsToolCalls)
+        let promptProfile: PromptProfile = (!effectiveGuide && preferences.isBerserkMode) ? .berserkSlim : .standard
         return SharedVisionKVSession.Signature(
             endpoint: preset.baseURL,
             model: preset.model,
             apiProtocol: preset.apiProtocol,
-            guideMode: preferences.guideMode,
+            guideMode: effectiveGuide,
             useToolCalls: useTools,
             speakWhileExecuting: preferences.speakWhileExecuting,
             withElements: withElements,
             siteEvidence: siteEvidence,
             coordinateSpace: preset.capabilities.coordinateSpace,
-            authMode: preset.authMode
+            authMode: preset.authMode,
+            promptProfile: promptProfile
         )
+    }
+
+    private func cancelAllIsolatedLanesNow() {
+        if let httpClient = client as? ModelClient {
+            httpClient.cancelAllIsolatedLanesSync()
+        } else {
+            let planner = client
+            Task(priority: .userInitiated) {
+                await planner.cancelAllIsolatedLanes()
+            }
+        }
+    }
+
+    private func cancelPostActionSpeculativeTurn() {
+        postActionSpecTask?.cancel()
+        postActionSpecTask = nil
+        postActionSpecAnchor = nil
+    }
+
+    func savePreferences() {
+        try? files?.save(prefs)
+        speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
+        if !prefs.isBerserkMode {
+            l0PrewarmTask?.cancel()
+            l0PrewarmTask = nil
+            l0WarmCache = nil
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            cancelAllIsolatedLanesNow()
+        }
     }
 
     private func triggerL0KVPrewarmIfEligible(frame: Observation) {
@@ -5023,6 +5104,19 @@ final class Session: ObservableObject {
         let clean = partial.trimmed
         guard listening, !clean.isEmpty, !practiceMode else { return }
         guard SpeedProfile.current == .ultraFast else { return }
+        speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
+        if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
+            return
+        }
+        if SpeechBargeIn.isStop(clean, partial: true) || SpeechBargeIn.splitStop(clean, partial: true) != nil {
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
+            return
+        }
         // L0 frame & KV/connection pre-warm (zero intent regex).
         liveSampler.suppressSpeechCapture = busy
         liveSampler.request(.speech)
@@ -5042,8 +5136,8 @@ final class Session: ObservableObject {
            let fresh = liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: LiveSceneSampler.hotPrefetchTTL) {
             triggerL0KVPrewarmIfEligible(frame: fresh)
         }
-        // Pure length/stability debounce (>= 6 chars, <= 2 launches per utterance, max=1 global in-flight), ZERO keyword/regex classifiers.
-        if !busy, liveJob == nil, pending == nil, speculativeBuffer.inFlightCount == 0, clean.count >= 6 {
+        // Pure length/stability debounce (Plan-1: max=1 global in-flight; Berserk: 4-slot rolling snowball), ZERO keyword/regex classifiers.
+        if !busy, liveJob == nil, pending == nil, (prefs.isBerserkMode || speculativeBuffer.inFlightCount == 0), clean.count >= 6 {
             triggerL2SpeculativeIfEligible(
                 partial: clean,
                 utteranceID: activeUtt.utteranceID,
@@ -5080,8 +5174,12 @@ final class Session: ObservableObject {
         let endpointKey = prefs.activeEndpoint
         let currentUttID = speechLedger.activeUtterance.utteranceID
         activeAdoptedSpeculativePlan?.cancel()
-        activeAdoptedSpeculativePlan = speculativeBuffer.adoptInFlight(forEpoch: turnEpoch, endpointKey: endpointKey)
-            ?? (currentUttID != 0 ? speculativeBuffer.adoptInFlight(utteranceID: currentUttID, endpointKey: endpointKey) : nil)
+        activeAdoptedSpeculativePlan = speculativeBuffer.adoptBestMatch(
+            forEpoch: turnEpoch,
+            utteranceID: currentUttID,
+            finalUtterance: clean,
+            endpointKey: endpointKey
+        )
         let anchor = Timeline.Anchor()
         let decision = LiveDecision(
             kind: .delegate,
@@ -5144,23 +5242,38 @@ final class Session: ObservableObject {
     }
 
     private func triggerL2SpeculativeIfEligible(partial: String, utteranceID: UInt64, revision: UInt64, turnEpoch: Int = 0) {
+        let isBerserk = prefs.isBerserkMode
+        speculativeBuffer.setMaxInFlightSlots(isBerserk ? 4 : 1)
+        if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
+            return
+        }
         let clean = partial.trimmed
+        if SpeechBargeIn.isStop(clean, partial: true)
+            || SpeechBargeIn.splitStop(clean, partial: true) != nil
+            || (!clean.isEmpty && SpeculativeCommitValidator.validateControlUtterance(partial: clean, final: clean).rejection != nil) {
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
+            return
+        }
         guard listening, !busy, liveJob == nil, !practiceMode, !ephemeral, configured,
               pending == nil, !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
               !prefs.apiProtocol.isRealtimeProtocol,
               !prefs.activeProvider.isChatGPTSubscription,
               !lastRunTouchedEphemeralSurface,
               clean.count >= 6,
-              speculativeBuffer.inFlightCount == 0,
+              (isBerserk || speculativeBuffer.inFlightCount == 0),
               midSpeechActivateTask == nil,
               !AssistantSurface.isLikelyBubbleOrSurfacePrefix(clean),
               !AssistantSurface.isIndependent(clean),
               !SpeechCommands.isDanglingTrailingPredicate(clean),
               !SpeechCommands.isDanglingCondition(clean),
-              !SpeechBargeIn.isStop(clean, partial: true),
-              SpeculativeCommitValidator.validateControlUtterance(partial: clean, final: clean).rejection == nil,
               let httpClient = client as? ModelClient else { return }
-        if let existingPreExec = midSpeechPreExecuted,
+        if !isBerserk,
+           let existingPreExec = midSpeechPreExecuted,
            existingPreExec.utteranceID == utteranceID || (turnEpoch > 0 && existingPreExec.epoch == turnEpoch) {
             return
         }
@@ -5173,17 +5286,29 @@ final class Session: ObservableObject {
                 launchCount: 0,
                 lastLaunchedLength: 0,
                 lastLaunchedAt: .now,
-                lastPartialText: ""
+                lastPartialText: "",
+                lastSuggestedActivateTargetID: ""
             )
         }
-        guard midSpeechL2State.launchCount < 2 else { return }
-        let hasPriorOrStaged = midSpeechL2State.launchCount > 0
-            || speculativeBuffer.peek(utteranceID: utteranceID, endpointKey: endpointKey) != nil
-        if hasPriorOrStaged {
-            guard clean != midSpeechL2State.lastPartialText,
-                  clean.count - midSpeechL2State.lastLaunchedLength >= 4,
-                  midSpeechL2State.lastLaunchedAt.duration(to: .now) >= .milliseconds(350) else {
-                return
+        let maxLaunches = isBerserk ? 12 : 2
+        guard midSpeechL2State.launchCount < maxLaunches else { return }
+        if isBerserk {
+            if midSpeechL2State.launchCount > 0 {
+                let elapsed = midSpeechL2State.lastLaunchedAt.duration(to: .now)
+                guard clean != midSpeechL2State.lastPartialText,
+                      elapsed >= .milliseconds(300) || clean.count >= midSpeechL2State.lastLaunchedLength + 3 else {
+                    return
+                }
+            }
+        } else {
+            let hasPriorOrStaged = midSpeechL2State.launchCount > 0
+                || speculativeBuffer.peek(utteranceID: utteranceID, endpointKey: endpointKey) != nil
+            if hasPriorOrStaged {
+                guard clean != midSpeechL2State.lastPartialText,
+                      clean.count - midSpeechL2State.lastLaunchedLength >= 4,
+                      midSpeechL2State.lastLaunchedAt.duration(to: .now) >= .milliseconds(350) else {
+                    return
+                }
             }
         }
         let peekTTL: TimeInterval = SpeedProfile.current == .ultraFast ? LiveSceneSampler.hotPrefetchTTL : 1.5
@@ -5211,7 +5336,7 @@ final class Session: ObservableObject {
                cached.createdAt.duration(to: .now) < .seconds(2) {
                 return cached.jpeg
             }
-            return nil
+            return isBerserk ? (fresh.picture.cachedJPEG ?? (try? fresh.picture.encodedJPEG())) : nil
         }()
         let appsLines = AppInventory(apps, running: runningIDs).plannerLines
         midSpeechL2State.launchCount += 1
@@ -5238,9 +5363,13 @@ final class Session: ObservableObject {
                     provider: provider,
                     apps: appsLines,
                     history: [],
-                    midSpeechMode: true
+                    midSpeechMode: true,
+                    useBerserkPool: isBerserk
                 )
-                guard !Task.isCancelled, let self,
+                guard !Task.isCancelled,
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked,
+                      let self,
                       (!self.busy || self.speculativeBuffer.isAdopted(planID: planID)),
                       !self.lastRunTouchedEphemeralSurface else { return }
                 let actions: [Action] = res.commands.compactMap {
@@ -5249,22 +5378,21 @@ final class Session: ObservableObject {
                 }
                 guard let firstAction = actions.first else { return }
 
-                // Model-driven mid-speech safe pre-execution: ONLY a single `.activate` action,
-                // gated by all 8 hard safety checks (zero regex/keyword intent classifiers).
+                // Model-driven mid-speech safe pre-execution: at most ONE stability-gated `.activate`
+                // per utterance (`midSpeechPreExecuted == nil && midSpeechActivateTask == nil`);
+                // ALL rolling snowball slots beyond that single `.activate` are 100% `stage()`-only.
                 if actions.count == 1,
                    firstAction.kind == .activate,
                    let rawAppName = firstAction.app?.trimmed,
                    !rawAppName.isEmpty,
                    !self.busy, self.liveJob == nil, self.pending == nil,
-                   self.listening, self.midSpeechActivateTask == nil,
+                   self.listening, self.midSpeechPreExecuted == nil, self.midSpeechActivateTask == nil,
                    !self.practiceMode, !self.prefs.guideMode, !self.oneShotGuideForRun, !self.prefs.strict,
                    !IsSecureEventInputEnabled(),
+                   !AudioInputGuard.shared.isScreenLocked,
                    LiveDispatchGate.current?.isPaused != true,
                    self.liveDispatchGate?.isPaused != true,
                    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) >= 1.5 {
-                    let alreadyPreExecSameTurn = self.midSpeechPreExecuted.map {
-                        $0.utteranceID == utteranceID || (turnEpoch > 0 && $0.epoch == turnEpoch)
-                    } ?? false
                     let frontAppNow = NSWorkspace.shared.frontmostApplication
                     let frontPIDNow = frontAppNow?.processIdentifier ?? 0
                     let frontBundle = frontAppNow?.bundleIdentifier ?? ""
@@ -5278,71 +5406,81 @@ final class Session: ObservableObject {
                         : clean
                     let utteranceStillValid = activeUttNow.utteranceID == utteranceID
                         && !SpeechBargeIn.isStop(latestPartial, partial: true)
+                        && SpeechBargeIn.splitStop(latestPartial, partial: true) == nil
                         && SpeculativeCommitValidator.validateControlUtterance(partial: clean, final: latestPartial).rejection == nil
-                    if !alreadyPreExecSameTurn, focusClear, frontSafe, utteranceStillValid,
+                    if focusClear, frontSafe, utteranceStillValid,
                        let resolvedTarget = try? self.catalog.resolve(rawAppName),
                        self.catalog.all.contains(resolvedTarget),
                        !AppTarget.blocked(resolvedTarget.id),
                        !EpisodicFrameArchive.isProtectedVaultBundle(resolvedTarget.id),
                        !PrivacySurfacePolicy.isProtectedSystemAuthBundle(resolvedTarget.id),
                        resolvedTarget.id.caseInsensitiveCompare(frontBundle) != .orderedSame {
-                        let activateStart = Timeline.Anchor()
-                        let catalogRef = self.catalog
-                        let launchToken = UUID()
-                        self.midSpeechActivateToken = launchToken
-                        self.midSpeechActivateTargetID = resolvedTarget.id
-                        self.midSpeechActivateEpoch = turnEpoch
-                        self.midSpeechActivateUtteranceID = utteranceID
-                        self.midSpeechActivateTask = Task<Void, Never> { @MainActor [weak self] in
-                            defer {
-                                if let self, self.midSpeechActivateToken == launchToken {
-                                    self.midSpeechActivateTask = nil
-                                    self.midSpeechActivateToken = nil
-                                    self.midSpeechActivateTargetID = nil
-                                    self.midSpeechActivateEpoch = 0
-                                    self.midSpeechActivateUtteranceID = 0
+                        let stabilityConfirmed = !isBerserk
+                            || start.ms >= 300
+                            || self.midSpeechL2State.lastSuggestedActivateTargetID.caseInsensitiveCompare(resolvedTarget.id) == .orderedSame
+                        if !stabilityConfirmed {
+                            if self.midSpeechL2State.utteranceID == utteranceID {
+                                self.midSpeechL2State.lastSuggestedActivateTargetID = resolvedTarget.id
+                            }
+                        } else {
+                            let activateStart = Timeline.Anchor()
+                            let catalogRef = self.catalog
+                            let launchToken = UUID()
+                            self.midSpeechActivateToken = launchToken
+                            self.midSpeechActivateTargetID = resolvedTarget.id
+                            self.midSpeechActivateEpoch = turnEpoch
+                            self.midSpeechActivateUtteranceID = utteranceID
+                            self.midSpeechActivateTask = Task<Void, Never> { @MainActor [weak self] in
+                                defer {
+                                    if let self, self.midSpeechActivateToken == launchToken {
+                                        self.midSpeechActivateTask = nil
+                                        self.midSpeechActivateToken = nil
+                                        self.midSpeechActivateTargetID = nil
+                                        self.midSpeechActivateEpoch = 0
+                                        self.midSpeechActivateUtteranceID = 0
+                                    }
+                                }
+                                do {
+                                    let activatedPID = try await catalogRef.activate(resolvedTarget)
+                                    guard !Task.isCancelled, let self,
+                                          self.midSpeechActivateToken == launchToken,
+                                          self.listening, !self.practiceMode else { return }
+                                    if activatedPID > 0 {
+                                        LiveSurfaceMonitor.shared.startObserving(pid: activatedPID)
+                                    }
+                                    self.desktop.invalidateShareableCache()
+                                    let summary = "已在说话期间提前切换到「\(resolvedTarget.name)」，无需再次 activate，直接继续执行后续需求。"
+                                    self.midSpeechPreExecuted = MidSpeechPreExecution(
+                                        epoch: turnEpoch,
+                                        utteranceID: utteranceID,
+                                        appID: resolvedTarget.id,
+                                        appName: resolvedTarget.name,
+                                        pid: activatedPID,
+                                        summary: summary,
+                                        at: .now
+                                    )
+                                    self.measure(
+                                        "live.mid_speech.activate",
+                                        activateStart,
+                                        "话说到一半已提前切换至「\(resolvedTarget.name)」",
+                                        route: "spec.l2.mid_speech",
+                                        details: [
+                                            "app": resolvedTarget.id,
+                                            "app_name": resolvedTarget.name,
+                                            "epoch": String(turnEpoch),
+                                            "utterance_id": String(utteranceID),
+                                            "pid": String(activatedPID)
+                                        ]
+                                    )
+                                    // Warm a hot 1568px frame of the newly activated app before speech finishes.
+                                    self.liveSampler.suppressSpeechCapture = false
+                                    self.liveSampler.request(.window)
+                                } catch {
+                                    // Best-effort mid-speech pre-execution: silently discard on failure or cancel.
                                 }
                             }
-                            do {
-                                let activatedPID = try await catalogRef.activate(resolvedTarget)
-                                guard !Task.isCancelled, let self,
-                                      self.midSpeechActivateToken == launchToken,
-                                      self.listening, !self.practiceMode else { return }
-                                if activatedPID > 0 {
-                                    LiveSurfaceMonitor.shared.startObserving(pid: activatedPID)
-                                }
-                                self.desktop.invalidateShareableCache()
-                                let summary = "已在说话期间提前切换到「\(resolvedTarget.name)」，无需再次 activate，直接继续执行后续需求。"
-                                self.midSpeechPreExecuted = MidSpeechPreExecution(
-                                    epoch: turnEpoch,
-                                    utteranceID: utteranceID,
-                                    appID: resolvedTarget.id,
-                                    appName: resolvedTarget.name,
-                                    pid: activatedPID,
-                                    summary: summary,
-                                    at: .now
-                                )
-                                self.measure(
-                                    "live.mid_speech.activate",
-                                    activateStart,
-                                    "话说到一半已提前切换至「\(resolvedTarget.name)」",
-                                    route: "spec.l2.mid_speech",
-                                    details: [
-                                        "app": resolvedTarget.id,
-                                        "app_name": resolvedTarget.name,
-                                        "epoch": String(turnEpoch),
-                                        "utterance_id": String(utteranceID),
-                                        "pid": String(activatedPID)
-                                    ]
-                                )
-                                // Warm a hot 1568px frame of the newly activated app before speech finishes.
-                                self.liveSampler.suppressSpeechCapture = false
-                                self.liveSampler.request(.window)
-                            } catch {
-                                // Best-effort mid-speech pre-execution: silently discard on failure or cancel.
-                            }
+                            return
                         }
-                        return
                     }
                 }
 
@@ -5375,7 +5513,7 @@ final class Session: ObservableObject {
                     didStage = true
                     self.timeline.record("spec.l2_staged", since: start, run: self.voiceSession.uuidString, step: 0,
                                          app: fresh.bundle, effect: "L2 静默预规划已暂存", mode: "voice",
-                                         details: ["kind": firstAction.kind.rawValue, "count": String(actions.count)])
+                                         details: ["kind": firstAction.kind.rawValue, "count": String(actions.count), "rev": String(revision)])
                 }
             } catch {
                 // Silent discard on speculative failure or cancellation (`defer` calls `failInFlight`).
@@ -5386,7 +5524,8 @@ final class Session: ObservableObject {
             endpointKey: endpointKey,
             turnEpoch: turnEpoch,
             partialText: clean,
-            planID: planID
+            planID: planID,
+            revision: revision
         ) {
             specTask.cancel()
         }
@@ -6205,10 +6344,14 @@ final class Session: ObservableObject {
                       let id=app.bundleIdentifier else {return}
                 if EpisodicFrameArchive.isProtectedVaultBundle(id) {
                     MainActor.assumeIsolated {
+                        self?.speculativeBuffer.discardAll()
+                        self?.cancelPostActionSpeculativeTurn()
                         self?.resetMidSpeechPreExecution()
                     }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        self.speculativeBuffer.discardAll()
+                        self.cancelPostActionSpeculativeTurn()
                         self.resetMidSpeechPreExecution()
                         self.webrtc.visualWatchCoordinator.revoke(reason: .ephemeralSurface)
                         self.invalidateResponsesWebSocket(reason: .ephemeralSurface)
@@ -6222,8 +6365,12 @@ final class Session: ObservableObject {
                     }
                     return
                 }
-                if PrivacySurfacePolicy.isProtectedSystemAuthBundle(id) {
+                if PrivacySurfacePolicy.isProtectedSystemAuthBundle(id)
+                    || IsSecureEventInputEnabled()
+                    || AudioInputGuard.shared.isScreenLocked {
                     MainActor.assumeIsolated {
+                        self?.speculativeBuffer.discardAll()
+                        self?.cancelPostActionSpeculativeTurn()
                         self?.resetMidSpeechPreExecution()
                     }
                 }
@@ -6305,6 +6452,7 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
         epochClaimLedger.reset()
         queuedLiveRequestsByEpoch.removeAll()
         activeAdoptedSpeculativePlan?.cancel()
@@ -6371,6 +6519,7 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
         epochClaimLedger.reset()
         queuedLiveRequestsByEpoch.removeAll()
         activeAdoptedSpeculativePlan?.cancel()
@@ -6424,12 +6573,17 @@ final class Session: ObservableObject {
     private func handleEscapeStop() {
         guard (busy || pending != nil || webrtc.isConnected || surfaceTask != nil), !practiceMode, !launcherOpen else {return}
         if surfaceTask != nil && !busy && pending == nil && !webrtc.isConnected {
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
             cancelSurfaceRequest()
             showBanner("已停止")
             return
         }
         escapeInterruptions += 1
         epochClaimLedger.abortAllStreamingPlans()
+        speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
         resetMidSpeechPreExecution()
         webrtc.visualWatchCoordinator.revoke(reason: .escapeKey)
         timeline.record("escape.interrupt",since:.init(),run:recordingRun ?? attempt.uuidString,
@@ -6537,6 +6691,15 @@ final class Session: ObservableObject {
         if !arkKey.trimmed.isEmpty { try Vault.putSpeechKey(arkKey, for: ArkSpeech.planURL) }
         try files.save(p)
         prefs=p
+        speculativeBuffer.setMaxInFlightSlots(p.isBerserkMode ? 4 : 1)
+        if !p.isBerserkMode {
+            l0PrewarmTask?.cancel()
+            l0PrewarmTask = nil
+            l0WarmCache = nil
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            cancelAllIsolatedLanesNow()
+        }
         refreshModelConnections()
     }
     private func refreshModelConnections() {
@@ -7489,6 +7652,9 @@ final class Session: ObservableObject {
                 voice.commitLivePartial()
             }
             partialReleaseNegationPoisoned = false
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
             respond(false, card: card.id)
             showBanner("已通过语音取消本次确认。")
             voiceEvent("review.voice_cancel", "高危确认卡收到流式语音取消")
@@ -7508,6 +7674,11 @@ final class Session: ObservableObject {
             }
             partialReleaseNegationPoisoned = false
             interruptSpeech(replacing: false, partial: true)
+            return
+        } else if SpeechBargeIn.isStop(text, partial: true) || SpeechBargeIn.splitStop(text, partial: true) != nil {
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
             return
         }
         // 2. 0ms semantic mouse release (with utterance-scoped negation poison + trailing-stop check).
@@ -7559,6 +7730,13 @@ final class Session: ObservableObject {
         // 3. Non-Live ASR uncommitted-tail streaming arbitration (`cursor.livePartial`).
         guard !prefs.usesWebRTCVoiceSession, !practiceMode else { return }
         if !busy {
+            if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+                speculativeBuffer.discardAll()
+                cancelPostActionSpeculativeTurn()
+                resetMidSpeechPreExecution()
+                return
+            }
+            speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
             // Unified L1 early app pre-launch & L2 silent speculative planning when idle on non-WebRTC ASR.
             let cleanPartial = evalText.trimmed
             if !cleanPartial.isEmpty,
@@ -7618,7 +7796,7 @@ final class Session: ObservableObject {
                     }
                 }
                 latestMidSpeechPartial = (epoch: epoch, utteranceID: activeUtt.utteranceID, text: cleanPartial)
-                if SpeedProfile.current != .ultraFast || (speculativeBuffer.inFlightCount == 0 && cleanPartial.count >= 6) {
+                if SpeedProfile.current != .ultraFast || (cleanPartial.count >= 6 && (prefs.isBerserkMode || speculativeBuffer.inFlightCount == 0)) {
                     triggerL2SpeculativeIfEligible(
                         partial: cleanPartial,
                         utteranceID: activeUtt.utteranceID,
@@ -7672,6 +7850,7 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
         epochClaimLedger.abortAllStreamingPlans()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
@@ -8158,6 +8337,9 @@ final class Session: ObservableObject {
                 || LiveLocalPreRouter.isReviewCardCancelPhrase(input, final: true) {
                 lastVoiceInteractionAt = Date()
                 lastSpeechOnset = nil
+                speculativeBuffer.discardAll()
+                cancelPostActionSpeculativeTurn()
+                resetMidSpeechPreExecution()
                 respond(false, card: card.id)
                 showBanner("已通过语音取消本次确认。")
                 voiceEvent("review.voice_cancel", "高危确认卡收到语音取消：\(input.redacted.compact)")
@@ -8197,6 +8379,9 @@ final class Session: ObservableObject {
             lastVoiceInteractionAt = Date()
             cancelSurfaceRequest()
             onCancelCircle?()
+            speculativeBuffer.discardAll()
+            cancelPostActionSpeculativeTurn()
+            resetMidSpeechPreExecution()
             if voiceWork || speechCommands.pending != nil || heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive {
                 interruptSpeech(replacing:false)
             }
@@ -8215,6 +8400,9 @@ final class Session: ObservableObject {
                 }
                 input = rel.remainder
                 if let trailingStop = SpeechBargeIn.splitStop(input) {
+                    speculativeBuffer.discardAll()
+                    cancelPostActionSpeculativeTurn()
+                    resetMidSpeechPreExecution()
                     if voiceWork || speechCommands.pending != nil || heldInput.hasHeldMouseButton || webrtc.hasHeldMouseButton || visualFollowController.isActive {
                         interruptSpeech(replacing: false)
                     }
@@ -8223,6 +8411,9 @@ final class Session: ObservableObject {
                 }
             } else if !hasHeldNow, !rel.remainder.isEmpty, let trailingStop = SpeechBargeIn.splitStop(rel.remainder) {
                 lastVoiceInteractionAt = Date()
+                speculativeBuffer.discardAll()
+                cancelPostActionSpeculativeTurn()
+                resetMidSpeechPreExecution()
                 if voiceWork || speechCommands.pending != nil {
                     interruptSpeech(replacing: false)
                 }
@@ -8727,6 +8918,7 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
         resetMidSpeechPreExecution()
@@ -9393,6 +9585,8 @@ final class Session: ObservableObject {
         epochClaimLedger.abortAllStreamingPlans()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
         resetMidSpeechPreExecution()
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
@@ -10992,6 +11186,11 @@ extension Session {
         isDualBrainStage:Bool=false
     ) async throws -> String? {
         var pid:pid_t=0
+        defer {
+            cancelPostActionSpeculativeTurn()
+            speculativeBuffer.discardAll()
+            resetMidSpeechPreExecution()
+        }
         let initialFrontBundleAtEntry = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         var frame:Observation
         var policy=ProgressGuard()
@@ -11707,6 +11906,8 @@ extension Session {
             : nil
         var pendingStepActions=[Action]()
         var previousStepJPEG: Data?
+        var lastPostFeedbackEvidence: ActionFeedback.Evidence = .unchanged
+        var lastStepChanged: Bool = false
         var hasCommittedTurnDeltaInRun = false
         var pendingKVCommit: (session: SharedVisionKVSession, userText: String, assistantReply: String, expectedGen: UInt64, syncedMemoryEpoch: UInt64?, syncedScratchpadEpoch: UInt64?, deliveredTurnDelta: Bool)?
         func commitPendingKV(stepTag: String) {
@@ -12391,6 +12592,7 @@ extension Session {
                 let genChanged = (curGen != lastObservedGateGeneration) || waitOutcome.generationChanged
                 if genChanged {
                     try guardCurrent(id)
+                    cancelPostActionSpeculativeTurn()
                     lastObservedGateGeneration = curGen
                     textInputLicense = nil
                     clearPointerMarker()
@@ -13922,9 +14124,11 @@ extension Session {
             var plannedFreshlyByVLM = false
             do {
                 if let liveTap {
+                    cancelPostActionSpeculativeTurn()
                     a = liveTap
                     stepThoughtBox.target = proposal?.request.decision.text
                 } else if let nextBatched = activeBatch?.next(in: frame, currentGateGeneration: LiveDispatchGate.current?.generation, license: textInputLicense) {
+                    cancelPostActionSpeculativeTurn()
                     a = nextBatched
                     dispatchedFromBatch = true
                 } else {
@@ -13934,11 +14138,14 @@ extension Session {
                         }
                     }
                     if !pendingStepActions.isEmpty {
+                        cancelPostActionSpeculativeTurn()
                         a = pendingStepActions.removeFirst()
                         dispatchedFromBatch = true
                     } else if let localDictation {
+                        cancelPostActionSpeculativeTurn()
                         a = localDictation
                     } else if let row {
+                        cancelPostActionSpeculativeTurn()
                         if playRow != nil,PlaybackIntent.isPause(row.label) {
                             lastRunAlreadySatisfied = true
                             return "第一项已显示暂停按钮，保持播放。"
@@ -14013,13 +14220,14 @@ extension Session {
                                 activeAdoptedSpeculativePlan = nil
                                 return preAdopted
                             }
-                            if let liveEpoch = liveJob?.epoch, liveEpoch > 0,
-                               let byEpoch = speculativeBuffer.adoptInFlight(forEpoch: liveEpoch, endpointKey: prov.preferences.activeEndpoint) {
-                                return byEpoch
-                            }
-                            if curUtt.utteranceID != 0,
-                               let byUtt = speculativeBuffer.adoptInFlight(utteranceID: curUtt.utteranceID, endpointKey: prov.preferences.activeEndpoint) {
-                                return byUtt
+                            let liveEpoch = liveJob?.epoch ?? 0
+                            if liveEpoch > 0 || curUtt.utteranceID != 0 {
+                                return speculativeBuffer.adoptBestMatch(
+                                    forEpoch: liveEpoch,
+                                    utteranceID: curUtt.utteranceID,
+                                    finalUtterance: authorizationSource,
+                                    endpointKey: prov.preferences.activeEndpoint
+                                )
                             }
                             return nil
                         }()
@@ -14103,6 +14311,212 @@ extension Session {
                             case .reject(let reason):
                                 measure("spec.l2_miss", modelStart, "L2 静默预规划未通过校验，静默丢弃", frame: frame,
                                         details: ["reason": String(describing: reason)])
+                            }
+                        }
+                    }
+                    // Pillar-4 Post-Action 80ms Early-Fire Speculative Reconciliation (<0.5ms 6-point gate, zero KV mutation on miss).
+                    if let specTask = postActionSpecTask, let specAnchor = postActionSpecAnchor {
+                        postActionSpecTask = nil
+                        postActionSpecAnchor = nil
+                        let runTag = recordingRun ?? id.uuidString
+                        let fastEligible = speculativeActionHit == nil
+                            && !practiceMode
+                            && !guide
+                            && !strictForRun
+                            && !isConversationalQA
+                            && activeSiteReview == nil
+                            && confirmBeforeFollowUp == nil
+                            && specAnchor.runID == id
+                            && specAnchor.step == step - 1
+                            && attempt == id
+                            && LiveDispatchGate.current?.generation == specAnchor.gateGen
+                            && voiceReleaseEpoch == specAnchor.voiceReleaseEpoch
+                            && RealtimeInterruptBus.shared.isClear()
+                            && lastStepChanged
+                            && !adviceConsumedThisStep
+                            && !needsSelfCorrection
+                            && !shouldAnnotateNextFrame
+                            && previousStepJPEG == nil
+                            && sharedKV.currentGeneration == specAnchor.kvGen
+                            && !isEphemeralPlanSurface
+                            && !lastRunTouchedEphemeralSurface
+                            && !IsSecureEventInputEnabled()
+                            && !AudioInputGuard.shared.isScreenLocked
+                            && !frame.ax.secure
+                            && !frame.limitedSharing
+                            && activeProvider.map {
+                                let curProfile: PromptProfile = (!guide && $0.preferences.isBerserkMode) ? .berserkSlim : .standard
+                                return curProfile == specAnchor.promptProfile
+                            } == true
+                        if !fastEligible {
+                            specTask.cancel()
+                            timeline.record(
+                                "berserk.post_action_spec.miss",
+                                since: modelStart,
+                                run: runTag,
+                                step: step,
+                                app: frame.bundle,
+                                effect: "动作后预飞前置门禁未通过，无损回落",
+                                frame: frame,
+                                details: ["reason": "fast_reject"]
+                            )
+                        } else {
+                            let outcome: PostActionSpecOutcome? = await withTaskCancellationHandler {
+                                await specTask.value
+                            } onCancel: {
+                                specTask.cancel()
+                            }
+                            try guardCurrent(id)
+                            var missReason = "early_aborted_or_no_change"
+                            if let outcome {
+                                let specActions: [Action] = outcome.commands.compactMap {
+                                    if case .action(let act) = $0 { return act }
+                                    return nil
+                                }
+                                let hasNonActionCmd = outcome.commands.contains {
+                                    if case .action = $0 { return false }
+                                    return true
+                                }
+                                if specActions.isEmpty || hasNonActionCmd {
+                                    missReason = "non_action_or_empty"
+                                } else {
+                                    let firstSpecAction = specActions[0]
+                                    let targetResolution: (ok: Bool, point: CGPoint?) = {
+                                        do {
+                                            return (true, try firstSpecAction.target(in: frame))
+                                        } catch {
+                                            return (false, nil)
+                                        }
+                                    }()
+                                    if !targetResolution.ok {
+                                        missReason = "stale_element_id"
+                                    } else {
+                                        let verify = PostActionSettleGate.verify(
+                                            early: outcome.earlyCapture.observation,
+                                            settled: frame,
+                                            settledEvidence: lastPostFeedbackEvidence,
+                                            targetPoint: targetResolution.point,
+                                            expectedWindowTopologySeq: outcome.earlyWindowSeq,
+                                            currentWindowTopologySeq: LiveSurfaceMonitor.shared.currentWindowTopologySeq,
+                                            earlyHasFreshAX: outcome.earlyCapture.hasFreshAX,
+                                            checkLiveSecureInput: true
+                                        )
+                                        let postAwaitOK = verify.accepted
+                                            && attempt == id
+                                            && LiveDispatchGate.current?.generation == specAnchor.gateGen
+                                            && voiceReleaseEpoch == specAnchor.voiceReleaseEpoch
+                                            && RealtimeInterruptBus.shared.isClear()
+                                            && sharedKV.currentGeneration == outcome.kvGen
+                                            && !IsSecureEventInputEnabled()
+                                            && !AudioInputGuard.shared.isScreenLocked
+                                            && !frame.ax.secure
+                                            && !frame.limitedSharing
+                                            && !isEphemeralSurface(frame)
+                                        if postAwaitOK {
+                                            var adoptedAction = firstSpecAction
+                                            var commitFullKV = true
+                                            if specActions.count > 1 {
+                                                let allowDecisionPreviewBatch = Self.isReadOnlyAnnotationDecisionBatch(specActions)
+                                                if !allowDecisionPreviewBatch, let decision = CompletionTracker.requiredDecision(in: specActions) {
+                                                    adoptedAction = decision
+                                                    commitFullKV = false
+                                                } else if Self.isReadOnlyAnnotationBatch(specActions) || allowDecisionPreviewBatch {
+                                                    activeBatch = nil
+                                                    pendingStepActions = Array(specActions.dropFirst())
+                                                } else {
+                                                    let isOpaqueR2Plan = TextInputGate.classify(
+                                                        frame,
+                                                        focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                                                        electronHydrating: isElectronHydrating(frame)
+                                                    ) == .r2VerifiedOpaqueZeroAX
+                                                    if isOpaqueR2Plan {
+                                                        discardActiveBatch(reason: "自绘窗口禁用微批", appendTo: &history)
+                                                        recordBatchDroppedActions(Array(specActions.dropFirst()), reason: "自绘窗口禁用微批", appendTo: &history)
+                                                        pendingStepActions.removeAll()
+                                                        commitFullKV = false
+                                                    } else {
+                                                        let builtBatch = ActionBatch(
+                                                            actions: specActions,
+                                                            in: frame,
+                                                            gateGeneration: LiveDispatchGate.current?.generation,
+                                                            surfaceProfile: ActionBatch.SurfaceProfile.detect(for: frame)
+                                                        )
+                                                        activeBatch = builtBatch
+                                                        if builtBatch == nil {
+                                                            recordBatchDroppedActions(Array(specActions.dropFirst()), reason: "微批安全规则拒收尾步", appendTo: &history)
+                                                            commitFullKV = false
+                                                        }
+                                                        pendingStepActions.removeAll()
+                                                    }
+                                                }
+                                            }
+                                            let isAmbientNoop = adoptedAction.kind == .done && adoptedAction.completion == .ambientIgnored
+                                            stepThoughtBox.metadata = outcome.metadata
+                                            stepThoughtBox.text = outcome.metadata.thought ?? ""
+                                            stepThoughtBox.target = outcome.metadata.target ?? adoptedAction.label
+                                            if let usage = outcome.metadata.tokenUsage {
+                                                runTokenUsage = runTokenUsage + usage
+                                            }
+                                            var commitScratchpadEpoch = outcome.syncedScratchpadEpoch
+                                            if !isAmbientNoop, let memo = outcome.metadata.memo, !memo.trimmed.isEmpty {
+                                                _ = workingMemory.recordScratchpadMemo(
+                                                    memo,
+                                                    sourceTaskIDs: outcome.metadata.sourceTaskIDs,
+                                                    isEphemeral: false
+                                                )
+                                                syncKVSnapshotsFromWorkingMemory()
+                                                commitScratchpadEpoch = workingMemory.workingScratchpad.scratchpadEpoch
+                                            }
+                                            if commitFullKV, !isAmbientNoop, !outcome.rawAssistantReply.trimmed.isEmpty {
+                                                pendingKVCommit = (
+                                                    sharedKV,
+                                                    outcome.userPrompt,
+                                                    Self.scrubKVReply(outcome.rawAssistantReply),
+                                                    outcome.kvGen,
+                                                    outcome.syncedMemoryEpoch > 0 ? outcome.syncedMemoryEpoch : nil,
+                                                    commitScratchpadEpoch > 0 ? commitScratchpadEpoch : nil,
+                                                    false
+                                                )
+                                            }
+                                            speculativeActionHit = adoptedAction
+                                            timeline.record(
+                                                "berserk.post_action_spec.hit",
+                                                since: outcome.firedAt,
+                                                run: runTag,
+                                                step: step,
+                                                app: frame.bundle,
+                                                effect: "动作后 80ms 预飞命中并跳过等待",
+                                                frame: frame,
+                                                details: [
+                                                    "kind": adoptedAction.kind.rawValue,
+                                                    "count": String(specActions.count),
+                                                    "whole_delta": String(format: "%.4f", verify.wholeDelta),
+                                                    "ax_jaccard": String(format: "%.3f", verify.axJaccard)
+                                                ]
+                                            )
+                                        } else {
+                                            if !verify.accepted {
+                                                missReason = verify.reason
+                                            } else if sharedKV.currentGeneration != outcome.kvGen {
+                                                missReason = "kv_gen_changed"
+                                            } else {
+                                                missReason = "post_await_gate_changed"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if speculativeActionHit == nil {
+                                timeline.record(
+                                    "berserk.post_action_spec.miss",
+                                    since: modelStart,
+                                    run: runTag,
+                                    step: step,
+                                    app: frame.bundle,
+                                    effect: "动作后 80ms 预飞未通过门禁，无损回落",
+                                    frame: frame,
+                                    details: ["reason": missReason]
+                                )
                             }
                         }
                     }
@@ -17840,6 +18254,167 @@ extension Session {
             }
             phase = .observing
             let beforeEphemeral = isEphemeralSurface(previous)
+            // Pillar-4 Phase A: Concurrent 80ms early-fire post-action speculative next-turn (pure read-only, zero KV mutation).
+            cancelPostActionSpeculativeTurn()
+            if prefs.isBerserkMode,
+               !practiceMode,
+               !guide,
+               !strictForRun,
+               !isConversationalQA,
+               activeSiteReview == nil,
+               confirmBeforeFollowUp == nil,
+               a.effect,
+               !sending,
+               !isItemDelete,
+               a.kind != .pasteTable,
+               ActionBatch.SurfaceProfile.detect(for: previous) != .spreadsheetGrid,
+               pendingStepActions.isEmpty,
+               activeBatch == nil,
+               preClickROI == nil,
+               !beforeEphemeral,
+               !lastRunTouchedEphemeralSurface,
+               !previous.ax.secure,
+               !previous.limitedSharing,
+               let prov = activeProvider,
+               let httpClient = client as? ModelClient,
+               !prov.isChatGPTSubscription,
+               !prov.isLocal,
+               !prov.preferences.apiProtocol.isRealtimeProtocol,
+               !IsSecureEventInputEnabled(),
+               !AudioInputGuard.shared.isScreenLocked {
+                let specBudget = currentExecutionBudgetPolicy(for: prov.preferences)
+                let specSig = makeCurrentKVSignature(
+                    for: prov.preferences,
+                    guideMode: guide,
+                    withElements: true,
+                    siteEvidence: false
+                )
+                if specBudget.allowL2Speculative,
+                   let kvSnap = sharedKV.readOnlySnapshot(matching: specSig) {
+                    let actionCompletedNs = DispatchTime.now().uptimeNanoseconds
+                    let preSeq = LiveSurfaceMonitor.shared.currentWindowTopologySeq
+                    let gateGen = LiveDispatchGate.current?.generation
+                    let voiceRelEpoch = voiceReleaseEpoch
+                    let kvGen = kvSnap.kvGeneration
+                    let syncedMemEpoch = kvSnap.syncedMemoryEpoch
+                    let syncedSpEpoch = kvSnap.syncedScratchpadEpoch
+                    let previousSnapshot = previous
+                    let stepHistory = history
+                    let stepGoal = effectiveGoalForPlan
+                    let stepApps = offeredApps.plannerLines
+                    let stepIndex = step
+                    let runUUID = id
+                    let runTag = recordingRun ?? id.uuidString
+                    let stepProv = prov
+                    let desktopCapture = desktop
+                    postActionSpecAnchor = PostActionSpecAnchor(
+                        runID: runUUID,
+                        step: stepIndex,
+                        gateGen: gateGen,
+                        voiceReleaseEpoch: voiceRelEpoch,
+                        kvGen: kvGen,
+                        promptProfile: specSig.promptProfile,
+                        earlyWindowSeq: preSeq
+                    )
+                    postActionSpecTask = Task<PostActionSpecOutcome?, Never> { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(80))
+                        guard !Task.isCancelled,
+                              !IsSecureEventInputEnabled(),
+                              !AudioInputGuard.shared.isScreenLocked,
+                              let self,
+                              !self.lastRunTouchedEphemeralSurface,
+                              self.attempt == runUUID,
+                              LiveDispatchGate.current?.generation == gateGen,
+                              self.voiceReleaseEpoch == voiceRelEpoch,
+                              RealtimeInterruptBus.shared.isClear(),
+                              self.sharedKV.currentGeneration == kvGen else {
+                            return nil
+                        }
+                        guard let earlyCap = desktopCapture.captureEarlyPostActionFrame(
+                            matching: previousSnapshot,
+                            notBeforeNs: actionCompletedNs + 70_000_000
+                        ) else {
+                            return nil
+                        }
+                        let earlySeq = LiveSurfaceMonitor.shared.currentWindowTopologySeq
+                        guard PostActionSettleGate.hasEarlyPixelChange(
+                            previous: previousSnapshot,
+                            early: earlyCap.observation,
+                            expectedWindowTopologySeq: preSeq,
+                            currentWindowTopologySeq: earlySeq
+                        ) else {
+                            return nil
+                        }
+                        guard !Task.isCancelled,
+                              !IsSecureEventInputEnabled(),
+                              !AudioInputGuard.shared.isScreenLocked,
+                              !self.lastRunTouchedEphemeralSurface,
+                              !earlyCap.observation.ax.secure,
+                              !earlyCap.observation.limitedSharing,
+                              !self.isEphemeralSurface(earlyCap.observation),
+                              self.attempt == runUUID,
+                              LiveDispatchGate.current?.generation == gateGen,
+                              self.voiceReleaseEpoch == voiceRelEpoch,
+                              RealtimeInterruptBus.shared.isClear(),
+                              self.sharedKV.currentGeneration == kvGen else {
+                            return nil
+                        }
+                        let fireAnchor = Timeline.Anchor()
+                        self.timeline.record(
+                            "berserk.post_action_spec.fired",
+                            since: fireAnchor,
+                            run: runTag,
+                            step: stepIndex + 1,
+                            app: earlyCap.observation.bundle,
+                            effect: "动作后 80ms 像素首变预飞下一轮",
+                            frame: earlyCap.observation,
+                            details: [
+                                "model": stepProv.preferences.model,
+                                "kv_gen": String(kvGen),
+                                "capture_route": earlyCap.observation.captureRoute
+                            ]
+                        )
+                        do {
+                            let res = try await httpClient.planSpeculative(
+                                snapshot: kvSnap,
+                                goal: stepGoal,
+                                frame: earlyCap.observation,
+                                frameJPEG: nil,
+                                provider: stepProv,
+                                apps: stepApps,
+                                history: stepHistory,
+                                midSpeechMode: false,
+                                useBerserkPool: true
+                            )
+                            guard !Task.isCancelled,
+                                  !IsSecureEventInputEnabled(),
+                                  !AudioInputGuard.shared.isScreenLocked,
+                                  !self.lastRunTouchedEphemeralSurface,
+                                  self.attempt == runUUID,
+                                  LiveDispatchGate.current?.generation == gateGen,
+                                  self.voiceReleaseEpoch == voiceRelEpoch,
+                                  RealtimeInterruptBus.shared.isClear(),
+                                  self.sharedKV.currentGeneration == kvGen else {
+                                return nil
+                            }
+                            return PostActionSpecOutcome(
+                                earlyCapture: earlyCap,
+                                earlyWindowSeq: earlySeq,
+                                commands: res.commands,
+                                rawAssistantReply: res.rawAssistantReply,
+                                userPrompt: res.userPrompt,
+                                metadata: res.metadata,
+                                kvGen: kvGen,
+                                syncedMemoryEpoch: syncedMemEpoch,
+                                syncedScratchpadEpoch: syncedSpEpoch,
+                                firedAt: fireAnchor
+                            )
+                        } catch {
+                            return nil
+                        }
+                    }
+                }
+            }
             let beforeOCR = practiceMode ? nil : visibleTextCache.snapshot(for: previous, isEphemeral: beforeEphemeral)
             let beforeContentTextDigest = beforeOCR?.contentTextDigest
             var postFeedback = try await ActionFeedback.collect(
@@ -18191,6 +18766,7 @@ extension Session {
                    goal: activeGoal,
                    targetLabel: effectiveLabel.isEmpty ? reviewLabel : effectiveLabel
                ) {
+                cancelPostActionSpeculativeTurn()
                 history.append(toggleWarning)
                 measure("guard.toggle_repeat_warning", verifyStart, "同坐标第 2 次点击开关状态核对提醒", frame: frame, target: point)
             }
@@ -18287,6 +18863,7 @@ extension Session {
             // 2) Reset cycle ring while preserving prepOscillationCount / deadEnds until `.substantive`
             // 3) Consume ready 0ms `activeAdvisory` (`matchesStrategic`) FIRST before serial reflector fallback
             if prepOscLoopTriggered && !practiceMode {
+                cancelPostActionSpeculativeTurn()
                 let oscPeriod = max(cycleLen, 2)
                 let oscPoints: [CGPoint]
                 if cycleLen >= 2 {
@@ -18396,6 +18973,7 @@ extension Session {
             }
             syncCarryoverInPlace()
             if let stagnationErr = hitStagnationError {
+                cancelPostActionSpeculativeTurn()
                 if !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && midTaskSoftRescues < 2,
                    let reflection = try await runPostBurstReflectorSafe(reason: "stagnation_rescue", view: frame, expectedTurnGen: turnGeneration) {
                     try guardCurrent(id)
@@ -18457,6 +19035,7 @@ extension Session {
                     expectedTurnGen: turnGeneration
                 ) {
                     try guardCurrent(id)
+                    cancelPostActionSpeculativeTurn()
                     reflectedThisStep = true
                     let vetoed: Bool
                     switch try await applyMidTaskReflection(reflection, planNote: "【阶段质检校准】\(reflection.nextActionPlan)", turnGen: turnGeneration) {
@@ -18480,6 +19059,11 @@ extension Session {
                       dynamicBudget.tryExpand(currentStep: step, verifiedProgressInBurst: verifiedProgressInBurst, cycleDetected: false, reflectorApproved: true) {
                 verifiedProgressInBurst = false
                 measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
+            }
+            lastPostFeedbackEvidence = effectiveFeedback.evidence
+            lastStepChanged = changed
+            if !changed {
+                cancelPostActionSpeculativeTurn()
             }
             recordStageEffect(a, evidence: effectiveFeedback.evidence, inBundle: frame.bundle, previousBundle: previous.bundle)
             lastRunEffects = completion.effects
@@ -18594,6 +19178,7 @@ extension Session {
                     clearRecentScrollMemory()
                     try? await Task.sleep(for: .milliseconds(220))
                     frame = try await observe(pid, id: id)
+                    cancelPostActionSpeculativeTurn()
                     history.append("检测到当前页面为新打开标签页（无后退历史），已自动关闭该新标签页并幂等回归原标签页。")
                     measure("nav.back.closetab", verifyStart, "新标签页无法后退，已自动关闭该标签回归原页面", frame: frame, route: "idempotent.closeTab")
                 }

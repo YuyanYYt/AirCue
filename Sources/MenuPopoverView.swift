@@ -175,8 +175,8 @@ struct MenuPopoverView: View {
                     }
                 }
                 .padding(.horizontal, 15)
-                .padding(.top, 11)
-                .padding(.bottom, 8)
+                .padding(.top, 9)
+                .padding(.bottom, 6)
 
                 HStack(spacing: 4) {
                     ForEach(WorkbenchSection.allCases) { item in
@@ -215,7 +215,7 @@ struct MenuPopoverView: View {
                 .background(Color.pane, in: RoundedRectangle(cornerRadius: 9.5, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 9.5, style: .continuous).stroke(Color.rule, lineWidth: 0.7))
                 .padding(.horizontal, 15)
-                .padding(.bottom, 7)
+                .padding(.bottom, 6)
 
                 if !state.flash.isEmpty {
                     HStack(spacing: 6) {
@@ -368,7 +368,7 @@ private struct ConsoleView: View {
             return p.visionTitle.isEmpty ? (isChatGPT ? "选择视觉模型" : "添加视觉模型") : p.visionTitle
         }()
         let visionHighlighted = isChatGPT ? (state.configured && chatgptReady) : state.configured
-        return Card(8, padding: 10) {
+        return Card(6, padding: 8) {
             HStack(spacing: 6) {
                 Button(action: onOpenOverview) {
                     HStack(spacing: 6) {
@@ -411,32 +411,32 @@ private struct ConsoleView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 6)
+            Spacer(minLength: 2)
 
             if state.prefs.hasModelSettings || state.listening {
-                VoiceOrb(state: state, voice: state.voice)
+                VoiceOrb(state: state, voice: state.voice, compact: true)
             } else {
                 Button(action: onOpenOverview) {
                     Image(systemName: "plus")
                         .font(.system(size: 24, weight: .medium))
-                        .foregroundStyle(Color.white).frame(width: 64, height: 64)
+                        .foregroundStyle(Color.white).frame(width: 54, height: 54)
                         .background(Color.accentBlue.gradient, in: Circle())
-                        .padding(10).background(Color.lightSea, in: Circle())
+                        .padding(9).background(Color.lightSea, in: Circle())
                 }.buttonStyle(.plain).accessibilityLabel("添加模型方案")
             }
 
             Text(headlineText)
-                .font(.system(size: 17.5, weight: .semibold, design: .rounded))
-                .padding(.top, 10)
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .padding(.top, 6)
 
             Text(subheadlineText)
-                .font(.system(size: 12))
+                .font(.system(size: 11.5))
                 .foregroundStyle((state.listening && !state.heard.trimmed.isEmpty) ? Color.menuLink : Color.quiet)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
-                .frame(minHeight: 31)
+                .frame(minHeight: 26)
                 .padding(.horizontal, 18)
-                .padding(.top, 3)
+                .padding(.top, 2)
 
             // Frosted Desktop Command Input Bar
             HStack(spacing: 7) {
@@ -478,16 +478,16 @@ private struct ConsoleView: View {
             }
             .padding(.leading, 7)
             .padding(.trailing, 6)
-            .frame(height: 40)
-            .background(Color.tile, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(height: 36)
+            .background(Color.tile, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .stroke(typing ? Color.menuLink.opacity(0.60) : Color.rule, lineWidth: 0.85)
             )
             .padding(.horizontal, 15)
-            .padding(.top, 8)
+            .padding(.top, 6)
 
-            profileCard.padding(.horizontal, 15).padding(.top, 10)
+            profileCard.padding(.horizontal, 15).padding(.top, 6)
 
             // Quick Action Bar
             HStack(spacing: 7) {
@@ -561,7 +561,7 @@ private struct ConsoleView: View {
                 }
             }
             .padding(.horizontal, 15)
-            .padding(.top, 8)
+            .padding(.top, 6)
 
             // Bubble Tone Preference Pill
             HStack(spacing: 6) {
@@ -592,9 +592,48 @@ private struct ConsoleView: View {
                 .overlay(Capsule().stroke(Color.rule, lineWidth: 0.7))
             }
             .padding(.horizontal, 15)
-            .padding(.top, 6)
+            .padding(.top, 5)
 
-            Spacer(minLength: 4)
+            // Berserk Mode Runtime Toggle
+            Toggle(isOn: Binding(
+                get: { state.prefs.isBerserkMode },
+                set: { newValue in
+                    if state.prefs.isBerserkMode != newValue {
+                        state.prefs.berserkMode = newValue
+                        state.savePreferences()
+                    }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 0.5) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(state.prefs.isBerserkMode ? Color.orange : Color.quiet)
+                        Text("狂暴极速模式")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.ink)
+                    }
+                    Text("0ms 三路并发 · 精简提示词 · 4 槽滚雪球 · 锁定 1568px 精度")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(Color.quiet)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Color.tile, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(state.prefs.isBerserkMode ? Color.orange.opacity(0.32) : Color.rule, lineWidth: 0.7)
+            )
+            .padding(.horizontal, 15)
+            .padding(.top, 5)
+
+            Spacer(minLength: 2)
 
             Divider()
                 .padding(.horizontal, 15)
@@ -638,7 +677,7 @@ private struct ConsoleView: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 15)
-            .padding(.vertical, 8.5)
+            .padding(.vertical, 6)
         }
     }
 

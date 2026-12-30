@@ -70,6 +70,26 @@ struct ExecutionBudgetPolicy: Equatable, Sendable {
     var allowContinuousAdvisory: Bool {
         !siwcBackgroundBlocked && rateLimitLevel < .shedAllBackground
     }
+
+    static func concurrentHedgeLaneCount(
+        isBerserkMode: Bool,
+        authMode: ProviderAuthMode,
+        isLocal: Bool,
+        thinkingOn: Bool,
+        imageCount: Int,
+        endpoint: String,
+        telemetry: EndpointTelemetryGovernor = .shared,
+        now: ContinuousClock.Instant = .now
+    ) -> Int {
+        guard isBerserkMode,
+              authMode != .chatgptSubscription,
+              !isLocal,
+              !thinkingOn,
+              imageCount <= 1 else {
+            return 1
+        }
+        return max(1, min(3, telemetry.berserkHedgeWidth(for: endpoint, now: now)))
+    }
 }
 
 // MARK: - EndpointTelemetryGovernor
@@ -88,6 +108,12 @@ final class EndpointTelemetryGovernor: @unchecked Sendable {
     private struct RateLimitEntry {
         var level: ExecutionBudgetPolicy.ShedLevel
         var expiresAtTicks: UInt64
+    }
+
+    private struct BerserkHedgeState {
+        var width: Int = 3
+        var cooldownUntil: ContinuousClock.Instant? = nil
+        var cleanStreak: Int = 0
     }
 
     private struct TTFTKey: Hashable {
@@ -121,10 +147,71 @@ final class EndpointTelemetryGovernor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var rateLimits: [String: RateLimitEntry] = [:]
+    private var berserkHedgeStates: [String: BerserkHedgeState] = [:]
     private var ttftRings: [TTFTKey: TTFTRing] = [:]
     private var ttftKeyOrder: [TTFTKey] = []
 
     init() {}
+
+    func berserkHedgeWidth(for endpoint: String, now: ContinuousClock.Instant = .now) -> Int {
+        let key = Self.normalizeKey(endpoint)
+        return lock.withLock {
+            guard let state = berserkHedgeStates[key] else {
+                return 3
+            }
+            if let cooldownUntil = state.cooldownUntil, now < cooldownUntil {
+                return 1
+            }
+            return max(1, min(3, state.width))
+        }
+    }
+
+    @discardableResult
+    func recordBerserkRateLimit(endpoint: String, now: ContinuousClock.Instant = .now) -> Int {
+        let key = Self.normalizeKey(endpoint)
+        return lock.withLock {
+            berserkHedgeStates[key] = BerserkHedgeState(
+                width: 1,
+                cooldownUntil: now + .seconds(120),
+                cleanStreak: 0
+            )
+            return 1
+        }
+    }
+
+    @discardableResult
+    func recordBerserkCleanSuccess(endpoint: String, now: ContinuousClock.Instant = .now) -> Int {
+        let key = Self.normalizeKey(endpoint)
+        return lock.withLock {
+            guard var state = berserkHedgeStates[key] else {
+                return 3
+            }
+            if let cooldownUntil = state.cooldownUntil, now < cooldownUntil {
+                return 1
+            }
+            state.cooldownUntil = nil
+            state.cleanStreak += 1
+            let recovered = state.cleanStreak >= 16 ? 3 : (state.cleanStreak >= 8 ? 2 : 1)
+            state.width = max(state.width, recovered)
+            if state.width >= 3 {
+                berserkHedgeStates.removeValue(forKey: key)
+                return 3
+            }
+            berserkHedgeStates[key] = state
+            return state.width
+        }
+    }
+
+    func resetBerserkHedgeState(for endpoint: String? = nil) {
+        lock.withLock {
+            if let endpoint {
+                let key = Self.normalizeKey(endpoint)
+                berserkHedgeStates.removeValue(forKey: key)
+            } else {
+                berserkHedgeStates.removeAll()
+            }
+        }
+    }
 
     static func isSheddableHTTPStatus(_ statusCode: Int) -> Bool {
         statusCode == 429 || statusCode == 503 || statusCode == 529
@@ -254,6 +341,7 @@ final class EndpointTelemetryGovernor: @unchecked Sendable {
             if let endpointKey {
                 let key = Self.normalizeKey(endpointKey)
                 rateLimits.removeValue(forKey: key)
+                berserkHedgeStates.removeValue(forKey: key)
                 let matching = ttftKeyOrder.filter { $0.endpointKey == key }
                 for bucket in matching {
                     ttftRings.removeValue(forKey: bucket)
@@ -261,6 +349,7 @@ final class EndpointTelemetryGovernor: @unchecked Sendable {
                 ttftKeyOrder.removeAll { $0.endpointKey == key }
             } else {
                 rateLimits.removeAll()
+                berserkHedgeStates.removeAll()
                 ttftRings.removeAll()
                 ttftKeyOrder.removeAll()
             }
@@ -291,16 +380,23 @@ actor HedgeRaceCoordinator<Event: Sendable> {
     private var isClosed = false
     private var buffers: [String: [Event]] = [:]
     private var cancelClosures: [String: @Sendable () -> Void] = [:]
+    private var registeredLanes: Set<String> = []
     private var failedLanes: Set<String> = []
     private let maxBufferedEventsPerLane: Int
+    private let coalesceFlush: (@Sendable ([Event]) -> [Event])?
 
-    init(maxBufferedEventsPerLane: Int = 256) {
+    init(
+        maxBufferedEventsPerLane: Int = 256,
+        coalesceFlush: (@Sendable ([Event]) -> [Event])? = nil
+    ) {
         self.maxBufferedEventsPerLane = max(1, maxBufferedEventsPerLane)
+        self.coalesceFlush = coalesceFlush
     }
 
     /// Registers a participating lane and its cancel closure.
     /// If another lane already won, the lane already failed, or the race is closed, cancels immediately.
     func registerLane(_ laneID: String, cancel: @escaping @Sendable () -> Void) {
+        registeredLanes.insert(laneID)
         if isClosed || failedLanes.contains(laneID) || (winnerID != nil && winnerID != laneID) {
             cancel()
             return
@@ -329,6 +425,9 @@ actor HedgeRaceCoordinator<Event: Sendable> {
             winnerID = laneID
             var flush = buffers.removeValue(forKey: laneID) ?? []
             flush.append(event)
+            if let coalesceFlush {
+                flush = coalesceFlush(flush)
+            }
             buffers.removeAll()
 
             let losingCancels = cancelClosures.compactMap { key, fn in
@@ -350,12 +449,26 @@ actor HedgeRaceCoordinator<Event: Sendable> {
         return .buffered
     }
 
+    /// Marks `laneID` dead without cancelling live sibling lanes, allowing `>= 3`-lane races
+    /// (`primary`, `hedge-1`, `hedge-2`) to fall back cleanly or terminate when all lanes fail.
     func laneFailed(_ laneID: String) {
         failedLanes.insert(laneID)
         cancelClosures.removeValue(forKey: laneID)
         if winnerID != laneID {
             buffers.removeValue(forKey: laneID)
         }
+    }
+
+    func isFailed(_ laneID: String) -> Bool {
+        failedLanes.contains(laneID)
+    }
+
+    func activeLaneCount() -> Int {
+        cancelClosures.count
+    }
+
+    func allRegisteredLanesFailed() -> Bool {
+        !registeredLanes.isEmpty && registeredLanes.isSubset(of: failedLanes)
     }
 
     func isWinner(_ laneID: String) -> Bool {

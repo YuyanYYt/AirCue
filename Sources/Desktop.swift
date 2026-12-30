@@ -2720,6 +2720,196 @@ struct DesktopCapture: Sendable {
         return (image: finalCG, luma: luma, bounds: finalBounds)
     }
 
+    struct EarlyPostActionCapture: Sendable {
+        let observation: Observation
+        let hasFreshAX: Bool
+        let capturedNs: UInt64
+    }
+
+    /// Zero-AX, zero-`fetchShareableContent()`, `1568px`-locked early post-action capture
+    /// pulled strictly from `frameRing` for speculative planning while `ActionFeedback` settles.
+    func captureEarlyPostActionFrame(
+        matching previous: Observation,
+        notBeforeNs: UInt64
+    ) -> EarlyPostActionCapture? {
+        guard !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked,
+              !previous.ax.secure,
+              !previous.limitedSharing,
+              !PrivacySurfacePolicy.isEphemeralOnly(frame: previous),
+              previous.pid > 0,
+              previous.pid != getpid(),
+              Self.isCaptureRingSurfaceSafe(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.pid else {
+            return nil
+        }
+
+        let refPoint: CGPoint
+        if previous.windowID != 0,
+           !previous.effectiveWindowBounds.isNull,
+           !previous.effectiveWindowBounds.isEmpty,
+           previous.effectiveWindowBounds.midX.isFinite,
+           previous.effectiveWindowBounds.midY.isFinite {
+            refPoint = previous.effectiveWindowBounds.center
+        } else if !previous.bounds.isNull,
+                  !previous.bounds.isEmpty,
+                  previous.bounds.midX.isFinite,
+                  previous.bounds.midY.isFinite {
+            refPoint = previous.bounds.center
+        } else {
+            return nil
+        }
+        let targetDisplayID = Self.displayID(containing: refPoint) ?? CGMainDisplayID()
+
+        guard let pulled = frameRing.pullLatestWithBounds(
+            displayID: targetDisplayID,
+            notBeforeNs: notBeforeNs,
+            maxAgeNs: 180_000_000
+        ) else {
+            return nil
+        }
+        guard Self.isCaptureRingSurfaceSafe(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.pid else {
+            return nil
+        }
+        guard pulled.capturedNs >= notBeforeNs,
+              pulled.image.width > 0,
+              pulled.image.height > 0,
+              pulled.bounds.width > 0,
+              pulled.bounds.height > 0,
+              WindowFrames.hasContent(luma320x200: pulled.luma320x200) else {
+            return nil
+        }
+        let dispAR = Double(pulled.bounds.width) / Double(pulled.bounds.height)
+        let imgAR = Double(pulled.image.width) / Double(pulled.image.height)
+        guard abs(imgAR / dispAR - 1.0) <= 0.02 else {
+            return nil
+        }
+
+        let finalCG: CGImage
+        let finalBounds: CGRect
+        let finalIsDesktop: Bool
+        let finalWindowBounds: CGRect?
+
+        if !previous.isDesktop {
+            guard !previous.isIsolatedUnderlay, previous.windowID != 0 else {
+                return nil
+            }
+            let winBounds = previous.effectiveWindowBounds
+            guard !winBounds.isNull, !winBounds.isEmpty,
+                  winBounds.minX.isFinite, winBounds.minY.isFinite,
+                  winBounds.width.isFinite, winBounds.height.isFinite else {
+                return nil
+            }
+            let clipped = winBounds.intersection(pulled.bounds)
+            guard !clipped.isNull, !clipped.isEmpty,
+                  clipped.width >= 32, clipped.height >= 32,
+                  clipped.close(to: winBounds, tolerance: 1.0) else {
+                return nil
+            }
+            let sourceImage: CGImage
+            let sourceBounds: CGRect
+            if !clipped.close(to: pulled.bounds, tolerance: 1.0) {
+                guard let cropped = Self.cropWindow(
+                    from: pulled.image,
+                    displayBounds: pulled.bounds,
+                    windowBounds: winBounds
+                ), cropped.image.width >= 16, cropped.image.height >= 16 else {
+                    return nil
+                }
+                sourceImage = cropped.image
+                sourceBounds = cropped.bounds
+            } else {
+                sourceImage = pulled.image
+                sourceBounds = clipped
+            }
+            let targetSize = Self.dimensions(sourceBounds, limit: 1568)
+            guard let scaled = WindowFrames.scaleCGImageFast(
+                sourceImage,
+                toWidth: targetSize.width,
+                height: targetSize.height
+            ) else {
+                return nil
+            }
+            finalCG = scaled
+            finalBounds = sourceBounds
+            finalIsDesktop = false
+            finalWindowBounds = sourceBounds
+        } else {
+            guard previous.bounds.close(to: pulled.bounds, tolerance: 1.0) else {
+                return nil
+            }
+            let targetSize = Self.dimensions(pulled.bounds, limit: 1568)
+            guard Double(pulled.image.width) >= Double(targetSize.width) * 0.9,
+                  Double(pulled.image.height) >= Double(targetSize.height) * 0.9 else {
+                return nil
+            }
+            if pulled.image.width != targetSize.width || pulled.image.height != targetSize.height {
+                guard let scaled = WindowFrames.scaleCGImageFast(
+                    pulled.image,
+                    toWidth: targetSize.width,
+                    height: targetSize.height
+                ) else {
+                    return nil
+                }
+                finalCG = scaled
+            } else {
+                finalCG = pulled.image
+            }
+            finalBounds = pulled.bounds
+            finalIsDesktop = true
+            finalWindowBounds = previous.windowBounds
+        }
+
+        guard let pic = try? Picture(finalCG, quality: 0.78),
+              WindowFrames.hasContent(luma320x200: pic.sample) else {
+            return nil
+        }
+
+        // Post-pull privacy / TOCTOU checks using lightweight focus metadata only (no full AX crawl).
+        let focus = inspector.focusInfo(pid: previous.pid)
+        let liveTitle = focus.title?.trimmed ?? ""
+        let effectiveTitle = liveTitle.isEmpty ? previous.ax.windowTitle : liveTitle
+        guard Self.isCaptureRingSurfaceSafe(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.pid,
+              inspector.focusProtection(pid: previous.pid) == .clear,
+              inspector.focusProtection(pid: 0) != .protected,
+              !focus.secure,
+              !PrivacySurfacePolicy.isEphemeralOnly(
+                  bundle: previous.bundle,
+                  windowTitle: effectiveTitle,
+                  axSecure: focus.secure,
+                  focusedRole: focus.role,
+                  checkLiveSecureInput: true
+              ),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return nil
+        }
+
+        let obs = Observation(
+            pid: previous.pid,
+            bundle: previous.bundle,
+            name: previous.name,
+            windowID: previous.windowID,
+            bounds: finalBounds,
+            ax: previous.ax,
+            picture: pic,
+            captured: Date(),
+            captureRoute: finalIsDesktop ? "SC.ring.early" : "SC.ring.early.window",
+            limitedSharing: false,
+            isDesktop: finalIsDesktop,
+            isIsolatedUnderlay: previous.isIsolatedUnderlay,
+            windowBounds: finalWindowBounds,
+            capturedTicks: pulled.capturedNs
+        )
+        return EarlyPostActionCapture(
+            observation: obs,
+            hasFreshAX: false,
+            capturedNs: pulled.capturedNs
+        )
+    }
+
     private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }
     func hit(_ point:CGPoint,in frame:Observation) async -> AXItem? {
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)

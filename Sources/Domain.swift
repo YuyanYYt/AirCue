@@ -1388,15 +1388,54 @@ struct Observation: Sendable {
         modelContext(coordinateSpace: .norm1000)
     }
 
+    func modelContext(maxItems: Int) -> String {
+        modelContext(coordinateSpace: .norm1000, opaqueInputHint: nil, maxItems: maxItems)
+    }
+
+    private static func berserkContextPriorityTier(for item: AXItem) -> Int {
+        let hasLabel = !item.label.trimmed.isEmpty
+        if item.isEditableInput {
+            return hasLabel ? 0 : 1
+        }
+        let interactive = item.canPress || [
+            "AXButton", "AXLink", "AXMenuItem", "AXTab", "AXCheckBox",
+            "AXRadioButton", "AXSwitch", "AXPopUpButton", "AXMenuButton", "AXSegmentedControl"
+        ].contains(item.role)
+        if interactive {
+            return hasLabel ? 2 : 3
+        }
+        return hasLabel ? 4 : 5
+    }
+
     func modelContext(
         coordinateSpace: ProviderCapabilities.CoordinateSpace,
-        opaqueInputHint: String? = nil
+        opaqueInputHint: String? = nil,
+        maxItems: Int? = nil
     ) -> String {
         let pw = picture.image.width
         let ph = picture.image.height
         let usePixels = coordinateSpace == .imagePixels && pw > 0 && ph > 0
         // Keep original IDs. A window's close button is not result number one.
-        let items=ax.items.filter{!$0.windowControl}.map { item -> String in
+        let nonWindowItems = ax.items.filter { !$0.windowControl }
+        let selectedItems: [AXItem]
+        if let maxItems {
+            let cap = max(0, maxItems)
+            if cap == 0 {
+                selectedItems = []
+            } else {
+                selectedItems = nonWindowItems.enumerated()
+                    .sorted { lhs, rhs in
+                        let lt = Self.berserkContextPriorityTier(for: lhs.element)
+                        let rt = Self.berserkContextPriorityTier(for: rhs.element)
+                        return lt != rt ? lt < rt : lhs.offset < rhs.offset
+                    }
+                    .prefix(cap)
+                    .map(\.element)
+            }
+        } else {
+            selectedItems = nonWindowItems
+        }
+        let items = selectedItems.map { item -> String in
             if usePixels {
                 let rx = Double(item.frame.center.x - bounds.minX) / Double(max(1, bounds.width))
                 let ry = Double(item.frame.center.y - bounds.minY) / Double(max(1, bounds.height))
