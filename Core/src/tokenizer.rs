@@ -1521,8 +1521,8 @@ fn parse_key_combo(rest: &str) -> Result<Value, String> {
 }
 
 fn parse_read_page(rest: &str) -> Result<Value, String> {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
+    let mut cur = rest.trim();
+    if cur.is_empty() {
         return wrap_action(Action::ReadPage {
             mode: None,
             max_screens: None,
@@ -1530,23 +1530,36 @@ fn parse_read_page(rest: &str) -> Result<Value, String> {
             goal: None,
         });
     }
-    let (first, tail) = split_first_word(trimmed);
+    let (first, tail) = split_first_word(cur);
     let lower = first.to_ascii_lowercase();
-    let (mode, goal) = if matches!(lower.as_str(), "auto" | "viewport" | "full") {
-        (
-            Some(lower),
-            if tail.is_empty() {
-                None
-            } else {
-                Some(tail.to_string())
-            },
-        )
+    let mode = if matches!(lower.as_str(), "auto" | "viewport" | "full") {
+        cur = tail;
+        Some(lower)
     } else {
-        (None, Some(trimmed.to_string()))
+        None
+    };
+    let mut max_screens: Option<u8> = None;
+    if !cur.is_empty() {
+        let (tok, after) = split_first_word(cur);
+        if let Some(raw_val) = strip_prefix_ignore_ascii_case(tok, "max_screens=")
+            .or_else(|| strip_prefix_ignore_ascii_case(tok, "max_screens:"))
+        {
+            let parsed = raw_val
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| format!("无效 max_screens 参数: {tok}"))?;
+            max_screens = Some(parsed);
+            cur = after;
+        }
+    }
+    let goal = if cur.is_empty() {
+        None
+    } else {
+        Some(cur.to_string())
     };
     wrap_action(Action::ReadPage {
         mode,
-        max_screens: None,
+        max_screens,
         extract_tables: true,
         goal,
     })

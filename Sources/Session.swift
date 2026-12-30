@@ -1463,15 +1463,17 @@ final class Session: ObservableObject {
         return OneShotSearchGuardResult(shouldHintOnce: true, feedbackNote: note, guardKey: guardKey)
     }
 
-    func isEphemeralSurface(_ frame: Observation) -> Bool {
+    func isEphemeralSurface(_ frame: Observation, focusProtected precomputedFocusProtected: Bool? = nil) -> Bool {
         guard !practiceMode else { return false }
-        let focusProtected = desktop.inspector.focusProtection(pid: frame.pid) != .clear
+        let focusProtected = precomputedFocusProtected ?? (desktop.inspector.focusProtection(pid: frame.pid) != .clear)
         let ephemeral = PrivacySurfacePolicy.isEphemeralOnly(frame: frame, focusProtected: focusProtected)
         if ephemeral {
             cancelPostActionSpeculativeTurn()
             speculativeBuffer.discardAll()
             pageHarvester.cancelAll()
             desktop.purgeCaptureRing()
+            VisualSearch.clearCache(reason: "ephemeral_surface")
+            visibleTextCache.clearAll()
             webrtc.visualWatchCoordinator.revoke(reason: .ephemeralSurface)
             invalidateResponsesWebSocket(reason: .ephemeralSurface)
             if busy {
@@ -1488,9 +1490,204 @@ final class Session: ObservableObject {
         nextDraftTableSeq = 1
         pageHarvester.cancelAll()
         desktop.purgeCaptureRing()
+        visibleTextCache.clearAll()
+        VisualSearch.clearCache(reason: "wipe_volatile")
         if cancelPasteRestore {
             pasteboardBulkPaster.cancelPendingRestore()
         }
+    }
+
+    struct ReadPageProgressSnapshot: Equatable, Sendable {
+        let pageRef: String
+        let tierPriority: Int
+        let scrollScreens: Int
+        let scrollChunkCount: Int
+        let tableCount: Int
+        let totalTableRows: Int
+        let verbatimCharCount: Int
+
+        init(
+            pageRef: String,
+            tierPriority: Int,
+            scrollScreens: Int,
+            scrollChunkCount: Int,
+            tableCount: Int,
+            totalTableRows: Int,
+            verbatimCharCount: Int
+        ) {
+            self.pageRef = pageRef
+            self.tierPriority = tierPriority
+            self.scrollScreens = scrollScreens
+            self.scrollChunkCount = scrollChunkCount
+            self.tableCount = tableCount
+            self.totalTableRows = totalTableRows
+            self.verbatimCharCount = verbatimCharCount
+        }
+
+        init(page: KBPage) {
+            self.pageRef = page.pageRef
+            self.tierPriority = page.tier.priority
+            self.scrollScreens = page.scrollScreens
+            self.scrollChunkCount = page.scrollChunks.count
+            self.tableCount = page.tables.count
+            self.totalTableRows = page.tables.reduce(0) { $0 + $1.rows.count }
+            self.verbatimCharCount = page.verbatimText.count
+        }
+    }
+
+    struct DraftGroundingSelfCheckTracker: Equatable, Sendable {
+        private var hintedKeys: Set<String> = []
+        private(set) var totalHintsEmitted: Int = 0
+        let maxHintsPerRun: Int
+
+        init(maxHintsPerRun: Int = 2) {
+            self.maxHintsPerRun = max(1, maxHintsPerRun)
+        }
+
+        static func key(sourcePageRefs: [String], outputFormat: String) -> String {
+            let refs = sourcePageRefs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+                .filter { !$0.isEmpty }
+                .sorted()
+                .joined(separator: ",")
+            let fmt = outputFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return "\(refs)|\(fmt)"
+        }
+
+        mutating func consumeAdvisoryHintIfAllowed(
+            stats: DraftGroundingStats,
+            sourcePageRefs: [String],
+            outputFormat: String
+        ) -> Bool {
+            guard stats.hasIssues else { return false }
+            guard totalHintsEmitted < maxHintsPerRun else { return false }
+            let k = Self.key(sourcePageRefs: sourcePageRefs, outputFormat: outputFormat)
+            guard hintedKeys.insert(k).inserted else { return false }
+            totalHintsEmitted += 1
+            return true
+        }
+    }
+
+    static func captureReadPageProgressSnapshots(
+        from kb: SessionKnowledgeBase
+    ) -> [String: ReadPageProgressSnapshot] {
+        var out: [String: ReadPageProgressSnapshot] = [:]
+        for page in kb.allPages() {
+            out[page.pageRef] = ReadPageProgressSnapshot(page: page)
+        }
+        return out
+    }
+
+    static func didReadPageMakeVerifiedProgress(
+        before: [String: ReadPageProgressSnapshot],
+        afterPage: KBPage
+    ) -> Bool {
+        let hasContent = !afterPage.verbatimText.isEmpty
+            || !afterPage.tables.isEmpty
+            || !afterPage.scrollChunks.isEmpty
+        guard hasContent else { return false }
+        guard let prev = before[afterPage.pageRef] else {
+            return true
+        }
+        let afterTotalRows = afterPage.tables.reduce(0) { $0 + $1.rows.count }
+        return afterPage.scrollChunks.count > prev.scrollChunkCount
+            || afterPage.tables.count > prev.tableCount
+            || afterTotalRows > prev.totalTableRows
+            || afterPage.verbatimText.count >= prev.verbatimCharCount + 32
+            || afterPage.tier.priority > prev.tierPriority
+    }
+
+    /// Per-run monotonic high-water-mark progress check for `read_page`.
+    /// Merges component-wise via `max` so `full -> viewport -> full` oscillation and sub-32-char OCR jitter
+    /// can never fabricate verified progress or game `DynamicStepBudget`.
+    static func recordReadPageVerifiedProgress(
+        highWaterMarks: inout [String: ReadPageProgressSnapshot],
+        afterPage: KBPage
+    ) -> Bool {
+        let progressed = didReadPageMakeVerifiedProgress(before: highWaterMarks, afterPage: afterPage)
+        let hasContent = !afterPage.verbatimText.isEmpty
+            || !afterPage.tables.isEmpty
+            || !afterPage.scrollChunks.isEmpty
+        guard hasContent else { return false }
+        let current = ReadPageProgressSnapshot(page: afterPage)
+        if let prev = highWaterMarks[afterPage.pageRef] {
+            highWaterMarks[afterPage.pageRef] = ReadPageProgressSnapshot(
+                pageRef: afterPage.pageRef,
+                tierPriority: max(prev.tierPriority, current.tierPriority),
+                scrollScreens: max(prev.scrollScreens, current.scrollScreens),
+                scrollChunkCount: max(prev.scrollChunkCount, current.scrollChunkCount),
+                tableCount: max(prev.tableCount, current.tableCount),
+                totalTableRows: max(prev.totalTableRows, current.totalTableRows),
+                verbatimCharCount: max(prev.verbatimCharCount, current.verbatimCharCount)
+            )
+        } else {
+            highWaterMarks[afterPage.pageRef] = current
+        }
+        return progressed
+    }
+
+    static func formatReadPageHistoryLine(step: Int, result: PageReader.ReadResult) -> String {
+        let page = result.page
+        let tableRefs = page.tables.map(\.id)
+        let tablesText = tableRefs.isEmpty ? "无" : tableRefs.joined(separator: ", ")
+        let headingsText = page.headings.isEmpty
+            ? "无"
+            : page.headings.prefix(6).map { $0.redacted.singleLine }.joined(separator: " / ")
+        let safeStoppedReason = result.stoppedReason.redacted.singleLine
+        let truncNote = result.truncated ? "（内容已截断或达上限，如需后续内容可继续滚动读取）" : ""
+        return "第\(step)步：read_page 完成 → page_ref=\(page.pageRef)，tier=\(result.tierUsed.rawValue)，screensCaptured=\(result.screensCaptured)，字符数=\(page.totalCharCount)，stopped_reason=\(safeStoppedReason)，truncated=\(result.truncated)，table_refs=[\(tablesText)]，headings=[\(headingsText)]。\(truncNote)可使用 recall_memory 精准检索段落/表格，或使用 draft_from_memory 基于原文综合撰稿。"
+    }
+
+    static func didDraftFromMemoryMakeVerifiedProgress(
+        seenDraftIDs: inout Set<String>,
+        savedDraft: KBDraft
+    ) -> Bool {
+        guard !savedDraft.id.isEmpty, !savedDraft.content.trimmed.isEmpty else { return false }
+        return seenDraftIDs.insert(savedDraft.id).inserted
+    }
+
+    /// Anti-gaming `draft_from_memory` progress check keyed by normalized `(sourcePageRefs, outputFormat)`
+    /// plus source-page content snapshot (`pageRef:totalCharCount:tables.count`), so repeated re-drafts over
+    /// unchanged pages cannot fabricate budget expansions even though each call mints a fresh `D#`.
+    static func didDraftFromMemoryMakeVerifiedProgress(
+        seenDraftIDs: inout Set<String>,
+        seenTargetSignatures: inout Set<String>,
+        savedDraft: KBDraft,
+        sourcePages: [KBPage]
+    ) -> Bool {
+        guard !savedDraft.id.isEmpty, !savedDraft.content.trimmed.isEmpty else { return false }
+        guard seenDraftIDs.insert(savedDraft.id).inserted else { return false }
+        let targetKey = DraftGroundingSelfCheckTracker.key(
+            sourcePageRefs: savedDraft.sourcePageRefs,
+            outputFormat: savedDraft.outputFormat
+        )
+        let pagesSig = sourcePages
+            .sorted { $0.pageRef < $1.pageRef }
+            .map { "\($0.pageRef):\($0.totalCharCount):\($0.tables.count)" }
+            .joined(separator: ",")
+        let fullSig = "\(targetKey)||\(pagesSig)"
+        return seenTargetSignatures.insert(fullSig).inserted
+    }
+
+    static func formatDraftFromMemoryHistoryLine(
+        step: Int,
+        draft: KBDraft,
+        tableRefNote: String,
+        pasteHint: String,
+        groundingStats: DraftGroundingStats,
+        emitSelfCheckHint: Bool
+    ) -> String {
+        let previewText = SessionKnowledgeBase.sanitizeText(draft.content, maxChars: 300)
+        let previewEllipsis = draft.content.count > 300 ? "…" : ""
+        let safeSummary = SensitivePayloadFilter.redact(groundingStats.summary).redacted.singleLine
+        let groundingNote = "，grounding=\(safeSummary)"
+        let selfCheckNote: String
+        if emitSelfCheckHint && groundingStats.hasIssues {
+            selfCheckNote = "\n【事实核验建议（至多自检 1 次）】检测到潜在未核验或串源项（unverified=\(groundingStats.unverified), src_swapped=\(groundingStats.srcSwapped)），请核对原文来源后最多修正重整 1 次，勿反复循环。"
+        } else {
+            selfCheckNote = ""
+        }
+        return "第\(step)步：draft_from_memory 完成 → draft_ref=\(draft.id)，字符数=\(draft.content.count)\(tableRefNote)\(groundingNote)。预览（<=300字）：\n\(previewText)\(previewEllipsis)\(selfCheckNote)\n\(pasteHint)"
     }
 
     private func registerDraftedTable(key: String, table: KBTable) {
@@ -2050,21 +2247,27 @@ final class Session: ObservableObject {
         let box = self.voiceSamplerBox
         let token = UUID()
         box.reserve(token: token)
-        let sampler = Task.detached(priority: .utility) {
+        let sampler = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled && box.isActive(token) {
                 let iterStart = DispatchTime.now().uptimeNanoseconds
                 if AudioInputGuard.shared.isScreenLocked {
                     timeline.reset()
+                    VisualSearch.clearCache(reason: "screen_locked")
+                    Task { @MainActor [weak self] in self?.visibleTextCache.clearAll() }
                     try? await Task.sleep(for: .milliseconds(300))
                     continue
                 }
                 if let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
                    EpisodicFrameArchive.isProtectedVaultBundle(frontBundle) {
                     timeline.reset()
+                    VisualSearch.clearCache(reason: "protected_vault")
+                    Task { @MainActor [weak self] in self?.visibleTextCache.clearAll() }
                     try? await Task.sleep(for: .milliseconds(300))
                     continue
                 }
                 if IsSecureEventInputEnabled() {
+                    VisualSearch.clearCache(reason: "secure_input")
+                    Task { @MainActor [weak self] in self?.visibleTextCache.clearAll() }
                     try? await Task.sleep(for: .milliseconds(250))
                     continue
                 }
@@ -3526,6 +3729,8 @@ final class Session: ObservableObject {
 
     private func isCurrentFrontSurfaceEphemeral() -> Bool {
         if busy && lastRunTouchedEphemeralSurface {
+            VisualSearch.clearCache(reason: "ephemeral_front_surface")
+            visibleTextCache.clearAll()
             return true
         }
         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -3552,11 +3757,16 @@ final class Session: ObservableObject {
             }
             return episodicArchive.latestFrame?.bundle == frontBundle ? (episodicArchive.latestFrame?.windowTitle ?? "") : ""
         }()
-        return PrivacySurfacePolicy.isEphemeralOnly(
+        let isEphemeral = PrivacySurfacePolicy.isEphemeralOnly(
             bundle: frontBundle,
             windowTitle: liveTitle,
             focusProtected: focusProtected
         )
+        if isEphemeral {
+            VisualSearch.clearCache(reason: "ephemeral_front_surface")
+            visibleTextCache.clearAll()
+        }
+        return isEphemeral
     }
 
     private func explicitNonSIWCDirectorPreferences() -> Preferences? {
@@ -5203,6 +5413,8 @@ final class Session: ObservableObject {
             speculativeBuffer.discardAll()
             cancelPostActionSpeculativeTurn()
             resetMidSpeechPreExecution()
+            visibleTextCache.clearAll()
+            VisualSearch.clearCache(reason: "secure_or_locked")
             return
         }
         if SpeechBargeIn.isStop(clean, partial: true) || SpeechBargeIn.splitStop(clean, partial: true) != nil {
@@ -5342,6 +5554,8 @@ final class Session: ObservableObject {
             speculativeBuffer.discardAll()
             cancelPostActionSpeculativeTurn()
             resetMidSpeechPreExecution()
+            visibleTextCache.clearAll()
+            VisualSearch.clearCache(reason: "secure_or_locked")
             return
         }
         let clean = partial.trimmed
@@ -6441,6 +6655,8 @@ final class Session: ObservableObject {
                         self?.speculativeBuffer.discardAll()
                         self?.cancelPostActionSpeculativeTurn()
                         self?.resetMidSpeechPreExecution()
+                        self?.visibleTextCache.clearAll()
+                        VisualSearch.clearCache(reason: "protected_vault")
                     }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
@@ -6466,6 +6682,8 @@ final class Session: ObservableObject {
                         self?.speculativeBuffer.discardAll()
                         self?.cancelPostActionSpeculativeTurn()
                         self?.resetMidSpeechPreExecution()
+                        self?.visibleTextCache.clearAll()
+                        VisualSearch.clearCache(reason: "protected_auth_or_secure")
                     }
                 }
                 guard app.activationPolicy == .regular, !AppTarget.blocked(id) else {return}
@@ -7828,6 +8046,8 @@ final class Session: ObservableObject {
                 speculativeBuffer.discardAll()
                 cancelPostActionSpeculativeTurn()
                 resetMidSpeechPreExecution()
+                visibleTextCache.clearAll()
+                VisualSearch.clearCache(reason: "secure_or_locked")
                 return
             }
             speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
@@ -9665,11 +9885,13 @@ final class Session: ObservableObject {
         pendingBatchDropReceipt = nil
         hydratedAXWindows.removeAll()
         electronHydratingWindows.removeAll()
+        VisualSearch.clearCache(reason: "session_stop")
         if !isPassiveIdleMicOff {
             workingMemory.abandonActiveThread(preserveArtifacts: true)
             sharedKV.reset(clearSnapshots: true)
             episodicArchive.reset()
             voiceOnsetTimeline.reset()
+            visibleTextCache.clearAll()
         }
         resetLogicalSendTaskContext()
         plannerInFlight=false
@@ -9954,6 +10176,10 @@ final class Session: ObservableObject {
             } else {
                 desktop.stopCaptureRing()
             }
+        }
+        VisualSearch.clearCache(reason: "run_finish")
+        if runIsEphemeral {
+            visibleTextCache.clearAll()
         }
         // Manage SharedVisionKVSession synchronously on @MainActor (never inside async `plannerReset`!).
         // Bind cleanup strictly to `practiceMode` or 600s idle TTL (never premature reset on mic toggle/idle!).
@@ -12067,6 +12293,10 @@ extension Session {
         var lastMidTaskReflectStep = -10
         var lastMidTaskReflectAt: ContinuousClock.Instant? = nil
         var verifiedProgressInBurst = false
+        var readPageHighWaterInRun = Self.captureReadPageProgressSnapshots(from: knowledgeBase)
+        var draftGroundingSelfCheck = Self.DraftGroundingSelfCheckTracker()
+        var seenDraftIDsInRun = Set<String>()
+        var seenDraftTargetSignaturesInRun = Set<String>()
         var lastShellExitCode: Int32? = nil
         var activeMilestonePlan = ""
         var lastPointerMarker: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect)? = nil
@@ -12106,6 +12336,36 @@ extension Session {
         var shellRoundsInTask = 0
         var lastDriftNeedsRefocus = false
         var driftExemptions = 0
+        func tryExpandBudgetLocallyIfEligible(
+            at currentStep: Int,
+            anchor: Timeline.Anchor,
+            cycleLength: Int,
+            currentFrame: Observation
+        ) {
+            guard fixedStepCap == nil,
+                  !practiceMode,
+                  !guide,
+                  !isDualBrainStage,
+                  dynamicBudget.remainingSteps(at: currentStep) <= DynamicStepBudget.remainingThresholdToExpand,
+                  dynamicBudget.currentBudget < DynamicStepBudget.hardCeiling,
+                  PostBurstPolicy.shouldExpandBudgetLocally(
+                      verifiedProgressInBurst: verifiedProgressInBurst,
+                      ineffective: policy.ineffective,
+                      cycleLength: cycleLength,
+                      driftNeedsRefocus: lastDriftNeedsRefocus,
+                      hasUnresolvedChecklist: !checklist.outcomes.isEmpty && !checklist.remaining.trimmed.isEmpty
+                  ),
+                  dynamicBudget.tryExpand(
+                      currentStep: currentStep,
+                      verifiedProgressInBurst: verifiedProgressInBurst,
+                      cycleDetected: cycleLength > 0,
+                      reflectorApproved: true
+                  ) else {
+                return
+            }
+            verifiedProgressInBurst = false
+            measure("budget.expand", anchor, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: currentFrame)
+        }
 
         // Layer 2 Weekly Quota Firewall: never spin up a ChatGPT SIWC shadow director unless user
         // explicitly configured an independent non-SIWC `directorProviderID`.
@@ -13114,7 +13374,7 @@ extension Session {
                     if annotationStore.userInteractedAfterMark {
                         obsParts.append("【标注交互提示】标注后画面已变化，用户可能已手动操作，请先核对当前画面，严禁重复点击已操作目标。")
                     }
-                    let kbIndex = knowledgeBase.compactIndexLine(maxChars: 220)
+                    let kbIndex = knowledgeBase.compactIndexLine(maxChars: 400)
                     if !kbIndex.isEmpty {
                         obsParts.append(kbIndex)
                     }
@@ -15334,7 +15594,7 @@ extension Session {
                 }
                 let rawMode = a.mode?.trimmed.lowercased() ?? "full"
                 let readMode: PageReader.Mode = (rawMode == "viewport" || guide) ? .viewport : .fullPage
-                let maxScreens = min(max(1, a.maxScreens ?? 8), 12)
+                let maxScreens = min(max(1, a.maxScreens ?? 8), 20)
                 try fence.consume(for: stepKey, action: a)
                 let readStart = Timeline.Anchor()
                 capsuleIntentTag = "读取页面"
@@ -15342,6 +15602,7 @@ extension Session {
                 let scanPID = pid
                 let scanBounds = frame.effectiveWindowBounds
                 let startScanFrame = frame
+                let scanDesktop = self.desktop
                 final class ScrollTimestampBox: @unchecked Sendable {
                     private let lock = NSLock()
                     private var value: UInt64 = 0
@@ -15349,6 +15610,128 @@ extension Session {
                     func store(_ ts: UInt64) { lock.withLock { value = ts } }
                 }
                 let scrollTimestampBox = ScrollTimestampBox()
+                let verifyLiveScrollSurfaceOffMainActor: @Sendable (_ wantsPageDown: Bool) async throws -> (focusProtected: Bool, allowPageDown: Bool) = { [weak self] wantsPageDown in
+                    guard let self else { throw CancellationError() }
+                    func failPrivacy(_ message: String) -> DiveError {
+                        VisualSearch.clearCache(reason: "read_page_privacy_abort")
+                        Task { @MainActor [weak self] in
+                            self?.visibleTextCache.clearAll()
+                        }
+                        return DiveError(message)
+                    }
+                    guard !IsSecureEventInputEnabled() && !AudioInputGuard.shared.isScreenLocked else {
+                        throw failPrivacy("当前处于安全输入或锁屏状态，已停止页面滚动。")
+                    }
+                    let frontApp = NSWorkspace.shared.frontmostApplication
+                    let frontPID = frontApp?.processIdentifier ?? 0
+                    let frontBundle = frontApp?.bundleIdentifier ?? ""
+                    var liveCGWindowTitle: String? = nil
+                    if scanPID > 0 {
+                        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+                        if startScanFrame.isIsolatedUnderlay {
+                            guard frontPID == scanPID || frontPID == getpid() else {
+                                throw DiveError("前台应用已切换，已停止页面滚动。")
+                            }
+                            guard let top = DesktopCapture.topWindow(in: rows, owner: nil, excluding: getpid()),
+                                  top.shared,
+                                  top.pid == scanPID,
+                                  (startScanFrame.windowID == 0 || top.window.id == startScanFrame.windowID) else {
+                                throw DiveError("目标窗口已变更或被遮挡，已停止页面滚动。")
+                            }
+                            let targetWinID = startScanFrame.windowID != 0 ? startScanFrame.windowID : top.window.id
+                            if let row = rows.first(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == targetWinID }),
+                               let name = row[kCGWindowName as String] as? String, !name.isEmpty {
+                                liveCGWindowTitle = name
+                            }
+                        } else {
+                            guard frontPID == scanPID,
+                                  (startScanFrame.bundle.isEmpty || frontBundle == startScanFrame.bundle) else {
+                                throw DiveError("前台应用已切换，已停止页面滚动。")
+                            }
+                            if startScanFrame.windowID != 0 {
+                                guard let liveWin = DesktopCapture.window(for: scanPID),
+                                      liveWin.id == startScanFrame.windowID else {
+                                    throw DiveError("目标窗口已变更，已停止页面滚动。")
+                                }
+                                if let row = rows.first(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == liveWin.id }),
+                                   let name = row[kCGWindowName as String] as? String, !name.isEmpty {
+                                    liveCGWindowTitle = name
+                                }
+                            }
+                        }
+                    }
+                    let checkPID = scanPID > 0 ? scanPID : frontPID
+                    let effectiveBundle = startScanFrame.bundle.isEmpty ? frontBundle : startScanFrame.bundle
+                    let inspector = scanDesktop.inspector
+                    async let focusProt = inspector.focusProtectionAsync(pid: checkPID)
+                    async let focusInfo = inspector.focusInfoAsync(pid: checkPID)
+                    if wantsPageDown {
+                        async let liveAX = inspector.snapshotAsync(pid: checkPID, bounds: scanBounds)
+                        let (prot, info, axSnap) = await (focusProt, focusInfo, liveAX)
+                        let liveTitle: String = {
+                            if !axSnap.windowTitle.isEmpty { return axSnap.windowTitle }
+                            if let infoTitle = info.title, !infoTitle.isEmpty { return infoTitle }
+                            if let cgTitle = liveCGWindowTitle, !cgTitle.isEmpty { return cgTitle }
+                            return startScanFrame.ax.windowTitle
+                        }()
+                        let liveRole = !axSnap.focusedRole.isEmpty ? axSnap.focusedRole : info.role
+                        let liveSecure = info.secure || axSnap.secure
+                        let isProt = prot != .clear
+                        if isProt
+                            || liveSecure
+                            || PrivacySurfacePolicy.isEphemeralOnly(
+                                bundle: effectiveBundle,
+                                windowTitle: liveTitle,
+                                axSecure: liveSecure,
+                                focusedRole: liveRole,
+                                focusProtected: isProt,
+                                checkLiveSecureInput: true
+                            ) {
+                            throw failPrivacy("当前窗口处于密码、隐私或安全输入状态，已停止页面滚动。")
+                        }
+                        let liveObs = Observation(
+                            pid: startScanFrame.pid,
+                            bundle: effectiveBundle,
+                            name: startScanFrame.name,
+                            windowID: startScanFrame.windowID,
+                            bounds: startScanFrame.bounds,
+                            ax: axSnap,
+                            picture: startScanFrame.picture,
+                            captured: Date(),
+                            captureRoute: startScanFrame.captureRoute,
+                            limitedSharing: startScanFrame.limitedSharing,
+                            isDesktop: startScanFrame.isDesktop,
+                            isIsolatedUnderlay: startScanFrame.isIsolatedUnderlay,
+                            windowBounds: startScanFrame.windowBounds
+                        )
+                        let safeForPageDown = (scanPID <= 0 || frontPID == scanPID)
+                            && axSnap.axFocusQueryClean
+                            && !TextInputGate.isEditableFocus(in: liveObs)
+                        return (isProt, safeForPageDown)
+                    } else {
+                        let (prot, info) = await (focusProt, focusInfo)
+                        let liveTitle: String = {
+                            if let infoTitle = info.title, !infoTitle.isEmpty { return infoTitle }
+                            if let cgTitle = liveCGWindowTitle, !cgTitle.isEmpty { return cgTitle }
+                            return startScanFrame.ax.windowTitle
+                        }()
+                        let liveRole = !info.role.isEmpty ? info.role : startScanFrame.ax.focusedRole
+                        let isProt = prot != .clear
+                        if isProt
+                            || info.secure
+                            || PrivacySurfacePolicy.isEphemeralOnly(
+                                bundle: effectiveBundle,
+                                windowTitle: liveTitle,
+                                axSecure: info.secure,
+                                focusedRole: liveRole,
+                                focusProtected: isProt,
+                                checkLiveSecureInput: true
+                            ) {
+                            throw failPrivacy("当前窗口处于密码、隐私或安全输入状态，已停止页面滚动。")
+                        }
+                        return (isProt, false)
+                    }
+                }
                 do {
                     let readRes = try await pageReader.readPage(
                         frame: startScanFrame,
@@ -15376,14 +15759,17 @@ extension Session {
                         },
                         scrollDown: { [weak self] deltaY in
                             guard let self else { throw CancellationError() }
-                            guard !IsSecureEventInputEnabled() else {
-                                throw DiveError("当前处于安全输入状态，已停止页面滚动。")
-                            }
+                            let liveCheck = try await verifyLiveScrollSurfaceOffMainActor(false)
                             try await LiveDispatchGate.beforeInput(startScanFrame)
                             let exec = try await MainActor.run { () -> InputExecutor in
                                 try self.guardCurrent(id)
-                                guard !IsSecureEventInputEnabled() else {
-                                    throw DiveError("当前处于安全输入状态，已停止页面滚动。")
+                                guard !IsSecureEventInputEnabled()
+                                    && !AudioInputGuard.shared.isScreenLocked
+                                    && !self.lastRunTouchedEphemeralSurface
+                                    && !self.isEphemeralSurface(startScanFrame, focusProtected: liveCheck.focusProtected) else {
+                                    self.visibleTextCache.clearAll()
+                                    VisualSearch.clearCache(reason: "read_page_ephemeral_abort")
+                                    throw DiveError("当前处于安全输入或隐私页面状态，已停止页面滚动。")
                                 }
                                 self.clearAnnotationsForScrollIfNeeded()
                                 return self.makeExecutor()
@@ -15392,13 +15778,49 @@ extension Session {
                             let scrollAct = Action(kind: .scroll, x: centerUnit.x, y: centerUnit.y, dx: 0, dy: Int(deltaY))
                             _ = try await exec.perform(scrollAct, frame: startScanFrame, hit: nil)
                             scrollTimestampBox.store(DispatchTime.now().uptimeNanoseconds)
-                        }
+                        },
+                        nudgeFallback: { [weak self] allowPageDown in
+                            guard let self else { throw CancellationError() }
+                            let liveCheck = try await verifyLiveScrollSurfaceOffMainActor(allowPageDown)
+                            let effectiveAllowPageDown = allowPageDown && liveCheck.allowPageDown
+                            try await LiveDispatchGate.beforeInput(startScanFrame)
+                            let exec = try await MainActor.run { () -> InputExecutor in
+                                try self.guardCurrent(id)
+                                guard !IsSecureEventInputEnabled()
+                                    && !AudioInputGuard.shared.isScreenLocked
+                                    && !self.lastRunTouchedEphemeralSurface
+                                    && !self.isEphemeralSurface(startScanFrame, focusProtected: liveCheck.focusProtected) else {
+                                    self.visibleTextCache.clearAll()
+                                    VisualSearch.clearCache(reason: "read_page_ephemeral_abort")
+                                    throw DiveError("当前处于安全输入或隐私页面状态，已停止页面滚动。")
+                                }
+                                self.clearAnnotationsForScrollIfNeeded()
+                                return self.makeExecutor()
+                            }
+                            if effectiveAllowPageDown {
+                                let keyAct = Action(kind: .key, keys: ["PAGEDOWN"])
+                                _ = try await exec.perform(keyAct, frame: startScanFrame, hit: nil)
+                            } else {
+                                let centerUnit = UnitPoint(scanBounds.center, in: startScanFrame.bounds)
+                                let nudgePixels = -max(240, Int((scanBounds.height * 0.85).rounded()))
+                                let scrollAct = Action(kind: .scroll, x: centerUnit.x, y: centerUnit.y, dx: 0, dy: nudgePixels)
+                                _ = try await exec.perform(scrollAct, frame: startScanFrame, hit: nil)
+                            }
+                            scrollTimestampBox.store(DispatchTime.now().uptimeNanoseconds)
+                        },
+                        onScrollDispatched: { scrollTimestampBox.store($0) }
                     )
                     try guardCurrent(id)
                     fence.finish(for: stepKey)
                     commitPendingKV(stepTag: "step-\(step)")
                     let page = readRes.page
-                    let tableRefs = page.tables.map(\.id)
+                    let madeReadProgress = Self.recordReadPageVerifiedProgress(
+                        highWaterMarks: &readPageHighWaterInRun,
+                        afterPage: page
+                    )
+                    if madeReadProgress {
+                        verifiedProgressInBurst = true
+                    }
                     let totalRows = page.tables.reduce(0) { $0 + $1.rows.count }
                     emitExecutionCue(
                         ExecutionCue.pageScan(
@@ -15421,7 +15843,9 @@ extension Session {
                             "screens": String(readRes.screensCaptured),
                             "chars": String(page.totalCharCount),
                             "tables": String(page.tables.count),
-                            "stopped_reason": readRes.stoppedReason
+                            "stopped_reason": readRes.stoppedReason,
+                            "truncated": String(readRes.truncated),
+                            "progress": String(madeReadProgress)
                         ]
                     )
                     log("读取页面 \(page.pageRef)", detail: "\(readRes.tierUsed.rawValue) · \(readRes.screensCaptured)屏 · \(page.totalCharCount)字", icon: "doc.text.magnifyingglass", ms: readStart.ms)
@@ -15440,9 +15864,10 @@ extension Session {
                             _ = frame.picture.prewarmJPEG(priority: .userInitiated)
                         }
                     }
-                    let tablesText = tableRefs.isEmpty ? "无" : tableRefs.joined(separator: ", ")
-                    let headingsText = page.headings.isEmpty ? "无" : page.headings.prefix(6).joined(separator: " / ")
-                    history.append("第\(step)步：read_page 完成 → page_ref=\(page.pageRef)，tier=\(readRes.tierUsed.rawValue)，screensCaptured=\(readRes.screensCaptured)，字符数=\(page.totalCharCount)，table_refs=[\(tablesText)]，headings=[\(headingsText)]。可使用 recall_memory 精准检索段落/表格，或使用 draft_from_memory 基于原文综合撰稿。")
+                    history.append(Self.formatReadPageHistoryLine(step: step, result: readRes))
+                    if madeReadProgress {
+                        tryExpandBudgetLocallyIfEligible(at: step, anchor: readStart, cycleLength: 0, currentFrame: frame)
+                    }
                 } catch is CancellationError {
                     hideExecutionCue()
                     throw CancellationError()
@@ -15562,11 +15987,27 @@ extension Session {
                         client: draftClient
                     )
                     try guardCurrent(id)
+                    let groundingStats = drafted.groundingStats
+                    let sourceRefs = targetPages.map(\.pageRef)
                     let saved = knowledgeBase.storeDraft(
                         instruction: draftInstruction,
-                        sourcePageRefs: targetPages.map(\.pageRef),
+                        sourcePageRefs: sourceRefs,
                         outputFormat: outputFmt,
                         content: drafted.content
+                    )
+                    let madeDraftProgress = Self.didDraftFromMemoryMakeVerifiedProgress(
+                        seenDraftIDs: &seenDraftIDsInRun,
+                        seenTargetSignatures: &seenDraftTargetSignaturesInRun,
+                        savedDraft: saved,
+                        sourcePages: targetPages
+                    )
+                    if madeDraftProgress {
+                        verifiedProgressInBurst = true
+                    }
+                    let emitSelfCheckHint = draftGroundingSelfCheck.consumeAdvisoryHintIfAllowed(
+                        stats: groundingStats,
+                        sourcePageRefs: sourceRefs,
+                        outputFormat: outputFmt
                     )
                     let nextTDStart = nextDraftTableSeq
                     let parsedTables = Array(DirectorBrainClient.parseDraftTables(
@@ -15629,12 +16070,17 @@ extension Session {
                             "format": outputFmt,
                             "has_table": String(!extractedTables.isEmpty),
                             "table_count": String(extractedTables.count),
-                            "table_refs": extractedTableRefs.joined(separator: ",")
+                            "table_refs": extractedTableRefs.joined(separator: ","),
+                            "grounding_checked": String(groundingStats.checked),
+                            "grounding_verified": String(groundingStats.verified),
+                            "grounding_unverified": String(groundingStats.unverified),
+                            "grounding_src_swapped": String(groundingStats.srcSwapped),
+                            "grounding_annotated": String(groundingStats.annotated),
+                            "grounding_self_check_hint": String(emitSelfCheckHint),
+                            "progress": String(madeDraftProgress)
                         ]
                     )
                     log("整理草稿 \(saved.id)", detail: "\(saved.content.count)字 · \(outputFmt)", icon: "doc.text", ms: draftStart.ms)
-                    let previewText = String(saved.content.prefix(300))
-                    let previewEllipsis = saved.content.count > 300 ? "…" : ""
                     let pasteHint: String
                     if extractedTableRefs.count == 1, let tdRef = extractedTableRefs.first {
                         pasteHint = "请使用 paste_table(table_ref=\"\(tdRef)\") 粘贴表格，或 paste_text(draft_ref=\"\(saved.id)\") 粘贴正文。"
@@ -15645,7 +16091,17 @@ extension Session {
                     } else {
                         pasteHint = "请使用 paste_text(draft_ref=\"\(saved.id)\") 一次性高速粘贴到目标编辑区。"
                     }
-                    history.append("第\(step)步：draft_from_memory 完成 → draft_ref=\(saved.id)，字符数=\(saved.content.count)\(tableRefNote)。预览（<=300字）：\n\(previewText)\(previewEllipsis)\n\(pasteHint)")
+                    history.append(Self.formatDraftFromMemoryHistoryLine(
+                        step: step,
+                        draft: saved,
+                        tableRefNote: tableRefNote,
+                        pasteHint: pasteHint,
+                        groundingStats: groundingStats,
+                        emitSelfCheckHint: emitSelfCheckHint
+                    ))
+                    if madeDraftProgress {
+                        tryExpandBudgetLocallyIfEligible(at: step, anchor: draftStart, cycleLength: 0, currentFrame: frame)
+                    }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -19347,15 +19803,8 @@ extension Session {
                         measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
                     }
                 }
-            } else if !reflectedThisStep && fixedStepCap == nil && !practiceMode && !guide && !isDualBrainStage &&
-                      dynamicBudget.remainingSteps(at: step) <= DynamicStepBudget.remainingThresholdToExpand &&
-                      dynamicBudget.currentBudget < DynamicStepBudget.hardCeiling &&
-                      PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: verifiedProgressInBurst, ineffective: policy.ineffective,
-                                                                cycleLength: cycleLen, driftNeedsRefocus: lastDriftNeedsRefocus,
-                                                                hasUnresolvedChecklist: !checklist.outcomes.isEmpty && !checklist.remaining.trimmed.isEmpty),
-                      dynamicBudget.tryExpand(currentStep: step, verifiedProgressInBurst: verifiedProgressInBurst, cycleDetected: false, reflectorApproved: true) {
-                verifiedProgressInBurst = false
-                measure("budget.expand", verifyStart, "动态扩容步数上限至 \(dynamicBudget.currentBudget)", frame: frame)
+            } else if !reflectedThisStep {
+                tryExpandBudgetLocallyIfEligible(at: step, anchor: verifyStart, cycleLength: cycleLen, currentFrame: frame)
             }
             lastPostFeedbackEvidence = effectiveFeedback.evidence
             lastStepChanged = changed

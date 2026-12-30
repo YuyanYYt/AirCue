@@ -848,16 +848,31 @@ struct InputExecutor {
         "com.tinyspeck.slackmacgap",
         "notion.id",
         "com.figma.desktop",
-        "com.electron."
+        "com.electron.",
+        "com.tencent.xinwechat",
+        "com.bytedance.feishu",
+        "com.larksuite.lark",
+        "com.spotify.client",
+        "com.hnc.discord",
+        "com.tencent.qq",
+        "com.alibaba.dingtalk",
+        "com.todesktop.",
+        "com.apple.music"
     ]
 
-    private func isWebElectronOrSpreadsheet(_ frame: Observation, hit: AXItem?) -> Bool {
-        if isolated { return true }
-        if frame.ax.focusedRole == "AXWebArea" { return true }
+    private func isWebElectronOrSpreadsheet(bundle: String, ax: AXContext, hit: AXItem?) -> Bool {
+        if ax.focusedRole == "AXWebArea" { return true }
         if hit?.role == "AXLink" || hit?.role == "AXWebArea" { return true }
-        if frame.ax.items.isEmpty || frame.ax.items.contains(where: { $0.role == "AXWebArea" }) { return true }
-        let b = frame.bundle.trimmed.lowercased()
-        return Self.webElectronSpreadsheetBundlePrefixes.contains { b == $0 || b.hasPrefix($0 + ".") || b.hasPrefix($0) }
+        if ax.items.isEmpty || ax.items.contains(where: { $0.role == "AXWebArea" }) { return true }
+        let b = bundle.trimmed.lowercased()
+        if b.isEmpty { return true }
+        return Self.webElectronSpreadsheetBundlePrefixes.contains {
+            b == $0 || b.hasPrefix($0 + ".") || b.hasPrefix($0)
+        }
+    }
+
+    private func isWebElectronOrSpreadsheet(_ frame: Observation, hit: AXItem?) -> Bool {
+        isWebElectronOrSpreadsheet(bundle: frame.bundle, ax: frame.ax, hit: hit)
     }
 
     // Only repeat the preflight. Never repeat a posted click, and always
@@ -1744,7 +1759,7 @@ struct InputExecutor {
                 if let moveIndicator { await moveIndicator(clampedTarget) }
             }
         }
-        try await pacing.waitQuietPeriod(.pointer)
+        try await pacing.waitEffectiveQuietPeriod(.pointer)
         keepHeldOnExit = true
         return true
     }
@@ -1977,9 +1992,7 @@ struct InputExecutor {
                 // and native controls all activate reliably.
                 if editable, frame.limitedSharing, frame.ax.focusedFrame?.close(to: item.frame) != true,
                    inspector.focusInput(item, at: clickPoint, pid: frame.pid) {
-                    if SpeedProfile.current != .ultraFast {
-                        try await pacing.waitQuietPeriod(.click)
-                    }
+                    try await pacing.waitEffectiveQuietPeriod(.click)
                     return "已定位输入框，等待核对"
                 }
                 if !editable, item.canPress, item.role != "AXLink",
@@ -1988,14 +2001,10 @@ struct InputExecutor {
                     onBeforeFirstSendEvent?()
                     switch inspector.press(pid: frame.pid, item: item, at: clickPoint) {
                     case .accepted:
-                        if SpeedProfile.current != .ultraFast {
-                            try await pacing.waitQuietPeriod(.click)
-                        }
+                        try await pacing.waitEffectiveQuietPeriod(.click)
                         return "已调用控件，等待核对"
                     case .uncertain:
-                        if SpeedProfile.current != .ultraFast {
-                            try await pacing.waitQuietPeriod(.click)
-                        }
+                        try await pacing.waitEffectiveQuietPeriod(.click)
                         return "已调用控件，系统响应超时。先核对新画面，不要重复点击"
                     case .notDispatched:
                         onResetNotDispatchedSendAttempt?()
@@ -2016,10 +2025,10 @@ struct InputExecutor {
                 frame,
                 hit: snappedSmallControl ?? fresh ?? addressed ?? hit
             )
-            let hoverMs = ultraFast ? (needsWebRestoreMargin ? 18 : 12) : 48
-            let dwellMs = ultraFast ? ((clicks >= 2) ? 22 : (needsWebRestoreMargin ? 24 : 22)) : 58
-            let postUpMs = ultraFast ? ((clicks >= 2) ? 24 : (needsWebRestoreMargin ? 16 : 0)) : 85
-            let interClickMs = ultraFast ? 60 : 75
+            let hoverMs = ultraFast ? (needsWebRestoreMargin ? 18 : 10) : 48
+            let dwellMs = ultraFast ? (needsWebRestoreMargin ? 24 : 18) : 58
+            let postUpMs = ultraFast ? (needsWebRestoreMargin ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
+            let interClickMs = ultraFast ? (needsWebRestoreMargin ? 45 : 40) : 75
 
             let saved = CGEvent(source: nil)?.location
             // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
@@ -2119,7 +2128,7 @@ struct InputExecutor {
             try post(upEv, payload: upPayload)
             heldState.recordMouseUp(spec.button)
             if let moveIndicator { await moveIndicator(target) }
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已松开鼠标（\(resolvedButtonName)）"
 
         case .confirm:
@@ -2148,7 +2157,7 @@ struct InputExecutor {
             try await LiveDispatchGate.hold(milliseconds: holdMs)
             guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
             try post(upEv, payload: upPayload)
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已按住并确认 \(holdMs) 毫秒"
 
         case .scroll:
@@ -2247,7 +2256,7 @@ struct InputExecutor {
                     last = p
                     if let moveIndicator { await moveIndicator(p) }
                 }
-                try await pacing.waitQuietPeriod(.pointer)
+                try await pacing.waitEffectiveQuietPeriod(.pointer)
                 keepHeldOnExit = true
                 return "已按住继续拖动"
             }
@@ -2304,7 +2313,7 @@ struct InputExecutor {
             }
             releaseDrag()
             dragging = false
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已拖动"
 
         case .stroke:
@@ -2383,7 +2392,7 @@ struct InputExecutor {
             }
             if releaseStroke() { strokeReceipt?.completed = samples }
             dragging = false
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已完成路径拖动"
 
         case .key:
@@ -2774,33 +2783,37 @@ struct InputExecutor {
         case .click, .clickElement:
             guard let point else { throw DiveError("未找到点击坐标。") }
             let buttonName = a.button?.lowercased() ?? "left"
+            var resolvedDisplayHit: AXItem? = a.id.flatMap { id in ax.items.first(where: { $0.id == id }) }
             if a.kind == .clickElement, (a.count ?? 1) == 1, buttonName == "left",
-               let item = (a.id.flatMap { id in ax.items.first(where: { $0.id == id }) }) ?? inspector.hitTest(pid: pid, point: point),
-               item.canPress, item.role != "AXLink",
-               ["AXButton", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuItem"].contains(item.role) {
-                switch inspector.press(pid: pid, item: item, at: point) {
-                case .accepted:
-                    if SpeedProfile.current != .ultraFast {
-                        try await pacing.waitQuietPeriod(.click)
+               let candidate = resolvedDisplayHit ?? inspector.hitTest(pid: pid, point: point) {
+                resolvedDisplayHit = candidate
+                if candidate.canPress, candidate.role != "AXLink",
+                   ["AXButton", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuItem"].contains(candidate.role) {
+                    switch inspector.press(pid: pid, item: candidate, at: point) {
+                    case .accepted:
+                        try await pacing.waitEffectiveQuietPeriod(.click)
+                        return "已通过 AX 调用控件"
+                    case .uncertain:
+                        try await pacing.waitEffectiveQuietPeriod(.click)
+                        return "已调用控件，等待画面确认"
+                    case .notDispatched: break
                     }
-                    return "已通过 AX 调用控件"
-                case .uncertain:
-                    if SpeedProfile.current != .ultraFast {
-                        try await pacing.waitQuietPeriod(.click)
-                    }
-                    return "已调用控件，等待画面确认"
-                case .notDispatched: break
                 }
+            }
+            if resolvedDisplayHit == nil {
+                resolvedDisplayHit = ax.items.first(where: {
+                    ($0.role == "AXLink" || $0.role == "AXWebArea") && $0.frame.contains(point)
+                })
             }
             let spec = Self.mouseTypes(for: buttonName)
             let clicks = max(1, min(a.count ?? 1, 3))
             let ultraFastDisp = SpeedProfile.current == .ultraFast
-            let isWebDisp = isolated || ax.focusedRole == "AXWebArea" || ax.items.isEmpty ||
-                ax.items.contains(where: { $0.role == "AXWebArea" })
-            let hoverDispMs = ultraFastDisp ? (isWebDisp ? 18 : 12) : 48
-            let dwellDispMs = ultraFastDisp ? ((clicks >= 2) ? 22 : (isWebDisp ? 24 : 22)) : 58
-            let postUpDispMs = ultraFastDisp ? ((clicks >= 2) ? 24 : (isWebDisp ? 16 : 0)) : 85
-            let interClickDispMs = ultraFastDisp ? 60 : 75
+            let displayBundle = pid > 0 ? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "") : ""
+            let isWebDisp = isWebElectronOrSpreadsheet(bundle: displayBundle, ax: ax, hit: resolvedDisplayHit)
+            let hoverDispMs = ultraFastDisp ? (isWebDisp ? 18 : 10) : 48
+            let dwellDispMs = ultraFastDisp ? (isWebDisp ? 24 : 18) : 58
+            let postUpDispMs = ultraFastDisp ? (isWebDisp ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
+            let interClickDispMs = ultraFastDisp ? (isWebDisp ? 45 : 40) : 75
 
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
@@ -2881,7 +2894,7 @@ struct InputExecutor {
             try post(upEv, payload: upPayload)
             heldState.recordMouseUp(spec.button)
             if let moveIndicator { await moveIndicator(target) }
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已松开鼠标（\(resolvedButtonName)）"
 
         case .confirm:
@@ -2905,7 +2918,7 @@ struct InputExecutor {
             try await LiveDispatchGate.hold(milliseconds: holdMs)
             guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
             try post(upEv, payload: upPayload)
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已按住并确认 \(holdMs) 毫秒"
 
         case .scroll:
@@ -3000,7 +3013,7 @@ struct InputExecutor {
                     last = p
                     if let moveIndicator { await moveIndicator(p) }
                 }
-                try await pacing.waitQuietPeriod(.pointer)
+                try await pacing.waitEffectiveQuietPeriod(.pointer)
                 keepHeldOnExit = true
                 return "已按住继续拖动"
             }
@@ -3055,7 +3068,7 @@ struct InputExecutor {
             }
             releaseDrag()
             dragging = false
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已完成拖动"
 
         case .stroke:
@@ -3127,7 +3140,7 @@ struct InputExecutor {
             }
             releaseStroke()
             dragging = false
-            try await pacing.waitQuietPeriod(.click)
+            try await pacing.waitEffectiveQuietPeriod(.click)
             return "已完成路径拖动"
 
         case .key:

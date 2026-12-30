@@ -1156,31 +1156,13 @@ struct Picture: @unchecked Sendable {
     /// Compare local structure rather than an entire screen of changing video.
     /// A translucent toolbar can change brightness under a stationary label.
     static func samePatch(_ a:[UInt8],_ b:[UInt8],strict:Bool) -> Bool {
-        guard a.count==88*48,a.count==b.count else {return false}
-        let changed=Core.change(a,b)
-        if changed < (strict ? 0.035:0.10) {return true}
-        guard !strict else {return false}
-        var shift=0
-        for i in a.indices {shift+=Int(b[i])-Int(a[i])}
-        shift/=a.count
-        var absolute=0,edges=0,same=0,outliers=0
-        for y in 1..<47 {
-            for x in 1..<87 {
-                let i=y*88+x
-                let error=abs(Int(b[i])-Int(a[i])-shift)
-                absolute+=error
-                if error>32 {outliers+=1}
-                let ax=Int(a[i+1])-Int(a[i-1]), ay=Int(a[i+88])-Int(a[i-88])
-                let bx=Int(b[i+1])-Int(b[i-1]), by=Int(b[i+88])-Int(b[i-88])
-                let p=abs(ax)+abs(ay),q=abs(bx)+abs(by)
-                if max(p,q)>42 {
-                    edges+=1
-                    if min(p,q)>23 && ax*bx+ay*by>0 {same+=1}
-                }
+        guard a.count == 88 * 48, a.count == b.count else { return false }
+        return a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in
+                guard let ba = pa.baseAddress, let bb = pb.baseAddress else { return false }
+                return cpt_same_patch(ba, bb, pa.count, strict)
             }
         }
-        if edges>=32 {return same*100 >= edges*66 && absolute<86*46*25}
-        return abs(shift)<52 && absolute<86*46*10 && outliers<86
     }
 
     /// Computes remaining sleep duration (ms) for a non-conditional short `wait` anchored to screenshot

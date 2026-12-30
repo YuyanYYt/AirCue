@@ -155,17 +155,13 @@ private final class SingleFrameOutput:NSObject,SCStreamDelegate,SCStreamOutput,@
 
 enum WindowFrames {
     static func hasContent(_ sample:[UInt8])->Bool {
-        guard sample.count>20,let low=sample.min(),let high=sample.max(),Int(high)-Int(low)>22 else {return false}
+        guard sample.count > 20 else { return false }
         // Count both dark and light content so one black border around a
         // white sheet can't be mistaken for a rendered application.
-        var dark=0,light=0
-        let required=max(2,sample.count/350)
-        for pixel in sample {
-            if Int(pixel)-Int(low)>12 {light+=1}
-            if Int(high)-Int(pixel)>12 {dark+=1}
-            if dark>=required && light>=required {return true}
+        return sample.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return false }
+            return cpt_has_content(base, buf.count)
         }
-        return false
     }
     static func hasContent(luma320x200: [UInt8]) -> Bool {
         guard luma320x200.count == Picture.sampleWidth * Picture.sampleHeight else { return false }

@@ -117,6 +117,176 @@ struct KBTable: Identifiable, Equatable, Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// Renders up to `maxRows` (default 250) into Markdown; when the full table exceeds `maxChars`,
+    /// preserves the header/separator and selects the highest query-relevance rows (or balanced
+    /// head+tail rows if no query terms match) without ever dropping the table or slicing data rows mid-pipe.
+    func toMarkdownWindowed(
+        maxRows: Int = SessionKnowledgeBase.maxRowsPerTable,
+        maxChars: Int,
+        query: String = ""
+    ) -> String {
+        let capRows = max(0, min(maxRows, SessionKnowledgeBase.maxRowsPerTable))
+        let charBudget = max(96, maxChars)
+        let full = toMarkdown(maxRows: capRows)
+        if full.count <= charBudget {
+            return full
+        }
+
+        let colCount = columnCount
+        guard colCount > 0 else { return "" }
+        let normalizedHeaders: [String] = headers.isEmpty
+            ? (1...colCount).map { "列\($0)" }
+            : Self.padRow(headers, to: colCount)
+
+        let tableHead = "| " + normalizedHeaders.map(Self.escapeMarkdownCell).joined(separator: " | ") + " |"
+        let tableSep = "| " + Array(repeating: "---", count: colCount).joined(separator: " | ") + " |"
+        let baseHeaderLines = [tableHead, tableSep]
+        let baseHeaderBlock = baseHeaderLines.joined(separator: "\n")
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleHeaderLines: [String] = cleanTitle.isEmpty
+            ? baseHeaderLines
+            : ["### \(Self.escapeMarkdownCell(cleanTitle)) (\(id))", tableHead, tableSep]
+        let titleHeaderBlock = titleHeaderLines.joined(separator: "\n")
+
+        let candidateRows = Array(rows.prefix(capRows))
+        let renderedRows: [String] = candidateRows.map { row in
+            "| " + Self.padRow(row, to: colCount).map(Self.escapeMarkdownCell).joined(separator: " | ") + " |"
+        }
+
+        // Drop `### Title (id)` first if it overflows `charBudget` or crowds out row 0 while `tableHead + tableSep + row0` fits.
+        let minRowCost = renderedRows.first.map { 1 + $0.count } ?? 0
+        let useTitle: Bool
+        if cleanTitle.isEmpty {
+            useTitle = false
+        } else if titleHeaderBlock.count + minRowCost <= charBudget {
+            useTitle = true
+        } else if baseHeaderBlock.count + minRowCost <= charBudget {
+            useTitle = false
+        } else {
+            useTitle = titleHeaderBlock.count <= charBudget
+        }
+        let headerLines = useTitle ? titleHeaderLines : baseHeaderLines
+        let headerBlock = useTitle ? titleHeaderBlock : baseHeaderBlock
+
+        if headerBlock.count >= charBudget {
+            return String(headerBlock.prefix(max(1, charBudget - 1))) + "…"
+        }
+        guard !candidateRows.isEmpty else { return headerBlock }
+
+        let weightedQuery = SessionKnowledgeBase.tokenizeWeighted(query)
+        var queryWeights: [String: Double] = [:]
+        for item in weightedQuery {
+            queryWeights[item.token] = max(queryWeights[item.token] ?? 0.0, item.weight)
+        }
+
+        func footerLine(keptCount: Int, usedQuery: Bool) -> String {
+            let reason = usedQuery ? "按查询保留" : "保留关键"
+            return "…（共 \(rows.count) 行，\(reason) \(keptCount) 行）"
+        }
+
+        func canFitRow(_ rowIdx: Int, currentUsed: Int, currentCount: Int, usedQuery: Bool) -> Bool {
+            let nextCount = currentCount + 1
+            let rowCost = 1 + renderedRows[rowIdx].count
+            let footerCost = nextCount < rows.count ? (1 + footerLine(keptCount: nextCount, usedQuery: usedQuery).count) : 0
+            if headerBlock.count + currentUsed + rowCost + footerCost <= charBudget {
+                return true
+            }
+            // Accept row 0 without footer ONLY if the complete un-sliced row fits cleanly under `charBudget`.
+            if currentCount == 0 && headerBlock.count + rowCost <= charBudget {
+                return true
+            }
+            return false
+        }
+
+        var chosenIndices: [Int] = []
+        var usedRowChars = 0
+        var usedQuerySelection = false
+
+        if !queryWeights.isEmpty {
+            let scored: [(idx: Int, score: Double)] = candidateRows.enumerated().map { idx, row in
+                let rowTokens = Set(SessionKnowledgeBase.tokenize(row.joined(separator: " ")))
+                var s = 0.0
+                for tok in rowTokens {
+                    if let w = queryWeights[tok] { s += w }
+                }
+                return (idx, s)
+            }
+            let matching = scored.filter { $0.score > 0 }.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.idx < rhs.idx
+            }
+            if !matching.isEmpty {
+                usedQuerySelection = true
+                var pickedSet = Set<Int>()
+                for item in matching {
+                    if canFitRow(item.idx, currentUsed: usedRowChars, currentCount: chosenIndices.count, usedQuery: true) {
+                        chosenIndices.append(item.idx)
+                        pickedSet.insert(item.idx)
+                        usedRowChars += 1 + renderedRows[item.idx].count
+                    }
+                }
+                // Fill remaining room with top/bottom context rows if budget still allows.
+                var fillOrder: [Int] = []
+                if !pickedSet.contains(0) { fillOrder.append(0) }
+                if candidateRows.count > 1 && !pickedSet.contains(candidateRows.count - 1) {
+                    fillOrder.append(candidateRows.count - 1)
+                }
+                for idx in 1..<(candidateRows.count - 1) where !pickedSet.contains(idx) {
+                    fillOrder.append(idx)
+                }
+                for idx in fillOrder {
+                    if canFitRow(idx, currentUsed: usedRowChars, currentCount: chosenIndices.count, usedQuery: true) {
+                        chosenIndices.append(idx)
+                        pickedSet.insert(idx)
+                        usedRowChars += 1 + renderedRows[idx].count
+                    }
+                }
+            }
+        }
+
+        if chosenIndices.isEmpty {
+            // Balanced head + tail selection so opening records and bottom totals/summaries both stay visible.
+            var headIdx = 0
+            var tailIdx = candidateRows.count - 1
+            var takeHead = true
+            while headIdx <= tailIdx {
+                let idx = takeHead ? headIdx : tailIdx
+                if canFitRow(idx, currentUsed: usedRowChars, currentCount: chosenIndices.count, usedQuery: false) {
+                    chosenIndices.append(idx)
+                    usedRowChars += 1 + renderedRows[idx].count
+                    if takeHead { headIdx += 1 } else { tailIdx -= 1 }
+                    takeHead.toggle()
+                } else {
+                    break
+                }
+            }
+        }
+
+        chosenIndices.sort()
+        var outLines = headerLines
+        var currentLen = headerBlock.count
+        for idx in chosenIndices {
+            let line = renderedRows[idx]
+            outLines.append(line)
+            currentLen += 1 + line.count
+        }
+        if chosenIndices.count < rows.count {
+            let fLine = footerLine(keptCount: chosenIndices.count, usedQuery: usedQuerySelection)
+            if currentLen + 1 + fLine.count <= charBudget {
+                outLines.append(fLine)
+                currentLen += 1 + fLine.count
+            }
+        }
+        if !conflicts.isEmpty {
+            let conflictLine = "> ⚠️ 跨屏冲突：" + conflicts.prefix(2).joined(separator: "；")
+            if currentLen + 1 + conflictLine.count <= charBudget {
+                outLines.append(conflictLine)
+            }
+        }
+        return outLines.joined(separator: "\n")
+    }
+
     func toTSV(includeHeaders: Bool = true) -> String {
         let colCount = columnCount
         guard colCount > 0 else { return "" }
@@ -226,8 +396,829 @@ struct KBRecallResult: Equatable, Sendable {
     let totalPages: Int
     let totalTables: Int
     let totalDrafts: Int
+    let linkedSummary: String?
+
+    init(
+        query: String,
+        hits: [KBRecallHit],
+        formattedText: String,
+        anchors: [EvidenceAnchor],
+        totalPages: Int,
+        totalTables: Int,
+        totalDrafts: Int,
+        linkedSummary: String? = nil
+    ) {
+        self.query = query
+        self.hits = hits
+        self.formattedText = formattedText
+        self.anchors = anchors
+        self.totalPages = totalPages
+        self.totalTables = totalTables
+        self.totalDrafts = totalDrafts
+        self.linkedSummary = linkedSummary
+    }
 
     var isEmpty: Bool { hits.isEmpty }
+}
+
+// MARK: - HyMEM Zero-Regex Pure-RAM Cross-Page Symbolic Entity Graph
+
+/// Pure-RAM symbolic entity inverted graph linking pages via exact domain/path, version,
+/// issue/PR/commit/code identifier, currency, table-key, and named entities.
+/// - Zero regex: strictly single-pass `UnicodeScalar` scanning.
+/// - Strictly runs AFTER `sanitizeText`, `sanitizeChunkSeams`, and `sanitizeURL`.
+/// - Capped at `<= 32` entities per page; skips hub entities appearing in `> 8` pages during traversal.
+struct SymbolicEntityIndex: Sendable {
+    static let maxEntitiesPerPage = 32
+    static let maxHubPageCount = 8
+    static let maxLinkedSummaryChars = 120
+
+    struct EntityRecord: Equatable, Sendable {
+        let key: String
+        let display: String
+        let priority: Int
+    }
+
+    struct HopLink: Equatable, Sendable {
+        let fromPageRef: String
+        let toPageRef: String
+        let entityKey: String
+        let entityDisplay: String
+        let idf: Double
+        let boost: Double
+    }
+
+    private static let blockedFragments: [String] = [
+        "redacted", "已隐藏", "observation_only", "knowledge_index", "turn_context_delta",
+        "scratchpad_data", "password", "passwd", "apikey", "api_key", "access_token",
+        "refresh_token", "client_secret", "authorization", "bearer", "github_pat_"
+    ]
+
+    private static let genericStopwords: Set<String> = [
+        "the", "and", "for", "with", "from", "that", "this", "have", "will", "into",
+        "true", "false", "null", "none", "http", "https", "www", "html", "text",
+        "page", "home", "menu", "next", "prev", "back", "open", "close", "save",
+        "edit", "view", "help", "file", "data", "item", "list", "note", "info",
+        "table", "total", "count", "value", "price", "name", "type", "status",
+        "summary", "overview", "details", "description", "unknown", "default",
+        "概述", "简介", "说明", "备注", "详情", "总计", "合计", "小计", "项目",
+        "名称", "类型", "状态", "时间", "日期", "编号", "序号", "操作", "内容",
+        "正文", "标题", "目录", "首页", "更多", "全部", "其他", "其它", "未知"
+    ]
+
+    private static let knownCodeExtensions: Set<String> = [
+        "swift", "rs", "ts", "tsx", "js", "jsx", "py", "go", "java", "kt", "c", "h",
+        "cpp", "hpp", "json", "yaml", "yml", "toml", "md", "sql", "sh", "xml", "csv", "tsv"
+    ]
+
+    private var pageToEntities: [String: [String]] = [:]
+    private var entityToPages: [String: Set<String>] = [:]
+    private var entityDisplay: [String: String] = [:]
+
+    var entityCount: Int { entityToPages.count }
+    var indexedPageCount: Int { pageToEntities.count }
+
+    func entities(forPageRef pageRef: String) -> [String] {
+        pageToEntities[pageRef] ?? []
+    }
+
+    func displayName(forEntityKey key: String) -> String {
+        entityDisplay[key] ?? key
+    }
+
+    func pageRefs(forEntityKey key: String) -> Set<String> {
+        entityToPages[key] ?? []
+    }
+
+    func linkedPageRefs(forPageRef pageRef: String) -> Set<String> {
+        guard let keys = pageToEntities[pageRef] else { return [] }
+        var out = Set<String>()
+        for key in keys {
+            guard let pages = entityToPages[key], pages.count > 1, pages.count <= Self.maxHubPageCount else {
+                continue
+            }
+            for other in pages where other != pageRef {
+                out.insert(other)
+            }
+        }
+        return out
+    }
+
+    mutating func upsertPage(_ page: KBPage) {
+        removePage(page.pageRef)
+        let extracted = Self.extractEntities(from: page, maxEntities: Self.maxEntitiesPerPage)
+        guard !extracted.isEmpty else { return }
+        var keys: [String] = []
+        keys.reserveCapacity(extracted.count)
+        for rec in extracted {
+            keys.append(rec.key)
+            entityToPages[rec.key, default: []].insert(page.pageRef)
+            if entityDisplay[rec.key] == nil {
+                entityDisplay[rec.key] = rec.display
+            }
+        }
+        pageToEntities[page.pageRef] = keys
+    }
+
+    mutating func removePage(_ pageRef: String) {
+        guard let keys = pageToEntities.removeValue(forKey: pageRef) else { return }
+        for key in keys {
+            guard var postings = entityToPages[key] else { continue }
+            postings.remove(pageRef)
+            if postings.isEmpty {
+                entityToPages.removeValue(forKey: key)
+                entityDisplay.removeValue(forKey: key)
+            } else {
+                entityToPages[key] = postings
+            }
+        }
+    }
+
+    mutating func clearAll() {
+        pageToEntities.removeAll()
+        entityToPages.removeAll()
+        entityDisplay.removeAll()
+    }
+
+    /// Computes 1-hop entity boosts from seed pages: `0.45 * seedScore * idf_e`.
+    /// Ignores overly generic hub entities appearing in `> 8` pages.
+    func computeOneHopBoosts(
+        seedScoresByPage: [(pageRef: String, score: Double)],
+        totalPageCount: Int,
+        validPageRefs: Set<String>
+    ) -> (boostByPage: [String: Double], links: [HopLink]) {
+        guard !seedScoresByPage.isEmpty, totalPageCount >= 2 else { return ([:], []) }
+        let n = Double(max(1, totalPageCount))
+        var boostByPage: [String: Double] = [:]
+        var links: [HopLink] = []
+        var seenEdges = Set<String>()
+
+        for (seedRef, seedScore) in seedScoresByPage where seedScore > 0 {
+            guard let seedEntities = pageToEntities[seedRef], !seedEntities.isEmpty else { continue }
+            for key in seedEntities {
+                guard let postings = entityToPages[key], postings.count >= 2, postings.count <= Self.maxHubPageCount else {
+                    continue
+                }
+                let df = Double(postings.count)
+                let idf = log(1.0 + (n - df + 0.5) / (df + 0.5))
+                let hopBoost = 0.45 * seedScore * idf
+                guard hopBoost > 0 else { continue }
+                let display = entityDisplay[key] ?? key
+                for neighbor in postings where neighbor != seedRef && validPageRefs.contains(neighbor) {
+                    let edgeKey = "\(seedRef)|\(neighbor)|\(key)"
+                    guard seenEdges.insert(edgeKey).inserted else { continue }
+                    boostByPage[neighbor, default: 0.0] += hopBoost
+                    links.append(HopLink(
+                        fromPageRef: seedRef,
+                        toPageRef: neighbor,
+                        entityKey: key,
+                        entityDisplay: display,
+                        idf: idf,
+                        boost: hopBoost
+                    ))
+                }
+            }
+        }
+        return (boostByPage, links)
+    }
+
+    static func formatLinkedSummary(
+        links: [HopLink],
+        surfacedPageRefs: Set<String>,
+        maxChars: Int = maxLinkedSummaryChars
+    ) -> String? {
+        let cap = max(24, maxChars)
+        let relevant = links.filter { surfacedPageRefs.contains($0.toPageRef) }
+        guard !relevant.isEmpty else { return nil }
+
+        let ordered = relevant.sorted { lhs, rhs in
+            if lhs.boost != rhs.boost { return lhs.boost > rhs.boost }
+            if lhs.fromPageRef != rhs.fromPageRef { return lhs.fromPageRef < rhs.fromPageRef }
+            if lhs.toPageRef != rhs.toPageRef { return lhs.toPageRef < rhs.toPageRef }
+            return lhs.entityKey < rhs.entityKey
+        }
+
+        var seenPairs = Set<String>()
+        var items: [String] = []
+        let prefix = "[LINKED: "
+        let suffix = "]"
+
+        for link in ordered {
+            let a = min(link.fromPageRef, link.toPageRef)
+            let b = max(link.fromPageRef, link.toPageRef)
+            let dedupeKey = "\(a)|\(b)|\(link.entityKey)"
+            guard seenPairs.insert(dedupeKey).inserted else { continue }
+
+            let shortEntity = link.entityDisplay.count <= 20
+                ? link.entityDisplay
+                : String(link.entityDisplay.prefix(19)) + "…"
+            let candidateItem = "\(link.fromPageRef)↔\(link.toPageRef)(\(shortEntity))"
+            let nextJoined = items.isEmpty ? candidateItem : (items.joined(separator: ", ") + ", " + candidateItem)
+            if prefix.count + nextJoined.count + suffix.count <= cap {
+                items.append(candidateItem)
+            } else if items.isEmpty {
+                let avail = cap - prefix.count - suffix.count - link.fromPageRef.count - link.toPageRef.count - 3
+                if avail >= 3 {
+                    let clipped = String(link.entityDisplay.prefix(max(1, avail - 1))) + "…"
+                    items.append("\(link.fromPageRef)↔\(link.toPageRef)(\(clipped))")
+                }
+                break
+            } else {
+                break
+            }
+        }
+        guard !items.isEmpty else { return nil }
+        return prefix + items.joined(separator: ", ") + suffix
+    }
+
+    // MARK: - Zero-Regex Entity Extraction (Strictly Post-Sanitization)
+
+    static func extractEntities(from page: KBPage, maxEntities: Int = maxEntitiesPerPage) -> [EntityRecord] {
+        var ranked: [String: (display: String, priority: Int, freq: Int)] = [:]
+
+        func record(_ rawDisplay: String, priority: Int) {
+            let trimmed = rawDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 64 else { return }
+            let key = canonicalKey(trimmed)
+            guard isSafeEntity(key: key, raw: trimmed) else { return }
+            if var existing = ranked[key] {
+                existing.freq += 1
+                if priority > existing.priority {
+                    existing.priority = priority
+                    existing.display = trimmed
+                }
+                ranked[key] = existing
+            } else {
+                ranked[key] = (display: trimmed, priority: priority, freq: 1)
+            }
+        }
+
+        // 1. Sanitized page URL -> canonical host/path entity (no query params or credentials).
+        if let urlStr = page.urlSanitized, let urlEntity = normalizeURLEntity(urlStr) {
+            record(urlEntity, priority: 95)
+        }
+
+        // 2. Table titles & key-column (col 0) entities (high signal for cross-page tabular joins).
+        for table in page.tables {
+            let cleanTitle = table.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanTitle.count >= 2 && cleanTitle.count <= 28 {
+                record(cleanTitle, priority: 78)
+            }
+            for row in table.rows.prefix(64) {
+                guard let keyCell = row.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      keyCell.count >= 2, keyCell.count <= 32,
+                      !isPureNumberLike(keyCell) else { continue }
+                record(keyCell, priority: 84)
+            }
+        }
+
+        // 3. Headings & window title.
+        for heading in page.headings.prefix(16) {
+            extractFromText(heading, basePriorityBoost: 8, into: record)
+            let h = heading.trimmingCharacters(in: .whitespacesAndNewlines)
+            if h.count >= 2 && h.count <= 24 && isCompactNamedPhrase(h) {
+                record(h, priority: 72)
+            }
+        }
+        if !page.windowTitle.isEmpty {
+            extractFromText(page.windowTitle, basePriorityBoost: 6, into: record)
+        }
+
+        // 4. Body text: strictly prefer seam-sanitized `scrollChunks` when present so cross-seam secrets can never enter.
+        if !page.scrollChunks.isEmpty {
+            for chunk in page.scrollChunks {
+                extractFromText(chunk.text, basePriorityBoost: 0, into: record)
+            }
+        } else if !page.verbatimText.isEmpty {
+            extractFromText(page.verbatimText, basePriorityBoost: 0, into: record)
+        }
+
+        // Also scan non-key table cells for symbolic tokens (versions, IDs, currencies, URLs).
+        for table in page.tables {
+            for row in table.rows.prefix(64) {
+                for cell in row.dropFirst() where !cell.isEmpty {
+                    extractFromText(cell, basePriorityBoost: 2, into: record)
+                }
+            }
+        }
+
+        let sorted = ranked.map { (key: $0.key, display: $0.value.display, priority: $0.value.priority, freq: $0.value.freq) }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                if lhs.freq != rhs.freq { return lhs.freq > rhs.freq }
+                return lhs.key < rhs.key
+            }
+        return sorted.prefix(max(1, maxEntities)).map {
+            EntityRecord(key: $0.key, display: $0.display, priority: $0.priority)
+        }
+    }
+
+    static func extractEntities(fromText text: String, maxEntities: Int = maxEntitiesPerPage) -> [EntityRecord] {
+        let sanitizedText = SessionKnowledgeBase.sanitizeText(text)
+        var ranked: [String: (display: String, priority: Int, freq: Int)] = [:]
+        func record(_ rawDisplay: String, priority: Int) {
+            let trimmed = rawDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 64 else { return }
+            let key = canonicalKey(trimmed)
+            guard isSafeEntity(key: key, raw: trimmed) else { return }
+            if var existing = ranked[key] {
+                existing.freq += 1
+                if priority > existing.priority {
+                    existing.priority = priority
+                    existing.display = trimmed
+                }
+                ranked[key] = existing
+            } else {
+                ranked[key] = (display: trimmed, priority: priority, freq: 1)
+            }
+        }
+        extractFromText(sanitizedText, basePriorityBoost: 0, into: record)
+        let sorted = ranked.map { (key: $0.key, display: $0.value.display, priority: $0.value.priority, freq: $0.value.freq) }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                if lhs.freq != rhs.freq { return lhs.freq > rhs.freq }
+                return lhs.key < rhs.key
+            }
+        return sorted.prefix(max(1, maxEntities)).map {
+            EntityRecord(key: $0.key, display: $0.display, priority: $0.priority)
+        }
+    }
+
+    private static func extractFromText(
+        _ text: String,
+        basePriorityBoost: Int,
+        into emit: (String, Int) -> Void
+    ) {
+        guard !text.isEmpty else { return }
+        let scalars = Array(text.unicodeScalars)
+        let n = scalars.count
+        var i = 0
+
+        @inline(__always) func isDigit(_ u: UnicodeScalar) -> Bool { u.value >= 48 && u.value <= 57 }
+        @inline(__always) func isUpper(_ u: UnicodeScalar) -> Bool { u.value >= 65 && u.value <= 90 }
+        @inline(__always) func isLower(_ u: UnicodeScalar) -> Bool { u.value >= 97 && u.value <= 122 }
+        @inline(__always) func isLetter(_ u: UnicodeScalar) -> Bool { isUpper(u) || isLower(u) }
+        @inline(__always) func isAlnum(_ u: UnicodeScalar) -> Bool { isLetter(u) || isDigit(u) }
+        @inline(__always) func isTokenPart(_ u: UnicodeScalar) -> Bool {
+            isAlnum(u) || u == "_" || u == "-" || u == "." || u == "/" || u == ":" || u == "#"
+        }
+        @inline(__always) func isCJK(_ u: UnicodeScalar) -> Bool {
+            let v = u.value
+            return (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF) || (v >= 0xF900 && v <= 0xFAFF)
+        }
+
+        while i < n {
+            let u = scalars[i]
+
+            // Skip bracketed redaction/delimiter tags completely (`[REDACTED]`, `[已隐藏]`, `[OBSERVATION_ONLY]`, etc.)
+            if u == "[" || u == "［" {
+                var j = i + 1
+                while j < min(n, i + 48) && scalars[j] != "]" && scalars[j] != "］" && scalars[j] != "\n" {
+                    j += 1
+                }
+                if j < n && (scalars[j] == "]" || scalars[j] == "］") {
+                    let inner = String(String.UnicodeScalarView(scalars[(i + 1)..<j])).lowercased()
+                    if inner.contains("redacted")
+                        || inner.contains("已隐藏")
+                        || inner.contains("observation")
+                        || inner.contains("knowledge")
+                        || inner.contains("scratchpad")
+                        || inner.contains("turn_context") {
+                        i = j + 1
+                        continue
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            // 1. Quoted / bracketed CJK or mixed named entities: 「...」, 《...》, 【...】
+            if u == "「" || u == "《" || u == "【" {
+                let closeScalar: UnicodeScalar = (u == "「") ? "」" : (u == "《" ? "》" : "】")
+                var j = i + 1
+                while j < min(n, i + 32) && scalars[j] != closeScalar && scalars[j] != "\n" {
+                    j += 1
+                }
+                if j < n && scalars[j] == closeScalar {
+                    let inner = String(String.UnicodeScalarView(scalars[(i + 1)..<j])).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if inner.count >= 2 && inner.count <= 24 && !isPureNumberLike(inner) {
+                        emit(inner, 76 + basePriorityBoost)
+                    }
+                    i = j + 1
+                    continue
+                }
+                i += 1
+                continue
+            }
+
+            // 2. Currency values ($199.50, ¥399, €49.99, £120)
+            if u == "$" || u == "¥" || u == "￥" || u == "€" || u == "£" {
+                var j = i + 1
+                while j < n && scalars[j] == " " { j += 1 }
+                if j < n && isDigit(scalars[j]) {
+                    let numStart = j
+                    var hasDot = false
+                    while j < n {
+                        let cur = scalars[j]
+                        if isDigit(cur) {
+                            j += 1
+                        } else if cur == ",", j + 3 < n, isDigit(scalars[j + 1]), isDigit(scalars[j + 2]), isDigit(scalars[j + 3]) {
+                            j += 1
+                        } else if cur == ".", !hasDot, j + 1 < n, isDigit(scalars[j + 1]) {
+                            hasDot = true
+                            j += 1
+                        } else {
+                            break
+                        }
+                    }
+                    var numStr = String(String.UnicodeScalarView(scalars[numStart..<j])).replacingOccurrences(of: ",", with: "")
+                    if j < n && (scalars[j] == "万" || scalars[j] == "亿") {
+                        numStr.unicodeScalars.append(scalars[j])
+                        j += 1
+                    }
+                    let sym = (u == "￥") ? "¥" : String(u)
+                    emit(sym + numStr, 74 + basePriorityBoost)
+                    i = j
+                    continue
+                }
+                i += 1
+                continue
+            }
+
+            // 3. Issue/PR number `#1234` (preceded by start, whitespace, or punctuation)
+            if u == "#", i + 1 < n, isDigit(scalars[i + 1]),
+               (i == 0 || !isAlnum(scalars[i - 1])) {
+                var j = i + 1
+                while j < n && isDigit(scalars[j]) { j += 1 }
+                let digitLen = j - (i + 1)
+                if digitLen >= 2 && digitLen <= 7 {
+                    let tok = String(String.UnicodeScalarView(scalars[i..<j]))
+                    emit(tok, 88 + basePriorityBoost)
+                }
+                i = j
+                continue
+            }
+
+            // 4. ASCII symbolic / code / URL / version / identifier / proper-noun spans
+            if isAlnum(u) || u == "_" {
+                var j = i
+                while j < n && isTokenPart(scalars[j]) {
+                    // Stop before trailing punctuation like "." or ":" at end of sentence
+                    if (scalars[j] == "." || scalars[j] == ":" || scalars[j] == "/" || scalars[j] == "-" || scalars[j] == "#") {
+                        if j + 1 >= n || !(isAlnum(scalars[j + 1]) || scalars[j + 1] == "/" || scalars[j + 1] == "_") {
+                            break
+                        }
+                    }
+                    j += 1
+                }
+                // Trim trailing punctuation inside token
+                var end = j
+                while end > i && (scalars[end - 1] == "." || scalars[end - 1] == ":" || scalars[end - 1] == "/" || scalars[end - 1] == "-" || scalars[end - 1] == "#") {
+                    end -= 1
+                }
+                let rawTok = String(String.UnicodeScalarView(scalars[i..<end]))
+                let tokScalars = Array(scalars[i..<end])
+
+                if rawTok.count >= 2 {
+                    let lower = rawTok.lowercased()
+
+                    // 4a. URL / domain/path (`https://...`, `http://...`, `github.com/org/repo`)
+                    // Skip any inline `?query` / `#fragment` suffix cleanly so query params/tokens never enter the entity graph
+                    // while immediately-adjacent non-ASCII prose (e.g. `?id=1详情`) stays intact.
+                    if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+                        if let norm = normalizeURLEntity(rawTok) {
+                            emit(norm, 95 + basePriorityBoost)
+                        }
+                        var urlEnd = end
+                        if urlEnd < n && (scalars[urlEnd] == "?" || scalars[urlEnd] == "#") {
+                            while urlEnd < n {
+                                let cur = scalars[urlEnd]
+                                if !cur.isASCII || cur.properties.isWhitespace
+                                    || cur == ")" || cur == "]" || cur == ">" || cur == "\"" || cur == "'" || cur == "|" || cur == "`" {
+                                    break
+                                }
+                                urlEnd += 1
+                            }
+                        }
+                        i = max(urlEnd, i + 1)
+                        continue
+                    } else if rawTok.contains("/") && rawTok.contains(".") && !rawTok.hasPrefix("/") {
+                        if let norm = normalizeBareDomainPath(rawTok) {
+                            emit(norm, 92 + basePriorityBoost)
+                            var urlEnd = end
+                            if urlEnd < n && (scalars[urlEnd] == "?" || scalars[urlEnd] == "#") {
+                                while urlEnd < n {
+                                    let cur = scalars[urlEnd]
+                                    if !cur.isASCII || cur.properties.isWhitespace
+                                        || cur == ")" || cur == "]" || cur == ">" || cur == "\"" || cur == "'" || cur == "|" || cur == "`" {
+                                        break
+                                    }
+                                    urlEnd += 1
+                                }
+                            }
+                            i = max(urlEnd, i + 1)
+                            continue
+                        }
+                    }
+                    // 4b. File path / source filename (`Sources/DualBrain.swift`, `PageReader.swift`, `lib.rs`)
+                    else if let dotIdx = rawTok.lastIndex(of: "."),
+                            knownCodeExtensions.contains(String(rawTok[rawTok.index(after: dotIdx)...]).lowercased()),
+                            rawTok.count >= 4 {
+                        emit(rawTok, 90 + basePriorityBoost)
+                    }
+                    // 4c. Version string (`v0.7.1`, `v1.2`, `14.2.0`, `v2.0.1-beta.1`)
+                    else if isVersionToken(tokScalars) {
+                        emit(rawTok, 91 + basePriorityBoost)
+                    }
+                    // 4d. Issue / PR / Order / Error code (`ORD-9821`, `PR#42`, `CVE-2026-1234`, `ERR_TIMEOUT`, `CP5-W3`)
+                    else if isStructuredCodeIdentifier(tokScalars) {
+                        emit(rawTok, 93 + basePriorityBoost)
+                    }
+                    // 4e. Git commit SHA (7..12 mixed hex, or 40-char full hex canonicalized to 7-char)
+                    else if isCommitHashToken(tokScalars) {
+                        let canonical = tokScalars.count >= 12 ? String(rawTok.prefix(7)).lowercased() : lower
+                        emit(canonical, 89 + basePriorityBoost)
+                    }
+                    // 4f. CamelCase / PascalCase / snake_case code symbol (`SessionKnowledgeBase`, `max_screens`)
+                    else if isCodeSymbolToken(tokScalars) {
+                        emit(rawTok, 86 + basePriorityBoost)
+                    }
+                    // 4g. All-caps acronym (e.g. `SIMD`, `NEON`, `SSRF`, `BM25`, `HTTP2`)
+                    else if tokScalars.count >= 2 && tokScalars.count <= 8
+                                && tokScalars.allSatisfy({ isUpper($0) || isDigit($0) })
+                                && tokScalars.contains(where: isUpper)
+                                && !isPageOrTableRef(tokScalars) {
+                        emit(rawTok, 70 + basePriorityBoost)
+                    }
+                    // 4h. Multi-word Capitalized Proper Noun (`AirCue Pro`, `Apple Silicon`, `GitHub Actions`)
+                    else if tokScalars.count >= 2 && isUpper(tokScalars[0]) && tokScalars.dropFirst().contains(where: isLower) {
+                        var phraseEnd = end
+                        var words = 1
+                        var cursor = end
+                        while words < 3 && cursor + 1 < n && scalars[cursor] == " " && isUpper(scalars[cursor + 1]) {
+                            var wEnd = cursor + 1
+                            while wEnd < n && isAlnum(scalars[wEnd]) { wEnd += 1 }
+                            if wEnd > cursor + 1 {
+                                phraseEnd = wEnd
+                                cursor = wEnd
+                                words += 1
+                            } else {
+                                break
+                            }
+                        }
+                        if words >= 2 {
+                            let phrase = String(String.UnicodeScalarView(scalars[i..<phraseEnd]))
+                            emit(phrase, 77 + basePriorityBoost)
+                            i = phraseEnd
+                            continue
+                        } else if rawTok.count >= 4 {
+                            emit(rawTok, 64 + basePriorityBoost)
+                        }
+                    }
+                    // 4i. Bare number immediately followed by CJK currency (`399元`, `1284万元`, `1284 万元`, `2.5亿元`) -> canonical `¥...`
+                    else if isPureNumberLike(rawTok), end < n {
+                        var currEnd = end
+                        if currEnd < n && scalars[currEnd] == " " {
+                            currEnd += 1
+                        }
+                        var multStr = ""
+                        if currEnd < n && (scalars[currEnd] == "万" || scalars[currEnd] == "亿") {
+                            multStr = String(scalars[currEnd])
+                            currEnd += 1
+                        }
+                        if currEnd < n && scalars[currEnd] == "元" {
+                            let cleanNum = rawTok.replacingOccurrences(of: ",", with: "")
+                            emit("¥" + cleanNum + multStr, 74 + basePriorityBoost)
+                            i = currEnd + 1
+                            continue
+                        }
+                    }
+                }
+                i = max(end, i + 1)
+                continue
+            }
+
+            // 5. Compact CJK named entities (bounded by start/end/space/punctuation/ASCII/digits)
+            if isCJK(u) {
+                var j = i
+                while j < n && isCJK(scalars[j]) { j += 1 }
+                let len = j - i
+                if len >= 2 && len <= 8 && basePriorityBoost > 0 {
+                    let word = String(String.UnicodeScalarView(scalars[i..<j]))
+                    emit(word, 68 + basePriorityBoost)
+                } else if len >= 2 && len <= 6 {
+                    let word = String(String.UnicodeScalarView(scalars[i..<j]))
+                    emit(word, 52)
+                }
+                i = j
+                continue
+            }
+
+            i += 1
+        }
+    }
+
+    private static func canonicalKey(_ raw: String) -> String {
+        raw.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
+    private static func isSafeEntity(key: String, raw: String) -> Bool {
+        guard key.count >= 2, key.count <= 64 else { return false }
+        if genericStopwords.contains(key) { return false }
+        if key.hasPrefix("sk-") || key.hasPrefix("ark-") || key.hasPrefix("ghp_") || key.hasPrefix("eyj") {
+            return false
+        }
+        for frag in blockedFragments where key.contains(frag) {
+            return false
+        }
+        if raw.contains("[REDACTED") || raw.contains("已隐藏") || raw.contains("［") || raw.contains("］") {
+            return false
+        }
+        return true
+    }
+
+    private static func normalizeURLEntity(_ raw: String) -> String? {
+        guard let sanitized = SessionKnowledgeBase.sanitizeURL(raw),
+              let comps = URLComponents(string: sanitized),
+              let rawHost = comps.host, !rawHost.isEmpty else {
+            return nil
+        }
+        let host = rawHost.lowercased().hasPrefix("www.") ? String(rawHost.dropFirst(4)).lowercased() : rawHost.lowercased()
+        let segs = comps.path.split(separator: "/").prefix(2).map(String.init)
+        let combined = segs.isEmpty ? host : "\(host)/\(segs.joined(separator: "/"))"
+        return combined.count <= 64 ? combined : String(combined.prefix(64))
+    }
+
+    private static func normalizeBareDomainPath(_ raw: String) -> String? {
+        let lower = raw.lowercased()
+        guard let slashIdx = lower.firstIndex(of: "/") else { return nil }
+        let hostPart = String(lower[..<slashIdx])
+        guard hostPart.contains("."), !hostPart.hasPrefix("."), !hostPart.hasSuffix(".") else { return nil }
+        let tlds: Set<String> = ["com", "org", "io", "dev", "ai", "cn", "net", "gov", "edu", "app", "co"]
+        guard let lastDot = hostPart.lastIndex(of: "."),
+              tlds.contains(String(hostPart[hostPart.index(after: lastDot)...])) else {
+            return nil
+        }
+        let cleanHost = hostPart.hasPrefix("www.") ? String(hostPart.dropFirst(4)) : hostPart
+        let pathPart = String(lower[lower.index(after: slashIdx)...])
+        let segs = pathPart.split(separator: "/").prefix(2).map(String.init)
+        guard !segs.isEmpty else { return cleanHost }
+        let combined = "\(cleanHost)/\(segs.joined(separator: "/"))"
+        return combined.count <= 64 ? combined : String(combined.prefix(64))
+    }
+
+    private static func isVersionToken(_ scalars: [UnicodeScalar]) -> Bool {
+        guard scalars.count >= 3 else { return false }
+        @inline(__always) func isDigit(_ u: UnicodeScalar) -> Bool { u.value >= 48 && u.value <= 57 }
+        var start = 0
+        let hasVPrefix = (scalars[0] == "v" || scalars[0] == "V")
+        if hasVPrefix {
+            guard scalars.count >= 4, isDigit(scalars[1]) else { return false }
+            start = 1
+        } else {
+            guard isDigit(scalars[0]) else { return false }
+        }
+        var dotCount = 0
+        var prevDot = false
+        var digitGroups = 0
+        var inDigits = false
+        for idx in start..<scalars.count {
+            let u = scalars[idx]
+            if isDigit(u) {
+                if !inDigits { digitGroups += 1; inDigits = true }
+                prevDot = false
+            } else if u == "." {
+                if prevDot || !inDigits { return false }
+                dotCount += 1
+                prevDot = true
+                inDigits = false
+            } else if u == "-" && dotCount >= (hasVPrefix ? 1 : 2) {
+                break // pre-release suffix like -beta.1 or -rc1
+            } else {
+                return false
+            }
+        }
+        if prevDot { return false }
+        if hasVPrefix { return dotCount >= 1 && dotCount <= 3 && digitGroups >= 2 }
+        return dotCount == 2 && digitGroups == 3
+    }
+
+    private static func isStructuredCodeIdentifier(_ scalars: [UnicodeScalar]) -> Bool {
+        guard scalars.count >= 4 else { return false }
+        @inline(__always) func isDigit(_ u: UnicodeScalar) -> Bool { u.value >= 48 && u.value <= 57 }
+        @inline(__always) func isUpper(_ u: UnicodeScalar) -> Bool { u.value >= 65 && u.value <= 90 }
+        @inline(__always) func isLetter(_ u: UnicodeScalar) -> Bool { isUpper(u) || (u.value >= 97 && u.value <= 122) }
+
+        // e.g. PR#42, ISSUE#128
+        if let hashIdx = scalars.firstIndex(of: "#"), hashIdx >= 1, hashIdx + 1 < scalars.count {
+            let prefix = scalars[..<hashIdx]
+            let suffix = scalars[(hashIdx + 1)...]
+            if prefix.allSatisfy(isLetter) && suffix.allSatisfy(isDigit) {
+                return true
+            }
+        }
+
+        // e.g. ORD-9821, CVE-2026-1234, CP5-W3, JIRA-102, HTTP-502, ERR_TIMEOUT
+        let hasSep = scalars.contains("-") || scalars.contains("_")
+        guard hasSep else { return false }
+        var hasUpper = false
+        var hasDigit = false
+        var hasLetter = false
+        for u in scalars {
+            if isUpper(u) { hasUpper = true; hasLetter = true }
+            else if isLetter(u) { hasLetter = true }
+            else if isDigit(u) { hasDigit = true }
+            else if u != "-" && u != "_" { return false }
+        }
+        // Reject pure dates (`2026-12-31`) and secret prefixes (`sk-...`).
+        guard hasLetter else { return false }
+        if scalars[0] == "s" && scalars[1] == "k" && scalars[2] == "-" { return false }
+        if hasUpper && hasDigit { return true }
+        // ALL_CAPS_CONSTANT like `OLDEST_CHUNK_DROP`, `ERR_TIMEOUT`
+        if scalars.contains("_") && scalars.allSatisfy({ isUpper($0) || isDigit($0) || $0 == "_" }) && scalars.count >= 5 {
+            return true
+        }
+        return false
+    }
+
+    private static func isCommitHashToken(_ scalars: [UnicodeScalar]) -> Bool {
+        let len = scalars.count
+        guard (len >= 7 && len <= 12) || len == 40 else { return false }
+        var digitCount = 0
+        var hexAlphaCount = 0
+        for u in scalars {
+            if u.value >= 48 && u.value <= 57 {
+                digitCount += 1
+            } else if (u.value >= 97 && u.value <= 102) || (u.value >= 65 && u.value <= 70) {
+                hexAlphaCount += 1
+            } else {
+                return false
+            }
+        }
+        return digitCount >= 2 && hexAlphaCount >= 2
+    }
+
+    private static func isCodeSymbolToken(_ scalars: [UnicodeScalar]) -> Bool {
+        guard scalars.count >= 4 else { return false }
+        @inline(__always) func isDigit(_ u: UnicodeScalar) -> Bool { u.value >= 48 && u.value <= 57 }
+        @inline(__always) func isUpper(_ u: UnicodeScalar) -> Bool { u.value >= 65 && u.value <= 90 }
+        @inline(__always) func isLower(_ u: UnicodeScalar) -> Bool { u.value >= 97 && u.value <= 122 }
+        @inline(__always) func isAlnum(_ u: UnicodeScalar) -> Bool { isUpper(u) || isLower(u) || isDigit(u) }
+
+        guard scalars.allSatisfy({ isAlnum($0) || $0 == "_" }) else { return false }
+        if scalars.contains("_") {
+            let parts = scalars.split(separator: "_")
+            return parts.count >= 2 && parts.allSatisfy { !$0.isEmpty } && scalars.contains(where: { isLower($0) || isUpper($0) })
+        }
+        // CamelCase / PascalCase internal transition (`aB` or `ABc`)
+        var hasLower = false
+        var hasInternalUpper = false
+        for idx in scalars.indices {
+            if isLower(scalars[idx]) { hasLower = true }
+            if idx > 0 && isUpper(scalars[idx]) && isLower(scalars[idx - 1]) {
+                hasInternalUpper = true
+            }
+            if idx > 1 && isLower(scalars[idx]) && isUpper(scalars[idx - 1]) && isUpper(scalars[idx - 2]) {
+                hasInternalUpper = true
+            }
+        }
+        return hasLower && hasInternalUpper
+    }
+
+    private static func isPageOrTableRef(_ scalars: [UnicodeScalar]) -> Bool {
+        guard scalars.count >= 2 else { return false }
+        let restDigits: (ArraySlice<UnicodeScalar>) -> Bool = { slice in
+            !slice.isEmpty && slice.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+        }
+        if (scalars[0] == "P" || scalars[0] == "T" || scalars[0] == "D") && restDigits(scalars.dropFirst()) {
+            return true
+        }
+        if scalars.count >= 3 && scalars[0] == "T" && scalars[1] == "D" && restDigits(scalars.dropFirst(2)) {
+            return true
+        }
+        return false
+    }
+
+    private static func isPureNumberLike(_ text: String) -> Bool {
+        var hasDigit = false
+        for u in text.unicodeScalars {
+            if u.value >= 48 && u.value <= 57 {
+                hasDigit = true
+            } else if u == "." || u == "," || u == "-" || u == "+" || u == "%" || u == " " {
+                continue
+            } else {
+                return false
+            }
+        }
+        return hasDigit
+    }
+
+    private static func isCompactNamedPhrase(_ text: String) -> Bool {
+        if text.contains("。") || text.contains("，") || text.contains("！") || text.contains("？") {
+            return false
+        }
+        return !isPureNumberLike(text)
+    }
 }
 
 /// Strictly RAM-only, thread-safe long-horizon knowledge store shared by passive OCR harvesting,
@@ -311,6 +1302,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
     private var docIDsByOwner: [String: [Int]] = [:]
     private var invertedIndex: [String: [Int: Double]] = [:]
     private var totalDocLength: Int = 0
+    private var entityIndex = SymbolicEntityIndex()
 
     init(
         maxPages: Int = defaultMaxPages,
@@ -338,6 +1330,17 @@ final class SessionKnowledgeBase: @unchecked Sendable {
     var pageCount: Int { lock.withLock { pagesByRef.count } }
     var tableCount: Int { lock.withLock { tablesByID.count } }
     var draftCount: Int { lock.withLock { draftsByID.count } }
+    var entityCount: Int { lock.withLock { entityIndex.entityCount } }
+
+    func entities(forPageRef pageRef: String) -> [String] {
+        let key = pageRef.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return lock.withLock { entityIndex.entities(forPageRef: key) }
+    }
+
+    func linkedPageRefs(forPageRef pageRef: String) -> Set<String> {
+        let key = pageRef.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return lock.withLock { entityIndex.linkedPageRefs(forPageRef: key) }
+    }
 
     func nextTableIDHint() -> Int {
         lock.withLock { nextTableSequence }
@@ -429,6 +1432,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             docsByID.removeAll()
             docIDsByOwner.removeAll()
             invertedIndex.removeAll()
+            entityIndex.clearAll()
             totalDocLength = 0
             nextPageSequence = 1
             nextTableSequence = 1
@@ -782,19 +1786,133 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 }
             }
 
-            let ranked = scores.sorted { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                return lhs.key > rhs.key
-            }.prefix(clampedLimit)
+            // 5. HyMEM 1-Hop Symbolic Entity Graph Boost (`0.45 * seedScore * idf_e`, strictly clamped < topBM25Score)
+            var hopLinks: [SymbolicEntityIndex.HopLink] = []
+            var linkedEntityTokensByPage: [String: [String]] = [:]
+            if (normPageRef == nil || normPageRef!.isEmpty), !scores.isEmpty, pagesByRef.count >= 2 {
+                var topBM25Score = 0.0
+                var topBM25DocID = -1
+                var bestBM25ByPage: [String: Double] = [:]
+                for (docID, score) in scores {
+                    if score > topBM25Score || (score == topBM25Score && docID > topBM25DocID) {
+                        topBM25Score = score
+                        topBM25DocID = docID
+                    }
+                    if let doc = docsByID[docID], pagesByRef[doc.ownerRef] != nil {
+                        if score > (bestBM25ByPage[doc.ownerRef] ?? 0.0) {
+                            bestBM25ByPage[doc.ownerRef] = score
+                        }
+                    }
+                }
+                let seeds = bestBM25ByPage
+                    .sorted { lhs, rhs in
+                        if lhs.value != rhs.value { return lhs.value > rhs.value }
+                        return lhs.key < rhs.key
+                    }
+                    .prefix(6)
+                    .map { (pageRef: $0.key, score: $0.value) }
+
+                let validPages = Set(pagesByRef.keys)
+                let (boostByPage, computedLinks) = entityIndex.computeOneHopBoosts(
+                    seedScoresByPage: seeds,
+                    totalPageCount: pagesByRef.count,
+                    validPageRefs: validPages
+                )
+                hopLinks = computedLinks
+
+                // Strictly clamp graph-boosted scores below `topBM25Score` so exact literal BM25 #1 is NEVER displaced.
+                let graphCeiling = topBM25Score > 0 ? min(topBM25Score * 0.999, topBM25Score.nextDown) : 0.0
+                if graphCeiling > 0 {
+                    var bestLinkEntityByTarget: [String: (entityKey: String, display: String, boost: Double)] = [:]
+                    for link in computedLinks {
+                        if let prev = bestLinkEntityByTarget[link.toPageRef] {
+                            if link.boost > prev.boost {
+                                bestLinkEntityByTarget[link.toPageRef] = (link.entityKey, link.entityDisplay, link.boost)
+                            }
+                        } else {
+                            bestLinkEntityByTarget[link.toPageRef] = (link.entityKey, link.entityDisplay, link.boost)
+                        }
+                    }
+
+                    for (targetPageRef, rawBoost) in boostByPage where rawBoost > 0 {
+                        guard let ownerDocIDs = docIDsByOwner[targetPageRef], !ownerDocIDs.isEmpty else { continue }
+                        let bridgeInfo = bestLinkEntityByTarget[targetPageRef]
+                        let bridgeTokens = bridgeInfo.map { Self.tokenize($0.display) } ?? []
+                        if !bridgeTokens.isEmpty {
+                            linkedEntityTokensByPage[targetPageRef] = bridgeTokens
+                        }
+
+                        // Select best representative doc on `targetPageRef` (preferring existing BM25 hit or bridging entity chunk).
+                        var chosenDocID: Int?
+                        var bestFitScore = -1.0
+                        for candidateID in ownerDocIDs {
+                            guard let doc = docsByID[candidateID] else { continue }
+                            if let sec = normSection, !sec.isEmpty {
+                                let matched: Bool
+                                if let cached = sectionMatches[candidateID] {
+                                    matched = cached
+                                } else {
+                                    switch doc.kind {
+                                    case .chunk(_, _, let heading, _), .page(_, let heading, _):
+                                        matched = heading.lowercased().contains(sec) || doc.previewText.lowercased().contains(sec)
+                                    case .table(_, _, let title, _):
+                                        matched = title.lowercased().contains(sec) || doc.previewText.lowercased().contains(sec)
+                                    case .draft:
+                                        matched = false
+                                    }
+                                    sectionMatches[candidateID] = matched
+                                }
+                                if !matched { continue }
+                            }
+                            var fit = scores[candidateID] ?? 0.0
+                            if let key = bridgeInfo?.entityKey, doc.termFreqs[key] != nil {
+                                fit += 2.0
+                            }
+                            for bt in bridgeTokens where doc.termFreqs[bt] != nil {
+                                fit += 0.5
+                            }
+                            if fit > bestFitScore {
+                                bestFitScore = fit
+                                chosenDocID = candidateID
+                            }
+                        }
+
+                        guard let docID = chosenDocID, docID != topBM25DocID else { continue }
+                        let baseScore = scores[docID] ?? 0.0
+                        if baseScore < graphCeiling {
+                            scores[docID] = min(baseScore + rawBoost, graphCeiling)
+                        }
+                    }
+                }
+            }
+
+            // 6. Two-Pass Round-Robin Per-Page Diversity Floor:
+            // Pass 1 picks the #1 doc per distinct page/owner in descending score order (never displacing BM25 #1);
+            // Pass 2 fills remaining slots round-robin across owners so one long page cannot monopolize all slots.
+            let ranked = Self.selectDiverseRankedDocs(
+                scores: scores,
+                docsByID: docsByID,
+                limit: clampedLimit
+            )
+
+            let surfacedPages = Set(ranked.compactMap { docsByID[$0.docID]?.ownerRef })
+            let linkedLine = SymbolicEntityIndex.formatLinkedSummary(
+                links: hopLinks,
+                surfacedPageRefs: surfacedPages,
+                maxChars: SymbolicEntityIndex.maxLinkedSummaryChars
+            )
 
             var hits: [KBRecallHit] = []
             var anchors: [EvidenceAnchor] = []
             var blocks: [String] = []
-            var remaining = Self.maxRecallOutputChars
+            let linkedReserve = linkedLine.map { $0.count + 2 } ?? 0
+            var remaining = max(120, Self.maxRecallOutputChars - linkedReserve)
 
             for (docID, score) in ranked {
                 guard let doc = docsByID[docID], remaining > 40 else { continue }
-                let hit = buildRecallHitLocked(doc: doc, score: score, queryTokens: queryTokens, maxChars: min(remaining, 1_100))
+                let extraTokens = linkedEntityTokensByPage[doc.ownerRef] ?? []
+                let windowTokens = extraTokens.isEmpty ? queryTokens : (queryTokens + extraTokens)
+                let hit = buildRecallHitLocked(doc: doc, score: score, queryTokens: windowTokens, maxChars: min(remaining, 1_100))
                 hits.append(hit)
                 if !hit.pageRef.isEmpty {
                     pinPageLocked(hit.pageRef)
@@ -815,6 +1933,10 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 }
             }
 
+            if let linkedLine, !blocks.isEmpty {
+                blocks.append(linkedLine)
+            }
+
             return KBRecallResult(
                 query: cleanQuery,
                 hits: hits,
@@ -822,9 +1944,59 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 anchors: anchors,
                 totalPages: totalPages,
                 totalTables: totalTables,
-                totalDrafts: totalDrafts
+                totalDrafts: totalDrafts,
+                linkedSummary: linkedLine
             )
         }
+    }
+
+    private static func selectDiverseRankedDocs(
+        scores: [Int: Double],
+        docsByID: [Int: IndexDoc],
+        limit: Int
+    ) -> [(docID: Int, score: Double)] {
+        guard !scores.isEmpty, limit > 0 else { return [] }
+        var buckets: [String: [(docID: Int, score: Double)]] = [:]
+        for (docID, score) in scores {
+            guard let doc = docsByID[docID] else { continue }
+            buckets[doc.ownerRef, default: []].append((docID, score))
+        }
+        var orderedOwners: [(owner: String, docs: [(docID: Int, score: Double)])] = buckets.map { owner, docs in
+            let sortedDocs = docs.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.docID > rhs.docID
+            }
+            return (owner, sortedDocs)
+        }
+        orderedOwners.sort { lhs, rhs in
+            let a = lhs.docs[0]
+            let b = rhs.docs[0]
+            if a.score != b.score { return a.score > b.score }
+            return a.docID > b.docID
+        }
+
+        var selected: [(docID: Int, score: Double)] = []
+        selected.reserveCapacity(min(limit, scores.count))
+
+        // Pass 1: 1 top doc per distinct owner (diversity floor).
+        for entry in orderedOwners {
+            if selected.count >= limit { return selected }
+            selected.append(entry.docs[0])
+        }
+
+        // Pass 2: Round-robin remaining slots across owners in descending owner-rank order.
+        var round = 1
+        while selected.count < limit {
+            var addedThisRound = false
+            for entry in orderedOwners where round < entry.docs.count {
+                selected.append(entry.docs[round])
+                addedThisRound = true
+                if selected.count >= limit { break }
+            }
+            if !addedThisRound { break }
+            round += 1
+        }
+        return selected
     }
 
     /// Returns untruncated verbatim content + markdown tables (up to `maxTotalChars`, default 100,000)
@@ -847,7 +2019,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             if !page.tables.isEmpty {
                 sectionLines.append("结构化表格：")
                 for table in page.tables {
-                    sectionLines.append(table.toMarkdown(maxRows: 64))
+                    sectionLines.append(table.toMarkdown(maxRows: Self.maxRowsPerTable))
                 }
             }
             if !page.verbatimText.isEmpty {
@@ -1511,6 +2683,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         pinOrder.removeAll { $0 == pageRef }
         removeTablesLocked(forPageRef: pageRef)
         removeDocsLocked(ownerRef: pageRef)
+        entityIndex.removePage(pageRef)
     }
 
     private func currentPageTotalCharsLocked() -> Int {
@@ -1633,6 +2806,9 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 previewText: table.toMarkdown(maxRows: 12)
             )
         }
+
+        // Update HyMEM pure-RAM symbolic entity graph strictly AFTER `sanitizeText` / `sanitizeChunkSeams` / `sanitizeURL`.
+        entityIndex.upsertPage(page)
     }
 
     private func reindexDraftLocked(_ draft: KBDraft) {

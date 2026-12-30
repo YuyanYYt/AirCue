@@ -164,10 +164,12 @@ import Carbon
 
     typealias Capture = @Sendable (pid_t, Int, Double) async throws -> Observation
     typealias FocusCheck = @Sendable (pid_t) async -> Bool
+    typealias SequenceSnapshot = @Sendable () -> (frontmostPID: pid_t, windowTopologySeq: UInt64, focusSeq: UInt64)
     private let capture: Capture
     private let resolve: () -> Result<Surface, SurfaceIssue>
     private let receivesPoint: (Surface, CGPoint) -> Bool
     private let focusClear: FocusCheck
+    private let sequenceSnapshot: SequenceSnapshot
     enum Mode { case webrtc, prefetchOnly }
     private var mode: Mode = .webrtc
     /// When continuous WebRTC `SCStream` (`ScreenVideoCapturer.start`) is active (e.g. OpenAI Live V1 `watch`),
@@ -221,7 +223,7 @@ import Carbon
     private var previous: (surface: Surface, sample: [UInt8])?
     private var previousWarm: (surface: Surface, sample: [UInt8], width: Int, height: Int, warmedAt: ContinuousClock.Instant, state: WarmStamp)?
     private var lastFrameSubmittedAt: ContinuousClock.Instant?
-    private var cached: (surface: Surface, frame: Observation, until: ContinuousClock.Instant)?
+    private var cached: (surface: Surface, frame: Observation, until: ContinuousClock.Instant, windowTopologySeq: UInt64, focusSeq: UInt64)?
     private var expiry: Task<Void, Never>?
 
     convenience init(replyBackdrop: ReplyBackdrop? = nil, desktop: DesktopCapture? = nil) {
@@ -302,17 +304,20 @@ import Carbon
 
     convenience init(capture: @escaping Capture, foreground: @escaping () -> Surface?,
                      focusClear: @escaping FocusCheck = { _ in true },
-                     receivesPoint: @escaping (Surface, CGPoint) -> Bool = { _, _ in true }) {
+                     receivesPoint: @escaping (Surface, CGPoint) -> Bool = { _, _ in true },
+                     sequenceSnapshot: @escaping SequenceSnapshot = { LiveSurfaceMonitor.shared.sequenceSnapshot() }) {
         self.init(capture:capture, resolve:{ foreground().map(Result.success) ?? .failure(.unavailable) },
-                  focusClear:focusClear, receivesPoint:receivesPoint)
+                  focusClear:focusClear, receivesPoint:receivesPoint, sequenceSnapshot:sequenceSnapshot)
     }
 
     private init(capture: @escaping Capture, resolve: @escaping () -> Result<Surface, SurfaceIssue>,
-                 focusClear: @escaping FocusCheck, receivesPoint: @escaping (Surface, CGPoint) -> Bool) {
+                 focusClear: @escaping FocusCheck, receivesPoint: @escaping (Surface, CGPoint) -> Bool,
+                 sequenceSnapshot: @escaping SequenceSnapshot = { LiveSurfaceMonitor.shared.sequenceSnapshot() }) {
         self.capture = capture
         self.resolve = resolve
         self.receivesPoint = receivesPoint
         self.focusClear = focusClear
+        self.sequenceSnapshot = sequenceSnapshot
     }
 
     func currentSurface() -> Surface? {
@@ -373,6 +378,7 @@ import Carbon
         previousWarm = nil
         lastFrameSubmittedAt = nil
         discardCache()
+        VisualSearch.clearCache(reason: "live_scene_reset")
     }
 
     func request(_ reason: Reason) {
@@ -431,7 +437,13 @@ import Carbon
         revision &+= 1
         if reason != .speechEnd { discardEvidence() }
         if previousWarm?.surface != surface { previousWarm = nil }
-        discardCache()
+        let keepCachedForSpeechReuse = !directClicksEnabled
+            && reason == .speech
+            && cached?.surface == surface
+            && (cached.map { ContinuousClock.now < $0.until } ?? false)
+        if !keepCachedForSpeechReuse {
+            discardCache()
+        }
         // For a short utterance speechEnd can supersede a capture still in
         // flight. Only a coalesced start on this exact surface can grant
         // one-use evidence. An isolated end event never can.
@@ -459,9 +471,80 @@ import Carbon
             }
             let start = ContinuousClock.now
             nextCapture = start + .milliseconds(180)
+            let isPrefetchOnly = effectiveMode == .prefetchOnly
+            let cachedReuseEntry: (frame: Observation, windowTopologySeq: UInt64, focusSeq: UInt64)? = {
+                guard !directClicksEnabled,
+                      event.reason == .speech,
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked,
+                      let entry = cached,
+                      entry.surface == event.surface,
+                      start < entry.until,
+                      let prev = previous,
+                      prev.surface == event.surface else {
+                    return nil
+                }
+                let seqNow = sequenceSnapshot()
+                guard entry.windowTopologySeq == seqNow.windowTopologySeq,
+                      entry.focusSeq == seqNow.focusSeq else {
+                    return nil
+                }
+                let frame = entry.frame
+                guard !frame.ax.secure,
+                      !frame.limitedSharing,
+                      !PrivacySurfacePolicy.isEphemeralOnly(frame: frame),
+                      frame.hasStructure else {
+                    return nil
+                }
+                let elapsedOk: Bool
+                if let submittedAt = lastFrameSubmittedAt {
+                    elapsedOk = submittedAt.duration(to: start) < .milliseconds(2500)
+                } else {
+                    let age = -frame.captured.timeIntervalSinceNow
+                    elapsedOk = age >= 0 && age < 2.5
+                }
+                guard elapsedOk else { return nil }
+                let isCaretActive = TextInputGate.isEditableFocus(in: frame, secureEventInput: false)
+                    || (frame.ax.focusedIsEditable == true)
+                    || (frame.ax.focusedEditableAncestor == true)
+                guard !isCaretActive else { return nil }
+                guard Core.change(prev.sample, frame.picture.sample) < 0.002 else { return nil }
+                return (frame, entry.windowTopologySeq, entry.focusSeq)
+            }()
+            if let reused = cachedReuseEntry {
+                let focusIsClear = await focusClear(event.surface.pid)
+                guard !Task.isCancelled else { return }
+                guard requestRevision == revision else { continue }
+                guard focusIsClear,
+                      currentSurface() == event.surface,
+                      anchor.ms <= 700,
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked,
+                      !PrivacySurfacePolicy.isEphemeralOnly(frame: reused.frame) else {
+                    discardEvidence()
+                    previous = nil
+                    previousWarm = nil
+                    lastFrameSubmittedAt = nil
+                    discardCache()
+                    VisualSearch.clearCache(reason: "reuse_frame_guard_failed")
+                    onMetric?(isPrefetchOnly ? "prefetch.frame" : "live.frame", anchor, "\(reason) · 无法确认输入焦点安全")
+                    continue
+                }
+                let postFocusSeq = sequenceSnapshot()
+                if postFocusSeq.windowTopologySeq == reused.windowTopologySeq,
+                   postFocusSeq.focusSeq == reused.focusSeq {
+                    openingSurface = nil
+                    let scan: ClickAlignment? = isPrefetchOnly ? makeAlignment(for: reused.frame) : nil
+                    keep(Evidence(surface: event.surface, owner: self, revision: revision, source: reused.frame,
+                                  supplement: nil, scan: scan, expires: start + .seconds(5)))
+                    onMetric?(isPrefetchOnly ? "prefetch.frame" : "live.frame", anchor, "\(reason) · 复用缓存画面")
+                    continue
+                }
+                // Sequence changed benignly during focus check; fall through to a fresh capture.
+            }
             beginSampling()
             defer { endSampling() }
-            let isPrefetchOnly = effectiveMode == .prefetchOnly
+            let captureSeq = sequenceSnapshot()
             let result: (Observation, CGImage)
             do {
                 result = try await Self.prepare(capture, event.surface, settings.limit, settings.quality, focusClear, buildPreview: !isPrefetchOnly)
@@ -512,7 +595,7 @@ import Carbon
                 let until = start + .milliseconds(cacheMs)
                 if until > .now {
                     expiry?.cancel()
-                    cached = (event.surface, frame, until)
+                    cached = (event.surface, frame, until, captureSeq.windowTopologySeq, captureSeq.focusSeq)
                     expiry = Task { [weak self] in
                         try? await Task.sleep(until: until, clock: .continuous)
                         if !Task.isCancelled {
@@ -756,9 +839,18 @@ import Carbon
         let frame = try await capture(surface.pid, limit, quality)
         try Task.checkCancellation()
         guard surface.matches(frame) else { throw SurfaceIssue.moved }
-        guard !frame.ax.secure else { throw SurfaceIssue.secure }
-        guard !frame.limitedSharing else { throw SurfaceIssue.limited }
-        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else { throw SurfaceIssue.secure }
+        guard !frame.ax.secure else {
+            VisualSearch.clearCache(reason: "ephemeral_surface")
+            throw SurfaceIssue.secure
+        }
+        guard !frame.limitedSharing else {
+            VisualSearch.clearCache(reason: "limited_sharing")
+            throw SurfaceIssue.limited
+        }
+        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else {
+            VisualSearch.clearCache(reason: "ephemeral_surface")
+            throw SurfaceIssue.secure
+        }
         guard frame.hasStructure else { throw SurfaceIssue.blank }
         guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { throw SurfaceIssue.expired }
         let image = frame.picture.image
@@ -773,7 +865,10 @@ import Carbon
         } else {
             preview = image
         }
-        guard await focusClear(surface.pid) else { throw SurfaceIssue.focus }
+        guard await focusClear(surface.pid) else {
+            VisualSearch.clearCache(reason: "focus_not_clear")
+            throw SurfaceIssue.focus
+        }
         try Task.checkCancellation()
         return (frame, preview)
     }

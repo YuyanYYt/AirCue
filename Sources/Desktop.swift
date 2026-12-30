@@ -2923,7 +2923,14 @@ struct DesktopCapture: Sendable {
             finalWindowBounds = previous.windowBounds
         }
 
-        guard let pic = try? Picture(finalCG, quality: 0.78),
+        let canReuseLuma = finalIsDesktop
+            && finalCG === pulled.image
+            && pulled.luma320x200.count == Picture.sampleWidth * Picture.sampleHeight
+        guard let pic = try? Picture(
+            finalCG,
+            quality: 0.78,
+            precomputedSample: canReuseLuma ? pulled.luma320x200 : nil
+        ),
               WindowFrames.hasContent(luma320x200: pic.sample) else {
             return nil
         }

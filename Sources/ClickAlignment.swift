@@ -70,7 +70,8 @@ final class ClickAlignment {
         let threshold: Float = wanted.count >= 4 ? 0.3 : 0.5
         let detected = lines ?? []
         let matches = native.isEmpty ? detected.filter {
-            $0.confidence >= threshold && nearby($0.rect) && key($0.value) == wanted
+            $0.confidence >= threshold && nearby($0.rect) && key($0.value) == wanted &&
+                VisualSearch.verifyCachedLinePatch($0, in: frame)
         }.map(\.rect) : native
         if matches.contains(where: { $0.insetBy(dx: -3, dy: -3).contains(point) }) { return .original }
         let rect: CGRect

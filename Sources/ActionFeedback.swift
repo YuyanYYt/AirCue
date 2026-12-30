@@ -1418,8 +1418,6 @@ enum PostActionSettleGate {
     private static let tileRows = PopoverSpatialMask.gridRows // 10
     private static let tileWidth = PopoverSpatialMask.cellWidth // 16
     private static let tileHeight = PopoverSpatialMask.cellHeight // 20
-    private static let tilePixels = PopoverSpatialMask.cellPixels // 320
-    private static let tileMotionPixelFloor = (tilePixels * 4 + 99) / 100 // 13 (>= 4% of tile)
 
     static func hasEarlyPixelChange(
         previous: Observation,
@@ -1649,40 +1647,33 @@ enum PostActionSettleGate {
         } else {
             menuBarSampleY = 0
         }
-        return a.withUnsafeBufferPointer { bufA in
-            b.withUnsafeBufferPointer { bufB in
-                for row in 0..<rows {
-                    let yStart = row * ch
-                    let yEnd = yStart + ch
-                    for col in 0..<cols {
-                        let xStart = col * cw
-                        let xEnd = xStart + cw
-                        if !timerSampleRects.isEmpty {
-                            let tileBox = CGRect(x: xStart, y: yStart, width: cw, height: ch)
-                            if timerSampleRects.contains(where: { $0.intersects(tileBox) }) {
-                                continue
-                            }
-                        }
-                        let maskMenuBarClock = menuBarSampleY > 0 && col >= cols - 4
-                        var changed = 0
-                        for y in yStart..<yEnd {
-                            if maskMenuBarClock && y < menuBarSampleY {
-                                continue
-                            }
-                            let rowOffset = y * width
-                            for x in xStart..<xEnd {
-                                let idx = rowOffset + x
-                                if abs(Int(bufA[idx]) - Int(bufB[idx])) > 20 {
-                                    changed += 1
-                                    if changed >= tileMotionPixelFloor {
-                                        return true
-                                    }
-                                }
-                            }
-                        }
+        if timerSampleRects.isEmpty {
+            return a.withUnsafeBufferPointer { bufA in
+                b.withUnsafeBufferPointer { bufB in
+                    guard let pa = bufA.baseAddress, let pb = bufB.baseAddress else { return true }
+                    return cpt_moving_tile_mask(pa, pb, expectedCount, width, height, nil, menuBarSampleY, nil) > 0
+                }
+            }
+        }
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 4) { skipBuf in
+            skipBuf.initialize(repeating: 0)
+            for row in 0..<rows {
+                let yStart = row * ch
+                for col in 0..<cols {
+                    let xStart = col * cw
+                    let tileBox = CGRect(x: xStart, y: yStart, width: cw, height: ch)
+                    if timerSampleRects.contains(where: { $0.intersects(tileBox) }) {
+                        let tileIdx = row * cols + col
+                        skipBuf[tileIdx >> 6] |= (UInt64(1) << (tileIdx & 63))
                     }
                 }
-                return false
+            }
+            return a.withUnsafeBufferPointer { bufA in
+                b.withUnsafeBufferPointer { bufB in
+                    guard let pa = bufA.baseAddress, let pb = bufB.baseAddress,
+                          let skipPtr = skipBuf.baseAddress else { return true }
+                    return cpt_moving_tile_mask(pa, pb, expectedCount, width, height, skipPtr, menuBarSampleY, nil) > 0
+                }
             }
         }
     }

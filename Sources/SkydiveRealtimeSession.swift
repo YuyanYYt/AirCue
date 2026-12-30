@@ -426,10 +426,10 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
     private static let maxCloudPendingPackets = 128
 
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "com.aircue.mac.post-aec-speech", qos: .utility)
+    private let queue = DispatchQueue(label: "com.aircue.mac.post-aec-speech", qos: .userInitiated)
     private let wakeSource: DispatchSourceUserDataAdd
 
-    // Cache-line-padded lock-free SPSC ring buffer between `feed(_:sampleRate:)` and `.utility` queue.
+    // Cache-line-padded lock-free SPSC ring buffer between `feed(_:sampleRate:)` and `.userInitiated` queue.
     private let atomicArena: UnsafeMutableRawPointer
     private let writeSeqPtr: UnsafeMutablePointer<Int64>
     private let readSeqPtr: UnsafeMutablePointer<Int64>
@@ -4890,10 +4890,18 @@ final class SkydiveRealtimeCoordinator {
                 if (prefs.showIndicator || self.isVoiceResident) && targetPt != nil && action.kind != .move { self.onPulse?() }
                 self.onTrace?(action.desc, detail, action.symbol, start.ms)
 
-                // Skydive FrameSubmissionFence: capture timestamp BEFORE settle so fast repaints satisfy immediately (fixes P0-1.4)
-                try await Task.sleep(for: .milliseconds(max(100, min(prefs.settle, 350))))
-                _ = await peer.capturer.awaitFreshFrame(afterNs: actionDoneNs, timeoutMs: 280)
-                try await Task.sleep(for: .milliseconds(70))
+                if SpeedProfile.current == .ultraFast {
+                    // Under ultraFast, settle first before taking the fence timestamp so we wait for a true post-settle frame.
+                    try await Task.sleep(for: .milliseconds(35))
+                    let fenceStartNs = ScreenVideoCapturer.hostNowNs()
+                    _ = await peer.capturer.awaitFreshFrame(afterNs: fenceStartNs, timeoutMs: 280)
+                    try await Task.sleep(for: .milliseconds(25))
+                } else {
+                    // Skydive FrameSubmissionFence: capture timestamp BEFORE settle so fast repaints satisfy immediately (fixes P0-1.4)
+                    try await Task.sleep(for: .milliseconds(max(100, min(prefs.settle, 350))))
+                    _ = await peer.capturer.awaitFreshFrame(afterNs: actionDoneNs, timeoutMs: 280)
+                    try await Task.sleep(for: .milliseconds(70))
+                }
                 try Task.checkCancellation()
                 guard self.steeringRevision == revision else { return }
 

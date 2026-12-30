@@ -10,6 +10,18 @@ char *cpt_parse_dsl(const uint8_t *bytes, size_t len);
 void cpt_free(char *value);
 double cpt_map(uint16_t unit, double origin, double span);
 double cpt_delta(const uint8_t *before, const uint8_t *after, size_t len);
+bool cpt_has_content(const uint8_t *ptr, size_t len);
+uint32_t cpt_moving_tile_mask(
+    const uint8_t *a,
+    const uint8_t *b,
+    size_t len,
+    size_t w,
+    size_t h,
+    const uint64_t *skip_mask4,
+    size_t menu_bar_y,
+    uint64_t *out_mask4
+);
+bool cpt_same_patch(const uint8_t *a, const uint8_t *b, size_t len, bool strict);
 #include <zlib.h>
 #include <string.h>
 static inline int cpt_gunzip(const uint8_t *input, unsigned int n, uint8_t *output, unsigned int cap) {

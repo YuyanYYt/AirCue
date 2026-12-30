@@ -1025,8 +1025,8 @@ impl Action {
                 if !matches!(mode.as_deref(), None | Some("auto" | "viewport" | "full")) {
                     return Err("动作参数不符合本机限制（read_page 的 mode 仅支持 auto/viewport/full）。");
                 }
-                if max_screens.is_some_and(|n| !(1..=12).contains(&n)) {
-                    return Err("动作参数不符合本机限制（read_page 的 max_screens 必须在 1..12 之间）。");
+                if max_screens.is_some_and(|n| !(1..=20).contains(&n)) {
+                    return Err("动作参数不符合本机限制（read_page 的 max_screens 必须在 1..20 之间）。");
                 }
                 if goal.as_deref().is_some_and(|g| !clean(g, 120) || secret(g)) {
                     return Err("动作参数不符合本机限制（read_page 的 goal 不能超过 120 字且不能包含敏感凭据或控制字符）。");
@@ -3070,6 +3070,595 @@ pub unsafe extern "C" fn cpt_delta(a: *const u8, b: *const u8, len: usize) -> f6
     cpt_delta_count(a, b) as f64 / len as f64
 }
 
+const CPT_HAS_CONTENT_MIN_LEN: usize = 21;
+const CPT_HAS_CONTENT_MIN_CONTRAST: u8 = 22;
+const CPT_HAS_CONTENT_STEP_THRESHOLD: u8 = 12;
+
+#[inline]
+fn cpt_has_content_scalar(sample: &[u8]) -> bool {
+    let len = sample.len();
+    if len < CPT_HAS_CONTENT_MIN_LEN {
+        return false;
+    }
+    let mut low = u8::MAX;
+    let mut high = u8::MIN;
+    for &p in sample {
+        if p < low {
+            low = p;
+        }
+        if p > high {
+            high = p;
+        }
+    }
+    if high.saturating_sub(low) <= CPT_HAS_CONTENT_MIN_CONTRAST {
+        return false;
+    }
+    let required = (len / 350).max(2);
+    let light_thresh = low + CPT_HAS_CONTENT_STEP_THRESHOLD;
+    let dark_thresh = high - CPT_HAS_CONTENT_STEP_THRESHOLD;
+    let mut dark = 0usize;
+    let mut light = 0usize;
+    for &p in sample {
+        if p > light_thresh {
+            light += 1;
+        }
+        if p < dark_thresh {
+            dark += 1;
+        }
+        if dark >= required && light >= required {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn cpt_has_content_neon(sample: &[u8]) -> bool {
+    use std::arch::aarch64::{
+        vaddvq_u16, vcgtq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxq_u8, vmaxvq_u8, vminq_u8,
+        vminvq_u8, vpaddlq_u8, vsubq_u8,
+    };
+
+    let len = sample.len();
+    if len < CPT_HAS_CONTENT_MIN_LEN {
+        return false;
+    }
+    let ptr = sample.as_ptr();
+    let vecs = len / 16;
+    let vec_bytes = vecs * 16;
+
+    let (low, high) = unsafe {
+        let mut vmin = vdupq_n_u8(u8::MAX);
+        let mut vmax = vdupq_n_u8(u8::MIN);
+        let mut p = ptr;
+        for _ in 0..vecs {
+            let v = vld1q_u8(p);
+            vmin = vminq_u8(vmin, v);
+            vmax = vmaxq_u8(vmax, v);
+            p = p.add(16);
+        }
+        let mut low = vminvq_u8(vmin);
+        let mut high = vmaxvq_u8(vmax);
+        for &b in &sample[vec_bytes..] {
+            if b < low {
+                low = b;
+            }
+            if b > high {
+                high = b;
+            }
+        }
+        (low, high)
+    };
+
+    if high.saturating_sub(low) <= CPT_HAS_CONTENT_MIN_CONTRAST {
+        return false;
+    }
+
+    let required = (len / 350).max(2);
+    let light_thresh = low + CPT_HAS_CONTENT_STEP_THRESHOLD;
+    let dark_thresh = high - CPT_HAS_CONTENT_STEP_THRESHOLD;
+    let mut light = 0usize;
+    let mut dark = 0usize;
+
+    unsafe {
+        let v_light_thresh = vdupq_n_u8(light_thresh);
+        let v_dark_thresh = vdupq_n_u8(dark_thresh);
+        let mut p = ptr;
+        let mut remaining_vecs = vecs;
+        while remaining_vecs > 0 {
+            // Keep per-lane u8 accumulation bounded to <= 255 iterations before widening to u16.
+            let block_iters = remaining_vecs.min(255);
+            let mut acc8_light = vdupq_n_u8(0);
+            let mut acc8_dark = vdupq_n_u8(0);
+            for _ in 0..block_iters {
+                let v = vld1q_u8(p);
+                let ml = vcgtq_u8(v, v_light_thresh);
+                let md = vcltq_u8(v, v_dark_thresh);
+                acc8_light = vsubq_u8(acc8_light, ml);
+                acc8_dark = vsubq_u8(acc8_dark, md);
+                p = p.add(16);
+            }
+            light += vaddvq_u16(vpaddlq_u8(acc8_light)) as usize;
+            dark += vaddvq_u16(vpaddlq_u8(acc8_dark)) as usize;
+            if dark >= required && light >= required {
+                return true;
+            }
+            remaining_vecs -= block_iters;
+        }
+    }
+
+    for &b in &sample[vec_bytes..] {
+        if b > light_thresh {
+            light += 1;
+        }
+        if b < dark_thresh {
+            dark += 1;
+        }
+        if dark >= required && light >= required {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when luminance samples show both light and dark structural content.
+/// # Safety
+/// `ptr` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cpt_has_content(ptr: *const u8, len: usize) -> bool {
+    if ptr.is_null() || len < CPT_HAS_CONTENT_MIN_LEN || len > 16 * 1024 * 1024 {
+        return false;
+    }
+    let sample = unsafe { std::slice::from_raw_parts(ptr, len) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { cpt_has_content_neon(sample) };
+        }
+    }
+    cpt_has_content_scalar(sample)
+}
+
+const CPT_TILE_COLS: usize = 20;
+const CPT_TILE_ROWS: usize = 10;
+const CPT_TILE_WIDTH: usize = 16;
+const CPT_TILE_HEIGHT: usize = 20;
+const CPT_TILE_FRAME_WIDTH: usize = CPT_TILE_COLS * CPT_TILE_WIDTH; // 320
+const CPT_TILE_FRAME_HEIGHT: usize = CPT_TILE_ROWS * CPT_TILE_HEIGHT; // 200
+const CPT_TILE_FRAME_LEN: usize = CPT_TILE_FRAME_WIDTH * CPT_TILE_FRAME_HEIGHT; // 64_000
+const CPT_TILE_MOTION_PIXEL_FLOOR: usize = (CPT_TILE_WIDTH * CPT_TILE_HEIGHT * 4 + 99) / 100; // 13
+
+#[inline]
+fn cpt_moving_tile_mask_scalar(
+    a: &[u8],
+    b: &[u8],
+    skip: [u64; 4],
+    menu_bar_y: usize,
+) -> (u32, [u64; 4]) {
+    let mut out = [0u64; 4];
+    let mut count = 0u32;
+    let effective_menu_bar_y = menu_bar_y.min(CPT_TILE_HEIGHT);
+    for row in 0..CPT_TILE_ROWS {
+        let base_y_start = row * CPT_TILE_HEIGHT;
+        let y_end = base_y_start + CPT_TILE_HEIGHT;
+        for col in 0..CPT_TILE_COLS {
+            let tile_idx = row * CPT_TILE_COLS + col;
+            let word = tile_idx >> 6;
+            let bit = 1u64 << (tile_idx & 63);
+            if (skip[word] & bit) != 0 {
+                continue;
+            }
+            let y_start = if row == 0 && col >= CPT_TILE_COLS - 4 {
+                effective_menu_bar_y
+            } else {
+                base_y_start
+            };
+            let x_start = col * CPT_TILE_WIDTH;
+            let mut changed = 0usize;
+            for y in y_start..y_end {
+                let row_offset = y * CPT_TILE_FRAME_WIDTH + x_start;
+                for x in 0..CPT_TILE_WIDTH {
+                    let idx = row_offset + x;
+                    if a[idx].abs_diff(b[idx]) > CPT_DELTA_DIFF_THRESHOLD {
+                        changed += 1;
+                    }
+                }
+            }
+            if changed >= CPT_TILE_MOTION_PIXEL_FLOOR {
+                out[word] |= bit;
+                count += 1;
+            }
+        }
+    }
+    (count, out)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn cpt_moving_tile_mask_neon(
+    a: &[u8],
+    b: &[u8],
+    skip: [u64; 4],
+    menu_bar_y: usize,
+) -> (u32, [u64; 4]) {
+    use std::arch::aarch64::{
+        vabdq_u8, vaddvq_u16, vcgtq_u8, vdupq_n_u8, vld1q_u8, vpaddlq_u8, vsubq_u8,
+    };
+
+    let mut out = [0u64; 4];
+    let mut count = 0u32;
+    let effective_menu_bar_y = menu_bar_y.min(CPT_TILE_HEIGHT);
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    unsafe {
+        let thresh = vdupq_n_u8(CPT_DELTA_DIFF_THRESHOLD);
+        for row in 0..CPT_TILE_ROWS {
+            let base_y_start = row * CPT_TILE_HEIGHT;
+            let y_end = base_y_start + CPT_TILE_HEIGHT;
+            for col in 0..CPT_TILE_COLS {
+                let tile_idx = row * CPT_TILE_COLS + col;
+                let word = tile_idx >> 6;
+                let bit = 1u64 << (tile_idx & 63);
+                if (skip[word] & bit) != 0 {
+                    continue;
+                }
+                let y_start = if row == 0 && col >= CPT_TILE_COLS - 4 {
+                    effective_menu_bar_y
+                } else {
+                    base_y_start
+                };
+                let x_start = col * CPT_TILE_WIDTH;
+                let mut acc8 = vdupq_n_u8(0);
+                for y in y_start..y_end {
+                    let offset = y * CPT_TILE_FRAME_WIDTH + x_start;
+                    let va = vld1q_u8(pa.add(offset));
+                    let vb = vld1q_u8(pb.add(offset));
+                    let diff = vabdq_u8(va, vb);
+                    let mask = vcgtq_u8(diff, thresh);
+                    acc8 = vsubq_u8(acc8, mask);
+                }
+                // Widen via vpaddlq_u8 -> vaddvq_u16 so up to 320 changed pixels never wrap mod 256.
+                let changed = vaddvq_u16(vpaddlq_u8(acc8)) as usize;
+                if changed >= CPT_TILE_MOTION_PIXEL_FLOOR {
+                    out[word] |= bit;
+                    count += 1;
+                }
+            }
+        }
+    }
+    (count, out)
+}
+
+/// Counts non-skipped moving 16x20 tiles across a 320x200 frame and writes their bitmask into `out_mask4`.
+/// Returns `u32::MAX` (fail-closed) when pointers are null or geometry mismatches `320x200`.
+/// # Safety
+/// `a` and `b` must be readable for `len` bytes. `skip_mask4` and `out_mask4`, if non-null, must cover 4 `u64` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cpt_moving_tile_mask(
+    a: *const u8,
+    b: *const u8,
+    len: usize,
+    w: usize,
+    h: usize,
+    skip_mask4: *const u64,
+    menu_bar_y: usize,
+    out_mask4: *mut u64,
+) -> u32 {
+    if a.is_null()
+        || b.is_null()
+        || w != CPT_TILE_FRAME_WIDTH
+        || h != CPT_TILE_FRAME_HEIGHT
+        || len != CPT_TILE_FRAME_LEN
+    {
+        if !out_mask4.is_null() {
+            let zero = [0u64; 4];
+            unsafe {
+                std::ptr::copy_nonoverlapping(zero.as_ptr() as *const u8, out_mask4 as *mut u8, 32);
+            }
+        }
+        return u32::MAX;
+    }
+    let mut skip = [0u64; 4];
+    if !skip_mask4.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(skip_mask4 as *const u8, skip.as_mut_ptr() as *mut u8, 32);
+        }
+    }
+    let sa = unsafe { std::slice::from_raw_parts(a, len) };
+    let sb = unsafe { std::slice::from_raw_parts(b, len) };
+    let (count, out) = {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                unsafe { cpt_moving_tile_mask_neon(sa, sb, skip, menu_bar_y) }
+            } else {
+                cpt_moving_tile_mask_scalar(sa, sb, skip, menu_bar_y)
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            cpt_moving_tile_mask_scalar(sa, sb, skip, menu_bar_y)
+        }
+    };
+    if !out_mask4.is_null() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(out.as_ptr() as *const u8, out_mask4 as *mut u8, 32);
+        }
+    }
+    count
+}
+
+const CPT_PATCH_WIDTH: usize = 88;
+const CPT_PATCH_HEIGHT: usize = 48;
+const CPT_PATCH_LEN: usize = CPT_PATCH_WIDTH * CPT_PATCH_HEIGHT; // 4224
+const CPT_PATCH_INTERIOR: usize = (CPT_PATCH_WIDTH - 2) * (CPT_PATCH_HEIGHT - 2); // 3956
+
+#[inline]
+fn cpt_same_patch_scalar(a: &[u8], b: &[u8], strict: bool) -> bool {
+    if a.len() != CPT_PATCH_LEN || b.len() != CPT_PATCH_LEN {
+        return false;
+    }
+    let changed = cpt_delta_count_scalar(a, b) as f64 / CPT_PATCH_LEN as f64;
+    if changed < if strict { 0.035 } else { 0.10 } {
+        return true;
+    }
+    if strict {
+        return false;
+    }
+    let mut diff_sum: i32 = 0;
+    for i in 0..CPT_PATCH_LEN {
+        diff_sum += i32::from(b[i]) - i32::from(a[i]);
+    }
+    let shift = diff_sum / (CPT_PATCH_LEN as i32);
+    let mut absolute: i64 = 0;
+    let mut edges: usize = 0;
+    let mut same: usize = 0;
+    let mut outliers: usize = 0;
+    for y in 1..(CPT_PATCH_HEIGHT - 1) {
+        for x in 1..(CPT_PATCH_WIDTH - 1) {
+            let i = y * CPT_PATCH_WIDTH + x;
+            let error = (i32::from(b[i]) - i32::from(a[i]) - shift).abs();
+            absolute += i64::from(error);
+            if error > 32 {
+                outliers += 1;
+            }
+            let ax = i32::from(a[i + 1]) - i32::from(a[i - 1]);
+            let ay = i32::from(a[i + CPT_PATCH_WIDTH]) - i32::from(a[i - CPT_PATCH_WIDTH]);
+            let bx = i32::from(b[i + 1]) - i32::from(b[i - 1]);
+            let by = i32::from(b[i + CPT_PATCH_WIDTH]) - i32::from(b[i - CPT_PATCH_WIDTH]);
+            let p = ax.abs() + ay.abs();
+            let q = bx.abs() + by.abs();
+            if p.max(q) > 42 {
+                edges += 1;
+                if p.min(q) > 23 && (ax * bx + ay * by) > 0 {
+                    same += 1;
+                }
+            }
+        }
+    }
+    if edges >= 32 {
+        return same * 100 >= edges * 66 && absolute < (CPT_PATCH_INTERIOR as i64) * 25;
+    }
+    shift.abs() < 52 && absolute < (CPT_PATCH_INTERIOR as i64) * 10 && outliers < 86
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn cpt_same_patch_neon(a: &[u8], b: &[u8], strict: bool) -> bool {
+    use std::arch::aarch64::{
+        int16x8_t, uint32x4_t, vabsq_s16, vaddlvq_u16, vaddq_s16, vaddvq_u32, vandq_u16,
+        vcgtq_s16, vcgtq_s32, vcombine_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u32, vget_high_s16,
+        vget_high_u8, vget_low_s16, vget_low_u8, vld1q_u8, vmaxq_s16, vminq_s16, vmlal_s16,
+        vmovl_u8, vmull_s16, vpadalq_u16, vpaddlq_u8, vqmovn_u32, vreinterpretq_s16_u16,
+        vreinterpretq_u16_s16, vsubq_s16,
+    };
+
+    if a.len() != CPT_PATCH_LEN || b.len() != CPT_PATCH_LEN {
+        return false;
+    }
+    let changed = unsafe { cpt_delta_count_neon(a, b) } as f64 / CPT_PATCH_LEN as f64;
+    if changed < if strict { 0.035 } else { 0.10 } {
+        return true;
+    }
+    if strict {
+        return false;
+    }
+
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    let shift = unsafe {
+        let mut sum_a32 = vdupq_n_u32(0);
+        let mut sum_b32 = vdupq_n_u32(0);
+        for k in 0..(CPT_PATCH_LEN / 16) {
+            let va = vld1q_u8(pa.add(k * 16));
+            let vb = vld1q_u8(pb.add(k * 16));
+            sum_a32 = vpadalq_u16(sum_a32, vpaddlq_u8(va));
+            sum_b32 = vpadalq_u16(sum_b32, vpaddlq_u8(vb));
+        }
+        let sum_a = vaddvq_u32(sum_a32) as i32;
+        let sum_b = vaddvq_u32(sum_b32) as i32;
+        (sum_b - sum_a) / (CPT_PATCH_LEN as i32)
+    };
+
+    let mut abs_acc32: uint32x4_t = vdupq_n_u32(0);
+    let mut outliers_acc16: int16x8_t = vdupq_n_s16(0);
+    let mut edges_acc16: int16x8_t = vdupq_n_s16(0);
+    let mut same_acc16: int16x8_t = vdupq_n_s16(0);
+
+    let mut tail_absolute: i64 = 0;
+    let mut tail_edges: usize = 0;
+    let mut tail_same: usize = 0;
+    let mut tail_outliers: usize = 0;
+
+    #[inline(always)]
+    unsafe fn process_8(
+        ac: int16x8_t,
+        bc: int16x8_t,
+        al: int16x8_t,
+        ar: int16x8_t,
+        au: int16x8_t,
+        ad: int16x8_t,
+        bl: int16x8_t,
+        br: int16x8_t,
+        bu: int16x8_t,
+        bd: int16x8_t,
+        vshift: int16x8_t,
+        v32: int16x8_t,
+        v42: int16x8_t,
+        v23: int16x8_t,
+        vzero32: std::arch::aarch64::int32x4_t,
+        abs_acc32: &mut uint32x4_t,
+        outliers_acc16: &mut int16x8_t,
+        edges_acc16: &mut int16x8_t,
+        same_acc16: &mut int16x8_t,
+    ) {
+        unsafe {
+            let err = vabsq_s16(vsubq_s16(vsubq_s16(bc, ac), vshift));
+            *abs_acc32 = vpadalq_u16(*abs_acc32, vreinterpretq_u16_s16(err));
+            let out_mask = vcgtq_s16(err, v32);
+            *outliers_acc16 = vsubq_s16(*outliers_acc16, vreinterpretq_s16_u16(out_mask));
+
+            let ax = vsubq_s16(ar, al);
+            let ay = vsubq_s16(ad, au);
+            let bx = vsubq_s16(br, bl);
+            let by = vsubq_s16(bd, bu);
+
+            let p = vaddq_s16(vabsq_s16(ax), vabsq_s16(ay));
+            let q = vaddq_s16(vabsq_s16(bx), vabsq_s16(by));
+            let max_pq = vmaxq_s16(p, q);
+            let min_pq = vminq_s16(p, q);
+
+            let edge_mask = vcgtq_s16(max_pq, v42);
+            *edges_acc16 = vsubq_s16(*edges_acc16, vreinterpretq_s16_u16(edge_mask));
+
+            // Widen i16 -> i32 via vmull_s16/vmlal_s16 so dot products up to +-130,050 never overflow i16.
+            let dot_lo = vmlal_s16(
+                vmull_s16(vget_low_s16(ax), vget_low_s16(bx)),
+                vget_low_s16(ay),
+                vget_low_s16(by),
+            );
+            let dot_hi = vmlal_s16(
+                vmull_s16(vget_high_s16(ax), vget_high_s16(bx)),
+                vget_high_s16(ay),
+                vget_high_s16(by),
+            );
+            let dot_gt0_16 = vcombine_u16(
+                vqmovn_u32(vcgtq_s32(dot_lo, vzero32)),
+                vqmovn_u32(vcgtq_s32(dot_hi, vzero32)),
+            );
+            let min_gt23 = vcgtq_s16(min_pq, v23);
+            let same_mask = vandq_u16(vandq_u16(edge_mask, min_gt23), dot_gt0_16);
+            *same_acc16 = vsubq_s16(*same_acc16, vreinterpretq_s16_u16(same_mask));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn unpack_lo_hi(v: std::arch::aarch64::uint8x16_t) -> (int16x8_t, int16x8_t) {
+        unsafe {
+            (
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(v))),
+            )
+        }
+    }
+
+    unsafe {
+        let vshift = vdupq_n_s16(shift as i16);
+        let v32 = vdupq_n_s16(32);
+        let v42 = vdupq_n_s16(42);
+        let v23 = vdupq_n_s16(23);
+        let vzero32 = vdupq_n_s32(0);
+
+        for y in 1..(CPT_PATCH_HEIGHT - 1) {
+            let row_base = y * CPT_PATCH_WIDTH;
+            // 5 * 16 = 80 interior pixels (x = 1..81), leaving 6 tail pixels (x = 81..87).
+            for chunk in 0..5 {
+                let x = 1 + chunk * 16;
+                let i = row_base + x;
+                let (ac_lo, ac_hi) = unpack_lo_hi(vld1q_u8(pa.add(i)));
+                let (bc_lo, bc_hi) = unpack_lo_hi(vld1q_u8(pb.add(i)));
+                let (al_lo, al_hi) = unpack_lo_hi(vld1q_u8(pa.add(i - 1)));
+                let (ar_lo, ar_hi) = unpack_lo_hi(vld1q_u8(pa.add(i + 1)));
+                let (au_lo, au_hi) = unpack_lo_hi(vld1q_u8(pa.add(i - CPT_PATCH_WIDTH)));
+                let (ad_lo, ad_hi) = unpack_lo_hi(vld1q_u8(pa.add(i + CPT_PATCH_WIDTH)));
+                let (bl_lo, bl_hi) = unpack_lo_hi(vld1q_u8(pb.add(i - 1)));
+                let (br_lo, br_hi) = unpack_lo_hi(vld1q_u8(pb.add(i + 1)));
+                let (bu_lo, bu_hi) = unpack_lo_hi(vld1q_u8(pb.add(i - CPT_PATCH_WIDTH)));
+                let (bd_lo, bd_hi) = unpack_lo_hi(vld1q_u8(pb.add(i + CPT_PATCH_WIDTH)));
+
+                process_8(
+                    ac_lo, bc_lo, al_lo, ar_lo, au_lo, ad_lo, bl_lo, br_lo, bu_lo, bd_lo,
+                    vshift, v32, v42, v23, vzero32,
+                    &mut abs_acc32, &mut outliers_acc16, &mut edges_acc16, &mut same_acc16,
+                );
+                process_8(
+                    ac_hi, bc_hi, al_hi, ar_hi, au_hi, ad_hi, bl_hi, br_hi, bu_hi, bd_hi,
+                    vshift, v32, v42, v23, vzero32,
+                    &mut abs_acc32, &mut outliers_acc16, &mut edges_acc16, &mut same_acc16,
+                );
+            }
+
+            for x in 81..(CPT_PATCH_WIDTH - 1) {
+                let i = row_base + x;
+                let error = (i32::from(b[i]) - i32::from(a[i]) - shift).abs();
+                tail_absolute += i64::from(error);
+                if error > 32 {
+                    tail_outliers += 1;
+                }
+                let ax = i32::from(a[i + 1]) - i32::from(a[i - 1]);
+                let ay = i32::from(a[i + CPT_PATCH_WIDTH]) - i32::from(a[i - CPT_PATCH_WIDTH]);
+                let bx = i32::from(b[i + 1]) - i32::from(b[i - 1]);
+                let by = i32::from(b[i + CPT_PATCH_WIDTH]) - i32::from(b[i - CPT_PATCH_WIDTH]);
+                let p = ax.abs() + ay.abs();
+                let q = bx.abs() + by.abs();
+                if p.max(q) > 42 {
+                    tail_edges += 1;
+                    if p.min(q) > 23 && (ax * bx + ay * by) > 0 {
+                        tail_same += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let absolute = vaddvq_u32(abs_acc32) as i64 + tail_absolute;
+    let outliers = vaddlvq_u16(vreinterpretq_u16_s16(outliers_acc16)) as usize + tail_outliers;
+    let edges = vaddlvq_u16(vreinterpretq_u16_s16(edges_acc16)) as usize + tail_edges;
+    let same = vaddlvq_u16(vreinterpretq_u16_s16(same_acc16)) as usize + tail_same;
+
+    if edges >= 32 {
+        return same * 100 >= edges * 66 && absolute < (CPT_PATCH_INTERIOR as i64) * 25;
+    }
+    shift.abs() < 52 && absolute < (CPT_PATCH_INTERIOR as i64) * 10 && outliers < 86
+}
+
+/// Compares two 88x48 luminance patches for structural equivalence with optional strict threshold.
+/// # Safety
+/// `a` and `b` must each be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cpt_same_patch(
+    a: *const u8,
+    b: *const u8,
+    len: usize,
+    strict: bool,
+) -> bool {
+    if a.is_null() || b.is_null() || len != CPT_PATCH_LEN {
+        return false;
+    }
+    let sa = unsafe { std::slice::from_raw_parts(a, len) };
+    let sb = unsafe { std::slice::from_raw_parts(b, len) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { cpt_same_patch_neon(sa, sb, strict) };
+        }
+    }
+    cpt_same_patch_scalar(sa, sb, strict)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3558,6 +4147,377 @@ mod tests {
                     cpt_delta_count_scalar(sa, sb),
                     "mixed count mismatch unaligned({oa},{ob}) len={len}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn cpt_has_content_simd_matches_scalar_bit_for_bit() {
+        let sample = [10u8; 32];
+        assert!(!unsafe { cpt_has_content(std::ptr::null(), 64) });
+        assert!(!unsafe { cpt_has_content(sample.as_ptr(), 0) });
+        assert!(!unsafe { cpt_has_content(sample.as_ptr(), 20) });
+        assert!(!unsafe { cpt_has_content(sample.as_ptr(), 16 * 1024 * 1024 + 1) });
+
+        // Uniform and low-contrast <= 22 must return false
+        let low_contrast: Vec<u8> = (0..64_000).map(|i| if i % 2 == 0 { 100 } else { 122 }).collect();
+        assert!(!unsafe { cpt_has_content(low_contrast.as_ptr(), low_contrast.len()) });
+        assert!(!cpt_has_content_scalar(&low_contrast));
+
+        // Black border around white sheet (dark = 1 < required) must return false
+        let mut border = vec![255u8; 4001];
+        border[4000] = 0;
+        assert!(!unsafe { cpt_has_content(border.as_ptr(), border.len()) });
+        assert!(!cpt_has_content_scalar(&border));
+
+        // Exact boundary contrast = 23 and exact dark/light count = required
+        for &len in &[21usize, 32, 350, 700, 4224, 64_000] {
+            let required = (len / 350).max(2);
+            let mut exact = vec![100u8; len];
+            for i in 0..required {
+                exact[i] = 123;
+            }
+            assert!(unsafe { cpt_has_content(exact.as_ptr(), len) });
+            assert!(cpt_has_content_scalar(&exact));
+
+            // One fewer dark pixel -> must reject
+            if len >= required * 2 {
+                let mut almost = vec![100u8; len];
+                for i in 0..(len - (required - 1)) {
+                    almost[i] = 123;
+                }
+                assert!(!unsafe { cpt_has_content(almost.as_ptr(), len) });
+                assert!(!cpt_has_content_scalar(&almost));
+            }
+        }
+
+        // High-contrast 0/255 alternating overflow stress across <= 255 vector blocks and unaligned offsets
+        let lengths = [21usize, 22, 31, 32, 33, 350, 4001, 4080, 4096, 4224, 8175, 64_000];
+        for &len in &lengths {
+            let mut alt = vec![0u8; len + 7];
+            for (i, b) in alt.iter_mut().enumerate() {
+                *b = if i % 2 == 0 { 0 } else { 255 };
+            }
+            for offset in [0usize, 1, 3] {
+                let sl = &alt[offset..offset + len];
+                let got = unsafe { cpt_has_content(sl.as_ptr(), sl.len()) };
+                let exp = cpt_has_content_scalar(sl);
+                assert_eq!(got, exp, "alt offset={offset} len={len}");
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(unsafe { cpt_has_content_neon(sl) }, exp);
+            }
+
+            // Deterministic pseudo-random fuzzing including high-low edge traps
+            let mut prng = vec![0u8; len + 7];
+            let mut state: u64 = 0x517C_C1B7_2722_0A95 ^ (len as u64);
+            for b in prng.iter_mut() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = ((state >> 24) & 0xFF) as u8;
+            }
+            for offset in [0usize, 1, 3] {
+                let sl = &prng[offset..offset + len];
+                let got = unsafe { cpt_has_content(sl.as_ptr(), sl.len()) };
+                let exp = cpt_has_content_scalar(sl);
+                assert_eq!(got, exp, "prng offset={offset} len={len}");
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(unsafe { cpt_has_content_neon(sl) }, exp);
+            }
+        }
+    }
+
+    #[test]
+    fn cpt_moving_tile_mask_simd_matches_scalar_bit_for_bit() {
+        let zeros = vec![0u8; CPT_TILE_FRAME_LEN];
+        let mut out = [99u64; 4];
+
+        // Null / malformed geometry checks (fail-closed u32::MAX, zeroes out_mask4)
+        assert_eq!(
+            unsafe {
+                cpt_moving_tile_mask(
+                    std::ptr::null(),
+                    zeros.as_ptr(),
+                    CPT_TILE_FRAME_LEN,
+                    CPT_TILE_FRAME_WIDTH,
+                    CPT_TILE_FRAME_HEIGHT,
+                    std::ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                )
+            },
+            u32::MAX
+        );
+        assert_eq!(out, [0u64; 4]);
+        assert_eq!(
+            unsafe {
+                cpt_moving_tile_mask(
+                    zeros.as_ptr(),
+                    zeros.as_ptr(),
+                    CPT_TILE_FRAME_LEN - 1,
+                    CPT_TILE_FRAME_WIDTH,
+                    CPT_TILE_FRAME_HEIGHT,
+                    std::ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                )
+            },
+            u32::MAX
+        );
+        assert_eq!(
+            unsafe {
+                cpt_moving_tile_mask(
+                    zeros.as_ptr(),
+                    zeros.as_ptr(),
+                    CPT_TILE_FRAME_LEN,
+                    319,
+                    200,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            u32::MAX
+        );
+
+        // Exact threshold boundary (12 vs 13 changed pixels) & diff=20 vs 21
+        let a = vec![100u8; CPT_TILE_FRAME_LEN];
+        let mut b = a.clone();
+        // Tile (row=4, col=6): 12 pixels with diff=21 -> not moving
+        for idx in 0..12 {
+            let y = 4 * 20 + (idx / 16);
+            let x = 6 * 16 + (idx % 16);
+            b[y * 320 + x] = 121;
+        }
+        assert_eq!(
+            unsafe {
+                cpt_moving_tile_mask(a.as_ptr(), b.as_ptr(), a.len(), 320, 200, std::ptr::null(), 0, out.as_mut_ptr())
+            },
+            0
+        );
+        assert_eq!(out, [0u64; 4]);
+
+        // 13th pixel with diff=20 -> still not moving
+        b[(4 * 20) * 320 + (6 * 16 + 12)] = 120;
+        assert_eq!(
+            unsafe {
+                cpt_moving_tile_mask(a.as_ptr(), b.as_ptr(), a.len(), 320, 200, std::ptr::null(), 0, out.as_mut_ptr())
+            },
+            0
+        );
+
+        // 13th pixel with diff=21 -> moves!
+        b[(4 * 20) * 320 + (6 * 16 + 12)] = 121;
+        let expected_tile = 4 * 20 + 6;
+        assert_eq!(
+            unsafe {
+                cpt_moving_tile_mask(a.as_ptr(), b.as_ptr(), a.len(), 320, 200, std::ptr::null(), 0, out.as_mut_ptr())
+            },
+            1
+        );
+        assert_eq!(out[expected_tile >> 6], 1u64 << (expected_tile & 63));
+
+        // Mod-256 overflow regression check: 256 changed pixels (16 rows * 16 cols) and 320 changed pixels
+        for changed_rows in [16usize, 20] {
+            let mut b_full = a.clone();
+            for y in (3 * 20)..(3 * 20 + changed_rows) {
+                for x in (5 * 16)..(5 * 16 + 16) {
+                    b_full[y * 320 + x] = 255;
+                }
+            }
+            let cnt = unsafe {
+                cpt_moving_tile_mask(a.as_ptr(), b_full.as_ptr(), a.len(), 320, 200, std::ptr::null(), 0, out.as_mut_ptr())
+            };
+            assert_eq!(cnt, 1, "changed_rows={changed_rows} must NOT wrap mod 256");
+            let tile_idx = 3 * 20 + 5;
+            assert_eq!(out[tile_idx >> 6], 1u64 << (tile_idx & 63));
+        }
+
+        // menu_bar_y = 0, 12, 20, 40 semantics + browser tab spinner preservation
+        // Place 16 changed pixels in:
+        // - row 0 col 2 (tab spinner, y=2..6, x=32..36): always detected
+        // - row 0 col 17 (top menu bar area, y=2..6, x=272..276): masked when menu_bar_y >= 6
+        // - row 0 col 18 (below 12px menu bar, y=14..18, x=288..292): detected when menu_bar_y <= 14, masked at 20/40
+        // - row 1 col 17 (below row 0, y=22..26, x=272..276): NEVER masked even when menu_bar_y = 40
+        let mut b_menu = a.clone();
+        for y in 2..6 {
+            for x in 32..36 {
+                b_menu[y * 320 + x] = 255;
+            }
+            for x in 272..276 {
+                b_menu[y * 320 + x] = 255;
+            }
+        }
+        for y in 14..18 {
+            for x in 288..292 {
+                b_menu[y * 320 + x] = 255;
+            }
+        }
+        for y in 22..26 {
+            for x in 272..276 {
+                b_menu[y * 320 + x] = 255;
+            }
+        }
+        for &mby in &[0usize, 12, 20, 40] {
+            let mut out_m = [0u64; 4];
+            let got_cnt = unsafe {
+                cpt_moving_tile_mask(
+                    a.as_ptr(),
+                    b_menu.as_ptr(),
+                    a.len(),
+                    320,
+                    200,
+                    std::ptr::null(),
+                    mby,
+                    out_m.as_mut_ptr(),
+                )
+            };
+            let (exp_cnt, exp_mask) = cpt_moving_tile_mask_scalar(&a, &b_menu, [0; 4], mby);
+            assert_eq!(got_cnt, exp_cnt, "menu_bar_y={mby}");
+            assert_eq!(out_m, exp_mask, "menu_bar_y={mby}");
+            let expected_count = match mby {
+                0 => 4,
+                12 => 3, // row0 col17 masked; row0 col2, row0 col18, row1 col17 remain
+                20 | 40 => 2, // row0 col17 & col18 masked; row0 col2 & row1 col17 remain
+                _ => unreachable!(),
+            };
+            assert_eq!(got_cnt, expected_count, "menu_bar_y={mby}");
+        }
+
+        // skip_mask4 across all 4 u64 words + unaligned pointers + deterministic fuzz
+        let mut a_buf = vec![0u8; CPT_TILE_FRAME_LEN + 7];
+        let mut b_buf = vec![0u8; CPT_TILE_FRAME_LEN + 7];
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        for i in 0..a_buf.len() {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let base = ((state >> 24) & 0xFF) as u8;
+            a_buf[i] = base;
+            b_buf[i] = if (i % 19) == 0 { base ^ 0x40 } else { base };
+        }
+        let mut skip = [0u64; 4];
+        for t in [0usize, 15, 63, 64, 127, 128, 199] {
+            skip[t >> 6] |= 1u64 << (t & 63);
+        }
+        for (oa, ob) in [(0usize, 0usize), (1, 3)] {
+            let sa = &a_buf[oa..oa + CPT_TILE_FRAME_LEN];
+            let sb = &b_buf[ob..ob + CPT_TILE_FRAME_LEN];
+            for &mby in &[0usize, 12, 20, 40] {
+                let mut out_fuzz = [0u64; 4];
+                let got_cnt = unsafe {
+                    cpt_moving_tile_mask(
+                        sa.as_ptr(),
+                        sb.as_ptr(),
+                        CPT_TILE_FRAME_LEN,
+                        320,
+                        200,
+                        skip.as_ptr(),
+                        mby,
+                        out_fuzz.as_mut_ptr(),
+                    )
+                };
+                let (exp_cnt, exp_mask) = cpt_moving_tile_mask_scalar(sa, sb, skip, mby);
+                assert_eq!(got_cnt, exp_cnt, "fuzz unaligned({oa},{ob}) mby={mby}");
+                assert_eq!(out_fuzz, exp_mask, "fuzz mask unaligned({oa},{ob}) mby={mby}");
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let (n_cnt, n_mask) = unsafe { cpt_moving_tile_mask_neon(sa, sb, skip, mby) };
+                    assert_eq!((n_cnt, n_mask), (exp_cnt, exp_mask));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cpt_same_patch_simd_matches_scalar_bit_for_bit() {
+        let valid_buf = vec![128u8; CPT_PATCH_LEN];
+        assert!(!unsafe { cpt_same_patch(std::ptr::null(), valid_buf.as_ptr(), CPT_PATCH_LEN, false) });
+        assert!(!unsafe { cpt_same_patch(valid_buf.as_ptr(), std::ptr::null(), CPT_PATCH_LEN, false) });
+        assert!(!unsafe { cpt_same_patch(valid_buf.as_ptr(), valid_buf.as_ptr(), 0, false) });
+        assert!(!unsafe { cpt_same_patch(valid_buf.as_ptr(), valid_buf.as_ptr(), CPT_PATCH_LEN - 1, false) });
+        assert!(!unsafe { cpt_same_patch(valid_buf.as_ptr(), valid_buf.as_ptr(), CPT_PATCH_LEN + 1, true) });
+
+        // Positive and negative shift truncation-toward-zero checks (sum = +-4223, +-4224, +-4225, +-4224*52)
+        for &target_sum in &[-4225i32, -4224, -4223, 0, 4223, 4224, 4225, -4224 * 51, -4224 * 52, 4224 * 52] {
+            let mut a = vec![128u8; CPT_PATCH_LEN];
+            let mut b = vec![128u8; CPT_PATCH_LEN];
+            let per_px = target_sum / (CPT_PATCH_LEN as i32);
+            let rem = target_sum % (CPT_PATCH_LEN as i32);
+            for i in 0..CPT_PATCH_LEN {
+                let d = per_px + if (i as i32) < rem.abs() { rem.signum() } else { 0 };
+                if d >= 0 {
+                    a[i] = 10;
+                    b[i] = (10 + d).min(255) as u8;
+                } else {
+                    a[i] = 245;
+                    b[i] = (245 + d).max(0) as u8;
+                }
+            }
+            for strict in [false, true] {
+                let got = unsafe { cpt_same_patch(a.as_ptr(), b.as_ptr(), CPT_PATCH_LEN, strict) };
+                let exp = cpt_same_patch_scalar(&a, &b, strict);
+                assert_eq!(got, exp, "shift sum={target_sum} strict={strict}");
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(unsafe { cpt_same_patch_neon(&a, &b, strict) }, exp);
+            }
+        }
+
+        // Edge dot-product overflow stress: ax*bx + ay*by = +130,050 and -130,050
+        let mut edge_a = vec![0u8; CPT_PATCH_LEN];
+        let mut edge_pos = vec![0u8; CPT_PATCH_LEN];
+        let mut edge_neg = vec![0u8; CPT_PATCH_LEN];
+        for y in 0..CPT_PATCH_HEIGHT {
+            for x in 0..CPT_PATCH_WIDTH {
+                let i = y * CPT_PATCH_WIDTH + x;
+                let v = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 };
+                // Step ramp in both x and y so a[i+1]-a[i-1]=255 and a[i+88]-a[i-88]=255
+                let ramp = if (x % 4) >= 2 && (y % 4) >= 2 { 255u8 } else { 0u8 };
+                edge_a[i] = if (x + y) % 3 == 0 { v } else { ramp };
+                edge_pos[i] = edge_a[i];
+                edge_neg[i] = 255 - edge_a[i];
+            }
+        }
+        // Shift edge_pos by +30 so changed >= 0.10 forces interior pass with max +130,050 dot products
+        for p in edge_pos.iter_mut() {
+            *p = if *p >= 128 { 225 } else { 30 };
+        }
+        for (name, b_vec) in [("pos", &edge_pos), ("neg", &edge_neg)] {
+            for strict in [false, true] {
+                let got = unsafe { cpt_same_patch(edge_a.as_ptr(), b_vec.as_ptr(), CPT_PATCH_LEN, strict) };
+                let exp = cpt_same_patch_scalar(&edge_a, b_vec, strict);
+                assert_eq!(got, exp, "edge_{name} strict={strict}");
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(unsafe { cpt_same_patch_neon(&edge_a, b_vec, strict) }, exp);
+            }
+        }
+
+        // Tail column (x = 81..87) mutation + unaligned + deterministic fuzzing
+        let mut a_buf = vec![0u8; CPT_PATCH_LEN + 7];
+        let mut b_buf = vec![0u8; CPT_PATCH_LEN + 7];
+        let mut state: u64 = 0x94D0_49BB_1331_11EB;
+        for case in 0..80u64 {
+            for i in 0..a_buf.len() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let base = ((state >> 24) & 0xFF) as u8;
+                a_buf[i] = base;
+                let shift = ((case as i32 * 7) % 121) - 60;
+                let noise = (((state >> 16) % 75) as i32) - 37;
+                let delta = if (case % 3) == 0 && (i % CPT_PATCH_WIDTH) >= 81 {
+                    noise * 3
+                } else if (state & 3) == 0 {
+                    shift + noise
+                } else {
+                    shift
+                };
+                b_buf[i] = (i32::from(base) + delta).clamp(0, 255) as u8;
+            }
+            for (oa, ob) in [(0usize, 0usize), (1, 3)] {
+                let sa = &a_buf[oa..oa + CPT_PATCH_LEN];
+                let sb = &b_buf[ob..ob + CPT_PATCH_LEN];
+                for strict in [false, true] {
+                    let got = unsafe { cpt_same_patch(sa.as_ptr(), sb.as_ptr(), CPT_PATCH_LEN, strict) };
+                    let exp = cpt_same_patch_scalar(sa, sb, strict);
+                    assert_eq!(got, exp, "case={case} unaligned({oa},{ob}) strict={strict}");
+                    #[cfg(target_arch = "aarch64")]
+                    assert_eq!(unsafe { cpt_same_patch_neon(sa, sb, strict) }, exp);
+                }
             }
         }
     }
@@ -4700,10 +5660,12 @@ clearAnnotations
         assert_eq!(rp_full["action"]["max_screens"], 8);
         assert_eq!(rp_full["action"]["extract_tables"], false);
         assert_eq!(rp_full["action"]["goal"], "提取账单表格");
+        let rp_max = validated(br#"{"kind":"read_page","mode":"full","max_screens":20}"#);
+        assert_eq!(rp_max["action"]["max_screens"], 20);
         for bad in [
             r#"{"kind":"read_page","mode":"deep"}"#,
             r#"{"kind":"read_page","max_screens":0}"#,
-            r#"{"kind":"read_page","max_screens":13}"#,
+            r#"{"kind":"read_page","max_screens":21}"#,
             &format!(r#"{{"kind":"read_page","goal":"{}"}}"#, "g".repeat(121)),
             r#"{"kind":"read_page","goal":"sk-proj-secret12345"}"#,
         ] {
@@ -4910,5 +5872,12 @@ clearAnnotations
         assert_eq!(cmds[2]["action"]["kind"], "draft_from_memory");
         assert_eq!(cmds[3]["action"]["kind"], "paste_text");
         assert_eq!(cmds[4]["action"]["kind"], "paste_table");
+
+        let dsl_rp_max = tokenizer::parse_dsl("read_page full max_screens=20 提取表格".as_bytes());
+        assert!(dsl_rp_max.get("error").is_none(), "dsl_rp_max error: {dsl_rp_max}");
+        assert_eq!(dsl_rp_max["commands"][0]["action"]["max_screens"], 20);
+        assert_eq!(dsl_rp_max["commands"][0]["action"]["goal"], "提取表格");
+        let dsl_rp_over = tokenizer::parse_dsl("read_page full max_screens=21 提取表格".as_bytes());
+        assert!(dsl_rp_over.get("error").is_some(), "max_screens=21 must fail");
     }
 }

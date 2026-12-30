@@ -4250,7 +4250,7 @@ struct ReplyStream {
                 }
             }
             if let ms = numDouble(obj["max_screens"]), let safeMS = Self.safeRoundedInt(ms) {
-                obj["max_screens"] = max(1, min(12, safeMS))
+                obj["max_screens"] = max(1, min(20, safeMS))
             } else if obj["max_screens"] != nil {
                 obj.removeValue(forKey: "max_screens")
             }
@@ -6687,8 +6687,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         properties["max_screens"] = [
             "type": "integer",
             "minimum": 1,
-            "maximum": 12,
-            "description": "仅 read_page：full 模式最大自动滚屏采集数（默认 8，上限 12）"
+            "maximum": 20,
+            "description": "仅 read_page：full 模式最大自动滚屏采集数（默认 8，上限 20）"
         ]
         properties["extract_tables"] = [
             "type": "boolean",

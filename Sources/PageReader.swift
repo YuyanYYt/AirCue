@@ -1197,10 +1197,16 @@ private final class SameHostNonLoginRedirectDelegate: NSObject, URLSessionTaskDe
 }
 
 /// Zero-Modal 3-Tier active page reader (`read_page`) with zero AppleScript / AppleEvents.
-/// - Tier 1 (`~20–50ms`): Bounded AX document & table walker (`kAXRowsAttribute` `0..<64`, never unbounded children).
+/// - Tier 1 (`~20–50ms`): Bounded AX document & table walker (`kAXRowsAttribute` `0..<128`, `<= 1,024` total cell IPC calls).
 /// - Tier 2 (`~150–300ms`): Ephemeral unauthenticated public `http`/`https` HTML + `<table>` extractor.
-/// - Tier 3 (`~1.3s` for 8–10 screens): High-speed local burst scroll (`-78%`, `65ms` VSync) + pipelined ANE OCR (`maxConcurrent = 2`).
+/// - Tier 3 (`<= 3.2s` up to 20 screens): High-speed local burst scroll (`-78%`, `60ms` VSync) + pipelined ANE OCR (`maxConcurrent = 3`).
 struct PageReader: @unchecked Sendable {
+    static let maxSupportedScreens = 20
+    static let defaultCaptureDeadlineMs = 3_200
+    static let axMaxTableRows = 128
+    static let axMaxTableCellIPCCalls = 1_024
+    static let pinnedScrollZeroMaxChars = 1_600
+
     enum Mode: String, Sendable {
         case viewport
         case fullPage = "full_page"
@@ -1228,6 +1234,23 @@ struct PageReader: @unchecked Sendable {
         let screensCaptured: Int
         let stoppedReason: String
         let usedFallback: Bool
+        let truncated: Bool
+
+        init(
+            page: KBPage,
+            tierUsed: PageReadTier,
+            screensCaptured: Int,
+            stoppedReason: String,
+            usedFallback: Bool,
+            truncated: Bool = false
+        ) {
+            self.page = page
+            self.tierUsed = tierUsed
+            self.screensCaptured = screensCaptured
+            self.stoppedReason = stoppedReason
+            self.usedFallback = usedFallback
+            self.truncated = truncated
+        }
     }
 
     struct ParsedHTML: Sendable {
@@ -1235,6 +1258,21 @@ struct PageReader: @unchecked Sendable {
         let headings: [String]
         let tables: [KBTable]
         let text: String
+        let truncated: Bool
+
+        init(
+            title: String,
+            headings: [String],
+            tables: [KBTable],
+            text: String,
+            truncated: Bool = false
+        ) {
+            self.title = title
+            self.headings = headings
+            self.tables = tables
+            self.text = text
+            self.truncated = truncated
+        }
     }
 
     private static let defaultHTTPDelegate = SameHostNonLoginRedirectDelegate()
@@ -1296,15 +1334,138 @@ struct PageReader: @unchecked Sendable {
             || IsSecureEventInputEnabled()
     }
 
+    /// Determines whether Tier-1 AX content is sufficient to stop without Tier-2 HTTP or Tier-3 scroll OCR.
+    /// Tightens the gate when an `http`/`https` web URL is present so browser/SPA shells returning only navigation chrome
+    /// do not false-positive as complete documents, while keeping native `file://` apps on the standard threshold.
+    static func isAXSnapshotSufficient(_ snapshot: AXDocumentSnapshot, mode: Mode) -> Bool {
+        guard !snapshot.text.isEmpty || !snapshot.tables.isEmpty else { return false }
+        let scheme = snapshot.url?.scheme?.lowercased()
+        let hasWebURL = (scheme == "http" || scheme == "https")
+        if mode == .viewport {
+            if !hasWebURL { return true }
+            return !snapshot.tables.isEmpty || snapshot.text.count >= 120
+        }
+        guard !snapshot.incomplete else { return false }
+        if !hasWebURL {
+            return snapshot.text.count >= 120 || !snapshot.tables.isEmpty
+        }
+        // Web/SPA page with `http`/`https` URL: require a substantive table (>= 3 rows) OR genuine document prose
+        // (>= 600 chars with headings or >= 3 substantive body lines) to avoid chrome-only false-positives.
+        if snapshot.tables.contains(where: { $0.rows.count >= 3 }) {
+            return true
+        }
+        guard snapshot.text.count >= 600 else { return false }
+        if !snapshot.headings.isEmpty {
+            return true
+        }
+        var substantiveLines = 0
+        for line in snapshot.text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") { continue }
+            if trimmed.count >= 24 {
+                substantiveLines += 1
+                if substantiveLines >= 3 { return true }
+            }
+        }
+        return false
+    }
+
+    /// Pins `scroll#0` title/header metadata inside `PageReader` BEFORE chunked ingestion so long
+    /// 20-screen reads (> 48k chars) retain both `scroll#0`'s opening title/header and newest tail chunks
+    /// without altering `SessionKnowledgeBase.boundChunksToCharBudget`.
+    static func packChunksPreservingScrollZeroHeader(
+        chunks: [ScrollChunk],
+        stitchedText: String,
+        titleHint: String,
+        headings: [String],
+        maxChars: Int = SessionKnowledgeBase.defaultMaxCharsPerPage
+    ) -> (chunks: [ScrollChunk], text: String, truncated: Bool) {
+        let cap = max(512, maxChars)
+        let chunksTotal = chunks.reduce(0) { $0 + $1.text.count }
+        if chunksTotal <= cap && stitchedText.count <= cap {
+            return (chunks, stitchedText, false)
+        }
+        guard !chunks.isEmpty else {
+            let clipped = SessionKnowledgeBase.sanitizeText(stitchedText, maxChars: cap)
+            return ([], clipped, stitchedText.count > cap)
+        }
+
+        // 1. Build a compact pinned `scroll#0` header chunk (`<= pinnedScrollZeroMaxChars`).
+        let firstChunk = chunks[0]
+        var headerParts: [String] = []
+        let cleanTitle = SessionKnowledgeBase.sanitizeText(titleHint, maxChars: 240)
+        if !cleanTitle.isEmpty && !firstChunk.text.contains(cleanTitle) {
+            headerParts.append(cleanTitle)
+        }
+        let topHeadings = headings.prefix(4).filter { !$0.isEmpty && !firstChunk.text.contains($0) }
+        if !topHeadings.isEmpty {
+            headerParts.append(topHeadings.joined(separator: " / "))
+        }
+        headerParts.append(firstChunk.text)
+        let pinLimit = min(Self.pinnedScrollZeroMaxChars, max(256, cap / 4))
+        let pinnedText = SessionKnowledgeBase.sanitizeText(
+            headerParts.joined(separator: "\n"),
+            maxChars: pinLimit
+        )
+        let pinnedChunk = ScrollChunk(
+            scrollIdx: firstChunk.scrollIdx,
+            heading: firstChunk.heading.isEmpty ? (headings.first ?? cleanTitle) : firstChunk.heading,
+            unitBBox: firstChunk.unitBBox,
+            text: pinnedText,
+            capturedAt: firstChunk.capturedAt
+        )
+
+        // 2. Pack remaining budget with the newest chunks (from tail backwards) so both `scroll#0` header
+        //    and recent tail screens stay within `cap`, preventing `boundChunksToCharBudget` from dropping `scroll#0`.
+        var remainingBudget = max(0, cap - pinnedChunk.text.count)
+        var keptTailReversed: [ScrollChunk] = []
+        for chunk in chunks.dropFirst().reversed() {
+            guard remainingBudget > 0 else { break }
+            if chunk.text.count <= remainingBudget {
+                keptTailReversed.append(chunk)
+                remainingBudget -= chunk.text.count
+            } else if keptTailReversed.isEmpty && remainingBudget >= 128 {
+                let clipped = ScrollChunk(
+                    scrollIdx: chunk.scrollIdx,
+                    heading: chunk.heading,
+                    unitBBox: chunk.unitBBox,
+                    text: String(chunk.text.suffix(remainingBudget)),
+                    capturedAt: chunk.capturedAt
+                )
+                keptTailReversed.append(clipped)
+                remainingBudget = 0
+                break
+            } else {
+                break
+            }
+        }
+
+        let packedChunks = [pinnedChunk] + keptTailReversed.reversed()
+        let marker = "\n…[中间屏幕已按预算折叠，保留首屏标题与尾屏内容]…\n"
+        let tailBody = keptTailReversed.reversed().map(\.text).joined(separator: "\n")
+        let assembledText: String
+        if tailBody.isEmpty {
+            assembledText = pinnedChunk.text
+        } else {
+            let tailAllowed = max(0, cap - pinnedChunk.text.count - marker.count)
+            let boundedTail = tailBody.count <= tailAllowed ? tailBody : String(tailBody.suffix(tailAllowed))
+            assembledText = SessionKnowledgeBase.sanitizeText(pinnedChunk.text + marker + boundedTail, maxChars: cap)
+        }
+        return (packedChunks, assembledText, true)
+    }
+
     // MARK: - Unified 3-Tier Orchestrator
 
     func readPage(
         frame: Observation,
         mode: Mode = .fullPage,
         maxScreens: Int = 8,
+        captureDeadlineMs: Int = PageReader.defaultCaptureDeadlineMs,
         scrollProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil,
         captureScreen: (@Sendable () async throws -> (CGImage, [UInt8], CGRect))? = nil,
-        scrollDown: (@Sendable (Int32) async throws -> Void)? = nil
+        scrollDown: (@Sendable (Int32) async throws -> Void)? = nil,
+        nudgeFallback: (@Sendable (_ allowPageDown: Bool) async throws -> Void)? = nil,
+        onScrollDispatched: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> ReadResult {
         guard !Self.isBlocked(frame: frame) else {
             throw DiveError("当前窗口处于隐私或受保护输入状态，已阻止读取页面内容。")
@@ -1326,8 +1487,8 @@ struct PageReader: @unchecked Sendable {
             windowID: frame.windowID
         )
         let axURLSanitized = SessionKnowledgeBase.sanitizeURL(axSnap.url?.absoluteString)
-        let axSufficient = mode == .viewport || (!axSnap.incomplete && (axSnap.text.count >= 120 || !axSnap.tables.isEmpty))
-        if axSufficient && (!axSnap.text.isEmpty || !axSnap.tables.isEmpty) {
+        let axSufficient = Self.isAXSnapshotSufficient(axSnap, mode: mode)
+        if axSufficient {
             let chunk = ScrollChunk(
                 scrollIdx: 0,
                 heading: axSnap.headings.first ?? "",
@@ -1359,7 +1520,14 @@ struct PageReader: @unchecked Sendable {
                 anchors: [anchor],
                 replaceExistingForActiveRead: true
             )
-            return ReadResult(page: page, tierUsed: .ax, screensCaptured: 1, stoppedReason: "ax_sufficient", usedFallback: false)
+            return ReadResult(
+                page: page,
+                tierUsed: .ax,
+                screensCaptured: 1,
+                stoppedReason: "ax_sufficient",
+                usedFallback: false,
+                truncated: axSnap.incomplete
+            )
         }
 
         let resolvedPageRefHint = knowledgeBase.reservePageRefForSurface(
@@ -1412,12 +1580,19 @@ struct PageReader: @unchecked Sendable {
                     anchors: [anchor],
                     replaceExistingForActiveRead: true
                 )
-                return ReadResult(page: page, tierUsed: .http, screensCaptured: 1, stoppedReason: "http_extracted", usedFallback: true)
+                return ReadResult(
+                    page: page,
+                    tierUsed: .http,
+                    screensCaptured: 1,
+                    stoppedReason: "http_extracted",
+                    usedFallback: true,
+                    truncated: parsed.truncated
+                )
             }
         }
 
-        // Tier 3: Burst Scroll + Pipelined ANE Vision OCR (~1.2-2.0s for 8-10 screens)
-        let cappedScreens = min(max(1, maxScreens), 12)
+        // Tier 3: Burst Scroll + Pipelined ANE Vision OCR (up to 20 screens, <= 3.2s wall-clock deadline)
+        let cappedScreens = min(max(1, maxScreens), Self.maxSupportedScreens)
         if let captureScreen, let scrollDown, mode == .fullPage {
             return try await readByScrollOCR(
                 frame: frame,
@@ -1425,9 +1600,12 @@ struct PageReader: @unchecked Sendable {
                 urlSanitized: axURLSanitized,
                 pageRefHint: resolvedPageRefHint,
                 maxScreens: cappedScreens,
+                captureDeadlineMs: captureDeadlineMs,
                 scrollProgress: scrollProgress,
                 captureScreen: captureScreen,
-                scrollDown: scrollDown
+                scrollDown: scrollDown,
+                nudgeFallback: nudgeFallback,
+                onScrollDispatched: onScrollDispatched
             )
         }
 
@@ -1468,7 +1646,15 @@ struct PageReader: @unchecked Sendable {
             anchors: layout.anchors,
             replaceExistingForActiveRead: true
         )
-        return ReadResult(page: page, tierUsed: .scrollOCR, screensCaptured: 1, stoppedReason: mode == .viewport ? "viewport_ocr" : "single_frame_ocr", usedFallback: true)
+        let singleTruncated = (mode == .fullPage) || (mergedText.count >= SessionKnowledgeBase.defaultMaxCharsPerPage)
+        return ReadResult(
+            page: page,
+            tierUsed: .scrollOCR,
+            screensCaptured: 1,
+            stoppedReason: mode == .viewport ? "viewport_ocr" : "single_frame_ocr",
+            usedFallback: true,
+            truncated: singleTruncated
+        )
     }
 
     // MARK: - Tier 1: Bounded Deep AX Document & Table Walker
@@ -1501,6 +1687,7 @@ struct PageReader: @unchecked Sendable {
         var tables: [KBTable] = []
         var nextTableIdx = knowledgeBase.nextTableIDHint()
         var currentHeading = ""
+        var cellIPCBudget = Self.axMaxTableCellIPCCalls
 
         while let current = stack.popLast() {
             if DispatchTime.now() >= deadline {
@@ -1540,7 +1727,8 @@ struct PageReader: @unchecked Sendable {
                     title: currentHeading,
                     tableID: "T\(nextTableIdx)",
                     deadline: deadline,
-                    bounds: bounds
+                    bounds: bounds,
+                    cellIPCBudget: &cellIPCBudget
                 )
                 if tableResult.incomplete { incomplete = true }
                 if let table = tableResult.table {
@@ -2050,15 +2238,17 @@ struct PageReader: @unchecked Sendable {
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
             .filter { !$0.isEmpty }
+        let joinedLines = cleanedLines.joined(separator: "\n")
         let finalText = SessionKnowledgeBase.sanitizeText(
-            cleanedLines.joined(separator: "\n"),
+            joinedLines,
             maxChars: SessionKnowledgeBase.defaultMaxCharsPerPage
         )
         return ParsedHTML(
             title: SessionKnowledgeBase.sanitizeText(pageTitle, maxChars: 240),
             headings: headings.map { SessionKnowledgeBase.sanitizeText($0, maxChars: 160) }.filter { !$0.isEmpty },
             tables: tables,
-            text: finalText
+            text: finalText,
+            truncated: joinedLines.count > SessionKnowledgeBase.defaultMaxCharsPerPage
         )
     }
 
@@ -2070,15 +2260,19 @@ struct PageReader: @unchecked Sendable {
         urlSanitized: String?,
         pageRefHint: String,
         maxScreens: Int = 8,
+        captureDeadlineMs: Int = PageReader.defaultCaptureDeadlineMs,
         scrollProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil,
         captureScreen: @Sendable () async throws -> (CGImage, [UInt8], CGRect),
         scrollDown: @Sendable (Int32) async throws -> Void,
-        nudgeFallback: (@Sendable (_ allowPageDown: Bool) async throws -> Void)? = nil
+        nudgeFallback: (@Sendable (_ allowPageDown: Bool) async throws -> Void)? = nil,
+        onScrollDispatched: (@Sendable (UInt64) -> Void)? = nil
     ) async throws -> ReadResult {
         guard !Self.isBlocked(frame: frame) else {
             throw DiveError("当前窗口处于隐私或受保护输入状态，已阻止滚动读取。")
         }
-        let cappedScreens = min(max(1, maxScreens), 12)
+        let cappedScreens = min(max(1, maxScreens), Self.maxSupportedScreens)
+        let effectiveDeadlineMs = max(50, min(captureDeadlineMs, Self.defaultCaptureDeadlineMs))
+        let captureDeadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(effectiveDeadlineMs) * 1_000_000
         let pid = frame.pid
         let windowID = frame.windowID
 
@@ -2395,6 +2589,10 @@ struct PageReader: @unchecked Sendable {
 
         for idx in 0..<cappedScreens {
             try ensurePrivacyOrAbort()
+            if idx > 0 && DispatchTime.now().uptimeNanoseconds >= captureDeadlineNs {
+                stoppedReason = "deadline"
+                break
+            }
             if lastScrollNs > 0 {
                 while DispatchTime.now().uptimeNanoseconds < lastScrollNs {
                     try await Task.sleep(for: .milliseconds(2))
@@ -2411,6 +2609,8 @@ struct PageReader: @unchecked Sendable {
                 if idx == 1 && delta < 0.008 && !didTryScreen1Nudge {
                     didTryScreen1Nudge = true
                     try ensurePrivacyOrAbort()
+                    try await LiveDispatchGate.beforeInput(frame)
+                    try ensurePrivacyOrAbort()
                     let allowPageDown = !TextInputGate.isEditableFocus(in: frame) && !Self.isBlocked(frame: frame)
                     var nudgedByAX = false
                     if pid > 0 && LiveDispatchGate.mayCommit {
@@ -2424,7 +2624,9 @@ struct PageReader: @unchecked Sendable {
                             try await scrollDown(nudgePixels)
                         }
                     }
-                    lastScrollNs = DispatchTime.now().uptimeNanoseconds
+                    let nudgeDoneNs = DispatchTime.now().uptimeNanoseconds
+                    lastScrollNs = nudgeDoneNs
+                    onScrollDispatched?(nudgeDoneNs)
                     try await Task.sleep(for: .milliseconds(60))
                     try ensurePrivacyOrAbort()
                     (cgImage, luma, bounds) = try await captureScreen()
@@ -2433,7 +2635,7 @@ struct PageReader: @unchecked Sendable {
                     delta = (prev.luma.count == luma.count && !luma.isEmpty) ? Core.change(prev.luma, luma) : 1.0
                 }
                 if delta < 0.008 {
-                    stoppedReason = "luma_settled"
+                    stoppedReason = "bottom"
                     break
                 }
                 // Guard against bottom rubber-band bounce (screen k matching screen k-2 or earlier).
@@ -2442,7 +2644,7 @@ struct PageReader: @unchecked Sendable {
                         earlier.luma.count == luma.count && Core.change(earlier.luma, luma) < 0.008
                     }
                     if bounced {
-                        stoppedReason = "rubber_band_bounce"
+                        stoppedReason = "bottom"
                         break
                     }
                 }
@@ -2467,11 +2669,19 @@ struct PageReader: @unchecked Sendable {
             try await pool.submit(job)
 
             if pool.hasIdenticalChunkStreak() {
-                stoppedReason = "identical_chunks"
+                stoppedReason = "duplicate_end"
                 break
             }
 
             if idx + 1 < cappedScreens {
+                if DispatchTime.now().uptimeNanoseconds >= captureDeadlineNs {
+                    stoppedReason = "deadline"
+                    break
+                }
+                if LiveDispatchGate.current?.isHardPaused == true {
+                    stoppedReason = "interrupted"
+                    break
+                }
                 while DispatchTime.now().uptimeNanoseconds < max(lastScrollNs, capturedNs) {
                     try await Task.sleep(for: .milliseconds(2))
                 }
@@ -2482,13 +2692,18 @@ struct PageReader: @unchecked Sendable {
                     : 0.78 * bounds.height
                 let scrollPixels = Int32(-max(120, Int(rawStep.rounded())))
                 try await scrollDown(scrollPixels)
-                lastScrollNs = DispatchTime.now().uptimeNanoseconds
+                let scrollDoneNs = DispatchTime.now().uptimeNanoseconds
+                lastScrollNs = scrollDoneNs
+                onScrollDispatched?(scrollDoneNs)
                 try await Task.sleep(for: .milliseconds(60))
             }
         }
 
         let completed = try await pool.drainAll()
         try ensurePrivacyOrAbort()
+        if stoppedReason == "max_screens" && pool.hasIdenticalChunkStreak() {
+            stoppedReason = "duplicate_end"
+        }
 
         // Extract sticky table header (with normalized X-bins) from stickyBand (scroll 0 or 1) and strip stickyBand from continuation screens.
         let detectedSticky = stickyRatio > 0
@@ -2559,7 +2774,7 @@ struct PageReader: @unchecked Sendable {
             if res.scrollIdx >= 2, !chunkText.isEmpty,
                previousChunksText.dropLast().contains(chunkText) {
                 if stoppedReason == "max_screens" {
-                    stoppedReason = "rubber_band_bounce"
+                    stoppedReason = "bottom"
                 }
                 continue
             }
@@ -2585,14 +2800,23 @@ struct PageReader: @unchecked Sendable {
             }
         }
 
-        // Stitch cross-scroll tables geometrically (0ms) and re-run security sanitization across stitched page text.
+        // Stitch cross-scroll tables geometrically (0ms), pin `scroll#0` title/header inside `PageReader`
+        // before chunked ingestion (keeping `SessionKnowledgeBase.boundChunksToCharBudget` untouched),
+        // and re-run security sanitization across stitched page text.
         let stitchedTables = CrossScrollTableStitcher.stitch(
             allCandidates,
             pageRef: pageRefHint,
             tableIDStart: baseTableID
         )
+        let packed = Self.packChunksPreservingScrollZeroHeader(
+            chunks: chunks,
+            stitchedText: stitchedText,
+            titleHint: titleHint,
+            headings: headings,
+            maxChars: SessionKnowledgeBase.defaultMaxCharsPerPage
+        )
         let sanitizedStitchedText = SessionKnowledgeBase.sanitizeText(
-            stitchedText,
+            packed.text,
             maxChars: SessionKnowledgeBase.defaultMaxCharsPerPage
         )
 
@@ -2608,17 +2832,22 @@ struct PageReader: @unchecked Sendable {
             headings: headings,
             verbatimText: sanitizedStitchedText,
             tables: stitchedTables,
-            scrollChunks: chunks,
+            scrollChunks: packed.chunks,
             anchors: anchors,
             replaceExistingForActiveRead: true,
             capturedAt: now
         )
+        let isTruncated = packed.truncated
+            || stoppedReason == "max_screens"
+            || stoppedReason == "deadline"
+            || stoppedReason == "interrupted"
         return ReadResult(
             page: page,
             tierUsed: .scrollOCR,
             screensCaptured: max(1, screensCaptured),
             stoppedReason: stoppedReason,
-            usedFallback: true
+            usedFallback: true,
+            truncated: isTruncated
         )
     }
 
@@ -2870,6 +3099,51 @@ struct PageReader: @unchecked Sendable {
         return parts.joined(separator: " ")
     }
 
+    private static func extractBoundedCellText(
+        _ element: AXUIElement,
+        allowShallowChild: Bool,
+        deadline: DispatchTime,
+        cellIPCBudget: inout Int
+    ) -> (text: String, hitBudget: Bool) {
+        func readBoundedString(_ el: AXUIElement, _ attr: String) -> (String?, Bool) {
+            guard cellIPCBudget > 0, DispatchTime.now() < deadline else { return (nil, true) }
+            cellIPCBudget -= 1
+            return (stringAttribute(el, attr), false)
+        }
+
+        let (val, hit1) = readBoundedString(element, kAXValueAttribute as String)
+        if hit1 { return ("", true) }
+        if let v = val?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { return (v, false) }
+
+        let (title, hit2) = readBoundedString(element, kAXTitleAttribute as String)
+        if hit2 { return ("", true) }
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return (t, false) }
+
+        let (desc, hit3) = readBoundedString(element, kAXDescriptionAttribute as String)
+        if hit3 { return ("", true) }
+        if let d = desc?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty { return (d, false) }
+
+        guard allowShallowChild else { return ("", false) }
+        guard cellIPCBudget > 0, DispatchTime.now() < deadline else { return ("", true) }
+        cellIPCBudget -= 1
+        let (children, _) = cappedChildren(element, limit: 8)
+        var parts: [String] = []
+        for child in children {
+            let (role, hitRole) = readBoundedString(child, kAXRoleAttribute as String)
+            if hitRole { return (parts.joined(separator: " "), true) }
+            if role == "AXSecureTextField" { continue }
+            let (childText, hitChild) = extractBoundedCellText(
+                child,
+                allowShallowChild: false,
+                deadline: deadline,
+                cellIPCBudget: &cellIPCBudget
+            )
+            if !childText.isEmpty { parts.append(childText) }
+            if hitChild { return (parts.joined(separator: " "), true) }
+        }
+        return (parts.joined(separator: " "), false)
+    }
+
     private static func readAXTableOrList(
         element: AXUIElement,
         role: String,
@@ -2879,41 +3153,86 @@ struct PageReader: @unchecked Sendable {
         title: String,
         tableID: String,
         deadline: DispatchTime,
-        bounds: CGRect
+        bounds: CGRect,
+        cellIPCBudget: inout Int
     ) -> (table: KBTable?, listLines: [String], incomplete: Bool) {
         var incomplete = false
         var headers: [String] = []
 
+        if cellIPCBudget <= 0 || DispatchTime.now() >= deadline {
+            return (nil, [], true)
+        }
+
+        cellIPCBudget -= 1
         var headerRaw: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, "AXColumnHeaderUIElements" as CFString, &headerRaw) == .success,
            let headerElems = headerRaw as? [AXUIElement] {
             for elem in headerElems.prefix(24) {
-                if DispatchTime.now() >= deadline { incomplete = true; break }
-                headers.append(extractNodeText(elem, allowShallowChild: true, deadline: deadline))
+                if DispatchTime.now() >= deadline || cellIPCBudget <= 0 {
+                    incomplete = true
+                    break
+                }
+                let (hText, hitBudget) = extractBoundedCellText(
+                    elem,
+                    allowShallowChild: true,
+                    deadline: deadline,
+                    cellIPCBudget: &cellIPCBudget
+                )
+                headers.append(hText)
+                if hitBudget {
+                    incomplete = true
+                    break
+                }
             }
         }
 
-        // Strict `kAXRowsAttribute` bounded slice `0..<64` (never unbounded `kAXChildrenAttribute`).
+        // Strict `kAXRowsAttribute` bounded slice `0..<128` + hard `<= 1,024` total cell IPC cap
+        // (never falls through to unbounded `kAXChildrenAttribute`).
+        guard cellIPCBudget > 0, DispatchTime.now() < deadline else {
+            return (nil, [], true)
+        }
+        cellIPCBudget -= 1
         var rowsRaw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXRowsAttribute as CFString, &rowsRaw) == .success,
               let rowElems = rowsRaw as? [AXUIElement] else {
             return (nil, [], role != "AXList")
         }
-        if rowElems.count > 64 { incomplete = true }
+        if rowElems.count > Self.axMaxTableRows { incomplete = true }
 
         var matrix: [[String]] = []
         var listLines: [String] = []
-        for rowElem in rowElems.prefix(64) {
-            if DispatchTime.now() >= deadline {
+        rowLoop: for rowElem in rowElems.prefix(Self.axMaxTableRows) {
+            if DispatchTime.now() >= deadline || cellIPCBudget <= 0 {
                 incomplete = true
                 break
             }
+            cellIPCBudget -= 1
             let (cells, trunc) = cappedChildren(rowElem, limit: 24)
             if trunc { incomplete = true }
-            let cellTexts = cells.map { cell -> String in
+            var cellTexts: [String] = []
+            cellTexts.reserveCapacity(cells.count)
+            for cell in cells {
+                if DispatchTime.now() >= deadline || cellIPCBudget <= 0 {
+                    incomplete = true
+                    break rowLoop
+                }
+                cellIPCBudget -= 1
                 let cellRole = stringAttribute(cell, kAXRoleAttribute as String) ?? ""
-                if cellRole == "AXSecureTextField" { return "" }
-                return extractNodeText(cell, allowShallowChild: true, deadline: deadline)
+                if cellRole == "AXSecureTextField" {
+                    cellTexts.append("")
+                    continue
+                }
+                let (text, hitBudget) = extractBoundedCellText(
+                    cell,
+                    allowShallowChild: true,
+                    deadline: deadline,
+                    cellIPCBudget: &cellIPCBudget
+                )
+                cellTexts.append(text)
+                if hitBudget {
+                    incomplete = true
+                    break rowLoop
+                }
             }
             if cellTexts.contains(where: { !$0.isEmpty }) {
                 matrix.append(cellTexts)
