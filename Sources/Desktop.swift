@@ -7,31 +7,128 @@ struct AppTarget: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     let path: URL
-    var defaultBrowser=false
-    var defaultMail=false
-    var localNames=[String]()
-    var handlesWeb=false
-    var handlesMail=false
+    var defaultBrowser = false { didSet { rebuildAliasCache() } }
+    var defaultMail = false { didSet { rebuildAliasCache() } }
+    var localNames = [String]() { didSet { rebuildAliasCache() } }
+    var handlesWeb = false { didSet { rebuildAliasCache() } }
+    var handlesMail = false { didSet { rebuildAliasCache() } }
     var capabilities = AppCapabilities()
-    var webCapable:Bool {defaultBrowser || handlesWeb}
-    var mailCapable:Bool {defaultMail || handlesMail}
-    var aliases: [String] {
-        var names=[name,path.deletingPathExtension().lastPathComponent] + localNames
+    private(set) var cachedAliases: [String]
+    private(set) var cachedCompactAliases: [String]
+    private(set) var cachedPhoneticAliases: [String]
+    private(set) var cachedLowerAliases: [String]
+    private(set) var cachedAliasIdeographic: [Bool]
+
+    init(
+        id: String,
+        name: String,
+        path: URL,
+        defaultBrowser: Bool = false,
+        defaultMail: Bool = false,
+        localNames: [String] = [],
+        handlesWeb: Bool = false,
+        handlesMail: Bool = false,
+        capabilities: AppCapabilities = AppCapabilities()
+    ) {
+        self.id = id
+        self.name = name
+        self.path = path
+        self.defaultBrowser = defaultBrowser
+        self.defaultMail = defaultMail
+        self.localNames = localNames
+        self.handlesWeb = handlesWeb
+        self.handlesMail = handlesMail
+        self.capabilities = capabilities
+        let caches = Self.buildAliasCaches(
+            id: id,
+            name: name,
+            path: path,
+            defaultBrowser: defaultBrowser,
+            defaultMail: defaultMail,
+            localNames: localNames,
+            handlesWeb: handlesWeb,
+            handlesMail: handlesMail
+        )
+        self.cachedAliases = caches.aliases
+        self.cachedCompactAliases = caches.compact
+        self.cachedPhoneticAliases = caches.phonetic
+        self.cachedLowerAliases = caches.lower
+        self.cachedAliasIdeographic = caches.ideographic
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id &&
+        lhs.name == rhs.name &&
+        lhs.path == rhs.path &&
+        lhs.defaultBrowser == rhs.defaultBrowser &&
+        lhs.defaultMail == rhs.defaultMail &&
+        lhs.localNames == rhs.localNames &&
+        lhs.handlesWeb == rhs.handlesWeb &&
+        lhs.handlesMail == rhs.handlesMail &&
+        lhs.capabilities == rhs.capabilities
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(name)
+        hasher.combine(path)
+        hasher.combine(defaultBrowser)
+        hasher.combine(defaultMail)
+        hasher.combine(localNames)
+        hasher.combine(handlesWeb)
+        hasher.combine(handlesMail)
+        hasher.combine(capabilities)
+    }
+
+    var webCapable: Bool { defaultBrowser || handlesWeb }
+    var mailCapable: Bool { defaultMail || handlesMail }
+    var aliases: [String] { cachedAliases }
+
+    private mutating func rebuildAliasCache() {
+        let caches = Self.buildAliasCaches(
+            id: id,
+            name: name,
+            path: path,
+            defaultBrowser: defaultBrowser,
+            defaultMail: defaultMail,
+            localNames: localNames,
+            handlesWeb: handlesWeb,
+            handlesMail: handlesMail
+        )
+        cachedAliases = caches.aliases
+        cachedCompactAliases = caches.compact
+        cachedPhoneticAliases = caches.phonetic
+        cachedLowerAliases = caches.lower
+        cachedAliasIdeographic = caches.ideographic
+    }
+
+    private static func buildAliasCaches(
+        id: String,
+        name: String,
+        path: URL,
+        defaultBrowser: Bool,
+        defaultMail: Bool,
+        localNames: [String],
+        handlesWeb: Bool,
+        handlesMail: Bool
+    ) -> (aliases: [String], compact: [String], phonetic: [String], lower: [String], ideographic: [Bool]) {
+        let webCapable = defaultBrowser || handlesWeb
+        var names = [name, path.deletingPathExtension().lastPathComponent] + localNames
         // Use installed metadata for names in both UI languages. Names are
         // for resolving an app only and never select its interaction logic.
         if webCapable {
-            let words=name.split(separator:" ")
-            if let last=words.last,words.count==2,last.count>=4 {names.append(String(last))}
+            let words = name.split(separator: " ")
+            if let last = words.last, words.count == 2, last.count >= 4 { names.append(String(last)) }
         }
-        if defaultBrowser {names+=["默认浏览器","浏览器","网页浏览器","系统浏览器","browser","default browser"]}
+        if defaultBrowser { names += ["默认浏览器","浏览器","网页浏览器","系统浏览器","browser","default browser"] }
         if defaultMail {
-            names+=["默认邮箱","系统邮箱","邮箱","电子邮箱","邮件客户端","mail","email"]
+            names += ["默认邮箱","系统邮箱","邮箱","电子邮箱","邮件客户端","mail","email"]
         } else if handlesMail {
-            names+=["邮箱","电子邮箱","邮件客户端"]
+            names += ["邮箱","电子邮箱","邮件客户端"]
         }
         let bid = id.lowercased()
         if bid.hasPrefix("com.apple.") {
-            names += names.flatMap {["苹果"+$0,"Apple "+$0,"Apple"+$0,"苹果 "+$0]}
+            names += names.flatMap { ["苹果"+$0,"Apple "+$0,"Apple"+$0,"苹果 "+$0] }
         } else if bid.hasPrefix("com.google.chrome") {
             names += ["谷歌浏览器", "Google浏览器"]
         } else if bid.hasPrefix("com.microsoft.edgemac") {
@@ -41,50 +138,116 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         } else if bid.hasPrefix("company.thebrowser.browser") {
             names += ["Arc浏览器"]
         }
-        return names.filter { !$0.isEmpty }
+        let aliases = names.filter { !$0.isEmpty }
+        var compact = [String]()
+        var phonetic = [String]()
+        var lower = [String]()
+        var ideographic = [Bool]()
+        compact.reserveCapacity(aliases.count)
+        phonetic.reserveCapacity(aliases.count)
+        lower.reserveCapacity(aliases.count)
+        ideographic.reserveCapacity(aliases.count)
+        for alias in aliases {
+            compact.append(compactKey(alias))
+            phonetic.append(phoneticKey(alias) ?? "")
+            lower.append(alias.lowercased())
+            ideographic.append(alias.unicodeScalars.contains { $0.properties.isIdeographic })
+        }
+        return (aliases, compact, phonetic, lower, ideographic)
     }
+
+    private final class PhoneticCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage = [String: String?]()
+        private let limit = 512
+
+        func get(_ key: String, compute: () -> String?) -> String? {
+            if let hit = lock.withLock({ storage[key] }) {
+                return hit
+            }
+            let value = compute()
+            lock.withLock {
+                if storage.count >= limit {
+                    storage.removeAll(keepingCapacity: true)
+                }
+                storage[key] = value
+            }
+            return value
+        }
+    }
+
+    private static let phoneticCache = PhoneticCache()
+
     private static func compactKey(_ raw: String) -> String {
         String(raw.lowercased().filter { !$0.isWhitespace && !"-_.".contains($0) })
     }
+
     private static func phoneticKey(_ raw: String) -> String? {
         let trimmed = raw.trimmed
         guard !trimmed.isEmpty else { return nil }
-        let hasIdeograph = trimmed.unicodeScalars.contains { $0.properties.isIdeographic }
-        let latin: String
-        if hasIdeograph {
-            guard let t = trimmed.applyingTransform(.toLatin, reverse: false)?
-                    .applyingTransform(.stripCombiningMarks, reverse: false) else { return nil }
-            latin = t
-        } else {
-            latin = trimmed
+        if trimmed.utf8.allSatisfy({ $0 < 0x80 }) {
+            var clean = ""
+            clean.reserveCapacity(trimmed.utf8.count)
+            for b in trimmed.utf8 {
+                if b >= 0x41 && b <= 0x5A {
+                    clean.append(Character(UnicodeScalar(b + 32)))
+                } else if (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) {
+                    clean.append(Character(UnicodeScalar(b)))
+                }
+            }
+            return clean.count >= 4 ? clean : nil
         }
-        let clean = String(latin.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
-        return clean.count >= 4 ? clean : nil
+        let hasIdeograph = trimmed.unicodeScalars.contains { $0.properties.isIdeographic }
+        if hasIdeograph && trimmed.count > 16 {
+            return nil
+        }
+        return phoneticCache.get(trimmed) {
+            let latin: String
+            if hasIdeograph {
+                guard let t = trimmed.applyingTransform(.toLatin, reverse: false)?
+                        .applyingTransform(.stripCombiningMarks, reverse: false) else { return nil }
+                latin = t
+            } else {
+                latin = trimmed
+            }
+            let clean = String(latin.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+            return clean.count >= 4 ? clean : nil
+        }
     }
-    private static func aliasMatches(_ alias: String, _ query: String) -> Bool {
+
+    func matches(_ query: String) -> Bool {
         let q = query.trimmed
         guard !q.isEmpty else { return false }
-        if alias.localizedCaseInsensitiveCompare(q) == .orderedSame { return true }
-        let ca = compactKey(alias), cq = compactKey(q)
-        if ca.count >= 2 && ca == cq { return true }
-        // Allow phonetic matching only across CJK <-> Latin scripts (e.g. "妙言"/"妙颜" <-> "MiaoYan")
-        // so distinct CJK words that happen to be homophones never cross-match each other.
-        let aliasCJK = alias.unicodeScalars.contains { $0.properties.isIdeographic }
+        let cq = Self.compactKey(q)
         let queryCJK = q.unicodeScalars.contains { $0.properties.isIdeographic }
-        if aliasCJK != queryCJK, let pa = phoneticKey(alias), let pq = phoneticKey(q), pa == pq {
-            return true
+        var computedPQ: String??
+        for i in cachedAliases.indices {
+            if cachedAliases[i].localizedCaseInsensitiveCompare(q) == .orderedSame { return true }
+            let ca = cachedCompactAliases[i]
+            if ca.count >= 2 && ca == cq { return true }
+            // Allow phonetic matching only across CJK <-> Latin scripts (e.g. "妙言"/"妙颜" <-> "MiaoYan")
+            // so distinct CJK words that happen to be homophones never cross-match each other.
+            if cachedAliasIdeographic[i] != queryCJK {
+                let pa = cachedPhoneticAliases[i]
+                if !pa.isEmpty {
+                    if computedPQ == nil {
+                        computedPQ = Self.phoneticKey(q)
+                    }
+                    if let pq = computedPQ ?? nil, pa == pq {
+                        return true
+                    }
+                }
+            }
         }
         return false
     }
-    func matches(_ query: String) -> Bool {
-        aliases.contains { Self.aliasMatches($0, query) }
-    }
     func mentioned(in goal:String) -> Bool {
         let compactGoal = Self.compactKey(goal)
-        return aliases.contains { alias in
+        return cachedAliases.indices.contains { i in
+            let alias = cachedAliases[i]
             guard alias.count >= 2 else { return false }
             if goal.localizedCaseInsensitiveContains(alias) { return true }
-            let ca = Self.compactKey(alias)
+            let ca = cachedCompactAliases[i]
             if ca.count >= 3 && compactGoal.contains(ca) { return true }
             return false
         }
@@ -125,9 +288,9 @@ struct AppTarget: Identifiable, Hashable, Sendable {
     static func requestedStart(_ goal:String, apps:[Self])->Self? {
         let s=launchText(goal).rest
         guard !s.isEmpty else { return nil }
-        let matches=apps.flatMap { app in app.aliases.compactMap { alias -> (Int,Self)? in
+        let matches=apps.flatMap { app in zip(app.cachedAliases, app.cachedLowerAliases).compactMap { (alias, lower) -> (Int,Self)? in
             guard alias.count>1 else { return nil }
-            if s.hasPrefix(alias.lowercased()) {
+            if s.hasPrefix(lower) {
                 return (alias.count + 100, app)
             }
             return nil
@@ -152,8 +315,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         let exact = apps.filter { $0.matches(cleaned) }
         if exact.count == 1 { return exact[0] }
         let compactRest = compactKey(cleaned)
-        let compactMatches = apps.flatMap { app in app.aliases.compactMap { alias -> (Int, Self)? in
-            let ca = compactKey(alias)
+        let compactMatches = apps.flatMap { app in app.cachedCompactAliases.compactMap { ca -> (Int, Self)? in
             guard ca.count >= 3, compactRest.hasPrefix(ca) else { return nil }
             return (ca.count, app)
         } }
@@ -200,9 +362,8 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         // Verify the token right after the matched app alias (+ optional app-type suffix) is a valid boundary,
         // never a file/folder/UI object noun like "打开微信这个文件夹" or "打开优酷官网".
         let forbiddenObjects = ["文件夹","文件","文档","图片","照片","表格","邮件","消息","聊天","群","好友","联系人","窗口","标签","网页","官网","网站","链接","的","发来"]
-        let aliasLengths = app.aliases.compactMap { alias -> Int? in
-            let lower = alias.lowercased()
-            return lower.count > 1 && rest.hasPrefix(lower) ? lower.count : nil
+        let aliasLengths = app.cachedLowerAliases.compactMap { lower -> Int? in
+            lower.count > 1 && rest.hasPrefix(lower) ? lower.count : nil
         }
         if let matchedLen = aliasLengths.max() {
             var after = String(rest.dropFirst(matchedLen)).trimmed
@@ -548,21 +709,28 @@ final class AppCatalog {
         let running=workspace.runningApplications.filter {
             $0.bundleIdentifier==target.id && !$0.isTerminated && $0.activationPolicy == .regular
         }
+        let ultraFast = SpeedProfile.current == .ultraFast
         if running.count==1,let existing=running.first {
-            try await LiveDispatchGate.beforeInput()
-            existing.unhide()
-            _=existing.activate(options:[.activateAllWindows])
-            for _ in 0..<18 {
-                try Task.checkCancellation()
-                if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
-                   DesktopCapture.window(for:existing.processIdentifier) != nil {
-                    try await Task.sleep(for:.milliseconds(40))
+            let hasVisibleWindow = DesktopCapture.window(for: existing.processIdentifier) != nil
+            if hasVisibleWindow || existing.isHidden {
+                try await LiveDispatchGate.beforeInput()
+                existing.unhide()
+                _=existing.activate(options:[.activateAllWindows])
+                for _ in 0..<24 {
+                    try Task.checkCancellation()
                     if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
                        DesktopCapture.window(for:existing.processIdentifier) != nil {
-                        return existing.processIdentifier
+                        if ultraFast {
+                            return existing.processIdentifier
+                        }
+                        try await Task.sleep(for:.milliseconds(40))
+                        if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
+                           DesktopCapture.window(for:existing.processIdentifier) != nil {
+                            return existing.processIdentifier
+                        }
                     }
+                    try await Task.sleep(for:.milliseconds(5))
                 }
-                try await Task.sleep(for:.milliseconds(25))
             }
         }
         let configuration=NSWorkspace.OpenConfiguration()
@@ -571,9 +739,12 @@ final class AppCatalog {
         try await LiveDispatchGate.beforeInput()
         let launched=try await workspace.openApplication(at:target.path,configuration:configuration)
         guard launched.bundleIdentifier==target.id else { throw DiveError("启动的应用与所选应用不一致。") }
-        for attempt in 0..<165 {
+        let pollMs = ultraFast ? 15 : 30
+        let maxAttempts = ultraFast ? 330 : 165
+        let webBlankAttempt = ultraFast ? 60 : 30
+        for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
-            if attempt==30,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
+            if attempt==webBlankAttempt,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
                DesktopCapture.window(for:launched.processIdentifier)==nil,let blank=URL(string:"about:blank") {
                 try await LiveDispatchGate.beforeInput()
                 guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
@@ -582,11 +753,14 @@ final class AppCatalog {
             }
             if workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
                DesktopCapture.window(for:launched.processIdentifier) != nil {
+                if ultraFast {
+                    return launched.processIdentifier
+                }
                 try await Task.sleep(for:.milliseconds(65))
                 guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier else { break }
                 return launched.processIdentifier
             }
-            try await Task.sleep(for:.milliseconds(30))
+            try await Task.sleep(for:.milliseconds(pollMs))
         }
         throw DiveError("没有找到「\(target.name)」的前台窗口，请先打开一个可见窗口再继续。")
     }
@@ -1308,11 +1482,62 @@ struct DesktopCapture: Sendable {
         if ownMenu {
             shareableCache.invalidate()
         }
+        let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
+        let ownPID = getpid()
+        let hotDisplayID = Self.displayID(containing: refPoint) ?? CGMainDisplayID()
+        let fastDisplayBounds = CGDisplayBounds(hotDisplayID)
+        if !ownMenu, !fastDisplayBounds.isNull, !fastDisplayBounds.isEmpty {
+            let fastWinBounds = frontWin?.bounds ?? fastDisplayBounds
+            let fastSize = Self.dimensions(fastDisplayBounds, limit: limit)
+            if let hot = pullHotRingFrame(
+                displayID: hotDisplayID,
+                displayBounds: fastDisplayBounds,
+                targetSize: fastSize,
+                notBeforeNs: notBeforeNs
+            ) {
+                async let context: AXContext = effectivePID > 0
+                    ? snapshot(pid: effectivePID, bounds: fastWinBounds)
+                    : AXContext(windowTitle: "桌面", windowFrame: fastDisplayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
+                let picture = try Picture(hot.image, quality: quality)
+                try Task.checkCancellation()
+                let ax = await context
+                guard !AudioInputGuard.shared.isScreenLocked,
+                      !ax.secure,
+                      !IsSecureEventInputEnabled(),
+                      (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
+                    throw DiveError("检测到安全输入，已停止。")
+                }
+                let frame = Observation(
+                    pid: effectivePID,
+                    bundle: bundle,
+                    name: appName,
+                    windowID: frontWin?.id ?? 0,
+                    bounds: fastDisplayBounds,
+                    ax: ax,
+                    picture: picture,
+                    captured: Date(),
+                    captureRoute: "SC.ring",
+                    limitedSharing: false,
+                    isDesktop: true,
+                    isIsolatedUnderlay: false,
+                    windowBounds: fastWinBounds,
+                    capturedTicks: hot.capturedNs
+                )
+                try Self.ensure(frame)
+                if replyBackdrop != nil,
+                   !frame.ax.secure,
+                   !AudioInputGuard.shared.isScreenLocked,
+                   isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: fastDisplayBounds) {
+                    replyBackdrop?.offer(frame.picture.sample, width: Picture.sampleWidth, height: Picture.sampleHeight,
+                                         display: fastDisplayBounds, ticks: hot.capturedNs)
+                }
+                return frame
+            }
+        }
         let (available, ownApps) = try await fetchShareableContent(
             onScreenWindowsOnly: false,
             retryOnEmptyDisplays: true
         )
-        let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
         let display = available.displays.first(where: { $0.frame.contains(refPoint) })
             ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
             ?? available.displays.first
@@ -1320,7 +1545,6 @@ struct DesktopCapture: Sendable {
 
         let displayBounds = display.frame
         let winBounds = frontWin?.bounds ?? displayBounds
-        let ownPID = getpid()
         let underlayTarget: SCWindow?
         var ownMenuFrontTitle = appName
         if ownMenu {

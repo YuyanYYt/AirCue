@@ -79,6 +79,7 @@ struct ActionBatch: Sendable {
     private var lastFeedbackChanged = true
     private var lastDispatchedKind: Kind?
     private var lastDispatchedChord: String?
+    private var lastDispatchedAction: Action?
     private var tabOriginFocusedFrame: CGRect?
     private var pendingPostTabCheck = false
 
@@ -256,6 +257,7 @@ struct ActionBatch: Sendable {
         droppedRemaining.removeAll()
         awaitingFeedback = false
         lastDispatchedChord = nil
+        lastDispatchedAction = nil
         tabOriginFocusedFrame = nil
         pendingPostTabCheck = false
     }
@@ -290,6 +292,7 @@ struct ActionBatch: Sendable {
         awaitingFeedback = false
         lastDispatchedKind = action.kind
         lastDispatchedChord = Self.normalizedChord(of: action)
+        lastDispatchedAction = action
         // A distant output is progress, but does not authorize queued key presses.
         if feedback.evidence == .output {
             return drainRemaining()
@@ -405,8 +408,22 @@ struct ActionBatch: Sendable {
                     let focusConfirmed: Bool
                     switch lastDispatchedKind {
                     case .click, .clickElement:
+                        let targetedEditableFocus: Bool = {
+                            guard src == .editableFocus,
+                                  lastFeedbackEvidence == .target,
+                                  lastFeedbackChanged,
+                                  !frame.ax.secure,
+                                  let focusedFrame = frame.ax.focusedFrame,
+                                  let lastAction = lastDispatchedAction,
+                                  let clickPoint = (try? lastAction.target(in: frame))
+                                    ?? lastAction.id.flatMap({ id in controls.first(where: { $0.id == id })?.frame.center }) else {
+                                return false
+                            }
+                            return focusedFrame.insetBy(dx: -8, dy: -8).contains(clickPoint)
+                        }()
                         focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady ||
-                            (src == .clickedEditableControl && lastFeedbackChanged)
+                            (src == .clickedEditableControl && lastFeedbackChanged) ||
+                            targetedEditableFocus
                     case .key:
                         focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
                             lastFeedbackEvidence == .focusReady || lastFeedbackChanged

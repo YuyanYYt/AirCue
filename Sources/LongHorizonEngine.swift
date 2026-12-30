@@ -1000,19 +1000,12 @@ final class EpisodicFrameArchive: @unchecked Sendable {
             let scale = limit / longest
             let tw = max(1, Int((CGFloat(w) * scale).rounded()))
             let th = max(1, Int((CGFloat(h) * scale).rounded()))
-            guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-                  let ctx = CGContext(
-                    data: nil,
-                    width: tw,
-                    height: th,
-                    bitsPerComponent: 8,
-                    bytesPerRow: 0,
-                    space: cs,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                  ) else { return nil }
-            ctx.interpolationQuality = .medium
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
-            guard let scaled = ctx.makeImage() else { return nil }
+            guard let scaled = WindowFrames.scaleCGImageFast(
+                image,
+                toWidth: tw,
+                height: th,
+                fallbackInterpolation: .medium
+            ) else { return nil }
             targetImage = scaled
         } else {
             targetImage = image

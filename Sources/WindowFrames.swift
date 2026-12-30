@@ -171,6 +171,113 @@ enum WindowFrames {
         guard luma320x200.count == Picture.sampleWidth * Picture.sampleHeight else { return false }
         return hasContent(luma320x200)
     }
+    /// Safety-fenced check for skipping redundant background `warmJPEG()` encoding on static screens.
+    /// Returns `false` during caret verification because a `<0.5%` luma delta can hide a focused caret.
+    static func canReuseWarmJPEG(
+        previousLuma: [UInt8],
+        currentLuma: [UInt8],
+        isCaretVerificationActive: Bool
+    ) -> Bool {
+        guard !isCaretVerificationActive,
+              !previousLuma.isEmpty,
+              previousLuma.count == currentLuma.count else {
+            return false
+        }
+        return Core.change(previousLuma, currentLuma) < 0.005
+    }
+    /// Scales a `CGImage` using `Accelerate` `vImageScale_ARGB8888` (`kvImageHighQualityResampling`)
+    /// with zero-copy output buffer handoff, guaranteed cleanup on every error path, and `CGContext` fallback.
+    static func scaleCGImageFast(
+        _ image: CGImage,
+        toWidth width: Int,
+        height: Int,
+        fallbackInterpolation: CGInterpolationQuality = .high
+    ) -> CGImage? {
+        guard image.width > 0, image.height > 0, width > 0, height > 0 else { return nil }
+        let (rawRowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, !height.multipliedReportingOverflow(by: rawRowBytes).overflow else { return nil }
+        if image.width == width && image.height == height {
+            return image
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let scaledVImage: CGImage? = withExtendedLifetime(colorSpace) {
+            var format = vImage_CGImageFormat(
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                colorSpace: Unmanaged.passUnretained(colorSpace),
+                bitmapInfo: CGBitmapInfo(
+                    rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+                ),
+                version: 0,
+                decode: nil,
+                renderingIntent: .defaultIntent
+            )
+            var src = vImage_Buffer()
+            defer {
+                if let srcData = src.data {
+                    free(srcData)
+                }
+            }
+            guard vImageBuffer_InitWithCGImage(&src, &format, nil, image, vImage_Flags(kvImageNoFlags)) == kvImageNoError,
+                  src.data != nil else {
+                return nil
+            }
+
+            var dst = vImage_Buffer()
+            var dstTransferred = false
+            defer {
+                if !dstTransferred, let dstData = dst.data {
+                    free(dstData)
+                }
+            }
+            guard vImageBuffer_Init(
+                &dst,
+                vImagePixelCount(height),
+                vImagePixelCount(width),
+                32,
+                vImage_Flags(kvImageNoFlags)
+            ) == kvImageNoError, dst.data != nil else {
+                return nil
+            }
+
+            guard vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError else {
+                return nil
+            }
+
+            var createError: vImage_Error = kvImageNoError
+            guard let unmanaged = vImageCreateCGImageFromBuffer(
+                &dst,
+                &format,
+                nil,
+                nil,
+                vImage_Flags(kvImageNoAllocate),
+                &createError
+            ), createError == kvImageNoError else {
+                return nil
+            }
+            dstTransferred = true
+            return unmanaged.takeRetainedValue()
+        }
+        if let scaledVImage {
+            return scaledVImage
+        }
+
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.interpolationQuality = fallbackInterpolation
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
+    }
     static func usable(_ image:CGImage)->Bool {
         guard let sample=try? Picture.luma(image,width:192,height:120) else {return false}
         return hasContent(sample)

@@ -493,6 +493,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var reserved: CGRect?
     private var priorApp: NSRunningApplication?
     private let annotationOverlay = AnnotationOverlayController()
+    private nonisolated(unsafe) var annotationScrollMonitor: Any?
     private let reply = ScreenReplies()
     private let progressOverlay = ExecutionProgressPanelController()
     private let circlePicker = ScreenCirclePicker()
@@ -664,15 +665,29 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             self?.reply.setAvoidanceRect(rect)
         }
         annotationOverlay.onExpired = { [weak self] in
+            self?.removeAnnotationScrollMonitor()
             self?.state.handleAnnotationOverlayExpired()
         }
         state.onAnnotate = { [weak self] items, bounds, ephemeralZeroText in
-            self?.annotationOverlay.show(items, in: bounds, ephemeralZeroText: ephemeralZeroText)
+            guard let self else { return }
+            self.annotationOverlay.show(items, in: bounds, ephemeralZeroText: ephemeralZeroText)
+            if items.isEmpty {
+                self.removeAnnotationScrollMonitor()
+            } else {
+                self.installAnnotationScrollMonitorIfNeeded()
+            }
         }
         state.onApplyDrawing = { [weak self] primitives, bounds, ephemeralZeroText in
-            self?.annotationOverlay.apply(primitives, in: bounds, ephemeralZeroText: ephemeralZeroText)
+            guard let self else { return }
+            self.annotationOverlay.apply(primitives, in: bounds, ephemeralZeroText: ephemeralZeroText)
+            if self.annotationOverlay.activeMarksUnionRect != nil || !self.state.annotations.isEmpty {
+                self.installAnnotationScrollMonitorIfNeeded()
+            } else {
+                self.removeAnnotationScrollMonitor()
+            }
         }
         state.onClearAnnotations = { [weak self] in
+            self?.removeAnnotationScrollMonitor()
             self?.annotationOverlay.clear()
         }
         state.onCapsuleVisibilityHint = { reason, active in
@@ -1554,6 +1569,46 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         status = item
     }
 
+    private func installAnnotationScrollMonitorIfNeeded() {
+        guard annotationScrollMonitor == nil else { return }
+        annotationScrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            let delta = abs(event.scrollingDeltaY) + abs(event.scrollingDeltaX)
+            let threshold: CGFloat = event.hasPreciseScrollingDeltas ? 6.0 : 1.0
+            guard delta >= threshold else { return }
+            let mouse = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                guard let self, self.annotationScrollMonitor != nil else { return }
+                guard !self.isPointInsideAirCueReadableWindow(mouse) else { return }
+                self.state.clearAnnotations()
+            }
+        }
+    }
+
+    private func removeAnnotationScrollMonitor() {
+        guard let monitor = annotationScrollMonitor else { return }
+        annotationScrollMonitor = nil
+        NSEvent.removeMonitor(monitor)
+    }
+
+    private func isPointInsideAirCueReadableWindow(_ point: NSPoint) -> Bool {
+        if let frame = reply.latest.frame, frame.contains(point) { return true }
+        if let frame = reply.earlier?.frame, frame.contains(point) { return true }
+        if popover?.isShown == true,
+           let frame = popover.contentViewController?.view.window?.frame,
+           frame.contains(point) { return true }
+        if reviewPanel?.isVisible == true, reviewPanel.frame.contains(point) { return true }
+        if hud?.isVisible == true, hud.frame.contains(point) { return true }
+        if launcher?.isVisible == true, launcher.frame.contains(point) { return true }
+        return false
+    }
+
+    deinit {
+        if let monitor = annotationScrollMonitor {
+            annotationScrollMonitor = nil
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         replyCancellable?.cancel()
         interactionCancellable?.cancel()
@@ -1571,6 +1626,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         pendingCancellable?.cancel()
         residentCancellable?.cancel()
         phaseCancellable?.cancel()
+        removeAnnotationScrollMonitor()
         annotationOverlay.clear()
         if let p = pointer, p.windowNumber > 0 {
             PassThroughWindowRegistry.set(p.windowNumber, passThrough: false)

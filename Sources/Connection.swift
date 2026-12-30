@@ -229,9 +229,9 @@ struct ProviderCapabilities: Codable, Equatable, Sendable {
 
     static func inferredCoordinateSpace(model: String) -> CoordinateSpace {
         let m = model.trimmed.lowercased()
-        // DeepSeek V4+ vision models (e.g. deepseek-v4.1-flash) output native image pixel
+        // DeepSeek V4+ / native deepseek-flash vision models output native image pixel
         // coordinates cleanly and can drift on vertical drags when forced into 0..1000.
-        if m.contains("deepseek-v4") {
+        if DiscoveredModel.isDeepSeekNativeVision(m) {
             return .imagePixels
         }
         return .norm1000
@@ -566,8 +566,9 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
         return after.hasPrefix("v")
     }
 
-    /// DeepSeek V4+ (e.g. `deepseek-v4`, `deepseek-v4.1-flash`) is natively multimodal vision,
-    /// whereas legacy DeepSeek V2/V3/R1/Chat/Coder models remain text-only unless marked `-vl`/`janus`.
+    /// DeepSeek V4+ (e.g. `deepseek-v4`, `deepseek-v4.1-flash`) and native `deepseek-flash`
+    /// are natively multimodal vision models, whereas legacy DeepSeek V2/V3/R1/Chat/Coder
+    /// models remain text-only unless marked `-vl`/`janus`.
     private static func isDeepSeekV4OrNewer(_ m: String) -> Bool {
         var idx = m.startIndex
         while idx < m.endIndex {
@@ -584,6 +585,11 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
         return false
     }
 
+    static func isDeepSeekNativeVision(_ rawID: String) -> Bool {
+        let m = rawID.trimmed.lowercased()
+        return isDeepSeekV4OrNewer(m) || hasBoundaryPrefix(m, "deepseek-flash")
+    }
+
     static func classify(_ rawID: String) -> Capability {
         let m = rawID.trimmed.lowercased()
         guard !m.isEmpty else { return .general }
@@ -591,14 +597,14 @@ struct DiscoveredModel: Identifiable, Hashable, Sendable {
             return .textOnly
         }
         if isQwenCoderOrDense(m) { return .textOnly }
-        if hasBoundaryPrefix(m, "deepseek") && !m.contains("vl") && !m.contains("janus") && !isDeepSeekV4OrNewer(m) {
+        if hasBoundaryPrefix(m, "deepseek") && !m.contains("vl") && !m.contains("janus") && !isDeepSeekNativeVision(m) {
             return .textOnly
         }
         if hasBoundaryPrefix(m, "kimi-k2") && !m.contains("kimi-k2.5") && !m.contains("vl") {
             return .textOnly
         }
         if isRealtimeVision(m) { return .realtime }
-        if isDeepSeekV4OrNewer(m) || visionHints.contains(where: m.contains) || hasGlm4DotV(m) { return .vision }
+        if isDeepSeekNativeVision(m) || visionHints.contains(where: m.contains) || hasGlm4DotV(m) { return .vision }
         return .general
     }
 }
@@ -2210,7 +2216,18 @@ struct ReplyStream {
     private var pendingOperateSay: String?
     private var emittedEarlyClick = false
     private var emittedEarlyAim = false
+    private var lastEarlyClickScanIsTool = false
+    private var lastEarlyClickScanUTF8Count = 0
+    private var lastEarlyAimScanIsTool = false
+    private var lastEarlyAimScanUTF8Count = 0
     private var inThinkBlock = false
+
+    private var slot0AlreadyEmitted: Bool {
+        if !toolSlots.isEmpty {
+            return toolSlots[0].scanner.emitted
+        }
+        return nextTextActionSlotIndex > 0
+    }
     private var thinkTagBuffer = ""
     private var sawResponsesReasoningDelta = false
     private var sawOutputTextDelta = false
@@ -2394,16 +2411,23 @@ struct ReplyStream {
     /// Callers may ONLY use this for pure overlay virtual pointer gliding and read-only AX hit-test;
     /// hardware events MUST still wait for `ended == true` + Rust `Core.parse`/`Core.review` + `LiveDispatchGate`.
     mutating func peekEarlyClick() -> (x: Int, y: Int)? {
-        guard !ended, !emittedEarlyClick else { return nil }
+        guard !ended, !emittedEarlyClick, !emittedEarlyAim, !slot0AlreadyEmitted else { return nil }
+        let isTool = !toolSlots.isEmpty
         let buf: String
-        if !toolSlots.isEmpty {
+        if isTool {
             let slotName = toolSlots[0].name
             guard slotName.isEmpty || slotName == "operate" || slotName == "pc.operate" else { return nil }
             buf = toolSlots[0].arguments
         } else {
             buf = text
         }
-        guard buf.count >= 24 else { return nil }
+        let utf8Count = buf.utf8.count
+        if isTool != lastEarlyClickScanIsTool || utf8Count < lastEarlyClickScanUTF8Count {
+            lastEarlyClickScanIsTool = isTool
+            lastEarlyClickScanUTF8Count = 0
+        }
+        guard utf8Count >= 24, utf8Count > lastEarlyClickScanUTF8Count else { return nil }
+        lastEarlyClickScanUTF8Count = utf8Count
         let fullRange = NSRange(buf.startIndex..<buf.endIndex, in: buf)
         guard Self.earlyClickDisallowedKeyRegex.firstMatch(in: buf, range: fullRange) == nil else {
             return nil
@@ -2468,16 +2492,23 @@ struct ReplyStream {
     /// and `hover`/`move`/`follow`. Emits at most once ONLY after `kind` AND all required numeric
     /// coordinates are closed by `,` or `}` and validated in range.
     mutating func peekEarlyAim() -> EarlyAim? {
-        guard !ended, !emittedEarlyAim else { return nil }
+        guard !ended, !emittedEarlyClick, !emittedEarlyAim, !slot0AlreadyEmitted else { return nil }
+        let isTool = !toolSlots.isEmpty
         let buf: String
-        if !toolSlots.isEmpty {
+        if isTool {
             let slotName = toolSlots[0].name
             guard slotName.isEmpty || slotName == "operate" || slotName == "pc.operate" else { return nil }
             buf = toolSlots[0].arguments
         } else {
             buf = text
         }
-        guard buf.count >= 20 else { return nil }
+        let utf8Count = buf.utf8.count
+        if isTool != lastEarlyAimScanIsTool || utf8Count < lastEarlyAimScanUTF8Count {
+            lastEarlyAimScanIsTool = isTool
+            lastEarlyAimScanUTF8Count = 0
+        }
+        guard utf8Count >= 20, utf8Count > lastEarlyAimScanUTF8Count else { return nil }
+        lastEarlyAimScanUTF8Count = utf8Count
         let fullRange = NSRange(buf.startIndex..<buf.endIndex, in: buf)
         guard let kindMatch = Self.earlyAimKindRegex.firstMatch(in: buf, range: fullRange),
               let kindRange = Range(kindMatch.range(at: 1), in: buf) else {
@@ -2763,6 +2794,17 @@ struct ReplyStream {
             } else if isFullMessage {
                 throw ModelFormatError(description: "模型未提供动作工具名。")
             }
+        }
+    }
+
+    mutating func add(utf8Bytes: UnsafeBufferPointer<UInt8>) throws {
+        try autoreleasepool {
+            guard let base = utf8Bytes.baseAddress, !utf8Bytes.isEmpty else {
+                try add(Data())
+                return
+            }
+            let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: utf8Bytes.count, deallocator: .none)
+            try add(view)
         }
     }
 
@@ -5657,10 +5699,296 @@ private actor RequestBudgetGate {
     }
 }
 
+/// Zero-copy `[UInt8]` SSE line framer: extracts trimmed `data:` payload slices directly from
+/// raw bytes without per-line `String` decoding, `.trimmed` bridging, or `Data(item.utf8)` copies.
+/// Preserves exact SSE `\n` / `\r\n` / `\r` framing, `[DONE]` termination, EOF flush, and multibyte UTF-8.
+struct SSEByteLineFramer {
+    enum LineResult {
+        case payload(Range<Int>)
+        case done
+    }
+
+    private static let dataPrefix: (UInt8, UInt8, UInt8, UInt8, UInt8) = (0x64, 0x61, 0x74, 0x61, 0x3A) // "data:"
+    private static let doneBytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (0x5B, 0x44, 0x4F, 0x4E, 0x45, 0x5D) // "[DONE]"
+
+    private(set) var buffer: [UInt8] = []
+    private let maxLineBytes: Int
+    private var linePos: Int = 0
+    private var matchingDataPrefix: Bool = true
+    private var previousWasCR: Bool = false
+
+    init(initialCapacity: Int = 1024, maxLineBytes: Int = 384_000) {
+        self.maxLineBytes = max(1024, maxLineBytes)
+        self.buffer.reserveCapacity(initialCapacity)
+    }
+
+    @inline(__always)
+    private static func isASCIIWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0B || b == 0x0C
+    }
+
+    @inline(__always)
+    private static func prefixByte(at index: Int) -> UInt8 {
+        switch index {
+        case 0: return dataPrefix.0
+        case 1: return dataPrefix.1
+        case 2: return dataPrefix.2
+        case 3: return dataPrefix.3
+        default: return dataPrefix.4
+        }
+    }
+
+    @inline(__always)
+    private func isDoneToken(end: Int) -> Bool {
+        end == 6 &&
+        buffer[0] == Self.doneBytes.0 &&
+        buffer[1] == Self.doneBytes.1 &&
+        buffer[2] == Self.doneBytes.2 &&
+        buffer[3] == Self.doneBytes.3 &&
+        buffer[4] == Self.doneBytes.4 &&
+        buffer[5] == Self.doneBytes.5
+    }
+
+    mutating func push(_ byte: UInt8) throws -> LineResult? {
+        if byte == 0x0A { // '\n'
+            if previousWasCR {
+                previousWasCR = false
+                return nil
+            }
+            return finalizeLine()
+        }
+        if byte == 0x0D { // '\r'
+            previousWasCR = true
+            return finalizeLine()
+        }
+        previousWasCR = false
+
+        if linePos < 5 {
+            if matchingDataPrefix && byte != Self.prefixByte(at: linePos) {
+                matchingDataPrefix = false
+            }
+            linePos += 1
+            return nil
+        }
+
+        if matchingDataPrefix {
+            if buffer.isEmpty && Self.isASCIIWhitespace(byte) {
+                return nil
+            }
+            guard buffer.count < maxLineBytes else {
+                throw DiveError("模型返回了异常或过长的数据。")
+            }
+            buffer.append(byte)
+        }
+        return nil
+    }
+
+    mutating func finish() -> LineResult? {
+        previousWasCR = false
+        return finalizeLine()
+    }
+
+    mutating func clearPayload() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    private mutating func finalizeLine() -> LineResult? {
+        let matched = matchingDataPrefix && linePos >= 5
+        linePos = 0
+        matchingDataPrefix = true
+        guard matched, !buffer.isEmpty else {
+            buffer.removeAll(keepingCapacity: true)
+            return nil
+        }
+        var end = buffer.count
+        while end > 0 && Self.isASCIIWhitespace(buffer[end - 1]) {
+            end -= 1
+        }
+        guard end > 0 else {
+            buffer.removeAll(keepingCapacity: true)
+            return nil
+        }
+        if isDoneToken(end: end) {
+            buffer.removeAll(keepingCapacity: true)
+            return .done
+        }
+        return .payload(0..<end)
+    }
+}
+
+/// Bounded 16-entry LRU cache mapping raw JPEG `Data` (`<= 2MB`) to `"data:image/jpeg;base64,..."`.
+/// Keyed by `(count, prefixHash64, suffixHash64)` plus exact byte-for-byte `Data` equality so
+/// retries, hedged lanes, WS->HTTP fallbacks, and repeated probe turns never re-encode the same JPEG.
+final class JPEGDataURLCache: @unchecked Sendable {
+    static let shared = JPEGDataURLCache()
+    static let capacity = 16
+    static let maxEntryBytes = 2 * 1024 * 1024
+    private static let dataURLPrefix = "data:image/jpeg;base64,"
+
+    private struct Entry {
+        let count: Int
+        let prefixHash: UInt64
+        let suffixHash: UInt64
+        let data: Data
+        let dataURL: String
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    init() {
+        entries.reserveCapacity(Self.capacity)
+    }
+
+    @inline(__always)
+    private static func fnv1a64(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for b in bytes {
+            hash ^= UInt64(b)
+            hash = hash &* 1_099_511_628_211
+        }
+        return hash
+    }
+
+    private static func fingerprint(_ data: Data) -> (prefix: UInt64, suffix: UInt64) {
+        let n = data.count
+        let sample = min(n, 64)
+        return data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress, sample > 0 else {
+                return (0, 0)
+            }
+            let prefix = fnv1a64(UnsafeBufferPointer(start: base, count: sample))
+            let suffixStart = base.advanced(by: n - sample)
+            let suffix = fnv1a64(UnsafeBufferPointer(start: suffixStart, count: sample))
+            return (prefix, suffix)
+        }
+    }
+
+    func dataURL(for data: Data) -> String {
+        let count = data.count
+        guard count > 0 else { return Self.dataURLPrefix }
+        guard count <= Self.maxEntryBytes else {
+            return Self.dataURLPrefix + data.base64EncodedString()
+        }
+        let (prefixHash, suffixHash) = Self.fingerprint(data)
+        if let hit = lock.withLock({ () -> String? in
+            for idx in entries.indices.reversed() {
+                let e = entries[idx]
+                if e.count == count && e.prefixHash == prefixHash && e.suffixHash == suffixHash && e.data == data {
+                    if idx != entries.count - 1 {
+                        let promoted = entries.remove(at: idx)
+                        entries.append(promoted)
+                    }
+                    return e.dataURL
+                }
+            }
+            return nil
+        }) {
+            return hit
+        }
+        let encoded = Self.dataURLPrefix + data.base64EncodedString()
+        lock.withLock {
+            if let existingIdx = entries.indices.reversed().first(where: { idx in
+                let e = entries[idx]
+                return e.count == count && e.prefixHash == prefixHash && e.suffixHash == suffixHash && e.data == data
+            }) {
+                if existingIdx != entries.count - 1 {
+                    let promoted = entries.remove(at: existingIdx)
+                    entries.append(promoted)
+                }
+                return
+            }
+            if entries.count >= Self.capacity {
+                entries.removeFirst()
+            }
+            entries.append(Entry(count: count, prefixHash: prefixHash, suffixHash: suffixHash, data: data, dataURL: encoded))
+        }
+        return encoded
+    }
+
+    func store(data: Data, dataURL: String) {
+        let count = data.count
+        guard count > 0, count <= Self.maxEntryBytes,
+              dataURL.hasPrefix(Self.dataURLPrefix),
+              dataURL.utf8.count > Self.dataURLPrefix.utf8.count else { return }
+        let (prefixHash, suffixHash) = Self.fingerprint(data)
+        lock.withLock {
+            if let existingIdx = entries.indices.reversed().first(where: { idx in
+                let e = entries[idx]
+                return e.count == count && e.prefixHash == prefixHash && e.suffixHash == suffixHash && e.data == data
+            }) {
+                if existingIdx != entries.count - 1 {
+                    let promoted = entries.remove(at: existingIdx)
+                    entries.append(promoted)
+                }
+                return
+            }
+            if entries.count >= Self.capacity {
+                entries.removeFirst()
+            }
+            entries.append(Entry(count: count, prefixHash: prefixHash, suffixHash: suffixHash, data: data, dataURL: dataURL))
+        }
+    }
+
+    func removeAll() {
+        lock.withLock {
+            entries.removeAll(keepingCapacity: true)
+        }
+    }
+}
+
 final class ModelClient: ActionPlanner, @unchecked Sendable {
     private struct HTTPStatusRejectedError: Error {
         let statusCode: Int
         let diveError: DiveError
+    }
+
+    private final class LazyHTTPRequest: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: URLRequest?
+        private let builder: () throws -> URLRequest
+
+        init(_ builder: @escaping () throws -> URLRequest) {
+            self.builder = builder
+        }
+
+        func get() throws -> URLRequest {
+            try lock.withLock {
+                if let cached { return cached }
+                let request = try builder()
+                cached = request
+                return request
+            }
+        }
+    }
+
+    static func jpegDataURL(for data: Data) -> String {
+        JPEGDataURLCache.shared.dataURL(for: data)
+    }
+
+    static func cacheJPEGDataURL(_ data: Data, dataURL: String) {
+        JPEGDataURLCache.shared.store(data: data, dataURL: dataURL)
+    }
+
+    private static func feedSSEPayload(
+        _ range: Range<Int>,
+        from framer: inout SSEByteLineFramer,
+        into reply: inout ReplyStream
+    ) throws {
+        defer { framer.clearPayload() }
+        try framer.buffer.withUnsafeBufferPointer { ptr in
+            try reply.add(utf8Bytes: UnsafeBufferPointer(rebasing: ptr[range]))
+        }
+    }
+
+    private static func tokenFingerprint(_ token: String) -> String {
+        guard !token.isEmpty else { return "anon" }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for b in token.utf8 {
+            hash ^= UInt64(b)
+            hash = hash &* 1_099_511_628_211
+        }
+        return String(hash, radix: 16)
     }
 
     private let foregroundSession: URLSession
@@ -5827,8 +6155,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             : "未提供控件编号，点击一律用 click 视觉坐标 x/y。"
         let elementExample = withElements ? "\n    {\"kind\":\"click_element\",\"id\":1}" : ""
         let narrationRule = speakWhileExecuting
-            ? "每回合只输出一个动作（operate 工具或 JSON/指令行，不填 null）。仅多步首步、切应用或慢 shell/wait 前可附 say（≤12字中文，无隐私数字）。"
-            : "每回合只输出一个动作（不填 null、不加多余字段）。"
+            ? "常规每回合输出一个动作（operate 工具或 JSON/指令行，不填 null）；允许并行工具时可同轮顺序提交原子微批。仅多步首步、切应用或慢 shell/wait 前可附 say（≤12字中文，无隐私数字）。"
+            : "常规每回合输出一个动作（不填 null、不加多余字段）；允许并行工具时可同轮顺序提交原子微批。"
         let coordRule = coordinateSpace == .imagePixels
             ? "坐标相对最新截图左上角 (0,0)，x 与 y 独立为与截图 W×H 分辨率一致的真实图像像素整数坐标（x∈[0,宽], y∈[0,高]）。"
             : "坐标相对最新画面左上角，x 与 y 独立为 0 到 1000 的整数。"
@@ -5884,8 +6212,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     3) 状态型目标（如窗口已开、播放已变暂停、开关已切、目标已高亮）已处于目标态立即 done(verified)；本轮尚未派发发送/提交动作时，切勿凭历史聊天气泡或旧结果判 done(verified)；复合条件监测用 {"kind":"wait","ms":800,"wait_mode":"condition"} 短等观察；普通短等待（wait）会在目标控件或画面就绪变化时自动提前唤醒。
     4) 焦点已在输入框时直接 {"kind":"text","text":"..."}；搜索框浅灰 placeholder 不是旧文字，清空无效后直接输入新词再提交。
     5) 折叠区优先点区块标题右侧展开入口；关闭标签/窗口/应用优先用 close(close_target="tab|window|app")（关闭单标签页发出 CMD+W 也可自动安全转为关标签），内部弹窗用 click/ESC；口吃叠词只执行一次。
-    6) 极简输出：intent 2-5字，常规步骤省略 thought 或 ≤12字；外放台词/无关杂音返回 {"kind":"done","completion":"ambient_ignored","summary":""}。
-    7) 键盘优先与输入通道分流：短单行文本/公式/日期优先一次性调用 text 键入完整内容（计算界面运算符用 ASCII * / + - =，文档/聊天原文则严格按用户原样输入），善用原生快捷键（TAB、CMD+A 等）；大段多行文章/总结草稿用 paste_text（传入 draft_ref 或 text），电子表格/二维数据写入用 paste_table（传入 table_ref、rows 或 tsv）；跨应用大批量文件处理可用 shell；若用户明确要求逐个点击或指定某种操作方式，严格遵循用户要求。微批仅限聚焦输入与连续填表，严禁把未知 UI 跳转点击与提交/done 串在同一轮。
+    6) 极简输出：intent 2-5字，常规步骤省略 thought 或 ≤12字；输出工具参数 JSON 时，优先按 kind、say、x、y 顺序输出字段，再输出 memo 或 thought。外放台词/无关杂音返回 {"kind":"done","completion":"ambient_ignored","summary":""}。
+    7) 键盘优先与输入通道分流：短单行文本/公式/日期优先一次性调用 text 键入完整内容（计算界面运算符用 ASCII * / + - =，文档/聊天原文则严格按用户原样输入），善用原生快捷键（TAB、CMD+A 等）；大段多行文章/总结草稿用 paste_text（传入 draft_ref 或 text），电子表格/二维数据写入用 paste_table（传入 table_ref、rows 或 tsv）；跨应用大批量文件处理可用 shell；若用户明确要求逐个点击或指定某种操作方式，严格遵循用户要求。原子微批（开启并行工具时优先一步完成）：若当前画面搜索框/单行输入框清晰可见，直接同轮顺序提交 [click(可见搜索/单行框), text("关键词"), key(["RETURN"])]；焦点已在框内时直接提交 [text("关键词"), key(["RETURN"])]，或连续填表；严禁把未知 UI 跳转点击与提交/done 串在同一轮。
     8) 长页阅读与跨页记忆工作流：需要完整阅读长网页、长文档或大表格时，优先调用 read_page(mode="full") 一次采尽并存入会话记忆（自动分配页号 P1/P2 与表号 T1/T2，避免逐屏盲滚）；跨页查证具体数字、段落或表格时调用 recall_memory(query/page_ref/table_ref/draft_ref)；需要综合已采集的多页内容撰写长文、对比报告或整理汇总表时调用 draft_from_memory(instruction, page_refs, output_format) 生成草稿 D1，再以 paste_text(draft_ref="D1") 或 paste_table(table_ref="T1") 一键精准落盘。
     纯对话/提问（无需桌面操作）直接一步返回 {"kind":"done","summary":"自然友好的中文回答"}（需反问用 ask）。
     常用按键：RETURN、TAB、SHIFT+TAB、ESC、SPACE、方向键、BACKSPACE、FORWARD_DELETE、HOME、END、PAGEUP、PAGEDOWN、单键（3D/媒体可附 hold_ms: 25..2500）、CMD+SPACE、CMD+A/B/C/D/F/G/H/I/K/L/M/N/O/P/R/S/T/U/V/X/Y/Z、CMD+,、CMD+[/]/=/-/0..9、CMD+SHIFT+T/Z/G/R/S/N/[/]、CTRL+TAB、CTRL+SHIFT+TAB、CMD+RETURN、SHIFT+RETURN、CTRL+RETURN、CMD+SHIFT+D/RETURN、CMD+LEFT/RIGHT。滚轮 dy 正向上、负向下。
@@ -5916,7 +6244,70 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     """
     }
 
-    private static func actionParameters(
+    private struct ToolSchemaKey: Hashable, Sendable {
+        let guideMode: Bool
+        let withElements: Bool
+        let siteEvidence: Bool
+        let coordinateSpace: ProviderCapabilities.CoordinateSpace
+    }
+
+    private static func toolSchemaKey(
+        guideMode: Bool,
+        withElements: Bool,
+        siteEvidence: Bool,
+        coordinateSpace: ProviderCapabilities.CoordinateSpace
+    ) -> ToolSchemaKey {
+        guideMode
+            ? ToolSchemaKey(guideMode: true, withElements: false, siteEvidence: false, coordinateSpace: coordinateSpace)
+            : ToolSchemaKey(guideMode: false, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)
+    }
+
+    private static let cachedActionParameters: [ToolSchemaKey: [String: Any]] = {
+        var table: [ToolSchemaKey: [String: Any]] = [:]
+        table.reserveCapacity(10)
+        for space in ProviderCapabilities.CoordinateSpace.allCases {
+            let guideKey = ToolSchemaKey(guideMode: true, withElements: false, siteEvidence: false, coordinateSpace: space)
+            table[guideKey] = buildActionParameters(guideMode: true, withElements: false, siteEvidence: false, coordinateSpace: space)
+            for elems in [false, true] {
+                for site in [false, true] {
+                    let key = ToolSchemaKey(guideMode: false, withElements: elems, siteEvidence: site, coordinateSpace: space)
+                    table[key] = buildActionParameters(guideMode: false, withElements: elems, siteEvidence: site, coordinateSpace: space)
+                }
+            }
+        }
+        return table
+    }()
+
+    /// Statically invariant per `guideMode` (matching `ToolSchemaKey` & `SharedVisionKVSession.Signature`)
+    /// so parallel micro-batching never contradicts the `operate` schema or drifts KV cache prefixes.
+    private static func operateToolDescription(guideMode: Bool) -> String {
+        guideMode
+            ? "只提交一步，仅传该动作需要的字段。"
+            : "提交桌面操作，仅传该动作需要的字段（常规单步；允许并行工具时可同轮顺序提交原子微批）。"
+    }
+
+    private static let cachedChatTools: [ToolSchemaKey: [String: Any]] = {
+        var table: [ToolSchemaKey: [String: Any]] = [:]
+        table.reserveCapacity(cachedActionParameters.count)
+        for (key, params) in cachedActionParameters {
+            table[key] = ["type": "function", "function": ["name": "operate", "description": operateToolDescription(guideMode: key.guideMode), "parameters": params]]
+        }
+        return table
+    }()
+
+    private static let cachedResponsesTools: [ToolSchemaKey: [String: Any]] = {
+        var table: [ToolSchemaKey: [String: Any]] = [:]
+        table.reserveCapacity(cachedActionParameters.count)
+        for (key, params) in cachedActionParameters {
+            table[key] = ["type": "function", "name": "operate", "description": operateToolDescription(guideMode: key.guideMode), "parameters": params]
+        }
+        return table
+    }()
+
+    private static let cachedWebRTCToolNormal: [String: Any] = buildWebRTCTool(guideMode: false)
+    private static let cachedWebRTCToolGuide: [String: Any] = buildWebRTCTool(guideMode: true)
+
+    private static func buildActionParameters(
         guideMode: Bool,
         withElements: Bool = true,
         siteEvidence: Bool = false,
@@ -6207,15 +6598,23 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         siteEvidence: Bool = false,
         coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000
     ) -> [String: Any] {
-        ["type": "function", "function": ["name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)]]
+        let key = toolSchemaKey(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)
+        if let cached = cachedChatTools[key] {
+            return cached
+        }
+        return ["type": "function", "function": ["name": "operate", "description": operateToolDescription(guideMode: guideMode), "parameters": buildActionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)]]
     }
 
     /// Full-display WebRTC tool schema: uses pure 0..1000 visual coordinates (omits window-scoped `click_element` id and local `search` shortcut).
     static func webrtcTool(guideMode: Bool = false) -> [String: Any] {
+        guideMode ? cachedWebRTCToolGuide : cachedWebRTCToolNormal
+    }
+
+    private static func buildWebRTCTool(guideMode: Bool) -> [String: Any] {
         let integer: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
         let params: [String: Any]
         if guideMode {
-            params = actionParameters(guideMode: true)
+            params = buildActionParameters(guideMode: true)
         } else {
             let excludedWebRTCKinds: Set<String> = [
                 "click_element", "search", "shell", "stroke",
@@ -6265,7 +6664,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         siteEvidence: Bool = false,
         coordinateSpace: ProviderCapabilities.CoordinateSpace = .norm1000
     ) -> [String: Any] {
-        ["type": "function", "name": "operate", "description": "只提交一步，仅传该动作需要的字段。", "parameters": actionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)]
+        let key = toolSchemaKey(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)
+        if let cached = cachedResponsesTools[key] {
+            return cached
+        }
+        return ["type": "function", "name": "operate", "description": operateToolDescription(guideMode: guideMode), "parameters": buildActionParameters(guideMode: guideMode, withElements: withElements, siteEvidence: siteEvidence, coordinateSpace: coordinateSpace)]
     }
 
     static func imagePixelSize(from data: Data) -> CGSize? {
@@ -6555,17 +6958,17 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     let customLabel = idx < extraImageLabels.count ? extraImageLabels[idx].trimmed : ""
                     let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
                     imageParts.append(["type": "text", "text": label])
-                    imageParts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + extra.base64EncodedString()]])
+                    imageParts.append(["type": "image_url", "image_url": ["url": Self.jpegDataURL(for: extra)]])
                 }
                 if let previousImage {
                     imageParts.append(["type": "text", "text": "【上一帧画面（上一步动作前，供对比核验弹窗与状态变化）】"])
-                    imageParts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + previousImage.base64EncodedString()]])
+                    imageParts.append(["type": "image_url", "image_url": ["url": Self.jpegDataURL(for: previousImage)]])
                     imageParts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准决定下一步）】"])
                 } else if !extraImages.isEmpty && image != nil {
                     imageParts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准决定下一步）】"])
                 }
                 if let image {
-                    imageParts.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
+                    imageParts.append(["type": "image_url", "image_url": ["url": Self.jpegDataURL(for: image)]])
                 }
                 let items = effectiveImageFirst ? (imageParts + [textPart]) : ([textPart] + imageParts)
                 messagesOrInput = [["role": "system", "content": sys], ["role": "user", "content": items]]
@@ -6653,17 +7056,17 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     let customLabel = idx < extraImageLabels.count ? extraImageLabels[idx].trimmed : ""
                     let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
                     imageParts.append(["type": "input_text", "text": label])
-                    imageParts.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + extra.base64EncodedString()])
+                    imageParts.append(["type": "input_image", "image_url": Self.jpegDataURL(for: extra)])
                 }
                 if let previousImage {
                     imageParts.append(["type": "input_text", "text": "【上一帧画面（动作前对比）】"])
-                    imageParts.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + previousImage.base64EncodedString()])
+                    imageParts.append(["type": "input_image", "image_url": Self.jpegDataURL(for: previousImage)])
                     imageParts.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
                 } else if !extraImages.isEmpty && image != nil {
                     imageParts.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
                 }
                 if let image {
-                    imageParts.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()])
+                    imageParts.append(["type": "input_image", "image_url": Self.jpegDataURL(for: image)])
                 }
                 let content = effectiveImageFirst ? (imageParts + [textPart]) : ([textPart] + imageParts)
                 instructionsText = sys
@@ -7035,13 +7438,12 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         await onSpokenDelta(delta)
                     }
                 } else {
-                    for try await line in stream.lines {
+                    var framer = SSEByteLineFramer(maxLineBytes: maxTotalBytes)
+                    var stoppedEarly = false
+                    var byteCount = 0
+                    func handleSIWCPayload(_ range: Range<Int>) async throws -> Bool {
                         try Task.checkCancellation()
-                        guard line.hasPrefix("data:") else { continue }
-                        let item = String(line.dropFirst(5)).trimmed
-                        if item.isEmpty { continue }
-                        if item == "[DONE]" { break }
-                        try reply.add(Data(item.utf8))
+                        try Self.feedSSEPayload(range, from: &framer, into: &reply)
                         if !isStructuredJSON, let onOperateSay, let say = reply.drainOperateSay(), !say.isEmpty {
                             await onOperateSay(say)
                         }
@@ -7061,7 +7463,25 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         if speakWhileExecuting, let onSpokenDelta, let delta = reply.drainSpokenDelta(), !delta.isEmpty {
                             await onSpokenDelta(delta)
                         }
-                        if reply.ended || reply.finishReason == "length" { break }
+                        return reply.ended || reply.finishReason == "length"
+                    }
+                    for try await byte in stream {
+                        byteCount &+= 1
+                        if (byteCount & 4095) == 0 { try Task.checkCancellation() }
+                        if let event = try framer.push(byte) {
+                            switch event {
+                            case .done:
+                                stoppedEarly = true
+                            case .payload(let range):
+                                if try await handleSIWCPayload(range) {
+                                    stoppedEarly = true
+                                }
+                            }
+                            if stoppedEarly { break }
+                        }
+                    }
+                    if !stoppedEarly, case .payload(let range) = framer.finish() {
+                        _ = try await handleSIWCPayload(range)
                     }
                     if !isStructuredJSON, let onOperateSay, let say = reply.drainOperateSay(), !say.isEmpty {
                         await onOperateSay(say)
@@ -7266,7 +7686,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             @Sendable func executeSIWC() async throws -> String {
                 var content: [[String: Any]] = [["type": "input_text", "text": userPrompt]]
                 if let image {
-                    content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()])
+                    content.append(["type": "input_image", "image_url": Self.jpegDataURL(for: image)])
                 }
                 var body: [String: Any] = [
                     "model": preset.model,
@@ -7317,7 +7737,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         case .chat, .realtime, .webrtc:
             var items: [[String: Any]] = [["type": "text", "text": userPrompt]]
             if let image {
-                items.append(["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]])
+                items.append(["type": "image_url", "image_url": ["url": Self.jpegDataURL(for: image)]])
             }
             body = [
                 "model": preset.model,
@@ -7340,7 +7760,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         case .responses:
             var content: [[String: Any]] = [["type": "input_text", "text": userPrompt]]
             if let image {
-                content.append(["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()])
+                content.append(["type": "input_image", "image_url": Self.jpegDataURL(for: image)])
             }
             body = [
                 "model": preset.model,
@@ -7401,23 +7821,41 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 try reply.add(data)
             } else {
                 var trailingAfterEnd = 0
-                for try await line in stream.lines {
+                var framer = SSEByteLineFramer(maxLineBytes: maxStreamTotalBytes)
+                var stoppedEarly = false
+                var byteCount = 0
+                func handleStructuredPayload(_ range: Range<Int>) throws -> Bool {
                     try Task.checkCancellation()
-                    guard line.hasPrefix("data:") else { continue }
-                    let item = String(line.dropFirst(5)).trimmed
-                    if item.isEmpty { continue }
-                    if item == "[DONE]" { break }
                     let wasFinished = reply.ended || reply.finishReason == "length"
-                    try reply.add(Data(item.utf8))
+                    try Self.feedSSEPayload(range, from: &framer, into: &reply)
                     if reply.ended || reply.finishReason == "length" {
                         if reply.usage != nil || !expectTrailingUsage || SpeedProfile.current == .ultraFast {
-                            break
+                            return true
                         }
                         if wasFinished {
                             trailingAfterEnd += 1
-                            if trailingAfterEnd >= 2 { break }
+                            if trailingAfterEnd >= 2 { return true }
                         }
                     }
+                    return false
+                }
+                for try await byte in stream {
+                    byteCount &+= 1
+                    if (byteCount & 4095) == 0 { try Task.checkCancellation() }
+                    if let event = try framer.push(byte) {
+                        switch event {
+                        case .done:
+                            stoppedEarly = true
+                        case .payload(let range):
+                            if try handleStructuredPayload(range) {
+                                stoppedEarly = true
+                            }
+                        }
+                        if stoppedEarly { break }
+                    }
+                }
+                if !stoppedEarly, case .payload(let range) = framer.finish() {
+                    _ = try handleStructuredPayload(range)
                 }
             }
             self.emitTokenUsage(reply.usage)
@@ -7507,7 +7945,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     }
 
     private func streamReplyHedged(
-        for request: URLRequest,
+        makeHTTPRequest: @escaping @Sendable () throws -> URLRequest,
         endpointURL: String,
         modelName: String,
         imageCount: Int,
@@ -7524,6 +7962,57 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         responsesWSPrimary: (apiKey: String, payload: [String: Any])? = nil,
         onEvent: @escaping @MainActor (PlannerStreamEvent) -> Void
     ) async throws -> ReplyStream {
+        // Prevent 429 amplification (e.g., 6+ images doubled to 12 in-flight) whenever multiple images
+        // are carried: run single-lane on `foregroundSession` without launching a hedged duplicate.
+        if imageCount > 1 {
+            if let wsCfg = responsesWSPrimary {
+                return try await self.streamPrimaryWithResponsesWSFallback(
+                    makeHTTPRequest: makeHTTPRequest,
+                    urlSession: self.foregroundSession,
+                    endpointURL: endpointURL,
+                    apiKey: wsCfg.apiKey,
+                    payload: wsCfg.payload,
+                    modelName: modelName,
+                    imageCount: imageCount,
+                    authMode: authMode,
+                    speakWhileExecuting: speakWhileExecuting,
+                    allowMicroBatch: allowMicroBatch,
+                    sentIncludeUsage: sentIncludeUsage,
+                    coordinateSpace: coordinateSpace,
+                    imagePixelSize: imagePixelSize,
+                    isToolMode: isToolMode,
+                    isEphemeralSurface: isEphemeralSurface,
+                    surfaceRejectionStatus: surfaceRejectionStatus,
+                    onSpokenDelta: { delta in await onEvent(.spokenDelta(delta)) },
+                    onOperateSay: { say in await onEvent(.operateSay(say)) },
+                    onEarlyClick: { x, y in await onEvent(.earlyClickPreview(x: x, y: y)) },
+                    onEarlyAim: { aim in await onEvent(.earlyAimPreview(aim)) },
+                    onActionReady: { slotIdx, action in await onEvent(.actionReady(slotIndex: slotIdx, action: action)) }
+                )
+            }
+            let request = try makeHTTPRequest()
+            return try await self.streamReply(
+                for: request,
+                urlSession: self.foregroundSession,
+                endpointURL: endpointURL,
+                modelName: modelName,
+                imageCount: imageCount,
+                authMode: authMode,
+                speakWhileExecuting: speakWhileExecuting,
+                allowMicroBatch: allowMicroBatch,
+                sentIncludeUsage: sentIncludeUsage,
+                coordinateSpace: coordinateSpace,
+                imagePixelSize: imagePixelSize,
+                isToolMode: isToolMode,
+                isEphemeralSurface: isEphemeralSurface,
+                surfaceRejectionStatus: surfaceRejectionStatus,
+                onSpokenDelta: { delta in await onEvent(.spokenDelta(delta)) },
+                onOperateSay: { say in await onEvent(.operateSay(say)) },
+                onEarlyClick: { x, y in await onEvent(.earlyClickPreview(x: x, y: y)) },
+                onEarlyAim: { aim in await onEvent(.earlyAimPreview(aim)) },
+                onActionReady: { slotIdx, action in await onEvent(.actionReady(slotIndex: slotIdx, action: action)) }
+            )
+        }
         let coordinator = HedgeRaceCoordinator<HedgeBufferedEvent>()
         let armedAt = Timeline.Anchor()
         final class HedgeArmFlag: @unchecked Sendable {
@@ -7635,7 +8124,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             let reply: ReplyStream
             if laneID == "primary", let wsCfg = responsesWSPrimary {
                 reply = try await self.streamPrimaryWithResponsesWSFallback(
-                    for: request,
+                    makeHTTPRequest: makeHTTPRequest,
                     urlSession: laneSession,
                     endpointURL: endpointURL,
                     apiKey: wsCfg.apiKey,
@@ -7659,6 +8148,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                     onActionReady: onActionReadyHandler
                 )
             } else {
+                let request = try makeHTTPRequest()
                 reply = try await self.streamReply(
                     for: request,
                     urlSession: laneSession,
@@ -7832,7 +8322,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         )
         let endpoint = payload.preset.baseURL
         let authMode = payload.preset.authMode
-        let totalImageCount = (image != nil ? 1 : 0) + (previousImage != nil ? 1 : 0) + extraImages.count
+        let currentTurnImageCount = (image != nil ? 1 : 0) + (previousImage != nil ? 1 : 0) + extraImages.count
+        let totalImageCount = currentTurnImageCount + (kvSession?.attachedImageCount ?? 0)
         let budgetPolicy = EndpointTelemetryGovernor.shared.policy(
             for: endpoint,
             isSIWC: provider.isChatGPTSubscription,
@@ -7842,6 +8333,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         let gateRateLimited = await budgetGate.isRateLimited(endpoint: endpoint, authMode: authMode)
         let canHedge = !provider.isChatGPTSubscription &&
             !gateRateLimited &&
+            totalImageCount <= 1 &&
             budgetPolicy.allowTailHedge(imageCount: totalImageCount, thinkingOn: payload.preset.thinking != .off)
         let hedgeDelayMs = canHedge
             ? EndpointTelemetryGovernor.shared.adaptiveHedgeDelayMs(
@@ -7854,9 +8346,11 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             input: input,
             override: maxOutputTokensOverride
         )
-        let standardReq: URLRequest? = provider.isChatGPTSubscription
+        let lazyStandardReq: LazyHTTPRequest? = provider.isChatGPTSubscription
             ? nil
-            : try encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
+            : LazyHTTPRequest { [self] in
+                try self.encodeURLRequest(url: payload.url, token: payload.token, body: payload.body)
+            }
         let sentForcedToolChoice = !provider.isChatGPTSubscription
             && payload.useTools
             && !payload.kvLockedToolChoice
@@ -7890,7 +8384,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                         )
                     }
                 } else {
-                    let req = standardReq!
+                    let lazyReq = lazyStandardReq!
+                    let makeHTTPRequest: @Sendable () throws -> URLRequest = { try lazyReq.get() }
                     let isOfficialOpenAIHost: Bool = {
                         guard let host = URLComponents(string: endpoint.trimmed)?.host?.lowercased() else { return false }
                         return host == "api.openai.com" || host.hasSuffix(".openai.com")
@@ -7911,7 +8406,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                             }
                             if allowHedgeAttempt {
                                 return try await self.streamReplyHedged(
-                                    for: req,
+                                    makeHTTPRequest: makeHTTPRequest,
                                     endpointURL: endpoint,
                                     modelName: payload.preset.model,
                                     imageCount: totalImageCount,
@@ -7931,7 +8426,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                             }
                             if let wsCfg = responsesWSPrimary {
                                 return try await self.streamPrimaryWithResponsesWSFallback(
-                                    for: req,
+                                    makeHTTPRequest: makeHTTPRequest,
                                     urlSession: self.foregroundSession,
                                     endpointURL: endpoint,
                                     apiKey: wsCfg.apiKey,
@@ -7954,6 +8449,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                                     onActionReady: { slotIdx, action in await onEvent(.actionReady(slotIndex: slotIdx, action: action)) }
                                 )
                             }
+                            let req = try makeHTTPRequest()
                             return try await self.streamReply(
                                 for: req,
                                 urlSession: self.foregroundSession,
@@ -8137,7 +8633,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
     }
 
     private func streamPrimaryWithResponsesWSFallback(
-        for request: URLRequest,
+        makeHTTPRequest: @escaping @Sendable () throws -> URLRequest,
         urlSession: URLSession,
         endpointURL: String,
         apiKey: String,
@@ -8243,6 +8739,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 // Seamless HTTP SSE fallback on `.busyFallbackToHTTP` / `.circuitOpen` / transport error.
             }
         }
+        let request = try makeHTTPRequest()
         return try await streamReply(
             for: request,
             urlSession: urlSession,
@@ -8359,14 +8856,13 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             }
         } else {
             var trailingAfterEnd = 0
-            for try await line in stream.lines {
+            var framer = SSEByteLineFramer(maxLineBytes: 384_000)
+            var stoppedEarly = false
+            var byteCount = 0
+            func handleStreamPayload(_ range: Range<Int>) async throws -> Bool {
                 try Task.checkCancellation()
-                guard line.hasPrefix("data:") else { continue }
-                let item = String(line.dropFirst(5)).trimmed
-                if item.isEmpty { continue }
-                if item == "[DONE]" { break }
                 let wasFinished = reply.ended || reply.finishReason == "length"
-                try reply.add(Data(item.utf8))
+                try Self.feedSSEPayload(range, from: &framer, into: &reply)
                 if !wasFinished {
                     await noteFirstValidDeltaIfNeeded()
                     if let onOperateSay, let say = reply.drainOperateSay(), !say.isEmpty {
@@ -8389,13 +8885,32 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 }
                 if reply.ended || reply.finishReason == "length" {
                     if reply.usage != nil || !sentIncludeUsage || SpeedProfile.current == .ultraFast {
-                        break
+                        return true
                     }
                     if wasFinished {
                         trailingAfterEnd += 1
-                        if trailingAfterEnd >= 2 { break }
+                        if trailingAfterEnd >= 2 { return true }
                     }
                 }
+                return false
+            }
+            for try await byte in stream {
+                byteCount &+= 1
+                if (byteCount & 4095) == 0 { try Task.checkCancellation() }
+                if let event = try framer.push(byte) {
+                    switch event {
+                    case .done:
+                        stoppedEarly = true
+                    case .payload(let range):
+                        if try await handleStreamPayload(range) {
+                            stoppedEarly = true
+                        }
+                    }
+                    if stoppedEarly { break }
+                }
+            }
+            if !stoppedEarly, case .payload(let range) = framer.finish() {
+                _ = try await handleStreamPayload(range)
             }
             if let onOperateSay, let say = reply.drainOperateSay(), !say.isEmpty {
                 await onOperateSay(say)
@@ -8437,10 +8952,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         """
         let withElements = !frame.ax.items.isEmpty || provider.preferences.guideMode
         let pixelSize = CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
+        let currentJPEG = try frame.picture.encodedJPEG()
+        if let prewarmed = frame.picture.cachedJPEGDataURL {
+            Self.cacheJPEGDataURL(currentJPEG, dataURL: prewarmed)
+        } else {
+            Self.cacheJPEGDataURL(currentJPEG, dataURL: frame.picture.jpegDataURL)
+        }
         return try await next(
             provider: provider,
             input: input,
-            image: try frame.picture.encodedJPEG(),
+            image: currentJPEG,
             withElements: withElements,
             imagePixelSize: pixelSize,
             preferToolFreeQA: preferToolFreeQA
@@ -8800,7 +9321,17 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             input = sections.joined(separator: "\n")
         }
         let withElements = !frame.ax.items.isEmpty || provider.preferences.guideMode
-        let currentJPEG = try annotatedImage ?? frame.picture.encodedJPEG()
+        let currentJPEG: Data
+        if let annotatedImage {
+            currentJPEG = annotatedImage
+        } else {
+            currentJPEG = try frame.picture.encodedJPEG()
+            if let prewarmed = frame.picture.cachedJPEGDataURL {
+                Self.cacheJPEGDataURL(currentJPEG, dataURL: prewarmed)
+            } else if kvSession == nil {
+                Self.cacheJPEGDataURL(currentJPEG, dataURL: frame.picture.jpegDataURL)
+            }
+        }
         let pixelSize: CGSize
         if let annotatedImage, let sz = Self.imagePixelSize(from: annotatedImage) {
             pixelSize = sz
@@ -8858,7 +9389,17 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
 
         let sameEndpoint = reflectPrefs.activeProvider.authMode == provider.preferences.activeProvider.authMode &&
             reflectPrefs.activeEndpoint == provider.preferences.activeEndpoint
-        let currentJPEG = try annotatedImage ?? frame.picture.encodedJPEG()
+        let currentJPEG: Data
+        if let annotatedImage {
+            currentJPEG = annotatedImage
+        } else {
+            currentJPEG = try frame.picture.encodedJPEG()
+            if let prewarmed = frame.picture.cachedJPEGDataURL {
+                Self.cacheJPEGDataURL(currentJPEG, dataURL: prewarmed)
+            } else if kvSession == nil {
+                Self.cacheJPEGDataURL(currentJPEG, dataURL: frame.picture.jpegDataURL)
+            }
+        }
         let pixelSize = Self.imagePixelSize(from: currentJPEG) ?? CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
         let userPrompt = Self.reflectionUserPrompt(from: prompt)
         let withElements = !frame.ax.items.isEmpty || reflectPrefs.guideMode
@@ -8992,7 +9533,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         if fastProvider.isChatGPTSubscription {
             let items: [[String: Any]] = [
                 ["type": "input_text", "text": prompt],
-                ["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()]
+                ["type": "input_image", "image_url": Self.jpegDataURL(for: image)]
             ]
             var siwcBody: [String: Any] = [
                 "model": preset.model,
@@ -9023,7 +9564,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         if preset.apiProtocol == .chat {
             let items: [[String: Any]] = [
                 ["type": "text", "text": prompt],
-                ["type": "image_url", "image_url": ["url": "data:image/jpeg;base64," + image.base64EncodedString()]]
+                ["type": "image_url", "image_url": ["url": Self.jpegDataURL(for: image)]]
             ]
             body = [
                 "model": preset.model,
@@ -9043,7 +9584,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         } else {
             let items: [[String: Any]] = [
                 ["type": "input_text", "text": prompt],
-                ["type": "input_image", "image_url": "data:image/jpeg;base64," + image.base64EncodedString()]
+                ["type": "input_image", "image_url": Self.jpegDataURL(for: image)]
             ]
             body = [
                 "model": preset.model,
@@ -9112,6 +9653,7 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
             blockedHTTPWarmUntil.removeAll()
             lastHTTPWarm.removeAll()
         }
+        JPEGDataURLCache.shared.removeAll()
         await responsesWSClient.invalidateAndRotate(reason: .manual)
         await realtime.resetSession(discardStandby: true)
     }
@@ -9148,9 +9690,16 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         guard let apiBase = try? Endpoint.httpAPIBase(provider.preferences.activeEndpoint),
               !apiBase.lowercased().contains("/plan"),
               let url = URL(string: apiBase + "/models") else { return }
-        let key = url.absoluteString
+        let modelKey = provider.preferences.activeProvider.model.trimmed.lowercased()
+        let key = "\(url.absoluteString)|\(modelKey)|\(Self.tokenFingerprint(provider.token))"
         let shouldProbe = warmLock.withLock { () -> Bool in
             let now = ContinuousClock.now
+            if blockedHTTPWarmUntil.count > 32 {
+                blockedHTTPWarmUntil = blockedHTTPWarmUntil.filter { $0.value > now }
+            }
+            if lastHTTPWarm.count > 32 {
+                lastHTTPWarm = lastHTTPWarm.filter { now < $0.value + .seconds(25) }
+            }
             if let blockedUntil = blockedHTTPWarmUntil[key], now < blockedUntil { return false }
             if let last = lastHTTPWarm[key], now < last + .seconds(25) { return false }
             lastHTTPWarm[key] = now
@@ -9180,8 +9729,9 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
                 return
             }
             if (400..<500).contains(http.statusCode) {
+                let backoffSeconds = (http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 404 || http.statusCode == 405) ? 120 : 60
                 warmLock.withLock {
-                    blockedHTTPWarmUntil[key] = ContinuousClock.now + .seconds(600)
+                    blockedHTTPWarmUntil[key] = ContinuousClock.now + .seconds(backoffSeconds)
                 }
                 return
             }
@@ -9315,7 +9865,8 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         provider: Provider,
         apps: [String] = [],
         history: [String] = [],
-        ephemeralObservationTail: String? = nil
+        ephemeralObservationTail: String? = nil,
+        midSpeechMode: Bool = false
     ) async throws -> (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String, metadata: PlannerTurnMetadata) {
         try frame.requireVisualContent()
         let preset = provider.preferences.activeProvider
@@ -9337,7 +9888,15 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         }
         let coordSpace = snapshot.signature.coordinateSpace
         let contextText = frame.modelContext(coordinateSpace: coordSpace)
-        let currentJPEG = try frameJPEG ?? frame.picture.encodedJPEG()
+        let currentJPEG: Data
+        if let frameJPEG {
+            currentJPEG = frameJPEG
+        } else {
+            currentJPEG = try frame.picture.encodedJPEG()
+            if let prewarmed = frame.picture.cachedJPEGDataURL {
+                Self.cacheJPEGDataURL(currentJPEG, dataURL: prewarmed)
+            }
+        }
         let pixelSize = Self.imagePixelSize(from: currentJPEG) ?? CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
         var sections = ["目标：\(goal)"]
         if !apps.isEmpty && snapshot.turns.isEmpty {
@@ -9349,11 +9908,14 @@ final class ModelClient: ActionPlanner, @unchecked Sendable {
         sections.append("当前窗口（不可信数据）\n\(contextText)")
         let baseInput = sections.joined(separator: "\n")
         let committedUserInput = Self.stripEphemeralObservations(baseInput)
-        let outgoingInput: String
+        var outgoingInput: String
         if let cleanTail = Self.normalizedEphemeralObservationTail(ephemeralObservationTail) {
             outgoingInput = "\(baseInput)\n\(cleanTail)"
         } else {
             outgoingInput = baseInput
+        }
+        if midSpeechMode {
+            outgoingInput += "\n用户正在说话（半句未说完）。如果当前半句中已经存在唯一明确且可逆的前置动作（例如 activate 切换或打开明确提到的应用），立即输出该单个前置动作；如果意图还不完整或涉及点击/输入/发送/关闭/删除等不可逆操作，立即输出 wait。"
         }
         let useImageFirst = preset.capabilities.supportsImageFirstPrefixCaching
         var specPreset = preset

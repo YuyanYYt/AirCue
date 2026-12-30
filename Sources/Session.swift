@@ -665,6 +665,30 @@ final class Session: ObservableObject {
     private var activeDispatchedLedgerActionID: UUID? = nil
     let speculativeBuffer = SpeculativePlanBuffer()
     let epochClaimLedger = EpochClaimLedger()
+    private struct MidSpeechL2LaunchState {
+        var utteranceID: UInt64 = 0
+        var launchCount: Int = 0
+        var lastLaunchedLength: Int = 0
+        var lastLaunchedAt: ContinuousClock.Instant = .now
+        var lastPartialText: String = ""
+    }
+    private struct MidSpeechPreExecution {
+        let epoch: Int
+        let utteranceID: UInt64
+        let appID: String
+        let appName: String
+        let pid: pid_t
+        let summary: String
+        let at: ContinuousClock.Instant
+    }
+    private var midSpeechL2State = MidSpeechL2LaunchState()
+    private var midSpeechPreExecuted: MidSpeechPreExecution?
+    private var midSpeechActivateTask: Task<Void, Never>?
+    private var midSpeechActivateToken: UUID?
+    private var midSpeechActivateTargetID: String?
+    private var midSpeechActivateEpoch: Int = 0
+    private var midSpeechActivateUtteranceID: UInt64 = 0
+    private var latestMidSpeechPartial: (epoch: Int, utteranceID: UInt64, text: String)?
     private var queuedLiveRequestsByEpoch: [Int: UUID] = [:]
     private var activeAdoptedSpeculativePlan: AdoptedSpeculativePlan?
     private var pendingStoreStartRuns: [String: Task<Void, Never>] = [:]
@@ -2244,7 +2268,7 @@ final class Session: ObservableObject {
         let contrast = ReplyBackdrop()
         replyBackdrop = contrast
         desktop = DesktopCapture(replyBackdrop: contrast)
-        liveSampler = LiveSceneSampler(replyBackdrop: contrast)
+        liveSampler = LiveSceneSampler(replyBackdrop: contrast, desktop: desktop)
         self.ephemeral=ephemeral
         self.client=client
         self.resolveProvider=resolveProvider
@@ -2724,6 +2748,7 @@ final class Session: ObservableObject {
             self.epochClaimLedger.abortAllStreamingPlans()
             self.activeAdoptedSpeculativePlan?.cancel()
             self.activeAdoptedSpeculativePlan = nil
+            self.resetMidSpeechPreExecution()
             self.lastSpeechOnset = nil
             self.cancelEarlyLaunch()
             self.earlyDispatchedLiveTurn = nil
@@ -3247,6 +3272,7 @@ final class Session: ObservableObject {
         queuedLiveRequestsByEpoch.removeAll()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        resetMidSpeechPreExecution()
         webrtc.visualWatchCoordinator.revoke(reason: .manual)
         invalidateResponsesWebSocket(reason: .manual)
         cancelBackgroundOCRPrewarm()
@@ -4459,7 +4485,9 @@ final class Session: ObservableObject {
             timeline.record("live.queued", since: .init(), run: queuedRequest.id.uuidString, step: step, app: "",
                             effect: "已入队", mode: "voice", voiceRun: voiceSession.uuidString,
                             details: webrtc.liveReceipts.tags(queuedRequest))
-            if SpeedProfile.current == .ultraFast {
+            if !busy && liveJob == nil {
+                advanceLive(requireActiveRoute: requireActiveRoute)
+            } else if SpeedProfile.current == .ultraFast {
                 Task(priority: .userInitiated) { @MainActor [weak self] in
                     guard let self else { return }
                     if self.busy || self.liveJob != nil {
@@ -4977,6 +5005,20 @@ final class Session: ObservableObject {
         }
     }
 
+    private func resetMidSpeechPreExecution(cancelTask: Bool = true) {
+        if cancelTask {
+            midSpeechActivateTask?.cancel()
+        }
+        midSpeechActivateTask = nil
+        midSpeechActivateToken = nil
+        midSpeechActivateTargetID = nil
+        midSpeechActivateEpoch = 0
+        midSpeechActivateUtteranceID = 0
+        midSpeechPreExecuted = nil
+        midSpeechL2State = MidSpeechL2LaunchState()
+        latestMidSpeechPartial = nil
+    }
+
     private func handleMidSpeechPartial(epoch: Int, partial: String) {
         let clean = partial.trimmed
         guard listening, !clean.isEmpty, !practiceMode else { return }
@@ -4993,14 +5035,15 @@ final class Session: ObservableObject {
             let rev = speechLedger.updateRevision(utteranceID: currentUtt.utteranceID, heard: clean)
             activeUtt = (currentUtt.utteranceID, rev)
         }
+        latestMidSpeechPartial = (epoch: epoch, utteranceID: activeUtt.utteranceID, text: clean)
         if !busy,
            let front = NSWorkspace.shared.frontmostApplication,
            front.processIdentifier != getpid(),
            let fresh = liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: LiveSceneSampler.hotPrefetchTTL) {
             triggerL0KVPrewarmIfEligible(frame: fresh)
         }
-        // Pure length debounce (>= 4 chars), max=1 global in-flight L2 speculative call, ZERO keyword/regex classifiers.
-        if !busy, liveJob == nil, speculativeBuffer.inFlightCount == 0, clean.count >= 4 {
+        // Pure length/stability debounce (>= 6 chars, <= 2 launches per utterance, max=1 global in-flight), ZERO keyword/regex classifiers.
+        if !busy, liveJob == nil, pending == nil, speculativeBuffer.inFlightCount == 0, clean.count >= 6 {
             triggerL2SpeculativeIfEligible(
                 partial: clean,
                 utteranceID: activeUtt.utteranceID,
@@ -5102,21 +5145,47 @@ final class Session: ObservableObject {
 
     private func triggerL2SpeculativeIfEligible(partial: String, utteranceID: UInt64, revision: UInt64, turnEpoch: Int = 0) {
         let clean = partial.trimmed
-        guard listening, !busy, !practiceMode, !ephemeral, configured,
+        guard listening, !busy, liveJob == nil, !practiceMode, !ephemeral, configured,
               pending == nil, !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
               !prefs.apiProtocol.isRealtimeProtocol,
               !prefs.activeProvider.isChatGPTSubscription,
               !lastRunTouchedEphemeralSurface,
-              clean.count >= 4,
-              (SpeedProfile.current != .ultraFast || speculativeBuffer.inFlightCount == 0),
+              clean.count >= 6,
+              speculativeBuffer.inFlightCount == 0,
+              midSpeechActivateTask == nil,
               !AssistantSurface.isLikelyBubbleOrSurfacePrefix(clean),
               !AssistantSurface.isIndependent(clean),
               !SpeechCommands.isDanglingTrailingPredicate(clean),
               !SpeechCommands.isDanglingCondition(clean),
               !SpeechBargeIn.isStop(clean, partial: true),
+              SpeculativeCommitValidator.validateControlUtterance(partial: clean, final: clean).rejection == nil,
               let httpClient = client as? ModelClient else { return }
+        if let existingPreExec = midSpeechPreExecuted,
+           existingPreExec.utteranceID == utteranceID || (turnEpoch > 0 && existingPreExec.epoch == turnEpoch) {
+            return
+        }
         let policy = currentExecutionBudgetPolicy()
         guard policy.allowL2Speculative else { return }
+        let endpointKey = prefs.activeEndpoint
+        if midSpeechL2State.utteranceID != utteranceID {
+            midSpeechL2State = MidSpeechL2LaunchState(
+                utteranceID: utteranceID,
+                launchCount: 0,
+                lastLaunchedLength: 0,
+                lastLaunchedAt: .now,
+                lastPartialText: ""
+            )
+        }
+        guard midSpeechL2State.launchCount < 2 else { return }
+        let hasPriorOrStaged = midSpeechL2State.launchCount > 0
+            || speculativeBuffer.peek(utteranceID: utteranceID, endpointKey: endpointKey) != nil
+        if hasPriorOrStaged {
+            guard clean != midSpeechL2State.lastPartialText,
+                  clean.count - midSpeechL2State.lastLaunchedLength >= 4,
+                  midSpeechL2State.lastLaunchedAt.duration(to: .now) >= .milliseconds(350) else {
+                return
+            }
+        }
         let peekTTL: TimeInterval = SpeedProfile.current == .ultraFast ? LiveSceneSampler.hotPrefetchTTL : 1.5
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != getpid(),
@@ -5125,7 +5194,6 @@ final class Session: ObservableObject {
               !fresh.limitedSharing, !fresh.ax.secure else { return }
         let sig = makeCurrentKVSignature(for: prefs)
         guard let snap = sharedKV.readOnlySnapshot(matching: sig) else { return }
-        let endpointKey = prefs.activeEndpoint
         let prefSnap = prefs
         let resolve = resolveProvider
         let gateGen = liveDispatchGate?.generation ?? 0
@@ -5145,7 +5213,11 @@ final class Session: ObservableObject {
             }
             return nil
         }()
-        let appsLines = apps.prefix(24).map(\.name)
+        let appsLines = AppInventory(apps, running: runningIDs).plannerLines
+        midSpeechL2State.launchCount += 1
+        midSpeechL2State.lastLaunchedLength = clean.count
+        midSpeechL2State.lastLaunchedAt = .now
+        midSpeechL2State.lastPartialText = clean
         let planID = UUID()
         let specTask = Task<Void, Never> { [weak self] in
             var didStage = false
@@ -5165,7 +5237,8 @@ final class Session: ObservableObject {
                     frameJPEG: warmJPEG,
                     provider: provider,
                     apps: appsLines,
-                    history: []
+                    history: [],
+                    midSpeechMode: true
                 )
                 guard !Task.isCancelled, let self,
                       (!self.busy || self.speculativeBuffer.isAdopted(planID: planID)),
@@ -5175,6 +5248,104 @@ final class Session: ObservableObject {
                     return nil
                 }
                 guard let firstAction = actions.first else { return }
+
+                // Model-driven mid-speech safe pre-execution: ONLY a single `.activate` action,
+                // gated by all 8 hard safety checks (zero regex/keyword intent classifiers).
+                if actions.count == 1,
+                   firstAction.kind == .activate,
+                   let rawAppName = firstAction.app?.trimmed,
+                   !rawAppName.isEmpty,
+                   !self.busy, self.liveJob == nil, self.pending == nil,
+                   self.listening, self.midSpeechActivateTask == nil,
+                   !self.practiceMode, !self.prefs.guideMode, !self.oneShotGuideForRun, !self.prefs.strict,
+                   !IsSecureEventInputEnabled(),
+                   LiveDispatchGate.current?.isPaused != true,
+                   self.liveDispatchGate?.isPaused != true,
+                   CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown) >= 1.5 {
+                    let alreadyPreExecSameTurn = self.midSpeechPreExecuted.map {
+                        $0.utteranceID == utteranceID || (turnEpoch > 0 && $0.epoch == turnEpoch)
+                    } ?? false
+                    let frontAppNow = NSWorkspace.shared.frontmostApplication
+                    let frontPIDNow = frontAppNow?.processIdentifier ?? 0
+                    let frontBundle = frontAppNow?.bundleIdentifier ?? ""
+                    let focusClear = (frontPIDNow <= 0 || self.desktop.inspector.focusProtection(pid: frontPIDNow) == .clear)
+                        && (frontPIDNow != getpid() || self.desktop.inspector.focusProtection(pid: 0) == .clear)
+                    let frontSafe = !EpisodicFrameArchive.isProtectedVaultBundle(frontBundle)
+                        && !PrivacySurfacePolicy.isProtectedSystemAuthBundle(frontBundle)
+                    let activeUttNow = self.speechLedger.activeUtterance
+                    let latestPartial = (self.latestMidSpeechPartial?.utteranceID == utteranceID)
+                        ? (self.latestMidSpeechPartial?.text ?? clean)
+                        : clean
+                    let utteranceStillValid = activeUttNow.utteranceID == utteranceID
+                        && !SpeechBargeIn.isStop(latestPartial, partial: true)
+                        && SpeculativeCommitValidator.validateControlUtterance(partial: clean, final: latestPartial).rejection == nil
+                    if !alreadyPreExecSameTurn, focusClear, frontSafe, utteranceStillValid,
+                       let resolvedTarget = try? self.catalog.resolve(rawAppName),
+                       self.catalog.all.contains(resolvedTarget),
+                       !AppTarget.blocked(resolvedTarget.id),
+                       !EpisodicFrameArchive.isProtectedVaultBundle(resolvedTarget.id),
+                       !PrivacySurfacePolicy.isProtectedSystemAuthBundle(resolvedTarget.id),
+                       resolvedTarget.id.caseInsensitiveCompare(frontBundle) != .orderedSame {
+                        let activateStart = Timeline.Anchor()
+                        let catalogRef = self.catalog
+                        let launchToken = UUID()
+                        self.midSpeechActivateToken = launchToken
+                        self.midSpeechActivateTargetID = resolvedTarget.id
+                        self.midSpeechActivateEpoch = turnEpoch
+                        self.midSpeechActivateUtteranceID = utteranceID
+                        self.midSpeechActivateTask = Task<Void, Never> { @MainActor [weak self] in
+                            defer {
+                                if let self, self.midSpeechActivateToken == launchToken {
+                                    self.midSpeechActivateTask = nil
+                                    self.midSpeechActivateToken = nil
+                                    self.midSpeechActivateTargetID = nil
+                                    self.midSpeechActivateEpoch = 0
+                                    self.midSpeechActivateUtteranceID = 0
+                                }
+                            }
+                            do {
+                                let activatedPID = try await catalogRef.activate(resolvedTarget)
+                                guard !Task.isCancelled, let self,
+                                      self.midSpeechActivateToken == launchToken,
+                                      self.listening, !self.practiceMode else { return }
+                                if activatedPID > 0 {
+                                    LiveSurfaceMonitor.shared.startObserving(pid: activatedPID)
+                                }
+                                self.desktop.invalidateShareableCache()
+                                let summary = "已在说话期间提前切换到「\(resolvedTarget.name)」，无需再次 activate，直接继续执行后续需求。"
+                                self.midSpeechPreExecuted = MidSpeechPreExecution(
+                                    epoch: turnEpoch,
+                                    utteranceID: utteranceID,
+                                    appID: resolvedTarget.id,
+                                    appName: resolvedTarget.name,
+                                    pid: activatedPID,
+                                    summary: summary,
+                                    at: .now
+                                )
+                                self.measure(
+                                    "live.mid_speech.activate",
+                                    activateStart,
+                                    "话说到一半已提前切换至「\(resolvedTarget.name)」",
+                                    route: "spec.l2.mid_speech",
+                                    details: [
+                                        "app": resolvedTarget.id,
+                                        "app_name": resolvedTarget.name,
+                                        "epoch": String(turnEpoch),
+                                        "utterance_id": String(utteranceID),
+                                        "pid": String(activatedPID)
+                                    ]
+                                )
+                                // Warm a hot 1568px frame of the newly activated app before speech finishes.
+                                self.liveSampler.suppressSpeechCapture = false
+                                self.liveSampler.request(.window)
+                            } catch {
+                                // Best-effort mid-speech pre-execution: silently discard on failure or cancel.
+                            }
+                        }
+                        return
+                    }
+                }
+
                 let targetPt = try? firstAction.target(in: fresh)
                 let staged = StagedSpeculativePlan(
                     planID: planID,
@@ -6033,8 +6204,12 @@ final class Session: ObservableObject {
                 guard let app=event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                       let id=app.bundleIdentifier else {return}
                 if EpisodicFrameArchive.isProtectedVaultBundle(id) {
+                    MainActor.assumeIsolated {
+                        self?.resetMidSpeechPreExecution()
+                    }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        self.resetMidSpeechPreExecution()
                         self.webrtc.visualWatchCoordinator.revoke(reason: .ephemeralSurface)
                         self.invalidateResponsesWebSocket(reason: .ephemeralSurface)
                         self.voiceOnsetTimeline.reset()
@@ -6046,6 +6221,11 @@ final class Session: ObservableObject {
                         self.liveVoiceWindows.removeAll()
                     }
                     return
+                }
+                if PrivacySurfacePolicy.isProtectedSystemAuthBundle(id) {
+                    MainActor.assumeIsolated {
+                        self?.resetMidSpeechPreExecution()
+                    }
                 }
                 guard app.activationPolicy == .regular, !AppTarget.blocked(id) else {return}
                 Task { @MainActor [weak self] in
@@ -6129,6 +6309,7 @@ final class Session: ObservableObject {
         queuedLiveRequestsByEpoch.removeAll()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        resetMidSpeechPreExecution()
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         LiveSurfaceMonitor.shared.stopObserving()
@@ -6194,6 +6375,7 @@ final class Session: ObservableObject {
         queuedLiveRequestsByEpoch.removeAll()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        resetMidSpeechPreExecution()
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         LiveSurfaceMonitor.shared.stopObserving()
@@ -6248,6 +6430,7 @@ final class Session: ObservableObject {
         }
         escapeInterruptions += 1
         epochClaimLedger.abortAllStreamingPlans()
+        resetMidSpeechPreExecution()
         webrtc.visualWatchCoordinator.revoke(reason: .escapeKey)
         timeline.record("escape.interrupt",since:.init(),run:recordingRun ?? attempt.uuidString,
                         step:step,app:currentTarget?.id ?? "",effect:"Esc 紧急停止",mode:"live")
@@ -6479,6 +6662,12 @@ final class Session: ObservableObject {
         if !next { clearAnnotations() }
         showBanner(next ? "已开启引导模式（只标不点）" : "已关闭引导模式")
     }
+    private func clearAnnotationsForScrollIfNeeded() {
+        if !annotationStore.isEmpty || !annotations.isEmpty || hasManualCircles {
+            clearAnnotations()
+        }
+    }
+
     func clearAnnotations() {
         cancelSurfaceRequest()
         onCancelCircle?()
@@ -7428,7 +7617,8 @@ final class Session: ObservableObject {
                         triggerL0KVPrewarmIfEligible(frame: fresh)
                     }
                 }
-                if SpeedProfile.current != .ultraFast || (speculativeBuffer.inFlightCount == 0 && cleanPartial.count >= 4) {
+                latestMidSpeechPartial = (epoch: epoch, utteranceID: activeUtt.utteranceID, text: cleanPartial)
+                if SpeedProfile.current != .ultraFast || (speculativeBuffer.inFlightCount == 0 && cleanPartial.count >= 6) {
                     triggerL2SpeculativeIfEligible(
                         partial: cleanPartial,
                         utteranceID: activeUtt.utteranceID,
@@ -7485,6 +7675,7 @@ final class Session: ObservableObject {
         epochClaimLedger.abortAllStreamingPlans()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        resetMidSpeechPreExecution()
         if !replacing {
             pendingArbitratedUtterance = nil
         }
@@ -8538,6 +8729,7 @@ final class Session: ObservableObject {
         speculativeBuffer.discardAll()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        resetMidSpeechPreExecution()
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         LiveSurfaceMonitor.shared.stopObserving()
@@ -8611,6 +8803,36 @@ final class Session: ObservableObject {
         usesLive: Bool? = nil,
         airCueFrontmost: Bool = (NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid())
     ) -> (chosen: AppTarget?, previewRoute: TaskContinuationMode) {
+        let detailed = resolveStartTargetDetailed(
+            goal: goal,
+            rawRouteInput: rawRouteInput,
+            osFront: osFront,
+            shortcutTarget: shortcutTarget,
+            closeTarget: closeTarget,
+            usesLive: usesLive,
+            airCueFrontmost: airCueFrontmost
+        )
+        return (detailed.chosen, detailed.previewRoute)
+    }
+
+    private func resolveStartTargetDetailed(
+        goal: String,
+        rawRouteInput: String,
+        osFront: AppTarget?,
+        shortcutTarget: AppTarget? = nil,
+        closeTarget: AppTarget? = nil,
+        usesLive: Bool? = nil,
+        airCueFrontmost: Bool = (NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()),
+        precomputedLiveExplicit: AppTarget?? = nil,
+        precomputedNonLiveRequestedStart: AppTarget?? = nil
+    ) -> (
+        chosen: AppTarget?,
+        previewRoute: TaskContinuationMode,
+        explicitApp: AppTarget?,
+        liveFront: AppTarget?,
+        nonLiveFront: AppTarget?,
+        fallbackTarget: AppTarget?
+    ) {
         let isLive = usesLive ?? usesLiveDelegation
         let liveFront = osFront ?? (isLive ? liveFrontApp() : nil)
         let nonLiveFront: AppTarget? = osFront ?? (
@@ -8631,9 +8853,18 @@ final class Session: ObservableObject {
         )
         let isConversationalQA = (previewRoute == .conversationalQA)
         let explicitSource = isLive ? goal : (pendingRouteUtterance ?? goal)
-        let explicitApp: AppTarget? = isLive
-            ? liveExplicitApp(for: explicitSource)
-            : (AppTarget.explicitlyRequested(explicitSource, apps: apps) ?? AppTarget.requestedStart(explicitSource, apps: apps))
+        let explicitApp: AppTarget?
+        if isLive {
+            if let precomputed = precomputedLiveExplicit {
+                explicitApp = precomputed
+            } else {
+                explicitApp = liveExplicitApp(for: explicitSource)
+            }
+        } else if let precomputed = precomputedNonLiveRequestedStart, pendingRouteUtterance == nil {
+            explicitApp = AppTarget.explicitlyRequested(explicitSource, apps: apps) ?? precomputed
+        } else {
+            explicitApp = AppTarget.explicitlyRequested(explicitSource, apps: apps) ?? AppTarget.requestedStart(explicitSource, apps: apps)
+        }
         let allowThreadLock = !isConversationalQA
             && workingMemory.activeThread?.isUnfinished == true
             && [.confirmContinue, .refineConstraint, .correctionFeedback].contains(previewRoute)
@@ -8676,12 +8907,14 @@ final class Session: ObservableObject {
                 resolvedNonLive = osFront
             } else if threadLockedTarget != nil && pendingRouteUtterance != nil {
                 resolvedNonLive = baseTarget
+            } else if let precomputed = precomputedNonLiveRequestedStart, !goal.trimmed.hasPrefix("原目标：") {
+                resolvedNonLive = precomputed ?? baseTarget
             } else {
                 resolvedNonLive = initialApp(goal, from: baseTarget)
             }
             chosen = shortcutTarget ?? resolvedClose ?? explicitApp ?? resolvedNonLive
         }
-        return (chosen, previewRoute)
+        return (chosen, previewRoute, explicitApp, liveFront, nonLiveFront, fallbackTarget)
     }
 
     /// A fresh run owns its own input gate. Never carry a prior speech pause
@@ -8718,6 +8951,8 @@ final class Session: ObservableObject {
             flash="请缩短指令并移除密钥、密码或验证码。";onMain?();return
         }
         let liveFastOK = !usesLiveDelegation || allowLiveLocalFastPath(goal)
+        var cachedLiveExplicit: AppTarget?? = nil
+        var cachedNonLiveRequestedStart: AppTarget?? = nil
         if !simulation {
             if apps.isEmpty {
                 refreshApps()
@@ -8729,8 +8964,16 @@ final class Session: ObservableObject {
             }
             // A launcher submission can arrive while the voice transport is
             // still connected. Reuse the same explicit-launch parser.
+            let nonLiveStartApp: AppTarget?
+            if !usesLiveDelegation {
+                let parsed = AppTarget.requestedStart(goal, apps: apps)
+                cachedNonLiveRequestedStart = .some(parsed)
+                nonLiveStartApp = parsed
+            } else {
+                nonLiveStartApp = nil
+            }
             if liveJob == nil, AppTarget.launchText(goal).explicit,
-               let app = AppTarget.requestedStart(goal, apps: apps),
+               let app = (nonLiveStartApp ?? (usesLiveDelegation ? AppTarget.requestedStart(goal, apps: apps) : nil)),
                let (launch, tail) = SpeechCommands().splitLaunch(goal, app: app),
                AssistantSurface.isIndependent(tail) {
                 selectedID = app.id
@@ -8741,14 +8984,16 @@ final class Session: ObservableObject {
             }
             if usesLiveDelegation {
                 let authOnlyLaunchSource = liveOriginalUtterance ?? goal
-                if let app = liveExplicitApp(for: goal),
+                let liveExplicit = liveExplicitApp(for: goal)
+                cachedLiveExplicit = .some(liveExplicit)
+                if let app = liveExplicit,
                    app.onlyLaunch(goal) && app.onlyLaunch(authOnlyLaunchSource) {
                     selectedID = app.id
                     if fromSpeech { voiceAppID = app.id }
                     begin(goal: raw, target: app, simulation: false)
                     return
                 }
-            } else if let app = AppTarget.requestedStart(goal, apps: apps), app.onlyLaunch(goal) {
+            } else if let app = nonLiveStartApp, app.onlyLaunch(goal) {
                 selectedID = app.id
                 if fromSpeech { voiceAppID = app.id }
                 begin(goal: raw, target: app, simulation: false)
@@ -8779,29 +9024,18 @@ final class Session: ObservableObject {
             page = .access;flash="指令已保留。请开启辅助功能和屏幕录制，回控制台启动。";onMain?();return
         }
         let osFront = realOSFrontApp()
-        let liveFront = osFront ?? (usesLiveDelegation ? liveFrontApp() : nil)
-        let nonLiveFront: AppTarget? = osFront ?? (
-            (!usesLiveDelegation && NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() && !priorID.isEmpty)
-                ? apps.first(where: { $0.id == priorID })
-                : nil
-        )
+        let airCueFrontmost = (NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid())
         let rawRouteInput = pendingRouteUtterance ?? liveOriginalUtterance ?? goal
-        let preClassify = resolveStartTarget(goal: goal, rawRouteInput: rawRouteInput, osFront: osFront)
-        let previewRoute = preClassify.previewRoute
+        let resolvedStart = resolveStartTargetDetailed(
+            goal: goal,
+            rawRouteInput: rawRouteInput,
+            osFront: osFront,
+            airCueFrontmost: airCueFrontmost,
+            precomputedLiveExplicit: cachedLiveExplicit,
+            precomputedNonLiveRequestedStart: cachedNonLiveRequestedStart
+        )
+        let previewRoute = resolvedStart.previewRoute
         let isPreviewConversationalQA = (previewRoute == .conversationalQA)
-        let recentWorkspacePrepTarget: AppTarget? = {
-            guard !isPreviewConversationalQA,
-                  let ws = workingMemory.activeWorkspaceApp,
-                  Date().timeIntervalSince(ws.at) <= ConversationWorkingMemory.workspacePrepInheritanceWindow else {
-                return nil
-            }
-            return apps.first(where: { $0.id == ws.bundle })
-        }()
-        let fallbackTarget: AppTarget? = isPreviewConversationalQA
-            ? osFront
-            : (selectedWhileActive
-                ? (target ?? nonLiveFront)
-                : (nonLiveFront ?? recentWorkspacePrepTarget ?? target))
         var shortcutTarget: AppTarget?
         if let localShortcut {
             switch localShortcut {
@@ -8809,32 +9043,23 @@ final class Session: ObservableObject {
                 shortcutTarget = try? catalog.resolve(name)
             case .commandSpace, .menu, .chord:
                 shortcutTarget = usesLiveDelegation
-                    ? ((isPreviewConversationalQA ? osFront : liveFront) ?? (isPreviewConversationalQA ? nil : apps.first))
-                    : (fallbackTarget ?? (isPreviewConversationalQA ? nil : apps.first))
+                    ? ((isPreviewConversationalQA ? osFront : resolvedStart.liveFront) ?? (isPreviewConversationalQA ? nil : apps.first))
+                    : (resolvedStart.fallbackTarget ?? (isPreviewConversationalQA ? nil : apps.first))
             }
         }
-        let resolvedStart = resolveStartTarget(
-            goal: goal,
-            rawRouteInput: rawRouteInput,
-            osFront: osFront,
-            shortcutTarget: shortcutTarget
-        )
-        let chosen = resolvedStart.chosen
+        let chosen = shortcutTarget ?? resolvedStart.chosen
         if let app = chosen {
             selectedID = app.id
             if fromSpeech { voiceAppID = app.id }
         }
-        let explicitSourceForSurface = usesLiveDelegation ? goal : (pendingRouteUtterance ?? goal)
-        let explicitAppForSurface: AppTarget? = usesLiveDelegation
-            ? nil
-            : (AppTarget.explicitlyRequested(explicitSourceForSurface, apps: apps) ?? AppTarget.requestedStart(explicitSourceForSurface, apps: apps))
+        let explicitAppForSurface: AppTarget? = usesLiveDelegation ? nil : resolvedStart.explicitApp
         let allowThreadLockForSurface = !isPreviewConversationalQA
             && workingMemory.activeThread?.isUnfinished == true
             && [.confirmContinue, .refineConstraint, .correctionFeedback].contains(previewRoute)
             && explicitAppForSurface == nil
         let sameSurface = !usesLiveDelegation && !selectedWhileActive && !allowThreadLockForSurface &&
             explicitAppForSurface == nil && localShortcut == nil &&
-            (chosen?.id == nonLiveFront?.id || (isPreviewConversationalQA && chosen == nil && osFront == nil))
+            (chosen?.id == resolvedStart.nonLiveFront?.id || (isPreviewConversationalQA && chosen == nil && osFront == nil))
         begin(goal: raw, target: chosen, simulation: false, preclassifiedMode: previewRoute,
               sameSurfaceQuestion: sameSurface)
     }
@@ -9168,6 +9393,7 @@ final class Session: ObservableObject {
         epochClaimLedger.abortAllStreamingPlans()
         activeAdoptedSpeculativePlan?.cancel()
         activeAdoptedSpeculativePlan = nil
+        resetMidSpeechPreExecution()
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         liveDispatchGate?.cancel()
@@ -9234,6 +9460,17 @@ final class Session: ObservableObject {
         RealtimeInterruptBus.shared.clearPendingInterruptsForTaskBoundary()
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
+        let finishedEpoch = liveJob?.epoch ?? 0
+        let hasStrictlyNewerPendingMidSpeech = state != .stopped && (
+            (midSpeechPreExecuted.map { $0.epoch > finishedEpoch } ?? false) ||
+            (midSpeechActivateTask != nil && midSpeechActivateEpoch > finishedEpoch)
+        )
+        if hasStrictlyNewerPendingMidSpeech {
+            midSpeechL2State = MidSpeechL2LaunchState()
+            latestMidSpeechPartial = nil
+        } else {
+            resetMidSpeechPreExecution()
+        }
         liveDispatchGate?.cancel()
         liveDispatchGate=nil
         let preserveSuspendedThread = !practiceMode && lastRoutedContinuationMode == .conversationalQA
@@ -10315,6 +10552,7 @@ extension Session {
         try await glide(to:point,frame:frame,id:id,executor:executor)
         try guardCurrent(id)
         try DesktopCapture.ensure(frame)
+        clearAnnotationsForScrollIfNeeded()
         let anchor=Timeline.Anchor()
         _=try await executor.perform(action,frame:frame,hit:nil)
         desktop.markActionCompleted()
@@ -10871,37 +11109,150 @@ extension Session {
         } else {
             explicitLiveApp = nil
         }
-        if isDualBrainStage, let target {
-            let opened = Timeline.Anchor()
-            try await LiveDispatchGate.beforeInput()
-            pid = try await catalog.activate(target)
-            try guardCurrent(id)
-            currentTarget = target
-            currentApp = target.name
-            canUseLivePrefetch = false
-            pendingLive = nil
-            log("已定位 \(target.name)", icon: "macwindow")
-            measure("input.activate", opened, "前台窗口已就绪")
-        } else if usesLiveDelegation, let explicitApp = explicitLiveApp {
-            let opened = Timeline.Anchor()
-            let activatedPID = try await activateLive(explicitApp, id: id)
-            try guardCurrent(id)
-            pid = activatedPID
-            currentTarget = explicitApp
-            currentApp = explicitApp.name
-            canUseLivePrefetch = false
-            pendingLive = nil
-            log("已定位 \(explicitApp.name)", icon: "macwindow")
-            measure("input.activate", opened, "前台窗口已就绪")
-            if liveJob?.decision.kind != .resume, explicitApp.onlyLaunch(authorizationSource) {
-                step += 1
-                lastRunEffects = 1
-                lastRunWasLaunchOnly = true
-                markInteractiveActionDispatched()
-                return "已打开 \(explicitApp.name)。"
+        var effectiveTarget = target
+        let explicitRequestedApp: AppTarget? = {
+            if usesLiveDelegation {
+                return explicitLiveApp ?? (isDualBrainStage ? liveExplicitApp(for: goal) : nil)
             }
-            if liveJob != nil && explicitApp.onlyLaunch(goal) && !explicitApp.onlyLaunch(authorizationSource) {
-                actionGoal = authorizationSource
+            if runUserSelectedApp {
+                return effectiveTarget
+            }
+            return AppTarget.explicitlyRequested(authorizationSource, apps: apps)
+                ?? AppTarget.requestedStart(authorizationSource, apps: apps)
+        }()
+        var consumedMidSpeechActivate: MidSpeechPreExecution? = nil
+        if !practiceMode, linkArea == nil {
+            if let inFlightActivate = midSpeechActivateTask,
+               let pendingTargetID = midSpeechActivateTargetID {
+                let explicitConflict = explicitRequestedApp.map {
+                    $0.id.caseInsensitiveCompare(pendingTargetID) != .orderedSame
+                } ?? false
+                let sameEpoch = (liveJob?.epoch ?? 0) > 0 && liveJob?.epoch == midSpeechActivateEpoch
+                let sameUtterance = midSpeechActivateUtteranceID != 0
+                    && speechLedger.activeUtterance.utteranceID == midSpeechActivateUtteranceID
+                if !explicitConflict && (sameEpoch || sameUtterance) {
+                    await withTaskCancellationHandler {
+                        await inFlightActivate.value
+                    } onCancel: {
+                        inFlightActivate.cancel()
+                    }
+                    try guardCurrent(id)
+                } else {
+                    inFlightActivate.cancel()
+                    midSpeechActivateTask = nil
+                    midSpeechActivateToken = nil
+                    midSpeechActivateTargetID = nil
+                    midSpeechActivateEpoch = 0
+                    midSpeechActivateUtteranceID = 0
+                }
+            }
+            if let preExec = midSpeechPreExecuted {
+                let age = preExec.at.duration(to: .now)
+                let frontBundleNow = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                let matchesFront = !frontBundleNow.isEmpty
+                    && preExec.appID.caseInsensitiveCompare(frontBundleNow) == .orderedSame
+                let sameEpoch = preExec.epoch > 0 && liveJob?.epoch == preExec.epoch
+                let sameUtterance = preExec.utteranceID != 0 && speechLedger.activeUtterance.utteranceID == preExec.utteranceID
+                let explicitConflict = explicitRequestedApp.map {
+                    $0.id.caseInsensitiveCompare(preExec.appID) != .orderedSame
+                } ?? false
+                if !explicitConflict && matchesFront && (sameEpoch || sameUtterance) && age <= .seconds(8) {
+                    consumedMidSpeechActivate = preExec
+                    midSpeechPreExecuted = nil
+                    history.insert(preExec.summary, at: 0)
+                    if let liveEpoch = liveJob?.epoch, liveEpoch > 0 {
+                        _ = epochClaimLedger.markStep1Dispatched(
+                            epoch: liveEpoch,
+                            committedText: goal,
+                            dispatchedSummary: preExec.summary
+                        )
+                    }
+                    if let preApp = catalog.all.first(where: { $0.id.caseInsensitiveCompare(preExec.appID) == .orderedSame }) {
+                        if (!usesLiveDelegation || isDualBrainStage) && explicitRequestedApp == nil
+                            && effectiveTarget?.id.caseInsensitiveCompare(preApp.id) != .orderedSame {
+                            effectiveTarget = preApp
+                        }
+                        if (usesLiveDelegation && explicitLiveApp == nil)
+                            || ((!usesLiveDelegation || isDualBrainStage) && explicitRequestedApp == nil) {
+                            currentTarget = preApp
+                            currentApp = preApp.name
+                            if let req = liveJob {
+                                liveState.setTarget(preApp, owner: req.id)
+                            }
+                        }
+                    }
+                } else if age > .seconds(8) || explicitConflict {
+                    midSpeechPreExecuted = nil
+                }
+            }
+        }
+        if isDualBrainStage, let stageTarget = effectiveTarget {
+            if let preExec = consumedMidSpeechActivate,
+               preExec.appID.caseInsensitiveCompare(stageTarget.id) == .orderedSame,
+               let frontApp = NSWorkspace.shared.frontmostApplication,
+               frontApp.processIdentifier != getpid(),
+               frontApp.bundleIdentifier?.caseInsensitiveCompare(stageTarget.id) == .orderedSame,
+               DesktopCapture.window(for: frontApp.processIdentifier) != nil {
+                pid = frontApp.processIdentifier
+                currentTarget = stageTarget
+                currentApp = stageTarget.name
+                pendingLive = nil
+                log("沿用说话期间已就绪窗口 \(stageTarget.name)", icon: "macwindow")
+            } else {
+                let opened = Timeline.Anchor()
+                try await LiveDispatchGate.beforeInput()
+                pid = try await catalog.activate(stageTarget)
+                try guardCurrent(id)
+                currentTarget = stageTarget
+                currentApp = stageTarget.name
+                canUseLivePrefetch = false
+                pendingLive = nil
+                log("已定位 \(stageTarget.name)", icon: "macwindow")
+                measure("input.activate", opened, "前台窗口已就绪")
+            }
+        } else if usesLiveDelegation, let explicitApp = explicitLiveApp {
+            if let preExec = consumedMidSpeechActivate,
+               preExec.appID.caseInsensitiveCompare(explicitApp.id) == .orderedSame,
+               let frontApp = NSWorkspace.shared.frontmostApplication,
+               frontApp.processIdentifier != getpid(),
+               frontApp.bundleIdentifier?.caseInsensitiveCompare(explicitApp.id) == .orderedSame,
+               DesktopCapture.window(for: frontApp.processIdentifier) != nil {
+                pid = frontApp.processIdentifier
+                currentTarget = explicitApp
+                currentApp = explicitApp.name
+                pendingLive = nil
+                log("沿用说话期间已就绪窗口 \(explicitApp.name)", icon: "macwindow")
+                if liveJob?.decision.kind != .resume, explicitApp.onlyLaunch(authorizationSource) {
+                    step += 1
+                    lastRunEffects = 1
+                    lastRunWasLaunchOnly = true
+                    markInteractiveActionDispatched()
+                    return "已打开 \(explicitApp.name)。"
+                }
+                if liveJob != nil && explicitApp.onlyLaunch(goal) && !explicitApp.onlyLaunch(authorizationSource) {
+                    actionGoal = authorizationSource
+                }
+            } else {
+                let opened = Timeline.Anchor()
+                let activatedPID = try await activateLive(explicitApp, id: id)
+                try guardCurrent(id)
+                pid = activatedPID
+                currentTarget = explicitApp
+                currentApp = explicitApp.name
+                canUseLivePrefetch = false
+                pendingLive = nil
+                log("已定位 \(explicitApp.name)", icon: "macwindow")
+                measure("input.activate", opened, "前台窗口已就绪")
+                if liveJob?.decision.kind != .resume, explicitApp.onlyLaunch(authorizationSource) {
+                    step += 1
+                    lastRunEffects = 1
+                    lastRunWasLaunchOnly = true
+                    markInteractiveActionDispatched()
+                    return "已打开 \(explicitApp.name)。"
+                }
+                if liveJob != nil && explicitApp.onlyLaunch(goal) && !explicitApp.onlyLaunch(authorizationSource) {
+                    actionGoal = authorizationSource
+                }
             }
         } else if usesLiveDelegation {
             cancelEarlyLaunch()
@@ -10925,14 +11276,26 @@ extension Session {
             } else {
                 throw DiveError("前台窗口不可共享。")
             }
-        } else if let target {
-            let canReuseFrontWithoutActivation: Bool = {
-                guard isConversationalQA,
-                      !initialFrontBundleAtEntry.isEmpty,
-                      target.id.caseInsensitiveCompare(initialFrontBundleAtEntry) == .orderedSame,
+        } else if let runTarget = effectiveTarget {
+            let alreadyPreActivatedFront: Bool = {
+                guard let preExec = consumedMidSpeechActivate,
+                      preExec.appID.caseInsensitiveCompare(runTarget.id) == .orderedSame,
                       let frontApp = NSWorkspace.shared.frontmostApplication,
                       frontApp.processIdentifier != getpid(),
-                      frontApp.bundleIdentifier?.caseInsensitiveCompare(target.id) == .orderedSame else {
+                      frontApp.bundleIdentifier?.caseInsensitiveCompare(runTarget.id) == .orderedSame,
+                      DesktopCapture.window(for: frontApp.processIdentifier) != nil else {
+                    return false
+                }
+                return true
+            }()
+            let canReuseFrontWithoutActivation: Bool = {
+                if alreadyPreActivatedFront { return true }
+                guard isConversationalQA,
+                      !initialFrontBundleAtEntry.isEmpty,
+                      runTarget.id.caseInsensitiveCompare(initialFrontBundleAtEntry) == .orderedSame,
+                      let frontApp = NSWorkspace.shared.frontmostApplication,
+                      frontApp.processIdentifier != getpid(),
+                      frontApp.bundleIdentifier?.caseInsensitiveCompare(runTarget.id) == .orderedSame else {
                     return false
                 }
                 return true
@@ -10940,33 +11303,53 @@ extension Session {
             if canReuseFrontWithoutActivation,
                let frontApp = NSWorkspace.shared.frontmostApplication {
                 pid = frontApp.processIdentifier
+                if alreadyPreActivatedFront {
+                    currentTarget = runTarget
+                    currentApp = runTarget.name
+                    log("沿用说话期间已就绪窗口 \(runTarget.name)", icon: "macwindow")
+                    if runTarget.onlyLaunch(goal) {
+                        step += 1
+                        lastRunEffects = 1
+                        lastRunWasLaunchOnly = true
+                        markInteractiveActionDispatched()
+                        return "已打开 \(runTarget.name)。"
+                    }
+                }
             } else {
                 let opened=Timeline.Anchor()
-                emitExecutionCue(ExecutionCue.activating(appName: target.name))
+                emitExecutionCue(ExecutionCue.activating(appName: runTarget.name))
                 try await LiveDispatchGate.beforeInput()
-                if carriedQuestionReply != nil, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != target.id {
+                if carriedQuestionReply != nil, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != runTarget.id {
                     retireQuestionCarry()
                 }
-                pid=try await activateLive(target, id: id)
+                pid=try await activateLive(runTarget, id: id)
                 try guardCurrent(id)
-                log("已定位 \(target.name)",icon:"macwindow")
+                log("已定位 \(runTarget.name)",icon:"macwindow")
                 measure("input.activate",opened,"前台窗口已就绪")
-                if target.onlyLaunch(goal) {
+                if runTarget.onlyLaunch(goal) {
                     step += 1
                     lastRunEffects = 1
                     lastRunWasLaunchOnly = true
                     markInteractiveActionDispatched()
-                    return "已打开 \(target.name)。"
+                    return "已打开 \(runTarget.name)。"
                 }
             }
         }
         try guardCurrent(id)
         phase = .observing
-        if !practiceMode, pid > 0, pendingLive == nil {
-            if try await requestControls(pid, id: id) { canUseLivePrefetch = false }
+        if SpeedProfile.current == .ultraFast {
+            frame = try await observe(pid, id: id)
+            if !practiceMode, pid == 0, frame.pid > 0 { pid = frame.pid }
+            if !practiceMode, pid > 0, pendingLive == nil {
+                _ = try await requestControls(pid, id: id)
+            }
+        } else {
+            if !practiceMode, pid > 0, pendingLive == nil {
+                if try await requestControls(pid, id: id) { canUseLivePrefetch = false }
+            }
+            frame=try await observe(pid,id:id)
+            if !practiceMode,pid==0,frame.pid>0 {pid=frame.pid}
         }
-        frame=try await observe(pid,id:id)
-        if !practiceMode,pid==0,frame.pid>0 {pid=frame.pid}
         if !practiceMode {
             try await hydrateElectronAXIfNeeded(&frame, pid: pid, id: id)
             if pid == 0, frame.pid > 0 { pid = frame.pid }
@@ -11292,6 +11675,8 @@ extension Session {
             history.append("系统禁止通过 key 发送 CMD+W/CMD+Q；如需关闭标签页/窗口/退出应用请调用 {\"kind\":\"close\",\"close_target\":\"tab|window|app\"}，关闭网页内弹窗请用 click 点弹窗关闭图标或按 ESC。")
         }
         var itemDeletesCompleted = 0
+        var hadClosedForegroundWindow = false
+        var lastCloseSummary: String? = nil
         let routing = LiveModelRouting(visualPrefs,
             voiceCanSee: webRTCVoice ? (webrtc.route?.live == true) : nil,
             requireSiteEvidence: siteReview != nil,
@@ -12574,7 +12959,9 @@ extension Session {
                 let realtime = prov.preferences.apiProtocol.isRealtimeProtocol
                 var temporalImages: [Data] = []
                 var temporalLabels: [String] = []
-                if !practiceMode && !realtime && activeSiteReview == nil && confirmBeforeFollowUp == nil,
+                if SpeedProfile.current == .ultraFast {
+                    pendingVoiceWindow = nil
+                } else if !practiceMode && !realtime && activeSiteReview == nil && confirmBeforeFollowUp == nil,
                    let pendingWin = pendingVoiceWindow {
                     let nowTicks = DispatchTime.now().uptimeNanoseconds
                     if pendingWin.isExpired(nowTicks: nowTicks) {
@@ -12799,6 +13186,9 @@ extension Session {
                         self.cursorPosition = pt
                     }
                     let executor = self.makeExecutor()
+                    if execAction.kind == .scroll {
+                        self.clearAnnotationsForScrollIfNeeded()
+                    }
                     let fb = try await executor.perform(
                         execAction,
                         frame: streamBaseFrame,
@@ -14487,6 +14877,7 @@ extension Session {
                                 guard !IsSecureEventInputEnabled() else {
                                     throw DiveError("当前处于安全输入状态，已停止页面滚动。")
                                 }
+                                self.clearAnnotationsForScrollIfNeeded()
                                 return self.makeExecutor()
                             }
                             let centerUnit = UnitPoint(scanBounds.center, in: startScanFrame.bounds)
@@ -15636,6 +16027,14 @@ extension Session {
                 if resolvedTarget.id != frame.bundle && !resolvedTarget.mentioned(in: authorizationSource) {
                     throw DiveError("未在原话中确认关闭「\(resolvedTarget.name)」，已拦截跨应用关闭。")
                 }
+                if hadClosedForegroundWindow,
+                   !DestructiveGuard.isBatchDestructive(authorizationSource),
+                   !resolvedTarget.mentioned(in: authorizationSource) {
+                    commitPendingKV(stepTag: "step-\(step)")
+                    lastRunAlreadySatisfied = true
+                    measure("input.close.idempotent", .init(), "原前台窗口已在前一步关闭，结束任务以避免关闭下层窗口", frame: frame, route: "guard.already_closed")
+                    return lastCloseSummary ?? "已关闭原前台窗口。"
+                }
                 var intent = closeTargetKind.menuIntent
                 if intent == .quit {
                     let lowerAuth = authorizationSource.lowercased()
@@ -15657,7 +16056,15 @@ extension Session {
                 passiveMotionObservedWithoutAction = false
                 fence.finish(for: stepKey)
                 commitPendingKV(stepTag: "step-\(step)")
-                let isSingleCloseGoal = liveTap != nil || (
+                let closedForegroundThisStep = !lastRunAlreadySatisfied
+                    && (intent == .closeWindow || intent == .quit)
+                    && resolvedTarget.id == frame.bundle
+                let satisfiedOnWindowlessOrPriorClose = lastRunAlreadySatisfied && (
+                    frame.windowID == 0
+                    || hadClosedForegroundWindow
+                    || DesktopCapture.window(for: pid) == nil
+                )
+                let isSingleCloseGoal = liveTap != nil || satisfiedOnWindowlessOrPriorClose || (
                     !DestructiveGuard.isBatchDestructive(authorizationSource) &&
                     CommandPlan.steps(authorizationSource, apps: apps).count <= 1 &&
                     CloseCommand.parse(authorizationSource, apps: apps, current: resolvedTarget) != nil
@@ -15665,10 +16072,18 @@ extension Session {
                 if isSingleCloseGoal {
                     return summary
                 }
+                if closedForegroundThisStep {
+                    hadClosedForegroundWindow = true
+                    lastCloseSummary = summary
+                }
                 recordStageEffect(a, evidence: .window, inBundle: frame.bundle)
                 lastRunEffects = completion.effects
                 lastRunInAppEffects = completion.inAppEffects
-                history.append("已执行：\(summary)。请根据最新画面继续完成剩余目标。")
+                if closedForegroundThisStep && !DestructiveGuard.isBatchDestructive(authorizationSource) {
+                    history.append("已执行：\(summary)。原前台窗口已关闭；若用户只要求关闭该窗口且无其他后续目标，请立即调用 done 结束，切勿继续关闭下层其他应用窗口。")
+                } else {
+                    history.append("已执行：\(summary)。请根据最新画面继续完成剩余目标。")
+                }
                 if let nextFront = NSWorkspace.shared.frontmostApplication, nextFront.processIdentifier != getpid() {
                     pid = nextFront.processIdentifier
                     if let matched = apps.first(where: { $0.id == nextFront.bundleIdentifier }) {
@@ -16208,7 +16623,7 @@ extension Session {
                 default: break
                 }
             }
-            if a.effect && !practiceMode {
+            if a.effect && a.kind != .activate && !practiceMode {
                 var lightVerified=false
                 if !review && !strictForRun && !correctedClick && softPausePostPlanWaitedMs <= 450 {
                     let preMark=Timeline.Anchor()
@@ -16240,6 +16655,15 @@ extension Session {
                                     }
                                     if hit != nil {
                                         lightVerified=true
+                                    } else if hit == nil && newHit == nil,
+                                              frame.windowID != 0,
+                                              (0..<1.5).contains(-frame.captured.timeIntervalSinceNow),
+                                              let frontNow = NSWorkspace.shared.frontmostApplication,
+                                              frontNow.processIdentifier == frame.pid,
+                                              let frontWin = DesktopCapture.window(for: frame.pid),
+                                              frontWin.id == frame.windowID,
+                                              frontWin.bounds.close(to: frame.effectiveWindowBounds, tolerance: 2.0) {
+                                        lightVerified = true
                                     } else if let slotFrame=try? await observe(pid,id:id),
                                               frame.sameWindow(slotFrame),
                                               Core.change(frame.picture.sample,slotFrame.picture.sample) < 0.20 {
@@ -16621,7 +17045,9 @@ extension Session {
                     passiveMotionObservedWithoutAction = false
                     commitPendingKV(stepTag: "step-\(step)")
                     if !practiceMode && comparisonPending {
-                        previousStepJPEG = previousSearchFrame.picture.jpeg
+                        previousStepJPEG = ActionBatch.SurfaceProfile.detect(for: previousSearchFrame) == .spreadsheetGrid
+                            ? previousSearchFrame.picture.jpeg
+                            : previousSearchFrame.picture.compactScaledJPEG(maxLongEdge: 768, quality: 0.62)
                     } else if !practiceMode {
                         previousStepJPEG = nil
                     }
@@ -17126,6 +17552,9 @@ extension Session {
                     defer {
                         cancelPendingExecutionCue(.runtimeProgress)
                     }
+                    if a.kind == .scroll {
+                        clearAnnotationsForScrollIfNeeded()
+                    }
                     activeRunDeliveredInput = true
                     feedback = try await executor.perform(
                         a,
@@ -17456,7 +17885,11 @@ extension Session {
             }
             if !practiceMode && a.effect {
                 previousStepJPEG = VisualComparison.needed(after: a, evidence: postFeedback.evidence,
-                                                          requested: comparisonPending) ? previous.picture.jpeg : nil
+                                                          requested: comparisonPending)
+                    ? (ActionBatch.SurfaceProfile.detect(for: previous) == .spreadsheetGrid
+                        ? previous.picture.jpeg
+                        : previous.picture.compactScaledJPEG(maxLongEdge: 768, quality: 0.62))
+                    : nil
             }
             if !practiceMode, frame.pid > 0, frame.pid != pid {
                 pid = frame.pid
@@ -18102,24 +18535,27 @@ extension Session {
             }
             if !practiceMode, [.click, .clickElement].contains(a.kind),
                previous.windowID != 0, !DesktopCapture.visible(previous.windowID, pid: previous.pid),
-               !DestructiveGuard.isBatchDestructive(authorizationSource),
-               let prevApp = apps.first(where: { $0.id == previous.bundle }),
-               let closeIntent = CloseCommand.parse(authorizationSource, apps: apps, current: prevApp)?.intent {
-                destructiveGuard.recordClose(
-                    intent: closeIntent,
-                    before: DestructiveSnapshot(
-                        pid: previous.pid,
-                        bundleID: previous.bundle,
-                        windowID: previous.windowID,
-                        tabCount: nil,
-                        title: previous.ax.windowTitle,
-                        appName: previous.name
-                    ),
-                    verified: true,
-                    voiceEpoch: liveJob?.epoch,
-                    speechStartedTicks: runSpeechStartedTicks
-                )
-                return "已\(closeIntent.description)（\(previous.name)）。"
+               !DestructiveGuard.isBatchDestructive(authorizationSource) {
+                hadClosedForegroundWindow = true
+                lastCloseSummary = "已关闭窗口（\(previous.name)）。"
+                if let prevApp = apps.first(where: { $0.id == previous.bundle }),
+                   let closeIntent = CloseCommand.parse(authorizationSource, apps: apps, current: prevApp)?.intent {
+                    destructiveGuard.recordClose(
+                        intent: closeIntent,
+                        before: DestructiveSnapshot(
+                            pid: previous.pid,
+                            bundleID: previous.bundle,
+                            windowID: previous.windowID,
+                            tabCount: nil,
+                            title: previous.ax.windowTitle,
+                            appName: previous.name
+                        ),
+                        verified: true,
+                        voiceEpoch: liveJob?.epoch,
+                        speechStartedTicks: runSpeechStartedTicks
+                    )
+                    return "已\(closeIntent.description)（\(previous.name)）。"
+                }
             }
             if localDictation != nil, changed {
                 log(a.desc, detail: "\(previous.name) · 已写入焦点编辑框", icon: a.symbol, ms: elapsed)
@@ -18352,6 +18788,19 @@ extension Session {
     }
     @discardableResult
     private func requestControls(_ pid:pid_t,id:UUID) async throws -> Bool {
+        if SpeedProfile.current == .ultraFast {
+            let start = Timeline.Anchor()
+            let inspector = desktop.inspector
+            Task.detached(priority: .utility) { [weak self] in
+                let enabled = await inspector.requestControlTree(pid: pid)
+                guard enabled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.attempt == id else { return }
+                    self.measure("ax.request", start, "已异步请求目标进程提供网页控件", route: "AXManualAccessibility.async")
+                }
+            }
+            return false
+        }
         let start=Timeline.Anchor()
         let enabled = await desktop.inspector.requestControlTree(pid:pid)
         if enabled {

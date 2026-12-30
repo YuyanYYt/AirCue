@@ -278,11 +278,16 @@ final class PageHarvester: @unchecked Sendable {
     }
 
     /// Reuses raw unclipped `[VisualSearch.Line]` already computed by `ClickAlignment` (`0ms` extra ANE work).
-    func ingestRawLines(lines: [VisualSearch.Line], frame: Observation, scrollIdx: Int = 0) {
+    func ingestRawLines(
+        lines: [VisualSearch.Line],
+        frame: Observation,
+        scrollIdx: Int = 0,
+        checkLiveSecureInput: Bool = true
+    ) {
         guard !lines.isEmpty,
               !frame.ax.secure,
               !frame.limitedSharing,
-              !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else {
+              !PrivacySurfacePolicy.isEphemeralOnly(frame: frame, checkLiveSecureInput: checkLiveSecureInput) else {
             return
         }
         let bounds = frame.bounds

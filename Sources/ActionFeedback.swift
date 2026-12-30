@@ -178,7 +178,7 @@ struct ActionFeedback: Sendable {
         case target, editor, viewport, content, screen, output
         case loading, background, unchanged
 
-        func canAdvanceImmediately(after kind: Kind, samples: Int = 2, change: Double = 0.02) -> Bool {
+        func canAdvanceImmediately(after kind: Kind, samples: Int = 2, change: Double = 0.02, isDesktop: Bool = true) -> Bool {
             switch self {
             case .window, .title: return true
             case .focus, .focusReady, .controls: return kind != .scroll
@@ -187,9 +187,10 @@ struct ActionFeedback: Sendable {
             case .content: return kind == .click || kind == .clickElement
             case .target:
                 guard SpeedProfile.current == .ultraFast else { return false }
+                let threshold = isDesktop ? 0.008 : 0.018
                 switch kind {
                 case .click, .clickElement:
-                    return samples > 1 || change >= 0.018
+                    return samples > 1 || change >= threshold
                 case .scroll, .pasteTable, .pasteText:
                     return true
                 default:
@@ -561,7 +562,12 @@ struct ActionFeedback: Sendable {
                 return Self(frame: frame, evidence: .output, samples: samples, change: result.change,
                             progressTier: .substantive, wasCompactPopoverToggle: false, kind: action.kind, editingKey: editingKey)
             }
-            if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind, samples: samples, change: result.change) {
+            if single || samples == 3 || result.evidence.canAdvanceImmediately(
+                after: action.kind,
+                samples: samples,
+                change: result.change,
+                isDesktop: result.frame.isDesktop
+            ) {
                 return result
             }
 

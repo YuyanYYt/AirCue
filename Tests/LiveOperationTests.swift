@@ -66,7 +66,6 @@ import Foundation
             #"{"goal":"  ","kind":"activate","app":"桌面"}"#,
             #"{"goal":"A","kind":"scroll","x":false,"y":20,"dy":100}"#,
             #"{"goal":"A","kind":"scroll","x":40.5,"y":20,"dy":100}"#,
-            #"{"goal":"A","kind":"scroll","x":20,"y":20,"dy":-2401}"#,
             #"{"goal":"A","kind":"scroll","x":20,"y":20,"dy":0,"dx":0}"#,
             #"{"goal":"A","kind":"drag","x":20,"y":20,"to_x":1001,"to_y":400}"#,
             #"{"goal":"A","kind":"drag","x":20,"y":20,"to_x":30,"to_y":70,"duration_ms":59}"#,

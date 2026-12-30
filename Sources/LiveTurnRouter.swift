@@ -128,6 +128,7 @@ enum LiveEarlyClauseGate {
     /// `response.done` / `delegate_task`, and emits `onCancelResponse` so Bailian stops generating unused tool tokens.
     /// Also activates automatically under `.ultraFast` whenever `onFastDirectTranscript != nil`.
     var fastDirectOnTranscript: Bool = false
+    var shouldUseFastDirectHandoff: ((_ utterance: String, _ epoch: Int) -> Bool)?
     var onFastDirectTranscript: ((LiveRequest) -> Void)?
     var onRequest: ((LiveRequest) -> Void)?
     var onRejectedFollowUp: ((LiveRequest) -> Void)?
@@ -552,33 +553,36 @@ enum LiveEarlyClauseGate {
                 }
 
                 if useFastHandoff, !active.stopSent, let utterance = active.transcript, !utterance.isEmpty {
-                    let elapsed = active.end ?? active.start
-                    let fastDecision = LiveDecision(kind: .delegate, text: utterance)
-                    let fastReq = LiveRequest(
-                        epoch: active.epoch,
-                        utterance: utterance,
-                        decision: fastDecision,
-                        callID: nil,
-                        anchor: active.start
-                    )
-                    let seq = watermark.allocateSequence()
-                    _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
-                    if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
-                    retire(active, sent: true, quarantine: hadSpeechStopped)
-                    onMetric?("live.fast_transcript", elapsed, "转写完成直通视觉规划")
-                    onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
-                        for: fastReq,
-                        sequence: seq,
-                        provenance: .fastTextGate,
-                        timedOutFallback: false
-                    ))
-                    if let fastHandler = onFastDirectTranscript {
-                        fastHandler(fastReq)
-                    } else {
-                        onRequest?(fastReq)
+                    let allowFast = shouldUseFastDirectHandoff?(utterance, active.epoch) ?? true
+                    if allowFast {
+                        let elapsed = active.end ?? active.start
+                        let fastDecision = LiveDecision(kind: .delegate, text: utterance)
+                        let fastReq = LiveRequest(
+                            epoch: active.epoch,
+                            utterance: utterance,
+                            decision: fastDecision,
+                            callID: nil,
+                            anchor: active.start
+                        )
+                        let seq = watermark.allocateSequence()
+                        _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+                        if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                        retire(active, sent: true, quarantine: hadSpeechStopped)
+                        onMetric?("live.fast_transcript", elapsed, "转写完成直通视觉规划")
+                        onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+                            for: fastReq,
+                            sequence: seq,
+                            provenance: .fastTextGate,
+                            timedOutFallback: false
+                        ))
+                        if let fastHandler = onFastDirectTranscript {
+                            fastHandler(fastReq)
+                        } else {
+                            onRequest?(fastReq)
+                        }
+                        onSettled?()
+                        return
                     }
-                    onSettled?()
-                    return
                 }
             }
             if active.end == nil {

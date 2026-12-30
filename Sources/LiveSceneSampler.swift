@@ -186,24 +186,118 @@ import Carbon
     private var deltaRetry: Surface?
     private var worker: Task<Void, Never>?
     private var nextCapture = ContinuousClock.now
+    private final class WarmStamp: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ready = false
+        var isReady: Bool { lock.withLock { ready } }
+        func markReady() { lock.withLock { ready = true } }
+    }
+
+    private final class ObserverBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: [(NotificationCenter, NSObjectProtocol)] = []
+
+        func add(center: NotificationCenter, token: NSObjectProtocol) {
+            lock.withLock { tokens.append((center, token)) }
+        }
+
+        func removeAll() {
+            let current = lock.withLock { () -> [(NotificationCenter, NSObjectProtocol)] in
+                let snapshot = tokens
+                tokens.removeAll()
+                return snapshot
+            }
+            for (center, token) in current {
+                center.removeObserver(token)
+            }
+        }
+
+        deinit {
+            removeAll()
+        }
+    }
+
+    private let privacyObservers = ObserverBag()
     private var previous: (surface: Surface, sample: [UInt8])?
+    private var previousWarm: (surface: Surface, sample: [UInt8], width: Int, height: Int, warmedAt: ContinuousClock.Instant, state: WarmStamp)?
     private var lastFrameSubmittedAt: ContinuousClock.Instant?
     private var cached: (surface: Surface, frame: Observation, until: ContinuousClock.Instant)?
     private var expiry: Task<Void, Never>?
 
-    convenience init(replyBackdrop: ReplyBackdrop? = nil) {
-        let desktop = DesktopCapture(replyBackdrop: replyBackdrop)
+    convenience init(replyBackdrop: ReplyBackdrop? = nil, desktop: DesktopCapture? = nil) {
+        let sharedDesktop = desktop ?? DesktopCapture(replyBackdrop: replyBackdrop)
         self.init(capture: { pid, limit, quality in
-            try await desktop.observe(pid: pid, limit: limit, quality: quality)
+            try await sharedDesktop.observe(pid: pid, limit: limit, quality: quality)
         }, resolve: Self.frontSurface, focusClear: { pid in
-            guard desktop.inspector.focusProtection(pid: pid) == .clear else { return false }
+            guard sharedDesktop.inspector.focusProtection(pid: pid) == .clear else { return false }
             // The underlying app cannot tell us if the actual focused field
             // in our own panel is secure. Check both before publishing.
             return NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() ||
-                desktop.inspector.focusProtection(pid: 0) == .clear
+                sharedDesktop.inspector.focusProtection(pid: 0) == .clear
         }, receivesPoint: { surface, point in
             DesktopCapture.recipient(at: point) == Int(surface.window)
         })
+        installPrivacyObservers()
+    }
+
+    deinit {
+        privacyObservers.removeAll()
+    }
+
+    private func installPrivacyObservers() {
+        let distCenter = DistributedNotificationCenter.default()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+
+        let resetHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reset()
+            }
+        }
+        privacyObservers.add(
+            center: distCenter,
+            token: distCenter.addObserver(forName: AudioInputGuard.screenLockedNotification, object: nil, queue: .main, using: resetHandler)
+        )
+        privacyObservers.add(
+            center: distCenter,
+            token: distCenter.addObserver(forName: Notification.Name("com.apple.screensaver.didstart"), object: nil, queue: .main, using: resetHandler)
+        )
+        privacyObservers.add(
+            center: wsCenter,
+            token: wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: resetHandler)
+        )
+        privacyObservers.add(
+            center: wsCenter,
+            token: wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: resetHandler)
+        )
+        privacyObservers.add(
+            center: wsCenter,
+            token: wsCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: resetHandler)
+        )
+        privacyObservers.add(
+            center: wsCenter,
+            token: wsCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: resetHandler)
+        )
+        privacyObservers.add(
+            center: wsCenter,
+            token: wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let shouldReset: Bool
+                if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+                    shouldReset = true
+                } else if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                          app.processIdentifier != getpid() {
+                    let bundle = app.bundleIdentifier ?? ""
+                    shouldReset = AppTarget.blocked(bundle)
+                        || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                        || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+                } else {
+                    shouldReset = false
+                }
+                guard shouldReset else { return }
+                MainActor.assumeIsolated {
+                    self?.reset()
+                }
+            }
+        )
     }
 
     convenience init(capture: @escaping Capture, foreground: @escaping () -> Surface?,
@@ -276,6 +370,7 @@ import Carbon
         openingSurface = nil
         nextCapture = .now
         previous = nil
+        previousWarm = nil
         lastFrameSubmittedAt = nil
         discardCache()
     }
@@ -320,9 +415,22 @@ import Carbon
         }
     }
 
+    private func scheduleWarmEncode(for frame: Observation, surface: Surface, at start: ContinuousClock.Instant) {
+        let picture = frame.picture
+        let stamp = WarmStamp()
+        previousWarm = (surface, picture.sample, picture.image.width, picture.image.height, start, stamp)
+        Task.detached(priority: .userInitiated) {
+            picture.warmJPEG()
+            if picture.cachedJPEG != nil {
+                stamp.markReady()
+            }
+        }
+    }
+
     private func enqueue(_ reason: Reason, surface: Surface, anchor: Timeline.Anchor) {
         revision &+= 1
         if reason != .speechEnd { discardEvidence() }
+        if previousWarm?.surface != surface { previousWarm = nil }
         discardCache()
         // For a short utterance speechEnd can supersede a capture still in
         // flight. Only a coalesced start on this exact surface can grant
@@ -345,6 +453,7 @@ import Carbon
             let anchor = event.anchor
             guard anchor.ms < 700 else {
                 discardEvidence()
+                previousWarm = nil
                 onMetric?("live.frame", anchor, "\(reason) · 请求已过期")
                 continue
             }
@@ -361,6 +470,7 @@ import Carbon
                 guard requestRevision == revision else { continue }
                 discardEvidence()
                 previous = nil
+                previousWarm = nil
                 let issue = error as? SurfaceIssue ?? .capture
                 onMetric?(isPrefetchOnly ? "prefetch.frame" : "live.frame", anchor, "\(reason) · \(issue.rawValue)")
                 continue
@@ -373,9 +483,30 @@ import Carbon
                   (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else {
                 discardEvidence()
                 previous = nil
+                previousWarm = nil
                 onMetric?(isPrefetchOnly ? "prefetch.frame" : "live.frame", anchor, "\(reason) · 窗口已改变或画面已过期")
                 continue
             }
+            let frameImage = frame.picture.image
+            if let prev = previousWarm, prev.surface != event.surface {
+                previousWarm = nil
+            }
+            let isCaretActive = TextInputGate.isEditableFocus(in: frame, secureEventInput: false)
+                || (frame.ax.focusedIsEditable == true)
+                || (frame.ax.focusedEditableAncestor == true)
+            let canReuseWarm = event.reason != .speechEnd && (previousWarm.map { prev in
+                prev.surface == event.surface &&
+                prev.width == frameImage.width &&
+                prev.height == frameImage.height &&
+                prev.state.isReady &&
+                prev.warmedAt.duration(to: start) < .milliseconds(Self.hotPrefetchTTLMs) &&
+                WindowFrames.canReuseWarmJPEG(
+                    previousLuma: prev.sample,
+                    currentLuma: frame.picture.sample,
+                    isCaretVerificationActive: isCaretActive
+                )
+            } ?? false)
+            var handledWarm = false
             if event.reason != .result {
                 let cacheMs = Self.hotPrefetchTTLMs
                 let until = start + .milliseconds(cacheMs)
@@ -384,23 +515,31 @@ import Carbon
                     cached = (event.surface, frame, until)
                     expiry = Task { [weak self] in
                         try? await Task.sleep(until: until, clock: .continuous)
-                        if !Task.isCancelled { self?.cached = nil }
+                        if !Task.isCancelled {
+                            self?.cached = nil
+                            self?.previousWarm = nil
+                        }
                     }
                 }
-                // Warm lazy JPEG encoding off-MainActor immediately on capture so Step 0 JPEG encode is 0ms.
-                Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                // Warm lazy JPEG encoding off-MainActor immediately on capture so Step 0 JPEG encode is 0ms;
+                // skip redundant re-encoding on static idle screens when the prior cached frame still matches.
+                if !canReuseWarm {
+                    scheduleWarmEncode(for: frame, surface: event.surface, at: start)
+                }
+                handledWarm = true
             }
+            let warmSuffix = canReuseWarm ? " · reuse-warm" : ""
             if isPrefetchOnly {
                 openingSurface = nil
                 previous = (event.surface, frame.picture.sample)
-                if event.reason == .result {
-                    Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                if event.reason == .result && !canReuseWarm {
+                    scheduleWarmEncode(for: frame, surface: event.surface, at: start)
                 }
                 if event.includesSpeechStart {
                     keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
                                   supplement: nil, scan: makeAlignment(for: frame), expires: start + .seconds(5)))
                 }
-                onMetric?("prefetch.frame", anchor, "\(reason) · \(frame.picture.image.width)×\(frame.picture.image.height)")
+                onMetric?("prefetch.frame", anchor, "\(reason) · \(frameImage.width)×\(frameImage.height)\(warmSuffix)")
                 continue
             }
             // Always submit a fresh first frame for a new utterance when direct clicks are enabled.
@@ -419,12 +558,14 @@ import Carbon
             guard !continuousWebRTCStreamActive, effectiveMode == .webrtc else {
                 openingSurface = nil
                 previous = (event.surface, frame.picture.sample)
-                Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                if !handledWarm && !canReuseWarm {
+                    scheduleWarmEncode(for: frame, surface: event.surface, at: start)
+                }
                 if event.includesSpeechStart {
                     keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
                                   supplement: nil, scan: makeAlignment(for: frame), expires: start + .seconds(5)))
                 }
-                onMetric?("prefetch.frame", anchor, "\(reason) · \(frame.picture.image.width)×\(frame.picture.image.height)")
+                onMetric?("prefetch.frame", anchor, "\(reason) · \(frameImage.width)×\(frameImage.height)\(warmSuffix)")
                 continue
             }
             let accepted = !submitted || onFrame?(preview) == true
@@ -432,6 +573,7 @@ import Carbon
             guard requestRevision == revision else { continue }
             guard accepted else {
                 previous = nil
+                previousWarm = nil
                 lastFrameSubmittedAt = nil
                 discardEvidence()
                 discardCache()
@@ -450,13 +592,14 @@ import Carbon
                 guard first.surface == event.surface, first.source.bundle == frame.bundle,
                       first.expires > .now else {
                     discardEvidence()
+                    previousWarm = nil
                     onMetric?("live.frame", anchor, "\(reason) · 窗口已改变或首帧已过期")
                     continue
                 }
                 keep(Evidence(surface: event.surface, owner: self, revision: revision, source: first.source,
                               supplement: duplicate ? nil : frame, scan: first.scan, expires: first.expires))
             }
-            let message = !submitted ? (recentSpeechDuplicate ? "复用近期画面" : "画面无明显变化") : "\(preview.width)×\(preview.height)"
+            let message = (!submitted ? (recentSpeechDuplicate ? "复用近期画面" : "画面无明显变化") : "\(preview.width)×\(preview.height)") + warmSuffix
             onMetric?("live.frame", anchor, "\(reason) · \(message)")
         }
         if !Task.isCancelled { worker = nil }
@@ -623,12 +766,9 @@ import Carbon
         if buildPreview {
             let size = DesktopCapture.dimensions(CGRect(x: 0, y: 0, width: image.width, height: image.height),
                                                  limit: min(1280, max(image.width, image.height)))
-            guard let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8,
-                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw SurfaceIssue.encode }
-            context.interpolationQuality = .high
-            context.draw(image, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
-            guard let scaled = context.makeImage() else { throw SurfaceIssue.encode }
+            guard let scaled = WindowFrames.scaleCGImageFast(image, toWidth: size.width, height: size.height) else {
+                throw SurfaceIssue.encode
+            }
             preview = scaled
         } else {
             preview = image

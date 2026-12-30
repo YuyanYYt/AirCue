@@ -700,8 +700,21 @@ private struct ConsoleView: View {
 struct PermissionGuideView: View {
     @ObservedObject var state: Session
 
+    private var isWebRTCMode: Bool {
+        state.prefs.usesWebRTCVoiceSession
+    }
+
     private var requiresSystemSpeechPermission: Bool {
-        !state.prefs.usesWebRTCVoiceSession && state.prefs.recognition == .system
+        !isWebRTCMode && state.prefs.recognition == .system
+    }
+
+    private var systemSpeechSubtitle: String {
+        if isWebRTCMode {
+            return "可选：开启 macOS 语音识别可解锁 0ms 离线「边说边动」实时预判。"
+        }
+        return requiresSystemSpeechPermission
+            ? "使用 macOS 系统听写时需要此权限。"
+            : "当前使用手动导入的语音接口，此项可选。"
     }
 
     var body: some View {
@@ -735,12 +748,11 @@ struct PermissionGuideView: View {
                     permissionRow(
                         symbol: "waveform",
                         title: "系统语音识别",
-                        subtitle: requiresSystemSpeechPermission
-                            ? "使用 macOS 系统听写时需要此权限。"
-                            : "当前使用手动导入的语音接口，此项可选。",
+                        subtitle: systemSpeechSubtitle,
                         key: "SpeechRecognition",
                         granted: state.speech,
-                        optionalWhenDisabled: !requiresSystemSpeechPermission
+                        optionalWhenDisabled: !requiresSystemSpeechPermission,
+                        showOptionalGrantButton: isWebRTCMode
                     )
                 }
 
@@ -769,7 +781,8 @@ struct PermissionGuideView: View {
         subtitle: String,
         key: String,
         granted: Bool,
-        optionalWhenDisabled: Bool = false
+        optionalWhenDisabled: Bool = false,
+        showOptionalGrantButton: Bool = false
     ) -> some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
@@ -794,12 +807,18 @@ struct PermissionGuideView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.menuLink)
             } else if optionalWhenDisabled {
-                Text("可选")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.quiet)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.pane, in: Capsule())
+                HStack(spacing: 6) {
+                    Text("可选")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.quiet)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.pane, in: Capsule())
+                    if showOptionalGrantButton {
+                        Button("去授权") { state.request(key) }
+                            .buttonStyle(Soft())
+                    }
+                }
             } else {
                 Button("去授权") { state.request(key) }
                     .buttonStyle(Soft(emphasis: true))

@@ -821,9 +821,11 @@ impl Action {
                 if *dx == 0 && *dy == 0 {
                     return Err("动作参数不符合本机限制（scroll 的 dx 与 dy 不能同时为 0）。");
                 }
-                if dx.unsigned_abs() > 2400 || dy.unsigned_abs() > 2400 {
-                    return Err("动作参数不符合本机限制（scroll 的滚动幅度 dx/dy 绝对值不能超过 2400）。");
+                if *dx == i32::MIN || *dy == i32::MIN {
+                    return Err("动作参数不符合本机限制（scroll 的滚动幅度 dx/dy 无效）。");
                 }
+                *dx = (*dx).clamp(-2400, 2400);
+                *dy = (*dy).clamp(-2400, 2400);
                 true
             }
             Key { keys, hold_ms } => {
@@ -2987,6 +2989,74 @@ pub extern "C" fn cpt_map(unit: u16, origin: f64, span: f64) -> f64 {
     }
     origin + (span * f64::from(unit) / 1000.0).min(span - 1.0)
 }
+const CPT_DELTA_DIFF_THRESHOLD: u8 = 20;
+
+#[inline]
+fn cpt_delta_count_scalar(a: &[u8], b: &[u8]) -> usize {
+    a.iter()
+        .zip(b)
+        .filter(|(x, y)| x.abs_diff(**y) > CPT_DELTA_DIFF_THRESHOLD)
+        .count()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn cpt_delta_count_neon(a: &[u8], b: &[u8]) -> usize {
+    use std::arch::aarch64::{
+        vabdq_u8, vaddvq_u32, vcgtq_u8, vdupq_n_u32, vdupq_n_u8, vld1q_u8, vpadalq_u16, vpaddlq_u8,
+        vsubq_u8,
+    };
+
+    let len = a.len().min(b.len());
+    let mut pa = a.as_ptr();
+    let mut pb = b.as_ptr();
+    let mut remaining_vecs = len / 16;
+
+    let mut total: usize = 0;
+    unsafe {
+        let thresh = vdupq_n_u8(CPT_DELTA_DIFF_THRESHOLD);
+        while remaining_vecs > 0 {
+            let mut acc32 = vdupq_n_u32(0);
+            let mut outer_blocks = 0usize;
+            while remaining_vecs > 0 && outer_blocks < 65_536 {
+                // Keep per-lane u8 accumulation bounded to <= 255 iterations before widening to u16/u32.
+                let block_iters = remaining_vecs.min(255);
+                let mut acc8 = vdupq_n_u8(0);
+                for _ in 0..block_iters {
+                    let va = vld1q_u8(pa);
+                    let vb = vld1q_u8(pb);
+                    let diff = vabdq_u8(va, vb);
+                    let mask = vcgtq_u8(diff, thresh);
+                    // mask lanes are 0xFF (-1i8) when diff > threshold, else 0x00; wrapping sub adds 1 or 0.
+                    acc8 = vsubq_u8(acc8, mask);
+                    pa = pa.add(16);
+                    pb = pb.add(16);
+                }
+                let acc16 = vpaddlq_u8(acc8);
+                acc32 = vpadalq_u16(acc32, acc16);
+                remaining_vecs -= block_iters;
+                outer_blocks += 1;
+            }
+            total += vaddvq_u32(acc32) as usize;
+        }
+    }
+
+    let vec_bytes = (len / 16) * 16;
+    total + cpt_delta_count_scalar(&a[vec_bytes..len], &b[vec_bytes..len])
+}
+
+#[inline]
+fn cpt_delta_count(a: &[u8], b: &[u8]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON support was checked above and both slices are valid for their lengths.
+            return unsafe { cpt_delta_count_neon(a, b) };
+        }
+    }
+    cpt_delta_count_scalar(a, b)
+}
+
 /// Share of meaningfully changed luminance samples. Reject malformed buffers.
 /// # Safety
 /// a and b must each be readable for len bytes.
@@ -2997,11 +3067,7 @@ pub unsafe extern "C" fn cpt_delta(a: *const u8, b: *const u8, len: usize) -> f6
     }
     let a = unsafe { std::slice::from_raw_parts(a, len) };
     let b = unsafe { std::slice::from_raw_parts(b, len) };
-    a.iter()
-        .zip(b)
-        .filter(|(x, y)| x.abs_diff(**y) > 20)
-        .count() as f64
-        / len as f64
+    cpt_delta_count(a, b) as f64 / len as f64
 }
 
 #[cfg(test)]
@@ -3378,6 +3444,122 @@ mod tests {
         let a = [0, 1, 20, 22];
         let b = [0, 19, 20, 255];
         assert_eq!(unsafe { cpt_delta(a.as_ptr(), b.as_ptr(), 4) }, 0.25)
+    }
+
+    #[test]
+    fn cpt_delta_simd_matches_scalar_bit_for_bit() {
+        fn scalar_cpt_delta(a: *const u8, b: *const u8, len: usize) -> f64 {
+            if a.is_null() || b.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+                return 1.0;
+            }
+            let sa = unsafe { std::slice::from_raw_parts(a, len) };
+            let sb = unsafe { std::slice::from_raw_parts(b, len) };
+            cpt_delta_count_scalar(sa, sb) as f64 / len as f64
+        }
+
+        // Null / zero / oversize boundary guards
+        let sample = [10u8; 32];
+        assert_eq!(
+            unsafe { cpt_delta(std::ptr::null(), sample.as_ptr(), 16) }.to_bits(),
+            scalar_cpt_delta(std::ptr::null(), sample.as_ptr(), 16).to_bits()
+        );
+        assert_eq!(
+            unsafe { cpt_delta(sample.as_ptr(), std::ptr::null(), 16) }.to_bits(),
+            scalar_cpt_delta(sample.as_ptr(), std::ptr::null(), 16).to_bits()
+        );
+        assert_eq!(
+            unsafe { cpt_delta(sample.as_ptr(), sample.as_ptr(), 16 * 1024 * 1024 + 1) }.to_bits(),
+            1.0f64.to_bits()
+        );
+
+        let lengths = [
+            0usize,
+            1,
+            15,
+            16,
+            17,
+            31,
+            32,
+            255 * 16,
+            255 * 16 + 7,
+            256 * 16,
+            255 * 16 * 2 + 15,
+            6_400,
+            64_000,
+        ];
+        let adversarial_diffs: [u8; 5] = [
+            0,
+            CPT_DELTA_DIFF_THRESHOLD - 1,
+            CPT_DELTA_DIFF_THRESHOLD,
+            CPT_DELTA_DIFF_THRESHOLD + 1,
+            255,
+        ];
+
+        for &len in &lengths {
+            // 1. Uniform adversarial diff patterns in both directions (a > b and b > a)
+            for &diff in &adversarial_diffs {
+                let mut a = vec![0u8; len];
+                let mut b = vec![0u8; len];
+                for i in 0..len {
+                    if i % 2 == 0 {
+                        a[i] = 0;
+                        b[i] = diff;
+                    } else {
+                        a[i] = 255;
+                        b[i] = 255 - diff;
+                    }
+                }
+                let got = unsafe { cpt_delta(a.as_ptr(), b.as_ptr(), len) };
+                let expected = scalar_cpt_delta(a.as_ptr(), b.as_ptr(), len);
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "len={len} diff={diff}: got={got} expected={expected}"
+                );
+                #[cfg(target_arch = "aarch64")]
+                if len > 0 {
+                    assert_eq!(
+                        unsafe { cpt_delta_count_neon(&a, &b) },
+                        cpt_delta_count_scalar(&a, &b),
+                        "count mismatch at len={len} diff={diff}"
+                    );
+                }
+            }
+
+            // 2. Mixed deterministic pseudo-random stream covering every threshold edge across every lane
+            let mut a = vec![0u8; len + 7];
+            let mut b = vec![0u8; len + 7];
+            let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (len as u64);
+            for i in 0..(len + 7) {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let base = (state >> 24) as u8;
+                let diff = adversarial_diffs[(state as usize >> 16) % adversarial_diffs.len()];
+                a[i] = base;
+                b[i] = if (state & 1) == 0 {
+                    base.saturating_add(diff)
+                } else {
+                    base.saturating_sub(diff)
+                };
+            }
+            // Test both base alignment and unaligned offsets (+1, +3)
+            for (oa, ob) in [(0usize, 0usize), (1, 3)] {
+                let sa = &a[oa..oa + len];
+                let sb = &b[ob..ob + len];
+                let got = unsafe { cpt_delta(sa.as_ptr(), sb.as_ptr(), len) };
+                let expected = scalar_cpt_delta(sa.as_ptr(), sb.as_ptr(), len);
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "mixed unaligned({oa},{ob}) len={len}: got={got} expected={expected}"
+                );
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(
+                    unsafe { cpt_delta_count_neon(sa, sb) },
+                    cpt_delta_count_scalar(sa, sb),
+                    "mixed count mismatch unaligned({oa},{ob}) len={len}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4075,7 +4257,7 @@ clearAnnotations
             (r#"{"kind":"move","x":0,"y":0,"relative":true}"#, "relative=true"),
             (r#"{"kind":"move","x":100,"y":100,"speed":0.5}"#, "speed"),
             (r#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":0}"#, "不能同时为 0"),
-            (r#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":3000}"#, "2400"),
+            (r#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":-2147483648}"#, "无效"),
             (r#"{"kind":"follow","x":500,"y":500,"w":4}"#, "w/h"),
             (r#"{"kind":"follow","x":500,"y":500,"duration_ms":50000}"#, "duration_ms"),
             (r#"{"kind":"stroke","points":[{"x":10,"y":10},{"x":10,"y":10}]}"#, "重合"),
@@ -4094,6 +4276,14 @@ clearAnnotations
                 "missing actionable hint '{expected_detail}' for {raw}: {err}"
             );
         }
+        let clamped_pos = validated(br#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":3000}"#);
+        assert_eq!(clamped_pos["action"]["dy"], 2400);
+        assert_eq!(clamped_pos["action"]["dx"], 0);
+        let clamped_neg = validated(br#"{"kind":"scroll","x":500,"y":500,"dx":-5000,"dy":0}"#);
+        assert_eq!(clamped_neg["action"]["dx"], -2400);
+        assert_eq!(clamped_neg["action"]["dy"], 0);
+        let sentinel_dx = validated(br#"{"kind":"scroll","x":500,"y":500,"dx":-2147483648,"dy":10}"#);
+        assert!(sentinel_dx.get("action").is_none());
     }
 
     #[test]

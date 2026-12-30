@@ -344,131 +344,850 @@ actor WebRTCReservationPool {
     }
 }
 
-/// Lightweight on-device mid-speech companion tap fed directly from WebRTC's post-AEC float PCM stream.
-/// Zero second `AVAudioEngine`, zero AEC disruption, and strictly read-only authorization check (never prompts).
+@_silgen_name("OSAtomicAdd64Barrier")
+private func speechTapAtomicAdd64Barrier(_ amount: Int64, _ value: UnsafeMutablePointer<Int64>) -> Int64
+
+@_silgen_name("OSAtomicCompareAndSwap64Barrier")
+private func speechTapAtomicCAS64Barrier(
+    _ oldValue: Int64,
+    _ newValue: Int64,
+    _ theValue: UnsafeMutablePointer<Int64>
+) -> Bool
+
+/// Dual-mode mid-speech companion transcriber fed directly from WebRTC's post-AEC float PCM stream.
+/// - Mode 1 (preferred, 0ms offline free): strictly on-device `SFSpeechRecognizer` when authorized and supported.
+/// - Mode 2 (automatic fallback): cloud streaming WS ASR (`.ark` -> `.bailian` -> `.custom` WS; skips HTTP)
+///   gated by local RMS onset + 240ms pre-roll + 60ms PCM16 packets + 1.2s post-speech silence close.
+/// Zero second `AVAudioEngine`, zero AEC disruption, zero lock/alloc on `feed(_:sampleRate:)`,
+/// and strict fail-closed privacy hard-stop across both modes.
 private final class PostAECPartialSpeechTap: @unchecked Sendable {
+    struct CloudASRConfig: Equatable, Sendable {
+        enum Backend: Equatable, Sendable {
+            case ark(key: String)
+            case bailian(endpoint: String, key: String, model: SpeechSource)
+            case customWS(endpoint: String, key: String, model: String, overrideURL: String?, transcriptionModel: String)
+        }
+        let backend: Backend
+    }
+
+    private enum CompanionMode: Equatable {
+        case none
+        case appleOnDevice
+        case cloudStreaming(CloudASRConfig)
+    }
+
+    private final class CloudStreamState {
+        let generation: UInt64
+        var transport: (any SpeechTransport)?
+        var sendCont: AsyncStream<(Data, Bool)>.Continuation?
+        var sendTask: Task<Void, Never>?
+        var recvTask: Task<Void, Never>?
+        var lastEmittedText = ""
+
+        init(generation: UInt64) {
+            self.generation = generation
+        }
+    }
+
+    private static let ringSlotCount = 32
+    private static let ringSlotMask = 31
+    private static let ringChunkFrames = 480
+    private static let targetSampleRate: Double = 16_000.0
+    private static let packetSamples = 960 // 60ms @ 16kHz
+    private static let packetBytes = 1_920 // 960 * Int16
+    private static let preRollSlotCount = 4 // 4 * 60ms = 240ms rolling pre-roll
+    private static let postSpeechSilenceNs: UInt64 = 1_200_000_000 // 1.2s
+    private static let turnBoundarySilenceNs: UInt64 = 240_000_000 // 240ms pause separates turns
+    private static let maxCloudPendingPackets = 64
+
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.aircue.mac.post-aec-speech", qos: .utility)
+    private let wakeSource: DispatchSourceUserDataAdd
+
+    // Cache-line-padded lock-free SPSC ring buffer between `feed(_:sampleRate:)` and `.utility` queue.
+    private let atomicArena: UnsafeMutableRawPointer
+    private let writeSeqPtr: UnsafeMutablePointer<Int64>
+    private let readSeqPtr: UnsafeMutablePointer<Int64>
+    private let tapEnabledFlagPtr: UnsafeMutablePointer<Int64>
+    private let screenLockedFlagPtr: UnsafeMutablePointer<Int64>
+    private let pausedOrMutedFlagPtr: UnsafeMutablePointer<Int64>
+    private let frontmostAllowedFlagPtr: UnsafeMutablePointer<Int64>
+    private let privacySafeFlagPtr: UnsafeMutablePointer<Int64>
+    private let dropEpochPtr: UnsafeMutablePointer<Int64>
+
+    private let ringStorage: UnsafeMutablePointer<Float>
+    private let slotCounts: UnsafeMutablePointer<Int>
+    private let slotRates: UnsafeMutablePointer<Double>
+
+    // Consumer-only pre-allocated scratch buffers (touched exclusively on `queue`).
+    private var drainFloatScratch = [Float](repeating: 0, count: ringChunkFrames)
+    private var pcm16Scratch = [Int16](repeating: 0, count: packetSamples)
+    private var pcm16ScratchCount = 0
+    private var packetBytesScratch = [UInt8](repeating: 0, count: packetBytes)
+    private var preRollStorage = [UInt8](repeating: 0, count: preRollSlotCount * packetBytes)
+    private var preRollWriteSlot = 0
+    private var preRollCount = 0
+    private var lastSeenDropEpoch: Int64 = 0
+
+    // Resampler state (consumer-only, touched exclusively on `queue`).
+    private var lastResampleRate: Double = 0
+    private var boxcarCarry0: Float = 0
+    private var boxcarCarry1: Float = 0
+    private var boxcarCarryCount = 0
+    private var resamplePhase: Double = 0
+    private var resamplePrev: Float = 0
+    private var hasResamplePrev = false
+
+    // Local RMS onset gate & post-speech silence tracking (consumer-only on `queue`).
+    private var onsetTracker = LocalPCMOnsetTracker(
+        onsetRMSThreshold: LocalPCMOnsetTracker.defaultOnsetRMSThreshold,
+        silenceRMSThreshold: LocalPCMOnsetTracker.defaultSilenceRMSThreshold,
+        silenceResetNs: postSpeechSilenceNs,
+        minConsecutiveOnsetFrames: 2
+    )
+    private var pendingOnsetFlush = false
+    private var externalSpeechPending = false
+    private var cloudStreamingActive = false
+    private var cloudStreamStartedNs: UInt64 = 0
+    private var lastVoicedNs: UInt64 = 0
+    private var lastChunkNs: UInt64 = 0
+    private var consecutiveSilenceNs: UInt64 = 0
+    private var sawSilenceGapSinceStreamStart = false
+
+    // Shared control state guarded by `lock`.
     private var active = false
+    private var mode: CompanionMode = .none
     private var generation: UInt64 = 0
+    private var streamGeneration: UInt64 = 0
     private var lastAttemptAt: TimeInterval = 0
+    private var cloudBackoffUntil: TimeInterval = 0
+    private var cloudFailureCount = 0
+    private var cloudDisabledForSession = false
+    private var pausedOrMuted = false
+    private var frontmostBundle = ""
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var cachedFormat: AVAudioFormat?
+    private var cloudStream: CloudStreamState?
     private var onPartial: (@MainActor (String) -> Void)?
 
-    deinit {
-        stop()
+    private var appActivateObserver: NSObjectProtocol?
+    private var screenLockObserver: NSObjectProtocol?
+    private var screenUnlockObserver: NSObjectProtocol?
+
+    init() {
+        let arena = UnsafeMutableRawPointer.allocate(byteCount: 8 * 64, alignment: 64)
+        arena.initializeMemory(as: UInt8.self, repeating: 0, count: 8 * 64)
+        self.atomicArena = arena
+        self.writeSeqPtr = arena.advanced(by: 0).assumingMemoryBound(to: Int64.self)
+        self.readSeqPtr = arena.advanced(by: 64).assumingMemoryBound(to: Int64.self)
+        self.tapEnabledFlagPtr = arena.advanced(by: 128).assumingMemoryBound(to: Int64.self)
+        self.pausedOrMutedFlagPtr = arena.advanced(by: 192).assumingMemoryBound(to: Int64.self)
+        self.frontmostAllowedFlagPtr = arena.advanced(by: 256).assumingMemoryBound(to: Int64.self)
+        self.privacySafeFlagPtr = arena.advanced(by: 320).assumingMemoryBound(to: Int64.self)
+        self.dropEpochPtr = arena.advanced(by: 384).assumingMemoryBound(to: Int64.self)
+        self.screenLockedFlagPtr = arena.advanced(by: 448).assumingMemoryBound(to: Int64.self)
+
+        let totalRingFloats = Self.ringSlotCount * Self.ringChunkFrames
+        let ring = UnsafeMutablePointer<Float>.allocate(capacity: totalRingFloats)
+        ring.initialize(repeating: 0, count: totalRingFloats)
+        self.ringStorage = ring
+
+        let counts = UnsafeMutablePointer<Int>.allocate(capacity: Self.ringSlotCount)
+        counts.initialize(repeating: 0, count: Self.ringSlotCount)
+        self.slotCounts = counts
+
+        let rates = UnsafeMutablePointer<Double>.allocate(capacity: Self.ringSlotCount)
+        rates.initialize(repeating: 0, count: Self.ringSlotCount)
+        self.slotRates = rates
+
+        let source = DispatchSource.makeUserDataAddSource(queue: self.queue)
+        self.wakeSource = source
+        AudioInputGuard.shared.startMonitoring()
+        atomicStore64(AudioInputGuard.shared.isScreenLocked ? 1 : 0, into: screenLockedFlagPtr)
+        source.setEventHandler { [weak self] in
+            self?.drainRingOnUtilityQueue()
+        }
+        source.resume()
+
+        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.updateFrontmostApp(app)
+        }
+        screenLockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: AudioInputGuard.screenLockedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.atomicStore64(1, into: self.screenLockedFlagPtr)
+            self.enforcePrivacyHardStopSynchronously()
+        }
+        screenUnlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: AudioInputGuard.screenUnlockedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.atomicStore64(0, into: self.screenLockedFlagPtr)
+            if self.isCompanionTapPrivacySafe() {
+                self.atomicStore64(1, into: self.privacySafeFlagPtr)
+            }
+        }
     }
 
-    func attach(onPartial: @escaping @MainActor (String) -> Void) {
-        guard SpeedProfile.current == .ultraFast,
-              SFSpeechRecognizer.authorizationStatus() == .authorized,
-              !AudioInputGuard.shared.isScreenLocked else {
-            stop()
-            return
+    deinit {
+        if let appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivateObserver)
         }
-        let (oldReq, oldTask, gen) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, UInt64) in
+        if let screenLockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenLockObserver)
+        }
+        if let screenUnlockObserver {
+            DistributedNotificationCenter.default().removeObserver(screenUnlockObserver)
+        }
+        stop()
+        wakeSource.cancel()
+        ringStorage.deinitialize(count: Self.ringSlotCount * Self.ringChunkFrames)
+        ringStorage.deallocate()
+        slotCounts.deinitialize(count: Self.ringSlotCount)
+        slotCounts.deallocate()
+        slotRates.deinitialize(count: Self.ringSlotCount)
+        slotRates.deallocate()
+        atomicArena.deallocate()
+    }
+
+    static func isBundlePrivacyAllowed(_ bundle: String) -> Bool {
+        !AppTarget.blocked(bundle)
+            && !EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+            && !PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+    }
+
+    /// Main-thread privacy resolution for the active surface.
+    /// When AirCue itself is frontmost (e.g., VoiceOrb clicked in `MenuPopoverView`), fails closed on
+    /// focused `NSSecureTextField` inputs and otherwise inspects the topmost visible non-self layer-0 window.
+    private static func resolveFrontmostPrivacy(_ frontApp: NSRunningApplication?) -> (bundle: String, allowed: Bool) {
+        guard let frontApp else { return ("", false) }
+        if frontApp.processIdentifier == getpid() {
+            if let responder = NSApp.keyWindow?.firstResponder {
+                if responder is NSSecureTextField {
+                    return (frontApp.bundleIdentifier ?? "", false)
+                }
+                if let textView = responder as? NSTextView, textView.delegate is NSSecureTextField {
+                    return (frontApp.bundleIdentifier ?? "", false)
+                }
+            }
+            guard let infoList = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements],
+                kCGNullWindowID
+            ) as? [[String: Any]] else {
+                return ("", false)
+            }
+            let ownPID = getpid()
+            for entry in infoList {
+                guard let pidNum = entry[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+                let pid = pid_t(pidNum.int32Value)
+                if pid == ownPID { continue }
+                let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+                guard layer == 0 else { continue }
+                let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0
+                guard alpha > 0 else { continue }
+                if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                   (bounds.width < 40 || bounds.height < 40) {
+                    continue
+                }
+                let underlyingBundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+                return (underlyingBundle, isBundlePrivacyAllowed(underlyingBundle))
+            }
+            return ("", false)
+        }
+        let bundle = frontApp.bundleIdentifier ?? ""
+        return (bundle, isBundlePrivacyAllowed(bundle))
+    }
+
+    static func resolveCloudASRConfig(prefs: Preferences?) -> CloudASRConfig? {
+        guard let prefs else { return nil }
+        let allowShared = prefs.allowsSharedSpeechKeyFallback
+
+        // 1. Volcengine Ark Plan `bigmodel` streaming WS
+        let activeIsArk = (try? Endpoint.normalize(prefs.activeEndpoint)) == ArkSpeech.planURL
+        if prefs.recognition == .ark
+            || prefs.usesArkPlanASR
+            || Vault.hasDedicatedSpeechKey(ArkSpeech.planURL)
+            || (allowShared && activeIsArk) {
+            if let key = try? Vault.speechKey(for: ArkSpeech.planURL, allowSharedLLMFallback: allowShared) {
+                let cleanKey = key.trimmed
+                if !cleanKey.isEmpty {
+                    return CloudASRConfig(backend: .ark(key: cleanKey))
+                }
+            }
+        }
+
+        // 2. Bailian DashScope streaming WS (`.qwen` / `.fun`)
+        var bailianCandidates = [String]()
+        if prefs.recognition.isBailian {
+            bailianCandidates.append(prefs.endpoint)
+        }
+        let webRTCEP = prefs.effectiveWebRTCEndpoint.trimmed
+        if !webRTCEP.isEmpty, (try? BailianSpeech.host(from: webRTCEP)) != nil {
+            bailianCandidates.append(webRTCEP)
+        }
+        let explicitBailian = prefs.bailianSpeechEndpoint.trimmed
+        if !explicitBailian.isEmpty {
+            bailianCandidates.append(explicitBailian)
+        }
+        let fallbackBailian = prefs.endpoint.trimmed
+        if !fallbackBailian.isEmpty, Vault.hasDedicatedSpeechKey(fallbackBailian) {
+            bailianCandidates.append(fallbackBailian)
+        }
+        var seenBailian = Set<String>()
+        for raw in bailianCandidates {
+            let ep = raw.trimmed
+            guard !ep.isEmpty, seenBailian.insert(ep).inserted,
+                  (try? BailianSpeech.host(from: ep)) != nil,
+                  Vault.speechConfigured(ep, allowSharedLLMFallback: allowShared),
+                  let key = try? Vault.speechKey(for: ep, allowSharedLLMFallback: allowShared) else { continue }
+            let cleanKey = key.trimmed
+            guard !cleanKey.isEmpty else { continue }
+            let model: SpeechSource = prefs.recognition.isBailian ? prefs.recognition : .fun
+            return CloudASRConfig(backend: .bailian(endpoint: ep, key: cleanKey, model: model))
+        }
+
+        // 3. Custom streaming WS (strictly skip non-streaming HTTP `.openaiAudio` and `.webrtcRealtime`)
+        if prefs.customSpeechProtocol == .realtimeWS {
+            let rawAccount = prefs.effectiveCustomSpeechEndpoint.trimmed
+            let customModel = prefs.effectiveCustomSpeechModel.trimmed
+            let overrideRaw = prefs.customSpeechRealtimeURL.trimmed
+            if !rawAccount.isEmpty, !customModel.isEmpty,
+               let normalized = try? Endpoint.normalize(rawAccount) {
+                let isLocal = Endpoint.isLocal(normalized)
+                if isLocal || Vault.speechConfigured(normalized, allowSharedLLMFallback: allowShared) {
+                    let key = ((try? Vault.speechKey(for: normalized, allowSharedLLMFallback: allowShared)) ?? "").trimmed
+                    if isLocal || !key.isEmpty {
+                        let automatic = overrideRaw.isEmpty && prefs.customTranscriptionModel.trimmed.isEmpty
+                        let lowerModel = customModel.lowercased()
+                        if prefs.usesArkPlanASR, !key.isEmpty {
+                            return CloudASRConfig(backend: .ark(key: key))
+                        } else if automatic,
+                                  (try? BailianSpeech.host(from: normalized)) != nil,
+                                  lowerModel == SpeechSource.qwen.rawValue,
+                                  !key.isEmpty {
+                            return CloudASRConfig(backend: .bailian(endpoint: normalized, key: key, model: .qwen))
+                        } else if automatic,
+                                  (try? BailianSpeech.host(from: normalized)) != nil,
+                                  lowerModel == SpeechSource.fun.rawValue,
+                                  !key.isEmpty {
+                            return CloudASRConfig(backend: .bailian(endpoint: normalized, key: key, model: .fun))
+                        } else {
+                            let override = overrideRaw.isEmpty ? nil : overrideRaw
+                            if (try? Endpoint.realtimeURL(baseURL: normalized, model: customModel, override: override)) != nil {
+                                return CloudASRConfig(backend: .customWS(
+                                    endpoint: normalized,
+                                    key: key,
+                                    model: customModel,
+                                    overrideURL: override,
+                                    transcriptionModel: prefs.customTranscriptionModel.trimmed
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func makeCloudTransport(config: CloudASRConfig) throws -> any SpeechTransport {
+        switch config.backend {
+        case .ark(let key):
+            return try ArkSpeech(key: key, hotwords: [])
+        case .bailian(let endpoint, let key, let model):
+            return try BailianSpeech(endpoint: endpoint, key: key, model: model, hotwords: [])
+        case .customWS(let endpoint, let key, let model, let overrideURL, let transcriptionModel):
+            return try CustomRealtimeWSSpeech(
+                baseURL: endpoint,
+                key: key,
+                model: model,
+                overrideURL: overrideURL,
+                transcriptionModel: transcriptionModel
+            )
+        }
+    }
+
+    @discardableResult
+    func attach(
+        prefs: Preferences?,
+        isPausedOrMuted: Bool,
+        onPartial: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard SpeedProfile.current == .ultraFast else {
+            stop()
+            return false
+        }
+
+        // Mode 1 (preferred, 0ms offline free): strictly on-device Apple Speech.
+        let resolvedMode: CompanionMode
+        var probedRecognizer: SFSpeechRecognizer?
+        if SFSpeechRecognizer.authorizationStatus() == .authorized,
+           let rec = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN")),
+           rec.supportsOnDeviceRecognition {
+            resolvedMode = .appleOnDevice
+            probedRecognizer = rec
+        } else if let cloudConfig = Self.resolveCloudASRConfig(prefs: prefs) {
+            // Mode 2 (automatic cloud streaming WS ASR companion fallback).
+            resolvedMode = .cloudStreaming(cloudConfig)
+        } else {
+            stop()
+            return false
+        }
+
+        AudioInputGuard.shared.startMonitoring()
+        atomicStore64(AudioInputGuard.shared.isScreenLocked ? 1 : 0, into: screenLockedFlagPtr)
+
+        let (initialFrontmost, bundleAllowed): (String, Bool)
+        if Thread.isMainThread {
+            let resolved = Self.resolveFrontmostPrivacy(NSWorkspace.shared.frontmostApplication)
+            initialFrontmost = resolved.bundle
+            bundleAllowed = resolved.allowed
+        } else {
+            initialFrontmost = lock.withLock { frontmostBundle }
+            bundleAllowed = speechTapAtomicAdd64Barrier(0, frontmostAllowedFlagPtr) != 0
+        }
+
+        let (oldReq, oldTask, oldCloud, gen) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?, UInt64) in
             self.active = true
+            self.mode = resolvedMode
             self.generation &+= 1
+            self.streamGeneration &+= 1
             self.onPartial = onPartial
             self.lastAttemptAt = 0
+            self.cloudBackoffUntil = 0
+            self.cloudFailureCount = 0
+            self.cloudDisabledForSession = false
+            self.pausedOrMuted = isPausedOrMuted
+            self.frontmostBundle = initialFrontmost
+            if resolvedMode == .appleOnDevice, let probedRecognizer {
+                self.recognizer = probedRecognizer
+            } else {
+                self.recognizer = nil
+            }
             let r = self.request
             let t = self.task
+            let c = self.cloudStream
             self.request = nil
             self.task = nil
-            return (r, t, self.generation)
+            self.cloudStream = nil
+            return (r, t, c, self.generation)
         }
+
         oldReq?.endAudio()
         oldTask?.cancel()
-        queue.async { [weak self] in
-            self?.ensureTaskOrStart(expectedGeneration: gen)
+        Self.closeCloudStreamObject(oldCloud, sendLast: false)
+
+        atomicStore64(isPausedOrMuted ? 1 : 0, into: pausedOrMutedFlagPtr)
+        atomicStore64(bundleAllowed ? 1 : 0, into: frontmostAllowedFlagPtr)
+        atomicStore64(1, into: tapEnabledFlagPtr)
+        _ = speechTapAtomicAdd64Barrier(1, dropEpochPtr)
+
+        let safeNow = isCompanionTapPrivacySafe()
+        atomicStore64(safeNow ? 1 : 0, into: privacySafeFlagPtr)
+        wakeSource.add(data: 1)
+
+        if safeNow && resolvedMode == .appleOnDevice {
+            queue.async { [weak self] in
+                self?.ensureAppleTaskOrStart(expectedGeneration: gen)
+            }
+        }
+        return true
+    }
+
+    func setPausedOrMuted(_ paused: Bool) {
+        let shouldHardStop = lock.withLock { () -> Bool in
+            guard pausedOrMuted != paused else { return false }
+            pausedOrMuted = paused
+            return paused
+        }
+        atomicStore64(paused ? 1 : 0, into: pausedOrMutedFlagPtr)
+        if paused || shouldHardStop {
+            enforcePrivacyHardStopSynchronously()
+        } else {
+            let safeNow = isCompanionTapPrivacySafe()
+            atomicStore64(safeNow ? 1 : 0, into: privacySafeFlagPtr)
         }
     }
 
-    func resetUtterance() {
-        let (oldReq, oldTask, gen) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, UInt64?) in
-            guard active else { return (nil, nil, nil) }
-            generation &+= 1
-            let r = request
-            let t = task
-            request = nil
-            task = nil
-            lastAttemptAt = 0
-            return (r, t, generation)
+    func resetUtterance(speechBegan: Bool = false) {
+        if Thread.isMainThread {
+            let resolved = Self.resolveFrontmostPrivacy(NSWorkspace.shared.frontmostApplication)
+            lock.withLock { frontmostBundle = resolved.bundle }
+            atomicStore64(resolved.allowed ? 1 : 0, into: frontmostAllowedFlagPtr)
         }
-        oldReq?.endAudio()
-        oldTask?.cancel()
-        if let gen {
+        guard isCompanionTapPrivacySafe() else {
+            enforcePrivacyHardStopSynchronously()
+            return
+        }
+        let snapshot = lock.withLock { () -> (mode: CompanionMode, gen: UInt64, oldReq: SFSpeechAudioBufferRecognitionRequest?, oldTask: SFSpeechRecognitionTask?)? in
+            guard active else { return nil }
+            if mode == .appleOnDevice {
+                generation &+= 1
+                streamGeneration &+= 1
+                lastAttemptAt = 0
+                let r = request
+                let t = task
+                request = nil
+                task = nil
+                return (mode, generation, r, t)
+            }
+            return (mode, generation, nil, nil)
+        }
+        guard let snapshot else { return }
+
+        if snapshot.mode == .appleOnDevice {
+            snapshot.oldReq?.endAudio()
+            snapshot.oldTask?.cancel()
             queue.async { [weak self] in
-                self?.ensureTaskOrStart(expectedGeneration: gen)
+                self?.ensureAppleTaskOrStart(expectedGeneration: snapshot.gen)
+            }
+            return
+        }
+
+        if case .cloudStreaming = snapshot.mode {
+            queue.async { [weak self] in
+                guard let self,
+                      self.lock.withLock({ self.active && self.generation == snapshot.gen }) else { return }
+                guard self.isCompanionTapPrivacySafe() else {
+                    self.zeroConsumerBuffersAndResetState(keepPreRoll: false)
+                    self.enforcePrivacyHardStopSynchronously()
+                    return
+                }
+                if self.cloudStreamingActive && self.lock.withLock({ self.cloudStream == nil }) {
+                    self.cloudStreamingActive = false
+                }
+                if speechBegan {
+                    // Preserve an open cloud stream when WebRTC `speech_started` arrives shortly after local
+                    // RMS onset for the SAME continuous utterance; rotate cleanly if there was a pause.
+                    if self.cloudStreamingActive {
+                        if self.sawSilenceGapSinceStreamStart {
+                            self.finishActiveCloudStream(sendLast: true)
+                            self.cloudStreamingActive = false
+                            self.externalSpeechPending = true
+                            self.openCloudStreamIfReady(expectedGeneration: snapshot.gen, nowNs: DispatchTime.now().uptimeNanoseconds, flushEmptyPreRoll: false)
+                        }
+                    } else {
+                        self.externalSpeechPending = true
+                        self.openCloudStreamIfReady(expectedGeneration: snapshot.gen, nowNs: DispatchTime.now().uptimeNanoseconds, flushEmptyPreRoll: false)
+                    }
+                } else {
+                    self.finishActiveCloudStream(sendLast: true)
+                    self.cloudStreamingActive = false
+                    self.pendingOnsetFlush = false
+                    self.externalSpeechPending = false
+                    self.onsetTracker.reset(clearLastOnset: true)
+                    self.zeroConsumerBuffersAndResetState(keepPreRoll: false)
+                }
             }
         }
     }
 
     func stop() {
-        let (oldReq, oldTask) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
+        atomicStore64(0, into: tapEnabledFlagPtr)
+        atomicStore64(0, into: privacySafeFlagPtr)
+        _ = speechTapAtomicAdd64Barrier(1, dropEpochPtr)
+
+        let (oldReq, oldTask, oldCloud) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?) in
             active = false
+            mode = .none
             generation &+= 1
+            streamGeneration &+= 1
             onPartial = nil
+            lastAttemptAt = 0
+            cloudBackoffUntil = 0
+            cloudFailureCount = 0
+            cloudDisabledForSession = false
             let r = request
             let t = task
+            let c = cloudStream
             request = nil
             task = nil
+            cloudStream = nil
             recognizer = nil
             cachedFormat = nil
-            return (r, t)
+            return (r, t, c)
         }
         oldReq?.endAudio()
         oldTask?.cancel()
+        Self.closeCloudStreamObject(oldCloud, sendLast: false)
+        wakeSource.add(data: 1)
     }
 
+    /// Wait-free, lock-free, allocation-free post-AEC sample ingestion (safe on real-time / `.userInteractive` drain threads).
+    /// Checks only 64-bit atomics here; full `IsSecureEventInputEnabled()` verification runs on the `.utility` consumer queue.
     func feed(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double) {
-        guard let base = samples.baseAddress, samples.count > 0,
+        guard speechTapAtomicAdd64Barrier(0, tapEnabledFlagPtr) != 0,
+              let base = samples.baseAddress, samples.count > 0,
               sampleRate.isFinite, sampleRate > 0 else { return }
-        let snapshot: (gen: UInt64, cachedFormat: AVAudioFormat?, needsStart: Bool)? = lock.withLock {
-            guard active, SpeedProfile.current == .ultraFast else { return nil }
-            return (generation, cachedFormat, request == nil || task == nil)
-        }
-        guard let snapshot, !AudioInputGuard.shared.isScreenLocked else { return }
 
+        let waitFreeSafe = speechTapAtomicAdd64Barrier(0, screenLockedFlagPtr) == 0
+            && speechTapAtomicAdd64Barrier(0, pausedOrMutedFlagPtr) == 0
+            && speechTapAtomicAdd64Barrier(0, frontmostAllowedFlagPtr) != 0
+        guard waitFreeSafe else {
+            let wasSafe = exchangeAtomic64(0, into: privacySafeFlagPtr)
+            if wasSafe != 0 {
+                _ = speechTapAtomicAdd64Barrier(1, dropEpochPtr)
+                wakeSource.add(data: 1)
+            }
+            return
+        }
+
+        var enqueued: UInt = 0
+        var offset = 0
+        let total = samples.count
+        while offset < total {
+            let remaining = total - offset
+            let chunkLen = remaining < Self.ringChunkFrames ? remaining : Self.ringChunkFrames
+            let w = speechTapAtomicAdd64Barrier(0, writeSeqPtr)
+            let r = speechTapAtomicAdd64Barrier(0, readSeqPtr)
+            guard (w - r) < Int64(Self.ringSlotCount) else { break }
+
+            let slot = Int(w & Int64(Self.ringSlotMask))
+            slotCounts[slot] = chunkLen
+            slotRates[slot] = sampleRate
+            memcpy(
+                ringStorage.advanced(by: slot * Self.ringChunkFrames),
+                base.advanced(by: offset),
+                chunkLen * MemoryLayout<Float>.stride
+            )
+            _ = speechTapAtomicAdd64Barrier(1, writeSeqPtr)
+            enqueued &+= 1
+            offset += chunkLen
+        }
+        if enqueued > 0 {
+            wakeSource.add(data: enqueued)
+        }
+    }
+
+    /// Strict fail-closed privacy check applied to BOTH Mode 1 (on-device Apple Speech) and Mode 2 (cloud WS ASR).
+    func isCompanionTapPrivacySafe() -> Bool {
+        if Thread.isMainThread {
+            let resolved = Self.resolveFrontmostPrivacy(NSWorkspace.shared.frontmostApplication)
+            lock.withLock { frontmostBundle = resolved.bundle }
+            atomicStore64(resolved.allowed ? 1 : 0, into: frontmostAllowedFlagPtr)
+        }
+        return checkPrivacySafeNoAppKitCall()
+    }
+
+    @inline(__always)
+    private func checkPrivacySafeNoAppKitCall() -> Bool {
+        guard speechTapAtomicAdd64Barrier(0, screenLockedFlagPtr) == 0 else { return false }
+        guard !AudioInputGuard.shared.isScreenLocked else { return false }
+        guard !IsSecureEventInputEnabled() else { return false }
+        guard speechTapAtomicAdd64Barrier(0, pausedOrMutedFlagPtr) == 0 else { return false }
+        guard speechTapAtomicAdd64Barrier(0, frontmostAllowedFlagPtr) != 0 else { return false }
+        return true
+    }
+
+    private func updateFrontmostApp(_ app: NSRunningApplication?) {
+        let resolved = Self.resolveFrontmostPrivacy(app)
+        lock.withLock { frontmostBundle = resolved.bundle }
+        atomicStore64(resolved.allowed ? 1 : 0, into: frontmostAllowedFlagPtr)
+        if !resolved.allowed {
+            enforcePrivacyHardStopSynchronously()
+        } else if isCompanionTapPrivacySafe() {
+            atomicStore64(1, into: privacySafeFlagPtr)
+        }
+    }
+
+    /// Immediately drops pending PCM and closes any active Mode 1 or Mode 2 companion ASR stream.
+    private func enforcePrivacyHardStopSynchronously() {
+        atomicStore64(0, into: privacySafeFlagPtr)
+        _ = speechTapAtomicAdd64Barrier(1, dropEpochPtr)
+
+        let (oldReq, oldTask, oldCloud) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?) in
+            streamGeneration &+= 1
+            let r = request
+            let t = task
+            let c = cloudStream
+            request = nil
+            task = nil
+            cloudStream = nil
+            return (r, t, c)
+        }
+        oldReq?.endAudio()
+        oldTask?.cancel()
+        Self.closeCloudStreamObject(oldCloud, sendLast: false)
+        wakeSource.add(data: 1)
+    }
+
+    private func drainRingOnUtilityQueue() {
+        let currentDropEpoch = speechTapAtomicAdd64Barrier(0, dropEpochPtr)
+        let privacySafe = checkPrivacySafeNoAppKitCall()
+        let control = lock.withLock { () -> (active: Bool, mode: CompanionMode, gen: UInt64) in
+            (active, mode, generation)
+        }
+
+        if currentDropEpoch != lastSeenDropEpoch || !privacySafe || !control.active || SpeedProfile.current != .ultraFast {
+            lastSeenDropEpoch = currentDropEpoch
+            drainAndZeroUnreadRingSlots()
+            zeroConsumerBuffersAndResetState(keepPreRoll: false)
+            if !privacySafe {
+                enforcePrivacyHardStopSynchronously()
+            }
+            if !control.active || !privacySafe || SpeedProfile.current != .ultraFast {
+                return
+            }
+        }
+
+        while true {
+            let latestDrop = speechTapAtomicAdd64Barrier(0, dropEpochPtr)
+            if latestDrop != lastSeenDropEpoch || !checkPrivacySafeNoAppKitCall() {
+                lastSeenDropEpoch = latestDrop
+                drainAndZeroUnreadRingSlots()
+                zeroConsumerBuffersAndResetState(keepPreRoll: false)
+                if !checkPrivacySafeNoAppKitCall() {
+                    enforcePrivacyHardStopSynchronously()
+                }
+                return
+            }
+
+            let r = speechTapAtomicAdd64Barrier(0, readSeqPtr)
+            let w = speechTapAtomicAdd64Barrier(0, writeSeqPtr)
+            guard r < w else { break }
+
+            let slot = Int(r & Int64(Self.ringSlotMask))
+            let frameCount = max(0, min(Self.ringChunkFrames, slotCounts[slot]))
+            let sampleRate = slotRates[slot]
+            if frameCount > 0 {
+                drainFloatScratch.withUnsafeMutableBufferPointer { dst in
+                    if let base = dst.baseAddress {
+                        memcpy(base, ringStorage.advanced(by: slot * Self.ringChunkFrames), frameCount * MemoryLayout<Float>.stride)
+                    }
+                }
+                memset(ringStorage.advanced(by: slot * Self.ringChunkFrames), 0, frameCount * MemoryLayout<Float>.stride)
+            }
+            slotCounts[slot] = 0
+            _ = speechTapAtomicAdd64Barrier(1, readSeqPtr)
+
+            guard frameCount > 0, sampleRate.isFinite, sampleRate > 0 else { continue }
+            guard checkPrivacySafeNoAppKitCall() else {
+                drainAndZeroUnreadRingSlots()
+                zeroConsumerBuffersAndResetState(keepPreRoll: false)
+                enforcePrivacyHardStopSynchronously()
+                return
+            }
+
+            switch control.mode {
+            case .none:
+                break
+            case .appleOnDevice:
+                processAppleOnDeviceChunk(frameCount: frameCount, sampleRate: sampleRate, expectedGeneration: control.gen)
+            case .cloudStreaming:
+                processCloudChunk(frameCount: frameCount, sampleRate: sampleRate, expectedGeneration: control.gen)
+            }
+        }
+    }
+
+    private func drainAndZeroUnreadRingSlots() {
+        let r = speechTapAtomicAdd64Barrier(0, readSeqPtr)
+        let w = speechTapAtomicAdd64Barrier(0, writeSeqPtr)
+        guard r < w else { return }
+        var idx = r
+        while idx < w {
+            let slot = Int(idx & Int64(Self.ringSlotMask))
+            memset(ringStorage.advanced(by: slot * Self.ringChunkFrames), 0, Self.ringChunkFrames * MemoryLayout<Float>.stride)
+            slotCounts[slot] = 0
+            idx += 1
+        }
+        atomicStore64(w, into: readSeqPtr)
+    }
+
+    private func zeroConsumerBuffersAndResetState(keepPreRoll: Bool) {
+        drainFloatScratch.withUnsafeMutableBufferPointer { buf in
+            if let base = buf.baseAddress { memset(base, 0, buf.count * MemoryLayout<Float>.stride) }
+        }
+        pcm16Scratch.withUnsafeMutableBufferPointer { buf in
+            if let base = buf.baseAddress { memset(base, 0, buf.count * MemoryLayout<Int16>.stride) }
+        }
+        pcm16ScratchCount = 0
+        packetBytesScratch.withUnsafeMutableBufferPointer { buf in
+            if let base = buf.baseAddress { memset(base, 0, buf.count) }
+        }
+        if !keepPreRoll {
+            preRollStorage.withUnsafeMutableBufferPointer { buf in
+                if let base = buf.baseAddress { memset(base, 0, buf.count) }
+            }
+            preRollWriteSlot = 0
+            preRollCount = 0
+        }
+        boxcarCarry0 = 0
+        boxcarCarry1 = 0
+        boxcarCarryCount = 0
+        resamplePhase = 0
+        resamplePrev = 0
+        hasResamplePrev = false
+        lastResampleRate = 0
+        pendingOnsetFlush = false
+        externalSpeechPending = false
+        cloudStreamingActive = false
+        cloudStreamStartedNs = 0
+        lastVoicedNs = 0
+        lastChunkNs = 0
+        consecutiveSilenceNs = 0
+        sawSilenceGapSinceStreamStart = false
+        onsetTracker.reset(clearLastOnset: true)
+    }
+
+    // MARK: - Mode 1: On-Device Apple Speech
+
+    private func processAppleOnDeviceChunk(frameCount: Int, sampleRate: Double, expectedGeneration: UInt64) {
+        guard checkPrivacySafeNoAppKitCall() else { return }
+        let existingFormat = lock.withLock { () -> AVAudioFormat? in
+            guard active, generation == expectedGeneration else { return nil }
+            return cachedFormat
+        }
         let format: AVAudioFormat
-        if let existing = snapshot.cachedFormat, existing.sampleRate == sampleRate {
+        if let existing = existingFormat, existing.sampleRate == sampleRate {
             format = existing
         } else if let created = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false) {
             format = created
             lock.withLock {
-                if self.active && self.generation == snapshot.gen {
+                if self.active && self.generation == expectedGeneration {
                     self.cachedFormat = created
                 }
             }
         } else {
             return
         }
-        let frameCount = AVAudioFrameCount(samples.count)
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+        let avCount = AVAudioFrameCount(frameCount)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: avCount),
               let dst = pcm.floatChannelData?[0] else { return }
-        pcm.frameLength = frameCount
-        memcpy(dst, base, samples.count * MemoryLayout<Float>.stride)
-
-        queue.async { [weak self] in
-            guard let self else { return }
-            if snapshot.needsStart {
-                self.ensureTaskOrStart(expectedGeneration: snapshot.gen)
+        pcm.frameLength = avCount
+        drainFloatScratch.withUnsafeBufferPointer { src in
+            if let base = src.baseAddress {
+                memcpy(dst, base, frameCount * MemoryLayout<Float>.stride)
             }
-            let req = self.lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
-                guard self.active, self.generation == snapshot.gen else { return nil }
-                return self.request
-            }
-            req?.append(pcm)
         }
+        ensureAppleTaskOrStart(expectedGeneration: expectedGeneration)
+        guard checkPrivacySafeNoAppKitCall() else {
+            enforcePrivacyHardStopSynchronously()
+            return
+        }
+        let req = lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
+            guard active, generation == expectedGeneration else { return nil }
+            return request
+        }
+        req?.append(pcm)
     }
 
-    private func ensureTaskOrStart(expectedGeneration: UInt64) {
+    private func ensureAppleTaskOrStart(expectedGeneration: UInt64) {
         let now = CFAbsoluteTimeGetCurrent()
         let (shouldProceed, existingRec) = lock.withLock { () -> (Bool, SFSpeechRecognizer?) in
-            guard active, generation == expectedGeneration else { return (false, nil) }
+            guard active, mode == .appleOnDevice, generation == expectedGeneration else { return (false, nil) }
             if request != nil && task != nil { return (false, nil) }
             if lastAttemptAt > 0, (now - lastAttemptAt) < 2.0 { return (false, nil) }
             lastAttemptAt = now
@@ -477,7 +1196,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         guard shouldProceed,
               SpeedProfile.current == .ultraFast,
               SFSpeechRecognizer.authorizationStatus() == .authorized,
-              !AudioInputGuard.shared.isScreenLocked else { return }
+              isCompanionTapPrivacySafe() else { return }
 
         let rec = existingRec ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
         guard let rec, rec.isAvailable, rec.supportsOnDeviceRecognition else { return }
@@ -486,11 +1205,12 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         req.shouldReportPartialResults = true
         req.requiresOnDeviceRecognition = true
 
-        let installed = lock.withLock { () -> Bool in
-            guard active, generation == expectedGeneration else { return false }
+        let (installed, activeStreamGen) = lock.withLock { () -> (Bool, UInt64) in
+            guard active, mode == .appleOnDevice, generation == expectedGeneration else { return (false, 0) }
             self.recognizer = rec
             self.request = req
-            return true
+            self.streamGeneration &+= 1
+            return (true, self.streamGeneration)
         }
         guard installed else { return }
 
@@ -499,19 +1219,11 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             if let result {
                 let text = result.bestTranscription.formattedString.trimmed
                 if !text.isEmpty {
-                    let callback = self.lock.withLock { () -> (@MainActor (String) -> Void)? in
-                        guard self.active, self.generation == expectedGeneration else { return nil }
-                        return self.onPartial
-                    }
-                    if let callback {
-                        Task { @MainActor in
-                            callback(text)
-                        }
-                    }
+                    self.emitPartial(text, expectedGeneration: expectedGeneration, expectedStreamGeneration: activeStreamGen)
                 }
                 if result.isFinal {
                     self.lock.withLock {
-                        if self.generation == expectedGeneration {
+                        if self.generation == expectedGeneration && self.streamGeneration == activeStreamGen {
                             self.request = nil
                             self.task = nil
                         }
@@ -520,7 +1232,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             }
             if error != nil {
                 self.lock.withLock {
-                    if self.generation == expectedGeneration {
+                    if self.generation == expectedGeneration && self.streamGeneration == activeStreamGen {
                         self.request = nil
                         self.task = nil
                     }
@@ -529,13 +1241,471 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         }
 
         let kept = lock.withLock { () -> Bool in
-            guard active, generation == expectedGeneration, self.request === req else { return false }
+            guard active, generation == expectedGeneration, streamGeneration == activeStreamGen, self.request === req else { return false }
             self.task = recognitionTask
             return true
         }
         if !kept {
             req.endAudio()
             recognitionTask.cancel()
+        }
+    }
+
+    // MARK: - Mode 2: Cloud Streaming WS ASR Companion Fallback
+
+    private func processCloudChunk(frameCount: Int, sampleRate: Double, expectedGeneration: UInt64) {
+        if cloudStreamingActive && lock.withLock({ cloudStream == nil }) {
+            cloudStreamingActive = false
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let chunkDeltaNs: UInt64
+        if lastChunkNs > 0 && nowNs >= lastChunkNs {
+            chunkDeltaNs = min(nowNs - lastChunkNs, 250_000_000)
+        } else {
+            chunkDeltaNs = UInt64((Double(frameCount) / sampleRate) * 1_000_000_000.0)
+        }
+        lastChunkNs = nowNs
+
+        let rms = drainFloatScratch.withUnsafeBufferPointer { buf -> Double in
+            guard let base = buf.baseAddress else { return 0 }
+            return LocalPCMOnsetTracker.computeRMS(samples: base, count: frameCount, stride: 4)
+        }
+        if onsetTracker.process(rms: rms, uptimeNs: nowNs) != nil {
+            pendingOnsetFlush = true
+        }
+        if rms >= LocalPCMOnsetTracker.defaultSilenceRMSThreshold {
+            lastVoicedNs = nowNs
+            consecutiveSilenceNs = 0
+        } else {
+            consecutiveSilenceNs &+= chunkDeltaNs
+            if cloudStreamingActive && consecutiveSilenceNs >= Self.turnBoundarySilenceNs {
+                sawSilenceGapSinceStreamStart = true
+            }
+        }
+
+        if abs(sampleRate - lastResampleRate) >= 1.0 {
+            boxcarCarry0 = 0
+            boxcarCarry1 = 0
+            boxcarCarryCount = 0
+            resamplePhase = 0
+            resamplePrev = 0
+            hasResamplePrev = false
+            lastResampleRate = sampleRate
+        }
+
+        downsampleChunkTo16k(frameCount: frameCount, sampleRate: sampleRate, expectedGeneration: expectedGeneration, nowNs: nowNs)
+
+        if cloudStreamingActive && lastVoicedNs > 0 && nowNs >= lastVoicedNs && (nowNs - lastVoicedNs) >= Self.postSpeechSilenceNs {
+            finishActiveCloudStream(sendLast: true)
+            cloudStreamingActive = false
+            pendingOnsetFlush = false
+            externalSpeechPending = false
+            sawSilenceGapSinceStreamStart = false
+            consecutiveSilenceNs = 0
+            onsetTracker.reset(clearLastOnset: false)
+        } else if !cloudStreamingActive
+                    && (pendingOnsetFlush || externalSpeechPending)
+                    && !onsetTracker.isSpeaking
+                    && consecutiveSilenceNs >= Self.turnBoundarySilenceNs {
+            pendingOnsetFlush = false
+            externalSpeechPending = false
+        }
+    }
+
+    private func downsampleChunkTo16k(frameCount: Int, sampleRate: Double, expectedGeneration: UInt64, nowNs: UInt64) {
+        if abs(sampleRate - 48_000.0) < 1.0 {
+            // Fast 3:1 boxcar downsample (48kHz -> 16kHz).
+            var i = 0
+            if boxcarCarryCount == 1 && frameCount >= 2 {
+                let avg = (boxcarCarry0 + drainFloatScratch[0] + drainFloatScratch[1]) * (1.0 / 3.0)
+                appendPCM16Sample(Self.floatToPCM16(avg), expectedGeneration: expectedGeneration, nowNs: nowNs)
+                boxcarCarryCount = 0
+                i = 2
+            } else if boxcarCarryCount == 2 && frameCount >= 1 {
+                let avg = (boxcarCarry0 + boxcarCarry1 + drainFloatScratch[0]) * (1.0 / 3.0)
+                appendPCM16Sample(Self.floatToPCM16(avg), expectedGeneration: expectedGeneration, nowNs: nowNs)
+                boxcarCarryCount = 0
+                i = 1
+            }
+            while i + 2 < frameCount {
+                let avg = (drainFloatScratch[i] + drainFloatScratch[i + 1] + drainFloatScratch[i + 2]) * (1.0 / 3.0)
+                appendPCM16Sample(Self.floatToPCM16(avg), expectedGeneration: expectedGeneration, nowNs: nowNs)
+                i += 3
+            }
+            while i < frameCount {
+                if boxcarCarryCount == 0 { boxcarCarry0 = drainFloatScratch[i] }
+                else if boxcarCarryCount == 1 { boxcarCarry1 = drainFloatScratch[i] }
+                boxcarCarryCount += 1
+                i += 1
+            }
+            return
+        }
+
+        if abs(sampleRate - Self.targetSampleRate) < 1.0 {
+            var i = 0
+            while i < frameCount {
+                appendPCM16Sample(Self.floatToPCM16(drainFloatScratch[i]), expectedGeneration: expectedGeneration, nowNs: nowNs)
+                i += 1
+            }
+            return
+        }
+
+        // General linear resampler (`sampleRate -> 16kHz`) preserving fractional phase across chunks.
+        let step = sampleRate / Self.targetSampleRate
+        var pos = resamplePhase
+        let maxPos = Double(frameCount)
+        while pos < maxPos {
+            let idx = Int(pos)
+            let frac = Float(pos - Double(idx))
+            let cur = drainFloatScratch[min(idx, frameCount - 1)]
+            let prev = idx > 0 ? drainFloatScratch[idx - 1] : (hasResamplePrev ? resamplePrev : cur)
+            let sample = prev + (cur - prev) * frac
+            appendPCM16Sample(Self.floatToPCM16(sample), expectedGeneration: expectedGeneration, nowNs: nowNs)
+            pos += step
+        }
+        resamplePhase = pos - maxPos
+        resamplePrev = drainFloatScratch[frameCount - 1]
+        hasResamplePrev = true
+    }
+
+    @inline(__always)
+    private static func floatToPCM16(_ sample: Float) -> Int16 {
+        guard sample.isFinite else { return 0 }
+        let clamped = max(-1.0, min(1.0, sample))
+        return Int16((clamped * 32767.0).rounded())
+    }
+
+    @inline(__always)
+    private func appendPCM16Sample(_ sample: Int16, expectedGeneration: UInt64, nowNs: UInt64) {
+        pcm16Scratch[pcm16ScratchCount] = sample
+        pcm16ScratchCount += 1
+        if pcm16ScratchCount >= Self.packetSamples {
+            flushCompleted60msPacket(expectedGeneration: expectedGeneration, nowNs: nowNs)
+        }
+    }
+
+    private func flushCompleted60msPacket(expectedGeneration: UInt64, nowNs: UInt64) {
+        pcm16ScratchCount = 0
+        guard checkPrivacySafeNoAppKitCall() else {
+            zeroConsumerBuffersAndResetState(keepPreRoll: false)
+            enforcePrivacyHardStopSynchronously()
+            return
+        }
+        pcm16Scratch.withUnsafeBufferPointer { src in
+            packetBytesScratch.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                var byteIdx = 0
+                for i in 0..<Self.packetSamples {
+                    var le = src[i].littleEndian
+                    withUnsafeBytes(of: &le) { raw in
+                        dstBase[byteIdx] = raw[0]
+                        dstBase[byteIdx + 1] = raw[1]
+                    }
+                    byteIdx += 2
+                }
+            }
+        }
+
+        if cloudStreamingActive {
+            let cont = lock.withLock { () -> AsyncStream<(Data, Bool)>.Continuation? in
+                guard active, generation == expectedGeneration else { return nil }
+                return cloudStream?.sendCont
+            }
+            if let cont {
+                let data = packetBytesScratch.withUnsafeBufferPointer { Data(buffer: $0) }
+                cont.yield((data, false))
+            } else {
+                cloudStreamingActive = false
+            }
+            return
+        }
+
+        writePreRollPacketFromScratch()
+        if pendingOnsetFlush || externalSpeechPending {
+            openCloudStreamIfReady(expectedGeneration: expectedGeneration, nowNs: nowNs, flushEmptyPreRoll: false)
+        }
+    }
+
+    private func writePreRollPacketFromScratch() {
+        let slotOffset = preRollWriteSlot * Self.packetBytes
+        packetBytesScratch.withUnsafeBufferPointer { src in
+            preRollStorage.withUnsafeMutableBufferPointer { dst in
+                guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
+                memcpy(dstBase.advanced(by: slotOffset), srcBase, Self.packetBytes)
+            }
+        }
+        preRollWriteSlot = (preRollWriteSlot + 1) % Self.preRollSlotCount
+        preRollCount = min(Self.preRollSlotCount, preRollCount + 1)
+    }
+
+    private func snapshotAndZeroPreRoll() -> [Data] {
+        guard preRollCount > 0 else { return [] }
+        var packets = [Data]()
+        packets.reserveCapacity(preRollCount)
+        let start = (preRollWriteSlot - preRollCount + Self.preRollSlotCount) % Self.preRollSlotCount
+        preRollStorage.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for i in 0..<preRollCount {
+                let slot = (start + i) % Self.preRollSlotCount
+                packets.append(Data(bytes: base.advanced(by: slot * Self.packetBytes), count: Self.packetBytes))
+            }
+            memset(base, 0, buf.count)
+        }
+        preRollWriteSlot = 0
+        preRollCount = 0
+        return packets
+    }
+
+    private func openCloudStreamIfReady(expectedGeneration: UInt64, nowNs: UInt64, flushEmptyPreRoll: Bool) {
+        guard !cloudStreamingActive, isCompanionTapPrivacySafe() else { return }
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        let configOpt = lock.withLock { () -> CloudASRConfig? in
+            guard active, generation == expectedGeneration, !cloudDisabledForSession else { return nil }
+            if cloudBackoffUntil > nowWall { return nil }
+            if case .cloudStreaming(let cfg) = mode { return cfg }
+            return nil
+        }
+        guard let config = configOpt else { return }
+        let preRollPackets = snapshotAndZeroPreRoll()
+        if preRollPackets.isEmpty && !flushEmptyPreRoll && !externalSpeechPending {
+            return
+        }
+
+        let transport: any SpeechTransport
+        do {
+            transport = try Self.makeCloudTransport(config: config)
+        } catch {
+            recordCloudFailure(error: error, status: 0, expectedGeneration: expectedGeneration)
+            return
+        }
+
+        let (stream, cont) = AsyncStream.makeStream(of: (Data, Bool).self, bufferingPolicy: .bufferingOldest(Self.maxCloudPendingPackets))
+        for pkt in preRollPackets {
+            cont.yield((pkt, false))
+        }
+
+        let streamState = lock.withLock { () -> CloudStreamState? in
+            guard active, generation == expectedGeneration, !cloudDisabledForSession else { return nil }
+            streamGeneration &+= 1
+            let s = CloudStreamState(generation: streamGeneration)
+            s.transport = transport
+            s.sendCont = cont
+            cloudStream = s
+            return s
+        }
+        guard let streamState else {
+            cont.finish()
+            transport.close()
+            return
+        }
+
+        cloudStreamingActive = true
+        cloudStreamStartedNs = nowNs
+        lastVoicedNs = nowNs
+        pendingOnsetFlush = false
+        externalSpeechPending = false
+        consecutiveSilenceNs = 0
+        sawSilenceGapSinceStreamStart = false
+
+        let myStreamGen = streamState.generation
+        let sendTask = Task.detached(priority: .utility) { [weak self, weak streamState] in
+            guard let self, let streamState else {
+                transport.close()
+                return
+            }
+            var localRecvTask: Task<Void, Never>?
+            defer {
+                localRecvTask?.cancel()
+                transport.close()
+                self.clearCloudStreamIfMatches(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
+            }
+            do {
+                try await transport.connect()
+                guard !Task.isCancelled,
+                      self.isCloudStreamCurrent(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen),
+                      self.isCompanionTapPrivacySafe() else {
+                    return
+                }
+                let recvTask = Task.detached(priority: .utility) { [weak self] in
+                    guard let self else { return }
+                    do {
+                        while !Task.isCancelled {
+                            let packet = try await transport.receive()
+                            guard self.isCloudStreamCurrent(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen),
+                                  self.isCompanionTapPrivacySafe() else { break }
+                            let text = packet.text.trimmed
+                            if !text.isEmpty {
+                                self.emitPartial(text, expectedGeneration: expectedGeneration, expectedStreamGeneration: myStreamGen)
+                            }
+                            if packet.last { break }
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        self.recordCloudFailure(error: error, status: transport.status, expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
+                    }
+                    self.clearCloudStreamIfMatches(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
+                }
+                localRecvTask = recvTask
+                let keptRecv = self.lock.withLock { () -> Bool in
+                    guard self.active, self.generation == expectedGeneration, self.streamGeneration == myStreamGen, self.cloudStream === streamState else {
+                        return false
+                    }
+                    streamState.recvTask = recvTask
+                    return true
+                }
+                if !keptRecv {
+                    return
+                }
+                self.lock.withLock {
+                    if self.generation == expectedGeneration && self.streamGeneration == myStreamGen {
+                        self.cloudFailureCount = 0
+                        self.cloudBackoffUntil = 0
+                    }
+                }
+                for await (bytes, isLast) in stream {
+                    guard !Task.isCancelled,
+                          self.isCloudStreamCurrent(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen),
+                          self.isCompanionTapPrivacySafe() else { break }
+                    try await transport.push(bytes, last: isLast)
+                    if isLast { break }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                self.recordCloudFailure(error: error, status: transport.status, expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
+            }
+        }
+
+        let keptSend = lock.withLock { () -> Bool in
+            guard active, generation == expectedGeneration, streamGeneration == myStreamGen, cloudStream === streamState else {
+                return false
+            }
+            streamState.sendTask = sendTask
+            return true
+        }
+        if !keptSend {
+            cont.finish()
+            sendTask.cancel()
+            transport.close()
+        }
+    }
+
+    private func finishActiveCloudStream(sendLast: Bool) {
+        let old = lock.withLock { () -> CloudStreamState? in
+            streamGeneration &+= 1
+            let s = cloudStream
+            cloudStream = nil
+            return s
+        }
+        Self.closeCloudStreamObject(old, sendLast: sendLast)
+    }
+
+    private static func closeCloudStreamObject(_ streamState: CloudStreamState?, sendLast: Bool) {
+        guard let streamState else { return }
+        let cont = streamState.sendCont
+        let sendTask = streamState.sendTask
+        let recvTask = streamState.recvTask
+        let transport = streamState.transport
+        streamState.sendCont = nil
+        streamState.sendTask = nil
+        streamState.recvTask = nil
+        streamState.transport = nil
+        if sendLast {
+            cont?.yield((Data(), true))
+        }
+        cont?.finish()
+        recvTask?.cancel()
+        sendTask?.cancel()
+        transport?.close()
+    }
+
+    private func isCloudStreamCurrent(expectedGeneration: UInt64, streamGeneration: UInt64) -> Bool {
+        lock.withLock {
+            active && generation == expectedGeneration && self.streamGeneration == streamGeneration
+        }
+    }
+
+    private func clearCloudStreamIfMatches(expectedGeneration: UInt64, streamGeneration: UInt64) {
+        let toClose = lock.withLock { () -> CloudStreamState? in
+            guard generation == expectedGeneration && self.streamGeneration == streamGeneration else { return nil }
+            let s = cloudStream
+            cloudStream = nil
+            return s
+        }
+        Self.closeCloudStreamObject(toClose, sendLast: false)
+    }
+
+    private func recordCloudFailure(error: Error, status: Int, expectedGeneration: UInt64, streamGeneration: UInt64? = nil) {
+        let msg = error.localizedDescription.lowercased()
+        let isAuthOrPerm = status == 401
+            || status == 403
+            || msg.contains("401")
+            || msg.contains("403")
+            || msg.contains("unauthorized")
+            || msg.contains("forbidden")
+            || msg.contains("invalidapikey")
+            || msg.contains("invalid_api_key")
+            || msg.contains("accessdenied")
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        lock.withLock {
+            guard active, generation == expectedGeneration else { return }
+            if let streamGeneration, self.streamGeneration != streamGeneration { return }
+            if isAuthOrPerm {
+                cloudDisabledForSession = true
+                return
+            }
+            cloudFailureCount += 1
+            let delay: TimeInterval
+            switch cloudFailureCount {
+            case 1: delay = 2.0
+            case 2: delay = 8.0
+            default: delay = 30.0
+            }
+            cloudBackoffUntil = nowWall + delay
+        }
+    }
+
+    private func emitPartial(_ text: String, expectedGeneration: UInt64, expectedStreamGeneration: UInt64) {
+        guard isCompanionTapPrivacySafe(), SpeedProfile.current == .ultraFast else { return }
+        let callback = lock.withLock { () -> (@MainActor (String) -> Void)? in
+            guard active, generation == expectedGeneration, streamGeneration == expectedStreamGeneration else { return nil }
+            if let cloudStream, cloudStream.generation == expectedStreamGeneration {
+                if cloudStream.lastEmittedText == text { return nil }
+                cloudStream.lastEmittedText = text
+            }
+            return onPartial
+        }
+        guard let callback else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.isCompanionTapPrivacySafe(),
+                  self.lock.withLock({
+                      self.active
+                          && self.generation == expectedGeneration
+                          && self.streamGeneration == expectedStreamGeneration
+                  }) else { return }
+            callback(text)
+        }
+    }
+
+    @inline(__always)
+    private func atomicStore64(_ newValue: Int64, into ptr: UnsafeMutablePointer<Int64>) {
+        while true {
+            let current = speechTapAtomicAdd64Barrier(0, ptr)
+            if current == newValue || speechTapAtomicCAS64Barrier(current, newValue, ptr) {
+                return
+            }
+        }
+    }
+
+    @inline(__always)
+    private func exchangeAtomic64(_ newValue: Int64, into ptr: UnsafeMutablePointer<Int64>) -> Int64 {
+        while true {
+            let current = speechTapAtomicAdd64Barrier(0, ptr)
+            if current == newValue || speechTapAtomicCAS64Barrier(current, newValue, ptr) {
+                return current
+            }
         }
     }
 }
@@ -726,6 +1896,8 @@ final class SkydiveRealtimeCoordinator {
     private var generation = UUID()
     private(set) var route: WebRTCRoute?
     private var capturePaused = false
+    private var micEnabled = true
+    private var isCompanionPausedOrMuted: Bool { capturePaused || !micEnabled }
     private(set) var isWatchLeaseActive = false
     var isHostTaskBusy: (() -> Bool)?
     var hasPendingReviewCard: (() -> Bool)?
@@ -1117,8 +2289,10 @@ final class SkydiveRealtimeCoordinator {
     }
 
     private func setTransportMicEnabled(_ enabled: Bool) {
+        micEnabled = enabled
         peer?.setMicEnabled(enabled)
         wsPeer?.setMicEnabled(enabled)
+        postAECTap.setPausedOrMuted(isCompanionPausedOrMuted)
     }
 
     /// Pre-warm a reserved WebRTC PeerConnection in the background (Skydive `rtc_reservation`).
@@ -1159,15 +2333,16 @@ final class SkydiveRealtimeCoordinator {
 
     private func attachPostAECTapIfNeeded(to livePeer: SkydiveWebRTCPeer) {
         guard SpeedProfile.current == .ultraFast,
-              onMidSpeechPartial != nil,
-              SFSpeechRecognizer.authorizationStatus() == .authorized,
-              !AudioInputGuard.shared.isScreenLocked else {
+              onMidSpeechPartial != nil else {
             livePeer.onPostAECMicPCM = nil
             postAECTap.stop()
             return
         }
         let tap = postAECTap
-        tap.attach { [weak self, weak livePeer] text in
+        let attached = tap.attach(
+            prefs: activePrefs,
+            isPausedOrMuted: isCompanionPausedOrMuted
+        ) { [weak self, weak livePeer] text in
             guard let self, let livePeer,
                   self.isConnected, self.peer === livePeer,
                   SpeedProfile.current == .ultraFast else { return }
@@ -1176,6 +2351,10 @@ final class SkydiveRealtimeCoordinator {
             let clean = text.trimmed
             guard !clean.isEmpty else { return }
             self.onMidSpeechPartial?(epoch, clean)
+        }
+        guard attached else {
+            livePeer.onPostAECMicPCM = nil
+            return
         }
         livePeer.onPostAECMicPCM = { [weak tap] samples, sampleRate in
             tap?.feed(samples, sampleRate: sampleRate)
@@ -1581,6 +2760,7 @@ final class SkydiveRealtimeCoordinator {
             wireLiveRouter()
         }
         livePeer.setSpeakerEnabled(false)
+        micEnabled = true
         livePeer.setMicEnabled(true)
         self.peer = livePeer
         self.wsPeer = nil
@@ -1997,6 +3177,7 @@ final class SkydiveRealtimeCoordinator {
                     }
                 }
                 try freshWS.startAudioCapture()
+                micEnabled = true
                 freshWS.setMicEnabled(true)
                 return (routeCandidate, cfg)
             } onCancel: {
@@ -2186,6 +3367,7 @@ final class SkydiveRealtimeCoordinator {
 
     func setCapturePaused(_ paused: Bool) {
         capturePaused = paused
+        postAECTap.setPausedOrMuted(isCompanionPausedOrMuted)
         peer?.capturer.setPaused(paused)
         if paused { updateVideoTransmission(false) }
         else { flushJobSummariesIfIdle() }
@@ -2226,7 +3408,7 @@ final class SkydiveRealtimeCoordinator {
         }
         liveRouter.onSpeech = { [weak self] in
             guard let self else { return }
-            self.postAECTap.resetUtterance()
+            self.postAECTap.resetUtterance(speechBegan: true)
             // VAD retires outstanding calls, including ones awaiting local
             // validation. Accepted jobs live separately in LiveToolReceipts.
             self.awaitingReceipt = self.awaitingReceipt.filter { $0.value.epoch == self.liveRouter.epoch }
@@ -2423,7 +3605,7 @@ final class SkydiveRealtimeCoordinator {
             return AppTarget.requestedStart(text, apps: apps) != nil
         }
         router.onSpeechBegan = { [weak self] epoch, anchor in
-            self?.postAECTap.resetUtterance()
+            self?.postAECTap.resetUtterance(speechBegan: true)
             self?.emitUnified(.speechBegan(epoch: epoch, anchor: anchor))
         }
         router.onSpeechEnded = { [weak self] epoch in

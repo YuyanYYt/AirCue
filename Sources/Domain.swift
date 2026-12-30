@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import Foundation
 import CoreGraphics
@@ -924,13 +925,18 @@ struct Picture: @unchecked Sendable {
     private let encoding = Encoding()
 
     /// Local gestures, OCR and ActionFeedback polling only use pixels/luma.
-    /// Lazily encode and cache JPEG only when a model actually needs the frame.
+    /// Lazily encode and cache JPEG (and its base64 data URL) only when a model actually needs the frame.
     private final class Encoding: @unchecked Sendable {
+        private static let dataURLPrefix = "data:image/jpeg;base64,"
         private let cacheLock = NSLock()
         private let encodeLock = NSLock()
         private var value: Data?
+        private var dataURLValue: String?
+        private var compactValue: (maxLongEdge: Int, qualityMilli: Int, data: Data)?
 
         var cached: Data? { cacheLock.withLock { value } }
+        var cachedDataURL: String? { cacheLock.withLock { dataURLValue } }
+
         func data(_ encode: () throws -> Data) throws -> Data {
             if let existing = cached { return existing }
             return try encodeLock.withLock {
@@ -942,22 +948,66 @@ struct Picture: @unchecked Sendable {
                 return data
             }
         }
+
+        func dataURL(_ encode: () throws -> Data) throws -> String {
+            if let existing = cachedDataURL { return existing }
+            return try encodeLock.withLock {
+                if let existing = cacheLock.withLock({ dataURLValue }) {
+                    return existing
+                }
+                let jpegData: Data
+                if let existingData = cacheLock.withLock({ value }) {
+                    jpegData = existingData
+                } else {
+                    let encoded = try encode()
+                    cacheLock.withLock { value = encoded }
+                    jpegData = encoded
+                }
+                let url = Self.dataURLPrefix + jpegData.base64EncodedString()
+                cacheLock.withLock { dataURLValue = url }
+                return url
+            }
+        }
+
+        func compactData(maxLongEdge: Int, qualityMilli: Int, encode: () -> Data?) -> Data? {
+            if let hit = cacheLock.withLock({
+                compactValue.flatMap { $0.maxLongEdge == maxLongEdge && $0.qualityMilli == qualityMilli ? $0.data : nil }
+            }) {
+                return hit
+            }
+            return encodeLock.withLock {
+                if let hit = cacheLock.withLock({
+                    compactValue.flatMap { $0.maxLongEdge == maxLongEdge && $0.qualityMilli == qualityMilli ? $0.data : nil }
+                }) {
+                    return hit
+                }
+                guard let encoded = encode(), !encoded.isEmpty else { return nil }
+                cacheLock.withLock {
+                    compactValue = (maxLongEdge: maxLongEdge, qualityMilli: qualityMilli, data: encoded)
+                }
+                return encoded
+            }
+        }
     }
 
     var cachedJPEG: Data? { encoding.cached }
+    var cachedJPEGDataURL: String? { encoding.cachedDataURL }
     func encodedJPEG() throws -> Data {
         try encoding.data { try encodeJPEG() }
     }
     var jpeg: Data {
         (try? encodedJPEG()) ?? Data()
     }
+    var jpegDataURL: String {
+        (try? encoding.dataURL { try encodeJPEG() }) ?? "data:image/jpeg;base64,"
+    }
     func warmJPEG() {
-        guard encoding.cached == nil else { return }
-        _ = try? encodedJPEG()
+        guard encoding.cached == nil || encoding.cachedDataURL == nil else { return }
+        _ = try? encoding.dataURL { try encodeJPEG() }
     }
     @discardableResult
     func prewarmJPEG(priority: TaskPriority = .userInitiated) -> Task<Void, Never> {
-        if encoding.cached != nil {
+        if encoding.cached != nil && encoding.cachedDataURL != nil {
             return Task {}
         }
         return Task.detached(priority: priority) {
@@ -965,10 +1015,25 @@ struct Picture: @unchecked Sendable {
         }
     }
     func warmJPEGAsync(priority: TaskPriority = .userInitiated) async {
-        if encoding.cached != nil { return }
+        if encoding.cached != nil && encoding.cachedDataURL != nil { return }
         await Task.detached(priority: priority) {
             self.warmJPEG()
         }.value
+    }
+
+    func compactScaledJPEG(maxLongEdge: Int = 768, quality: CGFloat = 0.62) -> Data {
+        guard maxLongEdge > 0, image.width > 0, image.height > 0,
+              max(image.width, image.height) > maxLongEdge else {
+            return self.jpeg
+        }
+        let normalizedQuality = quality.isFinite ? min(1.0, max(0.0, quality)) : 0.62
+        let qualityMilli = Int((normalizedQuality * 1000).rounded())
+        if let scaled = encoding.compactData(maxLongEdge: maxLongEdge, qualityMilli: qualityMilli, encode: {
+            encodeCompactScaledJPEG(maxLongEdge: maxLongEdge, quality: CGFloat(qualityMilli) / 1000.0)
+        }) {
+            return scaled
+        }
+        return self.jpeg
     }
 
     init(_ image: CGImage, quality: Double = 0.72) throws {
@@ -977,14 +1042,90 @@ struct Picture: @unchecked Sendable {
         sample = try Self.luma(image, width: Self.sampleWidth, height: Self.sampleHeight)
     }
 
-    private func encodeJPEG() throws -> Data {
+    private static func encodeJPEGData(_ cgImage: CGImage, quality: Double) throws -> Data {
         let data = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
             throw DiveError("无法启动图像编码器。")
         }
-        CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        CGImageDestinationAddImage(writer, cgImage, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         guard CGImageDestinationFinalize(writer) else { throw DiveError("画面编码失败。") }
         return data as Data
+    }
+
+    private func encodeJPEG() throws -> Data {
+        try Self.encodeJPEGData(image, quality: quality)
+    }
+
+    private func encodeCompactScaledJPEG(maxLongEdge: Int, quality: CGFloat) -> Data? {
+        let target = DesktopCapture.dimensions(
+            CGRect(x: 0, y: 0, width: image.width, height: image.height),
+            limit: maxLongEdge
+        )
+        let (rawRowBytes, rowOverflow) = target.width.multipliedReportingOverflow(by: 4)
+        let (totalBytes, totalOverflow) = target.height.multipliedReportingOverflow(by: rawRowBytes)
+        guard target.width > 0, target.height > 0,
+              !rowOverflow, !totalOverflow, rawRowBytes > 0, totalBytes > 0 else {
+            return nil
+        }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let scaledCG: CGImage = withExtendedLifetime(colorSpace, {
+            var format = vImage_CGImageFormat(
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                colorSpace: Unmanaged.passUnretained(colorSpace),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                version: 0,
+                decode: nil,
+                renderingIntent: .defaultIntent
+            )
+            var src = vImage_Buffer()
+            let initErr = vImageBuffer_InitWithCGImage(&src, &format, nil, image, vImage_Flags(kvImageNoFlags))
+            guard initErr == kvImageNoError, src.data != nil else {
+                if src.data != nil { free(src.data) }
+                return nil
+            }
+            defer {
+                if src.data != nil { free(src.data) }
+            }
+
+            var dst = vImage_Buffer()
+            let dstErr = vImageBuffer_Init(&dst, vImagePixelCount(target.height), vImagePixelCount(target.width), 32, vImage_Flags(kvImageNoFlags))
+            guard dstErr == kvImageNoError, dst.data != nil else {
+                if dst.data != nil { free(dst.data) }
+                return nil
+            }
+            var ownsDst = true
+            defer {
+                if ownsDst && dst.data != nil { free(dst.data) }
+            }
+
+            guard src.data != nil, dst.data != nil else {
+                return nil
+            }
+            let scaleErr = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+            guard scaleErr == kvImageNoError else {
+                return nil
+            }
+
+            var createErr = kvImageNoError
+            let unmanaged = vImageCreateCGImageFromBuffer(
+                &dst,
+                &format,
+                nil,
+                nil,
+                vImage_Flags(kvImageNoAllocate),
+                &createErr
+            )
+            guard createErr == kvImageNoError, let cg = unmanaged?.takeRetainedValue() else {
+                return nil
+            }
+            ownsDst = false
+            return cg
+        }) else {
+            return nil
+        }
+
+        return try? Self.encodeJPEGData(scaledCG, quality: Double(quality))
     }
     static func luma(_ cg: CGImage, width: Int, height: Int) throws -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: width * height)

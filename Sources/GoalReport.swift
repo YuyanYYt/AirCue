@@ -141,6 +141,7 @@ enum VisualComparison {
         if action.kind == .drag || action.kind == .stroke { return true }
         switch evidence {
         case .title, .window, .controls, .content, .viewport: return false
+        case .target, .focus, .background, .editor: return SpeedProfile.current != .ultraFast
         default: return true
         }
     }

@@ -1836,19 +1836,22 @@ struct EpochClaim: Equatable, Sendable {
     var committedText: String
     var step1Dispatched: Bool
     var boundDelegationID: String?
+    var dispatchedSummary: String? = nil
 
     init(
         epoch: Int,
         taskID: UUID = UUID(),
         committedText: String,
         step1Dispatched: Bool = false,
-        boundDelegationID: String? = nil
+        boundDelegationID: String? = nil,
+        dispatchedSummary: String? = nil
     ) {
         self.epoch = epoch
         self.taskID = taskID
         self.committedText = committedText
         self.step1Dispatched = step1Dispatched
         self.boundDelegationID = Self.normalizedNonEmpty(boundDelegationID)
+        self.dispatchedSummary = Self.normalizedNonEmpty(dispatchedSummary)
     }
 
     fileprivate static func normalizedNonEmpty(_ raw: String?) -> String? {
@@ -2022,12 +2025,20 @@ final class EpochClaimLedger: @unchecked Sendable {
 
     /// Single-winner CAS marking `step1Dispatched = true` on `epoch` (`true` on `false -> true` transition).
     @discardableResult
-    func markStep1Dispatched(epoch: Int, committedText: String? = nil) -> Bool {
+    func markStep1Dispatched(
+        epoch: Int,
+        committedText: String? = nil,
+        dispatchedSummary: String? = nil
+    ) -> Bool {
         guard epoch > 0 else { return false }
+        let cleanSummary = EpochClaim.normalizedNonEmpty(dispatchedSummary)
         return lock.withLock {
             guard var existing = claims[epoch] else { return false }
             if let committedText, !committedText.trimmed.isEmpty {
                 existing.committedText = committedText
+            }
+            if let cleanSummary {
+                existing.dispatchedSummary = cleanSummary
             }
             guard !existing.step1Dispatched else {
                 claims[epoch] = existing
@@ -2037,6 +2048,11 @@ final class EpochClaimLedger: @unchecked Sendable {
             claims[epoch] = existing
             return true
         }
+    }
+
+    func dispatchedSummary(forEpoch epoch: Int) -> String? {
+        guard epoch > 0 else { return nil }
+        return lock.withLock { claims[epoch]?.dispatchedSummary }
     }
 
     @discardableResult

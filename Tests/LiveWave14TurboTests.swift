@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CoreVideo
 import Foundation
+import ImageIO
 
 /// Wave 14 (`turbo`) comprehensive verification + hop-by-hop M5 micro-benchmarks.
 @MainActor
@@ -16,14 +17,16 @@ enum LiveWave14TurboTests {
         let slotScanMs = try testHop3to4IncrementalToolSlotScanner()
         try await testHop4to5AlignmentBatchPasteAndCmdW()
         let kbRecallMs = try testHop6to7DualBrainKBAndLongHorizon()
+        let appMatchMs = try testPlan1RealLogFixes()
 
         let lumaFmt = String(format: "%.3f", lumaMs)
         let warmFmt = String(format: "%.2f", warmMs)
         let cachedFmt = String(format: "%.4f", cachedMs)
         let scanFmt = String(format: "%.4f", slotScanMs)
         let recallFmt = String(format: "%.3f", kbRecallMs)
-        print("[TURBO-BENCH] luma320x200=\(lumaFmt)ms warmJPEG=\(warmFmt)ms cachedJPEG=\(cachedFmt)ms slotScan=\(scanFmt)ms kbRecall64p=\(recallFmt)ms")
-        print("PASS LiveWave14TurboTests (Hops 0->7 + [TURBO-BENCH])")
+        let matchFmt = String(format: "%.3f", appMatchMs)
+        print("[TURBO-BENCH] luma320x200=\(lumaFmt)ms warmJPEG=\(warmFmt)ms cachedJPEG=\(cachedFmt)ms slotScan=\(scanFmt)ms kbRecall64p=\(recallFmt)ms appMatch97=\(matchFmt)ms")
+        print("PASS LiveWave14TurboTests (Hops 0->7 + Plan-1 + [TURBO-BENCH])")
     }
 
     // MARK: - Synthetic Frame & Pasteboard Fixtures
@@ -873,7 +876,7 @@ enum LiveWave14TurboTests {
             VisualSearch.Line(value: "专业版", rect: CGRect(x: 100, y: 180, width: 120, height: 20), confidence: 0.95),
             VisualSearch.Line(value: "399", rect: CGRect(x: 400, y: 180, width: 120, height: 20), confidence: 0.95)
         ]
-        harvester.ingestRawLines(lines: ocrLines, frame: normalFrame, scrollIdx: 0)
+        harvester.ingestRawLines(lines: ocrLines, frame: normalFrame, scrollIdx: 0, checkLiveSecureInput: false)
         try check(harvesterKB.pageCount == 1 && harvesterKB.tableCount == 1,
                   "PageHarvester.ingestRawLines extracts page + table into RAM KB")
         let secureFrame = try makeObservation(
@@ -885,7 +888,7 @@ enum LiveWave14TurboTests {
             bounds: CGRect(x: 0, y: 0, width: 1000, height: 800),
             secure: true
         )
-        harvester.ingestRawLines(lines: ocrLines, frame: secureFrame, scrollIdx: 0)
+        harvester.ingestRawLines(lines: ocrLines, frame: secureFrame, scrollIdx: 0, checkLiveSecureInput: false)
         try check(harvesterKB.pageCount == 1, "PageHarvester refuses ax.secure frame")
 
         kb.clearAll()
@@ -904,5 +907,110 @@ enum LiveWave14TurboTests {
                   "FastBurstCycleDetector.productiveScrollCeiling == 48")
 
         return recallAvgMs
+    }
+
+    // MARK: - Plan-1 Real-Log Fixes Verification
+
+    private static func testPlan1RealLogFixes() throws -> Double {
+        // 1. DeepSeek native vision model IDs (deepseek-flash + deepseek-v4-flash)
+        for visID in ["deepseek-flash", "deepseek-flash-0528", "deepseek/deepseek-flash", "deepseek-v4-flash"] {
+            try check(DiscoveredModel.classify(visID) == .vision, "\(visID) must classify as .vision")
+            try check(ProviderCapabilities.inferredCoordinateSpace(model: visID) == .imagePixels, "\(visID) must infer .imagePixels")
+        }
+        for txtID in ["deepseek-chat", "deepseek-reasoner", "deepseek-v3"] {
+            try check(DiscoveredModel.classify(txtID) == .textOnly, "\(txtID) stays .textOnly")
+            try check(ProviderCapabilities.inferredCoordinateSpace(model: txtID) == .norm1000, "\(txtID) stays .norm1000")
+        }
+
+        // 2. Scroll dx/dy auto-clamp to +/-2400 while rejecting (0, 0)
+        let clampedPos = try Core.parse(#"{"kind":"scroll","x":500,"y":500,"dx":4800,"dy":3000}"#)
+        try check(clampedPos.kind == .scroll && clampedPos.dx == 2400 && clampedPos.dy == 2400,
+                  "scroll dx/dy > 2400 auto-clamps to 2400 (got dx=\(String(describing: clampedPos.dx)) dy=\(String(describing: clampedPos.dy)))")
+        let clampedNeg = try Core.parse(#"{"kind":"scroll","x":500,"y":500,"dx":-5000,"dy":-2401}"#)
+        try check(clampedNeg.kind == .scroll && clampedNeg.dx == -2400 && clampedNeg.dy == -2400,
+                  "scroll dx/dy < -2400 auto-clamps to -2400")
+        var zeroRejected = false
+        do { _ = try Core.parse(#"{"kind":"scroll","x":500,"y":500,"dx":0,"dy":0}"#) } catch { zeroRejected = true }
+        try check(zeroRejected, "scroll (0, 0) still rejected")
+
+        // 3. VisualComparison.needed skips routine .target/.focus/.background/.editor under .ultraFast
+        let vcClick = Action(kind: .click, x: 500, y: 500)
+        let vcText = Action(kind: .text, text: "hello")
+        let vcDrag = Action(kind: .drag, from: UnitPoint(100, 100), to: UnitPoint(500, 500), duration_ms: 200)
+        try check(!VisualComparison.needed(after: vcClick, evidence: .target, requested: false) &&
+                  !VisualComparison.needed(after: vcClick, evidence: .focus, requested: false) &&
+                  !VisualComparison.needed(after: vcClick, evidence: .background, requested: false) &&
+                  !VisualComparison.needed(after: vcText, evidence: .editor, requested: false) &&
+                  VisualComparison.needed(after: vcClick, evidence: .target, requested: true) &&
+                  VisualComparison.needed(after: vcDrag, evidence: .target, requested: false),
+                  "VisualComparison.needed enforces images: 1 on routine steps while keeping requested/drag comparisons")
+
+        // 4. LiveTurnRouter.shouldUseFastDirectHandoff hook
+        let gatedRouter = LiveTurnRouter(fastDirectOnTranscript: true)
+        var gatedFast = 0
+        var gatedCancels = 0
+        gatedRouter.shouldUseFastDirectHandoff = { _, _ in false }
+        gatedRouter.onFastDirectTranscript = { _ in gatedFast += 1 }
+        gatedRouter.onCancelResponse = { gatedCancels += 1 }
+        gatedRouter.ingest(["type": "input_audio_buffer.speech_started", "item_id": "item_chat_1"])
+        gatedRouter.ingest(["type": "conversation.item.input_audio_transcription.completed", "item_id": "item_chat_1", "transcript": "今天天气怎么样"])
+        try check(gatedFast == 0 && gatedCancels == 0,
+                  "shouldUseFastDirectHandoff=false skips fast retire and response.cancel")
+
+        // 5. EpochClaim.dispatchedSummary round-trip
+        let summaryLedger = EpochClaimLedger()
+        try check(summaryLedger.claimEpoch(7, committedText: "打开苹果音乐"), "claim epoch 7")
+        try check(summaryLedger.markStep1Dispatched(epoch: 7, committedText: "打开苹果音乐", dispatchedSummary: "已在说话期间提前切换到「音乐」"),
+                  "markStep1Dispatched stores dispatchedSummary")
+        try check(summaryLedger.dispatchedSummary(forEpoch: 7) == "已在说话期间提前切换到「音乐」",
+                  "dispatchedSummary(forEpoch:) returns stored summary")
+
+        // 6. AppTarget cached alias/phonetic matching benchmark across 97 synthetic apps
+        var syntheticApps = [AppTarget]()
+        for i in 0..<97 {
+            syntheticApps.append(AppTarget(
+                id: "com.apple.SyntheticApp\(i)",
+                name: i == 42 ? "音乐" : "SyntheticApp\(i)",
+                path: URL(fileURLWithPath: "/Applications/SyntheticApp\(i).app"),
+                defaultBrowser: false,
+                defaultMail: false,
+                localNames: i == 42 ? ["Music", "Apple Music"] : ["Utility\(i)", "Tool\(i)"]
+            ))
+        }
+        let matchIters = 10
+        let matchStart = DispatchTime.now().uptimeNanoseconds
+        var foundMusic = false
+        for _ in 0..<matchIters {
+            let hit = AppTarget.requestedStart("打开苹果音乐", apps: syntheticApps)
+            _ = AppTarget.requestedStart("帮我创建一个深寻界面秘钥", apps: syntheticApps) // worst-case CJK miss across 97 apps
+            foundMusic = (hit?.id == "com.apple.SyntheticApp42")
+        }
+        let matchEnd = DispatchTime.now().uptimeNanoseconds
+        let matchAvgMs = Double(matchEnd - matchStart) / 1_000_000.0 / Double(matchIters)
+        try check(foundMusic && matchAvgMs < 10.0,
+                  "AppTarget cached matching resolves Apple Music & worst-case miss across 97 apps in \(matchAvgMs)ms (< 10ms vs old 56ms)")
+
+        // 7. NEON cpt_delta + Picture.jpegDataURL & compactScaledJPEG
+        let cg = try makeSyntheticImage(width: 1280, height: 800)
+        let pic = try Picture(cg, quality: 0.78)
+        pic.warmJPEG()
+        try check(pic.cachedJPEGDataURL?.hasPrefix("data:image/jpeg;base64,") == true &&
+                  pic.jpegDataURL == pic.cachedJPEGDataURL,
+                  "Picture.warmJPEG populates cachedJPEGDataURL cleanly")
+        let compact = pic.compactScaledJPEG(maxLongEdge: 768, quality: 0.62)
+        let compactCached = pic.compactScaledJPEG(maxLongEdge: 768, quality: 0.62)
+        var compactW = 0
+        var compactH = 0
+        if let src = CGImageSourceCreateWithData(compact as CFData, nil),
+           let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            compactW = decoded.width
+            compactH = decoded.height
+        }
+        try check(!compact.isEmpty && compact == compactCached &&
+                  compactW > 0 && compactH > 0 &&
+                  max(compactW, compactH) <= 768 && compactW < 1280 && compactH < 800,
+                  "Picture.compactScaledJPEG produces cached <=768px comparison JPEG (got \(compactW)x\(compactH))")
+
+        return matchAvgMs
     }
 }
