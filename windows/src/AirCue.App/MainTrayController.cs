@@ -485,7 +485,7 @@ public sealed partial class MainTrayController : IDisposable
         _commandPalette?.Close();
         _riskDialog?.Close();
         _notesWindow?.Close();
-        _settingsWindow?.Close();
+        _settingsWindow?.CloseForShutdown();
         _onboardingWindow?.Close();
 
         if (_messageHwnd != nint.Zero)

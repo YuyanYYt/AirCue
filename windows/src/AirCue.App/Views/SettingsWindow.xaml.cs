@@ -4,6 +4,7 @@ using AirCue.App.Interop;
 using AirCue.App.Services;
 using AirCue.App.ViewModels;
 using AirCue.Core.Interfaces;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -58,8 +59,23 @@ public sealed partial class SettingsWindow : Window
         _ = WindowAffinityGuard.MoveWindowPx(hwnd, x, y, widthPx, heightPx, topMost: false, activate: true);
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        AppWindow.Closing += OnAppWindowClosing;
         MainNavView.SelectedItem = MainNavView.MenuItems[0];
         SyncAllControls();
+    }
+
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        // The tray reuses this window. A closed WinUI Window cannot be activated again.
+        args.Cancel = true;
+        sender.Hide();
+        ResetDraft();
+    }
+
+    internal void CloseForShutdown()
+    {
+        AppWindow.Closing -= OnAppWindowClosing;
+        Close();
     }
 
     /// <summary>Switches the left NavigationView to one of the 5 section keys.</summary>
@@ -289,6 +305,11 @@ public sealed partial class SettingsWindow : Window
     {
         _ = sender;
         _ = e;
+        ResetDraft();
+    }
+
+    private void ResetDraft()
+    {
         ApiKeyPasswordBox.Password = string.Empty;
         _viewModel.ResetDraft();
         SyncAllControls();
