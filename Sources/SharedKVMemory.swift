@@ -85,7 +85,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
     static let keepTailTurnsAfterCompaction = 18
     static let maxArchivedSnippets = 60
     static let maxSnippetChars = 180
-    static let maxScratchpadHeaderChars = 320
+    static let maxScratchpadHeaderChars = 4_096
 
     private let lock = NSLock()
     private let snapshotLock = NSLock()
@@ -993,6 +993,12 @@ struct FastBurstCycleDetector: Sendable {
         let hasOutputEffect: Bool
         let hasExplicitV2Signals: Bool
         let textPayload: String?
+
+        var isScrollOrMemoryRead: Bool {
+            sig.hasPrefix("scroll@") || sig == "scroll"
+                || sig == "read_page" || sig.hasPrefix("read_page:")
+                || sig == "recall_memory" || sig.hasPrefix("recall_memory:")
+        }
     }
 
     private var strokeRun: StrokeRun?
@@ -1013,6 +1019,7 @@ struct FastBurstCycleDetector: Sendable {
 
     static let productivePeriod1Ceiling = 5
     static let productiveNonHighRiskCeiling = 12
+    static let productiveScrollCeiling = 48
 
     var retainedVisualSampleCount: Int {
         entries.reduce(0) { $0 + ($1.visualSample != nil ? 1 : 0) }
@@ -1441,7 +1448,8 @@ struct FastBurstCycleDetector: Sendable {
                 }
             }
             // Rule 1C: runaway ceiling — 5 for high-risk or any run containing !progressed;
-            // 12 for strictly non-high-risk monotonically progressing runs (tracked independently of maxHistory).
+            // 12 for strictly non-high-risk monotonically progressing runs (48 for progressing
+            // scroll / read_page / recall_memory runs, tracked independently of maxHistory).
             var sameRun = 1
             var anyUnprogressedOrHighRisk = !entries[n - 1].progressed || entries[n - 1].isHighRisk
             for idx in stride(from: n - 2, through: 0, by: -1) {
@@ -1462,7 +1470,10 @@ struct FastBurstCycleDetector: Sendable {
                 let effectiveRun = (consecutiveProductiveSig == entries[n - 1].sig)
                     ? max(sameRun, consecutiveProductiveCount)
                     : sameRun
-                if effectiveRun >= Self.productiveNonHighRiskCeiling {
+                let ceiling = entries[n - 1].isScrollOrMemoryRead
+                    ? Self.productiveScrollCeiling
+                    : Self.productiveNonHighRiskCeiling
+                if effectiveRun >= ceiling {
                     return 1
                 }
             }

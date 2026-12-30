@@ -214,6 +214,65 @@ pub(crate) enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mark_id: Option<String>,
     },
+    ReadPage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_screens: Option<u8>,
+        #[serde(default = "default_true")]
+        extract_tables: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal: Option<String>,
+    },
+    RecallMemory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u8>,
+    },
+    DraftFromMemory {
+        instruction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_refs: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_format: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u16>,
+    },
+    PasteText {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_first: Option<bool>,
+    },
+    PasteTable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<Vec<Vec<String>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tsv: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_headers: Option<bool>,
+    },
 }
 
 pub(crate) fn clean(s: &str, max: usize) -> bool {
@@ -228,6 +287,23 @@ fn is_bidi_control(c: char) -> bool {
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+pub(crate) fn clean_multiline(s: &str, max: usize) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= max
+        && !s.chars().any(|c| {
+            c == '\u{0}'
+                || is_bidi_control(c)
+                || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
+}
+fn clean_table_cell(s: &str, max: usize) -> bool {
+    s.chars().count() <= max
+        && !s.chars().any(|c| {
+            c == '\u{0}'
+                || is_bidi_control(c)
+                || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
 }
 pub(crate) fn clean_shell(s: &str, max: usize) -> bool {
     !s.trim().is_empty()
@@ -755,6 +831,17 @@ impl Action {
                     return Err("动作参数不符合本机限制（key 的 hold_ms 必须在 25..2500 毫秒之间）。");
                 }
                 if !normalize_keys(keys) {
+                    if hold_ms.is_none()
+                        && keys.len() == 2
+                        && ((keys[0] == "CMD" && keys[1] == "W")
+                            || (keys[0] == "W" && keys[1] == "CMD"))
+                    {
+                        *self = Close {
+                            close_target: "tab".into(),
+                            app: None,
+                        };
+                        return Ok(());
+                    }
                     return Err("动作参数不符合本机限制（不支持的按键组合，禁止发送 CMD+W/CMD+Q 等系统关闭快捷键；关闭请用 close，单键请用 A-Z/0-9/方向键/SPACE）。");
                 }
                 true
@@ -916,6 +1003,211 @@ impl Action {
                 }
                 true
             }
+            ReadPage {
+                mode,
+                max_screens,
+                extract_tables: _,
+                goal,
+            } => {
+                if let Some(m) = mode.as_mut() {
+                    *m = m.trim().to_ascii_lowercase();
+                }
+                if let Some(g) = goal.as_mut() {
+                    let trimmed = g.trim().to_owned();
+                    if trimmed.is_empty() {
+                        *goal = None;
+                    } else {
+                        *g = trimmed;
+                    }
+                }
+                if !matches!(mode.as_deref(), None | Some("auto" | "viewport" | "full")) {
+                    return Err("动作参数不符合本机限制（read_page 的 mode 仅支持 auto/viewport/full）。");
+                }
+                if max_screens.is_some_and(|n| !(1..=12).contains(&n)) {
+                    return Err("动作参数不符合本机限制（read_page 的 max_screens 必须在 1..12 之间）。");
+                }
+                if goal.as_deref().is_some_and(|g| !clean(g, 120) || secret(g)) {
+                    return Err("动作参数不符合本机限制（read_page 的 goal 不能超过 120 字且不能包含敏感凭据或控制字符）。");
+                }
+                true
+            }
+            RecallMemory {
+                query,
+                page_ref,
+                table_ref,
+                draft_ref,
+                section,
+                limit,
+            } => {
+                for opt in [
+                    &mut *query,
+                    &mut *page_ref,
+                    &mut *table_ref,
+                    &mut *draft_ref,
+                    &mut *section,
+                ] {
+                    if let Some(s) = opt.as_mut() {
+                        let trimmed = s.trim().to_owned();
+                        if trimmed.is_empty() {
+                            *opt = None;
+                        } else {
+                            *s = trimmed;
+                        }
+                    }
+                }
+                let has_selector = query.is_some()
+                    || page_ref.is_some()
+                    || table_ref.is_some()
+                    || draft_ref.is_some()
+                    || section.is_some();
+                if !has_selector {
+                    return Err("动作参数不符合本机限制（recall_memory 至少需要提供一个非空查询或引用标识）。");
+                }
+                if query.as_deref().is_some_and(|q| !clean(q, 200) || secret(q)) {
+                    return Err("动作参数不符合本机限制（recall_memory 的 query 不能超过 200 字且不能包含敏感凭据或控制字符）。");
+                }
+                if [page_ref.as_deref(), table_ref.as_deref(), draft_ref.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| !clean(r, 16) || secret(r))
+                {
+                    return Err("动作参数不符合本机限制（recall_memory 的引用标识长度不能超过 16 且不能包含敏感凭据）。");
+                }
+                if section.as_deref().is_some_and(|s| !clean(s, 64) || secret(s)) {
+                    return Err("动作参数不符合本机限制（recall_memory 的 section 不能超过 64 字且不能包含敏感凭据）。");
+                }
+                if limit.is_some_and(|n| !(1..=8).contains(&n)) {
+                    return Err("动作参数不符合本机限制（recall_memory 的 limit 必须在 1..8 之间）。");
+                }
+                true
+            }
+            DraftFromMemory {
+                instruction,
+                page_refs,
+                output_format,
+                max_tokens,
+            } => {
+                if !clean_multiline(instruction, 2000) || secret(instruction) {
+                    return Err("动作参数不符合本机限制（draft_from_memory 的 instruction 不能为空、不能超过 2000 字且不能包含敏感凭据）。");
+                }
+                if let Some(refs) = page_refs.as_mut() {
+                    if refs.is_empty() {
+                        *page_refs = None;
+                    } else {
+                        for r in refs.iter_mut() {
+                            *r = r.trim().to_owned();
+                        }
+                        if refs.len() > 16 || refs.iter().any(|r| !clean(r, 16) || secret(r)) {
+                            return Err("动作参数不符合本机限制（draft_from_memory 的 page_refs 最多 16 项且每项引用不超过 16 字）。");
+                        }
+                    }
+                }
+                if let Some(fmt) = output_format.as_mut() {
+                    let trimmed = fmt.trim().to_ascii_lowercase();
+                    if trimmed.is_empty() {
+                        *output_format = None;
+                    } else {
+                        *fmt = trimmed;
+                    }
+                }
+                if !matches!(
+                    output_format.as_deref(),
+                    None | Some("text" | "markdown" | "table" | "json")
+                ) {
+                    return Err("动作参数不符合本机限制（draft_from_memory 的 output_format 仅支持 text/markdown/table/json）。");
+                }
+                if max_tokens.is_some_and(|n| !(256..=16384).contains(&n)) {
+                    return Err("动作参数不符合本机限制（draft_from_memory 的 max_tokens 必须在 256..16384 之间）。");
+                }
+                true
+            }
+            PasteText {
+                x,
+                y,
+                text,
+                draft_ref,
+                clear_first: _,
+            } => {
+                match (*x, *y) {
+                    (None, None) => {}
+                    (Some(xv), Some(yv)) if xv <= 1000 && yv <= 1000 => {}
+                    _ => {
+                        return Err("动作参数不符合本机限制（paste_text 的坐标 x/y 必须同时在 0..1000 范围内或同时省略）。");
+                    }
+                }
+                if let Some(t) = text.as_mut() {
+                    if t.trim().is_empty() {
+                        *text = None;
+                    } else if !clean_multiline(t, 32_768) || secret(t) {
+                        return Err("动作参数不符合本机限制（paste_text 的 text 不能超过 32768 字且不能包含敏感凭据或非法控制字符）。");
+                    }
+                }
+                if let Some(r) = draft_ref.as_mut() {
+                    let trimmed = r.trim().to_owned();
+                    if trimmed.is_empty() {
+                        *draft_ref = None;
+                    } else if !clean(&trimmed, 16) || secret(&trimmed) {
+                        return Err("动作参数不符合本机限制（paste_text 的 draft_ref 不能超过 16 字且不能包含敏感凭据）。");
+                    } else {
+                        *r = trimmed;
+                    }
+                }
+                if text.is_none() && draft_ref.is_none() {
+                    return Err("动作参数不符合本机限制（paste_text 至少需要提供 text 或 draft_ref）。");
+                }
+                true
+            }
+            PasteTable {
+                x,
+                y,
+                rows,
+                tsv,
+                table_ref,
+                include_headers: _,
+            } => {
+                match (*x, *y) {
+                    (None, None) => {}
+                    (Some(xv), Some(yv)) if xv <= 1000 && yv <= 1000 => {}
+                    _ => {
+                        return Err("动作参数不符合本机限制（paste_table 的坐标 x/y 必须同时在 0..1000 范围内或同时省略）。");
+                    }
+                }
+                if let Some(rs) = rows.as_mut() {
+                    if rs.is_empty() {
+                        *rows = None;
+                    } else if rs.len() > 500
+                        || rs.iter().any(|row| {
+                            row.len() > 128
+                                || row
+                                    .iter()
+                                    .any(|cell| !clean_table_cell(cell, 4096) || secret(cell))
+                        })
+                    {
+                        return Err("动作参数不符合本机限制（paste_table 的 rows 不能超过 500 行且单元格不能包含敏感凭据或非法控制字符）。");
+                    }
+                }
+                if let Some(t) = tsv.as_mut() {
+                    if t.trim().is_empty() {
+                        *tsv = None;
+                    } else if !clean_multiline(t, 131_072) || secret(t) {
+                        return Err("动作参数不符合本机限制（paste_table 的 tsv 不能超过 131072 字且不能包含敏感凭据或非法控制字符）。");
+                    }
+                }
+                if let Some(r) = table_ref.as_mut() {
+                    let trimmed = r.trim().to_owned();
+                    if trimmed.is_empty() {
+                        *table_ref = None;
+                    } else if !clean(&trimmed, 16) || secret(&trimmed) {
+                        return Err("动作参数不符合本机限制（paste_table 的 table_ref 不能超过 16 字且不能包含敏感凭据）。");
+                    } else {
+                        *r = trimmed;
+                    }
+                }
+                if rows.is_none() && tsv.is_none() && table_ref.is_none() {
+                    return Err("动作参数不符合本机限制（paste_table 至少需要提供 rows、tsv 或 table_ref）。");
+                }
+                true
+            }
         };
         if ok {
             Ok(())
@@ -980,7 +1272,8 @@ fn is_credential_vault_bundle(bundle: &str) -> bool {
             "com.lastpass",
             "org.keepassxc",
         ],
-    )
+    ) || bundle.starts_with("com.agilebits.onepassword")
+        || contains_any(bundle, &["enpass", "nordpass", "protonpass", "proton.pass", "keepass"])
 }
 
 fn is_terminal_bundle(bundle: &str) -> bool {
@@ -1592,7 +1885,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     use Decision::*;
     // Content and the names of apps/controls never decide whether to allow or
     // downgrade risk. Strict is an optional local setting, never model-supplied.
-    if c.secure {
+    if c.secure || c._role == "AXSecureTextField" {
         return (Block, "系统安全输入不可用。", RiskLevel::High);
     }
     if matches!(
@@ -1605,6 +1898,9 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             | ClearAnnotations { .. }
             | Move { .. }
             | Release
+            | ReadPage { .. }
+            | RecallMemory { .. }
+            | DraftFromMemory { .. }
     ) {
         return (Allow, "只读", RiskLevel::Low);
     }
@@ -1633,6 +1929,8 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     if is_credential_vault_bundle(&bundle) {
         match c.action {
             Text { .. }
+            | PasteText { .. }
+            | PasteTable { .. }
             | Key { .. }
             | Click { .. }
             | ClickElement { .. }
@@ -1673,10 +1971,17 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
                 "keychain",
                 "钥匙串",
                 "1password",
+                "onepassword",
+                "passwords",
                 "bitwarden",
                 "dashlane",
                 "lastpass",
                 "keepassxc",
+                "keepass",
+                "enpass",
+                "nordpass",
+                "protonpass",
+                "proton pass",
             ],
         ) {
             return if is_close {
@@ -1697,6 +2002,19 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     if is_terminal_bundle(&bundle) {
         let dangerous = match &c.action {
             Text { text } => is_dangerous_shell(text),
+            PasteText { text: Some(text), .. } => is_dangerous_shell(text),
+            PasteText { text: None, draft_ref: Some(_), .. } => true,
+            PasteTable { rows, tsv, table_ref, .. } => {
+                let tsv_dangerous = tsv.as_deref().is_some_and(is_dangerous_shell);
+                let rows_dangerous = rows.as_ref().is_some_and(|rs| {
+                    rs.iter().any(|row| {
+                        row.iter().any(|cell| is_dangerous_shell(cell))
+                            || is_dangerous_shell(&row.join(" "))
+                    })
+                });
+                let unresolved_ref = rows.is_none() && tsv.is_none() && table_ref.is_some();
+                tsv_dangerous || rows_dangerous || unresolved_ref
+            }
             Key { keys, .. } => c.unverified_terminal && keys.iter().any(|k| k == "RETURN"),
             _ => false,
         };
@@ -1716,6 +2034,8 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
                 | Follow { .. }
                 | Stroke { .. }
                 | Text { .. }
+                | PasteText { .. }
+                | PasteTable { .. }
                 | Key { .. }
                 | Search { .. }
         )
@@ -1848,6 +2168,51 @@ struct CompatibleCall {
     say: Option<String>,
     #[serde(default)]
     reply_ui: Option<serde_json::Value>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    max_screens: Option<serde_json::Value>,
+    #[serde(default)]
+    extract_tables: Option<serde_json::Value>,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    page_ref: Option<String>,
+    #[serde(default)]
+    table_ref: Option<String>,
+    #[serde(default)]
+    draft_ref: Option<String>,
+    #[serde(default)]
+    section: Option<String>,
+    #[serde(default)]
+    limit: Option<serde_json::Value>,
+    #[serde(default)]
+    instruction: Option<String>,
+    #[serde(default)]
+    page_refs: Option<Vec<String>>,
+    #[serde(default)]
+    output_format: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    clear_first: Option<serde_json::Value>,
+    #[serde(default)]
+    rows: Option<Vec<Vec<serde_json::Value>>>,
+    #[serde(default)]
+    tsv: Option<String>,
+    #[serde(default)]
+    include_headers: Option<serde_json::Value>,
+}
+
+fn parse_compatible_bool(value: &serde_json::Value) -> Option<bool> {
+    match value {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Some(true),
+        serde_json::Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_compatible_int(value: &serde_json::Value) -> Option<i32> {
@@ -1972,7 +2337,25 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         || c.app.is_some()
         || c.close_target.is_some()
         || c.ms.is_some()
-        || c.duration_ms.is_some();
+        || c.duration_ms.is_some()
+        || c.mode.is_some()
+        || c.max_screens.is_some()
+        || c.extract_tables.is_some()
+        || c.goal.is_some()
+        || c.query.is_some()
+        || c.page_ref.is_some()
+        || c.table_ref.is_some()
+        || c.draft_ref.is_some()
+        || c.section.is_some()
+        || c.limit.is_some()
+        || c.instruction.is_some()
+        || c.page_refs.is_some()
+        || c.output_format.is_some()
+        || c.max_tokens.is_some()
+        || c.clear_first.is_some()
+        || c.rows.is_some()
+        || c.tsv.is_some()
+        || c.include_headers.is_some();
     let raw_kind = c.kind.trim().to_ascii_lowercase();
     let (kind, implied_button, implied_count): (String, Option<&'static str>, Option<i32>) = match raw_kind.as_str() {
         "type_text" | "input_text" | "type" => ("text".into(), None, None),
@@ -1998,6 +2381,11 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "run_bash" | "bash" => ("shell".into(), None, None),
         "polyline" | "path" | "drag_path" => ("stroke".into(), None, None),
         "follow_hold" | "follow_hover" | "track_target" => ("follow".into(), None, None),
+        "readpage" | "extract_page" | "capture_page" => ("read_page".into(), None, None),
+        "recall" | "memory_recall" | "query_memory" => ("recall_memory".into(), None, None),
+        "draft" | "compose_from_memory" => ("draft_from_memory".into(), None, None),
+        "bulk_paste" | "paste" => ("paste_text".into(), None, None),
+        "paste_grid" | "paste_rows" => ("paste_table".into(), None, None),
         value => (value.to_owned(), None, None),
     };
     let mut obj = json!({"kind": kind});
@@ -2138,7 +2526,16 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         }
     } else if matches!(
         kind.as_str(),
-        "click" | "move" | "mouse_down" | "mouse_up" | "confirm" | "inspect" | "scroll" | "follow"
+        "click"
+            | "move"
+            | "mouse_down"
+            | "mouse_up"
+            | "confirm"
+            | "inspect"
+            | "scroll"
+            | "follow"
+            | "paste_text"
+            | "paste_table"
     ) {
         let provided: Vec<&serde_json::Value> = [c.from.as_ref(), c.to.as_ref(), c.point.as_ref()]
             .into_iter()
@@ -2360,6 +2757,132 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         }
         obj["site"] = json!(site);
     }
+    if let Some(mode) = c.mode.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if kind != "read_page" {
+            return None;
+        }
+        obj["mode"] = json!(mode);
+    }
+    if let Some(ms_val) = c.max_screens {
+        if kind != "read_page" {
+            return None;
+        }
+        let n = u8::try_from(parse_compatible_int(&ms_val)?).ok()?;
+        obj["max_screens"] = json!(n);
+    }
+    if let Some(et_val) = c.extract_tables {
+        if kind != "read_page" {
+            return None;
+        }
+        obj["extract_tables"] = json!(parse_compatible_bool(&et_val)?);
+    }
+    if let Some(goal) = c.goal.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "read_page" {
+            return None;
+        }
+        obj["goal"] = json!(goal);
+    }
+    if let Some(q) = c.query.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "recall_memory" {
+            return None;
+        }
+        obj["query"] = json!(q);
+    }
+    if let Some(pr) = c.page_ref.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "recall_memory" {
+            return None;
+        }
+        obj["page_ref"] = json!(pr);
+    }
+    if let Some(tr) = c.table_ref.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "recall_memory" && kind != "paste_table" {
+            return None;
+        }
+        obj["table_ref"] = json!(tr);
+    }
+    if let Some(dr) = c.draft_ref.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "recall_memory" && kind != "paste_text" {
+            return None;
+        }
+        obj["draft_ref"] = json!(dr);
+    }
+    if let Some(sec) = c.section.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        if kind != "recall_memory" {
+            return None;
+        }
+        obj["section"] = json!(sec);
+    }
+    if let Some(lim_val) = c.limit {
+        if kind != "recall_memory" {
+            return None;
+        }
+        let n = u8::try_from(parse_compatible_int(&lim_val)?).ok()?;
+        obj["limit"] = json!(n);
+    }
+    if let Some(instr) = c.instruction.filter(|s| !s.trim().is_empty()) {
+        if kind != "draft_from_memory" {
+            return None;
+        }
+        obj["instruction"] = json!(instr);
+    }
+    if let Some(prs) = c.page_refs {
+        if kind != "draft_from_memory" {
+            return None;
+        }
+        obj["page_refs"] = json!(prs);
+    }
+    if let Some(fmt) = c.output_format.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if kind != "draft_from_memory" {
+            return None;
+        }
+        obj["output_format"] = json!(fmt);
+    }
+    if let Some(mt_val) = c.max_tokens {
+        if kind != "draft_from_memory" {
+            return None;
+        }
+        let n = u16::try_from(parse_compatible_int(&mt_val)?).ok()?;
+        obj["max_tokens"] = json!(n);
+    }
+    if let Some(cf_val) = c.clear_first {
+        if kind != "paste_text" {
+            return None;
+        }
+        obj["clear_first"] = json!(parse_compatible_bool(&cf_val)?);
+    }
+    if let Some(raw_rows) = c.rows {
+        if kind != "paste_table" {
+            return None;
+        }
+        let mut coerced_rows = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let mut coerced_row = Vec::with_capacity(row.len());
+            for cell in row {
+                let s = match cell {
+                    serde_json::Value::String(v) => v,
+                    serde_json::Value::Number(v) => v.to_string(),
+                    serde_json::Value::Bool(v) => v.to_string(),
+                    serde_json::Value::Null => String::new(),
+                    _ => return None,
+                };
+                coerced_row.push(s);
+            }
+            coerced_rows.push(coerced_row);
+        }
+        obj["rows"] = json!(coerced_rows);
+    }
+    if let Some(tsv) = c.tsv.filter(|s| !s.trim().is_empty()) {
+        if kind != "paste_table" {
+            return None;
+        }
+        obj["tsv"] = json!(tsv);
+    }
+    if let Some(ih_val) = c.include_headers {
+        if kind != "paste_table" {
+            return None;
+        }
+        obj["include_headers"] = json!(parse_compatible_bool(&ih_val)?);
+    }
     for (name, value) in [
         ("summary", c.summary),
         ("question", c.question),
@@ -2417,7 +2940,7 @@ fn reviewed(bytes: &[u8]) -> serde_json::Value {
 }
 
 fn bridge(bytes: *const u8, len: usize, f: fn(&[u8]) -> serde_json::Value) -> *mut c_char {
-    if bytes.is_null() || len == 0 || len > 65_536 {
+    if bytes.is_null() || len == 0 || len > 262_144 {
         return std::ptr::null_mut();
     }
     std::panic::catch_unwind(|| {
@@ -3030,10 +3553,18 @@ clearAnnotations
             assert!(v.get("action").is_some(), "close should validate: {raw} -> {v}");
             assert_eq!(v["action"]["kind"], "close");
         }
+        for cmd_w in [
+            r#"{"kind":"key","keys":["CMD","W"]}"#,
+            r#"{"kind":"key","keys":["command","w"]}"#,
+            r#"{"kind":"key","key":"CMD+W"}"#,
+        ] {
+            let v = validated(cmd_w.as_bytes());
+            assert_eq!(v["action"]["kind"], "close", "CMD+W must auto-coerce to close tab: {cmd_w} -> {v}");
+            assert_eq!(v["action"]["close_target"], "tab");
+        }
         for bad in [
             r#"{"kind":"close","close_target":"all"}"#,
             r#"{"kind":"close","close_target":"window","app":"../etc/passwd"}"#,
-            r#"{"kind":"key","keys":["CMD","W"]}"#,
             r#"{"kind":"key","keys":["CMD","SHIFT","W"]}"#,
             r#"{"kind":"key","keys":["CMD","Q"]}"#,
         ] {
@@ -3441,10 +3972,13 @@ clearAnnotations
             assert!(!valid(bad), "must reject invalid hold_ms: {bad}");
         }
 
-        // SECURITY INVARIANT: Dangerous OS kill/close/lock/logout chords MUST stay blocked
+        // SECURITY INVARIANT: Dangerous OS kill/close/lock/logout chords MUST stay blocked,
+        // while plain CMD+W auto-coerces cleanly to close(tab).
+        let cmd_w_coerced = validated(br#"{"kind":"key","keys":["CMD","W"]}"#);
+        assert_eq!(cmd_w_coerced["action"]["kind"], "close");
+        assert_eq!(cmd_w_coerced["action"]["close_target"], "tab");
         for blocked in [
             r#"{"kind":"key","keys":["CMD","Q"]}"#,
-            r#"{"kind":"key","keys":["CMD","W"]}"#,
             r#"{"kind":"key","keys":["CMD","ALT","ESC"]}"#,
             r#"{"kind":"key","keys":["CMD","CTRL","Q"]}"#,
             r#"{"kind":"key","keys":["CMD","SHIFT","Q"]}"#,
@@ -3950,5 +4484,241 @@ clearAnnotations
         ] {
             assert!(!valid(bad_insp), "must reject invalid inspect crop: {bad_insp}");
         }
+    }
+
+    #[test]
+    fn bulk_paste_read_memory_actions_bridge_256kb_and_cmd_w_coercion() {
+        use std::ffi::CStr;
+
+        // 1. clean_multiline: allows \n, \r, \t; blocks \0 and bidi controls; enforces max length
+        assert!(clean_multiline("line1\nline2\r\n\tindented", 100));
+        assert!(!clean_multiline("   \n\t  ", 100));
+        assert!(!clean_multiline("abc\0def", 100));
+        assert!(!clean_multiline("abc\u{202E}def", 100));
+        assert!(!clean_multiline("abc\u{2066}def", 100));
+        assert!(!clean_multiline("abc\u{200F}def", 100));
+        assert!(!clean_multiline("12345", 4));
+        assert!(clean_multiline("1234", 4));
+
+        // 2. read_page validation, defaults, compatible aliases, and review
+        let rp_default = validated(br#"{"kind":"read_page"}"#);
+        assert_eq!(rp_default["action"]["kind"], "read_page");
+        assert_eq!(rp_default["action"]["extract_tables"], true);
+        let rp_full = validated(r#"{"kind":"readpage","mode":"FULL","max_screens":"8","extract_tables":"false","goal":"提取账单表格"}"#.as_bytes());
+        assert_eq!(rp_full["action"]["kind"], "read_page");
+        assert_eq!(rp_full["action"]["mode"], "full");
+        assert_eq!(rp_full["action"]["max_screens"], 8);
+        assert_eq!(rp_full["action"]["extract_tables"], false);
+        assert_eq!(rp_full["action"]["goal"], "提取账单表格");
+        for bad in [
+            r#"{"kind":"read_page","mode":"deep"}"#,
+            r#"{"kind":"read_page","max_screens":0}"#,
+            r#"{"kind":"read_page","max_screens":13}"#,
+            &format!(r#"{{"kind":"read_page","goal":"{}"}}"#, "g".repeat(121)),
+            r#"{"kind":"read_page","goal":"sk-proj-secret12345"}"#,
+        ] {
+            assert!(!valid(bad), "read_page must reject {bad}");
+        }
+
+        // 3. recall_memory validation
+        assert!(valid(r#"{"kind":"recall_memory","query":"2026年Q1营收","limit":4}"#));
+        assert!(valid(r#"{"kind":"recall","page_ref":"p_01","table_ref":"t_02","draft_ref":"d_03","section":"summary","limit":"8"}"#));
+        for bad in [
+            r#"{"kind":"recall_memory"}"#,
+            r#"{"kind":"recall_memory","query":"   ","limit":3}"#,
+            r#"{"kind":"recall_memory","page_ref":"page_ref_exceeds_16_chars"}"#,
+            r#"{"kind":"recall_memory","query":"ok","limit":0}"#,
+            r#"{"kind":"recall_memory","query":"ok","limit":9}"#,
+            r#"{"kind":"recall_memory","query":"sk-proj-secret12345"}"#,
+        ] {
+            assert!(!valid(bad), "recall_memory must reject {bad}");
+        }
+
+        // 4. draft_from_memory validation
+        assert!(valid(r#"{"kind":"draft_from_memory","instruction":"生成周报\n包含表格","page_refs":["p1","p2"],"output_format":"markdown","max_tokens":4096}"#));
+        assert!(valid(r#"{"kind":"draft","instruction":"汇总","output_format":"JSON","max_tokens":"256"}"#));
+        let max_refs: Vec<String> = (0..16).map(|i| format!("p{i}")).collect();
+        let too_many_refs: Vec<String> = (0..17).map(|i| format!("p{i}")).collect();
+        assert!(valid(&json!({"kind": "draft_from_memory", "instruction": "ok", "page_refs": max_refs}).to_string()));
+        assert!(!valid(&json!({"kind": "draft_from_memory", "instruction": "ok", "page_refs": too_many_refs}).to_string()));
+        for bad in [
+            r#"{"kind":"draft_from_memory","instruction":""}"#,
+            r#"{"kind":"draft_from_memory","instruction":"ok","output_format":"xml"}"#,
+            r#"{"kind":"draft_from_memory","instruction":"ok","max_tokens":255}"#,
+            r#"{"kind":"draft_from_memory","instruction":"ok","max_tokens":16385}"#,
+            r#"{"kind":"draft_from_memory","instruction":"sk-proj-secret12345"}"#,
+        ] {
+            assert!(!valid(bad), "draft_from_memory must reject {bad}");
+        }
+
+        // 5. paste_text validation (multiline up to 32_768, paired x/y, draft_ref)
+        assert!(valid(r#"{"kind":"paste_text","x":300,"y":400,"text":"第一行\n第二行\t内容","clear_first":true}"#));
+        assert!(valid(r#"{"kind":"bulk_paste","draft_ref":"d_01","clear_first":"false"}"#));
+        assert!(valid(&json!({"kind": "paste_text", "text": "a".repeat(32_768)}).to_string()));
+        assert!(!valid(&json!({"kind": "paste_text", "text": "a".repeat(32_769)}).to_string()));
+        for bad in [
+            r#"{"kind":"paste_text"}"#,
+            r#"{"kind":"paste_text","x":100,"text":"hi"}"#,
+            r#"{"kind":"paste_text","y":100,"text":"hi"}"#,
+            r#"{"kind":"paste_text","x":1001,"y":100,"text":"hi"}"#,
+            "{\"kind\":\"paste_text\",\"text\":\"bad\\u0000text\"}",
+            "{\"kind\":\"paste_text\",\"text\":\"bad\\u202Etext\"}",
+            r#"{"kind":"paste_text","text":"ghp_1234567890abcdef"}"#,
+            r#"{"kind":"paste_text","draft_ref":"too_long_draft_ref_17"}"#,
+        ] {
+            assert!(!valid(bad), "paste_text must reject {bad}");
+        }
+
+        // 6. paste_table validation (<=500 rows, tsv <= 131_072, table_ref, mixed JSON cell types in compatible)
+        assert!(valid(r#"{"kind":"paste_table","x":200,"y":300,"rows":[["项目","金额"],["餐饮","128.5"],["备注",""]],"include_headers":true}"#));
+        assert!(valid(r#"{"kind":"paste_grid","rows":[["A",100,true,null]],"include_headers":"false"}"#));
+        assert!(valid(r#"{"kind":"paste_table","tsv":"col1\tcol2\nval1\tval2"}"#));
+        assert!(valid(r#"{"kind":"paste_table","table_ref":"tbl_01"}"#));
+        let rows_500: Vec<Vec<String>> = (0..500).map(|i| vec![format!("r{i}"), "1".into()]).collect();
+        let rows_501: Vec<Vec<String>> = (0..501).map(|i| vec![format!("r{i}"), "1".into()]).collect();
+        assert!(valid(&json!({"kind": "paste_table", "rows": rows_500}).to_string()));
+        assert!(!valid(&json!({"kind": "paste_table", "rows": rows_501}).to_string()));
+        assert!(!valid(&json!({"kind": "paste_table", "tsv": "a".repeat(131_073)}).to_string()));
+        for bad in [
+            r#"{"kind":"paste_table"}"#,
+            r#"{"kind":"paste_table","rows":[]}"#,
+            r#"{"kind":"paste_table","x":100,"table_ref":"t1"}"#,
+            r#"{"kind":"paste_table","y":100,"table_ref":"t1"}"#,
+            r#"{"kind":"paste_table","rows":[["sk-proj-secret12345"]]}"#,
+            r#"{"kind":"paste_table","tsv":"ghp_1234567890abcdef"}"#,
+        ] {
+            assert!(!valid(bad), "paste_table must reject {bad}");
+        }
+
+        // 7. bridge() 256 KB (262_144 bytes) cap lift via cpt_validate
+        let large_tsv = (0..3000).map(|i| format!("row_{i}\t{}", "x".repeat(22))).collect::<Vec<_>>().join("\n");
+        let large_payload = json!({"kind": "paste_table", "tsv": large_tsv}).to_string();
+        assert!(large_tsv.chars().count() <= 131_072);
+        assert!(large_payload.len() > 65_536 && large_payload.len() <= 262_144, "len={}", large_payload.len());
+        let ptr = unsafe { cpt_validate(large_payload.as_ptr(), large_payload.len()) };
+        assert!(!ptr.is_null(), "bridge must accept >65_536 and <=262_144 byte payloads");
+        let parsed_large: serde_json::Value = serde_json::from_str(unsafe { CStr::from_ptr(ptr) }.to_str().unwrap()).unwrap();
+        unsafe { cpt_free(ptr) };
+        assert_eq!(parsed_large["action"]["kind"], "paste_table");
+
+        let oversized_payload = json!({"kind": "paste_table", "tsv": "a".repeat(262_200)}).to_string();
+        assert!(oversized_payload.len() > 262_144);
+        let null_ptr = unsafe { cpt_validate(oversized_payload.as_ptr(), oversized_payload.len()) };
+        assert!(null_ptr.is_null(), "bridge must reject payloads >262_144 bytes");
+
+        // 8. review() rules for all 5 new actions
+        for readonly_json in [
+            r#"{"kind":"read_page","mode":"full"}"#,
+            r#"{"kind":"recall_memory","query":"预算"}"#,
+            r#"{"kind":"draft_from_memory","instruction":"写摘要"}"#,
+        ] {
+            let mut c = ctx(readonly_json);
+            c.strict = true;
+            let (d, reason, risk) = review(&c);
+            assert_eq!(d, Decision::Allow);
+            assert_eq!(reason, "只读");
+            assert_eq!(risk, RiskLevel::Low);
+
+            c.secure = true;
+            let (ds, _, rs) = review(&c);
+            assert_eq!(ds, Decision::Block);
+            assert_eq!(rs, RiskLevel::High);
+        }
+        for paste_json in [
+            r#"{"kind":"paste_text","text":"普通正文"}"#,
+            r#"{"kind":"paste_table","rows":[["A","B"],["1","2"]]}"#,
+        ] {
+            let mut c = ctx(paste_json);
+            assert_eq!(review(&c).0, Decision::Allow);
+            c.strict = true;
+            assert_eq!(review(&c).0, Decision::Confirm);
+            c.strict = false;
+            c.secure = true;
+            assert_eq!(review(&c).0, Decision::Block);
+            c.secure = false;
+            c._bundle = "com.1password.mac".into();
+            assert_eq!(review(&c).0, Decision::Block);
+        }
+
+        // 8b. Terminal review() checks PasteTable tsv/rows and unresolved draft_ref/table_ref
+        for term_confirm in [
+            r#"{"kind":"paste_text","text":"rm -rf /tmp/foo"}"#,
+            r#"{"kind":"paste_text","draft_ref":"d_01"}"#,
+            r#"{"kind":"paste_table","tsv":"echo ok\nsudo reboot"}"#,
+            r#"{"kind":"paste_table","rows":[["step","cmd"],["1","rm -rf /tmp/foo"]]}"#,
+            r#"{"kind":"paste_table","rows":[["rm","-rf","/tmp/foo"]]}"#,
+            r#"{"kind":"paste_table","table_ref":"t_01"}"#,
+        ] {
+            let mut c = ctx(term_confirm);
+            c._bundle = "com.apple.Terminal".into();
+            let (d, _, risk) = review(&c);
+            assert_eq!(d, Decision::Confirm, "terminal paste must require confirm: {term_confirm}");
+            assert_eq!(risk, RiskLevel::High);
+        }
+        // Safe inline paste_table in Terminal and ref-based paste in non-terminal apps stay allowed
+        let mut safe_term_table = ctx(r#"{"kind":"paste_table","rows":[["col","val"],["name","alice"]]}"#);
+        safe_term_table._bundle = "com.apple.Terminal".into();
+        assert_eq!(review(&safe_term_table).0, Decision::Allow);
+        let mut excel_ref = ctx(r#"{"kind":"paste_table","table_ref":"t_01"}"#);
+        excel_ref._bundle = "com.microsoft.Excel".into();
+        assert_eq!(review(&excel_ref).0, Decision::Allow);
+        let mut notes_ref = ctx(r#"{"kind":"paste_text","draft_ref":"d_01"}"#);
+        notes_ref._bundle = "com.apple.Notes".into();
+        assert_eq!(review(&notes_ref).0, Decision::Allow);
+
+        // 8c. FR-3: agilebits.onepassword7 prefix, Close(app:"Passwords"), extra vault markers, and AXSecureTextField role
+        for vault_bundle in [
+            "com.agilebits.onepassword7",
+            "com.agilebits.onepassword-osx",
+            "in.sinew.Enpass-Desktop",
+            "com.nordpass.macos",
+            "me.proton.pass.electron",
+            "org.keepassx.keepassxc",
+        ] {
+            let mut vb = ctx(r#"{"kind":"paste_text","text":"abc"}"#);
+            vb._bundle = vault_bundle.into();
+            assert_eq!(review(&vb).0, Decision::Block, "vault bundle must block: {vault_bundle}");
+        }
+        for vault_app in ["Passwords", "OnePassword", "Enpass", "NordPass", "ProtonPass", "KeePass"] {
+            let close_payload = json!({"kind": "close", "close_target": "app", "app": vault_app}).to_string();
+            let mut vc = ctx(&close_payload);
+            vc._bundle = "com.apple.Safari".into();
+            assert_eq!(review(&vc).0, Decision::Block, "closing vault app must block: {vault_app}");
+        }
+        let mut sec_role = ctx(r#"{"kind":"paste_text","text":"hello"}"#);
+        sec_role.secure = false;
+        sec_role._role = "AXSecureTextField".into();
+        assert_eq!(review(&sec_role).0, Decision::Block);
+        assert_eq!(review(&sec_role).2, RiskLevel::High);
+
+        // 9. CMD+W auto-coercion + tokenizer DSL parity
+        for raw_cmd_w in [
+            r#"{"kind":"key","keys":["CMD","W"]}"#,
+            r#"{"kind":"key","keys":["W","CMD"]}"#,
+            r#"{"kind":"key","keys":["⌘","w"]}"#,
+        ] {
+            let v = validated(raw_cmd_w.as_bytes());
+            assert_eq!(v["action"]["kind"], "close");
+            assert_eq!(v["action"]["close_target"], "tab");
+        }
+        assert!(!valid(r#"{"kind":"key","keys":["CMD","W"],"hold_ms":100}"#));
+        assert!(!valid(r#"{"kind":"key","keys":["CMD","Q"]}"#));
+
+        let dsl_cmd_w = tokenizer::parse_dsl(b"key CMD+W");
+        assert_eq!(dsl_cmd_w["commands"][0]["action"]["kind"], "close");
+        assert_eq!(dsl_cmd_w["commands"][0]["action"]["close_target"], "tab");
+
+        let dsl_new = tokenizer::parse_dsl(
+            "read_page full 提取表格\nrecall_memory 营收\ndraft_from_memory 写周报\npaste_text 100,200 你好\npaste_table 300,400 tbl_01\n".as_bytes(),
+        );
+        assert!(dsl_new.get("error").is_none(), "dsl_new error: {dsl_new}");
+        let cmds = dsl_new["commands"].as_array().unwrap();
+        assert_eq!(cmds.len(), 5);
+        assert_eq!(cmds[0]["action"]["kind"], "read_page");
+        assert_eq!(cmds[0]["action"]["mode"], "full");
+        assert_eq!(cmds[1]["action"]["kind"], "recall_memory");
+        assert_eq!(cmds[2]["action"]["kind"], "draft_from_memory");
+        assert_eq!(cmds[3]["action"]["kind"], "paste_text");
+        assert_eq!(cmds[4]["action"]["kind"], "paste_table");
     }
 }

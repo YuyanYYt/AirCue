@@ -708,6 +708,7 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
 
     func connect() async throws {
         socket.resume()
+        let silenceDurationMs = (SpeedProfile.current == .ultraFast) ? 180 : 300
         let sessionPayload: [String: Any] = [
             "modalities": ["text"],
             "instructions": "你是实时语音转写通道，只忠实识别用户语音。",
@@ -717,7 +718,7 @@ final class CustomRealtimeWSSpeech: SpeechTransport, @unchecked Sendable {
                 "type": "server_vad",
                 "threshold": 0.4,
                 "prefix_padding_ms": 180,
-                "silence_duration_ms": 300
+                "silence_duration_ms": silenceDurationMs
             ]
         ]
         let event: [String: Any] = [

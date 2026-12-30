@@ -96,14 +96,18 @@ final class ArkSpeech: @unchecked Sendable {
         }
         return SpeechPacket(text:result["text"] as? String ?? "",parts:parts,last:flags&2 != 0)
     }
-    static func connectMetadata(hotwords: [String] = []) -> [String: Any] {
+    static func connectMetadata(
+        hotwords: [String] = [],
+        speedProfile: SpeedProfile = SpeedProfile.current
+    ) -> [String: Any] {
+        let endWindowSize = (speedProfile == .ultraFast) ? 180 : 320
         var request: [String: Any] = [
             "model_name": Self.modelName,
             "enable_itn": true,
             "enable_punc": true,
             "show_utterances": true,
             "enable_nonstream": true,
-            "end_window_size": 320,
+            "end_window_size": endWindowSize,
             "result_type": "full"
         ]
         let cleanHotwords = VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)

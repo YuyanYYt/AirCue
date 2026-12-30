@@ -237,6 +237,12 @@ final class EndpointTelemetryGovernor: @unchecked Sendable {
 
     func adaptiveHedgeDelayMs(endpointKey: String, model: String, isMultiImage: Bool) -> Int {
         let rollingP85 = rollingP85Ms(endpointKey: endpointKey, model: model, isMultiImage: isMultiImage)
+        if SpeedProfile.current == .ultraFast {
+            if isMultiImage {
+                return max(1200, min(3400, rollingP85 ?? 1400))
+            }
+            return max(650, min(2600, rollingP85 ?? 800))
+        }
         if isMultiImage {
             return max(1850, min(3400, rollingP85 ?? 2100))
         }

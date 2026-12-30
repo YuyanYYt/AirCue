@@ -103,7 +103,11 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                         "我想","我要","你来","你","能不能","能否","试着","尝试一下","尝试","试试","帮我","给我","替我","让他","让它"]) {break}
         }
         let explicit=remove(["打开一下","切换到","切换至","启动","打开","切到","进入","open ","switch to "])
-        if explicit { _=remove(["我的","一下","一个","那个","这个"]) } else { _=remove(["改用","换成","改成","换用","通过","去","在","使用","用","那个","这个"]) }
+        if explicit {
+            while remove(["我的","一下","一个","那个","这个"]) {}
+        } else {
+            _=remove(["改用","换成","改成","换用","通过","去","在","使用","用","那个","这个"])
+        }
         return (s,explicit)
     }
     func onlyLaunch(_ goal:String) -> Bool {
@@ -288,62 +292,232 @@ struct AppTarget: Identifiable, Hashable, Sendable {
 
 @MainActor
 final class AppCatalog {
+    static let cacheTTL: Duration = .seconds(30)
+
+    private struct Snapshot: Sendable {
+        let all: [AppTarget]
+        let parents: [String: String]
+    }
+
     private(set) var all = [AppTarget]()
-    private var parents=[String:String]()
-    func primaryID(_ id:String)->String {parents[id] ?? id}
-    var names: [String] { all.map(\.name) }
-    func refresh() {
-        let workspace=NSWorkspace.shared
-        // Launch Services resolves the user's chosen browser locally. The
-        // placeholder is never opened and does not perform a network request.
-        let browser=workspace.urlForApplication(toOpen:URL(string:"https://example.invalid/")!)
-        let webPaths=Set(workspace.urlsForApplications(toOpen:URL(string:"https://example.invalid/")!).map(\.standardizedFileURL))
-        let browserID=browser.flatMap {Bundle(url:$0)?.bundleIdentifier}
-        let mailApp=workspace.urlForApplication(toOpen:URL(string:"mailto:example@example.invalid")!)
-        let mailPaths=Set(workspace.urlsForApplications(toOpen:URL(string:"mailto:example@example.invalid")!).map(\.standardizedFileURL))
-        let mailID=mailApp.flatMap {Bundle(url:$0)?.bundleIdentifier}
-        var targets=[String:AppTarget]()
-        func add(id:String?, name:String?, path:URL?) {
-            guard let id, !AppTarget.blocked(id), let name, !name.isEmpty, let path, path.isFileURL,
-                  path.pathExtension=="app", targets[id] == nil else { return }
-            let bundle=Bundle(url:path)
-            let localized=["CFBundleName","CFBundleDisplayName"].flatMap {key in
-                [bundle?.object(forInfoDictionaryKey:key) as? String,bundle?.infoDictionary?[key] as? String]
-            }.compactMap{$0}.filter{!$0.isEmpty && $0.count<=80}
-            let extras=Set(localized).subtracting([name,path.deletingPathExtension().lastPathComponent])
-            let stdPath=path.standardizedFileURL
-            targets[id]=AppTarget(id:id,name:name,path:path,defaultBrowser:id==browserID,defaultMail:id==mailID,
-                                  localNames:extras.sorted(),handlesWeb:webPaths.contains(stdPath),
-                                  handlesMail:mailPaths.contains(stdPath),
-                                  capabilities:AppCapabilities(info:bundle?.infoDictionary ?? [:]))
-        }
-        for app in workspace.runningApplications where app.activationPolicy == .regular {
-            add(id:app.bundleIdentifier,name:app.localizedName,path:app.bundleURL)
-        }
-        let fm=FileManager.default
-        if let browser {
-            add(id:browserID,name:fm.displayName(atPath:browser.path).replacingOccurrences(of:".app",with:""),path:browser)
-        }
-        let roots=["/Applications","/System/Applications","/Applications/Utilities","/System/Applications/Utilities",
-                   fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-        for root in roots {
-            let entries=(try? fm.contentsOfDirectory(at:URL(fileURLWithPath:root),includingPropertiesForKeys:[.localizedNameKey],options:[.skipsHiddenFiles])) ?? []
-            for url in entries where url.pathExtension=="app" {
-                guard let bundle=Bundle(url:url), let id=bundle.bundleIdentifier,
-                      !AppTarget.blocked(id), targets[id] == nil,
-                      bundle.object(forInfoDictionaryKey:"LSUIElement") as? Bool != true,
-                      bundle.object(forInfoDictionaryKey:"LSBackgroundOnly") as? Bool != true else {continue}
-                var name=fm.displayName(atPath:url.path)
-                if name.lowercased().hasSuffix(".app") { name=String(name.dropLast(4)) }
-                add(id:id,name:name,path:url)
+    private var parents = [String: String]()
+    private(set) var appCatalogDirty = true
+    private var lastRefreshedAt: ContinuousClock.Instant?
+    private var refreshGeneration: UInt64 = 0
+    private var appliedGeneration: UInt64 = 0
+    private var backgroundRefreshTask: Task<Void, Never>?
+    var onCatalogUpdated: (@MainActor () -> Void)?
+    nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
+
+    init() {
+        let center = NSWorkspace.shared.notificationCenter
+        let launchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.markDirty()
             }
         }
-        let installed=Array(targets.values)
-        parents.removeAll(keepingCapacity:true)
-        for target in installed where target.path.path.contains(".app/Contents/") {
-            parents[target.id]=AppTarget.enclosingID(of:target,in:installed)
+        let terminateObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.markDirty()
+            }
         }
-        all=installed.filter{parents[$0.id]==nil}.sorted{$0.name.localizedStandardCompare($1.name) == .orderedAscending}
+        workspaceObservers = [launchObserver, terminateObserver]
+    }
+
+    deinit {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        backgroundRefreshTask?.cancel()
+    }
+
+    func markDirty() {
+        appCatalogDirty = true
+        refreshGeneration &+= 1
+    }
+
+    func primaryID(_ id: String) -> String { parents[id] ?? id }
+    var names: [String] { all.map(\.name) }
+
+    private var isCacheStale: Bool {
+        guard let lastRefreshedAt else { return true }
+        return lastRefreshedAt.duration(to: .now) >= Self.cacheTTL
+    }
+
+    func refresh(forceSync: Bool = false) {
+        if forceSync || all.isEmpty {
+            if forceSync {
+                backgroundRefreshTask?.cancel()
+                backgroundRefreshTask = nil
+                refreshGeneration &+= 1
+            }
+            let gen = refreshGeneration
+            let snapshot = Self.scanCatalogSnapshot()
+            applySnapshot(snapshot, generation: gen)
+            return
+        }
+        guard appCatalogDirty || isCacheStale else { return }
+        mergeRunningApplicationsFast()
+        scheduleBackgroundRefresh()
+    }
+
+    func refreshAsync() async {
+        let startGen = refreshGeneration
+        let snapshot = await Task.detached(priority: .utility) {
+            Self.scanCatalogSnapshot()
+        }.value
+        guard !Task.isCancelled else { return }
+        if applySnapshot(snapshot, generation: startGen) {
+            onCatalogUpdated?()
+        }
+    }
+
+    @discardableResult
+    private func applySnapshot(_ snapshot: Snapshot, generation: UInt64) -> Bool {
+        guard generation >= appliedGeneration else { return false }
+        appliedGeneration = generation
+        parents = snapshot.parents
+        all = snapshot.all
+        lastRefreshedAt = .now
+        appCatalogDirty = (refreshGeneration != generation)
+        return true
+    }
+
+    /// Sub-millisecond MainActor patch folding in any newly launched regular app before the
+    /// off-MainActor full directory scan finishes, preventing stale-miss on newly opened apps.
+    private func mergeRunningApplicationsFast() {
+        var existingIDs = Set(all.map(\.id))
+        var appended = false
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let id = app.bundleIdentifier, !AppTarget.blocked(id),
+                  !existingIDs.contains(id), parents[id] == nil,
+                  let name = app.localizedName, !name.isEmpty,
+                  let path = app.bundleURL, path.isFileURL, path.pathExtension == "app" else {
+                continue
+            }
+            let bundle = Bundle(url: path)
+            let localized = ["CFBundleName", "CFBundleDisplayName"].flatMap { key in
+                [bundle?.object(forInfoDictionaryKey: key) as? String, bundle?.infoDictionary?[key] as? String]
+            }.compactMap { $0 }.filter { !$0.isEmpty && $0.count <= 80 }
+            let extras = Set(localized).subtracting([name, path.deletingPathExtension().lastPathComponent])
+            let target = AppTarget(
+                id: id,
+                name: name,
+                path: path,
+                defaultBrowser: false,
+                defaultMail: false,
+                localNames: extras.sorted(),
+                handlesWeb: false,
+                handlesMail: false,
+                capabilities: AppCapabilities(info: bundle?.infoDictionary ?? [:])
+            )
+            all.append(target)
+            existingIDs.insert(id)
+            appended = true
+        }
+        if appended {
+            all.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    private func scheduleBackgroundRefresh() {
+        guard backgroundRefreshTask == nil else { return }
+        let startGen = refreshGeneration
+        backgroundRefreshTask = Task { @MainActor [weak self] in
+            let snapshot = await Task.detached(priority: .utility) {
+                Self.scanCatalogSnapshot()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.backgroundRefreshTask = nil
+            if self.applySnapshot(snapshot, generation: startGen) {
+                self.onCatalogUpdated?()
+            }
+            if self.appCatalogDirty {
+                self.scheduleBackgroundRefresh()
+            }
+        }
+    }
+
+    private nonisolated static func scanCatalogSnapshot() -> Snapshot {
+        let workspace = NSWorkspace.shared
+        // Launch Services resolves the user's chosen browser locally. The
+        // placeholder is never opened and does not perform a network request.
+        let browser = workspace.urlForApplication(toOpen: URL(string: "https://example.invalid/")!)
+        let webPaths = Set(workspace.urlsForApplications(toOpen: URL(string: "https://example.invalid/")!).map(\.standardizedFileURL))
+        let browserID = browser.flatMap { Bundle(url: $0)?.bundleIdentifier }
+        let mailApp = workspace.urlForApplication(toOpen: URL(string: "mailto:example@example.invalid")!)
+        let mailPaths = Set(workspace.urlsForApplications(toOpen: URL(string: "mailto:example@example.invalid")!).map(\.standardizedFileURL))
+        let mailID = mailApp.flatMap { Bundle(url: $0)?.bundleIdentifier }
+        var targets = [String: AppTarget]()
+        func add(id: String?, name: String?, path: URL?) {
+            guard let id, !AppTarget.blocked(id), let name, !name.isEmpty, let path, path.isFileURL,
+                  path.pathExtension == "app", targets[id] == nil else { return }
+            let bundle = Bundle(url: path)
+            let localized = ["CFBundleName", "CFBundleDisplayName"].flatMap { key in
+                [bundle?.object(forInfoDictionaryKey: key) as? String, bundle?.infoDictionary?[key] as? String]
+            }.compactMap { $0 }.filter { !$0.isEmpty && $0.count <= 80 }
+            let extras = Set(localized).subtracting([name, path.deletingPathExtension().lastPathComponent])
+            let stdPath = path.standardizedFileURL
+            targets[id] = AppTarget(
+                id: id,
+                name: name,
+                path: path,
+                defaultBrowser: id == browserID,
+                defaultMail: id == mailID,
+                localNames: extras.sorted(),
+                handlesWeb: webPaths.contains(stdPath),
+                handlesMail: mailPaths.contains(stdPath),
+                capabilities: AppCapabilities(info: bundle?.infoDictionary ?? [:])
+            )
+        }
+        for app in workspace.runningApplications where app.activationPolicy == .regular {
+            add(id: app.bundleIdentifier, name: app.localizedName, path: app.bundleURL)
+        }
+        let fm = FileManager()
+        if let browser {
+            add(id: browserID, name: fm.displayName(atPath: browser.path).replacingOccurrences(of: ".app", with: ""), path: browser)
+        }
+        let roots = [
+            "/Applications",
+            "/System/Applications",
+            "/Applications/Utilities",
+            "/System/Applications/Utilities",
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+        ]
+        for root in roots {
+            let entries = (try? fm.contentsOfDirectory(
+                at: URL(fileURLWithPath: root),
+                includingPropertiesForKeys: [.localizedNameKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            for url in entries where url.pathExtension == "app" {
+                guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
+                      !AppTarget.blocked(id), targets[id] == nil,
+                      bundle.object(forInfoDictionaryKey: "LSUIElement") as? Bool != true,
+                      bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { continue }
+                var name = fm.displayName(atPath: url.path)
+                if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+                add(id: id, name: name, path: url)
+            }
+        }
+        let installed = Array(targets.values)
+        var scannedParents = [String: String]()
+        for target in installed where target.path.path.contains(".app/Contents/") {
+            scannedParents[target.id] = AppTarget.enclosingID(of: target, in: installed)
+        }
+        let sortedAll = installed
+            .filter { scannedParents[$0.id] == nil }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return Snapshot(all: sortedAll, parents: scannedParents)
     }
     func resolve(_ name:String) throws -> AppTarget {
         let found=all.filter{$0.matches(name)}
@@ -484,7 +658,166 @@ struct DesktopCapture: Sendable {
     init(replyBackdrop: ReplyBackdrop? = nil) { self.replyBackdrop = replyBackdrop }
     let inspector=AXInspector()
     let frameSlot=FrameSlot()
+    private final class RingControlBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+        private var desiredHz: Double = 0
+
+        func begin(hz: Double) -> UInt64 {
+            lock.withLock {
+                generation &+= 1
+                desiredHz = hz
+                return generation
+            }
+        }
+
+        func isCurrent(_ token: UInt64) -> Bool {
+            lock.withLock { generation == token }
+        }
+
+        var currentDesiredHz: Double {
+            lock.withLock { desiredHz }
+        }
+    }
+
+    private let frameRing = DisplayFrameRing()
+    private let ringControl = RingControlBox()
     private let backdropRateLimiter = BackdropRateLimiter()
+
+    private static func isCaptureRingSurfaceSafe() -> Bool {
+        guard CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return false
+        }
+        if let frontApp = NSWorkspace.shared.frontmostApplication {
+            if frontApp.processIdentifier == getpid() {
+                return false
+            }
+            let bundle = frontApp.bundleIdentifier ?? ""
+            if AppTarget.blocked(bundle)
+                || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func setCaptureRingRate(hz: Double) async {
+        let normalized = (hz.isFinite && hz > 0) ? hz : 0
+        let token = ringControl.begin(hz: normalized)
+        if normalized <= 0 {
+            await frameRing.setRate(hz: 0)
+            return
+        }
+        guard Self.isCaptureRingSurfaceSafe() else {
+            _ = ringControl.begin(hz: 0)
+            await frameRing.setRate(hz: 0)
+            return
+        }
+        if frameRing.isRunning {
+            await frameRing.setRate(hz: normalized)
+            if !ringControl.isCurrent(token) && ringControl.currentDesiredHz <= 0 {
+                frameRing.stop()
+            }
+            return
+        }
+        guard let (available, ownApps) = try? await fetchShareableContent(
+            onScreenWindowsOnly: false,
+            retryOnEmptyDisplays: false
+        ), !available.displays.isEmpty, !ownApps.isEmpty else {
+            return
+        }
+        guard ringControl.isCurrent(token), !Task.isCancelled, Self.isCaptureRingSurfaceSafe() else {
+            if ringControl.currentDesiredHz <= 0 {
+                frameRing.stop()
+            }
+            return
+        }
+        let refPoint = CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
+        guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
+            ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? available.displays.first else {
+            return
+        }
+        let size = Self.dimensions(display.frame, limit: 1568)
+        try? await frameRing.ensureActive(
+            display: display,
+            ownApps: ownApps,
+            size: size,
+            hz: normalized
+        )
+        if !ringControl.isCurrent(token) && ringControl.currentDesiredHz <= 0 {
+            frameRing.stop()
+        }
+    }
+
+    func purgeCaptureRing() {
+        frameRing.purge()
+    }
+
+    func stopCaptureRing() {
+        _ = ringControl.begin(hz: 0)
+        frameRing.stop()
+    }
+
+    private static func cropWindow(
+        from displayImage: CGImage,
+        displayBounds: CGRect,
+        windowBounds: CGRect
+    ) -> (image: CGImage, bounds: CGRect)? {
+        guard displayImage.width > 0, displayImage.height > 0,
+              displayBounds.width > 0, displayBounds.height > 0 else { return nil }
+        let clipped = windowBounds.intersection(displayBounds)
+        guard !clipped.isNull, !clipped.isEmpty,
+              clipped.width >= 32, clipped.height >= 32 else { return nil }
+        let scaleX = CGFloat(displayImage.width) / displayBounds.width
+        let scaleY = CGFloat(displayImage.height) / displayBounds.height
+        let pxX = max(0, Int(((clipped.minX - displayBounds.minX) * scaleX).rounded(.down)))
+        let pxY = max(0, Int(((clipped.minY - displayBounds.minY) * scaleY).rounded(.down)))
+        let pxW = min(displayImage.width - pxX, max(2, Int((clipped.width * scaleX).rounded())))
+        let pxH = min(displayImage.height - pxY, max(2, Int((clipped.height * scaleY).rounded())))
+        guard pxW >= 16, pxH >= 16,
+              let cropped = displayImage.cropping(to: CGRect(x: pxX, y: pxY, width: pxW, height: pxH)) else {
+            return nil
+        }
+        return (cropped, clipped)
+    }
+
+    private func pullHotRingFrame(
+        displayID: CGDirectDisplayID,
+        displayBounds: CGRect,
+        targetSize: (width: Int, height: Int),
+        notBeforeNs: UInt64 = 0,
+        minResolutionFraction: CGFloat = 0.9
+    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64)? {
+        guard SpeedProfile.current == .ultraFast,
+              frameRing.isRunning,
+              Self.isCaptureRingSurfaceSafe(),
+              displayBounds.width > 0, displayBounds.height > 0,
+              let pulled = frameRing.pullLatest(
+                  displayID: displayID,
+                  notBeforeNs: notBeforeNs,
+                  maxAgeNs: 180_000_000
+              ),
+              WindowFrames.hasContent(luma320x200: pulled.luma320x200),
+              pulled.image.width > 0, pulled.image.height > 0 else {
+            return nil
+        }
+        let minW = Int((CGFloat(targetSize.width) * minResolutionFraction).rounded(.down))
+        let minH = Int((CGFloat(targetSize.height) * minResolutionFraction).rounded(.down))
+        guard pulled.image.width >= max(2, minW), pulled.image.height >= max(2, minH) else {
+            return nil
+        }
+        let dispAR = Double(displayBounds.width) / Double(displayBounds.height)
+        let imgAR = Double(pulled.image.width) / Double(pulled.image.height)
+        guard abs(imgAR / dispAR - 1.0) <= 0.02 else {
+            return nil
+        }
+        return pulled
+    }
 
     private final class BackdropRateLimiter: @unchecked Sendable {
         private let lock = NSLock()
@@ -571,8 +904,9 @@ struct DesktopCapture: Sendable {
                 || (prefs.effectiveWebRTCOverride.map { LiveModelRouting.isOpenAILive(baseURL: $0, model: prefs.effectiveWebRTCModel) } ?? false)
             ))
         let detailed = !isGPTLive && !prefs.strict && (prefs.apiProtocol.isRealtimeProtocol || prefs.usesWebRTCVoiceSession)
-        let baseLimit = max(detailed ? 1568 : 0, prefs.pace.imageLimit)
-        let baseQuality = max(detailed ? 0.82 : 0, prefs.pace.jpegQuality)
+        let ultraFastFloor = SpeedProfile.current == .ultraFast
+        let baseLimit = max((detailed || ultraFastFloor) ? 1568 : 0, prefs.pace.imageLimit)
+        let baseQuality = max(detailed ? 0.82 : (ultraFastFloor ? 0.78 : 0), prefs.pace.jpegQuality)
         let finalLimit = overrideLimit.map { max(2, $0) } ?? baseLimit
         let finalQuality = overrideQuality.map { min(1.0, max(0.1, Double($0))) } ?? baseQuality
         return (finalLimit, finalQuality)
@@ -836,9 +1170,11 @@ struct DesktopCapture: Sendable {
 
     func markActionCompleted() {
         frameSlot.invalidateCachedFrame()
+        frameRing.purge()
     }
     func invalidateSlot() {
         frameSlot.invalidate()
+        frameRing.purge()
         shareableCache.invalidate()
         backdropShareableCache.invalidate()
     }
@@ -916,17 +1252,16 @@ struct DesktopCapture: Sendable {
         }
     }
     func observe(pid:pid_t,limit:Int,quality:Double=0.72,notBeforeNs:UInt64=0,slot:FrameSlot?=nil) async throws -> Observation {
-        _ = notBeforeNs
         _ = slot
         // Release any lingering single-window SCStream so macOS never shows a per-app sharing icon in the menu bar.
         frameSlot.invalidate()
-        do {return try await captureDesktop(requestedPID:pid,limit:limit,quality:quality)}
+        do {return try await captureDesktop(requestedPID:pid,limit:limit,quality:quality,notBeforeNs:notBeforeNs)}
         catch {
             if let transient=Self.transientCaptureError(error as NSError) {throw transient}
             throw error
         }
     }
-    private func captureDesktop(requestedPID:pid_t,limit:Int,quality:Double) async throws -> Observation {
+    private func captureDesktop(requestedPID:pid_t,limit:Int,quality:Double,notBeforeNs:UInt64=0) async throws -> Observation {
         try Task.checkCancellation()
         guard CGPreflightScreenCaptureAccess(),AXIsProcessTrusted() else { throw DiveError("需要屏幕录制与辅助功能权限。") }
         guard !IsSecureEventInputEnabled(), !AudioInputGuard.shared.isScreenLocked else { throw WindowTransition.focusUnavailable }
@@ -1044,6 +1379,16 @@ struct DesktopCapture: Sendable {
                     throw WindowTransition.changing
                 }
             }
+        } else if !ownMenu, let hot = pullHotRingFrame(
+            displayID: display.displayID,
+            displayBounds: displayBounds,
+            targetSize: size,
+            notBeforeNs: notBeforeNs
+        ) {
+            cg = hot.image
+            route = "SC.ring"
+            limited = false
+            captureTicks = hot.capturedNs
         } else {
             (cg, route, limited) = try await WindowFrames.captureDesktop(
                 display: display,
@@ -1811,24 +2156,42 @@ struct DesktopCapture: Sendable {
         } else {
             size = Self.dimensions(display.frame, limit: limit)
         }
-        let captureTicks = DispatchTime.now().uptimeNanoseconds
-        guard let (cg, _, limited) = try? await WindowFrames.captureDesktop(
-            display: display,
-            available: available,
-            excludedWindows: excluded,
-            onlyWindow: nil,
-            ownApps: ownApps,
-            size: size,
-            validate: {
-                try Task.checkCancellation()
-                guard CGPreflightScreenCaptureAccess(),
-                      AXIsProcessTrusted(),
-                      !IsSecureEventInputEnabled(),
-                      !AudioInputGuard.shared.isScreenLocked else {
-                    throw WindowTransition.changing
+        let captureTicks: UInt64
+        let cg: CGImage
+        let luma: [UInt8]
+        if exactSize == nil,
+           let hot = pullHotRingFrame(
+               displayID: display.displayID,
+               displayBounds: display.frame,
+               targetSize: size,
+               minResolutionFraction: 0.85
+           ) {
+            captureTicks = hot.capturedNs
+            cg = hot.image
+            luma = hot.luma320x200
+        } else {
+            captureTicks = DispatchTime.now().uptimeNanoseconds
+            guard let (shot, _, limited) = try? await WindowFrames.captureDesktop(
+                display: display,
+                available: available,
+                excludedWindows: excluded,
+                onlyWindow: nil,
+                ownApps: ownApps,
+                size: size,
+                validate: {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
                 }
-            }
-        ), !limited else { return nil }
+            ), !limited else { return nil }
+            cg = shot
+            guard let computed = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
+            luma = computed
+        }
 
         // Post-capture TOCTOU verification: reject if foreground app/window/vault/security state changed mid-capture.
         guard let postSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
@@ -1837,7 +2200,6 @@ struct DesktopCapture: Sendable {
               postSurface.bundle == preSurface.bundle else {
             return nil
         }
-        guard let luma = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
         if replyBackdrop != nil, ownApps.contains(where: { $0.processID == ownPID }), !Task.isCancelled,
            !AudioInputGuard.shared.isScreenLocked,
            isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: display.frame) {
@@ -2026,6 +2388,112 @@ struct DesktopCapture: Sendable {
             }
         }
         return NativeROICapture(image: cg, roiGlobal: alignedGlobal, backingScale: scale)
+    }
+
+    /// Lightweight zero-AX pixel capture helper for `PageReader` Tier 3 burst scroll scans
+    /// (`~18ms`, bypassing 160ms AX tree BFS). Reuses full-display `WindowFrames.captureDesktop`
+    /// with `onlyWindow: nil` (avoiding the 37pt `including: [onlyWindow]` offset) and crops in-memory.
+    func captureFastPixelsForScan(
+        pid: pid_t,
+        windowBounds: CGRect,
+        limit: Int = 1568,
+        notBeforeNs: UInt64 = 0
+    ) async throws -> (image: CGImage, luma: [UInt8], bounds: CGRect) {
+        try Task.checkCancellation()
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+            throw DiveError("需要屏幕录制与辅助功能权限。")
+        }
+        guard !IsSecureEventInputEnabled(), !AudioInputGuard.shared.isScreenLocked else {
+            throw WindowTransition.focusUnavailable
+        }
+        let ownPID = getpid()
+        guard let preSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID) else {
+            throw WindowTransition.focusUnavailable
+        }
+        let (available, ownApps) = try await fetchShareableContent(
+            onScreenWindowsOnly: false,
+            retryOnEmptyDisplays: false
+        )
+        guard !available.displays.isEmpty else {
+            throw DiveError("未找到可采集的显示器。")
+        }
+        let targetWinBounds = (!windowBounds.isNull && !windowBounds.isEmpty && windowBounds.width >= 32 && windowBounds.height >= 32)
+            ? windowBounds
+            : preSurface.window.bounds
+        let refPoint = targetWinBounds.center
+        guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
+            ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            ?? available.displays.first else {
+            throw DiveError("未找到可采集的显示器。")
+        }
+        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+        let clampedLimit = max(640, limit)
+        let size = Self.dimensions(display.frame, limit: clampedLimit)
+        let fullCG: CGImage
+        let hotDisplayLuma: [UInt8]?
+        if let hot = pullHotRingFrame(
+            displayID: display.displayID,
+            displayBounds: display.frame,
+            targetSize: size,
+            notBeforeNs: notBeforeNs
+        ) {
+            fullCG = hot.image
+            hotDisplayLuma = hot.luma320x200
+        } else {
+            let (shot, _, limited) = try await WindowFrames.captureDesktop(
+                display: display,
+                available: available,
+                excludedWindows: excluded,
+                onlyWindow: nil,
+                ownApps: ownApps,
+                size: size
+            ) {
+                try Task.checkCancellation()
+                guard CGPreflightScreenCaptureAccess(),
+                      AXIsProcessTrusted(),
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked else {
+                    throw WindowTransition.changing
+                }
+            }
+            guard !limited else {
+                throw WindowTransition.notShared
+            }
+            fullCG = shot
+            hotDisplayLuma = nil
+        }
+        try Task.checkCancellation()
+        guard let postSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
+              postSurface.pid == preSurface.pid,
+              postSurface.window.id == preSurface.window.id,
+              postSurface.bundle == preSurface.bundle else {
+            throw WindowTransition.changing
+        }
+        let finalCG: CGImage
+        let finalBounds: CGRect
+        let luma: [UInt8]
+        if let cropped = Self.cropWindow(
+            from: fullCG,
+            displayBounds: display.frame,
+            windowBounds: targetWinBounds
+        ) {
+            finalCG = cropped.image
+            finalBounds = cropped.bounds
+            if let hotDisplayLuma, cropped.bounds.close(to: display.frame, tolerance: 1.0) {
+                luma = hotDisplayLuma
+            } else {
+                luma = try Picture.luma(finalCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
+            }
+        } else {
+            finalCG = fullCG
+            finalBounds = display.frame
+            if let hotDisplayLuma {
+                luma = hotDisplayLuma
+            } else {
+                luma = try Picture.luma(finalCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
+            }
+        }
+        return (image: finalCG, luma: luma, bounds: finalBounds)
     }
 
     private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }

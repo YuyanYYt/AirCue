@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Carbon
 import Foundation
@@ -426,6 +427,7 @@ final class AXInspector: Sendable {
               !root.hidden, !root.secure, let windowFrame = root.frame,
               windowFrame.intersects(bounds) else { return Self.empty() }
         let visible = windowFrame.intersection(bounds)
+        let precomputedWindows = Self.frontOccludingWindows(intersecting: visible)
         var traversalIncomplete = false
         var hasNonShellAXNode = false
         var hasModalOrSheet = false
@@ -479,7 +481,7 @@ final class AXInspector: Sendable {
             }
             if node.enabled, Self.controls.contains(node.role), let frame = node.frame,
                visible.contains(frame), DispatchTime.now() < deadline,
-               let hit = topmost(at: Self.center(frame), pid: pid),
+               let hit = topmost(at: Self.center(frame), pid: pid, allowSystemWideFallback: false, precomputedWindows: precomputedWindows),
                isTarget(current, hit: hit, pid: pid, until: deadline) {
                 let item = makeItem(id: result.count + 1, node: node, frame: frame,
                                     element: current, window: window)
@@ -965,11 +967,13 @@ final class AXInspector: Sendable {
         return node.label
     }
 
-    private static func thirdPartyOccludes(point: CGPoint, expectedPID: pid_t) -> Bool {
+    private static func frontOccludingWindows(intersecting clip: CGRect? = nil) -> [(pid_t, CGRect)] {
         let selfPID = getpid()
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return false
+            return []
         }
+        var windows = [(pid_t, CGRect)]()
+        windows.reserveCapacity(min(list.count, 24))
         for info in list {
             guard let owner = info[kCGWindowOwnerPID as String] as? Int32, owner != selfPID else { continue }
             let layer = info[kCGWindowLayer as String] as? Int ?? 0
@@ -977,25 +981,50 @@ final class AXInspector: Sendable {
                   (info[kCGWindowAlpha as String] as? Double ?? 1.0) > 0.05,
                   let dict = info[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
-                  rect.width >= 48, rect.height >= 28,
-                  rect.contains(point) else { continue }
-            return owner != expectedPID
+                  rect.width >= 48, rect.height >= 28 else { continue }
+            if let clip, !rect.intersects(clip) { continue }
+            windows.append((owner, rect))
+        }
+        return windows
+    }
+
+    private static func thirdPartyOccludes(
+        point: CGPoint,
+        expectedPID: pid_t,
+        precomputedWindows: [(pid_t, CGRect)]? = nil
+    ) -> Bool {
+        let windows = precomputedWindows ?? frontOccludingWindows()
+        for (owner, rect) in windows {
+            if rect.contains(point) {
+                return owner != expectedPID
+            }
         }
         return false
     }
 
-    private func topmost(at point: CGPoint, pid: pid_t, allowSystemWideFallback: Bool = true) -> AXUIElement? {
+    private func topmost(
+        at point: CGPoint,
+        pid: pid_t,
+        allowSystemWideFallback: Bool = true,
+        precomputedWindows: [(pid_t, CGRect)]? = nil
+    ) -> AXUIElement? {
         let x = Float(point.x), y = Float(point.y)
         guard x.isFinite, y.isFinite else { return nil }
         // Check third-party window occlusion directly via CGWindowList, completely ignoring our own
         // floating HUD capsule / pointer / overlay panels (`getpid()`) so `Panel.accessibilityHitTest -> nil`
         // can never return `kAXErrorNoValue` and flip `none -> AXTextField` when `hud` moves aside.
-        guard !Self.thirdPartyOccludes(point: point, expectedPID: pid) else { return nil }
+        guard !Self.thirdPartyOccludes(point: point, expectedPID: pid, precomputedWindows: precomputedWindows) else { return nil }
         if pid != getpid() {
             var local: AXUIElement?
-            if AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local) == .success,
-               let local, let resolved = element(local, pid: pid) {
-                return resolved
+            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local)
+            if status == .success {
+                if let local, let resolved = element(local, pid: pid) {
+                    return resolved
+                }
+                return nil
+            }
+            if status == .noValue {
+                return nil
             }
         }
         guard allowSystemWideFallback else { return nil }
@@ -1788,5 +1817,520 @@ extension AXInspector {
         guard let field=focusedInput(in:frame,at:point,webPage:webPage) else {return .missing}
         guard let text=fieldValue(field.object) else {return .missing}
         return SearchEvidence.queryMatches(text,query) ? .correct : (text.isEmpty ? .empty:.other)
+    }
+}
+
+struct AXDocumentOutline: Equatable, Sendable {
+    struct Item: Equatable, Sendable {
+        let role: String
+        let text: String
+        let url: String?
+        let frame: CGRect?
+        let depth: Int
+        let headingLevel: Int?
+        let inViewport: Bool
+    }
+
+    let windowTitle: String
+    let pageURL: String?
+    let items: [Item]
+    let visitedNodes: Int
+    let complete: Bool
+    let secureBlocked: Bool
+
+    static let empty = AXDocumentOutline(
+        windowTitle: "",
+        pageURL: nil,
+        items: [],
+        visitedNodes: 0,
+        complete: false,
+        secureBlocked: false
+    )
+
+    var formattedOutline: String {
+        summaryText()
+    }
+
+    func summaryText(maxChars: Int = 2400) -> String {
+        guard !secureBlocked, maxChars > 0 else { return "" }
+        var lines = [String]()
+        if !windowTitle.isEmpty {
+            lines.append("Title: \(windowTitle)")
+        }
+        if let pageURL, !pageURL.isEmpty {
+            lines.append("URL: \(pageURL)")
+        }
+        for item in items {
+            let tag: String
+            switch item.role {
+            case "AXHeading":
+                tag = item.headingLevel.map { "H\($0)" } ?? "H"
+            case "AXLink":
+                tag = "Link"
+            default:
+                tag = "Text"
+            }
+            if let url = item.url, !url.isEmpty, item.role == "AXLink" {
+                lines.append("[\(tag)] \(item.text) (\(url))")
+            } else {
+                lines.append("[\(tag)] \(item.text)")
+            }
+        }
+        let joined = lines.joined(separator: "\n")
+        guard joined.count > maxChars else { return joined }
+        return String(joined.prefix(max(0, maxChars - 1))) + "…"
+    }
+}
+
+extension AXInspector {
+    private static let outlineSkipRoles: Set<String> = [
+        "AXToolbar", "AXMenuBar", "AXMenu", "AXScrollBar", "AXRuler",
+        "AXImage", "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
+        "AXMenuButton", "AXSlider", "AXBusyIndicator", "AXProgressIndicator",
+        "AXTab", "AXStaticText"
+    ]
+    private static let outlineSensitiveQueryKeys: Set<String> = [
+        "token", "access_token", "refresh_token", "id_token", "api_key", "apikey",
+        "key", "secret", "password", "passcode", "auth", "code", "sig", "signature",
+        "session", "sid", "jwt", "credential", "otp"
+    ]
+
+    private static func cleanOutlineText(_ raw: String, maxChars: Int = 180) -> String {
+        guard maxChars > 0, !raw.isEmpty else { return "" }
+        let preSlice = String(raw.prefix(maxChars * 4))
+        let collapsed = preSlice
+            .components(separatedBy: .controlCharacters.union(.whitespacesAndNewlines))
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return "" }
+        let redactWindow = String(collapsed.prefix(maxChars + 64))
+        guard !sensitive(redactWindow) else { return "" }
+        let scrubbed = SensitivePayloadFilter.redact(redactWindow).redacted
+        guard !scrubbed.isEmpty, !sensitive(scrubbed) else { return "" }
+        return scrubbed.count <= maxChars ? scrubbed : String(scrubbed.prefix(maxChars))
+    }
+
+    private static func cleanOutlineURL(_ raw: AnyObject?) -> String? {
+        let parsed: URL?
+        if let u = raw as? URL {
+            parsed = u
+        } else if let s = raw as? String {
+            parsed = URL(string: s.trimmed)
+        } else {
+            parsed = nil
+        }
+        guard let url = parsed, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = comps.scheme?.lowercased(),
+              ["http", "https", "file"].contains(scheme),
+              comps.user == nil, comps.password == nil else {
+            return nil
+        }
+        if let items = comps.queryItems, !items.isEmpty {
+            let filtered = items.filter { item in
+                let name = item.name.lowercased()
+                if outlineSensitiveQueryKeys.contains(name) ||
+                    outlineSensitiveQueryKeys.contains(where: { name.contains($0) }) {
+                    return false
+                }
+                if let val = item.value {
+                    if val != val.redacted || SensitivePayloadFilter.containsSensitivePayload(val) {
+                        return false
+                    }
+                }
+                return true
+            }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        comps.fragment = nil
+        guard let result = comps.url?.absoluteString,
+              !result.isEmpty,
+              result == result.redacted,
+              !SensitivePayloadFilter.containsSensitivePayload(result),
+              !sensitive(result) else {
+            return nil
+        }
+        return result.count <= 240 ? result : String(result.prefix(240))
+    }
+
+    private func outlineRows(of tableOrOutline: AXUIElement, pid: pid_t, until deadline: DispatchTime, incomplete: inout Bool) -> [AXUIElement] {
+        guard DispatchTime.now() < deadline else {
+            incomplete = true
+            return []
+        }
+        var raw: CFArray?
+        // Strictly bounded kAXRowsAttribute 0..<64; NEVER unbounded kAXChildrenAttribute on tables/outlines.
+        let status = AXUIElementCopyAttributeValues(tableOrOutline, kAXRowsAttribute as CFString, 0, 65, &raw)
+        guard status == .success, let values = raw as? [AnyObject] else {
+            if status == .cannotComplete || status == .apiDisabled {
+                incomplete = true
+            }
+            return []
+        }
+        if values.count > 64 {
+            incomplete = true
+        }
+        var rows = [AXUIElement]()
+        rows.reserveCapacity(min(64, values.count))
+        for rawRow in values.prefix(64) {
+            if let owned = element(rawRow, pid: pid) {
+                rows.append(owned)
+            } else if CFGetTypeID(rawRow) == AXUIElementGetTypeID() {
+                incomplete = true
+            }
+        }
+        return rows
+    }
+
+    private func outlineChildren(
+        of parent: AXUIElement,
+        role: String,
+        pid: pid_t,
+        limit: Int,
+        until deadline: DispatchTime,
+        incomplete: inout Bool
+    ) -> [AXUIElement] {
+        if role == "AXTable" || role == "AXOutline" {
+            return outlineRows(of: parent, pid: pid, until: deadline, incomplete: &incomplete)
+        }
+        guard limit > 0 else {
+            incomplete = true
+            return []
+        }
+        let cappedLimit = min(limit, 64)
+        let fetchLimit = cappedLimit + 1
+        let keys: [String] = role == "AXWebArea"
+            ? [kAXChildrenAttribute]
+            : [kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+        for key in keys {
+            guard DispatchTime.now() < deadline else {
+                incomplete = true
+                return []
+            }
+            var raw: CFArray?
+            let status = AXUIElementCopyAttributeValues(parent, key as CFString, 0, fetchLimit, &raw)
+            if status == .success, let values = raw as? [AnyObject] {
+                if values.count > cappedLimit {
+                    incomplete = true
+                }
+                var out = [AXUIElement]()
+                out.reserveCapacity(min(cappedLimit, values.count))
+                for rawChild in values.prefix(cappedLimit) {
+                    if let owned = element(rawChild, pid: pid) {
+                        out.append(owned)
+                    } else if CFGetTypeID(rawChild) == AXUIElementGetTypeID() {
+                        incomplete = true
+                    }
+                }
+                if !out.isEmpty { return out }
+            }
+            if status == .cannotComplete || status == .apiDisabled {
+                incomplete = true
+                break
+            }
+        }
+        return []
+    }
+
+    /// Bounded read-only structural document outline extractor for `PageReader` / `Session`.
+    /// Enforces a `55ms` hard deadline, `maxNodes = 450`, `maxDepth = 24`, scoped `45ms` app
+    /// messaging timeout reset to `0`, and bounded `kAXRowsAttribute` (`0..<64`) on tables/outlines.
+    func readDocumentOutline(
+        pid: pid_t,
+        bounds: CGRect,
+        maxNodes: Int = 450,
+        deadlineMs: Int = 55
+    ) -> AXDocumentOutline {
+        if IsSecureEventInputEnabled() {
+            return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
+        }
+        guard canRead(pid), Self.valid(bounds) else { return .empty }
+        let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        if !bundle.isEmpty && (
+            AppTarget.blocked(bundle)
+            || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+            || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+        ) {
+            return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
+        }
+
+        let nodeBudget = min(max(1, maxNodes), 450)
+        let hardDeadlineMs = min(max(1, deadlineMs), 55)
+        let maxDepth = 24
+        let deadline = DispatchTime.now() + .milliseconds(hardDeadlineMs)
+
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.045)
+        defer { AXUIElementSetMessagingTimeout(app, 0) }
+
+        guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute]),
+              state[0] as? Bool == true else {
+            return .empty
+        }
+        if CFGetTypeID(state[2]) == AXUIElementGetTypeID() {
+            var currentFocus = state[2] as! AXUIElement
+            var focusNode = readNode(currentFocus)
+            if focusNode?.secure == true {
+                return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
+            }
+            let unwrapContainers: Set<String> = ["AXWebArea", "AXGroup", "AXScrollArea"]
+            var seenFocus = Set<AXUIElement>()
+            seenFocus.insert(currentFocus)
+            for _ in 0..<4 {
+                guard let node = focusNode, unwrapContainers.contains(node.role),
+                      DispatchTime.now() < deadline, !Task.isCancelled else { break }
+                var inner: CFTypeRef?
+                let innerStatus = AXUIElementCopyAttributeValue(currentFocus, kAXFocusedUIElementAttribute as CFString, &inner)
+                guard innerStatus == .success, let inner, CFGetTypeID(inner) == AXUIElementGetTypeID() else { break }
+                let childElem = inner as! AXUIElement
+                guard seenFocus.insert(childElem).inserted else { break }
+                let childNode = readNode(childElem)
+                if childNode?.secure == true {
+                    return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
+                }
+                var childOwner: pid_t = 0
+                guard AXUIElementGetPid(childElem, &childOwner) == .success, childOwner == pid, let childNode else { break }
+                currentFocus = childElem
+                focusNode = childNode
+            }
+        }
+        guard let window = element(state[1], pid: pid),
+              let root = readNode(window),
+              !root.hidden, !root.secure,
+              let windowFrame = root.frame,
+              windowFrame.intersects(bounds) else {
+            return .empty
+        }
+        let rawWindowTitle = (attributes(window, [kAXTitleAttribute])?.first as? String) ?? root.label
+        if PrivacySurfacePolicy.isEphemeralOnly(
+            bundle: bundle,
+            windowTitle: rawWindowTitle,
+            axSecure: root.secure,
+            focusedRole: "",
+            limitedSharing: false,
+            focusProtected: false,
+            checkLiveSecureInput: true
+        ) {
+            return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
+        }
+
+        let visible = windowFrame.intersection(bounds)
+        var pageURL: String? = attributes(window, [kAXDocumentAttribute]).flatMap { Self.cleanOutlineURL($0.first) }
+        var items = [AXDocumentOutline.Item]()
+        var visited = Set<AXUIElement>()
+        var stack: [(element: AXUIElement, depth: Int)] = [(window, 0)]
+        var visitedNodes = 0
+        var incomplete = false
+
+        while let (current, depth) = stack.popLast(),
+              visitedNodes < nodeBudget,
+              DispatchTime.now() < deadline,
+              !Task.isCancelled {
+            guard visited.insert(current).inserted else { continue }
+            visitedNodes += 1
+
+            let role: String
+            let subrole: String
+            let hidden: Bool
+            let protectedContent: Bool
+            let titleText: String
+            let descText: String
+            let frame: CGRect?
+
+            if depth == 0 {
+                role = root.role
+                subrole = root.subrole
+                hidden = root.hidden
+                protectedContent = root.secure
+                titleText = root.label
+                descText = ""
+                frame = root.frame
+            } else {
+                guard let attrs = attributes(current, [
+                    kAXRoleAttribute, kAXSubroleAttribute, kAXHiddenAttribute,
+                    "AXProtectedContent", kAXTitleAttribute, kAXDescriptionAttribute,
+                    kAXPositionAttribute, kAXSizeAttribute
+                ]), let parsedRole = attrs[0] as? String, parsedRole.count < 64 else {
+                    incomplete = true
+                    continue
+                }
+                role = parsedRole
+                subrole = attrs[1] as? String ?? ""
+                hidden = attrs[2] as? Bool == true
+                protectedContent = attrs[3] as? Bool == true
+                titleText = attrs[4] as? String ?? ""
+                descText = attrs[5] as? String ?? ""
+                frame = Self.frame(attrs[6], attrs[7])
+            }
+
+            guard !hidden else { continue }
+            if role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole || protectedContent {
+                continue
+            }
+
+            let inViewport = frame.map { visible.intersects($0) } ?? true
+
+            if role == "AXWebArea" {
+                if let urlRaw = attributes(current, [kAXURLAttribute])?.first,
+                   let clean = Self.cleanOutlineURL(urlRaw), pageURL == nil {
+                    pageURL = clean
+                }
+            } else if role == "AXHeading" {
+                var headingLevel: Int? = nil
+                var rawText = !titleText.isEmpty ? titleText : descText
+                if let val = attributes(current, [kAXValueAttribute])?.first {
+                    if let num = val as? NSNumber, CFGetTypeID(num as CFTypeRef) != CFBooleanGetTypeID() {
+                        let lvl = num.intValue
+                        if (1...6).contains(lvl) { headingLevel = lvl }
+                    } else if rawText.isEmpty, let str = val as? String {
+                        rawText = str
+                    }
+                }
+                var suppressChildText = false
+                if rawText.isEmpty, DispatchTime.now() < deadline {
+                    let previewChildren = outlineChildren(of: current, role: role, pid: pid, limit: 4, until: deadline, incomplete: &incomplete)
+                    var parts = [String]()
+                    for child in previewChildren {
+                        guard let cAttrs = attributes(child, [
+                            kAXRoleAttribute, kAXSubroleAttribute, kAXHiddenAttribute,
+                            "AXProtectedContent", kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute
+                        ]) else { continue }
+                        let cRole = cAttrs[0] as? String ?? ""
+                        let cSub = cAttrs[1] as? String ?? ""
+                        if cAttrs[2] as? Bool == true || cAttrs[3] as? Bool == true ||
+                            cRole == kAXSecureTextFieldSubrole || cSub == kAXSecureTextFieldSubrole {
+                            continue
+                        }
+                        if cRole == "AXStaticText" || cRole == "AXLink" {
+                            let piece = (cAttrs[6] as? String) ?? (cAttrs[4] as? String) ?? (cAttrs[5] as? String) ?? ""
+                            let clean = Self.cleanOutlineText(piece, maxChars: 120)
+                            if !clean.isEmpty { parts.append(clean) }
+                        }
+                    }
+                    if !parts.isEmpty {
+                        rawText = parts.joined(separator: " ")
+                        suppressChildText = true
+                    }
+                }
+                let text = Self.cleanOutlineText(rawText)
+                if !text.isEmpty {
+                    items.append(AXDocumentOutline.Item(
+                        role: role,
+                        text: text,
+                        url: nil,
+                        frame: frame,
+                        depth: depth,
+                        headingLevel: headingLevel,
+                        inViewport: inViewport
+                    ))
+                }
+                if suppressChildText { continue }
+            } else if role == "AXLink" {
+                let extra = attributes(current, [kAXURLAttribute, kAXValueAttribute])
+                let linkURL = Self.cleanOutlineURL(extra?[0])
+                var rawText = !titleText.isEmpty ? titleText : descText
+                if rawText.isEmpty, let val = extra?[1] as? String {
+                    rawText = val
+                }
+                var suppressChildText = false
+                if rawText.isEmpty, DispatchTime.now() < deadline {
+                    let previewChildren = outlineChildren(of: current, role: role, pid: pid, limit: 4, until: deadline, incomplete: &incomplete)
+                    var parts = [String]()
+                    for child in previewChildren {
+                        guard let cAttrs = attributes(child, [
+                            kAXRoleAttribute, kAXSubroleAttribute, kAXHiddenAttribute,
+                            "AXProtectedContent", kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute
+                        ]) else { continue }
+                        let cRole = cAttrs[0] as? String ?? ""
+                        let cSub = cAttrs[1] as? String ?? ""
+                        if cAttrs[2] as? Bool == true || cAttrs[3] as? Bool == true ||
+                            cRole == kAXSecureTextFieldSubrole || cSub == kAXSecureTextFieldSubrole {
+                            continue
+                        }
+                        if cRole == "AXStaticText" {
+                            let piece = (cAttrs[6] as? String) ?? (cAttrs[4] as? String) ?? (cAttrs[5] as? String) ?? ""
+                            let clean = Self.cleanOutlineText(piece, maxChars: 120)
+                            if !clean.isEmpty { parts.append(clean) }
+                        }
+                    }
+                    if !parts.isEmpty {
+                        rawText = parts.joined(separator: " ")
+                        suppressChildText = true
+                    }
+                }
+                let text = Self.cleanOutlineText(rawText)
+                if !text.isEmpty || linkURL != nil {
+                    items.append(AXDocumentOutline.Item(
+                        role: role,
+                        text: text.isEmpty ? (linkURL ?? "") : text,
+                        url: linkURL,
+                        frame: frame,
+                        depth: depth,
+                        headingLevel: nil,
+                        inViewport: inViewport
+                    ))
+                }
+                if suppressChildText { continue }
+            } else if role == "AXStaticText" {
+                let rawText = (attributes(current, [kAXValueAttribute])?.first as? String)
+                    ?? (!titleText.isEmpty ? titleText : descText)
+                let text = Self.cleanOutlineText(rawText)
+                if !text.isEmpty {
+                    items.append(AXDocumentOutline.Item(
+                        role: role,
+                        text: text,
+                        url: nil,
+                        frame: frame,
+                        depth: depth,
+                        headingLevel: nil,
+                        inViewport: inViewport
+                    ))
+                }
+                continue
+            }
+
+            if Self.inputRoles.contains(role) || Self.outlineSkipRoles.contains(role) {
+                continue
+            }
+            if depth >= maxDepth {
+                incomplete = true
+                continue
+            }
+            let remainingBudget = nodeBudget - visitedNodes
+            guard remainingBudget > 0, DispatchTime.now() < deadline else {
+                incomplete = true
+                continue
+            }
+            let descendants = outlineChildren(
+                of: current,
+                role: role,
+                pid: pid,
+                limit: remainingBudget,
+                until: deadline,
+                incomplete: &incomplete
+            )
+            // Push in reverse order so DFS pops children in natural top-to-bottom reading order.
+            for child in descendants.reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+
+        if !stack.isEmpty || visitedNodes >= nodeBudget || DispatchTime.now() >= deadline {
+            incomplete = true
+        }
+        if IsSecureEventInputEnabled() {
+            return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
+        }
+        guard !Task.isCancelled, let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {
+            return .empty
+        }
+        let cleanTitle = Self.cleanOutlineText(root.label, maxChars: 120)
+        return AXDocumentOutline(
+            windowTitle: cleanTitle,
+            pageURL: pageURL,
+            items: items,
+            visitedNodes: visitedNodes,
+            complete: !incomplete && !Task.isCancelled,
+            secureBlocked: false
+        )
     }
 }

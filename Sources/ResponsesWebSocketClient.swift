@@ -36,13 +36,22 @@ protocol ResponsesWSTransport: AnyObject, Sendable {
     func close()
 }
 
+extension ResponsesWSTransport {
+    var isConnectedOrConnecting: Bool { true }
+}
+
 private final class ResponsesWSURLSessionDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var capturedCloseCode: URLSessionWebSocketTask.CloseCode = .invalid
     private var capturedCloseReason: Data?
+    private var closedOrFailed = false
 
     var closeInfo: (code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         lock.withLock { (capturedCloseCode, capturedCloseReason) }
+    }
+
+    var isClosedOrFailed: Bool {
+        lock.withLock { closedOrFailed }
     }
 
     func urlSession(
@@ -64,6 +73,18 @@ private final class ResponsesWSURLSessionDelegate: NSObject, URLSessionWebSocket
         lock.withLock {
             capturedCloseCode = closeCode
             capturedCloseReason = reason
+            closedOrFailed = true
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        _ = error
+        lock.withLock {
+            closedOrFailed = true
         }
     }
 }
@@ -95,6 +116,13 @@ final class URLSessionResponsesWSTransport: ResponsesWSTransport, @unchecked Sen
 
     deinit {
         close()
+    }
+
+    var isConnectedOrConnecting: Bool {
+        !stateLock.withLock { locallyClosed }
+            && !delegate.isClosedOrFailed
+            && socket.state != .completed
+            && socket.state != .canceling
     }
 
     func connect() {
@@ -211,6 +239,7 @@ actor ResponsesWebSocketClient {
 
     static let defaultIdleTimeoutSeconds: TimeInterval = 120
     static let defaultCircuitBreakerSeconds: TimeInterval = 60
+    static let defaultPrewarmThrottleSeconds: TimeInterval = 10
 
     enum InvalidationReason: String, Sendable {
         case ephemeralSurface
@@ -244,11 +273,13 @@ actor ResponsesWebSocketClient {
 
     private let idleTimeoutSeconds: TimeInterval
     private let circuitBreakerSeconds: TimeInterval
+    private let prewarmThrottleSeconds: TimeInterval
     private let transportFactory: TransportFactory
 
     private var activeTransport: (any ResponsesWSTransport)?
     private var activeSignature: ConnectionSignature?
     private var lastActivityAt: Date?
+    private var lastPrewarmAt: Date?
     private var idleReaperTask: Task<Void, Never>?
     private var inFlightTurnID: UUID?
     private var activeGeneration: UInt64 = 0
@@ -262,12 +293,14 @@ actor ResponsesWebSocketClient {
     init(
         idleTimeoutSeconds: TimeInterval = ResponsesWebSocketClient.defaultIdleTimeoutSeconds,
         circuitBreakerSeconds: TimeInterval = ResponsesWebSocketClient.defaultCircuitBreakerSeconds,
+        prewarmThrottleSeconds: TimeInterval = ResponsesWebSocketClient.defaultPrewarmThrottleSeconds,
         transportFactory: @escaping TransportFactory = { url, apiKey in
             URLSessionResponsesWSTransport(url: url, apiKey: apiKey)
         }
     ) {
         self.idleTimeoutSeconds = max(0.05, idleTimeoutSeconds)
         self.circuitBreakerSeconds = max(0.05, circuitBreakerSeconds)
+        self.prewarmThrottleSeconds = max(0.05, prewarmThrottleSeconds)
         self.transportFactory = transportFactory
     }
 
@@ -315,6 +348,66 @@ actor ResponsesWebSocketClient {
         lastInvalidationReason = reason
         if hadSocket {
             rotationCount += 1
+        }
+    }
+
+    /// Pre-opens and holds the persistent TLS+WSS socket cleanly so the first foreground
+    /// Responses turn hits an already-warmed connection (`isCircuitOpen`, non-SIWC, 10s throttle).
+    func prewarm(wsURL: URL, apiKey: String, isChatGPTSubscription: Bool = false) {
+        prewarm(wsURL: wsURL, apiKey: apiKey, isChatGPTSubscription: isChatGPTSubscription, now: Date())
+    }
+
+    func prewarm(wsURL: URL, apiKey: String, isChatGPTSubscription: Bool = false, now: Date) {
+        guard !isChatGPTSubscription else { return }
+        guard wsURL.user == nil, wsURL.password == nil,
+              let canonicalURL = LiveWireDialect.openAIResponsesWSURL(baseURL: wsURL.absoluteString),
+              let scheme = canonicalURL.scheme?.lowercased(),
+              let host = canonicalURL.host, !host.isEmpty else {
+            return
+        }
+        let isLocal = Endpoint.isLocalHost(host)
+        guard scheme == "wss" || (scheme == "ws" && isLocal) else {
+            return
+        }
+        guard !LiveWireDialect.looksLikeSIWCOAuthToken(apiKey),
+              let cleanKey = try? LiveWireDialect.validateOpenAIAPIKey(
+                  apiKey,
+                  isChatGPTSubscription: false,
+                  endpoint: canonicalURL.absoluteString
+              ) else {
+            return
+        }
+        guard !isCircuitOpen(now: now), inFlightTurnID == nil else {
+            return
+        }
+
+        if let last = lastActivityAt, now.timeIntervalSince(last) >= idleTimeoutSeconds {
+            invalidateAndRotate(reason: .idleTimeout)
+        }
+        let signature = ConnectionSignature(url: canonicalURL, apiKey: cleanKey)
+        if let existingSig = activeSignature, existingSig != signature {
+            invalidateAndRotate(reason: existingSig.urlString != signature.urlString ? .endpointChanged : .authChanged)
+        }
+        if let existing = activeTransport {
+            if existing.isConnectedOrConnecting {
+                return
+            }
+            invalidateAndRotate(reason: .transportError)
+        }
+        if let lastPrewarmAt, now.timeIntervalSince(lastPrewarmAt) < prewarmThrottleSeconds {
+            return
+        }
+        lastPrewarmAt = now
+
+        do {
+            let created = try transportFactory(canonicalURL, cleanKey)
+            created.connect()
+            activeTransport = created
+            activeSignature = signature
+            lastActivityAt = now
+            scheduleIdleReaper(for: created, generation: activeGeneration)
+        } catch {
+            // Speculative prewarm error stays silent (throttled for 10s) without tripping circuit breaker.
         }
     }
 
@@ -369,6 +462,9 @@ actor ResponsesWebSocketClient {
         let signature = ConnectionSignature(url: wsURL, apiKey: cleanKey)
         if let existingSig = activeSignature, existingSig != signature {
             invalidateAndRotate(reason: existingSig.urlString != signature.urlString ? .endpointChanged : .authChanged)
+        }
+        if let existing = activeTransport, !existing.isConnectedOrConnecting {
+            invalidateAndRotate(reason: .transportError)
         }
 
         idleReaperTask?.cancel()

@@ -557,6 +557,7 @@ final class Session: ObservableObject {
     var onClearAnnotations: (() -> Void)?
     var onPersistentReplyTone: ((ReplyTone) -> Void)?
     var onGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int, _ stepSystem: (@MainActor (CGPoint) throws -> Void)?) async throws -> Void)?
+    var onAsyncOverlayGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int) -> Void)?
     var onToggleNotes: (() -> Void)?
     let annotationStore = AnnotationStore()
     private var annotationVisualExtras: [UUID: (stay: String?, fromPoint: CGPoint?, toPoint: CGPoint?, textRange: Bool, contextRect: CGRect?)] = [:]
@@ -571,6 +572,11 @@ final class Session: ObservableObject {
     let sharedKV = SharedVisionKVSession()
     private let episodicArchive = EpisodicFrameArchive()
     private let visibleTextCache = VisibleTextCache()
+    let knowledgeBase = SessionKnowledgeBase()
+    private lazy var pageHarvester = PageHarvester(knowledgeBase: knowledgeBase)
+    private lazy var pageReader = PageReader(knowledgeBase: knowledgeBase)
+    private let pasteboardBulkPaster = PasteboardBulkPaster.shared
+    private var draftedTables: [String: KBTable] = [:]
     private var lastLiveMemoryEpoch: UInt64 = 0
     var lastRoutedContinuationMode: TaskContinuationMode = .newTopicPivot
     var pendingRouteUtterance: String? = nil
@@ -658,6 +664,10 @@ final class Session: ObservableObject {
     let speechLedger = SpeechExecutionLedger()
     private var activeDispatchedLedgerActionID: UUID? = nil
     let speculativeBuffer = SpeculativePlanBuffer()
+    let epochClaimLedger = EpochClaimLedger()
+    private var queuedLiveRequestsByEpoch: [Int: UUID] = [:]
+    private var activeAdoptedSpeculativePlan: AdoptedSpeculativePlan?
+    private var pendingStoreStartRuns: [String: Task<Void, Never>] = [:]
     private var l0WarmCache: (frame: Observation, jpeg: Data, snapshotGen: UInt64, endpointKey: String, createdAt: ContinuousClock.Instant)?
     private var l0PrewarmTask: Task<Void, Never>?
     private var danglingPredicateFlushTask: Task<Void, Never>?
@@ -1405,6 +1415,8 @@ final class Session: ObservableObject {
         let focusProtected = desktop.inspector.focusProtection(pid: frame.pid) != .clear
         let ephemeral = PrivacySurfacePolicy.isEphemeralOnly(frame: frame, focusProtected: focusProtected)
         if ephemeral {
+            pageHarvester.cancelAll()
+            desktop.purgeCaptureRing()
             webrtc.visualWatchCoordinator.revoke(reason: .ephemeralSurface)
             invalidateResponsesWebSocket(reason: .ephemeralSurface)
             if busy {
@@ -1412,6 +1424,143 @@ final class Session: ObservableObject {
             }
         }
         return ephemeral
+    }
+
+    private func wipeVolatileKnowledgeAndCaptureRing(cancelPasteRestore: Bool = false) {
+        knowledgeBase.clearAll()
+        draftedTables.removeAll()
+        pageHarvester.cancelAll()
+        desktop.purgeCaptureRing()
+        if cancelPasteRestore {
+            pasteboardBulkPaster.cancelPendingRestore()
+        }
+    }
+
+    private func isUltraFastZeroBrakeEligible(
+        bundle: String,
+        axSecure: Bool,
+        hitProtected: Bool = false,
+        itemProtected: Bool = false
+    ) -> Bool {
+        SpeedProfile.current == .ultraFast
+            && !practiceMode
+            && !IsSecureEventInputEnabled()
+            && !axSecure
+            && !hitProtected
+            && !itemProtected
+            && !EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+            && !PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+    }
+
+    private static let streamingDisallowedKeyTokens: Set<String> = [
+        "RETURN", "ENTER", "DELETE", "BACKSPACE", "FORWARD_DELETE", "POWER", "EJECT"
+    ]
+
+    private static let streamingDisallowedChords: Set<String> = [
+        "CMD+Q", "CMD+W", "CMD+SHIFT+W", "CMD+SHIFT+D",
+        "CMD+BACKSPACE", "CMD+DELETE", "CMD+OPTION+ESC"
+    ]
+
+    private static let streamingIrreversibleCues: [String] = [
+        "发送", "send", "提交", "发布", "submit", "publish",
+        "删除", "delete", "移除", "清空", "转账", "支付", "付款", "购买", "下单", "确认付款"
+    ]
+
+    private func isSafeStreamingDispatchAction(
+        _ action: Action,
+        in frame: Observation,
+        targetHint: String?,
+        thought: String
+    ) -> Bool {
+        guard !EpisodicFrameArchive.isProtectedVaultBundle(frame.bundle),
+              !PrivacySurfacePolicy.isProtectedSystemAuthBundle(frame.bundle),
+              !frame.ax.secure, !IsSecureEventInputEnabled() else {
+            return false
+        }
+        switch action.kind {
+        case .click, .clickElement:
+            if let itemID = action.id,
+               let axItem = frame.ax.items.first(where: { $0.id == itemID }),
+               (axItem.windowControl || axItem.isProtectedInput) {
+                return false
+            }
+            if let pt = try? action.target(in: frame),
+               frame.ax.items.contains(where: { ($0.windowControl || $0.isProtectedInput) && $0.frame.contains(pt) }) {
+                return false
+            }
+            let axLabel = action.id.flatMap { aid in frame.ax.items.first(where: { $0.id == aid })?.label } ?? ""
+            let combined = [axLabel, action.label ?? "", targetHint ?? "", thought]
+                .map(\.trimmed)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+                .lowercased()
+            if Self.streamingIrreversibleCues.contains(where: { combined.contains($0) }) {
+                return false
+            }
+            if DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: combined) {
+                return false
+            }
+            return true
+        case .text:
+            return !(action.text ?? "").isEmpty
+        case .key:
+            guard let keys = action.keys, !keys.isEmpty else { return false }
+            let upper = keys.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+            guard !upper.isEmpty else { return false }
+            if upper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) }) {
+                return false
+            }
+            if let chord = LiveOperation.normalizedChord(upper),
+               Self.streamingDisallowedChords.contains(chord) {
+                return false
+            }
+            if DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: targetHint ?? "") {
+                return false
+            }
+            return true
+        case .scroll:
+            return (action.dx ?? 0) != 0 || (action.dy ?? 0) != 0
+        case .recallMemory:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @discardableResult
+    private func resolvePastePayload(_ action: inout Action) -> Bool {
+        if action.kind == .pasteText {
+            if (action.text ?? "").isEmpty {
+                if let dRef = action.draftRef?.trimmed, !dRef.isEmpty,
+                   let draft = knowledgeBase.draft(ref: dRef) {
+                    action.text = draft.content
+                } else if let pRef = action.pageRef?.trimmed, !pRef.isEmpty,
+                          let page = knowledgeBase.page(ref: pRef) {
+                    action.text = page.verbatimText
+                }
+            }
+            return !(action.text ?? "").isEmpty
+        }
+        if action.kind == .pasteTable {
+            if (action.rows?.isEmpty ?? true) && (action.tsv?.isEmpty ?? true) {
+                let includeHdr = action.includeHeaders ?? true
+                if let tRef = action.tableRef?.trimmed, !tRef.isEmpty {
+                    let upper = tRef.uppercased()
+                    if let tbl = knowledgeBase.table(ref: upper) ?? draftedTables[upper] {
+                        action.tsv = tbl.toTSV(includeHeaders: includeHdr)
+                    }
+                } else if let dRef = action.draftRef?.trimmed, !dRef.isEmpty {
+                    let upper = dRef.uppercased()
+                    if let tbl = draftedTables[upper] {
+                        action.tsv = tbl.toTSV(includeHeaders: includeHdr)
+                    } else if let draft = knowledgeBase.draft(ref: upper) {
+                        action.tsv = draft.content
+                    }
+                }
+            }
+            return !((action.rows?.isEmpty ?? true) && (action.tsv?.isEmpty ?? true))
+        }
+        return true
     }
 
     func invalidateBackdropShareableCache() {
@@ -1516,6 +1665,9 @@ final class Session: ObservableObject {
                 guard let self else { return }
                 let eph = self.isEphemeralSurface(capturedFrame)
                 self.visibleTextCache.store(lines: lines, for: capturedFrame, isEphemeral: eph)
+                if !eph {
+                    self.pageHarvester.ingestRawLines(lines: lines, frame: capturedFrame)
+                }
             }
         }
         bgOCRPrewarm = (frame.pid, frame.windowID, prewarm)
@@ -2096,6 +2248,9 @@ final class Session: ObservableObject {
         self.ephemeral=ephemeral
         self.client=client
         self.resolveProvider=resolveProvider
+        catalog.onCatalogUpdated = { [weak self] in
+            self?.syncAppsFromCatalog()
+        }
         if directory != nil || !ephemeral {
             do {
                 let dir=try LocalFiles(directory:directory)
@@ -2349,6 +2504,9 @@ final class Session: ObservableObject {
             guard let self else { return }
             let eph = self.isEphemeralSurface(frame)
             self.visibleTextCache.store(lines: lines, for: frame, isEphemeral: eph)
+            if !eph {
+                self.pageHarvester.ingestRawLines(lines: lines, frame: frame)
+            }
         }
         webrtc.contextProvider = LiveCoordinatorContextProvider(
             isHostTaskBusy: { [weak self] in
@@ -2502,12 +2660,25 @@ final class Session: ObservableObject {
                     protectsDictation: self.speechCommands.protectsDictation
                 )
                 self.voiceEvent("live.gate.defer_drag", "拖拽或视觉跟随进行中，延迟冻结至松手后执行")
-            } else if self.pauseGateCancellingNoiseCheck(soft: false) != nil {
-                self.discardActiveBatch(reason: "检测到新语音")
-                self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
+            } else if SpeedProfile.current != .ultraFast {
+                if self.pauseGateCancellingNoiseCheck(soft: false) != nil {
+                    self.discardActiveBatch(reason: "检测到新语音")
+                    self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
+                }
+            } else {
+                self.voiceEvent("live.speech_began.non_pausing", "极速模式语音起音不冻结当前执行，等待显式指令或硬停")
             }
             self.liveSampler.suppressSpeechCapture = self.busy
             self.liveSampler.request(.speech)
+            if SpeedProfile.current == .ultraFast {
+                self.warmVisualPlanner()
+                if !self.busy,
+                   let front = NSWorkspace.shared.frontmostApplication,
+                   front.processIdentifier != getpid(),
+                   let fresh = self.liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: LiveSceneSampler.hotPrefetchTTL) {
+                    self.triggerL0KVPrewarmIfEligible(frame: fresh)
+                }
+            }
 
         case .speechEnded:
             guard self.listening else { return }
@@ -2550,6 +2721,9 @@ final class Session: ObservableObject {
 
         case .hardStop(let phrase, _):
             guard self.listening else { return }
+            self.epochClaimLedger.abortAllStreamingPlans()
+            self.activeAdoptedSpeculativePlan?.cancel()
+            self.activeAdoptedSpeculativePlan = nil
             self.lastSpeechOnset = nil
             self.cancelEarlyLaunch()
             self.earlyDispatchedLiveTurn = nil
@@ -2759,10 +2933,24 @@ final class Session: ObservableObject {
             callID: nil,
             anchor: anchor
         )
+        if epoch > 0, !epochClaimLedger.tryClaimEpoch(epoch, taskID: earlyReq.id, committedText: clause).isClaimed {
+            return
+        }
         earlyDispatchedLiveTurn = (epoch: epoch, clause: clause, requestID: earlyReq.id)
         timeline.record("live.early_clause", since: anchor, run: earlyReq.id.uuidString, step: step, app: "",
                         effect: "边说边执行安全前置子句：\(clause.redacted.compact)", mode: "voice", voiceRun: voiceSession.uuidString)
-        guard liveQueue.enqueue(earlyReq, replacing: false) else { return }
+        guard liveQueue.enqueue(earlyReq, replacing: false) else {
+            if epoch > 0 {
+                _ = epochClaimLedger.releaseEpoch(epoch, taskID: earlyReq.id)
+            }
+            if earlyDispatchedLiveTurn?.requestID == earlyReq.id {
+                earlyDispatchedLiveTurn = nil
+            }
+            return
+        }
+        if epoch > 0 {
+            queuedLiveRequestsByEpoch[epoch] = earlyReq.id
+        }
         if let vw = makePendingVoiceWindow(utterance: clause, anchor: anchor) {
             liveVoiceWindows[earlyReq.id] = vw
         }
@@ -2775,6 +2963,9 @@ final class Session: ObservableObject {
             blockedTaskIDs: blockedLiveTaskIDs,
             activeTargetBundle: currentTarget?.id ?? liveState.current?.targetBundle
         ) {
+            if next.epoch > 0, queuedLiveRequestsByEpoch[next.epoch] == next.id {
+                queuedLiveRequestsByEpoch.removeValue(forKey: next.epoch)
+            }
             let attachedVoiceWindow = liveVoiceWindows.removeValue(forKey: next.id)
             liveJob = next
             pendingVoiceWindow = attachedVoiceWindow
@@ -2790,6 +2981,16 @@ final class Session: ObservableObject {
                 liveJob = nil
                 pendingVoiceWindow = nil
                 canUseLivePrefetch = false
+                earlyDispatchedLiveTurn = nil
+                if epoch > 0 {
+                    _ = epochClaimLedger.releaseEpoch(epoch, taskID: next.id)
+                }
+            }
+        } else {
+            if epoch > 0 {
+                _ = epochClaimLedger.releaseEpoch(epoch, taskID: earlyReq.id)
+            }
+            if earlyDispatchedLiveTurn?.requestID == earlyReq.id {
                 earlyDispatchedLiveTurn = nil
             }
         }
@@ -2971,8 +3172,15 @@ final class Session: ObservableObject {
     private func cancelQueuedLive() {
         for request in liveQueue.drain() {
             liveVoiceWindows.removeValue(forKey: request.id)
+            if request.epoch > 0 {
+                if queuedLiveRequestsByEpoch[request.epoch] == request.id {
+                    queuedLiveRequestsByEpoch.removeValue(forKey: request.epoch)
+                }
+                _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+            }
             webrtc.complete(request, state: .stopped, outcome: "已取消，未开始执行", steps: 0)
         }
+        queuedLiveRequestsByEpoch.removeAll()
         liveVoiceWindows.removeAll()
     }
 
@@ -3034,6 +3242,11 @@ final class Session: ObservableObject {
         sharedKV.reset(clearSnapshots: true)
         episodicArchive.reset()
         visibleTextCache.clearAll()
+        wipeVolatileKnowledgeAndCaptureRing(cancelPasteRestore: true)
+        epochClaimLedger.reset()
+        queuedLiveRequestsByEpoch.removeAll()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
         webrtc.visualWatchCoordinator.revoke(reason: .manual)
         invalidateResponsesWebSocket(reason: .manual)
         cancelBackgroundOCRPrewarm()
@@ -3110,6 +3323,10 @@ final class Session: ObservableObject {
                 return "click_element(#\(act.id ?? 0))"
             case .wait:
                 return "wait(\(act.ms ?? 400)ms)"
+            case .pasteText:
+                return "paste_text(\(act.text?.count ?? 0)字)"
+            case .pasteTable:
+                return "paste_table(\(act.rows?.count ?? 0)行)"
             default:
                 return act.kind.rawValue
             }
@@ -3214,6 +3431,12 @@ final class Session: ObservableObject {
     private func purgeQueuedLiveClicks() {
         for item in liveQueue.discardDirectActions() {
             liveVoiceWindows.removeValue(forKey: item.id)
+            if item.epoch > 0 {
+                if queuedLiveRequestsByEpoch[item.epoch] == item.id {
+                    queuedLiveRequestsByEpoch.removeValue(forKey: item.epoch)
+                }
+                _ = epochClaimLedger.releaseEpoch(item.epoch, taskID: item.id)
+            }
             webrtc.complete(item, state: .stopped, outcome: "已被后续指令取代，未执行", steps: 0)
         }
     }
@@ -3340,6 +3563,12 @@ final class Session: ObservableObject {
         )
         for item in blocked {
             liveVoiceWindows.removeValue(forKey: item.id)
+            if item.epoch > 0 {
+                if queuedLiveRequestsByEpoch[item.epoch] == item.id {
+                    queuedLiveRequestsByEpoch.removeValue(forKey: item.epoch)
+                }
+                _ = epochClaimLedger.releaseEpoch(item.epoch, taskID: item.id)
+            }
             webrtc.complete(item, state: .stopped, outcome: "前置任务未完成，已取消后续依赖任务", steps: 0)
         }
         return blocked
@@ -4011,8 +4240,82 @@ final class Session: ObservableObject {
                 longTermMemories = longTermMemory.items
             }
             let replaces = request.decision.kind == .steer || request.decision.relation == .correct
-            let sameEpochEarly = (earlyDispatchedLiveTurn?.epoch == request.epoch) ? earlyDispatchedLiveTurn : nil
+            var sameEpochEarly = (earlyDispatchedLiveTurn?.epoch == request.epoch) ? earlyDispatchedLiveTurn : nil
             if sameEpochEarly != nil { earlyDispatchedLiveTurn = nil }
+            if request.epoch > 0 {
+                if let delID = request.callID, !delID.trimmed.isEmpty {
+                    _ = epochClaimLedger.bindDelegationID(delID, toEpoch: request.epoch)
+                }
+                if !replaces {
+                    switch epochClaimLedger.tryClaimEpoch(
+                        request.epoch,
+                        taskID: request.id,
+                        committedText: request.utterance,
+                        boundDelegationID: request.callID
+                    ) {
+                    case .claimed:
+                        break
+                    case .duplicate(let existing):
+                        let reqClean = request.utterance.trimmed
+                        let prevClean = existing.committedText.trimmed
+                        let isAlreadyCovered = !prevClean.isEmpty && (reqClean == prevClean || prevClean.contains(reqClean))
+                        let isAlreadyQueued = (queuedLiveRequestsByEpoch[request.epoch] != nil)
+                            || queuedLiveRequestsByEpoch.values.contains(existing.taskID)
+                            || (liveQueue.dependency(for: existing.taskID) != nil)
+                        if isAlreadyQueued {
+                            if let delID = request.callID, !delID.trimmed.isEmpty,
+                               let existingMeta = openAILiveQueuedMeta[existing.taskID],
+                               existingMeta.delegationID == nil {
+                                openAILiveQueuedMeta[existing.taskID] = OpenAILiveTaskMeta(
+                                    mode: existingMeta.mode,
+                                    delegationID: delID,
+                                    turnEpoch: existingMeta.turnEpoch,
+                                    timedOutFallback: existingMeta.timedOutFallback,
+                                    taskID: existingMeta.taskID
+                                )
+                            }
+                            if !promotedByEchoRefusalGuard {
+                                webrtc.acceptQueued(request)
+                            }
+                            voiceEvent("live.epoch_dedup", "epoch=\(request.epoch) 已在待执行队列中，绑定回执并跳过重复入队")
+                            return
+                        }
+                        if busy && (liveJob?.epoch == request.epoch || liveJob?.id == existing.taskID) {
+                            if let delID = request.callID, !delID.trimmed.isEmpty,
+                               let activeMeta = activeOpenAILiveMeta, activeMeta.delegationID == nil {
+                                activeOpenAILiveMeta = OpenAILiveTaskMeta(
+                                    mode: activeMeta.mode,
+                                    delegationID: delID,
+                                    turnEpoch: activeMeta.turnEpoch,
+                                    timedOutFallback: activeMeta.timedOutFallback,
+                                    taskID: activeMeta.taskID
+                                )
+                            }
+                            if isAlreadyCovered {
+                                if !promotedByEchoRefusalGuard {
+                                    webrtc.acceptQueued(request)
+                                }
+                                voiceEvent("live.epoch_dedup", "epoch=\(request.epoch) 已提前启动执行，绑定回执并跳过重复派发")
+                                return
+                            }
+                            if sameEpochEarly == nil {
+                                sameEpochEarly = (epoch: request.epoch, clause: existing.committedText, requestID: existing.taskID)
+                            }
+                            _ = epochClaimLedger.updateCommittedText(reqClean, forEpoch: request.epoch)
+                        } else if !busy && liveJob == nil && isAlreadyCovered {
+                            if !promotedByEchoRefusalGuard {
+                                webrtc.acceptQueued(request)
+                            }
+                            let doneOutcome = result.trimmed.isEmpty ? "已完成" : result
+                            webrtc.complete(request, state: lastCompletedState ?? .completed, outcome: doneOutcome, steps: step)
+                            voiceEvent("live.epoch_dedup", "epoch=\(request.epoch) 已由提前派发完成，直接复用结果回执")
+                            return
+                        }
+                    case .staleEpoch:
+                        break
+                    }
+                }
+            }
             let hasActiveWork = hasBusyWork || earlyLaunchState != nil
             var queuedRequest = request
             var effectiveReplacing = replaces
@@ -4079,6 +4382,9 @@ final class Session: ObservableObject {
                 let rawUtt = request.utterance.trimmed
                 effectiveReplacing = replaces || (hasBusyWork && BusyInterruptionRouter.isUrgentSteerIntent(rawUtt))
                 guard effectiveReplacing || liveQueue.count < 12 else {
+                    if request.epoch > 0 {
+                        _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                    }
                     lastSpeechOnset = nil
                     webrtc.complete(request, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
                     showBanner("还有多条任务等待处理，请稍后再试")
@@ -4094,12 +4400,18 @@ final class Session: ObservableObject {
                 // Single-Writer Iron Rule: never queue or inject direct GUI/key actions while
                 // Channel 2 owns active work; fold into steer/delegate via takeOver so receipts stay valid.
                 guard webrtc.ownsLiveTurn(request) else {
+                    if request.epoch > 0 {
+                        _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                    }
                     webrtc.complete(request, state: .stopped, outcome: "语音轮次已改变，已取消旧落点", steps: 0)
                     return
                 }
                 let goal = request.utterance.trimmed.isEmpty ? request.decision.text : request.utterance
                 effectiveReplacing = replaces || BusyInterruptionRouter.isUrgentSteerIntent(goal)
                 guard effectiveReplacing || liveQueue.count < 12 else {
+                    if request.epoch > 0 {
+                        _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                    }
                     lastSpeechOnset = nil
                     webrtc.complete(request, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
                     showBanner("还有多条任务等待处理，请稍后再试")
@@ -4121,10 +4433,19 @@ final class Session: ObservableObject {
             }
             let dependency = buildQueuedTaskDependency(for: queuedRequest, replacing: effectiveReplacing)
             guard liveQueue.enqueue(queuedRequest, replacing: effectiveReplacing, dependency: dependency) else {
+                if request.epoch > 0 {
+                    _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                }
+                if queuedRequest.epoch > 0 && queuedRequest.id != request.id {
+                    _ = epochClaimLedger.releaseEpoch(queuedRequest.epoch, taskID: queuedRequest.id)
+                }
                 lastSpeechOnset = nil
                 webrtc.complete(queuedRequest, state: .failed, outcome: "队列已满，未开始执行", steps: 0)
                 showBanner("还有多条任务等待处理，请稍后再试")
                 return
+            }
+            if queuedRequest.epoch > 0 {
+                queuedLiveRequestsByEpoch[queuedRequest.epoch] = queuedRequest.id
             }
             if effectiveReplacing {
                 liveVoiceWindows.removeAll()
@@ -4138,10 +4459,20 @@ final class Session: ObservableObject {
             timeline.record("live.queued", since: .init(), run: queuedRequest.id.uuidString, step: step, app: "",
                             effect: "已入队", mode: "voice", voiceRun: voiceSession.uuidString,
                             details: webrtc.liveReceipts.tags(queuedRequest))
-            if busy || liveJob != nil {
-                performSafeLivePreparationIfReady()
+            if SpeedProfile.current == .ultraFast {
+                Task(priority: .userInitiated) { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.busy || self.liveJob != nil {
+                        self.performSafeLivePreparationIfReady()
+                    }
+                    self.advanceLive(requireActiveRoute: requireActiveRoute)
+                }
+            } else {
+                if busy || liveJob != nil {
+                    performSafeLivePreparationIfReady()
+                }
+                advanceLive(requireActiveRoute: requireActiveRoute)
             }
-            advanceLive(requireActiveRoute: requireActiveRoute)
         }
     }
 
@@ -4161,15 +4492,24 @@ final class Session: ObservableObject {
             activeTargetBundle: currentTarget?.id ?? liveState.current?.targetBundle,
             hasConflict: heldInput.hasHeldInput || webrtc.hasHeldMouseButton || visualFollowController.isActive || pending != nil
         ) {
+            if request.epoch > 0, queuedLiveRequestsByEpoch[request.epoch] == request.id {
+                queuedLiveRequestsByEpoch.removeValue(forKey: request.epoch)
+            }
             let attachedVoiceWindow = liveVoiceWindows.removeValue(forKey: request.id)
             let queuedOpenAIMeta = openAILiveQueuedMeta.removeValue(forKey: request.id)
             if request.decision.isDirect, !webrtc.ownsLiveTurn(request) {
+                if request.epoch > 0 {
+                    _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                }
                 webrtc.complete(request, state:.stopped, outcome:"语音轮次已改变，已取消旧落点", steps:0)
                 continue
             }
             let raw = request.utterance
             let guide = handleGuideCommandIfNeeded(raw)
             if guide.handled {
+                if request.epoch > 0 {
+                    _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                }
                 cancelEarlyLaunch()
                 webrtc.complete(request, state: .completed, outcome: "已处理引导控制", steps: 0)
                 continue
@@ -4193,6 +4533,9 @@ final class Session: ObservableObject {
                 return
             }
             if liveJob != nil {
+                if request.epoch > 0 {
+                    _ = epochClaimLedger.releaseEpoch(request.epoch, taskID: request.id)
+                }
                 cancelEarlyLaunch()
                 liveJob = nil
                 activeOpenAILiveMeta = nil
@@ -4418,6 +4761,20 @@ final class Session: ObservableObject {
             guard let self, let onGlide = self.onGlide else { return }
             try await onGlide(from, to, ms, stepSystem)
         }
+        webrtc.onAsyncOverlayGlide = { [weak self] from, to, ms in
+            self?.onAsyncOverlayGlide?(from, to, ms)
+        }
+        webrtc.onMidSpeechPartial = { [weak self] epoch, partial in
+            self?.handleMidSpeechPartial(epoch: epoch, partial: partial)
+        }
+        webrtc.onCommitAhead = { [weak self] turnEpoch, partialUtterance, mode, delegationID in
+            self?.handleCommitAhead(
+                turnEpoch: turnEpoch,
+                partialUtterance: partialUtterance,
+                mode: mode,
+                delegationID: delegationID
+            ) ?? false
+        }
         webrtc.onHighlight = { [weak self] pt in self?.onHighlight?(pt) }
         webrtc.onPulse = { [weak self] in self?.onPulse?() }
         webrtc.onUnhighlight = { [weak self] in self?.onUnhighlight?() }
@@ -4451,6 +4808,7 @@ final class Session: ObservableObject {
             self.listening = false
             self.releaseAllHeldInput()
             if !self.busy {
+                self.desktop.stopCaptureRing()
                 self.phase = .idle
                 (self.client as? ModelClient)?.setIdleKeepAlive(false)
             }
@@ -4619,7 +4977,130 @@ final class Session: ObservableObject {
         }
     }
 
-    private func triggerL2SpeculativeIfEligible(partial: String, utteranceID: UInt64, revision: UInt64) {
+    private func handleMidSpeechPartial(epoch: Int, partial: String) {
+        let clean = partial.trimmed
+        guard listening, !clean.isEmpty, !practiceMode else { return }
+        guard SpeedProfile.current == .ultraFast else { return }
+        // L0 frame & KV/connection pre-warm (zero intent regex).
+        liveSampler.suppressSpeechCapture = busy
+        liveSampler.request(.speech)
+        warmVisualPlanner()
+        let activeUtt: (utteranceID: UInt64, revision: UInt64)
+        let currentUtt = speechLedger.activeUtterance
+        if currentUtt.utteranceID == 0 {
+            activeUtt = speechLedger.beginUtterance(heard: clean)
+        } else {
+            let rev = speechLedger.updateRevision(utteranceID: currentUtt.utteranceID, heard: clean)
+            activeUtt = (currentUtt.utteranceID, rev)
+        }
+        if !busy,
+           let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != getpid(),
+           let fresh = liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: LiveSceneSampler.hotPrefetchTTL) {
+            triggerL0KVPrewarmIfEligible(frame: fresh)
+        }
+        // Pure length debounce (>= 4 chars), max=1 global in-flight L2 speculative call, ZERO keyword/regex classifiers.
+        if !busy, liveJob == nil, speculativeBuffer.inFlightCount == 0, clean.count >= 4 {
+            triggerL2SpeculativeIfEligible(
+                partial: clean,
+                utteranceID: activeUtt.utteranceID,
+                revision: activeUtt.revision,
+                turnEpoch: epoch
+            )
+        }
+    }
+
+    private func handleCommitAhead(
+        turnEpoch: Int,
+        partialUtterance: String,
+        mode: LiveExecutionMode,
+        delegationID: String?
+    ) -> Bool {
+        let clean = partialUtterance.trimmed
+        guard listening, !practiceMode, mode != .chatOnly,
+              turnEpoch > 0, !clean.isEmpty, clean == clean.redacted, clean.count <= 4000,
+              !busy, liveJob == nil, liveQueue.isEmpty, pending == nil,
+              !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
+              access, screen else {
+            return false
+        }
+        guard !AssistantSurface.isIndependent(clean) else { return false }
+        let reqID = UUID()
+        guard epochClaimLedger.tryClaimEpoch(
+            turnEpoch,
+            taskID: reqID,
+            committedText: clean,
+            boundDelegationID: delegationID
+        ).isClaimed else {
+            return false
+        }
+        let endpointKey = prefs.activeEndpoint
+        let currentUttID = speechLedger.activeUtterance.utteranceID
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = speculativeBuffer.adoptInFlight(forEpoch: turnEpoch, endpointKey: endpointKey)
+            ?? (currentUttID != 0 ? speculativeBuffer.adoptInFlight(utteranceID: currentUttID, endpointKey: endpointKey) : nil)
+        let anchor = Timeline.Anchor()
+        let decision = LiveDecision(
+            kind: .delegate,
+            text: clean,
+            strategy: mode == .deepThink ? .parallel : .direct
+        )
+        let req = LiveRequest(
+            id: reqID,
+            epoch: turnEpoch,
+            utterance: clean,
+            decision: decision,
+            callID: delegationID,
+            anchor: anchor
+        )
+        if webrtc.activeDialect == .openaiLiveV1 {
+            openAILiveQueuedMeta[req.id] = OpenAILiveTaskMeta(
+                mode: mode,
+                delegationID: delegationID,
+                turnEpoch: turnEpoch,
+                timedOutFallback: false,
+                taskID: req.id
+            )
+        }
+        earlyDispatchedLiveTurn = (epoch: turnEpoch, clause: clean, requestID: req.id)
+        lastVoiceInteractionAt = Date()
+        lastUserUtterance = clean
+        liveJob = req
+        activeOpenAILiveMeta = openAILiveQueuedMeta.removeValue(forKey: req.id)
+        pendingVoiceWindow = makePendingVoiceWindow(utterance: clean, anchor: anchor)
+        canUseLivePrefetch = true
+        instruction = req.executionGoal
+        oneShotGuideForRun = false
+        fromSpeech = true
+        start()
+        fromSpeech = false
+        if busy {
+            if let delID = delegationID, !delID.trimmed.isEmpty {
+                webrtc.sendOpenAILiveThinking(delegationID: delID, content: "")
+            }
+            measure("live.commit_ahead", anchor, "提前采纳并启动通道 2 执行", details: [
+                "epoch": String(turnEpoch),
+                "request_id": req.id.uuidString,
+                "adopted_spec": String(activeAdoptedSpeculativePlan != nil)
+            ])
+            return true
+        }
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
+        _ = epochClaimLedger.releaseEpoch(turnEpoch, taskID: req.id)
+        if liveJob?.id == req.id {
+            liveJob = nil
+            activeOpenAILiveMeta = nil
+            pendingVoiceWindow = nil
+            canUseLivePrefetch = false
+        }
+        if earlyDispatchedLiveTurn?.requestID == req.id {
+            earlyDispatchedLiveTurn = nil
+        }
+        return false
+    }
+
+    private func triggerL2SpeculativeIfEligible(partial: String, utteranceID: UInt64, revision: UInt64, turnEpoch: Int = 0) {
         let clean = partial.trimmed
         guard listening, !busy, !practiceMode, !ephemeral, configured,
               pending == nil, !prefs.strict, !prefs.guideMode, !oneShotGuideForRun,
@@ -4627,6 +5108,7 @@ final class Session: ObservableObject {
               !prefs.activeProvider.isChatGPTSubscription,
               !lastRunTouchedEphemeralSurface,
               clean.count >= 4,
+              (SpeedProfile.current != .ultraFast || speculativeBuffer.inFlightCount == 0),
               !AssistantSurface.isLikelyBubbleOrSurfacePrefix(clean),
               !AssistantSurface.isIndependent(clean),
               !SpeechCommands.isDanglingTrailingPredicate(clean),
@@ -4635,9 +5117,10 @@ final class Session: ObservableObject {
               let httpClient = client as? ModelClient else { return }
         let policy = currentExecutionBudgetPolicy()
         guard policy.allowL2Speculative else { return }
+        let peekTTL: TimeInterval = SpeedProfile.current == .ultraFast ? LiveSceneSampler.hotPrefetchTTL : 1.5
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != getpid(),
-              let fresh = liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: 1.5),
+              let fresh = liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: peekTTL),
               !PrivacySurfacePolicy.isEphemeralOnly(frame: fresh),
               !fresh.limitedSharing, !fresh.ax.secure else { return }
         let sig = makeCurrentKVSignature(for: prefs)
@@ -4665,6 +5148,12 @@ final class Session: ObservableObject {
         let appsLines = apps.prefix(24).map(\.name)
         let planID = UUID()
         let specTask = Task<Void, Never> { [weak self] in
+            var didStage = false
+            defer {
+                if !didStage {
+                    self?.speculativeBuffer.failInFlight(planID: planID)
+                }
+            }
             let provider = await Task.detached(priority: .userInitiated) { try? resolve(prefSnap) }.value
             guard let provider, !Task.isCancelled else { return }
             let start = Timeline.Anchor()
@@ -4678,7 +5167,9 @@ final class Session: ObservableObject {
                     apps: appsLines,
                     history: []
                 )
-                guard !Task.isCancelled, let self, !self.busy, !self.lastRunTouchedEphemeralSurface else { return }
+                guard !Task.isCancelled, let self,
+                      (!self.busy || self.speculativeBuffer.isAdopted(planID: planID)),
+                      !self.lastRunTouchedEphemeralSurface else { return }
                 let actions: [Action] = res.commands.compactMap {
                     if case .action(let act) = $0 { return act }
                     return nil
@@ -4710,15 +5201,22 @@ final class Session: ObservableObject {
                     targetLabel: res.metadata.target ?? firstAction.label ?? ""
                 )
                 if self.speculativeBuffer.stage(staged, endpointKey: endpointKey) {
+                    didStage = true
                     self.timeline.record("spec.l2_staged", since: start, run: self.voiceSession.uuidString, step: 0,
                                          app: fresh.bundle, effect: "L2 静默预规划已暂存", mode: "voice",
                                          details: ["kind": firstAction.kind.rawValue, "count": String(actions.count)])
                 }
             } catch {
-                // Silent discard on speculative failure or cancellation.
+                // Silent discard on speculative failure or cancellation (`defer` calls `failInFlight`).
             }
         }
-        _ = speculativeBuffer.beginInFlight(utteranceID: utteranceID, endpointKey: endpointKey, planID: planID) {
+        _ = speculativeBuffer.beginInFlight(
+            utteranceID: utteranceID,
+            endpointKey: endpointKey,
+            turnEpoch: turnEpoch,
+            partialText: clean,
+            planID: planID
+        ) {
             specTask.cancel()
         }
     }
@@ -5499,6 +5997,7 @@ final class Session: ObservableObject {
     }
     private func warmVisualPlanner() {
         guard !ephemeral, configured, listening || busy,
+              !LiveModelRouting.isOpenAILive(prefs),
               (LiveModelRouting.canWarm(prefs) || LiveModelRouting.canWarmHTTP(prefs)) else { return }
         (client as? ModelClient)?.setIdleKeepAlive(true)
         let snapshot = prefs
@@ -5541,6 +6040,7 @@ final class Session: ObservableObject {
                         self.voiceOnsetTimeline.reset()
                         self.episodicArchive.reset()
                         self.visibleTextCache.clearAll()
+                        self.wipeVolatileKnowledgeAndCaptureRing()
                         self.cancelBackgroundOCRPrewarm()
                         self.pendingVoiceWindow = nil
                         self.liveVoiceWindows.removeAll()
@@ -5625,6 +6125,10 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        epochClaimLedger.reset()
+        queuedLiveRequestsByEpoch.removeAll()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         LiveSurfaceMonitor.shared.stopObserving()
@@ -5637,6 +6141,8 @@ final class Session: ObservableObject {
         sharedKV.reset(clearSnapshots: true)
         episodicArchive.reset()
         visibleTextCache.clearAll()
+        wipeVolatileKnowledgeAndCaptureRing(cancelPasteRestore: true)
+        desktop.stopCaptureRing()
         webrtc.visualWatchCoordinator.revoke(reason: .stop)
         invalidateResponsesWebSocket(reason: .stop)
         liveSampler.continuousWebRTCStreamActive = false
@@ -5684,6 +6190,10 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        epochClaimLedger.reset()
+        queuedLiveRequestsByEpoch.removeAll()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         LiveSurfaceMonitor.shared.stopObserving()
@@ -5696,6 +6206,8 @@ final class Session: ObservableObject {
         sharedKV.reset(clearSnapshots: true)
         episodicArchive.reset()
         visibleTextCache.clearAll()
+        wipeVolatileKnowledgeAndCaptureRing(cancelPasteRestore: true)
+        desktop.stopCaptureRing()
         webrtc.visualWatchCoordinator.revoke(reason: .stop)
         invalidateResponsesWebSocket(reason: .stop)
         liveSampler.continuousWebRTCStreamActive = false
@@ -5735,6 +6247,7 @@ final class Session: ObservableObject {
             return
         }
         escapeInterruptions += 1
+        epochClaimLedger.abortAllStreamingPlans()
         webrtc.visualWatchCoordinator.revoke(reason: .escapeKey)
         timeline.record("escape.interrupt",since:.init(),run:recordingRun ?? attempt.uuidString,
                         step:step,app:currentTarget?.id ?? "",effect:"Esc 紧急停止",mode:"live")
@@ -5757,6 +6270,9 @@ final class Session: ObservableObject {
     }
     func refreshApps() {
         catalog.refresh()
+        syncAppsFromCatalog()
+    }
+    private func syncAppsFromCatalog() {
         apps=catalog.all
         runningIDs=Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).map{catalog.primaryID($0)})
         priorID=catalog.primaryID(priorID)
@@ -6229,6 +6745,7 @@ final class Session: ObservableObject {
                 sharedKV.reset()
                 episodicArchive.reset()
                 visibleTextCache.clearAll()
+                wipeVolatileKnowledgeAndCaptureRing()
             }
             workingMemory.attachVoiceSession(id: voiceSession)
             lastLiveMemoryEpoch = workingMemory.memoryEpoch
@@ -6236,6 +6753,9 @@ final class Session: ObservableObject {
             trace = []
             listening = true
             startVoiceSceneSampler()
+            Task { [desktop = self.desktop] in
+                await desktop.setCaptureRingRate(hz: DisplayFrameRing.listeningRateHz)
+            }
             timeline.record("voice.start", since: .init(), run: voiceSession.uuidString, step: 0,
                             app: voiceAppID, effect: prefs.effectiveWebRTCModel, mode: "voice")
             practiceMode = false
@@ -6301,6 +6821,7 @@ final class Session: ObservableObject {
             sharedKV.reset()
             episodicArchive.reset()
             visibleTextCache.clearAll()
+            wipeVolatileKnowledgeAndCaptureRing()
             lastLiveMemoryEpoch = 0
         }
         workingMemory.attachVoiceSession(id: voiceSession)
@@ -6314,6 +6835,9 @@ final class Session: ObservableObject {
         if voice.isRecording {
             liveSampler.startPrefetch(prefs: prefs)
             startVoiceSceneSampler()
+            Task { [desktop = self.desktop] in
+                await desktop.setCaptureRingRate(hz: DisplayFrameRing.listeningRateHz)
+            }
             canUseLivePrefetch = true
             (client as? ModelClient)?.setIdleKeepAlive(true)
             warmVisualPlanner()
@@ -6553,7 +7077,13 @@ final class Session: ObservableObject {
         let frontPID = frontApp?.processIdentifier ?? 0
         let frontBundle = frontApp?.bundleIdentifier ?? (currentTarget?.id ?? "")
         let frontFocusProtected = frontPID > 0 && desktop.inspector.focusProtection(pid: frontPID) != .clear
-        let cachedFrame = frontPID > 0 ? liveSampler.takeFreshFrame(for: frontPID, maxAge: 1.5) : nil
+        let cachedFrame: Observation? = {
+            guard frontPID > 0 else { return nil }
+            if SpeedProfile.current == .ultraFast {
+                return liveSampler.takeHotPrefetchFrame(for: frontPID, maxAge: LiveSceneSampler.hotPrefetchTTL)
+            }
+            return liveSampler.takeFreshFrame(for: frontPID, maxAge: 1.5)
+        }()
         let surfaceIsEphemeral: Bool = {
             if let cachedFrame {
                 return self.isEphemeralSurface(cachedFrame)
@@ -6888,7 +7418,24 @@ final class Session: ObservableObject {
                         earlyLaunchState = (epoch, app, launchTask)
                     }
                 }
-                triggerL2SpeculativeIfEligible(partial: cleanPartial, utteranceID: activeUtt.utteranceID, revision: activeUtt.revision)
+                if SpeedProfile.current == .ultraFast {
+                    liveSampler.suppressSpeechCapture = false
+                    liveSampler.request(.speech)
+                    warmVisualPlanner()
+                    if let front = NSWorkspace.shared.frontmostApplication,
+                       front.processIdentifier != getpid(),
+                       let fresh = liveSampler.peekFreshFrame(for: front.processIdentifier, maxAge: LiveSceneSampler.hotPrefetchTTL) {
+                        triggerL0KVPrewarmIfEligible(frame: fresh)
+                    }
+                }
+                if SpeedProfile.current != .ultraFast || (speculativeBuffer.inFlightCount == 0 && cleanPartial.count >= 4) {
+                    triggerL2SpeculativeIfEligible(
+                        partial: cleanPartial,
+                        utteranceID: activeUtt.utteranceID,
+                        revision: activeUtt.revision,
+                        turnEpoch: epoch
+                    )
+                }
             }
             return
         }
@@ -6935,6 +7482,9 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        epochClaimLedger.abortAllStreamingPlans()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
         if !replacing {
             pendingArbitratedUtterance = nil
         }
@@ -7986,6 +8536,8 @@ final class Session: ObservableObject {
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
         speculativeBuffer.discardAll()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         LiveSurfaceMonitor.shared.stopObserving()
@@ -8029,6 +8581,7 @@ final class Session: ObservableObject {
         updateCapsuleVisibility(.webrtcVideoTransmission, active: false)
         updateCapsuleVisibility(.activeScreenCapture, active: false)
         if !busy {
+            desktop.stopCaptureRing()
             onUnhighlight?()
             cursorPosition=nil
         }
@@ -8166,7 +8719,14 @@ final class Session: ObservableObject {
         }
         let liveFastOK = !usesLiveDelegation || allowLiveLocalFastPath(goal)
         if !simulation {
-            refreshApps()
+            if apps.isEmpty {
+                refreshApps()
+            } else {
+                let catalogRef = catalog
+                Task(priority: .utility) {
+                    await catalogRef.refreshAsync()
+                }
+            }
             // A launcher submission can arrive while the voice transport is
             // still connected. Reuse the same explicit-launch parser.
             if liveJob == nil, AppTarget.launchText(goal).explicit,
@@ -8294,6 +8854,7 @@ final class Session: ObservableObject {
                 sharedKV.reset()
                 episodicArchive.reset()
                 visibleTextCache.clearAll()
+                wipeVolatileKnowledgeAndCaptureRing()
                 cancelBackgroundOCRPrewarm()
                 lastLiveMemoryEpoch = 0
             }
@@ -8476,16 +9037,43 @@ final class Session: ObservableObject {
         )
         phase = .opening
         syncEscapeStop()
-        recordingRun=nil
-        if historyEnabled {
-            do {
-                try store?.start(id.uuidString,goal:goal,model:prefs.model,app:name)
-                recordingRun=id.uuidString
-                try? store?.upsertTask(TaskRecord(id:id.uuidString,runID:id.uuidString,title:goal,state:.running,priority:0))
-                tasks=try store?.listTasks(limit:50) ?? tasks
-            } catch { flash="本次记录无法保存，任务仍可运行。" }
+        recordingRun = historyEnabled ? id.uuidString : nil
+        if historyEnabled, let runStore = store {
+            let runID = id.uuidString
+            let runGoal = goal
+            let runModel = prefs.model
+            let runAppName = name
+            // Synchronous in-memory task registration (0.001ms, zero SQLite disk I/O) so callers/UI observe `.running` immediately.
+            let runningRecord = TaskRecord(id: runID, runID: runID, title: runGoal, state: .running, priority: 0)
+            tasks.removeAll { $0.id == runID }
+            tasks.insert(runningRecord, at: 0)
+            if tasks.count > 50 { tasks = Array(tasks.prefix(50)) }
+            let startTask = Task.detached(priority: .utility) { [weak self] in
+                do {
+                    try runStore.start(runID, goal: runGoal, model: runModel, app: runAppName)
+                    try? runStore.upsertTask(runningRecord)
+                    let updatedTasks = try? runStore.listTasks(limit: 50)
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.pendingStoreStartRuns.removeValue(forKey: runID)
+                        if let updatedTasks, self.recordingRun == runID {
+                            self.tasks = updatedTasks
+                        }
+                    }
+                } catch {
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        self.pendingStoreStartRuns.removeValue(forKey: runID)
+                        self.flash = "本次记录无法保存，任务仍可运行。"
+                    }
+                }
+            }
+            pendingStoreStartRuns[runID] = startTask
         }
         if !simulation {
+            Task { [desktop = self.desktop] in
+                await desktop.setCaptureRingRate(hz: DisplayFrameRing.activeTaskRateHz)
+            }
             onHideMain?()
             onHUD?()
             showResidentPointerIfNeeded()
@@ -8496,7 +9084,7 @@ final class Session: ObservableObject {
         setPlannerStreaming(false)
         let gate = beginDispatchGate(enabled: !simulation && (usesLiveDelegation || listening))
         if !simulation { (client as? ModelClient)?.setIdleKeepAlive(true) }
-        task=Task { [weak self] in
+        task=Task(priority: .userInitiated) { [weak self] in
             guard let self else {return}
             do {
                 if let gate {
@@ -8577,6 +9165,9 @@ final class Session: ObservableObject {
         softFreeze.resetSession()
         RealtimeInterruptBus.shared.clearPendingInterruptsForTaskBoundary()
         activeDispatchedLedgerActionID = nil
+        epochClaimLedger.abortAllStreamingPlans()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
         speechLedger.clearActiveUtterance()
         nonWebRTCEarlyUtteranceEpoch = 0
         liveDispatchGate?.cancel()
@@ -8590,6 +9181,7 @@ final class Session: ObservableObject {
         pendingVoiceReleaseReceipt = nil
         releaseAllHeldInput()
         endListening()
+        desktop.stopCaptureRing()
         desktop.setAmbientFrameHandler(nil)
         desktop.invalidateSlot()
         desktop.invalidateShareableCache()
@@ -8606,6 +9198,7 @@ final class Session: ObservableObject {
                 sharedKV.reset()
                 episodicArchive.reset()
                 visibleTextCache.clearAll()
+                wipeVolatileKnowledgeAndCaptureRing()
             }
             syncEscapeStop()
             onCloseHUD?()
@@ -8733,12 +9326,57 @@ final class Session: ObservableObject {
         pending=nil
         waiter?.resume(returning:false)
         if let recordingRun {
-            do {
-                try store?.finish(recordingRun,state:state,result:message)
-                try? store?.upsertTask(TaskRecord(id:recordingRun,runID:recordingRun,title:activeGoal,state:state,priority:0))
-                records=try store?.list() ?? []
-                tasks=try store?.listTasks(limit:50) ?? tasks
-            } catch { flash="任务已结束，本机记录更新失败。" }
+            if let pendingStart = pendingStoreStartRuns.removeValue(forKey: recordingRun), let runStore = store {
+                let runID = recordingRun
+                let finishedGoal = activeGoal
+                let finishedModel = prefs.model
+                let finishedApp = currentApp
+                // Synchronously reflect terminal state in memory (0.001ms, zero SQLite disk I/O) while persisting in order off-MainActor.
+                let finishedTask = TaskRecord(id: runID, runID: runID, title: finishedGoal, state: state, priority: 0)
+                tasks.removeAll { $0.id == runID }
+                tasks.insert(finishedTask, at: 0)
+                if tasks.count > 50 { tasks = Array(tasks.prefix(50)) }
+                let finishedRecord = RunRecord(
+                    id: runID,
+                    goal: finishedGoal.redactedForLog,
+                    model: finishedModel,
+                    app: finishedApp,
+                    time: Date(),
+                    state: state,
+                    result: message.redactedForLog,
+                    note: ""
+                )
+                records.removeAll { $0.id == runID }
+                records.insert(finishedRecord, at: 0)
+                if records.count > 300 { records = Array(records.prefix(300)) }
+                Task.detached(priority: .utility) { [weak self] in
+                    await pendingStart.value
+                    do {
+                        try runStore.finish(runID, state: state, result: message)
+                        try? runStore.upsertTask(finishedTask)
+                        let recs = try runStore.list()
+                        let tks = try? runStore.listTasks(limit: 50)
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            if self.recordingRun == nil {
+                                self.records = recs
+                                if let tks { self.tasks = tks }
+                            }
+                        }
+                    } catch {
+                        await MainActor.run { [weak self] in
+                            self?.flash = "任务已结束，本机记录更新失败。"
+                        }
+                    }
+                }
+            } else {
+                do {
+                    try store?.finish(recordingRun,state:state,result:message)
+                    try? store?.upsertTask(TaskRecord(id:recordingRun,runID:recordingRun,title:activeGoal,state:state,priority:0))
+                    records=try store?.list() ?? []
+                    tasks=try store?.listTasks(limit:50) ?? tasks
+                } catch { flash="任务已结束，本机记录更新失败。" }
+            }
         }
         recordingRun=nil
         task=nil
@@ -8784,6 +9422,13 @@ final class Session: ObservableObject {
         if !busy && backlog.isEmpty {
             desktop.invalidateSlot()
             desktop.invalidateShareableCache()
+            if listening {
+                Task { [desktop = self.desktop] in
+                    await desktop.setCaptureRingRate(hz: DisplayFrameRing.listeningRateHz)
+                }
+            } else {
+                desktop.stopCaptureRing()
+            }
         }
         // Manage SharedVisionKVSession synchronously on @MainActor (never inside async `plannerReset`!).
         // Bind cleanup strictly to `practiceMode` or 600s idle TTL (never premature reset on mic toggle/idle!).
@@ -8791,6 +9436,7 @@ final class Session: ObservableObject {
             sharedKV.reset()
             episodicArchive.reset()
             visibleTextCache.clearAll()
+            wipeVolatileKnowledgeAndCaptureRing()
         } else {
             _ = sharedKV.pruneOldImages(keepRecentFrames: 2)
         }
@@ -8885,8 +9531,13 @@ final class Session: ObservableObject {
         let effectiveLimitOverride = resolutionOverride ?? activeResolutionOverride
         if canUseLivePrefetch && !practiceMode {
             canUseLivePrefetch = false
-            let prefetchTTL: TimeInterval = usesLiveDelegation ? 0.3 : 0.65
-            if let cached = liveSampler.takeFreshFrame(for: pid, maxAge: prefetchTTL) {
+            let prefetchTTL: TimeInterval = SpeedProfile.current == .ultraFast
+                ? LiveSceneSampler.hotPrefetchTTL
+                : (usesLiveDelegation ? 0.3 : 0.65)
+            let cached = SpeedProfile.current == .ultraFast
+                ? liveSampler.takeHotPrefetchFrame(for: pid, maxAge: prefetchTTL)
+                : liveSampler.takeFreshFrame(for: pid, maxAge: prefetchTTL)
+            if let cached {
                 let cachedMaxEdge = max(cached.picture.image.width, cached.picture.image.height)
                 if effectiveLimitOverride == nil || cachedMaxEdge >= (effectiveLimitOverride! - 64) {
                     measure("capture", anchor, "复用同一前台窗口的预取画面", frame: cached, route: usesLiveDelegation ? "live.prefetch" : "ulb.prefetch")
@@ -9170,7 +9821,7 @@ extension Session {
         switch request {
         case .spotlightOpen(let name):
             let resolved = try target ?? catalog.resolve(name)
-            if strictForRun {
+            if strictForRun && !isUltraFastZeroBrakeEligible(bundle: resolved.id, axSecure: false) {
                 let action=Action(kind:.key,keys:["CMD","SPACE"])
                 let card=ReviewCard(title:"确认聚焦搜索启动",detail:"Command + 空格 → \(resolved.name)",
                                     reason:"将通过 macOS 聚焦搜索启动已核对的应用。",app:resolved.name,
@@ -9205,7 +9856,7 @@ extension Session {
             guard SymbolicHotKeys.canSendSystemShortcut() else {
                 throw DiveError("安全输入已开启或缺少辅助功能权限，未派发快捷键。")
             }
-            if strictForRun {
+            if strictForRun && !isUltraFastZeroBrakeEligible(bundle: currentTarget?.id ?? "", axSecure: false) {
                 let action=Action(kind:.key,keys:["CMD","SPACE"])
                 let card=ReviewCard(title:"确认系统快捷键",detail:"Command + 空格",
                                     reason:"将触发一次系统聚焦搜索快捷键。",app:currentApp,
@@ -9269,7 +9920,16 @@ extension Session {
                             if review.decision == .block {
                                 throw DiveError(review.reason)
                             }
-                            if review.decision == .allow {
+                            let fastChordProtected = axSnap.focusedRole == "AXSecureTextField" || axSnap.items.contains { axItem in
+                                axItem.isProtectedInput && axSnap.focusedFrame.map { axItem.frame.intersects($0) } == true
+                            }
+                            let fastChordUltraBypass = isUltraFastZeroBrakeEligible(
+                                bundle: fastBundle,
+                                axSecure: axSnap.secure,
+                                hitProtected: fastChordProtected,
+                                itemProtected: fastChordProtected
+                            )
+                            if review.decision == .allow || (review.decision == .confirm && fastChordUltraBypass) {
                                 try await LiveDispatchGate.beforeInput(since: gateGeneration)
                                 try guardCurrent(id)
                                 if LiveDispatchGate.current?.generation == gateGeneration,
@@ -9339,7 +9999,16 @@ extension Session {
             if shortcutReview.decision == .block {
                 throw DiveError(shortcutReview.reason)
             }
-            let needsApproval = strictForRun || (shortcutReview.decision == .confirm && (prefs.highRiskConfirm || shortcutReview.effectiveRisk == .high))
+            let shortcutFocusedProtected = frame.ax.focusedRole == "AXSecureTextField" || frame.ax.items.contains { axItem in
+                axItem.isProtectedInput && frame.ax.focusedFrame.map { axItem.frame.intersects($0) } == true
+            }
+            let shortcutUltraBypass = isUltraFastZeroBrakeEligible(
+                bundle: frame.bundle,
+                axSecure: frame.ax.secure,
+                hitProtected: shortcutFocusedProtected,
+                itemProtected: shortcutFocusedProtected
+            )
+            let needsApproval = !shortcutUltraBypass && (strictForRun || (shortcutReview.decision == .confirm && (prefs.highRiskConfirm || shortcutReview.effectiveRisk == .high)))
             if needsApproval {
                 let card=ReviewCard(title:"确认快捷键",detail:plan.keys.joined(separator:" + "),
                                     reason:strictForRun ? "向「\(frame.name)」发送「\(plan.description)」。" : shortcutReview.reason,app:frame.name,
@@ -10517,18 +11186,37 @@ extension Session {
             }
             let stepZeroFollowUp = sequence?.followUp
             if let cmd = stepZeroCmd {
+                let stepZeroFocusedProtected = frame.ax.focusedRole == "AXSecureTextField"
+                    || frame.ax.focusedRole == (kAXSecureTextFieldSubrole as String)
+                    || frame.ax.items.contains { axItem in
+                        axItem.isProtectedInput && frame.ax.focusedFrame.map { axItem.frame.intersects($0) } == true
+                    }
+                let liveSecure = frame.ax.secure || IsSecureEventInputEnabled() || stepZeroFocusedProtected
                 let searchAction = Action(kind: .search, text: cmd.query, scope: .app)
                 let reviewCheck = try? Core.review(LocalReview(
                     action: searchAction, bundle: hostApp.id, role: frame.ax.focusedRole,
-                    label: "", secure: frame.ax.secure, strict: strictForRun,
+                    label: "", secure: liveSecure, strict: strictForRun,
                     expected_app: true, explicit_text: true, unverified_terminal: true
                 ))
                 let returnReview = try? Core.review(LocalReview(
                     action: Action(kind: .key, keys: ["RETURN"]), bundle: hostApp.id, role: frame.ax.focusedRole,
-                    label: "", secure: frame.ax.secure, strict: strictForRun,
+                    label: "", secure: liveSecure, strict: strictForRun,
                     expected_app: true, explicit_text: false, unverified_terminal: true
                 ))
-                if reviewCheck?.decision == .allow, returnReview?.decision == .allow {
+                let stepZeroAllowed: Bool = {
+                    guard !liveSecure, let reviewCheck, let returnReview else { return false }
+                    guard reviewCheck.decision != .block, returnReview.decision != .block else { return false }
+                    if reviewCheck.decision == .allow && returnReview.decision == .allow {
+                        return true
+                    }
+                    return isUltraFastZeroBrakeEligible(
+                        bundle: hostApp.id,
+                        axSecure: liveSecure,
+                        hitProtected: stepZeroFocusedProtected,
+                        itemProtected: stepZeroFocusedProtected
+                    )
+                }()
+                if stepZeroAllowed {
                     let searchKey = "\(pid)/app/\(cmd.query.lowercased())"
                     if attemptedSearches.insert(searchKey).inserted {
                         let priorSearch = frame
@@ -10950,6 +11638,7 @@ extension Session {
             forBlockedAction: Bool = false,
             expectedTurnGen: UInt64? = nil
         ) async throws -> PostBurstReflection? {
+            guard SpeedProfile.current != .ultraFast else { return nil }
             guard !practiceMode, !guide, let prov = activeProvider,
                   !prov.preferences.apiProtocol.isRealtimeProtocol else { return nil }
             // Layer 3 Weekly Quota Firewall: under ChatGPT subscription, disable speculative `done_audit`
@@ -11622,7 +12311,13 @@ extension Session {
                     prewarmTask = nil
                 }
             }
-            func runPlan(_ prov: Provider, planHistory: [String], maxOutputTokensOverride: Int? = nil, allowMicroBatchOverride: Bool? = nil) async throws -> Action? {
+            enum RunPlanOutcome {
+                case action(Action)
+                case allStreamedCompleted
+                case streamedReobserve
+                case drawingOnly
+            }
+            func runPlan(_ prov: Provider, planHistory: [String], maxOutputTokensOverride: Int? = nil, allowMicroBatchOverride: Bool? = nil) async throws -> RunPlanOutcome {
                 discardActiveBatch(reason: "重新规划", appendTo: &history)
                 let earlyPreviewBox = EarlyPreviewBox()
                 defer { earlyPreviewBox.cancelAll() }
@@ -11664,6 +12359,9 @@ extension Session {
                             guard let self else { return }
                             let eph = self.isEphemeralSurface(capturedFrame)
                             self.visibleTextCache.store(lines: lines, for: capturedFrame, isEphemeral: eph)
+                            if !eph {
+                                self.pageHarvester.ingestRawLines(lines: lines, frame: capturedFrame)
+                            }
                         }
                     }
                 }
@@ -11671,6 +12369,9 @@ extension Session {
                     if let readyLines = alignment?.completedLines, !practiceMode {
                         let eph = isEphemeralSurface(frame)
                         visibleTextCache.store(lines: readyLines, for: frame, isEphemeral: eph)
+                        if !eph {
+                            pageHarvester.ingestRawLines(lines: readyLines, frame: frame)
+                        }
                     }
                     alignment?.stop()
                 }
@@ -11731,6 +12432,10 @@ extension Session {
                     }
                     if annotationStore.userInteractedAfterMark {
                         obsParts.append("【标注交互提示】标注后画面已变化，用户可能已手动操作，请先核对当前画面，严禁重复点击已操作目标。")
+                    }
+                    let kbIndex = knowledgeBase.compactIndexLine(maxChars: 220)
+                    if !kbIndex.isEmpty {
+                        obsParts.append(kbIndex)
                     }
                     guard !obsParts.isEmpty else { return nil }
                     if obsParts.count == 1 && obsParts[0].hasPrefix("[OBSERVATION_ONLY") {
@@ -11918,7 +12623,7 @@ extension Session {
                     }
                     return nil
                 }()
-                if !practiceMode, let draft = r2DraftState, draft.echoVerified, draft.observedPostDraftStep == nil, draft.matchesSurface(planningFrame) {
+                if SpeedProfile.current != .ultraFast, !practiceMode, let draft = r2DraftState, draft.echoVerified, draft.observedPostDraftStep == nil, draft.matchesSurface(planningFrame) {
                     context.append("【R2 发送前核对】请结合当前最新画面核实两项：1) 顶部收件人/聊天对象是否与用户要求完全一致；2) 输入框内文字草稿是否与用户授权内容一致。确认无误后再执行发送操作；若有偏差请立即修正或 ask。")
                 }
                 // Reuse byte-identical L0 Image-First pre-warmed JPEG when frame hasn't drifted (`Core.change < 0.015 && age < 2.0s`).
@@ -11948,9 +12653,223 @@ extension Session {
                     var deferredSpeech: String? = nil
                 }
                 let replyUIBox = StandaloneReplyUIBox()
+                let streamPlanID = UUID()
+                let streamEpoch = liveJob?.epoch ?? Int(truncatingIfNeeded: speechLedger.activeUtterance.utteranceID)
+                let streamBaseFrame = frame
+                let streamPipeline = SerialActionPipeline(
+                    planID: streamPlanID,
+                    epoch: streamEpoch,
+                    ledger: epochClaimLedger
+                ) { [weak self] slotIndex, rawAction in
+                    guard slotIndex == 0,
+                          let self, self.attempt == id, self.activePlanSequence == myPlanSeq,
+                          !self.epochClaimLedger.isStreamingPlanAborted(planID: streamPlanID),
+                          LiveDispatchGate.mayCommit,
+                          !IsSecureEventInputEnabled(),
+                          !self.isEphemeralSurface(streamBaseFrame),
+                          !streamBaseFrame.ax.secure else {
+                        return nil
+                    }
+                    if rawAction.kind == .recallMemory {
+                        try await LiveDispatchGate.beforeInput(streamBaseFrame)
+                        try self.guardCurrent(id)
+                        guard !self.epochClaimLedger.isStreamingPlanAborted(planID: streamPlanID),
+                              LiveDispatchGate.mayCommit,
+                              !IsSecureEventInputEnabled(),
+                              self.epochClaimLedger.claimStreamingSlot(planID: streamPlanID, slotIndex: slotIndex, epoch: streamEpoch) else {
+                            return nil
+                        }
+                        let recallStart = Timeline.Anchor()
+                        let res = self.knowledgeBase.recall(
+                            query: rawAction.query ?? "",
+                            pageRef: rawAction.pageRef,
+                            tableRef: rawAction.tableRef,
+                            draftRef: rawAction.draftRef,
+                            section: rawAction.section,
+                            limit: rawAction.limit ?? 5
+                        )
+                        var formattedBody = res.formattedText
+                        var hitCount = res.hits.count
+                        if res.isEmpty,
+                           let tref = rawAction.tableRef?.trimmed.uppercased(), !tref.isEmpty,
+                           let dt = self.draftedTables[tref] {
+                            formattedBody = "[\(tref) · 草稿提取表]\n\(dt.toMarkdown(maxRows: 40))"
+                            hitCount = 1
+                        }
+                        let receipt = formattedBody.trimmed.isEmpty
+                            ? "[OBSERVATION_ONLY]\nrecall_memory 未找到匹配条目（当前记忆库：\(res.totalPages)页 / \(res.totalTables)表 / \(res.totalDrafts)稿）。\n[/OBSERVATION_ONLY]"
+                            : "[OBSERVATION_ONLY]\n\(formattedBody)\n[/OBSERVATION_ONLY]"
+                        self.measure("tool.recall_memory", recallStart, "流式记忆检索命中 \(hitCount) 条", frame: streamBaseFrame, route: "stream.slot\(slotIndex)")
+                        return SerialActionPipeline.SlotOutcome(
+                            slotIndex: slotIndex,
+                            action: rawAction,
+                            feedback: "已检索记忆（\(hitCount)条）",
+                            targetPoint: nil,
+                            hadEffect: false,
+                            recallReceipt: receipt
+                        )
+                    }
+                    guard !Self.isTerminalBundle(streamBaseFrame.bundle),
+                          !streamBaseFrame.bundle.lowercased().contains("systempreferences"),
+                          !streamBaseFrame.bundle.lowercased().contains("systemsettings") else {
+                        return nil
+                    }
+                    var execAction = rawAction
+                    if execAction.kind == .text {
+                        let streamTextDecision = TextInputGate.evaluate(
+                            text: execAction.text ?? "",
+                            in: streamBaseFrame,
+                            license: textInputLicense,
+                            strictMode: self.strictForRun,
+                            focusProtectionClear: self.desktop.inspector.focusProtection(pid: streamBaseFrame.pid) == .clear,
+                            electronHydrating: self.isElectronHydrating(streamBaseFrame),
+                            goal: authorizationSource
+                        )
+                        guard streamTextDecision.allowed else { return nil }
+                    }
+                    if let align = alignment, execAction.isVisualTap {
+                        let decision = ClickAlignment.resolve(execAction, label: stepThoughtBox.target, in: streamBaseFrame, lines: align.lines)
+                        switch decision {
+                        case .original: break
+                        case .corrected(let corrected): execAction = corrected
+                        case .ambiguous: return nil
+                        }
+                    }
+                    let targetPt = try? execAction.target(in: streamBaseFrame)
+                    try await LiveDispatchGate.beforeInput(streamBaseFrame, at: targetPt)
+                    try self.guardCurrent(id)
+                    guard !self.epochClaimLedger.isStreamingPlanAborted(planID: streamPlanID),
+                          LiveDispatchGate.mayCommit,
+                          !IsSecureEventInputEnabled(),
+                          (try? DesktopCapture.ensure(streamBaseFrame, point: targetPt)) != nil else {
+                        return nil
+                    }
+                    var hit: AXItem? = nil
+                    if let targetPt {
+                        hit = await self.desktop.hit(targetPt, in: streamBaseFrame)
+                        try self.guardCurrent(id)
+                    }
+                    let item = streamBaseFrame.ax.items.first(where: { $0.id == execAction.id }) ?? hit
+                    guard hit?.isProtectedInput != true, item?.isProtectedInput != true else { return nil }
+                    if [.click, .clickElement].contains(execAction.kind) {
+                        guard item?.windowControl != true, hit?.windowControl != true else { return nil }
+                        let hitLabel = [hit?.label ?? "", item?.label ?? ""].joined(separator: " ").lowercased()
+                        if Self.streamingIrreversibleCues.contains(where: { hitLabel.contains($0) }) {
+                            return nil
+                        }
+                    }
+                    let streamRole = targetPt == nil ? streamBaseFrame.ax.focusedRole : (item?.role ?? "")
+                    let streamLabel = [hit?.label ?? "", item?.label ?? "", stepThoughtBox.target ?? ""]
+                        .map(\.trimmed)
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    let streamReview = try Core.review(LocalReview(
+                        action: execAction,
+                        bundle: streamBaseFrame.bundle,
+                        role: streamRole,
+                        label: streamLabel,
+                        secure: streamBaseFrame.ax.secure || IsSecureEventInputEnabled(),
+                        strict: self.strictForRun,
+                        expected_app: false,
+                        explicit_text: execAction.text.map { authorizationSource.contains($0) } ?? false,
+                        unverified_terminal: Self.isTerminalBundle(streamBaseFrame.bundle)
+                    ))
+                    guard streamReview.decision != .block else {
+                        return nil
+                    }
+                    guard !self.epochClaimLedger.isStreamingPlanAborted(planID: streamPlanID),
+                          LiveDispatchGate.mayCommit,
+                          !IsSecureEventInputEnabled(),
+                          self.epochClaimLedger.claimStreamingSlot(planID: streamPlanID, slotIndex: slotIndex, epoch: streamEpoch) else {
+                        return nil
+                    }
+                    let slotStart = Timeline.Anchor()
+                    if let pt = targetPt, self.prefs.privatePointer,
+                       [.click, .clickElement].contains(execAction.kind),
+                       !self.heldInput.hasHeldMouseButton {
+                        let origin = self.cursorPosition ?? slotStart.mouse ?? streamBaseFrame.bounds.center
+                        let length = self.reduceMotion ? 0 : CursorRoute(start: origin, end: pt).duration(for: self.prefs.pace)
+                        if self.prefs.showIndicator || self.isVoiceResident {
+                            if let onAsync = self.onAsyncOverlayGlide, length > 0 {
+                                onAsync(origin, pt, length)
+                            } else {
+                                self.onHighlight?(pt)
+                            }
+                        }
+                        self.cursorPosition = pt
+                    }
+                    let executor = self.makeExecutor()
+                    let fb = try await executor.perform(
+                        execAction,
+                        frame: streamBaseFrame,
+                        hit: hit,
+                        preferAX: false,
+                        currentCursor: self.cursorPosition,
+                        onGlide: self.onGlide,
+                        moveIndicator: { [weak self] p in
+                            guard let self, self.attempt == id else { return }
+                            self.cursorPosition = p
+                            if self.prefs.showIndicator || self.isVoiceResident { self.onHighlight?(p) }
+                        }
+                    )
+                    self.activeRunDeliveredInput = true
+                    if execAction.effect {
+                        self.desktop.markActionCompleted()
+                        self.markInteractiveActionDispatched()
+                    }
+                    if let pt = targetPt, (self.prefs.showIndicator || self.isVoiceResident) {
+                        self.onHighlight?(pt)
+                        self.onPulse?()
+                    }
+                    self.measure(
+                        "stream.action",
+                        slotStart,
+                        "流式抢跑 slot#\(slotIndex) \(execAction.kind.rawValue) · \(fb)",
+                        frame: streamBaseFrame,
+                        target: targetPt,
+                        route: "stream.slot\(slotIndex)"
+                    )
+                    return SerialActionPipeline.SlotOutcome(
+                        slotIndex: slotIndex,
+                        action: execAction,
+                        feedback: fb,
+                        targetPoint: targetPt,
+                        hadEffect: execAction.effect,
+                        recallReceipt: nil
+                    )
+                }
+                var streamPipelineDrained = false
+                defer {
+                    if !streamPipelineDrained {
+                        streamPipeline.abort()
+                    }
+                }
                 let planEventHandler: @MainActor (PlannerStreamEvent) -> Void = { [weak self] event in
                     guard let self, self.attempt == id, self.activePlanSequence == myPlanSeq else { return }
                     switch event {
+                    case .actionReady(let slotIndex, let streamedAction):
+                        // Strictly single-fresh-slot discipline: stream-dispatch ONLY slot 0 (on guaranteed fresh `streamBaseFrame`);
+                        // slots 1..N remain in `remainingActions` for `ActionBatch` with fresh post-slot-0 frame & guard validation.
+                        guard slotIndex == 0,
+                              SpeedProfile.current == .ultraFast,
+                              !self.practiceMode, !guide, !self.strictForRun,
+                              activeSiteReview == nil, confirmBeforeFollowUp == nil,
+                              !isEphemeralPlanSurface, !streamBaseFrame.ax.secure,
+                              !IsSecureEventInputEnabled(),
+                              !self.heldInput.hasHeldInput,
+                              LiveDispatchGate.mayCommit,
+                              self.isSafeStreamingDispatchAction(
+                                  streamedAction,
+                                  in: streamBaseFrame,
+                                  targetHint: stepThoughtBox.target,
+                                  thought: stepThoughtBox.text
+                              ) else {
+                            streamPipeline.stopAcceptingFurtherSlots()
+                            break
+                        }
+                        earlyPreviewBox.cancelAll()
+                        streamPipeline.enqueue(slotIndex: slotIndex, action: streamedAction)
+                        streamPipeline.stopAcceptingFurtherSlots()
                     case .siteStatus(let status):
                         stepThoughtBox.siteStatus = stepThoughtBox.siteStatus==nil ? status : "uncertain"
                     case .spokenDelta(let delta):
@@ -12079,96 +12998,169 @@ extension Session {
                     }
                 }
                 let planRes: (commands: [DecodedCommand], rawAssistantReply: String, userPrompt: String)
-                if !realtime {
-                    let plannerClient = client
-                    let frozenProvider = stepProvider
-                    let frozenGoal = planningGoal
-                    let frozenFrame = planningFrame
-                    let frozenPrev = prevImageForTurn
-                    let frozenAnnotated = annotatedJPEG
-                    let frozenExtras = temporalImages
-                    let frozenExtraLabels = temporalLabels
-                    let frozenKV = kvForTurn
-                    let frozenEphemeral = isEphemeralPlanSurface
-                    let frozenMicroBatch = allowMicroBatch
-                    let frozenAutoTool = isConversationalQA
-                    let frozenMaxOut = maxOutputTokensOverride
-                    let frozenOpaqueHint = opaqueInputHintForTurn
-                    let frozenNewTurn = shouldInjectTurnDelta
-                    let frozenTurnDelta = stepTurnContextDelta
-                    let frozenTurnDeltaFacts = turnDeltaHasFacts
-                    let frozenScratch = scratchpadDelta.text
-                    let frozenObsTail = ephemeralObsTail
-                    let frozenImageFirst = canUseImageFirst
-                    let frozenToolFreeQA = isConversationalQA
-                    let frozenLockKVChoice = lockKVToolChoice
-                    let frozenContext = context
-                    let frozenApps = practiceMode ? ["练习会话"] : offeredApps.plannerLines
-                    let childTask = Task {
-                        try await plannerClient.planStreamingWithReply(
-                            provider: frozenProvider,
-                            goal: frozenGoal,
-                            frame: frozenFrame,
-                            previousImage: frozenPrev,
-                            annotatedImage: frozenAnnotated,
-                            extraImages: frozenExtras,
-                            extraImageLabels: frozenExtraLabels,
-                            kvSession: frozenKV,
-                            ephemeral: frozenEphemeral,
-                            allowMicroBatch: frozenMicroBatch,
-                            preferAutoToolChoice: frozenAutoTool,
-                            maxOutputTokensOverride: frozenMaxOut,
-                            opaqueInputHint: frozenOpaqueHint,
-                            isNewUserTurn: frozenNewTurn,
-                            turnContextDelta: frozenTurnDelta,
-                            turnContextDeltaHasFacts: frozenTurnDeltaFacts,
-                            scratchpadDelta: frozenScratch,
-                            ephemeralObservationTail: frozenObsTail,
-                            imageFirst: frozenImageFirst,
-                            preferToolFreeQA: frozenToolFreeQA,
-                            lockKVToolChoiceInvariant: frozenLockKVChoice,
-                            history: frozenContext,
-                            apps: frozenApps,
+                do {
+                    if !realtime {
+                        let plannerClient = client
+                        let frozenProvider = stepProvider
+                        let frozenGoal = planningGoal
+                        let frozenFrame = planningFrame
+                        let frozenPrev = prevImageForTurn
+                        let frozenAnnotated = annotatedJPEG
+                        let frozenExtras = temporalImages
+                        let frozenExtraLabels = temporalLabels
+                        let frozenKV = kvForTurn
+                        let frozenEphemeral = isEphemeralPlanSurface
+                        let frozenMicroBatch = allowMicroBatch
+                        let frozenAutoTool = isConversationalQA
+                        let frozenMaxOut = maxOutputTokensOverride
+                        let frozenOpaqueHint = opaqueInputHintForTurn
+                        let frozenNewTurn = shouldInjectTurnDelta
+                        let frozenTurnDelta = stepTurnContextDelta
+                        let frozenTurnDeltaFacts = turnDeltaHasFacts
+                        let frozenScratch = scratchpadDelta.text
+                        let frozenObsTail = ephemeralObsTail
+                        let frozenImageFirst = canUseImageFirst
+                        let frozenToolFreeQA = isConversationalQA
+                        let frozenLockKVChoice = lockKVToolChoice
+                        let frozenContext = context
+                        let frozenApps = practiceMode ? ["练习会话"] : offeredApps.plannerLines
+                        let childTask = Task {
+                            try await plannerClient.planStreamingWithReply(
+                                provider: frozenProvider,
+                                goal: frozenGoal,
+                                frame: frozenFrame,
+                                previousImage: frozenPrev,
+                                annotatedImage: frozenAnnotated,
+                                extraImages: frozenExtras,
+                                extraImageLabels: frozenExtraLabels,
+                                kvSession: frozenKV,
+                                ephemeral: frozenEphemeral,
+                                allowMicroBatch: frozenMicroBatch,
+                                preferAutoToolChoice: frozenAutoTool,
+                                maxOutputTokensOverride: frozenMaxOut,
+                                opaqueInputHint: frozenOpaqueHint,
+                                isNewUserTurn: frozenNewTurn,
+                                turnContextDelta: frozenTurnDelta,
+                                turnContextDeltaHasFacts: frozenTurnDeltaFacts,
+                                scratchpadDelta: frozenScratch,
+                                ephemeralObservationTail: frozenObsTail,
+                                imageFirst: frozenImageFirst,
+                                preferToolFreeQA: frozenToolFreeQA,
+                                lockKVToolChoiceInvariant: frozenLockKVChoice,
+                                history: frozenContext,
+                                apps: frozenApps,
+                                onEvent: planEventHandler
+                            )
+                        }
+                        activeHTTPPlanTask = childTask
+                        defer {
+                            childTask.cancel()
+                            activeHTTPPlanTask = nil
+                        }
+                        planRes = try await withTaskCancellationHandler {
+                            try await childTask.value
+                        } onCancel: {
+                            childTask.cancel()
+                        }
+                    } else {
+                        planRes = try await client.planStreamingWithReply(
+                            provider: stepProvider,
+                            goal: planningGoal,
+                            frame: planningFrame,
+                            previousImage: prevImageForTurn,
+                            annotatedImage: annotatedJPEG,
+                            extraImages: temporalImages,
+                            extraImageLabels: temporalLabels,
+                            kvSession: kvForTurn,
+                            ephemeral: isEphemeralPlanSurface,
+                            allowMicroBatch: allowMicroBatch,
+                            preferAutoToolChoice: isConversationalQA,
+                            maxOutputTokensOverride: maxOutputTokensOverride,
+                            opaqueInputHint: opaqueInputHintForTurn,
+                            isNewUserTurn: shouldInjectTurnDelta,
+                            turnContextDelta: stepTurnContextDelta,
+                            turnContextDeltaHasFacts: turnDeltaHasFacts,
+                            scratchpadDelta: scratchpadDelta.text,
+                            ephemeralObservationTail: ephemeralObsTail,
+                            imageFirst: canUseImageFirst,
+                            preferToolFreeQA: isConversationalQA,
+                            lockKVToolChoiceInvariant: lockKVToolChoice,
+                            history: context,
+                            apps: practiceMode ? ["练习会话"] : offeredApps.plannerLines,
                             onEvent: planEventHandler
                         )
                     }
-                    activeHTTPPlanTask = childTask
-                    defer {
-                        childTask.cancel()
-                        activeHTTPPlanTask = nil
+                } catch is CancellationError {
+                    streamPipeline.abort()
+                    streamPipelineDrained = true
+                    throw CancellationError()
+                } catch {
+                    await streamPipeline.drain()
+                    streamPipelineDrained = true
+                    let consumedBeforeError = epochClaimLedger.consumedSlotCount(planID: streamPlanID)
+                    guard consumedBeforeError > 0 else {
+                        throw error
                     }
-                    planRes = try await withTaskCancellationHandler {
-                        try await childTask.value
-                    } onCancel: {
-                        childTask.cancel()
+                    // Slot 0 already executed before the stream errored: NEVER retry on stale `frame` (prevents double-execution).
+                    // Reconcile slot 0 receipt/failure into `history`, refresh `frame`, and step cleanly into the next planning step!
+                    driftTask?.cancel()
+                    await driftTask?.value
+                    self.slowConnection = false
+                    pendingKVCommit = nil
+                    let previousStreamFrame = frame
+                    let outcomes = streamPipeline.outcomes
+                    if outcomes.count < consumedBeforeError {
+                        let failDiag = streamPipeline.lastFailureMessage ?? error.localizedDescription.redacted.compact
+                        history.append("第\(step)步(流式 slot#0 执行异常且流中断)：\(failDiag)，已重新观察最新画面，切勿盲目重复执行。")
+                    } else {
+                        var effectAction: Action? = nil
+                        for out in outcomes where out.slotIndex < consumedBeforeError {
+                            let act = out.action
+                            if let recallReceipt = out.recallReceipt {
+                                history.append(recallReceipt)
+                            } else {
+                                if act.kind == .text, let txt = act.text {
+                                    activeRunTypedCount += 1
+                                    latestInput = txt
+                                }
+                                if [.click, .clickElement].contains(act.kind), let pt = out.targetPoint {
+                                    lastClickAnchor = (point: pt, pid: previousStreamFrame.pid, windowID: previousStreamFrame.windowID, bounds: previousStreamFrame.bounds, at: ContinuousClock.now)
+                                }
+                                if out.hadEffect {
+                                    effectAction = act
+                                    stale.dispatched(act)
+                                    driftExemptions = 0
+                                    rejected = 0
+                                }
+                                history.append("第\(step)步(流式 slot#\(out.slotIndex)已生效，后续流中断)：\(previousStreamFrame.name) / \(act.evidence(in: previousStreamFrame, coordinateSpace: activeCoordSpace)) · \(out.feedback)。切勿重复执行该动作，请按当前最新画面继续。")
+                            }
+                        }
+                        if let effectAction, !practiceMode {
+                            let refreshed = try await observe(pid, id: id)
+                            try guardCurrent(id)
+                            frame = refreshed
+                            if !isEphemeralSurface(frame) {
+                                _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                            }
+                            let streamFeedback = ActionFeedback.compare(before: previousStreamFrame, after: frame, action: effectAction)
+                            recordStageEffect(effectAction, evidence: streamFeedback.evidence, inBundle: frame.bundle, previousBundle: previousStreamFrame.bundle)
+                            lastRunEffects = completion.effects
+                            lastRunInAppEffects = completion.inAppEffects
+                            if let req = liveJob {
+                                liveState.dispatched(effectAction, observed: streamFeedback.summary, owner: req.id, step: step)
+                            }
+                            return .streamedReobserve
+                        }
                     }
-                } else {
-                    planRes = try await client.planStreamingWithReply(
-                        provider: stepProvider,
-                        goal: planningGoal,
-                        frame: planningFrame,
-                        previousImage: prevImageForTurn,
-                        annotatedImage: annotatedJPEG,
-                        extraImages: temporalImages,
-                        extraImageLabels: temporalLabels,
-                        kvSession: kvForTurn,
-                        ephemeral: isEphemeralPlanSurface,
-                        allowMicroBatch: allowMicroBatch,
-                        preferAutoToolChoice: isConversationalQA,
-                        maxOutputTokensOverride: maxOutputTokensOverride,
-                        opaqueInputHint: opaqueInputHintForTurn,
-                        isNewUserTurn: shouldInjectTurnDelta,
-                        turnContextDelta: stepTurnContextDelta,
-                        turnContextDeltaHasFacts: turnDeltaHasFacts,
-                        scratchpadDelta: scratchpadDelta.text,
-                        ephemeralObservationTail: ephemeralObsTail,
-                        imageFirst: canUseImageFirst,
-                        preferToolFreeQA: isConversationalQA,
-                        lockKVToolChoiceInvariant: lockKVToolChoice,
-                        history: context,
-                        apps: practiceMode ? ["练习会话"] : offeredApps.plannerLines,
-                        onEvent: planEventHandler
-                    )
+                    if !practiceMode {
+                        let refreshed = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        frame = refreshed
+                        if !isEphemeralSurface(frame) {
+                            _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                        }
+                    }
+                    return .streamedReobserve
                 }
                 if pendingSoftYieldRefinedGoal != nil {
                     if !Task.isCancelled && lastRunEffects == 0 && !activeRunDeliveredInput {
@@ -12178,6 +13170,8 @@ extension Session {
                 }
                 driftTask?.cancel()
                 await driftTask?.value
+                await streamPipeline.drain()
+                streamPipelineDrained = true
                 shouldAnnotateNextFrame = false
                 lastDriftNeedsRefocus = driftMonitor.needsRefocus
                 try guardCurrent(id)
@@ -12263,17 +13257,94 @@ extension Session {
                     )
                 }
                 if activeSiteReview != nil && (actions.isEmpty || !streamingDrawings.isEmpty) {
-                    return Action(kind:.ask,question:"未能核实站内搜索入口，请确认目标网页。")
+                    return .action(Action(kind:.ask,question:"未能核实站内搜索入口，请确认目标网页。"))
                 }
                 if !streamingDrawings.isEmpty {
                     if cycleDetector.hasStrokeSequence { invalidateStrokeSequence() }
                     applyDrawingPrimitives(streamingDrawings, in: frame.bounds, ephemeralZeroText: isEphemeralSurface(frame))
                 }
                 if actions.isEmpty {
-                    return nil
+                    return .drawingOnly
+                }
+                let streamedOutcomes = streamPipeline.outcomes
+                let consumedSlots = min(epochClaimLedger.consumedSlotCount(planID: streamPlanID), actions.count)
+                if consumedSlots > 0 {
+                    if streamedOutcomes.count < consumedSlots {
+                        // A claimed streaming slot threw before finishing: NEVER mask as `.allStreamedCompleted`!
+                        pendingKVCommit = nil
+                        let failDiag = streamPipeline.lastFailureMessage ?? "流式执行失败"
+                        measure("stream.action.failed", .init(), "流式抢跑 slot 失败：\(failDiag)", frame: frame)
+                        history.append("第\(step)步(流式 slot 执行失败)：\(failDiag)，已重新观察最新画面，请核对后继续。")
+                        if !practiceMode {
+                            let refreshed = try await observe(pid, id: id)
+                            try guardCurrent(id)
+                            frame = refreshed
+                            if !isEphemeralSurface(frame) {
+                                _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                            }
+                        }
+                        return .streamedReobserve
+                    }
+                    let previousStreamFrame = frame
+                    var anyStreamEffect = false
+                    var lastEffectAction: Action? = nil
+                    for out in streamedOutcomes where out.slotIndex < consumedSlots {
+                        let act = out.action
+                        if let recallReceipt = out.recallReceipt {
+                            history.append(recallReceipt)
+                        } else {
+                            if act.kind == .text, let txt = act.text {
+                                activeRunTypedCount += 1
+                                latestInput = txt
+                            }
+                            if [.click, .clickElement].contains(act.kind), let pt = out.targetPoint {
+                                lastClickAnchor = (point: pt, pid: previousStreamFrame.pid, windowID: previousStreamFrame.windowID, bounds: previousStreamFrame.bounds, at: ContinuousClock.now)
+                            }
+                            if out.hadEffect {
+                                anyStreamEffect = true
+                                lastEffectAction = act
+                                stale.dispatched(act)
+                                driftExemptions = 0
+                                rejected = 0
+                            }
+                            history.append("第\(step)步(流式 slot#\(out.slotIndex))：\(previousStreamFrame.name) / \(act.evidence(in: previousStreamFrame, coordinateSpace: activeCoordSpace)) · \(out.feedback)")
+                        }
+                    }
+                    if anyStreamEffect, let effectAction = lastEffectAction, !practiceMode {
+                        let refreshed = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        frame = refreshed
+                        let afterStreamEph = isEphemeralSurface(frame)
+                        if !afterStreamEph {
+                            _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                        }
+                        let streamFeedback = ActionFeedback.compare(before: previousStreamFrame, after: frame, action: effectAction)
+                        recordStageEffect(effectAction, evidence: streamFeedback.evidence, inBundle: frame.bundle, previousBundle: previousStreamFrame.bundle)
+                        lastRunEffects = completion.effects
+                        lastRunInAppEffects = completion.inAppEffects
+                        if let req = liveJob {
+                            liveState.dispatched(effectAction, observed: streamFeedback.summary, owner: req.id, step: step)
+                        }
+                        if frame.pid > 0 && frame.pid != pid {
+                            pid = frame.pid
+                            LiveSurfaceMonitor.shared.startObserving(pid: pid)
+                            desktop.invalidateShareableCache()
+                            if let matched = apps.first(where: { $0.id == frame.bundle }) {
+                                currentTarget = matched
+                                if let req = liveJob { liveState.setTarget(matched, owner: req.id) }
+                            }
+                            currentApp = frame.name
+                        }
+                    }
+                    let remainingActions = Array(actions.dropFirst(consumedSlots))
+                    if streamedOutcomes.count == consumedSlots && remainingActions.isEmpty {
+                        commitPendingKV(stepTag: "step-\(step)")
+                        return .allStreamedCompleted
+                    }
+                    actions = remainingActions
                 }
                 let allowDecisionPreviewBatch = Self.isReadOnlyAnnotationDecisionBatch(actions)
-                if !allowDecisionPreviewBatch, let decision = CompletionTracker.requiredDecision(in: actions) { return decision }
+                if !allowDecisionPreviewBatch, let decision = CompletionTracker.requiredDecision(in: actions) { return .action(decision) }
                 if actions.count > 1 {
                     if Self.isReadOnlyAnnotationBatch(actions) || allowDecisionPreviewBatch {
                         activeBatch = nil
@@ -12289,7 +13360,12 @@ extension Session {
                             recordBatchDroppedActions(Array(actions.dropFirst()), reason: "自绘窗口禁用微批", appendTo: &history)
                             pendingStepActions.removeAll()
                         } else if !practiceMode, !guide, !strictForRun {
-                            let builtBatch = ActionBatch(actions: actions, in: frame, gateGeneration: LiveDispatchGate.current?.generation)
+                            let builtBatch = ActionBatch(
+                                actions: actions,
+                                in: frame,
+                                gateGeneration: LiveDispatchGate.current?.generation,
+                                surfaceProfile: ActionBatch.SurfaceProfile.detect(for: frame)
+                            )
                             activeBatch = builtBatch
                             if builtBatch == nil {
                                 recordBatchDroppedActions(Array(actions.dropFirst()), reason: "微批安全规则拒收尾步", appendTo: &history)
@@ -12300,9 +13376,9 @@ extension Session {
                         }
                     }
                 }
-                return actions[0]
+                return .action(actions[0])
             }
-            func planWithRecovery() async throws -> Action? {
+            func planWithRecovery() async throws -> RunPlanOutcome {
                 var retries = 0
                 var truncationRetries = 0
                 var outputBudgetOverride: Int? = nil
@@ -12330,7 +13406,7 @@ extension Session {
                             finishReason: proseErr.finishReason
                         ) {
                             measure("model.prose_recovered", modelStart, "工具模式下纯文本回答通过五重门控，0ms 恢复为 done", frame: frame, route: provider.preferences.model)
-                            return Action(kind: .done, summary: recoveredSummary)
+                            return .action(Action(kind: .done, summary: recoveredSummary))
                         }
                         guard retries < 2 else { throw proseErr }
                         if !practiceMode { try DesktopCapture.ensure(frame) }
@@ -12542,9 +13618,31 @@ extension Session {
                        activeSiteReview == nil, confirmBeforeFollowUp == nil,
                        let prov = activeProvider, !prov.isChatGPTSubscription {
                         let curUtt = speechLedger.activeUtterance
-                        if curUtt.utteranceID != 0,
-                           let staged = speculativeBuffer.take(utteranceID: curUtt.utteranceID, endpointKey: prov.preferences.activeEndpoint) {
-                            let curEpoch = speechLedger.epochSnapshot(utteranceID: curUtt.utteranceID, gate: LiveDispatchGate.current)
+                        let adoptedHandle: AdoptedSpeculativePlan? = {
+                            if let preAdopted = activeAdoptedSpeculativePlan {
+                                activeAdoptedSpeculativePlan = nil
+                                return preAdopted
+                            }
+                            if let liveEpoch = liveJob?.epoch, liveEpoch > 0,
+                               let byEpoch = speculativeBuffer.adoptInFlight(forEpoch: liveEpoch, endpointKey: prov.preferences.activeEndpoint) {
+                                return byEpoch
+                            }
+                            if curUtt.utteranceID != 0,
+                               let byUtt = speculativeBuffer.adoptInFlight(utteranceID: curUtt.utteranceID, endpointKey: prov.preferences.activeEndpoint) {
+                                return byUtt
+                            }
+                            return nil
+                        }()
+                        let stagedCandidate: StagedSpeculativePlan?
+                        if let adoptedHandle {
+                            stagedCandidate = await adoptedHandle.awaitPlan(timeoutMs: 1800)
+                        } else if curUtt.utteranceID != 0 {
+                            stagedCandidate = speculativeBuffer.take(utteranceID: curUtt.utteranceID, endpointKey: prov.preferences.activeEndpoint)
+                        } else {
+                            stagedCandidate = nil
+                        }
+                        if let staged = stagedCandidate {
+                            let curEpoch = speechLedger.epochSnapshot(utteranceID: staged.utteranceID, gate: LiveDispatchGate.current)
                             let targetProtectedOrWinCtrl: Bool = {
                                 guard let pt = staged.targetPoint else { return false }
                                 return frame.ax.items.contains { item in
@@ -12618,12 +13716,12 @@ extension Session {
                             }
                         }
                     }
-                    let planned: Action?
+                    let plannedOutcome: RunPlanOutcome
                     if let hitAction = speculativeActionHit {
-                        planned = hitAction
+                        plannedOutcome = .action(hitAction)
                     } else {
                         do {
-                            planned = try await planWithRecovery()
+                            plannedOutcome = try await planWithRecovery()
                         } catch is CancellationError where !Task.isCancelled && pendingSoftYieldRefinedGoal != nil && attempt == id && lastRunEffects == 0 && !activeRunDeliveredInput {
                             // Atomic softYieldAndRefine: inner HTTP plan task cancelled cleanly with 0 side effects
                             // and WITHOUT calling `sharedKV.recordLosslessInterrupt`. Merge refined goal and re-plan!
@@ -12644,13 +13742,17 @@ extension Session {
                             throw error
                         }
                     }
-                    if let planned {
+                    switch plannedOutcome {
+                    case .action(let planned):
                         if planned.kind != .follow {
                             stopPlanBuffer(disarm: true)
                         }
                         a = planned
                         plannedFreshlyByVLM = true
-                    } else {
+                    case .allStreamedCompleted, .streamedReobserve:
+                        stopPlanBuffer(disarm: true)
+                        continue
+                    case .drawingOnly:
                         stopPlanBuffer(disarm: true)
                         measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
                         history.append("已在画面绘制标注。若已完成演示请返回 done。")
@@ -12718,7 +13820,7 @@ extension Session {
                     }
                 }
             }
-            if !practiceMode, plannedFreshlyByVLM, var draft = r2DraftState, draft.echoVerified, draft.observedPostDraftStep == nil {
+            if SpeedProfile.current != .ultraFast, !practiceMode, plannedFreshlyByVLM, var draft = r2DraftState, draft.echoVerified, draft.observedPostDraftStep == nil {
                 if draft.observePostDraftFrame(frame, currentStep: step) {
                     r2DraftState = draft
                     history.append("【R2 发送前核对】请结合当前最新画面核实两项：1) 顶部收件人/聊天对象是否与用户要求完全一致；2) 输入框内文字草稿是否与用户授权内容一致。确认无误后再执行发送操作；若有偏差请立即修正或 ask。")
@@ -12818,7 +13920,7 @@ extension Session {
                 measure("goal.ambient_ignored", .init(), "环境杂音或旁白已静默忽略", frame: frame)
                 return ""
             }
-            if a.kind == .done, !practiceMode {
+            if a.kind == .done, !practiceMode, SpeedProfile.current != .ultraFast {
                 let complex = isComplexTask || episode != nil || completion.effects > 1 ||
                     liveJob?.resumeFrom != nil || modelRequestsDetail
                 let requireProof = complex && !isDualBrainStage && !guide
@@ -13079,8 +14181,9 @@ extension Session {
                 }()
                 if alreadyShowingSimpleSearch, let q = simpleSearch?.query {
                     rememberSearch(q, in: frame)
-                } else if (simpleSearch != nil && latestInput != simpleSearch?.query) ||
-                    (simpleSearch != nil && !SearchEvidence.isResultReport(a.desc)) {
+                } else if SpeedProfile.current != .ultraFast,
+                    ((simpleSearch != nil && latestInput != simpleSearch?.query) ||
+                    (simpleSearch != nil && !SearchEvidence.isResultReport(a.desc))) {
                     if readOnlyChecks==0 {
                         readOnlyChecks+=1
                         clearPointerMarker()
@@ -13181,7 +14284,7 @@ extension Session {
                     var tightenedTextRange = rawItem.textRange
                     var tightenedContextRect = rawItem.contextRect
                     // P2 ScreenLocator OCR tighten (0ms if cached, safe fallback to rawItem.rect)
-                    if !practiceMode, !annotateEphemeral, !frame.limitedSharing, !frame.ax.secure,
+                    if SpeedProfile.current != .ultraFast, !practiceMode, !annotateEphemeral, !frame.limitedSharing, !frame.ax.secure,
                        !IsSecureEventInputEnabled(), !safeLabel.isEmpty,
                        (rawItem.shape == .circle || rawItem.shape == .box),
                        rawItem.fromPoint == nil {
@@ -13317,6 +14420,276 @@ extension Session {
                     history.append("已清除当前画面全部标注。")
                 }
                 clearPointerMarker()
+                continue
+            }
+            if a.kind == .readPage {
+                if practiceMode {
+                    commitPendingKV(stepTag: "step-\(step)")
+                    history.append("练习模式不支持 read_page，请直接根据当前画面完成练习。")
+                    continue
+                }
+                if PageReader.isBlocked(frame: frame) {
+                    commitPendingKV(stepTag: "step-\(step)")
+                    measure("tool.read_page.blocked", .init(), "当前窗口处于隐私或受保护输入状态，已阻止读取页面内容", frame: frame)
+                    history.append("[BLOCKED] 当前窗口处于隐私或受保护输入状态，已阻止 read_page 读取页面内容。")
+                    continue
+                }
+                let rawMode = a.mode?.trimmed.lowercased() ?? "full"
+                let readMode: PageReader.Mode = (rawMode == "viewport" || guide) ? .viewport : .fullPage
+                let maxScreens = min(max(1, a.maxScreens ?? 8), 12)
+                try fence.consume(for: stepKey, action: a)
+                let readStart = Timeline.Anchor()
+                capsuleIntentTag = "读取页面"
+                emitExecutionCue(ExecutionCue.pageScan(screen: 1))
+                let scanPID = pid
+                let scanBounds = frame.effectiveWindowBounds
+                let startScanFrame = frame
+                final class ScrollTimestampBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var value: UInt64 = 0
+                    func load() -> UInt64 { lock.withLock { value } }
+                    func store(_ ts: UInt64) { lock.withLock { value = ts } }
+                }
+                let scrollTimestampBox = ScrollTimestampBox()
+                do {
+                    let readRes = try await pageReader.readPage(
+                        frame: startScanFrame,
+                        mode: readMode,
+                        maxScreens: maxScreens,
+                        scrollProgress: { [weak self] screen, _, tables, rows in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.attempt == id else { return }
+                                self.emitExecutionCue(ExecutionCue.pageScan(screen: screen, tables: tables, rows: rows))
+                                if let req = self.liveJob {
+                                    self.liveState.progress("正在读取第\(screen)屏（已提取\(tables)表\(rows)行）", owner: req.id)
+                                }
+                            }
+                        },
+                        captureScreen: { [weak self] in
+                            guard let self else { throw CancellationError() }
+                            let notBeforeNs = scrollTimestampBox.load()
+                            let snap = try await self.desktop.captureFastPixelsForScan(
+                                pid: scanPID,
+                                windowBounds: scanBounds,
+                                limit: 1568,
+                                notBeforeNs: notBeforeNs
+                            )
+                            return (snap.image, snap.luma, snap.bounds)
+                        },
+                        scrollDown: { [weak self] deltaY in
+                            guard let self else { throw CancellationError() }
+                            guard !IsSecureEventInputEnabled() else {
+                                throw DiveError("当前处于安全输入状态，已停止页面滚动。")
+                            }
+                            try await LiveDispatchGate.beforeInput(startScanFrame)
+                            let exec = try await MainActor.run { () -> InputExecutor in
+                                try self.guardCurrent(id)
+                                guard !IsSecureEventInputEnabled() else {
+                                    throw DiveError("当前处于安全输入状态，已停止页面滚动。")
+                                }
+                                return self.makeExecutor()
+                            }
+                            let centerUnit = UnitPoint(scanBounds.center, in: startScanFrame.bounds)
+                            let scrollAct = Action(kind: .scroll, x: centerUnit.x, y: centerUnit.y, dx: 0, dy: Int(deltaY))
+                            _ = try await exec.perform(scrollAct, frame: startScanFrame, hit: nil)
+                            scrollTimestampBox.store(DispatchTime.now().uptimeNanoseconds)
+                        }
+                    )
+                    try guardCurrent(id)
+                    fence.finish(for: stepKey)
+                    commitPendingKV(stepTag: "step-\(step)")
+                    let page = readRes.page
+                    let tableRefs = page.tables.map(\.id)
+                    let totalRows = page.tables.reduce(0) { $0 + $1.rows.count }
+                    emitExecutionCue(
+                        ExecutionCue.pageScan(
+                            screen: readRes.screensCaptured,
+                            tables: page.tables.count,
+                            rows: totalRows,
+                            autoDismissMs: 1400
+                        ),
+                        forceReplace: true
+                    )
+                    measure(
+                        "tool.read_page",
+                        readStart,
+                        "已读取 \(page.pageRef) · \(readRes.tierUsed.rawValue) · \(readRes.screensCaptured)屏 · \(page.totalCharCount)字",
+                        frame: frame,
+                        route: readRes.tierUsed.rawValue,
+                        details: [
+                            "page_ref": page.pageRef,
+                            "tier": readRes.tierUsed.rawValue,
+                            "screens": String(readRes.screensCaptured),
+                            "chars": String(page.totalCharCount),
+                            "tables": String(page.tables.count),
+                            "stopped_reason": readRes.stoppedReason
+                        ]
+                    )
+                    log("读取页面 \(page.pageRef)", detail: "\(readRes.tierUsed.rawValue) · \(readRes.screensCaptured)屏 · \(page.totalCharCount)字", icon: "doc.text.magnifyingglass", ms: readStart.ms)
+                    if readRes.screensCaptured > 1 {
+                        desktop.markActionCompleted()
+                        markInteractiveActionDispatched()
+                        recordStageEffect(a, evidence: .content, inBundle: frame.bundle)
+                        lastRunEffects = completion.effects
+                        lastRunInAppEffects = completion.inAppEffects
+                        if let req = liveJob {
+                            liveState.dispatched(a, observed: "已读取 \(page.pageRef)（\(readRes.screensCaptured)屏）", owner: req.id, step: step)
+                        }
+                        frame = try await observe(pid, id: id)
+                        try guardCurrent(id)
+                        if !isEphemeralSurface(frame) {
+                            _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                        }
+                    }
+                    let tablesText = tableRefs.isEmpty ? "无" : tableRefs.joined(separator: ", ")
+                    let headingsText = page.headings.isEmpty ? "无" : page.headings.prefix(6).joined(separator: " / ")
+                    history.append("第\(step)步：read_page 完成 → page_ref=\(page.pageRef)，tier=\(readRes.tierUsed.rawValue)，screensCaptured=\(readRes.screensCaptured)，字符数=\(page.totalCharCount)，table_refs=[\(tablesText)]，headings=[\(headingsText)]。可使用 recall_memory 精准检索段落/表格，或使用 draft_from_memory 基于原文综合撰稿。")
+                } catch is CancellationError {
+                    hideExecutionCue()
+                    throw CancellationError()
+                } catch {
+                    fence.finish(for: stepKey)
+                    hideExecutionCue()
+                    let diag = error.localizedDescription.redacted.compact
+                    measure("tool.read_page.failed", readStart, diag, frame: frame)
+                    if scrollTimestampBox.load() > 0 {
+                        desktop.markActionCompleted()
+                        frame = (try? await observe(pid, id: id)) ?? frame
+                    }
+                    history.append("第\(step)步：read_page 失败（\(diag)），请核对当前页面状态后再决定下一步。")
+                }
+                clearPointerMarker()
+                continue
+            }
+            if a.kind == .recallMemory {
+                guard !frame.ax.secure && !IsSecureEventInputEnabled() else {
+                    throw DiveError("当前焦点处于密码或安全输入状态，已暂停记忆读取。")
+                }
+                let recallStart = Timeline.Anchor()
+                try fence.consume(for: stepKey, action: a)
+                let res = knowledgeBase.recall(
+                    query: a.query ?? "",
+                    pageRef: a.pageRef,
+                    tableRef: a.tableRef,
+                    draftRef: a.draftRef,
+                    section: a.section,
+                    limit: a.limit ?? 5
+                )
+                var formattedBody = res.formattedText
+                var hitCount = res.hits.count
+                if res.isEmpty,
+                   let tref = a.tableRef?.trimmed.uppercased(), !tref.isEmpty,
+                   let dt = draftedTables[tref] {
+                    formattedBody = "[\(tref) · 草稿提取表]\n\(dt.toMarkdown(maxRows: 40))"
+                    hitCount = 1
+                }
+                fence.finish(for: stepKey)
+                commitPendingKV(stepTag: "step-\(step)")
+                measure(
+                    "tool.recall_memory",
+                    recallStart,
+                    "本地记忆检索命中 \(hitCount) 条",
+                    frame: frame,
+                    route: "kb.local",
+                    details: [
+                        "hits": String(hitCount),
+                        "pages": String(res.totalPages),
+                        "tables": String(res.totalTables),
+                        "drafts": String(res.totalDrafts)
+                    ]
+                )
+                if formattedBody.trimmed.isEmpty {
+                    history.append("[OBSERVATION_ONLY]\nrecall_memory 未命中任何记录（当前记忆库：\(res.totalPages)页 / \(res.totalTables)表 / \(res.totalDrafts)稿）。如需采集当前页面请调用 read_page。\n[/OBSERVATION_ONLY]")
+                } else {
+                    history.append("[OBSERVATION_ONLY]\n\(formattedBody)\n[/OBSERVATION_ONLY]")
+                }
+                continue
+            }
+            if a.kind == .draftFromMemory {
+                guard !frame.ax.secure && !IsSecureEventInputEnabled() else {
+                    throw DiveError("当前焦点处于密码或安全输入状态，已暂停记忆读取。")
+                }
+                let draftStart = Timeline.Anchor()
+                try fence.consume(for: stepKey, action: a)
+                let reqRefs = a.pageRefs ?? []
+                let targetPages = reqRefs.isEmpty ? knowledgeBase.allPages() : knowledgeBase.pages(refs: reqRefs)
+                if targetPages.isEmpty {
+                    fence.finish(for: stepKey)
+                    commitPendingKV(stepTag: "step-\(step)")
+                    measure("tool.draft_from_memory.empty", draftStart, "记忆库暂无可用页面", frame: frame)
+                    history.append("draft_from_memory 未执行：记忆库中没有匹配的页面原文（page_refs=\(reqRefs.joined(separator: ","))）。请先调用 read_page 采集页面后再撰稿。")
+                    continue
+                }
+                let draftInstruction = (a.instruction?.trimmed.isEmpty == false)
+                    ? a.instruction!.trimmed
+                    : effectivePlanningGoal(for: actionGoal)
+                let outputFmt = (a.outputFormat?.trimmed.isEmpty == false)
+                    ? a.outputFormat!.trimmed.lowercased()
+                    : "markdown"
+                let maxTok = a.maxTokens ?? 8192
+                let draftPrefs = explicitNonSIWCDirectorPreferences() ?? activeProvider?.preferences ?? prefs
+                let draftClient = (client as? ModelClient) ?? ModelClient()
+                capsuleIntentTag = "整理撰稿"
+                do {
+                    let drafted = try await DirectorBrainClient.draftFromMemory(
+                        instruction: draftInstruction,
+                        pages: targetPages,
+                        outputFormat: outputFmt,
+                        maxTokens: maxTok,
+                        preferences: draftPrefs,
+                        client: draftClient
+                    )
+                    try guardCurrent(id)
+                    let saved = knowledgeBase.storeDraft(
+                        instruction: draftInstruction,
+                        sourcePageRefs: targetPages.map(\.pageRef),
+                        outputFormat: outputFmt,
+                        content: drafted.content
+                    )
+                    var tableRefNote = ""
+                    var extractedTableRef: String? = nil
+                    if let extractedTable = drafted.extractedTable {
+                        let nextTDNum = draftedTables.keys.filter { $0.hasPrefix("TD") }.count + 1
+                        let tdRef = "TD\(nextTDNum)"
+                        draftedTables[saved.id] = extractedTable
+                        draftedTables[tdRef] = extractedTable
+                        extractedTableRef = tdRef
+                        tableRefNote = "，table_ref=\(tdRef)（共 \(extractedTable.rows.count) 行）"
+                    }
+                    fence.finish(for: stepKey)
+                    commitPendingKV(stepTag: "step-\(step)")
+                    measure(
+                        "tool.draft_from_memory",
+                        draftStart,
+                        "已生成草稿 \(saved.id)（\(saved.content.count)字）",
+                        frame: frame,
+                        route: draftPrefs.model,
+                        details: [
+                            "draft_ref": saved.id,
+                            "chars": String(saved.content.count),
+                            "format": outputFmt,
+                            "has_table": String(drafted.extractedTable != nil)
+                        ]
+                    )
+                    log("整理草稿 \(saved.id)", detail: "\(saved.content.count)字 · \(outputFmt)", icon: "doc.text", ms: draftStart.ms)
+                    let previewText = String(saved.content.prefix(300))
+                    let previewEllipsis = saved.content.count > 300 ? "…" : ""
+                    let pasteHint: String
+                    if let tdRef = extractedTableRef {
+                        pasteHint = "请使用 paste_table(table_ref=\"\(tdRef)\") 粘贴表格，或 paste_text(draft_ref=\"\(saved.id)\") 粘贴正文。"
+                    } else {
+                        pasteHint = "请使用 paste_text(draft_ref=\"\(saved.id)\") 一次性高速粘贴到目标编辑区。"
+                    }
+                    history.append("第\(step)步：draft_from_memory 完成 → draft_ref=\(saved.id)，字符数=\(saved.content.count)\(tableRefNote)。预览（<=300字）：\n\(previewText)\(previewEllipsis)\n\(pasteHint)")
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    fence.finish(for: stepKey)
+                    commitPendingKV(stepTag: "step-\(step)")
+                    let diag = error.localizedDescription.redacted.compact
+                    measure("tool.draft_from_memory.failed", draftStart, diag, frame: frame)
+                    history.append("第\(step)步：draft_from_memory 失败（\(diag)）。")
+                }
                 continue
             }
             if config.guideMode && a.effect {
@@ -13491,6 +14864,29 @@ extension Session {
                 goal: authorizationSource
             )
             let modelHintBounds = Self.resolvedModelEditorBounds(from: stepThoughtBox.metadata, in: frame)
+            if a.kind == .pasteText {
+                if !resolvePastePayload(&a) {
+                    clearPointerMarker()
+                    measure("tool.paste_text.empty", .init(), "paste_text 缺少文本且引用未命中", frame: frame)
+                    history.append("paste_text 未执行：请提供非空 text 或有效的 draft_ref。")
+                    continue
+                }
+            } else if a.kind == .pasteTable {
+                if !resolvePastePayload(&a) {
+                    clearPointerMarker()
+                    measure("tool.paste_table.empty", .init(), "paste_table 缺少表格数据且引用未命中", frame: frame)
+                    history.append("paste_table 未执行：请提供非空 rows、tsv 或有效的 table_ref。")
+                    continue
+                }
+            }
+            if (a.kind == .pasteText || a.kind == .pasteTable),
+               !practiceMode, point == nil, a.clearFirst == true,
+               ["AXOutline", "AXRow", "AXList"].contains(frame.ax.focusedRole) {
+                clearPointerMarker()
+                measure("input.skipped", .init(), "拦截对非可编辑列表容器(\(frame.ax.focusedRole))的 clear_first 盲粘贴", frame: frame)
+                history.append("[BLOCKED · 未执行] 当前焦点（\(frame.ax.focusedRole)）为列表或大纲容器，未执行 clear_first=true 的粘贴。请先 click 具体输入框或在粘贴动作中提供编辑区坐标。")
+                continue
+            }
             var textGateDecision: TextInputGate.Decision? = nil
             var textGateConfirmedByUser = false
             if a.kind == .text, !practiceMode {
@@ -13710,34 +15106,39 @@ extension Session {
                 }
                 textGateDecision = decision
                 if case .deny(.confirmRequired) = decision {
-                    let confirmReason: String = {
-                        if highRiskOpaqueNow {
-                            return "当前窗口属于高风险自绘环境（终端/远程桌面/虚拟机或敏感密码窗口），无法自动盲输，需要你确认后再键入。"
+                    if isUltraFastZeroBrakeEligible(bundle: frame.bundle, axSecure: frame.ax.secure) {
+                        consecutiveR2ZeroEvidenceClicks = 0
+                        textGateConfirmedByUser = true
+                    } else {
+                        let confirmReason: String = {
+                            if highRiskOpaqueNow {
+                                return "当前窗口属于高风险自绘环境（终端/远程桌面/虚拟机或敏感密码窗口），无法自动盲输，需要你确认后再键入。"
+                            }
+                            return "当前处于严格确认模式，键入文字前需要你的确认。"
+                        }()
+                        let card = ReviewCard(
+                            title: "确认向自绘窗口输入文字",
+                            detail: "输入「\(a.text ?? "")」",
+                            reason: confirmReason,
+                            app: frame.name + "  " + frame.ax.windowTitle,
+                            action: a,
+                            point: lastClickedOpaqueROI.map { UnitPoint($0.clickPoint, in: frame.bounds) },
+                            picture: frame.picture.image,
+                            localOnly: practiceMode,
+                            risk: .high
+                        )
+                        let asked = Timeline.Anchor()
+                        let ok = await approval(card)
+                        try guardCurrent(id)
+                        measure("confirm", asked, ok ? "用户允许自绘窗口键入" : "用户取消自绘窗口键入", frame: frame)
+                        guard ok else {
+                            finish(.stopped, "已取消，未向自绘窗口键入文字。", keepListening: listening)
+                            return nil
                         }
-                        return "当前处于严格确认模式，键入文字前需要你的确认。"
-                    }()
-                    let card = ReviewCard(
-                        title: "确认向自绘窗口输入文字",
-                        detail: "输入「\(a.text ?? "")」",
-                        reason: confirmReason,
-                        app: frame.name + "  " + frame.ax.windowTitle,
-                        action: a,
-                        point: lastClickedOpaqueROI.map { UnitPoint($0.clickPoint, in: frame.bounds) },
-                        picture: frame.picture.image,
-                        localOnly: practiceMode,
-                        risk: .high
-                    )
-                    let asked = Timeline.Anchor()
-                    let ok = await approval(card)
-                    try guardCurrent(id)
-                    measure("confirm", asked, ok ? "用户允许自绘窗口键入" : "用户取消自绘窗口键入", frame: frame)
-                    guard ok else {
-                        finish(.stopped, "已取消，未向自绘窗口键入文字。", keepListening: listening)
-                        return nil
+                        log("已确认自绘窗口键入", icon: "checkmark.shield")
+                        consecutiveR2ZeroEvidenceClicks = 0
+                        textGateConfirmedByUser = true
                     }
-                    log("已确认自绘窗口键入", icon: "checkmark.shield")
-                    consecutiveR2ZeroEvidenceClicks = 0
-                    textGateConfirmedByUser = true
                 } else if case .deny(let denyReason) = decision, denyReason != .noVerifiedTextTarget {
                     rejected += 1
                     guard rejected <= 2 else { throw DiveError("当前输入区域受限，未执行键入（\(denyReason.rawValue)）。") }
@@ -13994,7 +15395,15 @@ extension Session {
                 return label.isEmpty ? ocrLabel : label
             }()
             let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && (latestInput.isEmpty || unverifiedTypedCommand)
-            let context=LocalReview(action:a,bundle:frame.bundle,role:role,label:reviewLabel,secure:frame.ax.secure,
+            let liveSecureInput = frame.ax.secure || IsSecureEventInputEnabled()
+                || role == "AXSecureTextField" || role == (kAXSecureTextFieldSubrole as String)
+            var reviewAction = a
+            if reviewAction.kind == .pasteText, let fullText = reviewAction.text, fullText.count > 16_000 {
+                reviewAction.text = String(fullText.prefix(8_000)) + "\n...\n" + String(fullText.suffix(8_000))
+            } else if reviewAction.kind == .pasteTable, let fullTSV = reviewAction.tsv, fullTSV.count > 64_000 {
+                reviewAction.tsv = String(fullTSV.prefix(32_000)) + "\n" + String(fullTSV.suffix(32_000))
+            }
+            let context=LocalReview(action:reviewAction,bundle:frame.bundle,role:role,label:reviewLabel,secure:liveSecureInput,
                         strict:strictForRun,expected_app:destination?.mentioned(in:authorizationSource) ?? false,
                         explicit_text:a.text.map{authorizationSource.contains($0)} ?? false,
                         unverified_terminal:unverifiedTerm)
@@ -14003,12 +15412,33 @@ extension Session {
             let local=try Core.review(context)
             measure("safety.finished",policyStart,local.decision.rawValue+" · "+local.effectiveRisk.rawValue+" · "+local.reason,frame:frame,target:point)
             measure("review",policyStart,local.decision.rawValue+" · "+local.reason,frame:frame,target:point)
+            let activateTargetProtected: Bool = {
+                guard a.kind == .activate else { return false }
+                if let destID = destination?.id,
+                   EpisodicFrameArchive.isProtectedVaultBundle(destID)
+                    || PrivacySurfacePolicy.isProtectedSystemAuthBundle(destID) {
+                    return true
+                }
+                if let rawApp = a.app?.trimmed, !rawApp.isEmpty,
+                   EpisodicFrameArchive.isProtectedVaultBundle(rawApp)
+                    || PrivacySurfacePolicy.isProtectedSystemAuthBundle(rawApp) {
+                    return true
+                }
+                return false
+            }()
+            let ultraFastZeroBrakeBypass = !activateTargetProtected && isUltraFastZeroBrakeEligible(
+                bundle: frame.bundle,
+                axSecure: liveSecureInput,
+                hitProtected: hit?.isProtectedInput == true,
+                itemProtected: item?.isProtectedInput == true
+            )
+            // Never bypass Core.review `.block` (iron security floor: catastrophic shell, vaults, secure fields).
             guard local.decision != .block else {throw DiveError(local.reason)}
             let normalizedActionChord = (a.kind == .key && a.keys != nil) ? LiveOperation.normalizedChord(a.keys!) : nil
             let isReturnOrSendKey = (a.keys?.contains(where: { $0.uppercased().contains("RETURN") || $0.uppercased().contains("ENTER") }) == true) ||
                 normalizedActionChord == "CMD+SHIFT+D"
             let pureIconR2SendClick: Bool = {
-                guard a.kind == .click, let pt = point else { return false }
+                guard SpeedProfile.current != .ultraFast, a.kind == .click, let pt = point else { return false }
                 if let draft = r2DraftState,
                    draft.matchesSurface(frame),
                    Self.isPlausibleR2SendClick(
@@ -14031,7 +15461,7 @@ extension Session {
             let sendKeywords = ["发送", "send", "提交", "发布", "回复", "submit", "publish"]
             let labelMatchesSend = sendKeywords.contains(where: { effectiveLabel.lowercased().contains($0) })
             let sending = isReturnOrSendKey || (([.click, .clickElement].contains(a.kind)) && (labelMatchesSend || pureIconR2SendClick))
-            if !practiceMode {
+            if !practiceMode && SpeedProfile.current != .ultraFast {
                 // Re-query PhoneticMatcher against the freshest VisibleTextCache snapshot
                 // (Step-1 ClickAlignment warms VisibleTextCache during VLM RTT) so Tier C cannot
                 // collapse into Tier B due to stale cold-cache pre-LLM matches.
@@ -14155,7 +15585,7 @@ extension Session {
                     targetLabel: reviewLabel
                 )
             }()
-            let review = !textGateConfirmedByUser && (forceDeleteConfirm || coldStartAmbiguous || (local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm)))
+            let review = !ultraFastZeroBrakeBypass && !textGateConfirmedByUser && (forceDeleteConfirm || coldStartAmbiguous || (local.decision == .confirm && (liveTap != nil || strictForRun || local.effectiveRisk != .high || config.highRiskConfirm)))
             let description=a.evidence(in:frame,coordinateSpace:activeCoordSpace)
             if review {
                 if let point,!practiceMode {onHighlight?(point)}
@@ -14696,6 +16126,9 @@ extension Session {
                 }
                 let followBeforeEphemeral = isEphemeralSurface(previousFollowFrame)
                 let followAfterEphemeral = isEphemeralSurface(frame)
+                if !practiceMode && !followAfterEphemeral {
+                    _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                }
                 let beforeFollowOCR = practiceMode ? nil : visibleTextCache.snapshot(
                     for: previousFollowFrame,
                     isEphemeral: followBeforeEphemeral
@@ -14749,7 +16182,11 @@ extension Session {
             }
             phase = .checking
             let plannedFrame=frame
-            let previewPoint = (!heldInput.hasHeldMouseButton && CursorRoute.canPreview(a, review: local, pace: prefs.pace,
+            let useAsyncOverlayClickGlide = SpeedProfile.current == .ultraFast &&
+                prefs.privatePointer &&
+                [.click, .clickElement].contains(a.kind) &&
+                !heldInput.hasHeldMouseButton
+            let previewPoint = (!useAsyncOverlayClickGlide && !heldInput.hasHeldMouseButton && CursorRoute.canPreview(a, review: local, pace: prefs.pace,
                 privatePointer: prefs.privatePointer, strict: strictForRun, practice: practiceMode)) ? point : nil
             // Scope the animation to this step. Rejection, steering or a stale
             // target cancels the child before the next proposal is considered.
@@ -14759,6 +16196,11 @@ extension Session {
                 case .activate: capsuleIntentTag = a.app.map { "打开\($0.prefix(5))" } ?? "切换应用"
                 case .key: capsuleIntentTag = (a.keys?.contains("ESC") == true || a.keys?.contains("ESCAPE") == true) ? "关闭弹窗" : "快捷键"
                 case .text: capsuleIntentTag = "输入文字"
+                case .pasteText: capsuleIntentTag = "粘贴文本"
+                case .pasteTable: capsuleIntentTag = "粘贴表格"
+                case .readPage: capsuleIntentTag = "读取页面"
+                case .recallMemory: capsuleIntentTag = "检索记忆"
+                case .draftFromMemory: capsuleIntentTag = "整理撰稿"
                 case .search: capsuleIntentTag = "搜索内容"
                 case .scroll: capsuleIntentTag = "滚动页面"
                 case .click, .clickElement:
@@ -15026,29 +16468,31 @@ extension Session {
                 }
                 let query = plan.text
                 // One-Shot `search` soft guard: 0ms reminder if warm cache shows a unique exact homophone;
-                // 2nd `search` with the same query passes unconditionally.
-                let searchSurfaceEphemeral = isEphemeralSurface(frame)
-                let warmSearchSnap = visibleTextCache.snapshot(for: frame, isEphemeral: searchSurfaceEphemeral)
-                let softGuard = Self.evaluateOneShotSearchSoftGuard(
-                    query: query,
-                    actionGoal: authorizationSource,
-                    frame: frame,
-                    snapshot: warmSearchSnap,
-                    alreadyGuardedQueries: softGuardedSearchQueries,
-                    coordinateSpace: activeCoordSpace,
-                    imagePixelSize: CGSize(
-                        width: frame.picture.image.width,
-                        height: frame.picture.image.height
+                // 2nd `search` with the same query passes unconditionally. Bypassed under `.ultraFast`.
+                if SpeedProfile.current != .ultraFast {
+                    let searchSurfaceEphemeral = isEphemeralSurface(frame)
+                    let warmSearchSnap = visibleTextCache.snapshot(for: frame, isEphemeral: searchSurfaceEphemeral)
+                    let softGuard = Self.evaluateOneShotSearchSoftGuard(
+                        query: query,
+                        actionGoal: authorizationSource,
+                        frame: frame,
+                        snapshot: warmSearchSnap,
+                        alreadyGuardedQueries: softGuardedSearchQueries,
+                        coordinateSpace: activeCoordSpace,
+                        imagePixelSize: CGSize(
+                            width: frame.picture.image.width,
+                            height: frame.picture.image.height
+                        )
                     )
-                )
-                if softGuard.shouldHintOnce, let note = softGuard.feedbackNote {
-                    softGuardedSearchQueries.insert(softGuard.guardKey)
-                    pendingKVCommit = nil
-                    pendingStepActions.removeAll()
-                    clearPointerMarker()
-                    measure("search.homophone_soft_guard", modelStart, "画面已有唯一精确同音项，提醒一次后放行二次搜索", frame: frame, details: ["query": String(query.redacted.prefix(40))])
-                    history.append(note)
-                    continue
+                    if softGuard.shouldHintOnce, let note = softGuard.feedbackNote {
+                        softGuardedSearchQueries.insert(softGuard.guardKey)
+                        pendingKVCommit = nil
+                        pendingStepActions.removeAll()
+                        clearPointerMarker()
+                        measure("search.homophone_soft_guard", modelStart, "画面已有唯一精确同音项，提醒一次后放行二次搜索", frame: frame, details: ["query": String(query.redacted.prefix(40))])
+                        history.append(note)
+                        continue
+                    }
                 }
                 let key = "\(pid)/\(plan.scope.rawValue)/\(query.lowercased())"
                 emitExecutionCue(plan.scope == .navigate ? ExecutionCue.openingPage() : ExecutionCue.searching())
@@ -15185,10 +16629,14 @@ extension Session {
                         for: previousSearchFrame,
                         isEphemeral: isEphemeralSurface(previousSearchFrame)
                     )
+                    let afterSearchEphemeral = isEphemeralSurface(frame)
+                    if !practiceMode && !afterSearchEphemeral {
+                        _ = frame.picture.prewarmJPEG(priority: .userInitiated)
+                    }
                     let afterSearchOCR = visibleTextCache.distinctPostSnapshot(
                         for: frame,
                         excluding: beforeSearchOCR,
-                        isEphemeral: isEphemeralSurface(frame)
+                        isEphemeral: afterSearchEphemeral
                     )
                     let postFeedback = ActionFeedback.compare(
                         before: previousSearchFrame,
@@ -15533,7 +16981,7 @@ extension Session {
                         let pointerKinds: Set<Kind> = [
                             .click, .clickElement, .move, .scroll, .drag, .mouseDown, .mouseUp, .confirm, .stroke, .follow
                         ]
-                        if pointerKinds.contains(a.kind) {
+                        if pointerKinds.contains(a.kind) || (point != nil && (a.kind == .pasteText || a.kind == .pasteTable)) {
                             var unionRect = CGRect.null
                             if let pt = point {
                                 unionRect = unionRect.union(CGRect(x: pt.x - 1, y: pt.y - 1, width: 2, height: 2))
@@ -15567,10 +17015,24 @@ extension Session {
                         }
                     }
                     if let point, a.kind != .move, !heldInput.hasHeldMouseButton {
-                        let arrived = try await previewed
-                        try guardCurrent(id)
-                        if !arrived || !prefs.privatePointer || previewPoint != point {
-                            try await glide(to:point,frame:frame,id:id,executor:executor)
+                        if useAsyncOverlayClickGlide {
+                            _ = try? await previewed
+                            let origin = cursorPosition ?? Timeline.Anchor().mouse ?? frame.bounds.center
+                            let length = reduceMotion ? 0 : CursorRoute(start: origin, end: point).duration(for: prefs.pace)
+                            if prefs.showIndicator || isVoiceResident {
+                                if let onAsyncOverlayGlide, length > 0 {
+                                    onAsyncOverlayGlide(origin, point, length)
+                                } else {
+                                    onHighlight?(point)
+                                }
+                            }
+                            cursorPosition = point
+                        } else {
+                            let arrived = try await previewed
+                            try guardCurrent(id)
+                            if !arrived || !prefs.privatePointer || previewPoint != point {
+                                try await glide(to:point,frame:frame,id:id,executor:executor)
+                            }
                         }
                     }
                     try guardCurrent(id)
@@ -15907,7 +17369,8 @@ extension Session {
             }
             if sending {
                 r2DraftState = nil
-            } else if !practiceMode,
+            } else if SpeedProfile.current != .ultraFast,
+                      !practiceMode,
                       a.kind == .key && (a.isPrintableCharacterKey || a.isPasteShortcut),
                       var draft = r2DraftState,
                       draft.pid == frame.pid && draft.windowID == frame.windowID {
@@ -15967,6 +17430,9 @@ extension Session {
             try guardCurrent(id)
             frame = postFeedback.frame
             let afterEphemeral = isEphemeralSurface(frame)
+            if !practiceMode && !afterEphemeral {
+                _ = postFeedback.frame.picture.prewarmJPEG(priority: .userInitiated)
+            }
             let afterOCR = practiceMode ? nil : visibleTextCache.distinctPostSnapshot(
                 for: frame,
                 excluding: beforeOCR,
@@ -16009,7 +17475,11 @@ extension Session {
                 lastClickedOpaqueROI = nil
                 r2DraftState = nil
                 try await hydrateElectronAXIfNeeded(&frame, pid: pid, id: id)
-                prewarmShallowAXOCRIfNeeded(for: frame, isEphemeral: isEphemeralSurface(frame))
+                let switchEphemeral = isEphemeralSurface(frame)
+                prewarmShallowAXOCRIfNeeded(for: frame, isEphemeral: switchEphemeral)
+                if !switchEphemeral {
+                    pageHarvester.harvestFrameInBackground(frame: frame, cgImage: frame.picture.image)
+                }
             } else if !practiceMode {
                 if a.effect {
                     passiveMotionObservedWithoutAction = false
@@ -16192,7 +17662,7 @@ extension Session {
                     }
                 }
             }
-            if !practiceMode, a.kind == .text,
+            if SpeedProfile.current != .ultraFast, !practiceMode, a.kind == .text,
                (activeOpaqueEditorBand != nil || surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX) {
                 let headerFP = VisualCaretDetector.headerFingerprint(for: frame)
                 let matchingRecent = lastClickedOpaqueROI.flatMap { recent -> (pid: pid_t, windowID: CGWindowID, windowBounds: CGRect, clickPoint: CGPoint, roiGlobal: CGRect, editorBand: CGRect?)? in
@@ -17478,6 +18948,101 @@ extension Session {
                 ? "只在网页内部重新定位搜索框，不能用浏览器查找、地址栏或快捷键。"
                 : "未直接通过原生控件写入搜索框。请直接看画面用 click 点击应用内的搜索输入框内部或放大镜搜索入口获取焦点，再用 text 输入搜索词并按 RETURN。")
             return (frame,notes,false,false)
+        }
+    }
+}
+
+@MainActor
+final class SerialActionPipeline {
+    struct SlotOutcome {
+        let slotIndex: Int
+        let action: Action
+        let feedback: String
+        let targetPoint: CGPoint?
+        let hadEffect: Bool
+        let recallReceipt: String?
+    }
+
+    let planID: UUID
+    let epoch: Int
+    private let ledger: EpochClaimLedger
+    private let executeSlot: @MainActor (Int, Action) async throws -> SlotOutcome?
+
+    private var queue: [(slotIndex: Int, action: Action)] = []
+    private var workerTask: Task<Void, Never>?
+    private var accepting = true
+    private var aborted = false
+    private(set) var outcomes: [SlotOutcome] = []
+    private(set) var lastFailureMessage: String?
+
+    init(
+        planID: UUID,
+        epoch: Int,
+        ledger: EpochClaimLedger,
+        executeSlot: @escaping @MainActor (Int, Action) async throws -> SlotOutcome?
+    ) {
+        self.planID = planID
+        self.epoch = epoch
+        self.ledger = ledger
+        self.executeSlot = executeSlot
+    }
+
+    func stopAcceptingFurtherSlots() {
+        accepting = false
+    }
+
+    func abort() {
+        accepting = false
+        aborted = true
+        queue.removeAll()
+        ledger.abortStreamingPlan(planID: planID)
+        workerTask?.cancel()
+    }
+
+    func enqueue(slotIndex: Int, action: Action) {
+        guard accepting, !aborted, !ledger.isStreamingPlanAborted(planID: planID) else { return }
+        queue.append((slotIndex: slotIndex, action: action))
+        startWorkerIfNeeded()
+    }
+
+    func drain() async {
+        accepting = false
+        while let running = workerTask {
+            await running.value
+        }
+    }
+
+    private func startWorkerIfNeeded() {
+        guard workerTask == nil, !aborted else { return }
+        workerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.workerTask = nil }
+            while !self.aborted && !self.queue.isEmpty {
+                let item = self.queue.removeFirst()
+                if Task.isCancelled || self.aborted || self.ledger.isStreamingPlanAborted(planID: self.planID) {
+                    self.aborted = true
+                    self.queue.removeAll()
+                    break
+                }
+                do {
+                    if let outcome = try await self.executeSlot(item.slotIndex, item.action) {
+                        self.outcomes.append(outcome)
+                    } else {
+                        self.accepting = false
+                        self.aborted = true
+                        self.queue.removeAll()
+                        self.ledger.abortStreamingPlan(planID: self.planID)
+                        break
+                    }
+                } catch {
+                    self.lastFailureMessage = error.localizedDescription.redacted.compact
+                    self.accepting = false
+                    self.aborted = true
+                    self.queue.removeAll()
+                    self.ledger.abortStreamingPlan(planID: self.planID)
+                    break
+                }
+            }
         }
     }
 }

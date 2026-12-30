@@ -286,7 +286,7 @@ private extension SkydiveParityTests {
         let commands = try await client.nextStreaming(provider: provider, input: "点一下", image: nil) { ev in
             switch ev {
             case .spokenDelta(let text): streamEvents.append("spoken:\(text)")
-            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview, .earlyAimPreview, .operateSay: break
+            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview, .earlyAimPreview, .operateSay, .actionReady: break
             case .command(let cmd):
                 if case .action(let act) = cmd { streamEvents.append("action:\(act.kind.rawValue)") }
             }
@@ -908,7 +908,7 @@ private extension SkydiveParityTests {
         ) { ev in
             switch ev {
             case .spokenDelta(let s): spokenEvents.append(s)
-            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview, .earlyAimPreview, .operateSay: break
+            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview, .earlyAimPreview, .operateSay, .actionReady: break
             case .command(let cmd):
                 switch cmd {
                 case .speech(let s): speechCommands.append(s)
@@ -1206,9 +1206,12 @@ private extension SkydiveParityTests {
         try check(SpokenPrefix.clean("你好，帮我打开我的优酷视频") == "帮我打开我的优酷视频",
                   "SpokenPrefix strips leading greeting before command")
         var midCursor = TranscriptCursor()
-        _ = midCursor.update(SpeechPacket(text: "打开优酷视频播放名侦", parts: [], last: false), settled: false)
-        let early = midCursor.update(SpeechPacket(text: "打开优酷视频播放名侦探柯南", parts: [], last: false), settled: false)
-        try check(early == ["打开优酷视频"], "Unpunctuated launch+verb emits earlyClause mid-speech: \(early)")
+        _ = midCursor.update(SpeechPacket(text: "打开优酷视频播放名侦", parts: [], last: false), settled: false, speedProfile: .standard)
+        let early = midCursor.update(SpeechPacket(text: "打开优酷视频播放名侦探柯南", parts: [], last: false), settled: false, speedProfile: .standard)
+        try check(early == ["打开优酷视频"], "Unpunctuated launch+verb emits earlyClause mid-speech (standard): \(early)")
+        var turboMidCursor = TranscriptCursor()
+        try check(turboMidCursor.update(SpeechPacket(text: "打开优酷视频播放名侦", parts: [], last: false), settled: false) == ["打开优酷视频"],
+                  "Unpunctuated launch+verb emits earlyClause on 1st partial under ultraFast")
         var nounCursor = TranscriptCursor()
         _ = nounCursor.update(SpeechPacket(text: "打开音乐播放器", parts: [], last: false), settled: false)
         let nounEarly = nounCursor.update(SpeechPacket(text: "打开音乐播放器", parts: [], last: false), settled: false)
@@ -1571,8 +1574,8 @@ private extension SkydiveParityTests {
             sleep: { ms in sleptTotal += ms },
             observe: { afterTitleChange }
         )
-        try check(fb.changed && fb.evidence == .title && fb.samples == 1 && sleptTotal == 165,
-                  "ActionFeedback exits early at 165ms on title change after click settle instead of full 260+260ms: \(fb.route), slept=\(sleptTotal)")
+        try check(fb.changed && fb.evidence == .title && fb.samples == 1 && sleptTotal == 35,
+                  "ActionFeedback exits early at 35ms on title change after ultraFast click settle instead of full settle: \(fb.route), slept=\(sleptTotal)")
 
         // 5. Pure Commercial/Open-Source Zero-Preset Defaults, Dual WebRTC/WS Catalog Slot Selection, Lazy Search Input Hydration & Idempotent Back Routing
         let fresh = Preferences()

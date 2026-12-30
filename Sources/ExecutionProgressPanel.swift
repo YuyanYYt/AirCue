@@ -7,9 +7,10 @@ struct ExecutionCue: Equatable, Sendable {
     enum Kind: Int, Comparable, Sendable {
         case earlyLaunch = 1
         case runtimeProgress = 2
-        case modelSay = 3
-        case advisorUnblock = 4
-        case mouseTakeover = 5
+        case pageScan = 3
+        case modelSay = 4
+        case advisorUnblock = 5
+        case mouseTakeover = 6
 
         static func < (lhs: Kind, rhs: Kind) -> Bool {
             lhs.rawValue < rhs.rawValue
@@ -18,6 +19,7 @@ struct ExecutionCue: Equatable, Sendable {
 
     static let maxModelSayLength = 12
     static let maxGeneralLength = 24
+    static let maxStructuredTemplateLength = 40
     static let maxAppNameLength = 10
     static let defaultClickHoldOffMs = 250
 
@@ -25,15 +27,24 @@ struct ExecutionCue: Equatable, Sendable {
     let text: String
     let delayMs: Int
     let autoDismissMs: Int?
+    let isStructuredTemplate: Bool
 
-    init(kind: Kind, text: String, delayMs: Int = 0, autoDismissMs: Int? = nil) {
+    init(
+        kind: Kind,
+        text: String,
+        delayMs: Int = 0,
+        autoDismissMs: Int? = nil,
+        isStructuredTemplate: Bool = false
+    ) {
         self.kind = kind
         self.text = text
         self.delayMs = max(0, delayMs)
         self.autoDismissMs = autoDismissMs.map { max(0, $0) }
+        self.isStructuredTemplate = isStructuredTemplate || kind == .pageScan
     }
 
     private static let maxAllowedDigitsInCue = 3
+    private static let maxAllowedDigitsInTemplateCue = 6
     private static let sensitiveChineseNumerals: Set<Character> = Set("零一二三四五六七八九〇壹贰叁肆伍陆柒捌玖两十幺")
     private static let credentialContextMarkers: [String] = ["码", "密", "号", "pin", "otp", "code"]
     private static let secretPrefixesLowercased: [String] = [
@@ -59,13 +70,29 @@ struct ExecutionCue: Equatable, Sendable {
     /// Whether this cue instance is safe to render on an OBS-visible pill without leaking
     /// raw typed text, sensitive URLs, credentials, or secret-bearing subtitles.
     var isSafeForOBSDisplay: Bool {
-        let maxLen = kind == .modelSay ? Self.maxModelSayLength : Self.maxGeneralLength
-        return Self.isSafeForOBSDisplay(text.singleLine, maxChars: maxLen)
+        let usesTemplateBudget = (kind == .pageScan || isStructuredTemplate) && kind != .modelSay && kind != .advisorUnblock
+        let maxLen: Int
+        if kind == .modelSay {
+            maxLen = Self.maxModelSayLength
+        } else if usesTemplateBudget {
+            maxLen = Self.maxStructuredTemplateLength
+        } else {
+            maxLen = Self.maxGeneralLength
+        }
+        return Self.isSafeForOBSDisplay(
+            text.singleLine,
+            maxChars: maxLen,
+            maxAllowedDigits: usesTemplateBudget ? Self.maxAllowedDigitsInTemplateCue : Self.maxAllowedDigitsInCue
+        )
     }
 
     /// Strict unified OBS-pill safety predicate shared across `sanitized`,
     /// `activating(appName:)`, and `ToolSayStreamScanner`.
-    static func isSafeForOBSDisplay(_ clean: String, maxChars: Int) -> Bool {
+    static func isSafeForOBSDisplay(
+        _ clean: String,
+        maxChars: Int,
+        maxAllowedDigits: Int = maxAllowedDigitsInCue
+    ) -> Bool {
         guard !clean.isEmpty, clean.count <= maxChars else { return false }
         if !neutralTypingCues.contains(clean) {
             for prefix in rawTypedTextPrefixes where clean.hasPrefix(prefix) {
@@ -97,18 +124,18 @@ struct ExecutionCue: Equatable, Sendable {
            unsafeURLOrSecretMarkersLowercased.contains(where: { lower.contains($0) }) {
             return false
         }
-        // Reject >= 4 decimal digits anywhere in the pill (phones, bare/spaced OTPs, PINs, passwords).
+        // Reject excessive decimal digits (default >= 4; app-generated structured templates allow up to 6).
         var decimalDigits = 0
         var chineseDigits = 0
         for scalar in clean.unicodeScalars {
             if scalar.properties.numericType == .decimal {
                 decimalDigits += 1
-                if decimalDigits > maxAllowedDigitsInCue { return false }
+                if decimalDigits > maxAllowedDigits { return false }
             }
         }
         for ch in clean where sensitiveChineseNumerals.contains(ch) {
             chineseDigits += 1
-            if chineseDigits > maxAllowedDigitsInCue &&
+            if chineseDigits > maxAllowedDigits &&
                 credentialContextMarkers.contains(where: { lower.contains($0) }) {
                 return false
             }
@@ -118,13 +145,32 @@ struct ExecutionCue: Equatable, Sendable {
 
     /// Zero-PII OBS sanitizer. Drops the entire cue if redaction or OBS safety checks fail
     /// or if a model/advisor cue targets an ephemeral privacy surface.
-    static func sanitized(_ raw: String, kind: Kind, isEphemeralSurface: Bool = false) -> String? {
+    static func sanitized(
+        _ raw: String,
+        kind: Kind,
+        isEphemeralSurface: Bool = false,
+        isStructuredTemplate: Bool = false
+    ) -> String? {
         if isEphemeralSurface && (kind == .modelSay || kind == .advisorUnblock) {
             return nil
         }
         let clean = raw.singleLine
-        let maxLen = kind == .modelSay ? maxModelSayLength : maxGeneralLength
-        guard isSafeForOBSDisplay(clean, maxChars: maxLen) else { return nil }
+        let usesTemplateBudget = (kind == .pageScan || isStructuredTemplate) && kind != .modelSay && kind != .advisorUnblock
+        let maxLen: Int
+        if kind == .modelSay {
+            maxLen = maxModelSayLength
+        } else if usesTemplateBudget {
+            maxLen = maxStructuredTemplateLength
+        } else {
+            maxLen = maxGeneralLength
+        }
+        guard isSafeForOBSDisplay(
+            clean,
+            maxChars: maxLen,
+            maxAllowedDigits: usesTemplateBudget ? maxAllowedDigitsInTemplateCue : maxAllowedDigitsInCue
+        ) else {
+            return nil
+        }
         return clean
     }
 
@@ -179,6 +225,29 @@ struct ExecutionCue: Equatable, Sendable {
 
     static func clickPending(delayMs: Int = defaultClickHoldOffMs) -> ExecutionCue {
         ExecutionCue(kind: .runtimeProgress, text: "正在点击…", delayMs: delayMs)
+    }
+
+    static func pageScan(
+        screen: Int,
+        tables: Int = 0,
+        rows: Int = 0,
+        autoDismissMs: Int? = nil
+    ) -> ExecutionCue {
+        let s = max(1, min(screen, 99))
+        let t = max(0, min(tables, 99))
+        let r = max(0, min(rows, 999))
+        let text: String
+        if t == 0 && r == 0 {
+            text = "极速扫描第\(s)屏…"
+        } else {
+            let candidate = "极速扫描第\(s)屏 · 已提取\(t)表\(r)行"
+            if candidate.filter(\.isNumber).count <= 6 && candidate.count <= maxStructuredTemplateLength {
+                text = candidate
+            } else {
+                text = "极速扫描第\(s)屏 · 已提取\(t)表"
+            }
+        }
+        return ExecutionCue(kind: .pageScan, text: text, delayMs: 0, autoDismissMs: autoDismissMs, isStructuredTemplate: true)
     }
 
     static func mouseTakeover() -> ExecutionCue {
@@ -482,7 +551,7 @@ private final class ExecutionProgressPillView: NSView {
         dotView.setAccessibilityElement(false)
         addSubview(dotView)
 
-        label.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        label.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         label.textColor = NSColor(white: 0.96, alpha: 0.96)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
@@ -498,19 +567,25 @@ private final class ExecutionProgressPillView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(text: String, kind: ExecutionCue.Kind) -> CGSize {
+    func configure(text: String, kind: ExecutionCue.Kind, previousWidth: CGFloat = 0) -> CGSize {
         label.stringValue = text
         switch kind {
         case .mouseTakeover:
             dotView.layer?.backgroundColor = NSColor(srgbRed: 1.0, green: 0.68, blue: 0.2, alpha: 1.0).cgColor
         case .advisorUnblock:
             dotView.layer?.backgroundColor = NSColor(srgbRed: 0.45, green: 0.85, blue: 0.62, alpha: 1.0).cgColor
+        case .pageScan:
+            dotView.layer?.backgroundColor = NSColor(srgbRed: 0.28, green: 0.78, blue: 1.0, alpha: 1.0).cgColor
         default:
             dotView.layer?.backgroundColor = NSColor(srgbRed: 0.25, green: 0.65, blue: 1.0, alpha: 1.0).cgColor
         }
         let chrome = Self.horizontalPadding * 2 + Self.dotSize + Self.dotSpacing
         let measured = ceil(label.attributedStringValue.size().width)
-        let width = min(Self.maxWidth, max(64, measured + chrome))
+        let rawWidth = min(Self.maxWidth, max(64, measured + chrome))
+        let width = ExecutionProgressPanelController.stabilizedWidth(
+            measuredWidth: rawWidth,
+            previousWidth: previousWidth
+        )
         let size = CGSize(width: width, height: Self.height)
         frame = CGRect(origin: .zero, size: size)
         dotView.frame = CGRect(
@@ -544,6 +619,7 @@ private final class ExecutionProgressPillView: NSView {
     private var dismissTask: Task<Void, Never>?
     private var pendingToken: UInt64 = 0
     private var activeToken: UInt64 = 0
+    private var lastDisplayedWidth: CGFloat = 0
 
     private(set) var activeCue: ExecutionCue?
     private(set) var suspended: Bool = false
@@ -583,13 +659,32 @@ private final class ExecutionProgressPillView: NSView {
         }
     }
 
+    /// Applies quantized step rounding + shrink hysteresis so live scan counters never jitter horizontally.
+    static func stabilizedWidth(
+        measuredWidth: CGFloat,
+        previousWidth: CGFloat,
+        shrinkHysteresis: CGFloat = 24,
+        step: CGFloat = 12
+    ) -> CGFloat {
+        let clamped = min(ExecutionProgressPillView.maxWidth, max(64, measuredWidth))
+        let quantized = min(ExecutionProgressPillView.maxWidth, ceil(clamped / step) * step)
+        guard previousWidth > 0 else { return quantized }
+        if quantized > previousWidth { return quantized }
+        if (previousWidth - quantized) < shrinkHysteresis { return previousWidth }
+        return quantized
+    }
+
     static func layoutFrame(
         size: CGSize,
         anchorRect: CGRect?,
-        screenVisibleFrame: CGRect
+        screenVisibleFrame: CGRect,
+        previousWidth: CGFloat = 0
     ) -> CGRect {
         let safe = screenVisibleFrame.insetBy(dx: 8, dy: 4)
-        let w = min(ExecutionProgressPillView.maxWidth, min(size.width, max(0, safe.width)))
+        let stabilized = previousWidth > 0
+            ? stabilizedWidth(measuredWidth: size.width, previousWidth: previousWidth)
+            : size.width
+        let w = min(ExecutionProgressPillView.maxWidth, min(stabilized, max(0, safe.width)))
         let h = ExecutionProgressPillView.height
         let x: CGFloat
         var y: CGFloat
@@ -655,7 +750,8 @@ private final class ExecutionProgressPillView: NSView {
         guard let cleanText = ExecutionCue.sanitized(
             resolvedCue.text,
             kind: resolvedCue.kind,
-            isEphemeralSurface: isEphemeralSurface
+            isEphemeralSurface: isEphemeralSurface,
+            isStructuredTemplate: resolvedCue.isStructuredTemplate
         ) else {
             return
         }
@@ -669,7 +765,8 @@ private final class ExecutionProgressPillView: NSView {
             kind: resolvedCue.kind,
             text: cleanText,
             delayMs: resolvedCue.delayMs,
-            autoDismissMs: resolvedCue.autoDismissMs
+            autoDismissMs: resolvedCue.autoDismissMs,
+            isStructuredTemplate: resolvedCue.isStructuredTemplate
         )
 
         pendingTask?.cancel()
@@ -718,6 +815,7 @@ private final class ExecutionProgressPillView: NSView {
         dismissTask?.cancel()
         dismissTask = nil
         activeCue = nil
+        lastDisplayedWidth = 0
         panel.orderOut(nil)
     }
 
@@ -735,8 +833,10 @@ private final class ExecutionProgressPillView: NSView {
         dismissTask?.cancel()
         dismissTask = nil
 
+        let prevWidth = panel.isVisible ? lastDisplayedWidth : 0
         activeCue = cue
-        let size = pillView.configure(text: cue.text, kind: cue.kind)
+        let size = pillView.configure(text: cue.text, kind: cue.kind, previousWidth: prevWidth)
+        lastDisplayedWidth = size.width
         reposition(size: size)
 
         panel.ignoresMouseEvents = true

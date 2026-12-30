@@ -90,7 +90,7 @@ final class DisplayLinkCursor: NSObject {
         start: CFTimeInterval,
         duration: CFTimeInterval,
         onPoint: @MainActor (CGPoint) throws -> Void,
-        continuation: CheckedContinuation<Void, Error>
+        continuation: CheckedContinuation<Void, Error>?
     )?
     private var pulseState: (start: CFTimeInterval, duration: CFTimeInterval)?
     private var onPulseFrame: (@MainActor (CGFloat) -> Void)?
@@ -144,6 +144,36 @@ final class DisplayLinkCursor: NSObject {
         }
     }
 
+    func startAsyncGlide(
+        from: CGPoint,
+        to: CGPoint,
+        durationMs: Int,
+        reduceMotion: Bool,
+        onPoint: @escaping @MainActor (CGPoint) -> Void
+    ) {
+        cancelGlide(error: CancellationError())
+        glideGeneration &+= 1
+        let route = CursorRoute(start: from, end: to)
+        let effectiveMs = reduceMotion ? 0 : max(0, durationMs)
+        if effectiveMs == 0 || (hypot(to.x - from.x, to.y - from.y) < 1) {
+            onPoint(to)
+            return
+        }
+        onPoint(from)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(DesktopCapture.appKitPoint(from)) })
+            ?? NSScreen.screens.first(where: { $0.frame.contains(DesktopCapture.appKitPoint(to)) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        glideState = (
+            route: route,
+            start: CACurrentMediaTime(),
+            duration: Double(effectiveMs) / 1000.0,
+            onPoint: { pt in onPoint(pt) },
+            continuation: nil
+        )
+        ensureRunning(screen: screen)
+    }
+
     func startPulse(reduceMotion: Bool, onFrame: @escaping @MainActor (CGFloat) -> Void) {
         onPulseFrame = onFrame
         if reduceMotion {
@@ -181,7 +211,7 @@ final class DisplayLinkCursor: NSObject {
     private func cancelGlide(error: Error) {
         guard let current = glideState else { return }
         glideState = nil
-        current.continuation.resume(throwing: error)
+        current.continuation?.resume(throwing: error)
         stopIfIdle()
     }
 
@@ -195,11 +225,11 @@ final class DisplayLinkCursor: NSObject {
                 try g.onPoint(pt)
                 if progress >= 1.0 {
                     glideState = nil
-                    g.continuation.resume()
+                    g.continuation?.resume()
                 }
             } catch {
                 glideState = nil
-                g.continuation.resume(throwing: error)
+                g.continuation?.resume(throwing: error)
             }
         }
 
@@ -607,6 +637,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 if let stepSystem {
                     try stepSystem(pt)
                 }
+                if self.state.isVoiceResident || self.state.prefs.showIndicator {
+                    self.clampedPointerQuartz = nil
+                    self.mark(pt)
+                }
+            }
+        }
+        state.onAsyncOverlayGlide = { [weak self] from, to, durationMs in
+            guard let self else { return }
+            self.displayCursor?.startAsyncGlide(
+                from: from, to: to, durationMs: durationMs,
+                reduceMotion: self.state.reduceMotion
+            ) { pt in
                 if self.state.isVoiceResident || self.state.prefs.showIndicator {
                     self.clampedPointerQuartz = nil
                     self.mark(pt)

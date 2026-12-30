@@ -39,8 +39,10 @@ enum LiveSpeechContinuityTests {
 
         var cursor = TranscriptCursor()
         let fragment = SpeechPacket(text: "然后点击第一个，然后输入", parts: [], last: false)
-        try check(cursor.update(fragment).isEmpty, "wait for a stable ASR boundary")
-        for clause in cursor.update(fragment) { say(clause) }
+        try check(cursor.update(fragment, speedProfile: .standard).isEmpty, "wait for a stable ASR boundary (standard)")
+        for clause in cursor.update(fragment, speedProfile: .standard) { say(clause) }
+        var turboProbe = TranscriptCursor()
+        try check(turboProbe.update(fragment) == ["然后点击第一个"], "ultraFast 1-hit admits stable clause on first partial")
         try check(s.busy && s.backlog == ["然后点击第一个"], "admit the first stable clause before the final")
         say("不对，点击第二个")
         try check(s.busy && s.backlog == ["然后点击第二个"], "edit a queued ordinal in place immediately")

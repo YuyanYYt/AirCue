@@ -223,9 +223,12 @@ import AppKit
                       "Typed and spoken continuations agree \(tail)")
         }
         var launch = TranscriptCursor()
-        _ = launch.update(.init(text: "打开 Codex，然后帮我", parts: [], last: false))
-        let early = launch.update(.init(text: "打开 Codex，然后帮我圈", parts: [], last: false))
-        try check(early == ["打开 Codex"], "Preserve explicit early launch timing \(early)")
+        _ = launch.update(.init(text: "打开 Codex，然后帮我", parts: [], last: false), speedProfile: .standard)
+        let early = launch.update(.init(text: "打开 Codex，然后帮我圈", parts: [], last: false), speedProfile: .standard)
+        try check(early == ["打开 Codex"], "Preserve explicit early launch timing (standard) \(early)")
+        var turboLaunch = TranscriptCursor()
+        try check(turboLaunch.update(.init(text: "打开 Codex，然后帮我", parts: [], last: false)) == ["打开 Codex"],
+                  "ultraFast 1-hit early launch timing")
     }
 
     private static func circleContinuation(_ base: URL) throws {

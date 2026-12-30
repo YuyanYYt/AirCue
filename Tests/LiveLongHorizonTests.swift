@@ -620,11 +620,11 @@ enum LiveLongHorizonTests {
                   "complex task audits done")
 
         var budget = DynamicStepBudget(configuredMaxSteps: 14, isComplexTask: true)
-        try check(budget.currentBudget == 20, "complex starts at 20")
-        try check(budget.tryExpand(currentStep: 18, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true) && budget.currentBudget == 32, "+12 expansion")
-        _ = budget.tryExpand(currentStep: 30, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true)
+        try check(budget.currentBudget == 32, "ultraFast starts at 32")
+        try check(budget.tryExpand(currentStep: 30, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true) && budget.currentBudget == 44, "+12 expansion")
         _ = budget.tryExpand(currentStep: 42, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true)
-        try check(budget.currentBudget == 48 && !budget.tryExpand(currentStep: 47, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true), "hard ceiling 48")
+        _ = budget.tryExpand(currentStep: 54, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true)
+        try check(budget.currentBudget == 64 && !budget.tryExpand(currentStep: 63, verifiedProgressInBurst: true, cycleDetected: false, reflectorApproved: true), "hard ceiling 64")
 
         let drift = ThinkingDriftMonitor(threshold: 0.025, maxFrames: 4, width: 320, height: 200)
         let base = [UInt8](repeating: 100, count: 320 * 200)

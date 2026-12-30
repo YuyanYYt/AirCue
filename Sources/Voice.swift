@@ -425,11 +425,16 @@ struct TranscriptCursor {
 
     private var sentenceHasEmittedClause = false
 
-    /// Multi-clause wrapper around `update(_:settled:now:)` preserving `continuation` semantics
+    /// Multi-clause wrapper around `update(_:settled:now:speedProfile:)` preserving `continuation` semantics
     /// (true when a subsequent clause arrives within the same acoustic sentence).
-    mutating func clauses(_ event: SpeechPacket, settled: Bool = false, now: Date = Date()) -> [Clause] {
+    mutating func clauses(
+        _ event: SpeechPacket,
+        settled: Bool = false,
+        now: Date = Date(),
+        speedProfile: SpeedProfile = SpeedProfile.current
+    ) -> [Clause] {
         let priorSentence = currentSentence
-        let lines = update(event, settled: settled, now: now)
+        let lines = update(event, settled: settled, now: now, speedProfile: speedProfile)
         if event.sentenceID != nil && priorSentence != event.sentenceID && priorSentence != nil {
             sentenceHasEmittedClause = false
         }
@@ -444,7 +449,12 @@ struct TranscriptCursor {
         return out
     }
 
-    mutating func update(_ event:SpeechPacket,settled:Bool=false,now:Date=Date())->[String] {
+    mutating func update(
+        _ event: SpeechPacket,
+        settled: Bool = false,
+        now: Date = Date(),
+        speedProfile: SpeedProfile = SpeedProfile.current
+    ) -> [String] {
         livePartial=nil
         guard begin(event) else {return []}
         pendingText=settled || event.last || event.sentenceEnded ? nil:event.text
@@ -546,7 +556,7 @@ struct TranscriptCursor {
         livePartial=tail.trimmed
         guard let piece=Self.earlyClause(tail) else {candidate="";repeated=0;return output}
         if candidate==piece {repeated+=1} else {candidate=piece;repeated=1}
-        if repeated>=2 {
+        if speedProfile == .ultraFast || repeated>=2 {
             consume(partialPrefix+Self.normalized(piece))
             output.append(piece)
             recordCommittedSegment(piece,at:now)
@@ -1396,8 +1406,9 @@ final class VoiceInput:ObservableObject {
     }
     private func appleSettle(_ text:String,session:UUID) {
         settling?.cancel()
+        let settleMs = (SpeedProfile.current == .ultraFast) ? 320 : 900
         settling=Task { [weak self] in
-            try? await Task.sleep(for:.milliseconds(900))
+            try? await Task.sleep(for:.milliseconds(settleMs))
             guard !Task.isCancelled,let self,session==self.generation,self.isRecording else {return}
             self.consume(SpeechPacket(text:text,parts:[],last:false),settled:true,session:session)
         }

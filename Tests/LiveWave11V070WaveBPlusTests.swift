@@ -366,9 +366,9 @@ enum LiveWave11V070WaveBPlusTests {
                   "120s cooldown expires cleanly back to normal")
 
         // Rolling P85 adaptive hedge delay
-        try check(gov.adaptiveHedgeDelayMs(endpointKey: ep, model: "m1", imageCount: 1) == 1300 &&
-                  gov.adaptiveHedgeDelayMs(endpointKey: ep, model: "m1", imageCount: 2) == 2100,
-                  "cold defaults 1300ms single / 2100ms multi-image")
+        try check(gov.adaptiveHedgeDelayMs(endpointKey: ep, model: "m1", imageCount: 1) == 800 &&
+                  gov.adaptiveHedgeDelayMs(endpointKey: ep, model: "m1", imageCount: 2) == 1400,
+                  "ultraFast cold defaults 800ms single / 1400ms multi-image")
         for sample in [800, 900, 1000, 1400, 1500, 1600, 1750, 1800, 1900, 2200] {
             gov.recordTTFT(endpointKey: ep, model: "m1", imageCount: 1, ttftMs: sample)
         }

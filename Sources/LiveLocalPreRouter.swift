@@ -706,6 +706,7 @@ struct LiveLocalPreRouter {
     }
 
     private static func isBlockedByDictationOrExternalObject(_ raw: String, hasVisibleReply: Bool) -> Bool {
+        if raw.count > 96 { return true }
         let cleaned = SpokenPrefix.stripLeadingFillers(raw).trimmed
         guard !cleaned.isEmpty else { return true }
         if cleaned.contains(where: { "“”「」『』《》\"".contains($0) }) { return true }
@@ -731,7 +732,16 @@ struct LiveLocalPreRouter {
     /// Aligned with `ReplyControl.parsePersistentTone`: requires an explicit assistant surface noun
     /// whenever the tone is NOT `.automatic`, preserves `persistsPreference: true`, and sets
     /// `position: hasExplicitAssistantNoun ? .current : nil` so `answersDesktopChoice` works cleanly.
+    private static let persistentToneGateTokens = [
+        "以后", "一直", "默认", "自动配色", "总是", "永远", "永久", "长期", "始终"
+    ]
+    private static let spatialNudgeGateChars: Set<Character> = Set("往向靠挪移左右上下中角边")
+
     static func parsePersistentTonePreference(_ raw: String) -> (tone: ReplyTone, action: ReplyControl.Action, hasExplicitAssistantNoun: Bool)? {
+        guard raw.count <= 96,
+              persistentToneGateTokens.contains(where: raw.contains) else {
+            return nil
+        }
         guard !isBlockedByDictationOrExternalObject(raw, hasVisibleReply: false) else { return nil }
         let edges = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;….~～"))
         var s = String(SpokenPrefix.stripLeadingFillers(raw).filter { !$0.isWhitespace }).trimmingCharacters(in: edges)
@@ -795,6 +805,10 @@ struct LiveLocalPreRouter {
     /// Constrained to require either explicit reflexive `"把自己"`/`"自己"` OR a bare objectless
     /// directional bubble nudge, and forbids `.dismiss` without explicit reflexive self-reference.
     static func matchImplicitSelfBubbleControl(_ raw: String, hasVisibleReply: Bool) -> ReplyControl? {
+        guard raw.count <= 96,
+              (raw.contains("我") || raw.contains("色")) else {
+            return nil
+        }
         guard !isBlockedByDictationOrExternalObject(raw, hasVisibleReply: hasVisibleReply) else { return nil }
         let edges = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,。！？!?；;….~～"))
         let compact = String(SpokenPrefix.stripLeadingFillers(raw).filter { !$0.isWhitespace }).trimmingCharacters(in: edges)
@@ -844,6 +858,13 @@ struct LiveLocalPreRouter {
     /// and bare objectless directional nudges (`"往右下角"`), while NEVER touching
     /// dictation (`"输入..."`) or desktop window commands (`"把窗口放到左边"`).
     static func matchOrphanBubbleControl(_ raw: String) -> (control: ReplyControl?, persistentTone: ReplyTone?)? {
+        guard raw.count <= 96 else { return nil }
+        let mayMatchOrphan = raw.contains("色")
+            || raw.contains("我")
+            || raw.contains(where: { spatialNudgeGateChars.contains($0) })
+            || ReplyControl.assistantNouns.contains(where: raw.contains)
+            || persistentToneGateTokens.contains(where: raw.contains)
+        guard mayMatchOrphan else { return nil }
         guard !isBlockedByDictationOrExternalObject(raw, hasVisibleReply: false) else { return nil }
         let cleaned = SpokenPrefix.stripLeadingFillers(raw).trimmed
         guard !cleaned.isEmpty, cleaned.count <= 48 else { return nil }

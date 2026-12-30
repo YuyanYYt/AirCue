@@ -317,8 +317,20 @@ struct UnitPoint: Codable, Equatable, Sendable {
     }
 }
 
+enum SpeedProfile: String, Codable, Sendable {
+    case standard
+    case ultraFast
+
+    static let current: SpeedProfile = .ultraFast
+}
+
 enum Kind: String, Codable, Sendable, CaseIterable {
     case click, clickElement = "click_element", move, confirm, release, mouseDown = "mouse_down", mouseUp = "mouse_up", drag, follow, scroll, inspect, key, text, search, activate, close, wait, done, ask, annotate, clearAnnotations = "clear_annotations", shell, stroke
+    case readPage = "read_page"
+    case recallMemory = "recall_memory"
+    case draftFromMemory = "draft_from_memory"
+    case pasteText = "paste_text"
+    case pasteTable = "paste_table"
 }
 
 enum CloseTarget: String, Codable, Equatable, Sendable, CaseIterable {
@@ -508,6 +520,47 @@ struct Action: Codable, Equatable, Sendable {
     var hold_ms: Int?
     var mark_id: String?
     var stay: String?
+    var mode: String?
+    var maxScreens: Int?
+    var extractTables: Bool?
+    var goal: String?
+    var query: String?
+    var pageRef: String?
+    var tableRef: String?
+    var draftRef: String?
+    var section: String?
+    var limit: Int?
+    var instruction: String?
+    var pageRefs: [String]?
+    var outputFormat: String?
+    var maxTokens: Int?
+    var clearFirst: Bool?
+    var rows: [[String]]?
+    var tsv: String?
+    var includeHeaders: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, x, y, w, h, shape, label, id, count, button, from, to, duration_ms
+        case dx, dy, keys, text, app, close_target, scope, site, ms, summary
+        case completion, evidence, remaining, question, decision_required
+        case relative, speed, color, command, timeout_s, cwd, points, smooth
+        case hold_end_ms, hold, hold_ms, mark_id, stay
+        case mode
+        case maxScreens = "max_screens"
+        case extractTables = "extract_tables"
+        case goal, query
+        case pageRef = "page_ref"
+        case tableRef = "table_ref"
+        case draftRef = "draft_ref"
+        case section, limit, instruction
+        case pageRefs = "page_refs"
+        case outputFormat = "output_format"
+        case maxTokens = "max_tokens"
+        case clearFirst = "clear_first"
+        case rows, tsv
+        case includeHeaders = "include_headers"
+    }
+
     var point: UnitPoint? {
         if kind == .move, relative == true { return nil }
         if let x, let y { return UnitPoint(x,y) }
@@ -520,7 +573,17 @@ struct Action: Codable, Equatable, Sendable {
         kind == .click && id==nil && point != nil && (count ?? 1)==1 &&
             (button==nil || button=="left")
     }
-    var effect: Bool { ![.move, .release, .inspect, .wait, .done, .ask, .annotate, .clearAnnotations].contains(kind) }
+    var effect: Bool {
+        switch kind {
+        case .move, .release, .inspect, .wait, .done, .ask, .annotate, .clearAnnotations,
+             .recallMemory, .draftFromMemory:
+            return false
+        case .readPage:
+            return mode?.trimmed.lowercased() == "full"
+        default:
+            return true
+        }
+    }
     var isAnnotation: Bool { kind == .annotate || kind == .clearAnnotations }
     private static let printableKeyTokens: Set<String> = [
         "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
@@ -629,6 +692,32 @@ struct Action: Codable, Equatable, Sendable {
         case .shell:
             let preview = String(SensitivePayloadFilter.redact(command ?? "").redacted.compact.prefix(64))
             return preview.isEmpty ? "执行本地命令" : "执行命令：\(preview)"
+        case .readPage:
+            if let g = goal?.trimmed, !g.isEmpty {
+                return "读取页面：\(SensitivePayloadFilter.redact(g).redacted)"
+            }
+            return mode?.trimmed.lowercased() == "full" ? "全文读取当前页面" : "读取当前页面"
+        case .recallMemory:
+            if let q = query?.trimmed, !q.isEmpty {
+                return "检索记忆：\(SensitivePayloadFilter.redact(q).redacted)"
+            }
+            let ref = [pageRef, tableRef, draftRef, section].compactMap { $0?.trimmed }.first { !$0.isEmpty }
+            return ref.map { "读取记忆（\(SensitivePayloadFilter.redact($0).redacted)）" } ?? "检索页面与草稿记忆"
+        case .draftFromMemory:
+            let fmt = outputFormat?.trimmed.lowercased() ?? "text"
+            return "基于记忆生成\(fmt == "table" ? "表格" : "内容")"
+        case .pasteText:
+            let countLabel = text.map { "\($0.count) 字" } ?? "草稿"
+            if let x, let y {
+                return "整段粘贴（\(countLabel)）\(formatPoint(x, y))"
+            }
+            return "整段粘贴（\(countLabel)）"
+        case .pasteTable:
+            let sizeLabel = rows.map { "\($0.count) 行" } ?? (tableRef?.trimmed ?? "表格")
+            if let x, let y {
+                return "整表粘贴（\(SensitivePayloadFilter.redact(sizeLabel).redacted)）\(formatPoint(x, y))"
+            }
+            return "整表粘贴（\(SensitivePayloadFilter.redact(sizeLabel).redacted)）"
         }
     }
     var symbol: String {
@@ -651,6 +740,11 @@ struct Action: Codable, Equatable, Sendable {
         case .ask: return "questionmark.bubble"
         case .annotate: return "rectangle.dashed"
         case .clearAnnotations: return "eraser"
+        case .readPage: return "doc.text.magnifyingglass"
+        case .recallMemory: return "tray.full"
+        case .draftFromMemory: return "doc.text"
+        case .pasteText: return "doc.on.clipboard"
+        case .pasteTable: return "tablecells"
         }
     }
     func annotationItem(in bounds: CGRect) -> AnnotationItem? {
@@ -832,15 +926,19 @@ struct Picture: @unchecked Sendable {
     /// Local gestures, OCR and ActionFeedback polling only use pixels/luma.
     /// Lazily encode and cache JPEG only when a model actually needs the frame.
     private final class Encoding: @unchecked Sendable {
-        private let lock = NSLock()
+        private let cacheLock = NSLock()
+        private let encodeLock = NSLock()
         private var value: Data?
 
-        var cached: Data? { lock.withLock { value } }
+        var cached: Data? { cacheLock.withLock { value } }
         func data(_ encode: () throws -> Data) throws -> Data {
-            try lock.withLock {
-                if let value { return value }
+            if let existing = cached { return existing }
+            return try encodeLock.withLock {
+                if let existing = cacheLock.withLock({ value }) {
+                    return existing
+                }
                 let data = try encode()
-                value = data
+                cacheLock.withLock { value = data }
                 return data
             }
         }
@@ -854,7 +952,23 @@ struct Picture: @unchecked Sendable {
         (try? encodedJPEG()) ?? Data()
     }
     func warmJPEG() {
+        guard encoding.cached == nil else { return }
         _ = try? encodedJPEG()
+    }
+    @discardableResult
+    func prewarmJPEG(priority: TaskPriority = .userInitiated) -> Task<Void, Never> {
+        if encoding.cached != nil {
+            return Task {}
+        }
+        return Task.detached(priority: priority) {
+            self.warmJPEG()
+        }
+    }
+    func warmJPEGAsync(priority: TaskPriority = .userInitiated) async {
+        if encoding.cached != nil { return }
+        await Task.detached(priority: priority) {
+            self.warmJPEG()
+        }.value
     }
 
     init(_ image: CGImage, quality: Double = 0.72) throws {

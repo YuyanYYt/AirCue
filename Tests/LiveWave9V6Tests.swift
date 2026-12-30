@@ -643,8 +643,10 @@ import Foundation
 
         // Verify V5 4 safe reversible talk-and-act fast paths remain intact
         var cursor = TranscriptCursor()
-        _ = cursor.update(SpeechPacket(text: "打开音乐，然后输入", parts: [], last: false))
-        try check(cursor.update(SpeechPacket(text: "打开音乐，然后输入", parts: [], last: false)) == ["打开音乐"], "NT-PERF-01: V5 Path 1 Streaming Early Clause Cut intact")
+        _ = cursor.update(SpeechPacket(text: "打开音乐，然后输入", parts: [], last: false), speedProfile: .standard)
+        try check(cursor.update(SpeechPacket(text: "打开音乐，然后输入", parts: [], last: false), speedProfile: .standard) == ["打开音乐"], "NT-PERF-01: V5 Path 1 Streaming Early Clause Cut intact (standard)")
+        var turboCursor = TranscriptCursor()
+        try check(turboCursor.update(SpeechPacket(text: "打开音乐，然后输入", parts: [], last: false)) == ["打开音乐"], "NT-PERF-01: V5 Path 1 Streaming Early Clause Cut 1-hit intact (ultraFast)")
         try check(LiveEarlyClauseGate.safeLeadingClause(from: "帮我播放这个视频，然后盯着画面") == "帮我播放这个视频", "NT-PERF-01: V5 Path 2 Live Safe Leading Clause intact")
         try check(Session.isLowRiskReversibleGoal("打开播放器"), "NT-PERF-01: V5 Path 3 low-risk reversible goal intact")
         var sc = SpeechCommands()
@@ -1002,12 +1004,14 @@ import Foundation
         )
         _ = syncSession.workingMemory.recordScratchpadMemo("明天下午3点开会 验证码 482910", taskID: "T1")
         syncSession.syncKVSnapshotsFromWorkingMemory()
+        try check(SharedVisionKVSession.maxScratchpadHeaderChars == 4_096,
+                  "NT-PERF-02: SharedVisionKVSession.maxScratchpadHeaderChars locked to 4_096")
         try check(syncSession.sharedKV.scratchpadSnapshot.epoch == 1 &&
                   syncSession.sharedKV.scratchpadSnapshot.text.hasPrefix("[SCRATCHPAD_DATA] ") &&
-                  syncSession.sharedKV.scratchpadSnapshot.text.count <= 320 &&
+                  syncSession.sharedKV.scratchpadSnapshot.text.count <= SharedVisionKVSession.maxScratchpadHeaderChars &&
                   !syncSession.sharedKV.scratchpadSnapshot.text.contains("482910") &&
                   syncSession.sharedKV.scratchpadSnapshot.text.contains("[REDACTED_OTP]"),
-                  "NT-PERF-02: scratchpadSnapshot redacts OTP & bounds [SCRATCHPAD_DATA] <= 320 chars")
+                  "NT-PERF-02: scratchpadSnapshot redacts OTP & bounds [SCRATCHPAD_DATA] <= \(SharedVisionKVSession.maxScratchpadHeaderChars) chars")
 
         let kvSig = SharedVisionKVSession.Signature(
             endpoint: "https://seq855.example.com/v1", model: "deepseek-chat", apiProtocol: .chat,
@@ -1039,10 +1043,10 @@ import Foundation
         syncSession.syncKVSnapshotsFromWorkingMemory()
         let lagDelta = syncSession.sharedKV.scratchpadDeltaForTurn()
         try check(lagDelta.text?.hasPrefix("[SCRATCHPAD_DATA] ") == true &&
-                  (lagDelta.text?.count ?? 999) <= 320 &&
+                  (lagDelta.text?.count ?? Int.max) <= SharedVisionKVSession.maxScratchpadHeaderChars &&
                   lagDelta.epoch == 2 &&
                   syncSession.sharedKV.prefixEpoch == epochBeforeSteady,
-                  "NT-PERF-02: scratchpadEpoch lag emits bounded <=320 [SCRATCHPAD_DATA] without invalidating prefixEpoch")
+                  "NT-PERF-02: scratchpadEpoch lag emits bounded <=\(SharedVisionKVSession.maxScratchpadHeaderChars) [SCRATCHPAD_DATA] without invalidating prefixEpoch")
         _ = syncSession.sharedKV.commitTurn(
             userText: "step 2",
             image: nil,
@@ -1063,7 +1067,7 @@ import Foundation
         let afterResetDelta = syncSession.sharedKV.scratchpadDeltaForTurn()
         try check(syncSession.sharedKV.syncedScratchpadEpoch == 0 &&
                   afterResetDelta.text?.hasPrefix("[SCRATCHPAD_DATA] ") == true &&
-                  (afterResetDelta.text?.count ?? 999) <= 320,
+                  (afterResetDelta.text?.count ?? Int.max) <= SharedVisionKVSession.maxScratchpadHeaderChars,
                   "NT-PERF-02: KV reset resets syncedScratchpadEpoch and emits [SCRATCHPAD_DATA] once")
 
         // Off-main-thread compactionAnchorProvider & hysteresis compaction NEVER return empty!

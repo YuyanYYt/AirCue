@@ -109,6 +109,8 @@ enum LiveEarlyClauseGate {
     var onSpeech: (() -> Void)?
     var onSpeechEnd: (() -> Void)?
     var onPrepare: (() -> Void)?
+    /// Model-driven mid-speech partial callback (`(turnEpoch, partialTranscript)`), zero regex filtering.
+    var onMidSpeechPartial: ((Int, String) -> Void)?
     var onSpeechPartial: ((Int, String) -> Void)?
     var onEarlyClause: ((Int, String, Timeline.Anchor) -> Void)?
     var onSettled: (() -> Void)?
@@ -121,6 +123,12 @@ enum LiveEarlyClauseGate {
     var onLocalAssistantSurface: ((_ surface: AssistantSurface, _ utterance: String, _ epoch: Int) -> Void)?
     var onCancelResponse: (() -> Void)?
     var onMissingSpeech: ((String) -> Void)?
+    /// When `true` (under `SpeedProfile.current == .ultraFast`), `input_audio_transcription.completed`
+    /// immediately hands off actionable transcripts to Channel 2 without waiting ~900ms for Bailian
+    /// `response.done` / `delegate_task`, and emits `onCancelResponse` so Bailian stops generating unused tool tokens.
+    /// Also activates automatically under `.ultraFast` whenever `onFastDirectTranscript != nil`.
+    var fastDirectOnTranscript: Bool = false
+    var onFastDirectTranscript: ((LiveRequest) -> Void)?
     var onRequest: ((LiveRequest) -> Void)?
     var onRejectedFollowUp: ((LiveRequest) -> Void)?
     var onMetric: ((String, Timeline.Anchor, String) -> Void)?
@@ -181,6 +189,10 @@ enum LiveEarlyClauseGate {
     var isSpeechOpen: Bool { turn != nil && turn?.end == nil && turn?.parent == nil }
     var forgottenEpochFloor: Int { watermark.forgottenEpochFloor }
     var appliedSequence: UInt64 { watermark.appliedSequence }
+
+    init(fastDirectOnTranscript: Bool = false) {
+        self.fastDirectOnTranscript = fastDirectOnTranscript
+    }
 
     func isEpochRetired(_ turnEpoch: Int) -> Bool {
         watermark.isRetired(turnEpoch: turnEpoch)
@@ -392,7 +404,11 @@ enum LiveEarlyClauseGate {
                 case .releaseHandled:
                     break
                 case .none:
-                    if active.end == nil, !active.partial.trimmed.isEmpty {
+                    let cleanPartial = active.partial.trimmed
+                    if active.parent == nil, active.transcript == nil, !cleanPartial.isEmpty {
+                        onMidSpeechPartial?(active.epoch, cleanPartial)
+                    }
+                    if active.end == nil, !cleanPartial.isEmpty {
                         // Keep cross-turn response isolation intact (`active.end != nil` on `response.created`).
                         // Safe non-input app pre-launch AND strictly verified reversible leading clauses may start early.
                         onPrepare?()
@@ -421,8 +437,20 @@ enum LiveEarlyClauseGate {
                 if !hadSpeechStopped {
                     markSpeechEnded(active)
                 }
+                if active.stopSent {
+                    watermark.retireTurnEpoch(active.epoch, delegationID: active.responseID, itemID: active.id)
+                    if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                    retire(active, quarantine: hadSpeechStopped)
+                    onSettled?()
+                    return
+                }
                 let pendingReview = hasPendingReviewCard?() ?? false
                 let hasLocalHooks = onLocalReplyControl != nil || hasVisibleReply != nil || onLocalAssistantSurface != nil
+                let useFastHandoff = SpeedProfile.current == .ultraFast
+                    && (fastDirectOnTranscript || onFastDirectTranscript != nil)
+                    && !active.stopSent
+                    && active.parent == nil
+                    && active.result == nil
                 let eval = LiveLocalPreRouter.evaluateFinal(
                     text: text,
                     releaseSent: active.releaseSent,
@@ -435,8 +463,8 @@ enum LiveEarlyClauseGate {
                     answersDesktopChoice: answersDesktopChoice,
                     onRelease: onRelease,
                     options: LiveLocalPreRouter.FinalOptions(
-                        filterStandaloneFiller: false,
-                        filterNoiseAndMicTest: false,
+                        filterStandaloneFiller: useFastHandoff,
+                        filterNoiseAndMicTest: useFastHandoff,
                         enableBubbleAndSurfaceIntercept: hasLocalHooks,
                         hasExplicitVisibleReplyContext: hasVisibleReply != nil
                     )
@@ -487,8 +515,70 @@ enum LiveEarlyClauseGate {
                     }
                     active.transcript = utterance
 
-                case .ignored(let utterance, _), .passThrough(let utterance):
+                case .ignored(let utterance, let reason):
+                    if useFastHandoff {
+                        let elapsed = active.end ?? active.start
+                        let turnEpoch = active.epoch
+                        let anchor = active.start
+                        let seq = watermark.allocateSequence()
+                        _ = watermark.commitApplied(
+                            sequence: seq,
+                            turnEpoch: turnEpoch,
+                            delegationID: active.responseID,
+                            itemID: active.id
+                        )
+                        if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                        retire(active, quarantine: hadSpeechStopped)
+                        onMetric?("live.fast_ignored", elapsed, reason)
+                        onUnifiedOutcome?(UnifiedLiveTurnOutcome(
+                            epoch: turnEpoch,
+                            sequence: seq,
+                            utterance: utterance,
+                            intent: .ignore,
+                            anchor: anchor,
+                            delegationID: nil,
+                            timedOutFallback: false,
+                            payload: nil,
+                            provenance: .localFirewall,
+                            reason: reason
+                        ))
+                        onSettled?()
+                        return
+                    }
                     active.transcript = utterance
+
+                case .passThrough(let utterance):
+                    active.transcript = utterance
+                }
+
+                if useFastHandoff, !active.stopSent, let utterance = active.transcript, !utterance.isEmpty {
+                    let elapsed = active.end ?? active.start
+                    let fastDecision = LiveDecision(kind: .delegate, text: utterance)
+                    let fastReq = LiveRequest(
+                        epoch: active.epoch,
+                        utterance: utterance,
+                        decision: fastDecision,
+                        callID: nil,
+                        anchor: active.start
+                    )
+                    let seq = watermark.allocateSequence()
+                    _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+                    if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                    retire(active, sent: true, quarantine: hadSpeechStopped)
+                    onMetric?("live.fast_transcript", elapsed, "转写完成直通视觉规划")
+                    onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+                        for: fastReq,
+                        sequence: seq,
+                        provenance: .fastTextGate,
+                        timedOutFallback: false
+                    ))
+                    if let fastHandler = onFastDirectTranscript {
+                        fastHandler(fastReq)
+                    } else {
+                        onRequest?(fastReq)
+                    }
+                    onSettled?()
+                    return
                 }
             }
             if active.end == nil {

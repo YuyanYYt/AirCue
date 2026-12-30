@@ -1929,9 +1929,10 @@ enum LiveWave8SubscriptionAndPrecisionTests {
         let dt = DesktopText()
         let shortSample = "你好👨‍👩‍👧‍👦世界"
         let shortParts = dt.segments(for: shortSample)
-        try check(shortParts.count == 5, "DesktopText.segments(<=160) produces 5 grapheme chunks (got \(shortParts.count))")
-        try check(String(decoding: shortParts.prefix(3).joined(), as: UTF16.self).count == 3,
-                  "DesktopText.segments(<=160) prefix(3) decodes to exactly 3 Unicode Characters")
+        try check(shortParts.count <= 3,
+                  "DesktopText.segments(<=160, ultraFast) batches into <= 3 chunks (got \(shortParts.count))")
+        try check(shortParts.contains(where: { String(decoding: $0, as: UTF16.self).contains("👨‍👩‍👧‍👦") }),
+                  "DesktopText.segments(<=160, ultraFast) keeps ZWJ family emoji cluster intact without mid-grapheme split")
         try check(String(decoding: shortParts.joined(), as: UTF16.self) == shortSample,
                   "DesktopText.segments(<=160) round-trips CJK + ZWJ family emoji losslessly")
 

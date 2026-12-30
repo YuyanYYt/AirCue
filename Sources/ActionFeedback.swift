@@ -178,13 +178,33 @@ struct ActionFeedback: Sendable {
         case target, editor, viewport, content, screen, output
         case loading, background, unchanged
 
-        func canAdvanceImmediately(after kind: Kind) -> Bool {
+        func canAdvanceImmediately(after kind: Kind, samples: Int = 2, change: Double = 0.02) -> Bool {
             switch self {
             case .window, .title: return true
             case .focus, .focusReady, .controls: return kind != .scroll
-            case .editor: return kind == .text
+            case .editor: return kind == .text || kind == .pasteText
             case .viewport: return kind == .scroll
             case .content: return kind == .click || kind == .clickElement
+            case .target:
+                guard SpeedProfile.current == .ultraFast else { return false }
+                switch kind {
+                case .click, .clickElement:
+                    return samples > 1 || change >= 0.018
+                case .scroll, .pasteTable, .pasteText:
+                    return true
+                default:
+                    return false
+                }
+            case .screen:
+                guard SpeedProfile.current == .ultraFast else { return false }
+                switch kind {
+                case .click, .clickElement:
+                    return samples == 1 ? (change >= 0.018) : (change >= 0.012)
+                case .scroll, .pasteTable, .pasteText:
+                    return change >= 0.012
+                default:
+                    return false
+                }
             default: return false
             }
         }
@@ -351,7 +371,7 @@ struct ActionFeedback: Sendable {
             if [.wait, .move, .inspect].contains(kind) {
                 return (.dispatchedOnly, false)
             }
-            if [.stroke, .drag, .text].contains(kind) {
+            if [.stroke, .drag, .text, .pasteText, .pasteTable].contains(kind) {
                 return (.substantive, false)
             }
             if kind == .key {
@@ -362,7 +382,7 @@ struct ActionFeedback: Sendable {
             }
             return (.substantive, false)
         case .target:
-            if [.stroke, .drag, .text].contains(kind) {
+            if [.stroke, .drag, .text, .pasteText, .pasteTable].contains(kind) {
                 return (.substantive, false)
             }
             guard kind == .click || kind == .clickElement else {
@@ -370,7 +390,7 @@ struct ActionFeedback: Sendable {
             }
             return classifyClickVisualChange()
         case .content:
-            if [.stroke, .drag, .text].contains(kind) {
+            if [.stroke, .drag, .text, .pasteText, .pasteTable].contains(kind) {
                 return (.substantive, false)
             }
             guard kind == .click || kind == .clickElement else {
@@ -469,17 +489,34 @@ struct ActionFeedback: Sendable {
         observe: () async throws -> Observation
     ) async throws -> Self {
         let start = nowMS()
+        let ultraFast = SpeedProfile.current == .ultraFast
         let nominal = min(1200, max(100, settleMS))
         let single = practice || !action.effect || action.kind == .mouseDown || action.kind == .mouseUp
         let canNavigate = [.activate, .click, .clickElement].contains(action.kind) ||
             action.keys?.contains("RETURN") == true
+        let isWebOrNav = canNavigate && (
+            before.ax.focusedRole == "AXWebArea" ||
+            before.ax.items.contains(where: { $0.role == "AXWebArea" || $0.role == "AXLink" }) ||
+            action.keys?.contains("RETURN") == true
+        )
         let first: Int
-        switch action.kind {
-        case .activate, .close: first = 0
-        case .key, .text: first = 25
-        case .scroll: first = 65
-        case .click, .clickElement: first = 165
-        default: first = 50
+        if ultraFast {
+            switch action.kind {
+            case .activate, .close, .readPage: first = 0
+            case .key, .text: first = 12
+            case .scroll: first = 20
+            case .click, .clickElement: first = 35
+            case .pasteTable, .pasteText: first = 65
+            default: first = 35
+            }
+        } else {
+            switch action.kind {
+            case .activate, .close: first = 0
+            case .key, .text: first = 25
+            case .scroll: first = 65
+            case .click, .clickElement: first = 165
+            default: first = 50
+            }
         }
         // Count the physical post-release dwell toward the first probe only.
         // A slow navigation still gets the full original observation window.
@@ -490,6 +527,7 @@ struct ActionFeedback: Sendable {
         let navOnlyKey = isNavigationOnlyKey(action)
         var prior: Self?
         var samples = 0
+        var lumaGridCache = LumaGridCache()
         while true {
             try Task.checkCancellation()
             let remaining = due - (nowMS() - start)
@@ -518,11 +556,12 @@ struct ActionFeedback: Sendable {
                action.kind == .click || action.kind == .clickElement,
                stableOutput(before: before, prior: prior.frame, after: frame,
                             at: clickTiming?.resolvedClickPoint ?? rawPoint,
-                            hit: clickTiming?.resolvedClickHit ?? hit) {
+                            hit: clickTiming?.resolvedClickHit ?? hit,
+                            lumaCache: &lumaGridCache) {
                 return Self(frame: frame, evidence: .output, samples: samples, change: result.change,
                             progressTier: .substantive, wasCompactPopoverToggle: false, kind: action.kind, editingKey: editingKey)
             }
-            if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind) {
+            if single || samples == 3 || result.evidence.canAdvanceImmediately(after: action.kind, samples: samples, change: result.change) {
                 return result
             }
 
@@ -543,16 +582,35 @@ struct ActionFeedback: Sendable {
             }
 
             let elapsed = nowMS() - start
-            let late = canNavigate || result.evidence == .loading
-            let limit = nominal + (late ? min(260, nominal) : 0)
-            if elapsed >= limit { return result }
-            if result.changed {
-                // Weak pixel evidence needs a stable sample at or beyond
-                // the previous first-probe time, even after a long dwell.
-                due = min(limit, max(first, elapsed + 45))
+            if ultraFast {
+                let isBgOrUnchanged = (result.evidence == .background || result.evidence == .unchanged)
+                let limit: Int
+                if isBgOrUnchanged {
+                    limit = isWebOrNav ? 260 : 240
+                } else if result.evidence == .loading {
+                    limit = max(260, min(600, nominal + 260))
+                } else {
+                    limit = max(220, isWebOrNav ? 260 : 240)
+                }
+                if elapsed >= limit { return result }
+                if result.changed {
+                    due = min(limit, max(first, elapsed + 45))
+                } else {
+                    let retry = min(limit, max(first + 75, elapsed + 90))
+                    due = elapsed < retry ? retry : limit
+                }
             } else {
-                let retry = max(first, nominal)
-                due = elapsed < retry ? retry : limit
+                let late = canNavigate || result.evidence == .loading
+                let limit = nominal + (late ? min(260, nominal) : 0)
+                if elapsed >= limit { return result }
+                if result.changed {
+                    // Weak pixel evidence needs a stable sample at or beyond
+                    // the previous first-probe time, even after a long dwell.
+                    due = min(limit, max(first, elapsed + 45))
+                } else {
+                    let retry = max(first, nominal)
+                    due = elapsed < retry ? retry : limit
+                }
             }
             prior = result
         }
@@ -663,6 +721,9 @@ struct ActionFeedback: Sendable {
         if (kind == .drag || kind == .stroke), total > 0.0012 {
             return result(.screen)
         }
+        if (kind == .pasteTable || kind == .pasteText), total >= 0.012 {
+            return result(.screen)
+        }
         if !practice, editor {
             return result(.focusReady)
         }
@@ -673,8 +734,27 @@ struct ActionFeedback: Sendable {
     /// non-timer AX readout / distant control label digests, anchored `AXStaticText` region stability,
     /// and a 160x120 tiled window visual fallback for zero-AX custom-rendered windows.
     /// Always classifies as `.output` so downstream batch, single-click, routing, and completion gates stay closed.
+    private struct LumaGridCache {
+        private var storage: [UInt64: [UInt8]] = [:]
+
+        mutating func grid(for frame: Observation, scope: CGRect, width: Int = 160, height: Int = 120) -> [UInt8]? {
+            let key = frame.capturedTicks
+            if let hit = storage[key] {
+                return hit
+            }
+            guard let computed = ActionFeedback.windowLumaGrid(frame, scope: scope, width: width, height: height) else {
+                return nil
+            }
+            if storage.count >= 6 {
+                storage.removeAll(keepingCapacity: true)
+            }
+            storage[key] = computed
+            return computed
+        }
+    }
+
     private static func stableOutput(before: Observation, prior: Observation, after: Observation,
-                                     at point: CGPoint, hit: AXItem?) -> Bool {
+                                     at point: CGPoint, hit: AXItem?, lumaCache: inout LumaGridCache) -> Bool {
         let window = before.effectiveWindowBounds.intersection(before.bounds)
         guard !window.isEmpty, window.contains(point), !before.ax.secure else { return false }
         for frame in [before, prior, after] {
@@ -822,9 +902,9 @@ struct ActionFeedback: Sendable {
             // 320x200 full-display sample grid, re-evaluate strictly inside those candidate rects via
             // the 160x120 window-cropped grid.
             if smallRegionFallbackNeeded, window.width >= 60, window.height >= 60,
-               let g0 = windowLumaGrid(before, scope: window),
-               let g1 = windowLumaGrid(prior, scope: window),
-               let g2 = windowLumaGrid(after, scope: window) {
+               let g0 = lumaCache.grid(for: before, scope: window),
+               let g1 = lumaCache.grid(for: prior, scope: window),
+               let g2 = lumaCache.grid(for: after, scope: window) {
                 let gw = 160, gh = 120
                 let gsx = CGFloat(gw) / window.width, gsy = CGFloat(gh) / window.height
                 for rect in after.ax.textRegions {
@@ -859,7 +939,7 @@ struct ActionFeedback: Sendable {
 
         // Visual-only fallback for apps that expose zero AXStaticText textRegions (e.g., Canvas/Electron/custom views).
         guard window.width >= 60, window.height >= 60 else { return false }
-        return settledWindowChange(before: before, mid: prior, after: after, scope: window, clickPoint: point, timerRects: timerRects)
+        return settledWindowChange(before: before, mid: prior, after: after, scope: window, clickPoint: point, timerRects: timerRects, lumaCache: &lumaCache)
     }
 
     private static func windowLumaGrid(_ frame: Observation, scope: CGRect, width: Int = 160, height: Int = 120) -> [UInt8]? {
@@ -898,15 +978,28 @@ struct ActionFeedback: Sendable {
     }
 
     private static func settledWindowChange(before: Observation, mid: Observation, after: Observation,
-                                            scope: CGRect, clickPoint: CGPoint, timerRects: [CGRect]) -> Bool {
+                                            scope: CGRect, clickPoint: CGPoint, timerRects: [CGRect],
+                                            lumaCache: inout LumaGridCache) -> Bool {
+        if scope.close(to: before.bounds, tolerance: 4),
+           !before.picture.sample.isEmpty,
+           before.picture.sample.count == after.picture.sample.count {
+            let fullDelta = Core.change(before.picture.sample, after.picture.sample)
+            if fullDelta < 0.0002 {
+                return false
+            }
+            if mid.picture.sample.count == after.picture.sample.count,
+               Core.change(mid.picture.sample, after.picture.sample) > 0.35 {
+                return false
+            }
+        }
         let gridW = 160, gridH = 120, tileSize = 8
         let cols = gridW / tileSize // 20
         let rows = gridH / tileSize // 15
         let tileCount = cols * rows // 300
 
-        guard let g0 = windowLumaGrid(before, scope: scope, width: gridW, height: gridH),
-              let g1 = windowLumaGrid(mid, scope: scope, width: gridW, height: gridH),
-              let g2 = windowLumaGrid(after, scope: scope, width: gridW, height: gridH) else { return false }
+        guard let g0 = lumaCache.grid(for: before, scope: scope, width: gridW, height: gridH),
+              let g1 = lumaCache.grid(for: mid, scope: scope, width: gridW, height: gridH),
+              let g2 = lumaCache.grid(for: after, scope: scope, width: gridW, height: gridH) else { return false }
 
         let inputRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
         let unrelatedFocusedEditor: CGRect? = {
@@ -1065,7 +1158,7 @@ struct ActionFeedback: Sendable {
                 self = .screen
                 return
             }
-            if action.kind == .text,
+            if (action.kind == .text || action.kind == .pasteText),
                let band = editorBand {
                 let clipped = band.intersection(frame.bounds)
                 if !clipped.isNull && clipped.width >= 8 && clipped.height >= 8 {
@@ -1073,11 +1166,15 @@ struct ActionFeedback: Sendable {
                     return
                 }
             }
-            if (action.kind == .text || ActionFeedback.isEditorEditingKey(action, in: frame)),
+            if (action.kind == .text || action.kind == .pasteText || ActionFeedback.isEditorEditingKey(action, in: frame)),
                !ActionFeedback.nonFieldContainerRoles.contains(frame.ax.focusedRole),
                TextInputGate.isEditableFocus(in: frame, secureEventInput: false),
                let field = frame.ax.focusedFrame, field.intersects(frame.bounds) {
                 self = .area(field, .editor)
+            } else if action.kind == .pasteTable, (try? action.target(in: frame)) == nil {
+                let win = frame.effectiveWindowBounds.intersection(frame.bounds)
+                let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
+                self = .workspace(scope)
             } else if action.kind == .key && !ActionFeedback.editableRoles.contains(frame.ax.focusedRole) {
                 let win = frame.effectiveWindowBounds.intersection(frame.bounds)
                 let scope = (win.isNull || win.isEmpty) ? frame.bounds : win

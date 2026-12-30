@@ -317,14 +317,300 @@ final class KeyFramePolicyEncoderFactory: NSObject, LKRTCVideoEncoderFactory, @u
     }
 }
 
+@_silgen_name("OSAtomicAdd64Barrier")
+private func webrtcAtomicAdd64Barrier(_ amount: Int64, _ value: UnsafeMutablePointer<Int64>) -> Int64
+
+@_silgen_name("OSAtomicCompareAndSwap64Barrier")
+private func webrtcAtomicCAS64Barrier(
+    _ oldValue: Int64,
+    _ newValue: Int64,
+    _ theValue: UnsafeMutablePointer<Int64>
+) -> Bool
+
+/// Zero-conflict post-AEC real-time audio capture tap backed by a lock-free cache-line-padded SPSC
+/// float ring buffer (`480`-sample chunks).
+///
+/// Real-time audio callback thread invariants (`audioProcessingProcess`):
+/// - ZERO second `AVAudioEngine` (attaches to WebRTC's shared `LKRTCDefaultAudioProcessingModule`).
+/// - ZERO heap allocations.
+/// - ZERO locks (`NSLock` / `os_unfair_lock`).
+/// - ZERO Swift concurrency calls (`Task`, `actor`, `AsyncStream`, `@MainActor`).
+/// - Copies `480`-sample chunks into pre-allocated memory and wakes a `.userInteractive` drain queue
+///   via wait-free `DispatchSourceUserDataAdd` (`dispatch_source_merge_data`).
+final class PostAECAudioTap: NSObject, LKRTCAudioCustomProcessingDelegate, @unchecked Sendable {
+    static let chunkFrames = 480
+    static let slotCount = 128 // Power of two (128 * 480 = 61,440 samples = 1.28s @ 48 kHz)
+    private static let slotMask = Int64(slotCount - 1)
+    private static let chunkByteCount = chunkFrames * MemoryLayout<Float>.stride
+    private static let defaultSampleRate: Double = 48_000.0
+
+    // Pre-allocated contiguous float storage (never resized after init).
+    private let ringStorage: UnsafeMutablePointer<Float>
+    private let producerAccumBuffer: UnsafeMutablePointer<Float>
+    private let consumerDrainBuffer: UnsafeMutablePointer<Float>
+
+    // Cache-line-isolated (64-byte stride) wait-free 64-bit atomic slots:
+    // slot 0 (offset 0):   writeSeq (RT producer increments, drain consumer loads)
+    // slot 8 (offset 64):  readSeq  (drain consumer increments, RT producer loads)
+    // slot 16 (offset 128): sampleRateBits (IEEE-754 Double bitPattern)
+    // slot 24 (offset 192): tapActiveFlag (1 when callback != nil, 0 otherwise)
+    // slot 32 (offset 256): droppedChunksCounter
+    private let atomicArena: UnsafeMutableRawPointer
+    private let writeSeqPtr: UnsafeMutablePointer<Int64>
+    private let readSeqPtr: UnsafeMutablePointer<Int64>
+    private let sampleRateBitsPtr: UnsafeMutablePointer<Int64>
+    private let tapActivePtr: UnsafeMutablePointer<Int64>
+    private let droppedChunksPtr: UnsafeMutablePointer<Int64>
+
+    // Producer-thread-only accumulator count for sub-480 sample frames (never touched off RT thread).
+    private var producerAccumCount: Int = 0
+
+    // Control / consumer-side callback state (NEVER acquired on the RT audio callback thread).
+    private let callbackLock = NSLock()
+    private var _callback: ((UnsafeBufferPointer<Float>, Double) -> Void)?
+    private var _callbackOwnerID: UUID?
+
+    private let drainQueue = DispatchQueue(label: "com.aircue.webrtc.post-aec-drain", qos: .userInteractive)
+    private let wakeSource: DispatchSourceUserDataAdd
+
+    override init() {
+        let totalRingFloats = Self.slotCount * Self.chunkFrames
+        self.ringStorage = UnsafeMutablePointer<Float>.allocate(capacity: totalRingFloats)
+        self.ringStorage.initialize(repeating: 0, count: totalRingFloats)
+
+        self.producerAccumBuffer = UnsafeMutablePointer<Float>.allocate(capacity: Self.chunkFrames)
+        self.producerAccumBuffer.initialize(repeating: 0, count: Self.chunkFrames)
+
+        self.consumerDrainBuffer = UnsafeMutablePointer<Float>.allocate(capacity: Self.chunkFrames)
+        self.consumerDrainBuffer.initialize(repeating: 0, count: Self.chunkFrames)
+
+        let arenaBytes = 64 * 6
+        self.atomicArena = UnsafeMutableRawPointer.allocate(byteCount: arenaBytes, alignment: 64)
+        memset(self.atomicArena, 0, arenaBytes)
+        self.writeSeqPtr = self.atomicArena.advanced(by: 0).assumingMemoryBound(to: Int64.self)
+        self.readSeqPtr = self.atomicArena.advanced(by: 64).assumingMemoryBound(to: Int64.self)
+        self.sampleRateBitsPtr = self.atomicArena.advanced(by: 128).assumingMemoryBound(to: Int64.self)
+        self.tapActivePtr = self.atomicArena.advanced(by: 192).assumingMemoryBound(to: Int64.self)
+        self.droppedChunksPtr = self.atomicArena.advanced(by: 256).assumingMemoryBound(to: Int64.self)
+        self.sampleRateBitsPtr.pointee = Int64(bitPattern: Self.defaultSampleRate.bitPattern)
+
+        let source = DispatchSource.makeUserDataAddSource(queue: self.drainQueue)
+        self.wakeSource = source
+        super.init()
+
+        source.setEventHandler { [weak self] in
+            self?.drainRingOnConsumerQueue()
+        }
+        source.resume()
+    }
+
+    deinit {
+        wakeSource.cancel()
+        let totalRingFloats = Self.slotCount * Self.chunkFrames
+        ringStorage.deinitialize(count: totalRingFloats)
+        ringStorage.deallocate()
+        producerAccumBuffer.deinitialize(count: Self.chunkFrames)
+        producerAccumBuffer.deallocate()
+        consumerDrainBuffer.deinitialize(count: Self.chunkFrames)
+        consumerDrainBuffer.deallocate()
+        atomicArena.deallocate()
+    }
+
+    var onPostAECMicPCM: ((UnsafeBufferPointer<Float>, Double) -> Void)? {
+        get { callbackLock.withLock { _callback } }
+        set { setCallback(newValue, ownerID: nil) }
+    }
+
+    var droppedChunkCount: Int64 {
+        webrtcAtomicAdd64Barrier(0, droppedChunksPtr)
+    }
+
+    var currentSampleRate: Double {
+        loadSampleRateAtomically()
+    }
+
+    func setCallback(
+        _ callback: ((UnsafeBufferPointer<Float>, Double) -> Void)?,
+        ownerID: UUID?
+    ) {
+        let isActive: Int64 = (callback != nil) ? 1 : 0
+        callbackLock.withLock {
+            _callback = callback
+            _callbackOwnerID = (callback != nil) ? ownerID : nil
+        }
+        atomicStore64(isActive, into: tapActivePtr)
+        if isActive != 0 {
+            wakeSource.add(data: 1)
+        }
+    }
+
+    func clearCallback(ifOwner ownerID: UUID) {
+        let cleared: Bool = callbackLock.withLock {
+            guard _callbackOwnerID == ownerID else { return false }
+            _callback = nil
+            _callbackOwnerID = nil
+            return true
+        }
+        if cleared {
+            atomicStore64(0, into: tapActivePtr)
+        }
+    }
+
+    // MARK: - LKRTCAudioCustomProcessingDelegate (Hard Real-Time Thread)
+
+    func audioProcessingInitialize(sampleRate sampleRateHz: Int, channels: Int) {
+        _ = channels
+        let validRate = sampleRateHz > 0 ? Double(sampleRateHz) : Self.defaultSampleRate
+        atomicStore64(Int64(bitPattern: validRate.bitPattern), into: sampleRateBitsPtr)
+        producerAccumCount = 0
+    }
+
+    func audioProcessingProcess(audioBuffer: LKRTCAudioBuffer) {
+        guard webrtcAtomicAdd64Barrier(0, tapActivePtr) != 0 else {
+            producerAccumCount = 0
+            return
+        }
+        let channels = audioBuffer.channels
+        let frames = audioBuffer.frames
+        guard channels > 0, frames > 0 else { return }
+        let ch0 = audioBuffer.rawBuffer(forChannel: 0)
+        ingestRealtimeMonoSamples(ch0, frameCount: frames)
+    }
+
+    func audioProcessingRelease() {
+        producerAccumCount = 0
+    }
+
+    /// Deterministic test hook exercising the exact real-time SPSC ring producer path.
+    func pushSamplesForTesting(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double = 48_000.0) {
+        guard let base = samples.baseAddress, samples.count > 0 else { return }
+        if sampleRate > 0 {
+            atomicStore64(Int64(bitPattern: sampleRate.bitPattern), into: sampleRateBitsPtr)
+        }
+        ingestRealtimeMonoSamples(base, frameCount: samples.count)
+    }
+
+    @inline(__always)
+    private func ingestRealtimeMonoSamples(_ src: UnsafePointer<Float>, frameCount: Int) {
+        var enqueuedChunks: UInt = 0
+
+        // Fast path: aligned 480-sample WebRTC 10ms @ 48kHz frame with empty accumulator.
+        if frameCount == Self.chunkFrames && producerAccumCount == 0 {
+            if writeSingle480ChunkRealtime(from: src) {
+                enqueuedChunks = 1
+            }
+        } else {
+            var offset = 0
+            while offset < frameCount {
+                let remaining = frameCount - offset
+                if producerAccumCount == 0 && remaining >= Self.chunkFrames {
+                    if writeSingle480ChunkRealtime(from: src.advanced(by: offset)) {
+                        enqueuedChunks &+= 1
+                    }
+                    offset += Self.chunkFrames
+                } else {
+                    let needed = Self.chunkFrames - producerAccumCount
+                    let toCopy = remaining < needed ? remaining : needed
+                    memcpy(
+                        producerAccumBuffer.advanced(by: producerAccumCount),
+                        src.advanced(by: offset),
+                        toCopy * MemoryLayout<Float>.stride
+                    )
+                    producerAccumCount += toCopy
+                    offset += toCopy
+                    if producerAccumCount == Self.chunkFrames {
+                        if writeSingle480ChunkRealtime(from: producerAccumBuffer) {
+                            enqueuedChunks &+= 1
+                        }
+                        producerAccumCount = 0
+                    }
+                }
+            }
+        }
+
+        if enqueuedChunks > 0 {
+            wakeSource.add(data: enqueuedChunks)
+        }
+    }
+
+    @inline(__always)
+    private func writeSingle480ChunkRealtime(from chunkPtr: UnsafePointer<Float>) -> Bool {
+        let w = webrtcAtomicAdd64Barrier(0, writeSeqPtr)
+        let r = webrtcAtomicAdd64Barrier(0, readSeqPtr)
+        guard (w - r) < Int64(Self.slotCount) else {
+            _ = webrtcAtomicAdd64Barrier(1, droppedChunksPtr)
+            return false
+        }
+        let slotOffset = Int(w & Self.slotMask) * Self.chunkFrames
+        memcpy(ringStorage.advanced(by: slotOffset), chunkPtr, Self.chunkByteCount)
+        _ = webrtcAtomicAdd64Barrier(1, writeSeqPtr)
+        return true
+    }
+
+    private func drainRingOnConsumerQueue() {
+        let sampleRate = loadSampleRateAtomically()
+        while true {
+            let r = webrtcAtomicAdd64Barrier(0, readSeqPtr)
+            let w = webrtcAtomicAdd64Barrier(0, writeSeqPtr)
+            guard r < w else { break }
+
+            let slotOffset = Int(r & Self.slotMask) * Self.chunkFrames
+            memcpy(consumerDrainBuffer, ringStorage.advanced(by: slotOffset), Self.chunkByteCount)
+            _ = webrtcAtomicAdd64Barrier(1, readSeqPtr)
+
+            let cb = callbackLock.withLock { _callback }
+            if let cb {
+                let bufPtr = UnsafeBufferPointer(start: consumerDrainBuffer, count: Self.chunkFrames)
+                cb(bufPtr, sampleRate)
+            }
+        }
+    }
+
+    @inline(__always)
+    private func atomicStore64(_ newValue: Int64, into ptr: UnsafeMutablePointer<Int64>) {
+        while true {
+            let current = webrtcAtomicAdd64Barrier(0, ptr)
+            if current == newValue || webrtcAtomicCAS64Barrier(current, newValue, ptr) {
+                return
+            }
+        }
+    }
+
+    @inline(__always)
+    private func loadSampleRateAtomically() -> Double {
+        let bits = UInt64(bitPattern: webrtcAtomicAdd64Barrier(0, sampleRateBitsPtr))
+        let decoded = Double(bitPattern: bits)
+        return (decoded.isFinite && decoded > 0) ? decoded : Self.defaultSampleRate
+    }
+}
+
 /// Shared LiveKitWebRTC PeerConnectionFactory singleton with hardware VideoToolbox H.264 encoder/decoder
-/// wrapped by `KeyFramePolicyEncoderFactory` (~3s IDR + on-demand IDR injection).
+/// wrapped by `KeyFramePolicyEncoderFactory` (~3s IDR + on-demand IDR injection) and a shared
+/// `LKRTCDefaultAudioProcessingModule` delivering lock-free post-AEC mic float PCM.
 enum WebRTCFactory {
     static let encoderPolicy = KeyFramePolicyEncoderFactory()
+    static let postAECAudioTap = PostAECAudioTap()
+    static let audioProcessingModule: LKRTCDefaultAudioProcessingModule = {
+        LKRTCDefaultAudioProcessingModule(
+            config: nil,
+            capturePostProcessingDelegate: postAECAudioTap,
+            renderPreProcessingDelegate: nil
+        )
+    }()
+    static var onPostAECMicPCM: ((UnsafeBufferPointer<Float>, Double) -> Void)? {
+        get { postAECAudioTap.onPostAECMicPCM }
+        set { postAECAudioTap.onPostAECMicPCM = newValue }
+    }
     static let shared: LKRTCPeerConnectionFactory = {
         LKRTCInitializeSSL()
         let decoderFactory = LKRTCDefaultVideoDecoderFactory()
-        return LKRTCPeerConnectionFactory(encoderFactory: encoderPolicy, decoderFactory: decoderFactory)
+        return LKRTCPeerConnectionFactory(
+            audioDeviceModuleType: .platformDefault,
+            bypassVoiceProcessing: false,
+            encoderFactory: encoderPolicy,
+            decoderFactory: decoderFactory,
+            audioProcessingModule: audioProcessingModule
+        )
     }()
 }
 
@@ -1740,6 +2026,32 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
 
     let events: AsyncStream<[String: Any]>
     private let eventsCont: AsyncStream<[String: Any]>.Continuation
+    private let postAECTapOwnerID = UUID()
+    private var _onPostAECMicPCM: ((UnsafeBufferPointer<Float>, Double) -> Void)?
+    /// Optional post-AEC mono float PCM callback (`480`-sample chunks drained on a `.userInteractive` queue).
+    var onPostAECMicPCM: ((UnsafeBufferPointer<Float>, Double) -> Void)? {
+        get { lock.withLock { _onPostAECMicPCM } }
+        set {
+            let isClosed = lock.withLock { () -> Bool in
+                guard !closed else {
+                    _onPostAECMicPCM = nil
+                    return true
+                }
+                _onPostAECMicPCM = newValue
+                return false
+            }
+            if !isClosed {
+                if let newValue {
+                    WebRTCFactory.postAECAudioTap.setCallback(newValue, ownerID: postAECTapOwnerID)
+                    if lock.withLock({ closed }) {
+                        WebRTCFactory.postAECAudioTap.clearCallback(ifOwner: postAECTapOwnerID)
+                    }
+                } else {
+                    WebRTCFactory.postAECAudioTap.clearCallback(ifOwner: postAECTapOwnerID)
+                }
+            }
+        }
+    }
     private var _onConnectionState: ((LKRTCPeerConnectionState) -> Void)?
     var onConnectionState: ((LKRTCPeerConnectionState) -> Void)? {
         get { lock.withLock { _onConnectionState } }
@@ -2223,6 +2535,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
             ) in
             guard !closed else { return ([], [], [], [], nil, nil) }
             closed = true
+            _onPostAECMicPCM = nil
             let iw = iceGatheringWaiters; iceGatheringWaiters.removeAll()
             let dw = dcOpenWaiters; dcOpenWaiters.removeAll()
             let cw = sessionCreatedWaiters; sessionCreatedWaiters.removeAll()
@@ -2232,6 +2545,7 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
             return (iw, dw, cw, sw, uw, sdc)
         }
         capturer.notifyStopped()
+        WebRTCFactory.postAECAudioTap.clearCallback(ifOwner: postAECTapOwnerID)
         for w in iceW { w.resume() }
         for w in dcW { w.resume(returning: false) }
         for w in createdW { w.resume(returning: false) }

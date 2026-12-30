@@ -5,6 +5,8 @@ import Carbon
 /// Only the executor can consume the original, once, while the same window is active.
 @MainActor final class LiveSceneSampler {
     enum Reason: String { case speech, speechEnd, window, result }
+    nonisolated static let hotPrefetchTTLMs = 2_000
+    nonisolated static let hotPrefetchTTL: TimeInterval = 2.0
     /// True only if the active WebRTC peer accepted this frame for transmission.
     var onFrame: ((CGImage) -> Bool)?
     var onMetric: ((String, Timeline.Anchor, String) -> Void)?
@@ -375,21 +377,25 @@ import Carbon
                 continue
             }
             if event.reason != .result {
-                let cacheMs = isPrefetchOnly ? 650 : 300
+                let cacheMs = Self.hotPrefetchTTLMs
                 let until = start + .milliseconds(cacheMs)
                 if until > .now {
+                    expiry?.cancel()
                     cached = (event.surface, frame, until)
                     expiry = Task { [weak self] in
                         try? await Task.sleep(until: until, clock: .continuous)
                         if !Task.isCancelled { self?.cached = nil }
                     }
                 }
+                // Warm lazy JPEG encoding off-MainActor immediately on capture so Step 0 JPEG encode is 0ms.
+                Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
             }
             if isPrefetchOnly {
                 openingSurface = nil
                 previous = (event.surface, frame.picture.sample)
-                // Warm lazy JPEG encoding off the MainActor so the model request pays 0ms JPEG cost.
-                Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                if event.reason == .result {
+                    Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                }
                 if event.includesSpeechStart {
                     keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
                                   supplement: nil, scan: makeAlignment(for: frame), expires: start + .seconds(5)))
@@ -504,12 +510,17 @@ import Carbon
     }
 
     /// Non-consuming peek for reading dynamic AX hotwords without discarding the prefetched frame.
-    func peekFreshFrame(for pid: pid_t, maxAge: TimeInterval = 0.65) -> Observation? {
+    func peekFreshFrame(for pid: pid_t, maxAge: TimeInterval = LiveSceneSampler.hotPrefetchTTL) -> Observation? {
         guard let cached else { return nil }
         guard (pid == 0 || pid == cached.surface.pid), currentSurface() == cached.surface, .now < cached.until,
               !cached.frame.ax.secure, !IsSecureEventInputEnabled(),
               (0...maxAge).contains(-cached.frame.captured.timeIntervalSinceNow) else { return nil }
         return cached.frame
+    }
+
+    /// Consumes the hot prefetched frame up to the full `2,000ms` TTL after `<0.5ms` `windowID`/`bounds` verification.
+    func takeHotPrefetchFrame(for pid: pid_t, maxAge: TimeInterval = LiveSceneSampler.hotPrefetchTTL) -> Observation? {
+        takeFreshFrame(for: pid, maxAge: maxAge)
     }
 
     func takeFreshFrame(for pid: pid_t, maxAge: TimeInterval = 0.3) -> Observation? {

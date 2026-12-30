@@ -386,18 +386,19 @@ enum LiveWave1Tests {
         try check(calcDetector.record(digitClick, progressed: true, windowKey: FastBurstCycleDetector.windowKey(of: f12), axDigest: FastBurstCycleDetector.axDigest(of: f12.ax), isHighRisk: false) == 1,
                   "12th non-high-risk productive repeat hits productiveNonHighRiskCeiling despite maxHistory=8")
 
-        // Static-AX visual progress (`isHighRisk: false`): 11 consecutive scrolls -> 0; 12th -> 1
+        // Static-AX visual progress (`isHighRisk: false`): allows up to productiveScrollCeiling - 1 scrolls (47 under .ultraFast); next hits 1
         var scrollDetector = FastBurstCycleDetector()
         let scrollAct = Action(kind: .scroll, x: 500, y: 400, dx: 0, dy: -320)
         let staticFrame = frame(title: "Canvas", items: [AXItem(id: 1, role: "AXGroup", label: "Viewport", frame: CGRect(x: 0, y: 0, width: 800, height: 600), canPress: false)])
         let staticKey = FastBurstCycleDetector.windowKey(of: staticFrame)
         let staticDigest = FastBurstCycleDetector.axDigest(of: staticFrame.ax)
-        for step in 1...11 {
+        let scrollCeiling = FastBurstCycleDetector.productiveScrollCeiling
+        for step in 1..<scrollCeiling {
             let res = scrollDetector.record(scrollAct, progressed: true, windowKey: staticKey, axDigest: staticDigest, isHighRisk: false)
             try check(res == 0, "static-AX visual scroll #\(step) must not trigger cycle detection (got \(res))")
         }
         try check(scrollDetector.record(scrollAct, progressed: true, windowKey: staticKey, axDigest: staticDigest, isHighRisk: false) == 1,
-                  "12th static-AX visual scroll hits productiveNonHighRiskCeiling")
+                  "\(scrollCeiling)th static-AX visual scroll hits productiveScrollCeiling")
         try check(scrollDetector.record(Action(kind: .wait, ms: 200), progressed: false, windowKey: staticKey, axDigest: staticDigest) == 0,
                   "effect == false actions always return 0")
 
@@ -631,10 +632,13 @@ enum LiveWave1Tests {
                   "shouldReflectMidTask triggers on cycleLength>0 or ineffective>=2")
         try check(PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 0, cycleLength: 0, driftNeedsRefocus: false, hasUnresolvedChecklist: false),
                   "shouldExpandBudgetLocally true when healthy")
-        try check(!PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 0, cycleLength: 0, driftNeedsRefocus: true, hasUnresolvedChecklist: false) &&
-                  !PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 0, cycleLength: 0, driftNeedsRefocus: false, hasUnresolvedChecklist: true) &&
+        try check(PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 0, cycleLength: 0, driftNeedsRefocus: true, hasUnresolvedChecklist: false) &&
+                  PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 0, cycleLength: 0, driftNeedsRefocus: false, hasUnresolvedChecklist: true),
+                  "shouldExpandBudgetLocally allows healthy progress even with drift or unresolved checklist")
+        try check(!PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: false, ineffective: 0, cycleLength: 0, driftNeedsRefocus: false, hasUnresolvedChecklist: false) &&
+                  !PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 0, cycleLength: 1, driftNeedsRefocus: false, hasUnresolvedChecklist: false) &&
                   !PostBurstPolicy.shouldExpandBudgetLocally(verifiedProgressInBurst: true, ineffective: 1, cycleLength: 0, driftNeedsRefocus: false, hasUnresolvedChecklist: false),
-                  "shouldExpandBudgetLocally false on drift/unresolved/ineffective")
+                  "shouldExpandBudgetLocally false on no-progress/cycle/ineffective")
 
         let builtPromptDone = PostBurstReflection.buildPrompt(
             goal: "导出视频", step: 5, stepBudget: 20, inAppEffects: 3, appName: "Editor", windowTitle: "Timeline",

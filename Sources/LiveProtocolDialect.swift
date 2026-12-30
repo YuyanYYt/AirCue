@@ -222,11 +222,21 @@ enum LiveWireDialect: String, Codable, Sendable {
         }
     }
 
-    /// OpenAI Live v1 disables background warm reservations to avoid silent standby billing.
+    /// OpenAI Live v1 permits background warm reservations under `.ultraFast` when bounded
+    /// by the 120s idle billing circuit breaker (`SkydiveRealtimeCoordinator.openAIIdleDisconnectSeconds`).
     var allowsWarmReservation: Bool {
+        allowsWarmReservation(idleDisconnectSeconds: 120, speedProfile: SpeedProfile.current)
+    }
+
+    func allowsWarmReservation(
+        idleDisconnectSeconds: TimeInterval,
+        speedProfile: SpeedProfile = SpeedProfile.current
+    ) -> Bool {
         switch self {
-        case .legacyRealtime: return true
-        case .openaiLiveV1: return false
+        case .legacyRealtime:
+            return true
+        case .openaiLiveV1:
+            return speedProfile == .ultraFast && idleDisconnectSeconds > 0 && idleDisconnectSeconds <= 120
         }
     }
 
@@ -258,20 +268,27 @@ enum LiveWireDialect: String, Codable, Sendable {
         }
     }
 
+    static func defaultSpeechEagerness(for speedProfile: SpeedProfile = SpeedProfile.current) -> String {
+        speedProfile == .ultraFast ? "high" : "low"
+    }
+
     /// Builds the OpenAI Live v1 session configuration dictionary shared by WebRTC POST `/v1/live/sessions`
     /// and WebSocket `session.start`.
     /// - Parameter includeAudioFormat: Must be `false` for WebRTC (SDP negotiates Opus) and `true` for WS (`audio/pcm` 24 kHz).
     static func buildOpenAILiveSessionPayload(
         model: String,
         instructions: String = "",
-        speechEagerness: String = "low",
+        speechEagerness: String? = nil,
         includeAudioFormat: Bool = false,
         includeWakePolicy: Bool = true,
         idleTimeoutS: Int = 20,
-        includeTriggers: Bool = true
+        includeTriggers: Bool = true,
+        speedProfile: SpeedProfile = SpeedProfile.current
     ) -> [String: Any] {
         let cleanModel = model.trimmed
-        let cleanEagerness = speechEagerness.trimmed.isEmpty ? "low" : speechEagerness.trimmed
+        let fallbackEagerness = defaultSpeechEagerness(for: speedProfile)
+        let explicitEagerness = speechEagerness?.trimmed ?? ""
+        let cleanEagerness = explicitEagerness.isEmpty ? fallbackEagerness : explicitEagerness
         var payload: [String: Any] = [
             "model": cleanModel,
             "instructions": instructions,

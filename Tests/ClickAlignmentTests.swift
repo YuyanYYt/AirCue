@@ -37,7 +37,13 @@ enum ClickAlignmentTests {
         let passive = AXItem(id: 6, role: "AXStaticText", label: label, frame: destination, canPress: false)
         try check(LocalActionPlanner.namedControl("点击"+label, in: frame(nil, items: [passive])) == nil, "a static label is not an actionable control")
         let other = VisualSearch.Line(value: label, rect: destination.offsetBy(dx: -101, dy: 0), confidence: 1)
-        try check(decide([visible, other]) == .ambiguous, "do not guess between nearby duplicates")
+        try check(decide([visible, other]) == .original, "trust 1568px VLM point instead of aborting when duplicates are far from tap")
+        let closeDupPt = UnitPoint(CGPoint(x: expected.x, y: expected.y - 20), in: bounds)
+        let closeDupTap = Action(kind: .click, x: closeDupPt.x, y: closeDupPt.y, count: 1, button: "left")
+        guard case let .corrected(snappedDup) = decide([visible, other], action: closeDupTap) else {
+            throw Failure.failed("snap to nearest duplicate when within 24pt and >=12pt closer than runner-up")
+        }
+        try check(snappedDup.point == UnitPoint(expected, in: bounds), "nearest duplicate snap targets exact center")
         let far = VisualSearch.Line(value: label, rect: destination.offsetBy(dx: -550, dy: 0), confidence: 1)
         try check(decide([far]) == .original, "no long-distance retargeting")
         let weak = VisualSearch.Line(value: label, rect: destination, confidence: 0.2)

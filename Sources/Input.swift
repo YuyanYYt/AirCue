@@ -128,16 +128,54 @@ final class ClickPacing: @unchecked Sendable {
         try await waitIfNeeded()
     }
 
+    func waitEffectiveQuietPeriod(_ category: Category) async throws {
+        if SpeedProfile.current == .ultraFast {
+            switch category {
+            case .keyboard:
+                let ms = min(config.keyboardQuietPeriodMs, 8)
+                guard ms > 0 else { return }
+                let candidate = ContinuousClock.now + .milliseconds(ms)
+                lock.withLock {
+                    if let existing = nextAllowed {
+                        nextAllowed = max(existing, candidate)
+                    } else {
+                        nextAllowed = candidate
+                    }
+                }
+                try await waitIfNeeded()
+                return
+            case .pointer, .click:
+                return
+            }
+        }
+        try await waitQuietPeriod(category)
+    }
+
     /// Start both release timers at mouse-up. Keep the cursor over the target
     /// for web views to dispatch the click, even when pacing is disabled.
     func afterMouseUp(final: Bool) async throws {
+        try await afterMouseUp(final: final, postUpMs: 85, interClickMs: 75, respectQuietPeriod: true)
+    }
+
+    func afterMouseUp(
+        final: Bool,
+        postUpMs: Int,
+        interClickMs: Int,
+        respectQuietPeriod: Bool
+    ) async throws {
         if final {
-            markCompleted(.click)
-            try await Task.sleep(for: .milliseconds(85))
-            try await waitIfNeeded()
-        } else {
+            if respectQuietPeriod {
+                markCompleted(.click)
+            }
+            if postUpMs > 0 {
+                try await Task.sleep(for: .milliseconds(postUpMs))
+            }
+            if respectQuietPeriod {
+                try await waitIfNeeded()
+            }
+        } else if interClickMs > 0 {
             // Keep inter-click spacing tight so double-/triple-clicks stay inside fast macOS thresholds.
-            try await Task.sleep(for: .milliseconds(75))
+            try await Task.sleep(for: .milliseconds(interClickMs))
         }
     }
 
@@ -165,26 +203,33 @@ struct DesktopText: Sendable {
         return us > 0 ? .microseconds(us) : .zero
     }
 
-    static func chunks(_ text: String) -> [[UInt16]] {
+    static func chunks(_ text: String, maxScalars: Int = .max) -> [[UInt16]] {
         // Keep grapheme clusters intact when possible. Quartz accepts at most
-        // 20 UTF-16 code units per event. Never cut a UTF-16 surrogate pair.
+        // 20 UTF-16 code units per event (and up to `maxScalars` Unicode scalars
+        // in batched mode). Never cut a UTF-16 surrogate pair.
         var result = [[UInt16]]()
         var part = [UInt16]()
+        var scalarCount = 0
         for ch in text {
-            if part.count + ch.utf16.count > 20, !part.isEmpty {
+            let chScalars = ch.unicodeScalars.count
+            if (!part.isEmpty) && (part.count + ch.utf16.count > 20 || scalarCount + chScalars > maxScalars) {
                 result.append(part)
                 part = []
+                scalarCount = 0
             }
             if ch.utf16.count > 20 {
                 for scalar in ch.unicodeScalars {
-                    if part.count + scalar.utf16.count > 20, !part.isEmpty {
+                    if !part.isEmpty && (part.count + scalar.utf16.count > 20 || scalarCount + 1 > maxScalars) {
                         result.append(part)
                         part = []
+                        scalarCount = 0
                     }
                     part += scalar.utf16
+                    scalarCount += 1
                 }
             } else {
                 part += ch.utf16
+                scalarCount += chScalars
             }
         }
         if !part.isEmpty { result.append(part) }
@@ -196,9 +241,13 @@ struct DesktopText: Sendable {
     }
 
     func segments(for text: String) -> [[UInt16]] {
-        (Self.isPurePrintableASCII(text) || text.count > 160)
-            ? Self.chunks(text)
-            : text.flatMap { Self.chunks(String($0)) }
+        if Self.isPurePrintableASCII(text) || text.count > 160 {
+            return Self.chunks(text)
+        }
+        if SpeedProfile.current == .ultraFast {
+            return Self.chunks(text, maxScalars: 8)
+        }
+        return text.flatMap { Self.chunks(String($0)) }
     }
 }
 
@@ -766,6 +815,51 @@ struct InputExecutor {
         try Task.checkCancellation()
     }
 
+    private func readyForBulkPaste(_ frame: Observation, at point: CGPoint?) throws {
+        guard !IsSecureEventInputEnabled(), !frame.ax.secure,
+              frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        if inspector.focusProtection(pid: frame.pid) == .protected {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        if point != nil && frame.limitedSharing {
+            throw DiveError("此窗口没有可共享画面，未派发坐标点击。")
+        }
+        if virtualInput.isLiveHardware {
+            try ready(frame, at: point)
+        } else {
+            try Task.checkCancellation()
+        }
+    }
+
+    private static let webElectronSpreadsheetBundlePrefixes: [String] = [
+        "com.microsoft.excel",
+        "com.apple.iwork.numbers",
+        "com.kingsoft.wpsoffice",
+        "org.libreoffice.script",
+        "com.google.chrome",
+        "com.apple.safari",
+        "company.thebrowser.browser",
+        "org.mozilla.firefox",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "com.microsoft.vscode",
+        "com.tinyspeck.slackmacgap",
+        "notion.id",
+        "com.figma.desktop",
+        "com.electron."
+    ]
+
+    private func isWebElectronOrSpreadsheet(_ frame: Observation, hit: AXItem?) -> Bool {
+        if isolated { return true }
+        if frame.ax.focusedRole == "AXWebArea" { return true }
+        if hit?.role == "AXLink" || hit?.role == "AXWebArea" { return true }
+        if frame.ax.items.isEmpty || frame.ax.items.contains(where: { $0.role == "AXWebArea" }) { return true }
+        let b = frame.bundle.trimmed.lowercased()
+        return Self.webElectronSpreadsheetBundlePrefixes.contains { b == $0 || b.hasPrefix($0 + ".") || b.hasPrefix($0) }
+    }
+
     // Only repeat the preflight. Never repeat a posted click, and always
     // revalidate the process, window, focus and held keys on the second read.
     private func preflight(
@@ -980,7 +1074,7 @@ struct InputExecutor {
             }
             onBeforeFirstSendEvent?()
             for event in events { try post(event) }
-            try await pacing.waitQuietPeriod(.keyboard)
+            try await pacing.waitEffectiveQuietPeriod(.keyboard)
             return
         }
 
@@ -1073,7 +1167,7 @@ struct InputExecutor {
             try ensureDragTargetAlive(pid: targetPid)
         }
         unwindPostedKeys()
-        try await pacing.waitQuietPeriod(.keyboard)
+        try await pacing.waitEffectiveQuietPeriod(.keyboard)
     }
 
     /// Only invoked for a local, user-addressed menu operation. The general
@@ -1821,7 +1915,8 @@ struct InputExecutor {
                 let (hoverEv, hoverPayload) = mouseEvent(.mouseMoved, target)
                 try post(hoverEv, payload: hoverPayload)
                 if virtualInput.isLiveHardware {
-                    try? await Task.sleep(for: .milliseconds(180))
+                    let moveHoverMs = SpeedProfile.current == .ultraFast ? 36 : 180
+                    try? await Task.sleep(for: .milliseconds(moveHoverMs))
                 }
             }
             if wasHolding || heldState.hasHeldMouseButton {
@@ -1882,7 +1977,9 @@ struct InputExecutor {
                 // and native controls all activate reliably.
                 if editable, frame.limitedSharing, frame.ax.focusedFrame?.close(to: item.frame) != true,
                    inspector.focusInput(item, at: clickPoint, pid: frame.pid) {
-                    try await pacing.waitQuietPeriod(.click)
+                    if SpeedProfile.current != .ultraFast {
+                        try await pacing.waitQuietPeriod(.click)
+                    }
                     return "已定位输入框，等待核对"
                 }
                 if !editable, item.canPress, item.role != "AXLink",
@@ -1891,10 +1988,14 @@ struct InputExecutor {
                     onBeforeFirstSendEvent?()
                     switch inspector.press(pid: frame.pid, item: item, at: clickPoint) {
                     case .accepted:
-                        try await pacing.waitQuietPeriod(.click)
+                        if SpeedProfile.current != .ultraFast {
+                            try await pacing.waitQuietPeriod(.click)
+                        }
                         return "已调用控件，等待核对"
                     case .uncertain:
-                        try await pacing.waitQuietPeriod(.click)
+                        if SpeedProfile.current != .ultraFast {
+                            try await pacing.waitQuietPeriod(.click)
+                        }
                         return "已调用控件，系统响应超时。先核对新画面，不要重复点击"
                     case .notDispatched:
                         onResetNotDispatchedSendAttempt?()
@@ -1909,6 +2010,17 @@ struct InputExecutor {
             try await preflight(frame, at: clickPoint)
             clickTiming?.mark(.beforeMove)
             try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
+            let clicks = max(1, min(a.count ?? 1, 3))
+            let ultraFast = SpeedProfile.current == .ultraFast
+            let needsWebRestoreMargin = isWebElectronOrSpreadsheet(
+                frame,
+                hit: snappedSmallControl ?? fresh ?? addressed ?? hit
+            )
+            let hoverMs = ultraFast ? (needsWebRestoreMargin ? 18 : 12) : 48
+            let dwellMs = ultraFast ? ((clicks >= 2) ? 22 : (needsWebRestoreMargin ? 24 : 22)) : 58
+            let postUpMs = ultraFast ? ((clicks >= 2) ? 24 : (needsWebRestoreMargin ? 16 : 0)) : 85
+            let interClickMs = ultraFast ? 60 : 75
+
             let saved = CGEvent(source: nil)?.location
             // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
             // (which updates hardware cursor sprite WITHOUT posting `.mouseMoved`/`mouseleave`, preserving open popovers
@@ -1920,13 +2032,15 @@ struct InputExecutor {
             defer { restore(saved, after: clickPoint) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(48))
+            try await Task.sleep(for: .milliseconds(hoverMs))
             clickTiming?.mark(.hover)
-            let clicks = max(1, min(a.count ?? 1, 3))
             for n in 1...clicks {
                 try Task.checkCancellation()
-                if n == 1 { try await preflight(frame, at: clickPoint) }
-                else { try ready(frame, at: clickPoint) }
+                if n == 1 && !ultraFast {
+                    try await preflight(frame, at: clickPoint)
+                } else {
+                    try ready(frame, at: clickPoint)
+                }
                 let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
@@ -1940,13 +2054,17 @@ struct InputExecutor {
                         _ = try? post(upEv, payload: upPayload)
                     }
                 }
-                // Natural human button-down dwell (~58ms) prevents fast-bounce double toggles in Electron/React UIs.
-                try await Task.sleep(for: .milliseconds(58))
+                try await Task.sleep(for: .milliseconds(dwellMs))
                 guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
                 try post(upEv, payload: upPayload)
                 released = true
                 clickTiming?.mark(.pressed)
-                try await pacing.afterMouseUp(final: n == clicks)
+                try await pacing.afterMouseUp(
+                    final: n == clicks,
+                    postUpMs: postUpMs,
+                    interClickMs: interClickMs,
+                    respectQuietPeriod: !ultraFast
+                )
                 clickTiming?.mark(.settle)
             }
             return isolated ? "系统点击并尝试还原指针，等待核对" : "系统点击，等待核对"
@@ -2059,22 +2177,25 @@ struct InputExecutor {
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
             defer { restore(saved, after: target) }
+            let ultraFastScroll = SpeedProfile.current == .ultraFast
+            let scrollHoverMs = ultraFastScroll ? 4 : 22
+            let scrollPostMs = ultraFastScroll ? 8 : 48
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(22))
+            try await Task.sleep(for: .milliseconds(scrollHoverMs))
             try await preflight(frame, at: target)
             try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
             do {
                 try post(scroll, payload: scrollPayload)
-                try? await Task.sleep(for: .milliseconds(48))
+                try? await Task.sleep(for: .milliseconds(scrollPostMs))
             } catch {
                 if inspector.scrollPage(pid: frame.pid, at: target, dx: dx, dy: dy) {
-                    try await pacing.waitQuietPeriod(.pointer)
+                    try await pacing.waitEffectiveQuietPeriod(.pointer)
                     return "已按页滚动"
                 }
                 throw error
             }
-            try await pacing.waitQuietPeriod(.pointer)
+            try await pacing.waitEffectiveQuietPeriod(.pointer)
             return "已滚动"
 
         case .drag:
@@ -2280,11 +2401,28 @@ struct InputExecutor {
             let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
             let parts = desktopText.segments(for: text)
             let delay = desktopText.chunkDelay
+            let hoistPreflight = SpeedProfile.current == .ultraFast
+            if hoistPreflight {
+                try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+                try ready(frame, requiresTextFocus: true)
+            }
             for (index, chars) in parts.enumerated() {
                 let pair = try keyPair(0, chars: chars)
                 do {
-                    try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
-                    try ready(frame, requiresTextFocus: true)
+                    if hoistPreflight {
+                        if index > 0 {
+                            guard !IsSecureEventInputEnabled() else {
+                                throw DiveError("检测到安全输入，已中止键入。")
+                            }
+                            if let inputGeneration, let gate = LiveDispatchGate.current, gate.generation != inputGeneration {
+                                throw TargetMoved.beforeDispatch
+                            }
+                            try LiveDispatchGate.checkCommit()
+                        }
+                    } else {
+                        try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+                        try ready(frame, requiresTextFocus: true)
+                    }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -2301,6 +2439,7 @@ struct InputExecutor {
                     }
                     throw error
                 }
+                if index == 0 { onBeforeFirstSendEvent?() }
                 try post(pair.0, frame)
                 try post(pair.1, frame)
                 if index + 1 < parts.count, delay > .zero {
@@ -2321,12 +2460,254 @@ struct InputExecutor {
                     }
                 }
             }
-            try await pacing.waitQuietPeriod(.keyboard)
+            try await pacing.waitEffectiveQuietPeriod(.keyboard)
             return "已输入 \(text.count) 个字符，等待核对"
+
+        case .pasteText:
+            guard let text = a.text, !text.isEmpty else {
+                throw DiveError("缺少要粘贴的文本内容。")
+            }
+            return try await performPasteText(
+                text: text,
+                at: point,
+                clearFirst: a.clearFirst ?? false,
+                frame: frame,
+                since: inputGeneration
+            )
+
+        case .pasteTable:
+            let includeHeaders = a.includeHeaders ?? true
+            let tsv: String
+            let html: String
+            if let rows = a.rows, !rows.isEmpty {
+                tsv = PasteboardBulkPaster.serializeTSV(rows: rows, headers: nil, includeHeaders: includeHeaders)
+                html = PasteboardBulkPaster.serializeHTMLTable(rows: rows, headers: nil, includeHeaders: includeHeaders)
+            } else if let rawTSV = a.tsv, !rawTSV.isEmpty {
+                let parsedRows = PasteboardBulkPaster.parseTSV(rawTSV)
+                tsv = PasteboardBulkPaster.serializeTSV(rows: parsedRows, headers: nil, includeHeaders: includeHeaders)
+                html = PasteboardBulkPaster.serializeHTMLTable(rows: parsedRows, headers: nil, includeHeaders: includeHeaders)
+            } else {
+                throw DiveError("缺少要粘贴的表格内容。")
+            }
+            return try await performPasteTable(
+                tsv: tsv,
+                html: html,
+                at: point,
+                frame: frame,
+                since: inputGeneration
+            )
 
         default:
             throw DiveError("该动作不允许直接派发。")
         }
+    }
+
+    /// Pastes multiline UTF-8 text atomically via `PasteboardBulkPaster` + `CMD+V`
+    /// with optional single-click positioning and optional `CMD+A` clear-first.
+    @discardableResult
+    func performPasteText(
+        text: String,
+        at point: CGPoint? = nil,
+        clearFirst: Bool = false,
+        frame: Observation,
+        paster: PasteboardBulkPaster = .shared,
+        since inputGeneration: UInt64? = LiveDispatchGate.current?.generation
+    ) async throws -> String {
+        try Task.checkCancellation()
+        try await pacing.waitIfNeeded()
+        if virtualInput.isLiveHardware {
+            for _ in 0..<15 {
+                if !held { break }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        let clampedPoint = point.map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
+        try readyForBulkPaste(frame, at: clampedPoint)
+        guard !text.isEmpty else {
+            throw DiveError("缺少要粘贴的文本内容。")
+        }
+
+        var sentFirstEvent = false
+        if let clickPoint = clampedPoint {
+            try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
+            if virtualInput.isLiveHardware {
+                try await preflight(frame, at: clickPoint)
+            }
+            let saved = CGEvent(source: nil)?.location
+            if shouldSyncHardwareCursor {
+                _ = CGWarpMouseCursorPosition(clickPoint)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+            }
+            defer { restore(saved, after: clickPoint) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
+            try post(moveEv, payload: movePayload)
+            let hoverMs = SpeedProfile.current == .ultraFast ? 18 : 30
+            try await Task.sleep(for: .milliseconds(hoverMs))
+            try readyForBulkPaste(frame, at: clickPoint)
+            try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
+            let (downEv, downPayload) = mouseEvent(.leftMouseDown, clickPoint, button: .left, buttonNumber: 0, count: 1)
+            let (upEv, upPayload) = mouseEvent(.leftMouseUp, clickPoint, button: .left, buttonNumber: 0, count: 1)
+            if !sentFirstEvent {
+                onBeforeFirstSendEvent?()
+                sentFirstEvent = true
+            }
+            try post(downEv, payload: downPayload)
+            let press = heldState.recordMouseDown(.left, at: clickPoint)
+            var released = false
+            defer {
+                if !released, heldState.takePress(.left, owner: press) {
+                    _ = try? post(upEv, payload: upPayload)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(24))
+            guard heldState.takePress(.left, owner: press) else { throw LiveDispatchGate.InterruptedDrag() }
+            try post(upEv, payload: upPayload)
+            released = true
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        if clearFirst {
+            try readyForBulkPaste(frame, at: nil)
+            try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+            let selectAllEvents = try shortcutEvents(["CMD", "A"])
+            if !sentFirstEvent {
+                onBeforeFirstSendEvent?()
+                sentFirstEvent = true
+            }
+            for ev in selectAllEvents { try post(ev) }
+            try await Task.sleep(for: .milliseconds(16))
+        }
+
+        let pasteEvents = try shortcutEvents(["CMD", "V"])
+        _ = try await paster.pasteText(text) {
+            try readyForBulkPaste(frame, at: nil)
+            try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+            if !sentFirstEvent {
+                onBeforeFirstSendEvent?()
+                sentFirstEvent = true
+            }
+            for ev in pasteEvents { try post(ev) }
+        }
+        try await pacing.waitEffectiveQuietPeriod(.keyboard)
+        return "已整段粘贴 \(text.count) 个字符，等待核对"
+    }
+
+    /// Pastes a structured table (TSV + HTML) atomically via `PasteboardBulkPaster` + `CMD+V`.
+    /// When `point` is provided, performs a single click (`count = 1`, never `2`) with
+    /// `20ms` hover + `24ms` dwell + `35ms` settle to place spreadsheet grids in Cell Selection Mode.
+    /// When `point` is nil and `frame.ax.focusedRole` is `AXTextField` or `AXTextArea`, sends `ESC` + `18ms`
+    /// first to exit in-cell edit mode before pasting.
+    @discardableResult
+    func performPasteTable(
+        tsv: String,
+        html: String,
+        at point: CGPoint? = nil,
+        frame: Observation,
+        paster: PasteboardBulkPaster = .shared,
+        since inputGeneration: UInt64? = LiveDispatchGate.current?.generation
+    ) async throws -> String {
+        try Task.checkCancellation()
+        try await pacing.waitIfNeeded()
+        if virtualInput.isLiveHardware {
+            for _ in 0..<15 {
+                if !held { break }
+                try await Task.sleep(for: .milliseconds(40))
+            }
+        }
+        guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
+            throw DiveError("安全输入已开启，无法继续。")
+        }
+        let clampedPoint = point.map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
+        try readyForBulkPaste(frame, at: clampedPoint)
+        guard !tsv.isEmpty else {
+            throw DiveError("缺少要粘贴的表格内容。")
+        }
+
+        var sentFirstEvent = false
+        if let clickPoint = clampedPoint {
+            try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
+            if virtualInput.isLiveHardware {
+                try await preflight(frame, at: clickPoint)
+            }
+            let saved = CGEvent(source: nil)?.location
+            if shouldSyncHardwareCursor {
+                _ = CGWarpMouseCursorPosition(clickPoint)
+                _ = CGAssociateMouseAndMouseCursorPosition(1)
+            }
+            defer { restore(saved, after: clickPoint) }
+            let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
+            try post(moveEv, payload: movePayload)
+            try await Task.sleep(for: .milliseconds(20))
+            try readyForBulkPaste(frame, at: clickPoint)
+            try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
+            let (downEv, downPayload) = mouseEvent(.leftMouseDown, clickPoint, button: .left, buttonNumber: 0, count: 1)
+            let (upEv, upPayload) = mouseEvent(.leftMouseUp, clickPoint, button: .left, buttonNumber: 0, count: 1)
+            if !sentFirstEvent {
+                onBeforeFirstSendEvent?()
+                sentFirstEvent = true
+            }
+            try post(downEv, payload: downPayload)
+            let press = heldState.recordMouseDown(.left, at: clickPoint)
+            var released = false
+            defer {
+                if !released, heldState.takePress(.left, owner: press) {
+                    _ = try? post(upEv, payload: upPayload)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(24))
+            guard heldState.takePress(.left, owner: press) else { throw LiveDispatchGate.InterruptedDrag() }
+            try post(upEv, payload: upPayload)
+            released = true
+            try await Task.sleep(for: .milliseconds(35))
+        } else if frame.ax.focusedRole == "AXTextField" || frame.ax.focusedRole == "AXTextArea" {
+            try readyForBulkPaste(frame, at: nil)
+            try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+            let escEvents = try shortcutEvents(["ESC"])
+            if !sentFirstEvent {
+                onBeforeFirstSendEvent?()
+                sentFirstEvent = true
+            }
+            for ev in escEvents { try post(ev) }
+            try await Task.sleep(for: .milliseconds(18))
+        }
+
+        let pasteEvents = try shortcutEvents(["CMD", "V"])
+        _ = try await paster.pasteTable(tsv: tsv, html: html) {
+            try readyForBulkPaste(frame, at: nil)
+            try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+            if !sentFirstEvent {
+                onBeforeFirstSendEvent?()
+                sentFirstEvent = true
+            }
+            for ev in pasteEvents { try post(ev) }
+        }
+        try await pacing.waitEffectiveQuietPeriod(.keyboard)
+        return "已整表粘贴，等待核对"
+    }
+
+    @discardableResult
+    func performPasteTable(
+        rows: [[String]],
+        headers: [String]? = nil,
+        includeHeaders: Bool = true,
+        at point: CGPoint? = nil,
+        frame: Observation,
+        paster: PasteboardBulkPaster = .shared,
+        since inputGeneration: UInt64? = LiveDispatchGate.current?.generation
+    ) async throws -> String {
+        let tsv = PasteboardBulkPaster.serializeTSV(rows: rows, headers: headers, includeHeaders: includeHeaders)
+        let html = PasteboardBulkPaster.serializeHTMLTable(rows: rows, headers: headers, includeHeaders: includeHeaders)
+        return try await performPasteTable(
+            tsv: tsv,
+            html: html,
+            at: point,
+            frame: frame,
+            paster: paster,
+            since: inputGeneration
+        )
     }
 
     /// Full-display 1:1 execution path for WebRTC H.264 sessions.
@@ -2399,15 +2780,28 @@ struct InputExecutor {
                ["AXButton", "AXRadioButton", "AXCheckBox", "AXTab", "AXSwitch", "AXMenuItem"].contains(item.role) {
                 switch inspector.press(pid: pid, item: item, at: point) {
                 case .accepted:
-                    try await pacing.waitQuietPeriod(.click)
+                    if SpeedProfile.current != .ultraFast {
+                        try await pacing.waitQuietPeriod(.click)
+                    }
                     return "已通过 AX 调用控件"
                 case .uncertain:
-                    try await pacing.waitQuietPeriod(.click)
+                    if SpeedProfile.current != .ultraFast {
+                        try await pacing.waitQuietPeriod(.click)
+                    }
                     return "已调用控件，等待画面确认"
                 case .notDispatched: break
                 }
             }
             let spec = Self.mouseTypes(for: buttonName)
+            let clicks = max(1, min(a.count ?? 1, 3))
+            let ultraFastDisp = SpeedProfile.current == .ultraFast
+            let isWebDisp = isolated || ax.focusedRole == "AXWebArea" || ax.items.isEmpty ||
+                ax.items.contains(where: { $0.role == "AXWebArea" })
+            let hoverDispMs = ultraFastDisp ? (isWebDisp ? 18 : 12) : 48
+            let dwellDispMs = ultraFastDisp ? ((clicks >= 2) ? 22 : (isWebDisp ? 24 : 22)) : 58
+            let postUpDispMs = ultraFastDisp ? ((clicks >= 2) ? 24 : (isWebDisp ? 16 : 0)) : 85
+            let interClickDispMs = ultraFastDisp ? 60 : 75
+
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
                 _ = CGWarpMouseCursorPosition(point)
@@ -2416,8 +2810,7 @@ struct InputExecutor {
             defer { restore(saved, after: point) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(48))
-            let clicks = max(1, min(a.count ?? 1, 3))
+            try await Task.sleep(for: .milliseconds(hoverDispMs))
             for n in 1...clicks {
                 try Task.checkCancellation()
                 let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: n)
@@ -2430,11 +2823,16 @@ struct InputExecutor {
                         _ = try? post(upEv, payload: upPayload)
                     }
                 }
-                try await Task.sleep(for: .milliseconds(58))
+                try await Task.sleep(for: .milliseconds(dwellDispMs))
                 guard heldState.takePress(spec.button, owner:press) else { throw LiveDispatchGate.InterruptedDrag() }
                 try post(upEv, payload: upPayload)
                 released = true
-                try await pacing.afterMouseUp(final: n == clicks)
+                try await pacing.afterMouseUp(
+                    final: n == clicks,
+                    postUpMs: postUpDispMs,
+                    interClickMs: interClickDispMs,
+                    respectQuietPeriod: !ultraFastDisp
+                )
             }
             return "已完成点击 (\(Int(point.x)), \(Int(point.y)))"
 
@@ -2535,20 +2933,23 @@ struct InputExecutor {
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
             defer { restore(saved, after: target) }
+            let ultraFastDispScroll = SpeedProfile.current == .ultraFast
+            let dispScrollHoverMs = ultraFastDispScroll ? 4 : 20
+            let dispScrollPostMs = ultraFastDispScroll ? 8 : 42
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, target)
             try post(moveEv, payload: movePayload)
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(dispScrollHoverMs))
             do {
                 try post(scroll, payload: scrollPayload)
-                if !isolated { try? await Task.sleep(for: .milliseconds(42)) }
+                if !isolated || ultraFastDispScroll { try? await Task.sleep(for: .milliseconds(dispScrollPostMs)) }
             } catch {
                 if inspector.scrollPage(pid: pid, at: target, dx: dx, dy: dy) {
-                    try await pacing.waitQuietPeriod(.pointer)
+                    try await pacing.waitEffectiveQuietPeriod(.pointer)
                     return "已按页滚动"
                 }
                 throw error
             }
-            try await pacing.waitQuietPeriod(.pointer)
+            try await pacing.waitEffectiveQuietPeriod(.pointer)
             return "已滚动"
 
         case .drag:
@@ -2755,7 +3156,7 @@ struct InputExecutor {
                 let enter = try shortcutEvents(["RETURN"])
                 for event in enter { try post(event) }
             }
-            try await pacing.waitQuietPeriod(.keyboard)
+            try await pacing.waitEffectiveQuietPeriod(.keyboard)
             return "已输入 \(text.count) 个字符"
 
         default:

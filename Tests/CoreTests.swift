@@ -79,6 +79,7 @@ actor Stub:ActionPlanner {
                 ("LiveWave11V070WaveBPlusTests", true, { try await LiveWave11V070WaveBPlusTests.run(base: base) }),
                 ("LiveWave12V071Tests", true, { try await LiveWave12V071Tests.run(base: base) }),
                 ("LiveWave13AlignedCollabTests", true, { try await LiveWave13AlignedCollabTests.run(base: base) }),
+                ("LiveWave14TurboTests", true, { try await LiveWave14TurboTests.run() }),
                 ("ActionFeedbackTests", true, { try await ActionFeedbackTests.run() }),
                 ("AppRoutingTests", true, { try AppRoutingTests.run() }),
                 ("SpeechCommandsTests", true, { try SpeechCommandsTests.run() }),
@@ -130,6 +131,7 @@ actor Stub:ActionPlanner {
             try await LiveWave11V070WaveBPlusTests.run(base: base)
             try await LiveWave12V071Tests.run(base: base)
             try await LiveWave13AlignedCollabTests.run(base: base)
+            try await LiveWave14TurboTests.run()
             try WebScopeTests.run()
             return
         }
@@ -174,7 +176,7 @@ actor Stub:ActionPlanner {
         let client=ModelClient()
         var defaultProfile=p
         defaultProfile.pace = .balanced
-        try check(defaultProfile.model=="qwen4-35b-a3b" && !defaultProfile.effectiveToolCalls && defaultProfile.pace.imageLimit==1280 && defaultProfile.pace.jpegQuality==0.72,"balanced vision profile")
+        try check(defaultProfile.model=="qwen4-35b-a3b" && !defaultProfile.effectiveToolCalls && defaultProfile.pace.imageLimit==1568 && defaultProfile.pace.jpegQuality==0.78,"balanced vision profile under ultraFast")
         let jsonRequest=try client.request(provider:Provider(defaultProfile,token:key),input:"demo",image:Data([1,2,3]))
         let jsonBody=try JSONSerialization.jsonObject(with:jsonRequest.httpBody!) as! [String:Any]
         try check((jsonBody["response_format"] as? [String:String])?["type"]=="json_object" && jsonBody["tools"]==nil && jsonBody["enable_thinking"] as? Bool==false,"balanced JSON only")
@@ -188,7 +190,7 @@ actor Stub:ActionPlanner {
         legacy.pace = .precise
         try check(legacy.pace.imageLimit==1568 && legacy.pace.jpegQuality==0.80,"precise pace metrics")
         legacy.pace = .fast
-        try check(legacy.pace.imageLimit==1024 && legacy.pace.jpegQuality==0.64,"fast pace metrics")
+        try check(legacy.pace.imageLimit==1568 && legacy.pace.jpegQuality==0.78,"fast pace metrics under ultraFast")
         legacy.activeProvider = ProviderPreset(
             id: "volc-plan",
             name: "Volc Plan",
@@ -265,7 +267,11 @@ actor Stub:ActionPlanner {
         try check(!InputExecutor.heldModifier {_ in false},"no stale aggregate state")
         try rejects("invalid modifier"){_=try keyboard.shortcutEvents(["CMD","CMD","A"])}
         try rejects("model cannot silently quit"){_=try Core.parse(#"{"kind":"key","keys":["CMD","Q"]}"#)}
-        try rejects("model cannot blindly close"){_=try Core.parse(#"{"kind":"key","keys":["CMD","W"]}"#)}
+        try rejects("model cannot blindly close window"){_=try Core.parse(#"{"kind":"key","keys":["CMD","SHIFT","W"]}"#)}
+        try rejects("model cannot hold CMD+W"){_=try Core.parse(#"{"kind":"key","keys":["CMD","W"],"hold_ms":100}"#)}
+        let coercedTabClose = try Core.parse(#"{"kind":"key","keys":["CMD","W"]}"#)
+        try check(coercedTabClose.kind == .close && coercedTabClose.close_target == "tab" && coercedTabClose.closeTarget == .tab && coercedTabClose.app == nil,
+                  "CMD+W auto-coerces to close(tab)")
         try check(MenuIntent.find.binding(title:"查找…",key:"f",modifiers:0)==["CMD","F"],"enabled find")
         try check(MenuIntent.find.binding(title:"Search",key:"k",modifiers:0)==["CMD","K"],"alternate search chord")
         try check(MenuIntent.find.binding(title:"替换",key:"F",modifiers:0)==nil,"unrelated menu")
@@ -277,8 +283,10 @@ actor Stub:ActionPlanner {
 
         var cursor=TranscriptCursor()
         let partial=SpeechPacket(text:"打开备忘录，然后输入",parts:[],last:false)
-        try check(cursor.update(partial).isEmpty,"unstable")
-        try check(cursor.update(partial)==["打开备忘录"],"early dispatch")
+        try check(cursor.update(partial, speedProfile: .standard).isEmpty,"standard unstable")
+        try check(cursor.update(partial, speedProfile: .standard)==["打开备忘录"],"standard early dispatch")
+        var turboEarlyCursor=TranscriptCursor()
+        try check(turboEarlyCursor.update(partial, speedProfile: .ultraFast)==["打开备忘录"],"ultraFast 1-hit early dispatch")
         let a=SpeechPart(text:"打开备忘录，然后输入一。",start:100,end:2100,final:true)
         let b=SpeechPart(text:"点击下一步。",start:3000,end:4160,final:true)
         let end=SpeechPacket(text:a.text+b.text,parts:[a,b],last:true)
@@ -814,6 +822,7 @@ actor Stub:ActionPlanner {
         try await LiveWave11V070WaveBPlusTests.run(base: base)
         try await LiveWave12V071Tests.run(base: base)
         try await LiveWave13AlignedCollabTests.run(base: base)
+        try await LiveWave14TurboTests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
@@ -1001,6 +1010,9 @@ private extension CoreTests {
         try check(normalEnum.contains("annotate") && normalEnum.contains("clear_annotations") && normalEnum.contains("click")
                   && normalToolProps?["mark_box"] != nil && normalToolProps?["shape"] != nil,
                   "normal mode unified tool schema exposes click + annotate/mark_box/shape")
+        for turboKind in ["read_page", "recall_memory", "draft_from_memory", "paste_text", "paste_table"] {
+            try check(normalEnum.contains(turboKind), "normal mode unified tool schema exposes \(turboKind)")
+        }
 
         var guideRespPrefs = respPrefs
         guideRespPrefs.guideMode = true
@@ -1126,21 +1138,30 @@ private extension CoreTests {
 
         // 2. TranscriptCursor second-pass anchor matching (inserted/removed chars before committed suffix)
         var anchorCursor = TranscriptCursor()
-        _ = anchorCursor.update(SpeechPacket(text: "打开示例，然后输入", parts: [], last: false))
-        try check(anchorCursor.update(SpeechPacket(text: "打开示例，然后输入", parts: [], last: false)) == ["打开示例"], "early clause commits prefix")
+        _ = anchorCursor.update(SpeechPacket(text: "打开示例，然后输入", parts: [], last: false), speedProfile: .standard)
+        try check(anchorCursor.update(SpeechPacket(text: "打开示例，然后输入", parts: [], last: false), speedProfile: .standard) == ["打开示例"], "standard early clause commits prefix")
         try check(anchorCursor.update(SpeechPacket(text: "请打开示例，然后点击确定", parts: [], last: true)) == ["然后点击确定"], "unique nearby anchor recovers suffix after prefix insertion")
+        var turboAnchorCursor = TranscriptCursor()
+        try check(turboAnchorCursor.update(SpeechPacket(text: "打开示例，然后输入", parts: [], last: false)) == ["打开示例"], "ultraFast 1-hit early clause commits prefix")
 
         // 3. TranscriptCursor partial commit + finishPending
         var pendingCursor = TranscriptCursor()
-        _ = pendingCursor.update(SpeechPacket(text: "打开浏览器，然后搜索春天", parts: [], last: false))
-        try check(pendingCursor.finishPending() == "打开浏览器，然后搜索春天", "finishPending flushes uncommitted partial")
+        _ = pendingCursor.update(SpeechPacket(text: "打开浏览器，然后搜索春天", parts: [], last: false), speedProfile: .standard)
+        try check(pendingCursor.finishPending() == "打开浏览器，然后搜索春天", "standard finishPending flushes uncommitted partial")
         try check(pendingCursor.finishPending() == nil, "finishPending does not replay twice")
+        var turboPendingCursor = TranscriptCursor()
+        try check(turboPendingCursor.update(SpeechPacket(text: "打开浏览器，然后搜索春天", parts: [], last: false)) == ["打开浏览器"],
+                  "ultraFast 1-hit early clause emits lead immediately")
+        try check(turboPendingCursor.finishPending() == "然后搜索春天", "ultraFast finishPending flushes remaining uncommitted tail")
+        try check(turboPendingCursor.finishPending() == nil, "ultraFast finishPending does not replay twice")
 
         // 4. TranscriptCursor earlyClause edge cases (joined connector vs protected/quoted/stammer)
         var early = TranscriptCursor()
         let joinedPacket = SpeechPacket(text: "打开浏览器然后打开音乐", parts: [], last: false)
-        try check(early.update(joinedPacket).isEmpty, "first partial waits for stability")
-        try check(early.update(joinedPacket) == ["打开浏览器"], "second identical partial dispatches joined earlyClause")
+        try check(early.update(joinedPacket, speedProfile: .standard).isEmpty, "standard first partial waits for stability")
+        try check(early.update(joinedPacket, speedProfile: .standard) == ["打开浏览器"], "standard second identical partial dispatches joined earlyClause")
+        var turboJoined = TranscriptCursor()
+        try check(turboJoined.update(joinedPacket) == ["打开浏览器"], "ultraFast 1-hit dispatches joined earlyClause")
         var stammer = TranscriptCursor()
         let stammerPacket = SpeechPacket(text: "打开，然后打开", parts: [], last: false)
         _ = stammer.update(stammerPacket)
@@ -1229,7 +1250,8 @@ private extension CoreTests {
         try check(drained, "finishUtterance completes immediately when not recording")
 
         // 4. Pace metrics & B-class tokenizer parity
-        try check(Pace.fast.jpegQuality == 0.64 && Pace.balanced.jpegQuality == 0.72 && Pace.precise.jpegQuality == 0.80, "Pace.jpegQuality")
+        try check(Pace.fast.jpegQuality == 0.78 && Pace.balanced.jpegQuality == 0.78 && Pace.precise.jpegQuality == 0.80, "Pace.jpegQuality under ultraFast")
+        try check(Pace.fast.imageLimit == 1568 && Pace.balanced.imageLimit == 1568 && Pace.precise.imageLimit == 1568, "Pace.imageLimit under ultraFast")
         try check(PlaybackIntent.isPause("pause") && PlaybackIntent.isPause("pause now") && !PlaybackIntent.isPause("pauseable"), "isPause word boundary")
         try check(SearchEvidence.searchIdentifier("main_searchbox") && !SearchEvidence.searchIdentifier("researcher"), "searchIdentifier boundary")
         let r1 = AXItem(id: 1, role: "AXLink", label: "春天 · 3:45", frame: CGRect(x: 10, y: 100, width: 300, height: 40), canPress: true)
@@ -1696,6 +1718,9 @@ private extension CoreTests {
         let rtcProps = rtcParams?["properties"] as? [String: Any]
         let rtcKinds = (rtcProps?["kind"] as? [String: Any])?["enum"] as? [String] ?? []
         try check(!rtcKinds.contains("click_element") && !rtcKinds.contains("search") && rtcProps?["id"] == nil, "webrtcTool omits click_element/id/search")
+        for excludedKind in ["read_page", "recall_memory", "draft_from_memory", "paste_text", "paste_table"] {
+            try check(!rtcKinds.contains(excludedKind), "webrtcTool omits \(excludedKind)")
+        }
 
         // 8. Zero-Keychain local 0600 Vault isolation + CRUD
         let vaultDir = base.appendingPathComponent("vault-test", isDirectory: true)
@@ -1719,11 +1744,16 @@ private extension CoreTests {
 
         // 10. Dual-channel WebRTC mid-speech early clause ("一边说一边执行") with zero replay on sentence end
         var rtcCursor = TranscriptCursor()
-        let p1 = rtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我", parts: [], last: false, sentenceID: 1, sentenceEnded: false))
-        let p2 = rtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我点播", parts: [], last: false, sentenceID: 1, sentenceEnded: false))
-        let p3 = rtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我点播一首林俊杰的可惜没如果。", parts: [], last: true, sentenceID: 1, sentenceEnded: true))
+        let p1 = rtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我", parts: [], last: false, sentenceID: 1, sentenceEnded: false), speedProfile: .standard)
+        let p2 = rtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我点播", parts: [], last: false, sentenceID: 1, sentenceEnded: false), speedProfile: .standard)
+        let p3 = rtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我点播一首林俊杰的可惜没如果。", parts: [], last: true, sentenceID: 1, sentenceEnded: true), speedProfile: .standard)
         try check(p1.isEmpty && p2 == ["帮我打开我的苹果音乐"] && p3 == ["然后帮我点播一首林俊杰的可惜没如果"],
-                  "WebRTC cursor dispatches early clause mid-speech and emits only remaining tail once: p1=\(p1) p2=\(p2) p3=\(p3)")
+                  "WebRTC cursor (standard) dispatches early clause mid-speech and emits only remaining tail once: p1=\(p1) p2=\(p2) p3=\(p3)")
+        var turboRtcCursor = TranscriptCursor()
+        let tp1 = turboRtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我", parts: [], last: false, sentenceID: 1, sentenceEnded: false))
+        let tp2 = turboRtcCursor.update(SpeechPacket(text: "帮我打开我的苹果音乐，然后帮我点播一首林俊杰的可惜没如果。", parts: [], last: true, sentenceID: 1, sentenceEnded: true))
+        try check(tp1 == ["帮我打开我的苹果音乐"] && tp2 == ["然后帮我点播一首林俊杰的可惜没如果"],
+                  "WebRTC cursor (ultraFast 1-hit) dispatches early clause on first partial and emits tail once: tp1=\(tp1) tp2=\(tp2)")
         try check(!ClickRequest.isSingle("然后帮我点播一首林俊杰的可惜没如果") && !ClickRequest.isSingle("点歌可惜没如果") && !ClickRequest.isSingle("点外卖"),
                   "ClickRequest.isSingle must not treat multi-step 点播/点歌/点外卖 compounds as single-click")
 
@@ -1907,11 +1937,16 @@ private extension CoreTests {
 
         // Second-pass ASR rewrite ("谷歌" -> "Google" +4 chars) after earlyClause must still emit trailing clause!
         var rewriteCursor = TranscriptCursor()
-        _ = rewriteCursor.update(SpeechPacket(text: "打开谷歌邮箱，然后点击", parts: [], last: false))
-        let earlyRewrite = rewriteCursor.update(SpeechPacket(text: "打开谷歌邮箱，然后点击", parts: [], last: false))
+        _ = rewriteCursor.update(SpeechPacket(text: "打开谷歌邮箱，然后点击", parts: [], last: false), speedProfile: .standard)
+        let earlyRewrite = rewriteCursor.update(SpeechPacket(text: "打开谷歌邮箱，然后点击", parts: [], last: false), speedProfile: .standard)
         let settledRewrite = rewriteCursor.update(SpeechPacket(text: "打开Google邮件，然后点击重要", parts: [], last: true), settled: true)
         try check(earlyRewrite == ["打开谷歌邮箱"] && settledRewrite == ["然后点击重要"],
                   "TranscriptCursor recovers trailing clause across second-pass ASR rewrite ('谷歌邮箱' -> 'Google邮件'): \(settledRewrite)")
+        var turboRewriteCursor = TranscriptCursor()
+        let turboEarlyRewrite = turboRewriteCursor.update(SpeechPacket(text: "打开谷歌邮箱，然后点击", parts: [], last: false))
+        let turboSettledRewrite = turboRewriteCursor.update(SpeechPacket(text: "打开Google邮件，然后点击重要", parts: [], last: true), settled: true)
+        try check(turboEarlyRewrite == ["打开谷歌邮箱"] && turboSettledRewrite == ["然后点击重要"],
+                  "ultraFast 1-hit TranscriptCursor recovers trailing clause across second-pass ASR rewrite: \(turboSettledRewrite)")
 
         let baseObs = try Practice().render()
         let deskObs1 = Observation(pid: 100, bundle: "com.apple.mail", name: "邮件", windowID: 10,

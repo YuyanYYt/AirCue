@@ -709,7 +709,7 @@ final class EpisodicFrameArchive: @unchecked Sendable {
     static let defaultMaxFrames = 24
     static let defaultMaxBytes = 3_000_000
     private static let credentialVaultMarkers = [
-        "keychainaccess", "com.apple.passwords", "1password", "bitwarden",
+        "keychainaccess", "com.apple.passwords", "1password", "onepassword", "bitwarden",
         "keepass", "lastpass", "dashlane", "enpass", "nordpass", "protonpass"
     ]
 
@@ -1275,7 +1275,8 @@ enum PostBurstPolicy {
     }
 
     /// Healthy advancing runs expand `DynamicStepBudget` deterministically at 0ms without blocking
-    /// on a serial remote reflection round-trip.
+    /// on a serial remote reflection round-trip. Unresolved checklist items or transient visual drift
+    /// must NOT block expansion when the burst made verified progress with zero cycle detected.
     static func shouldExpandBudgetLocally(
         verifiedProgressInBurst: Bool,
         ineffective: Int,
@@ -1283,11 +1284,11 @@ enum PostBurstPolicy {
         driftNeedsRefocus: Bool,
         hasUnresolvedChecklist: Bool
     ) -> Bool {
-        verifiedProgressInBurst &&
+        _ = driftNeedsRefocus
+        _ = hasUnresolvedChecklist
+        return verifiedProgressInBurst &&
             ineffective == 0 &&
-            cycleLength == 0 &&
-            !driftNeedsRefocus &&
-            !hasUnresolvedChecklist
+            cycleLength == 0
     }
 
     static func vetoHistoryNote(
@@ -1308,26 +1309,34 @@ enum PostBurstPolicy {
     }
 }
 
-// MARK: - Dynamic Step Budget (14/20 -> +12 -> 48 Hard Ceiling)
+// MARK: - Dynamic Step Budget (14/20 -> +12 -> 48; ultraFast: 32 -> +12 -> 64)
 
 struct DynamicStepBudget: Equatable, Sendable {
-    static let hardCeiling = 48
+    static let standardHardCeiling = 48
+    static let ultraFastHardCeiling = 64
+    static var hardCeiling: Int {
+        SpeedProfile.current == .ultraFast ? ultraFastHardCeiling : standardHardCeiling
+    }
     static let increment = 12
     static let remainingThresholdToExpand = 2
 
     let baseBudget: Int
     private(set) var currentBudget: Int
     private(set) var expansionsCount: Int = 0
+    private let ceiling: Int
 
     init(configuredMaxSteps: Int, isComplexTask: Bool) {
-        let floor = isComplexTask ? 20 : 14
-        let initial = min(Self.hardCeiling, max(configuredMaxSteps, floor))
+        let isUltraFast = SpeedProfile.current == .ultraFast
+        let resolvedCeiling = isUltraFast ? Self.ultraFastHardCeiling : Self.standardHardCeiling
+        let floor = isUltraFast ? 32 : (isComplexTask ? 20 : 14)
+        let initial = min(resolvedCeiling, max(configuredMaxSteps, floor))
+        self.ceiling = resolvedCeiling
         self.baseBudget = initial
         self.currentBudget = initial
     }
 
     var remainingCeiling: Int {
-        max(0, Self.hardCeiling - currentBudget)
+        max(0, ceiling - currentBudget)
     }
 
     func remainingSteps(at currentStep: Int) -> Int {
@@ -1346,10 +1355,10 @@ struct DynamicStepBudget: Equatable, Sendable {
               verifiedProgressInBurst,
               !cycleDetected,
               reflectorApproved,
-              currentBudget < Self.hardCeiling else {
+              currentBudget < ceiling else {
             return false
         }
-        let next = min(Self.hardCeiling, currentBudget + Self.increment)
+        let next = min(ceiling, currentBudget + Self.increment)
         guard next > currentBudget else { return false }
         currentBudget = next
         expansionsCount += 1

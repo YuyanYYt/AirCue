@@ -156,12 +156,19 @@ final class BailianSpeech: SpeechTransport, @unchecked Sendable {
         session.invalidateAndCancel()
     }
     deinit {close()}
-    static func command(_ model:SpeechSource,id:String,finish:Bool,hotwords:[String] = []) throws -> String {
+    static func command(
+        _ model: SpeechSource,
+        id: String,
+        finish: Bool,
+        hotwords: [String] = [],
+        speedProfile: SpeedProfile = SpeedProfile.current
+    ) throws -> String {
         let header=["action":finish ? "finish-task":"run-task","task_id":id,"streaming":"duplex"]
         var payload:[String:Any]=["input":[String:String]()]
         if !finish {
+            let maxSentenceSilence = (speedProfile == .ultraFast) ? 180 : 320
             var parameters:[String:Any]=["format":"pcm","sample_rate":16000,
-                "max_sentence_silence":320,"language_hints":["zh"],"heartbeat":true]
+                "max_sentence_silence":maxSentenceSilence,"language_hints":["zh"],"heartbeat":true]
             if model == .qwen {
                 // Strictly gate inline vocabulary OFF for `.qwen` to avoid `task-failed`.
                 parameters["vad_model"]="near_meeting_16k"

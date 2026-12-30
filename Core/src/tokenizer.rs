@@ -1203,6 +1203,11 @@ fn parse_single_dsl_line(line: &str) -> Result<Value, String> {
             }
             Ok(json!({ "type": "speech", "text": rest }))
         }
+        "read_page" | "readpage" | "extract_page" | "capture_page" => parse_read_page(rest),
+        "recall_memory" | "recall" | "memory_recall" | "query_memory" => parse_recall_memory(rest),
+        "draft_from_memory" | "draft" | "compose_from_memory" => parse_draft_from_memory(rest),
+        "paste_text" | "bulk_paste" => parse_paste_text(rest),
+        "paste_table" | "paste_grid" | "paste_rows" => parse_paste_table(rest),
 
         // --- Drawing DSL ---
         "line" | "arrow" => parse_two_point_drawing(&verb, rest),
@@ -1502,9 +1507,139 @@ fn parse_key_combo(rest: &str) -> Result<Value, String> {
         vec![raw.to_string()]
     };
     if !normalize_keys(&mut keys) {
+        if keys.len() == 2
+            && ((keys[0] == "CMD" && keys[1] == "W") || (keys[0] == "W" && keys[1] == "CMD"))
+        {
+            return wrap_action(Action::Close {
+                close_target: "tab".into(),
+                app: None,
+            });
+        }
         return Err(format!("不支持或受限的快捷键: {raw}"));
     }
     wrap_action(Action::Key { keys, hold_ms: None })
+}
+
+fn parse_read_page(rest: &str) -> Result<Value, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return wrap_action(Action::ReadPage {
+            mode: None,
+            max_screens: None,
+            extract_tables: true,
+            goal: None,
+        });
+    }
+    let (first, tail) = split_first_word(trimmed);
+    let lower = first.to_ascii_lowercase();
+    let (mode, goal) = if matches!(lower.as_str(), "auto" | "viewport" | "full") {
+        (
+            Some(lower),
+            if tail.is_empty() {
+                None
+            } else {
+                Some(tail.to_string())
+            },
+        )
+    } else {
+        (None, Some(trimmed.to_string()))
+    };
+    wrap_action(Action::ReadPage {
+        mode,
+        max_screens: None,
+        extract_tables: true,
+        goal,
+    })
+}
+
+fn parse_recall_memory(rest: &str) -> Result<Value, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("recall_memory 需要查询词或引用标识。".into());
+    }
+    wrap_action(Action::RecallMemory {
+        query: Some(trimmed.to_string()),
+        page_ref: None,
+        table_ref: None,
+        draft_ref: None,
+        section: None,
+        limit: None,
+    })
+}
+
+fn parse_draft_from_memory(rest: &str) -> Result<Value, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("draft_from_memory 需要生成指令。".into());
+    }
+    wrap_action(Action::DraftFromMemory {
+        instruction: trimmed.to_string(),
+        page_refs: None,
+        output_format: None,
+        max_tokens: None,
+    })
+}
+
+fn parse_paste_text(rest: &str) -> Result<Value, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("paste_text 需要粘贴内容。".into());
+    }
+    let (first, tail) = split_first_word(trimmed);
+    if !tail.is_empty() {
+        if let Ok((x, y)) = parse_abs_point_token(first) {
+            return wrap_action(Action::PasteText {
+                x: Some(x),
+                y: Some(y),
+                text: Some(tail.to_string()),
+                draft_ref: None,
+                clear_first: None,
+            });
+        }
+    }
+    wrap_action(Action::PasteText {
+        x: None,
+        y: None,
+        text: Some(trimmed.to_string()),
+        draft_ref: None,
+        clear_first: None,
+    })
+}
+
+fn parse_paste_table(rest: &str) -> Result<Value, String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("paste_table 需要 table_ref 或 TSV 内容。".into());
+    }
+    let (first, tail) = split_first_word(trimmed);
+    let (coords, payload) = if !tail.is_empty() {
+        if let Ok((x, y)) = parse_abs_point_token(first) {
+            ((Some(x), Some(y)), tail.trim())
+        } else {
+            ((None, None), trimmed)
+        }
+    } else {
+        ((None, None), trimmed)
+    };
+    if !payload.contains('\t') && !payload.contains('\n') && payload.chars().count() <= 16 {
+        wrap_action(Action::PasteTable {
+            x: coords.0,
+            y: coords.1,
+            rows: None,
+            tsv: None,
+            table_ref: Some(payload.to_string()),
+            include_headers: None,
+        })
+    } else {
+        wrap_action(Action::PasteTable {
+            x: coords.0,
+            y: coords.1,
+            rows: None,
+            tsv: Some(payload.to_string()),
+            table_ref: None,
+            include_headers: None,
+        })
+    }
 }
 
 fn parse_sleep(rest: &str) -> Result<Value, String> {

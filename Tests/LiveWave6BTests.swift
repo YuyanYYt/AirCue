@@ -113,13 +113,17 @@ import Foundation
         var cursor = TranscriptCursor()
         let p1 = SpeechPacket(text: "帮我播放这个视频，当画面", parts: [], last: false)
         let p2 = SpeechPacket(text: "帮我播放这个视频，当画面出现", parts: [], last: false)
-        try check(cursor.update(p1).isEmpty, "first partial waits for stability")
-        let emitted = cursor.update(p2)
+        try check(cursor.update(p1, speedProfile: .standard).isEmpty, "standard first partial waits for stability")
+        let emitted = cursor.update(p2, speedProfile: .standard)
         try check(emitted == ["帮我播放这个视频"], "second stable partial emits reversible lead: \(emitted)")
         try check(
             cursor.livePartial == "当画面出现" || (cursor.livePartial?.hasPrefix("当画面") == true),
             "uncommitted tail preserved in cursor.livePartial: \(String(describing: cursor.livePartial))"
         )
+        var turboCursor = TranscriptCursor()
+        try check(turboCursor.update(p1) == ["帮我播放这个视频"], "ultraFast 1-hit emits reversible lead on first partial")
+        try check(turboCursor.update(p2).isEmpty && turboCursor.livePartial == "当画面出现",
+                  "ultraFast preserves uncommitted conditional tail in livePartial without replay")
 
         // Negative safety guards: NEVER early-split irreversible leads, negated conditions, lexical compounds, or dangling leads
         try check(TranscriptCursor.earlyClause("发给张三，然后打开微信") == nil, "irreversible send lead never early-splits")

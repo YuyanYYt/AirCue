@@ -102,8 +102,10 @@ enum ResolutionTier: Equatable, Sendable {
         requiresSiteEvidence: Bool = false,
         isHighRiskOrDestructive: Bool = false,
         isMessagingOrContact: Bool = false,
-        isDenseOrCompare: Bool = false
+        isDenseOrCompare: Bool = false,
+        speedProfile: SpeedProfile = SpeedProfile.current
     ) -> ResolutionTier {
+        if speedProfile == .ultraFast && mode != .chatOnly { return .high1568 }
         if mode == .deepThink { return .high1568 }
         if isHighRiskOrDestructive || isMessagingOrContact || requiresSiteEvidence || isDenseOrCompare {
             return .high1568
@@ -176,18 +178,21 @@ final class OpenAILiveTurnRouter {
         var tombstoneCapacity: Int
 
         init(
-            prefetchDelayMs: Int = 500,
-            fallbackDelayMs: Int = 850,
+            prefetchDelayMs: Int? = nil,
+            fallbackDelayMs: Int? = nil,
             minFallbackDelayMs: Int? = nil,
             maxFallbackDelayMs: Int? = nil,
             addressedThreshold: Double = 0.6,
             actionableThreshold: Double = 0.6,
-            tombstoneCapacity: Int = 64
+            tombstoneCapacity: Int = 64,
+            speedProfile: SpeedProfile = SpeedProfile.current
         ) {
-            let safePrefetch = max(1, prefetchDelayMs)
-            let safeFallback = max(safePrefetch, fallbackDelayMs)
-            let defaultMin = min(750, safeFallback)
-            let defaultMax = max(1800, safeFallback)
+            let defaultPrefetch = (speedProfile == .ultraFast) ? 0 : 500
+            let defaultFallback = (speedProfile == .ultraFast) ? 220 : 850
+            let safePrefetch = max(0, prefetchDelayMs ?? defaultPrefetch)
+            let safeFallback = max(1, max(safePrefetch, fallbackDelayMs ?? defaultFallback))
+            let defaultMin = min(speedProfile == .ultraFast ? 140 : 750, safeFallback)
+            let defaultMax = max(speedProfile == .ultraFast ? 450 : 1800, safeFallback)
             self.prefetchDelayMs = safePrefetch
             self.fallbackDelayMs = safeFallback
             self.minFallbackDelayMs = max(1, min(safeFallback, minFallbackDelayMs ?? defaultMin))
@@ -236,6 +241,7 @@ final class OpenAILiveTurnRouter {
         var releaseSent = false
         var negationPoisoned = false
         var earlyClauseDispatched = false
+        var committedAhead = false
         var prefetched = false
         var pendingAddressed: Double?
         var pendingActionable: Double?
@@ -263,8 +269,14 @@ final class OpenAILiveTurnRouter {
     var onSpeechEnded: ((_ epoch: Int) -> Void)?
     var onPrepareCapture: ((_ epoch: Int) -> Void)?
     var onHeard: ((String) -> Void)?
+    /// Model-driven mid-speech partial callback (`(turnEpoch, partialTranscript)`), zero regex filtering.
+    var onMidSpeechPartial: ((Int, String) -> Void)?
     var onEarlyPartial: ((_ epoch: Int, _ partial: String) -> Void)?
     var onEarlyClause: ((_ epoch: Int, _ clause: String, _ anchor: Timeline.Anchor) -> Void)?
+    /// Invoked under `SpeedProfile.ultraFast` when an actionable Decisions trigger verdict arrives before
+    /// `transcriptSettled`, promoting an in-flight/staged speculative planner immediately (`commitAhead`).
+    /// Return `true` when speculative promotion succeeded for `turnEpoch`.
+    var onCommitAhead: ((_ turnEpoch: Int, _ partialUtterance: String, _ mode: LiveExecutionMode, _ delegationID: String?) -> Bool)?
     var onHardStop: ((String) -> Void)?
     /// Returns `true` ONLY when an active held mouse gesture was actually released.
     var onRelease: ((String, Bool) -> Bool)?
@@ -305,6 +317,7 @@ final class OpenAILiveTurnRouter {
     private var activeTurn: TurnState?
     private var lastChatOnlyEpoch: Int?
     private var lastChatOnlyOutput = ""
+    private var lastCommittedAheadEpoch: Int?
     private var cancelledTurnEpoch: Int?
     private var awaitingLateDoneForEpoch: Int?
     private var watermark: MonotonicTurnWatermark
@@ -341,13 +354,14 @@ final class OpenAILiveTurnRouter {
     }
 
     convenience init(
-        prefetchDelayMs: Int = 500,
-        fallbackDelayMs: Int = 850,
+        prefetchDelayMs: Int? = nil,
+        fallbackDelayMs: Int? = nil,
         minFallbackDelayMs: Int? = nil,
         maxFallbackDelayMs: Int? = nil,
         addressedThreshold: Double = 0.6,
         actionableThreshold: Double = 0.6,
-        tombstoneCapacity: Int = 64
+        tombstoneCapacity: Int = 64,
+        speedProfile: SpeedProfile = SpeedProfile.current
     ) {
         self.init(
             timing: TimingConfig(
@@ -357,9 +371,17 @@ final class OpenAILiveTurnRouter {
                 maxFallbackDelayMs: maxFallbackDelayMs,
                 addressedThreshold: addressedThreshold,
                 actionableThreshold: actionableThreshold,
-                tombstoneCapacity: tombstoneCapacity
+                tombstoneCapacity: tombstoneCapacity,
+                speedProfile: speedProfile
             )
         )
+    }
+
+    func didCommitAhead(forEpoch epoch: Int) -> Bool {
+        if let turn = activeTurn, turn.epoch == epoch, turn.committedAhead {
+            return true
+        }
+        return lastCommittedAheadEpoch == epoch
     }
 
     // MARK: - Public Lifecycle
@@ -392,6 +414,7 @@ final class OpenAILiveTurnRouter {
         adaptiveFallbackDelayMs = timing.fallbackDelayMs
         lastChatOnlyEpoch = nil
         lastChatOnlyOutput = ""
+        lastCommittedAheadEpoch = nil
         cancelledTurnEpoch = nil
         awaitingLateDoneForEpoch = nil
         watermark.reset()
@@ -490,9 +513,12 @@ final class OpenAILiveTurnRouter {
         }
         turn.pendingMode = verdict.mode
 
-        // Never dispatch truncated mid-sentence speech before transcript settles; cache until settled.
+        // Under `.ultraFast`, immediately promote an in-flight speculative planner (`commitAhead`)
+        // instead of blocking on `transcriptSettled`, while keeping final dispatch guarded by settlement.
         if turn.transcriptSettled {
             evaluateCombinedVerdict(for: turn, explicitVerdict: verdict)
+        } else {
+            tryCommitAheadIfEligible(for: turn, explicitVerdict: verdict)
         }
     }
 
@@ -514,10 +540,14 @@ final class OpenAILiveTurnRouter {
         awaitingLateDoneForEpoch = nil
         lastChatOnlyEpoch = nil
         lastChatOnlyOutput = ""
+        lastCommittedAheadEpoch = nil
         currentTurnEpoch += 1
         let turn = TurnState(epoch: currentTurnEpoch, itemID: normalizedNonEmpty(itemID))
         activeTurn = turn
         onSpeechBegan?(turn.epoch, turn.anchor)
+        if timing.prefetchDelayMs == 0 {
+            onPrepareCapture?(turn.epoch)
+        }
         return turn
     }
 
@@ -626,8 +656,23 @@ final class OpenAILiveTurnRouter {
             return
         }
 
-        // Streaming L1 ("边说边做"): safe reversible early-partial & early-clause hooks while speech is open.
+        // Streaming L1 ("边说边做"): 100% model-driven mid-speech delta forwarding + safe reversible early-clause hooks.
         let livePartial = turn.inputTranscript.trimmed
+        if !delta.isEmpty, !livePartial.isEmpty {
+            onMidSpeechPartial?(turn.epoch, livePartial)
+        }
+        if timing.prefetchDelayMs == 0,
+           turn.armedAt != nil,
+           !turn.prefetched,
+           !livePartial.isEmpty,
+           Self.noiseIgnoreReason(for: livePartial) == nil {
+            turn.prefetched = true
+            onSilentLocalPrefetch?(turn.epoch)
+        }
+        if !turn.transcriptSettled,
+           (turn.pendingAddressed != nil || turn.pendingActionable != nil || turn.pendingMode != nil) {
+            tryCommitAheadIfEligible(for: turn, explicitVerdict: nil)
+        }
         if !turn.speechStopped,
            !livePartial.isEmpty,
            !AssistantSurface.isLikelyBubbleOrSurfacePrefix(livePartial) {
@@ -823,6 +868,8 @@ final class OpenAILiveTurnRouter {
                 evaluateCombinedVerdict(for: turn, explicitVerdict: nil)
                 if turn.resolution != nil { return }
             }
+        } else if turn.pendingAddressed != nil || turn.pendingActionable != nil || turn.pendingMode != nil {
+            tryCommitAheadIfEligible(for: turn, explicitVerdict: nil)
         }
 
         armTimeoutsIfNeeded(for: turn)
@@ -852,6 +899,8 @@ final class OpenAILiveTurnRouter {
         guard parseTriggerDecisions(from: event, into: turn) else { return }
         if turn.transcriptSettled {
             evaluateCombinedVerdict(for: turn, explicitVerdict: nil)
+        } else {
+            tryCommitAheadIfEligible(for: turn, explicitVerdict: nil)
         }
     }
 
@@ -1099,6 +1148,36 @@ final class OpenAILiveTurnRouter {
         LiveLocalPreRouter.noiseIgnoreReason(for: text, filterStandaloneFiller: true)
     }
 
+    private func tryCommitAheadIfEligible(for turn: TurnState, explicitVerdict: LiveTriggerVerdict?) {
+        guard SpeedProfile.current == .ultraFast,
+              turn.resolution == nil,
+              !turn.committedAhead,
+              let commitAheadHandler = onCommitAhead else {
+            return
+        }
+        if checkImmediateStopOrRelease(for: turn, final: false) != .none {
+            return
+        }
+        let partial = turn.inputTranscript.trimmed
+        guard !partial.isEmpty,
+              Self.noiseIgnoreReason(for: partial) == nil,
+              !AssistantSurface.isLikelyBubbleOrSurfacePrefix(partial) else {
+            return
+        }
+        let addressed = explicitVerdict?.addressed ?? turn.pendingAddressed
+        let actionable = explicitVerdict?.actionable ?? turn.pendingActionable
+        let mode = explicitVerdict?.mode ?? turn.pendingMode
+        guard let addressed, addressed >= timing.addressedThreshold,
+              let actionable, actionable >= timing.actionableThreshold,
+              let mode, (mode == .directFast || mode == .deepThink) else {
+            return
+        }
+        if commitAheadHandler(turn.epoch, partial, mode, turn.delegationID) {
+            turn.committedAhead = true
+            lastCommittedAheadEpoch = turn.epoch
+        }
+    }
+
     private func evaluateCombinedVerdict(for turn: TurnState, explicitVerdict: LiveTriggerVerdict?) {
         guard turn.resolution == nil, turn.transcriptSettled else { return }
 
@@ -1201,20 +1280,30 @@ final class OpenAILiveTurnRouter {
     // MARK: - Two-Tier Timeout (500ms Silent Prefetch -> 850ms CAS Fallback)
 
     private func armTimeoutsIfNeeded(for turn: TurnState) {
-        guard activeTurn === turn, turn.resolution == nil, turn.armedAt == nil else { return }
-        turn.armedAt = ContinuousClock.now
+        guard activeTurn === turn, turn.resolution == nil else { return }
         let prefetchMs = timing.prefetchDelayMs
-        let fallbackMs = max(prefetchMs, adaptiveFallbackDelayMs)
-
-        turn.prefetchTask = Task { [weak self, weak turn] in
-            try? await Task.sleep(for: .milliseconds(prefetchMs))
-            guard !Task.isCancelled, let self, let turn,
-                  self.activeTurn === turn, turn.resolution == nil, !turn.prefetched else { return }
+        if prefetchMs <= 0, !turn.prefetched {
             let utterance = turn.inputTranscript.trimmed
-            guard !utterance.isEmpty,
-                  Self.noiseIgnoreReason(for: utterance) == nil else { return }
-            turn.prefetched = true
-            self.onSilentLocalPrefetch?(turn.epoch)
+            if !utterance.isEmpty, Self.noiseIgnoreReason(for: utterance) == nil {
+                turn.prefetched = true
+                onSilentLocalPrefetch?(turn.epoch)
+            }
+        }
+        guard turn.armedAt == nil else { return }
+        turn.armedAt = ContinuousClock.now
+        let fallbackMs = max(1, max(prefetchMs, adaptiveFallbackDelayMs))
+
+        if prefetchMs > 0 {
+            turn.prefetchTask = Task { [weak self, weak turn] in
+                try? await Task.sleep(for: .milliseconds(prefetchMs))
+                guard !Task.isCancelled, let self, let turn,
+                      self.activeTurn === turn, turn.resolution == nil, !turn.prefetched else { return }
+                let utterance = turn.inputTranscript.trimmed
+                guard !utterance.isEmpty,
+                      Self.noiseIgnoreReason(for: utterance) == nil else { return }
+                turn.prefetched = true
+                self.onSilentLocalPrefetch?(turn.epoch)
+            }
         }
 
         turn.fallbackTask = Task { [weak self, weak turn] in

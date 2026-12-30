@@ -16,7 +16,32 @@ import Foundation
 /// Every queued action still flows through the main loop's `Core.review`, `LiveDispatchGate`,
 /// `StepFence`, and `DestructiveGuard` checks before dispatch.
 struct ActionBatch: Sendable {
-    static let maxTotalSteps = 4
+    enum SurfaceProfile: Equatable, Sendable {
+        case standard
+        case spreadsheetGrid
+
+        static func detect(for frame: Observation) -> SurfaceProfile {
+            if frame.ax.focusedRole == "AXSheet" || frame.ax.hasModalOrSheet {
+                return .standard
+            }
+            let b = frame.bundle.trimmed.lowercased()
+            let spreadsheetBundles = [
+                "com.microsoft.excel",
+                "com.apple.iwork.numbers",
+                "com.kingsoft.wpsoffice",
+                "org.libreoffice.script"
+            ]
+            if spreadsheetBundles.contains(where: { b == $0 || b.hasPrefix($0 + ".") }) {
+                return .spreadsheetGrid
+            }
+            return .standard
+        }
+    }
+
+    static let maxTurboSteps = 16
+    static var maxTotalSteps: Int {
+        SpeedProfile.current == .ultraFast ? maxTurboSteps : 4
+    }
     private static let editableRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
     ]
@@ -25,6 +50,9 @@ struct ActionBatch: Sendable {
     ]
     private static let allowedFirstKeyChords: Set<String> = [
         "CMD+A", "TAB", "CMD+L", "CMD+F"
+    ]
+    private static let allowedSpreadsheetKeyChords: Set<String> = [
+        "RETURN", "CMD+A", "TAB", "UP", "DOWN", "LEFT", "RIGHT", "ESC"
     ]
     private static let bannedBatchKeys: Set<String> = [
         "SHIFT+TAB",
@@ -44,6 +72,8 @@ struct ActionBatch: Sendable {
     private let windowBounds: CGRect
     private let controls: [AXItem]
     private let startGateGeneration: UInt64?
+    private let surfaceProfile: SurfaceProfile
+    private let startedAsDetectedSpreadsheet: Bool
     private var awaitingFeedback: Bool
     private var lastFeedbackEvidence: ActionFeedback.Evidence?
     private var lastFeedbackChanged = true
@@ -59,12 +89,44 @@ struct ActionBatch: Sendable {
         return LiveOperation.normalizedChord(keys)
     }
 
+    private static func resolvedSurfaceProfile(_ explicit: SurfaceProfile, for frame: Observation) -> SurfaceProfile {
+        if frame.ax.focusedRole == "AXSheet" || frame.ax.hasModalOrSheet {
+            return .standard
+        }
+        if explicit == .spreadsheetGrid {
+            return .spreadsheetGrid
+        }
+        if SpeedProfile.current == .ultraFast && SurfaceProfile.detect(for: frame) == .spreadsheetGrid {
+            return .spreadsheetGrid
+        }
+        return .standard
+    }
+
+    private static func scrollsShareDirection(_ a: Action, _ b: Action) -> Bool {
+        let dx1 = a.dx ?? 0
+        let dy1 = a.dy ?? 0
+        let dx2 = b.dx ?? 0
+        let dy2 = b.dy ?? 0
+        guard (dx1 != 0 || dy1 != 0) && (dx2 != 0 || dy2 != 0) else { return false }
+        let sameY: Bool = {
+            if dy1 == 0 && dy2 == 0 { return true }
+            return (dy1 > 0 && dy2 > 0) || (dy1 < 0 && dy2 < 0)
+        }()
+        let sameX: Bool = {
+            if dx1 == 0 && dx2 == 0 { return true }
+            return (dx1 > 0 && dx2 > 0) || (dx1 < 0 && dx2 < 0)
+        }()
+        return sameX && sameY
+    }
+
     init?(
         actions: [Action],
         in frame: Observation,
         gateGeneration: UInt64?,
-        secureEventInput: Bool = IsSecureEventInputEnabled()
+        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        surfaceProfile: SurfaceProfile = .standard
     ) {
+        let effectiveSurface = Self.resolvedSurfaceProfile(surfaceProfile, for: frame)
         // Completely ban micro-batching (e.g. [click, text, RETURN]) on R2 verified opaque zero-AX surfaces
         // while keeping R1 rich-AX batching 100% fast and intact.
         guard TextInputGate.classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
@@ -73,13 +135,21 @@ struct ActionBatch: Sendable {
         guard actions.count >= 2, actions.count <= Self.maxTotalSteps,
               let first = actions.first else { return nil }
         let tail = Array(actions.dropFirst())
-        guard Self.isBatchAllowed(first: first, tail: tail, in: frame, secureEventInput: secureEventInput) else { return nil }
+        guard Self.isBatchAllowed(
+            first: first,
+            tail: tail,
+            in: frame,
+            secureEventInput: secureEventInput,
+            surfaceProfile: effectiveSurface
+        ) else { return nil }
         if Self.normalizedChord(of: first) == "TAB" {
-            guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
-                  let origin = frame.ax.focusedFrame else { return nil }
-            self.tabOriginFocusedFrame = origin
+            if effectiveSurface != .spreadsheetGrid {
+                guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
+                      let origin = frame.ax.focusedFrame else { return nil }
+                self.tabOriginFocusedFrame = origin
+                self.pendingPostTabCheck = true
+            }
             self.lastDispatchedChord = "TAB"
-            self.pendingPostTabCheck = true
         }
         self.remaining = tail
         self.bundle = frame.bundle
@@ -89,6 +159,8 @@ struct ActionBatch: Sendable {
         self.windowBounds = frame.effectiveWindowBounds
         self.controls = frame.ax.items
         self.startGateGeneration = gateGeneration
+        self.surfaceProfile = effectiveSurface
+        self.startedAsDetectedSpreadsheet = (SurfaceProfile.detect(for: frame) == .spreadsheetGrid)
         self.awaitingFeedback = first.effect
     }
 
@@ -96,28 +168,41 @@ struct ActionBatch: Sendable {
         first: Action,
         tail: [Action],
         in frame: Observation,
-        secureEventInput: Bool = IsSecureEventInputEnabled()
+        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        surfaceProfile: SurfaceProfile = .standard
     ) -> Bool {
+        let effectiveSurface = resolvedSurfaceProfile(surfaceProfile, for: frame)
+        let isSpreadsheet = effectiveSurface == .spreadsheetGrid
+        let isTurbo = SpeedProfile.current == .ultraFast
         guard TextInputGate.classify(frame, secureEventInput: secureEventInput) != .r2VerifiedOpaqueZeroAX else {
             return false
         }
         guard !tail.isEmpty, tail.count + 1 <= maxTotalSteps else { return false }
         // First action must be safe, non-destructive, and not cross-app/drag/close/terminal.
-        let allowedFirstKinds: Set<Kind> = [.click, .clickElement, .text, .key]
+        var allowedFirstKinds: Set<Kind> = [.click, .clickElement, .text, .key]
+        if isTurbo {
+            allowedFirstKinds.insert(.scroll)
+        }
         guard allowedFirstKinds.contains(first.kind),
               !isDangerousInBatch(first, in: frame) else { return false }
         if first.kind == .key {
             guard let chord = normalizedChord(of: first),
-                  !bannedBatchKeys.contains(chord),
-                  allowedFirstKeyChords.contains(chord) else { return false }
+                  !bannedBatchKeys.contains(chord) else { return false }
+            let allowedFirst = isSpreadsheet
+                ? allowedFirstKeyChords.union(allowedSpreadsheetKeyChords)
+                : allowedFirstKeyChords
+            guard allowedFirst.contains(chord) else { return false }
         }
         let allActions = [first] + tail
         let allChords = allActions.compactMap(normalizedChord)
         let tabCount = allChords.filter { $0 == "TAB" }.count
-        if tabCount > 1 { return false }
-        if tabCount > 0 && allChords.contains(where: { $0 == "RETURN" || $0.hasSuffix("+RETURN") }) {
+        let maxTabs = isSpreadsheet ? 12 : 1
+        if tabCount > maxTabs { return false }
+        if !isSpreadsheet && tabCount > 0 && allChords.contains(where: { $0 == "RETURN" || $0.hasSuffix("+RETURN") }) {
             return false
         }
+        var scrollCount = first.kind == .scroll ? 1 : 0
+        var prevScroll: Action? = first.kind == .scroll ? first : nil
         for (offset, act) in tail.enumerated() {
             // Strictly ban a second click, drag, activate, close, terminal, or destructive step.
             switch act.kind {
@@ -127,8 +212,20 @@ struct ActionBatch: Sendable {
                 guard !isDangerousInBatch(act, in: frame),
                       let chord = normalizedChord(of: act) else { return false }
                 guard !bannedBatchKeys.contains(chord) else { return false }
-                // Only allow safe editor selection (`CMD+A`), plain `RETURN`, or single-line form `TAB`.
-                guard chord == "RETURN" || chord == "CMD+A" || chord == "TAB" else { return false }
+                if isSpreadsheet {
+                    guard allowedSpreadsheetKeyChords.contains(chord) else { return false }
+                } else {
+                    // Only allow safe editor selection (`CMD+A`), plain `RETURN`, or single-line form `TAB`.
+                    guard chord == "RETURN" || chord == "CMD+A" || chord == "TAB" else { return false }
+                }
+            case .scroll:
+                guard isTurbo, !isDangerousInBatch(act, in: frame) else { return false }
+                scrollCount += 1
+                guard scrollCount <= 3 else { return false }
+                if let prev = prevScroll {
+                    guard scrollsShareDirection(prev, act) else { return false }
+                }
+                prevScroll = act
             case .wait:
                 let ms = act.ms ?? 400
                 guard offset == 0,
@@ -203,7 +300,7 @@ struct ActionBatch: Sendable {
             if [.click, .clickElement].contains(action.kind) && remaining.first?.kind != .wait {
                 return drainRemaining()
             }
-            if action.kind == .text || action.kind == .key {
+            if action.kind == .text || action.kind == .key || action.kind == .scroll {
                 return drainRemaining()
             }
         }
@@ -240,6 +337,17 @@ struct ActionBatch: Sendable {
             return nil
         }
 
+        // Circuit Breaker 2b: Modal dialog / sheet opened mid-batch inside the same parent window.
+        if frame.ax.focusedRole == "AXSheet" || frame.ax.hasModalOrSheet {
+            abortBatch()
+            return nil
+        }
+        if surfaceProfile == .spreadsheetGrid && startedAsDetectedSpreadsheet &&
+            SurfaceProfile.detect(for: frame) != .spreadsheetGrid {
+            abortBatch()
+            return nil
+        }
+
         // Circuit Breaker 3: Secure / password input protection (including Web/Electron protected items).
         guard !frame.ax.secure, !secureEventInput,
               frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
@@ -258,8 +366,10 @@ struct ActionBatch: Sendable {
         let hadPendingPostTabCheck = pendingPostTabCheck
         var nextTabOrigin: CGRect?
 
-        // Sticky Post-TAB Guard + Circuit Breaker 4: ANY action following a dispatched TAB must pass full focus-move verification.
-        if hadPendingPostTabCheck {
+        // Sticky Post-TAB Guard + Circuit Breaker 4: ANY action following a dispatched TAB must pass full focus-move verification
+        // on standard forms; spreadsheet grids bypass singleLineEditableRoles & tabOriginFocusedFrame aborts while keeping
+        // windowID/pid/title/bounds/gate/secure locks.
+        if hadPendingPostTabCheck && surfaceProfile != .spreadsheetGrid {
             guard lastFeedbackEvidence == .focus,
                   Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
                   let curr = frame.ax.focusedFrame,
@@ -270,41 +380,51 @@ struct ActionBatch: Sendable {
                 return nil
             }
         } else if candidate.kind == .text {
-            let decision = TextInputGate.evaluate(
-                text: candidate.text ?? "",
-                in: frame,
-                license: license,
-                secureEventInput: secureEventInput,
-                strictMode: true
-            )
-            guard case .allow(let src, _) = decision,
-                  src != .visualCaretFocus, src != .opaqueLocalEditState else {
-                abortBatch()
-                return nil
-            }
-            if src != .positiveKeypadWindow {
-                let focusConfirmed: Bool
-                switch lastDispatchedKind {
-                case .click, .clickElement:
-                    focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady ||
-                        (src == .clickedEditableControl && lastFeedbackChanged)
-                case .key:
-                    focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
-                        lastFeedbackEvidence == .focusReady || lastFeedbackChanged
-                case .text:
-                    focusConfirmed = lastFeedbackChanged
-                default:
-                    focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
-                }
-                guard focusConfirmed else {
+            if surfaceProfile == .spreadsheetGrid {
+                guard !TextInputGate.isHighRiskOpaqueEnvironment(
+                    bundle: frame.bundle,
+                    windowTitle: frame.ax.windowTitle
+                ) else {
                     abortBatch()
                     return nil
+                }
+            } else {
+                let decision = TextInputGate.evaluate(
+                    text: candidate.text ?? "",
+                    in: frame,
+                    license: license,
+                    secureEventInput: secureEventInput,
+                    strictMode: true
+                )
+                guard case .allow(let src, _) = decision,
+                      src != .visualCaretFocus, src != .opaqueLocalEditState else {
+                    abortBatch()
+                    return nil
+                }
+                if src != .positiveKeypadWindow {
+                    let focusConfirmed: Bool
+                    switch lastDispatchedKind {
+                    case .click, .clickElement:
+                        focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady ||
+                            (src == .clickedEditableControl && lastFeedbackChanged)
+                    case .key:
+                        focusConfirmed = lastFeedbackEvidence == .editor || lastFeedbackEvidence == .focus ||
+                            lastFeedbackEvidence == .focusReady || lastFeedbackChanged
+                    case .text:
+                        focusConfirmed = lastFeedbackChanged
+                    default:
+                        focusConfirmed = lastFeedbackEvidence == .focus || lastFeedbackEvidence == .focusReady
+                    }
+                    guard focusConfirmed else {
+                        abortBatch()
+                        return nil
+                    }
                 }
             }
         }
 
-        // Pre-TAB Guard: TAB may only dispatch from a verified single-line editable field with known bounds.
-        if candidateChord == "TAB" {
+        // Pre-TAB Guard: TAB may only dispatch from a verified single-line editable field with known bounds on standard forms.
+        if candidateChord == "TAB" && surfaceProfile != .spreadsheetGrid {
             guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
                   let origin = frame.ax.focusedFrame else {
                 abortBatch()

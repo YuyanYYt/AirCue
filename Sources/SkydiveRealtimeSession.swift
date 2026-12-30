@@ -1,7 +1,9 @@
 import AppKit
+import AVFoundation
 import Foundation
 import CoreGraphics
 import Carbon
+import Speech
 import LiveKitWebRTC
 
 /// Skydive `rtc_reservation` pre-connection pool.
@@ -58,6 +60,7 @@ actor WebRTCReservationPool {
         坐标规范：所有 x、y 为相对当前整个显示器左上角的 0 到 1000 整数（0..1000）。
         执行规则：
         - 凡是要操控电脑（点击、输入、滚动、拖动、快捷键、切换应用、标注），必须调用 operate 工具，每步只调用一次。
+        - 识别到操作意图时立即先发出工具调用，不要先口播冗长客套话。
         - 每次收到 function_call_output 后，对照最新 H.264 视频画面验证上一步是否生效，再决定下一步；不要重复已经生效的动作。
         - 任务完成时必须调用 operate(kind="done", summary="...")；需要用户补充或确认时调用 operate(kind="ask", question="...")。
         - 如果用户只是闲聊、提问或画面问答且不需要点击操控电脑，立即调用 operate(kind="done", summary="直接自然友好的中文回答")。
@@ -67,7 +70,10 @@ actor WebRTCReservationPool {
 
     static func sessionConfig(guideMode: Bool, voiceReply: Bool, apps: [String],
                               route: WebRTCRoute = .sharingOff, memorySummary: String = "",
-                              directPolicy: LiveDirectPolicy) -> [String: Any] {
+                              directPolicy: LiveDirectPolicy,
+                              dialect: LiveWireDialect = .legacyRealtime,
+                              endpoint: String = "",
+                              model: String = "") -> [String: Any] {
         // Share only a compact capability summary with Live (zero private paths or direct input APIs).
         let safeApps = apps.compactMap { raw -> String? in
             let item = raw.trimmed
@@ -86,15 +92,25 @@ actor WebRTCReservationPool {
             ? LiveDecision.directive(guide: guideMode, json: route == .liveJSON, appSummary: summary,
                                      memorySummary: safeMemory, policy: directPolicy)
             : "你是全双工语音指令接收通道。仅回复「好」，不展开说明。"
-        return [
+        let silenceDurationMs = SpeedProfile.current == .ultraFast ? 180 : 240
+        var config: [String: Any] = [
             "modalities": voiceReply ? ["text", "audio"] : ["text"],
             "instructions": instructions,
             "turn_detection": [
                 "type": "server_vad", "threshold": 0.52,
-                "prefix_padding_ms": 140, "silence_duration_ms": 240
+                "prefix_padding_ms": 140, "silence_duration_ms": silenceDurationMs
             ],
             "tools": route == .liveTools ? LiveDecision.tools(guide: guideMode, policy: directPolicy) : []
         ]
+        let lowerEndpoint = endpoint.lowercased()
+        let lowerModel = model.lowercased()
+        let isBailianOrUnspecified = lowerEndpoint.contains("aliyuncs.com")
+            || lowerModel.contains("qwen")
+            || (endpoint.isEmpty && model.isEmpty)
+        if dialect != .openaiLiveV1 && isBailianOrUnspecified {
+            config["input_audio_transcription"] = ["model": "gummy-realtime-v1"]
+        }
+        return config
     }
 
     static func sessionConfig(guideMode: Bool, voiceReply: Bool, apps: [String],
@@ -146,7 +162,8 @@ actor WebRTCReservationPool {
         func update(_ next: WebRTCRoute) async throws {
             let config = sessionConfig(guideMode: guideMode, voiceReply: voiceReply, apps: apps,
                                        route: next, memorySummary: next.live ? normalizedMemory : "",
-                                       directPolicy: directPolicy)
+                                       directPolicy: directPolicy, dialect: peer.dialect,
+                                       endpoint: peer.endpoint, model: peer.model)
             try await peer.updateSessionAndAwaitAck(config)
             try Task.checkCancellation()
         }
@@ -227,7 +244,8 @@ actor WebRTCReservationPool {
                  guideMode: Bool, voiceReply: Bool, apps: [String], screenAllowed: Bool = false,
                  memorySummary: String = "", directPolicy: LiveDirectPolicy,
                  onPersist: (@Sendable (String, String, String) -> Void)? = nil) async {
-        guard LiveWireDialect.infer(baseURL: endpoint, model: model, realtimeURLOverride: realtimeURLOverride).allowsWarmReservation else { return }
+        let resolvedDialect = LiveWireDialect.infer(baseURL: endpoint, model: model, realtimeURLOverride: realtimeURLOverride)
+        guard resolvedDialect.allowsWarmReservation else { return }
         let sig = Signature(endpoint: endpoint, model: model, realtimeURLOverride: realtimeURLOverride,
                             guideMode: guideMode, voiceReply: voiceReply, screenAllowed: screenAllowed,
                             hasApps: !apps.isEmpty, directPolicy: directPolicy)
@@ -242,10 +260,24 @@ actor WebRTCReservationPool {
         defer { if revision == reservationRevision { reserving = nil } }
 
         do {
-            let peer = try SkydiveWebRTCPeer(endpoint: endpoint, model: model, realtimeURLOverride: realtimeURLOverride, videoDirection: .sendOnly)
+            let peer = try SkydiveWebRTCPeer(
+                endpoint: endpoint,
+                model: model,
+                realtimeURLOverride: realtimeURLOverride,
+                dialect: resolvedDialect,
+                videoDirection: .sendOnly
+            )
             let ready: Ready
             do {
-                try await peer.connect(apiKey: apiKey)
+                let openAISession: [String: Any]? = (resolvedDialect == .openaiLiveV1)
+                    ? SkydiveRealtimeCoordinator.buildOpenAILiveSessionPayload(
+                        model: model,
+                        guideMode: guideMode,
+                        apps: apps,
+                        memorySummary: memorySummary
+                    )
+                    : nil
+                try await peer.connect(apiKey: apiKey, openAISession: openAISession)
                 ready = try await Self.handshakeAndConfigure(peer: peer, guideMode: guideMode, voiceReply: voiceReply,
                                                              apps: apps, screenAllowed: screenAllowed, apiKey: apiKey,
                                                              override: realtimeURLOverride, memorySummary: memorySummary,
@@ -308,6 +340,202 @@ actor WebRTCReservationPool {
         if let entry = reserved {
             entry.ready.peer.close()
             reserved = nil
+        }
+    }
+}
+
+/// Lightweight on-device mid-speech companion tap fed directly from WebRTC's post-AEC float PCM stream.
+/// Zero second `AVAudioEngine`, zero AEC disruption, and strictly read-only authorization check (never prompts).
+private final class PostAECPartialSpeechTap: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.aircue.mac.post-aec-speech", qos: .utility)
+    private var active = false
+    private var generation: UInt64 = 0
+    private var lastAttemptAt: TimeInterval = 0
+    private var recognizer: SFSpeechRecognizer?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var cachedFormat: AVAudioFormat?
+    private var onPartial: (@MainActor (String) -> Void)?
+
+    deinit {
+        stop()
+    }
+
+    func attach(onPartial: @escaping @MainActor (String) -> Void) {
+        guard SpeedProfile.current == .ultraFast,
+              SFSpeechRecognizer.authorizationStatus() == .authorized,
+              !AudioInputGuard.shared.isScreenLocked else {
+            stop()
+            return
+        }
+        let (oldReq, oldTask, gen) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, UInt64) in
+            self.active = true
+            self.generation &+= 1
+            self.onPartial = onPartial
+            self.lastAttemptAt = 0
+            let r = self.request
+            let t = self.task
+            self.request = nil
+            self.task = nil
+            return (r, t, self.generation)
+        }
+        oldReq?.endAudio()
+        oldTask?.cancel()
+        queue.async { [weak self] in
+            self?.ensureTaskOrStart(expectedGeneration: gen)
+        }
+    }
+
+    func resetUtterance() {
+        let (oldReq, oldTask, gen) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, UInt64?) in
+            guard active else { return (nil, nil, nil) }
+            generation &+= 1
+            let r = request
+            let t = task
+            request = nil
+            task = nil
+            lastAttemptAt = 0
+            return (r, t, generation)
+        }
+        oldReq?.endAudio()
+        oldTask?.cancel()
+        if let gen {
+            queue.async { [weak self] in
+                self?.ensureTaskOrStart(expectedGeneration: gen)
+            }
+        }
+    }
+
+    func stop() {
+        let (oldReq, oldTask) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
+            active = false
+            generation &+= 1
+            onPartial = nil
+            let r = request
+            let t = task
+            request = nil
+            task = nil
+            recognizer = nil
+            cachedFormat = nil
+            return (r, t)
+        }
+        oldReq?.endAudio()
+        oldTask?.cancel()
+    }
+
+    func feed(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double) {
+        guard let base = samples.baseAddress, samples.count > 0,
+              sampleRate.isFinite, sampleRate > 0 else { return }
+        let snapshot: (gen: UInt64, cachedFormat: AVAudioFormat?, needsStart: Bool)? = lock.withLock {
+            guard active, SpeedProfile.current == .ultraFast else { return nil }
+            return (generation, cachedFormat, request == nil || task == nil)
+        }
+        guard let snapshot, !AudioInputGuard.shared.isScreenLocked else { return }
+
+        let format: AVAudioFormat
+        if let existing = snapshot.cachedFormat, existing.sampleRate == sampleRate {
+            format = existing
+        } else if let created = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false) {
+            format = created
+            lock.withLock {
+                if self.active && self.generation == snapshot.gen {
+                    self.cachedFormat = created
+                }
+            }
+        } else {
+            return
+        }
+        let frameCount = AVAudioFrameCount(samples.count)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+              let dst = pcm.floatChannelData?[0] else { return }
+        pcm.frameLength = frameCount
+        memcpy(dst, base, samples.count * MemoryLayout<Float>.stride)
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            if snapshot.needsStart {
+                self.ensureTaskOrStart(expectedGeneration: snapshot.gen)
+            }
+            let req = self.lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
+                guard self.active, self.generation == snapshot.gen else { return nil }
+                return self.request
+            }
+            req?.append(pcm)
+        }
+    }
+
+    private func ensureTaskOrStart(expectedGeneration: UInt64) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let (shouldProceed, existingRec) = lock.withLock { () -> (Bool, SFSpeechRecognizer?) in
+            guard active, generation == expectedGeneration else { return (false, nil) }
+            if request != nil && task != nil { return (false, nil) }
+            if lastAttemptAt > 0, (now - lastAttemptAt) < 2.0 { return (false, nil) }
+            lastAttemptAt = now
+            return (true, recognizer)
+        }
+        guard shouldProceed,
+              SpeedProfile.current == .ultraFast,
+              SFSpeechRecognizer.authorizationStatus() == .authorized,
+              !AudioInputGuard.shared.isScreenLocked else { return }
+
+        let rec = existingRec ?? SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+        guard let rec, rec.isAvailable, rec.supportsOnDeviceRecognition else { return }
+
+        let req = SFSpeechAudioBufferRecognitionRequest()
+        req.shouldReportPartialResults = true
+        req.requiresOnDeviceRecognition = true
+
+        let installed = lock.withLock { () -> Bool in
+            guard active, generation == expectedGeneration else { return false }
+            self.recognizer = rec
+            self.request = req
+            return true
+        }
+        guard installed else { return }
+
+        let recognitionTask = rec.recognitionTask(with: req) { [weak self] result, error in
+            guard let self else { return }
+            if let result {
+                let text = result.bestTranscription.formattedString.trimmed
+                if !text.isEmpty {
+                    let callback = self.lock.withLock { () -> (@MainActor (String) -> Void)? in
+                        guard self.active, self.generation == expectedGeneration else { return nil }
+                        return self.onPartial
+                    }
+                    if let callback {
+                        Task { @MainActor in
+                            callback(text)
+                        }
+                    }
+                }
+                if result.isFinal {
+                    self.lock.withLock {
+                        if self.generation == expectedGeneration {
+                            self.request = nil
+                            self.task = nil
+                        }
+                    }
+                }
+            }
+            if error != nil {
+                self.lock.withLock {
+                    if self.generation == expectedGeneration {
+                        self.request = nil
+                        self.task = nil
+                    }
+                }
+            }
+        }
+
+        let kept = lock.withLock { () -> Bool in
+            guard active, generation == expectedGeneration, self.request === req else { return false }
+            self.task = recognitionTask
+            return true
+        }
+        if !kept {
+            req.endAudio()
+            recognitionTask.cancel()
         }
     }
 }
@@ -746,6 +974,10 @@ final class SkydiveRealtimeCoordinator {
         )
     }
     private var eventLoopTask: Task<Void, Never>?
+    private var routerEventTask: Task<Void, Never>?
+    private var routerEventCont: AsyncStream<[String: Any]>.Continuation?
+    private let postAECTap = PostAECPartialSpeechTap()
+    private var lastServerMidSpeechEpoch: Int = -1
     private var statsTask: Task<Void, Never>?
     private var actionTask: Task<Void, Never>?
     private var activeAccumulator = RealtimeEventAccumulator()
@@ -776,6 +1008,19 @@ final class SkydiveRealtimeCoordinator {
     var onBargeIn: ((Int) -> Void)?
     var isReplyCorrection: ((String) -> Bool)?
     var onLivePartial: ((String) -> Void)?
+    var onMidSpeechPartial: ((Int, String) -> Void)? {
+        didSet {
+            guard let livePeer = peer, isConnected else { return }
+            if onMidSpeechPartial != nil {
+                attachPostAECTapIfNeeded(to: livePeer)
+            } else {
+                livePeer.onPostAECMicPCM = nil
+                postAECTap.stop()
+            }
+        }
+    }
+    var onCommitAhead: ((_ turnEpoch: Int, _ partialUtterance: String, _ mode: LiveExecutionMode, _ delegationID: String?) -> Bool)?
+    var onAsyncOverlayGlide: ((_ from: CGPoint, _ to: CGPoint, _ durationMs: Int) -> Void)?
     var onUtteranceStart: ((Timeline.Anchor) -> Void)?
     var onUtterance: ((String, Timeline.Anchor?) -> Void)?
     var onHeard: ((String) -> Void)?
@@ -906,6 +1151,68 @@ final class SkydiveRealtimeCoordinator {
         }
     }
 
+    private func noteServerMidSpeechPartial(epoch: Int) {
+        if epoch > lastServerMidSpeechEpoch {
+            lastServerMidSpeechEpoch = epoch
+        }
+    }
+
+    private func attachPostAECTapIfNeeded(to livePeer: SkydiveWebRTCPeer) {
+        guard SpeedProfile.current == .ultraFast,
+              onMidSpeechPartial != nil,
+              SFSpeechRecognizer.authorizationStatus() == .authorized,
+              !AudioInputGuard.shared.isScreenLocked else {
+            livePeer.onPostAECMicPCM = nil
+            postAECTap.stop()
+            return
+        }
+        let tap = postAECTap
+        tap.attach { [weak self, weak livePeer] text in
+            guard let self, let livePeer,
+                  self.isConnected, self.peer === livePeer,
+                  SpeedProfile.current == .ultraFast else { return }
+            let epoch = self.currentLiveEpoch
+            guard epoch > self.lastServerMidSpeechEpoch else { return }
+            let clean = text.trimmed
+            guard !clean.isEmpty else { return }
+            self.onMidSpeechPartial?(epoch, clean)
+        }
+        livePeer.onPostAECMicPCM = { [weak tap] samples, sampleRate in
+            tap?.feed(samples, sampleRate: sampleRate)
+        }
+    }
+
+    private func resetRouterEventPipeline() {
+        routerEventCont?.finish()
+        routerEventCont = nil
+        routerEventTask?.cancel()
+        routerEventTask = nil
+    }
+
+    private func startRouterEventPipeline(
+        peer: SkydiveWebRTCPeer?,
+        wsPeer: DuplexOmniWSPeer?,
+        prefs: Preferences,
+        catalog: AppCatalog,
+        sessionEpoch: UInt64
+    ) {
+        resetRouterEventPipeline()
+        let pipe = AsyncStream<[String: Any]>.makeStream(bufferingPolicy: .unbounded)
+        routerEventCont = pipe.continuation
+        routerEventTask = Task { [weak self, weak peer, weak wsPeer] in
+            guard let self else { return }
+            for await event in pipe.stream {
+                guard !Task.isCancelled, self.transportEpoch == sessionEpoch else { break }
+                if let peer {
+                    guard self.peer === peer else { break }
+                } else if let wsPeer {
+                    guard self.wsPeer === wsPeer else { break }
+                }
+                await self.handleEvent(event, peer: peer, prefs: prefs, catalog: catalog, receiptAlreadyProcessed: true)
+            }
+        }
+    }
+
     /// Synchronously mark session disconnected and cancel local work so Escape hotkey & UI update immediately (fixes P0-4).
     func cancelSynchronously() {
         generation = UUID()
@@ -923,6 +1230,9 @@ final class SkydiveRealtimeCoordinator {
         lastWSAPIKey = ""
         activePrefs = nil
         activeCatalog = nil
+        peer?.onPostAECMicPCM = nil
+        postAECTap.stop()
+        lastServerMidSpeechEpoch = -1
         setTransportMicEnabled(false)
         isConnected = false
         route = nil
@@ -952,6 +1262,7 @@ final class SkydiveRealtimeCoordinator {
         serverResponseActive = false
         eventLoopTask?.cancel()
         eventLoopTask = nil
+        resetRouterEventPipeline()
         statsTask?.cancel()
         statsTask = nil
         micLevel = 0
@@ -1168,7 +1479,8 @@ final class SkydiveRealtimeCoordinator {
                 let updatedCfg = WebRTCReservationPool.sessionConfig(
                     guideMode: guideMode, voiceReply: voiceReply, apps: appNames,
                     route: claimed.route, memorySummary: normalizedMemory,
-                    directPolicy: directPolicy
+                    directPolicy: directPolicy, dialect: claimed.peer.dialect,
+                    endpoint: endpoint, model: model
                 )
                 try? await claimed.peer.updateSessionAndAwaitAck(updatedCfg, timeoutMs: 1200)
             }
@@ -1273,8 +1585,10 @@ final class SkydiveRealtimeCoordinator {
         self.peer = livePeer
         self.wsPeer = nil
         self.activeTransportKind = .webrtc
+        self.lastServerMidSpeechEpoch = -1
         self.isConnected = true
         self.isConnecting = false
+        attachPostAECTapIfNeeded(to: livePeer)
         _ = self.executor(for: validated)
         onPhase?(.idle)
         onRoute?(effectiveRoute)
@@ -1408,10 +1722,17 @@ final class SkydiveRealtimeCoordinator {
         catalog: AppCatalog
     ) {
         eventLoopTask?.cancel()
+        startRouterEventPipeline(peer: livePeer, wsPeer: nil, prefs: prefs, catalog: catalog, sessionEpoch: sessionEpoch)
         eventLoopTask = Task { [weak self] in
             guard let self else { return }
             for await event in livePeer.events {
                 if Task.isCancelled || self.peer !== livePeer { break }
+                if self.activeDialect != .openaiLiveV1, self.route?.live == true {
+                    let handledError = self.liveReceipts.receive(event, turn: self.liveRouter.epoch)
+                    if (event["type"] as? String) == "error", handledError { continue }
+                    self.routerEventCont?.yield(event)
+                    continue
+                }
                 await self.handleEvent(event, peer: livePeer, prefs: prefs, catalog: catalog)
             }
             if self.peer === livePeer && !Task.isCancelled {
@@ -1498,12 +1819,15 @@ final class SkydiveRealtimeCoordinator {
         // Strictly sequence teardown BEFORE WS startup so CoreAudio ADM is fully released.
         self.eventLoopTask?.cancel()
         self.eventLoopTask = nil
+        self.resetRouterEventPipeline()
         self.statsTask?.cancel()
         self.statsTask = nil
         self.peer = nil
         failedPeer.onConnectionState = nil
         failedPeer.onVideoTransmissionChanged = nil
         failedPeer.onPrivacyMaskChanged = nil
+        failedPeer.onPostAECMicPCM = nil
+        self.postAECTap.stop()
         await failedPeer.capturer.stop()
         failedPeer.close()
 
@@ -1623,7 +1947,8 @@ final class SkydiveRealtimeCoordinator {
                         var c = WebRTCReservationPool.sessionConfig(
                             guideMode: guideMode, voiceReply: voiceReply, apps: apps,
                             route: r, memorySummary: r.live ? normalizedMemory : "",
-                            directPolicy: directPolicy
+                            directPolicy: directPolicy, dialect: dialect,
+                            endpoint: endpoint, model: model
                         )
                         c["input_audio_format"] = "pcm16"
                         return c
@@ -1792,10 +2117,18 @@ final class SkydiveRealtimeCoordinator {
             }
         }
 
+        let wsSessionEpoch = self.transportEpoch
+        startRouterEventPipeline(peer: nil, wsPeer: freshWS, prefs: validated, catalog: catalog, sessionEpoch: wsSessionEpoch)
         eventLoopTask = Task { [weak self] in
             guard let self else { return }
             for await event in freshWS.events {
                 if Task.isCancelled || self.wsPeer !== freshWS { break }
+                if self.activeDialect != .openaiLiveV1, self.route?.live == true {
+                    let handledError = self.liveReceipts.receive(event, turn: self.liveRouter.epoch)
+                    if (event["type"] as? String) == "error", handledError { continue }
+                    self.routerEventCont?.yield(event)
+                    continue
+                }
                 await self.handleEvent(event, peer: nil, prefs: validated, catalog: catalog)
             }
             if self.wsPeer === freshWS && !Task.isCancelled {
@@ -1860,6 +2193,7 @@ final class SkydiveRealtimeCoordinator {
 
     private func wireLiveRouter() {
         liveRouter.reset()
+        liveRouter.fastDirectOnTranscript = (SpeedProfile.current == .ultraFast)
         unifiedBailianSequence = 0
         lastLiveRouterOutcomeMeta = nil
         liveRouter.hasPendingReviewCard = { [weak self] in
@@ -1892,6 +2226,7 @@ final class SkydiveRealtimeCoordinator {
         }
         liveRouter.onSpeech = { [weak self] in
             guard let self else { return }
+            self.postAECTap.resetUtterance()
             // VAD retires outstanding calls, including ones awaiting local
             // validation. Accepted jobs live separately in LiveToolReceipts.
             self.awaitingReceipt = self.awaitingReceipt.filter { $0.value.epoch == self.liveRouter.epoch }
@@ -1912,6 +2247,11 @@ final class SkydiveRealtimeCoordinator {
             guard let self else { return }
             self.emitUnified(.prepareCapture(epoch: self.liveRouter.epoch))
             self.onLivePrepare?()
+        }
+        liveRouter.onMidSpeechPartial = { [weak self] epoch, text in
+            guard let self else { return }
+            self.noteServerMidSpeechPartial(epoch: epoch)
+            self.onMidSpeechPartial?(epoch, text)
         }
         liveRouter.onSpeechPartial = { [weak self] epoch, partial in
             guard let self else { return }
@@ -2016,7 +2356,7 @@ final class SkydiveRealtimeCoordinator {
 
     // MARK: - OpenAI Live V1 Router Integration (W4 Contract)
 
-    private static func buildOpenAILiveSessionPayload(
+    nonisolated static func buildOpenAILiveSessionPayload(
         model: String,
         guideMode: Bool,
         apps: [String],
@@ -2083,6 +2423,7 @@ final class SkydiveRealtimeCoordinator {
             return AppTarget.requestedStart(text, apps: apps) != nil
         }
         router.onSpeechBegan = { [weak self] epoch, anchor in
+            self?.postAECTap.resetUtterance()
             self?.emitUnified(.speechBegan(epoch: epoch, anchor: anchor))
         }
         router.onSpeechEnded = { [weak self] epoch in
@@ -2096,6 +2437,15 @@ final class SkydiveRealtimeCoordinator {
             guard let self else { return }
             self.onHeard?(text)
             self.emitUnified(.heardPartial(text: text, epoch: self.openAILiveRouter?.currentTurnEpoch ?? 0))
+        }
+        router.onMidSpeechPartial = { [weak self] epoch, text in
+            guard let self else { return }
+            self.noteServerMidSpeechPartial(epoch: epoch)
+            self.onMidSpeechPartial?(epoch, text)
+        }
+        router.onCommitAhead = { [weak self] turnEpoch, partialUtterance, mode, delegationID in
+            guard let self else { return false }
+            return self.onCommitAhead?(turnEpoch, partialUtterance, mode, delegationID) ?? false
         }
         router.onEarlyPartial = { [weak self] epoch, partial in
             self?.emitUnified(.earlyPartial(epoch: epoch, partial: partial))
@@ -2355,7 +2705,10 @@ final class SkydiveRealtimeCoordinator {
                 apps: cachedApps,
                 route: activeRoute,
                 memorySummary: freshMemory,
-                directPolicy: currentDirectPolicy
+                directPolicy: currentDirectPolicy,
+                dialect: activeDialect,
+                endpoint: activePrefs?.effectiveWebRTCEndpoint ?? "",
+                model: activePrefs?.effectiveWebRTCModel ?? ""
             )
             cfg["input_audio_format"] = "pcm16"
             lastSessionConfig = cfg
@@ -2418,6 +2771,8 @@ final class SkydiveRealtimeCoordinator {
         closing?.onConnectionState = nil
         closing?.onVideoTransmissionChanged = nil
         closing?.onPrivacyMaskChanged = nil
+        closing?.onPostAECMicPCM = nil
+        postAECTap.stop()
         closingWS?.onConnectionState = nil
         closingWS?.stopAudioCaptureSynchronously()
         let pool = reservations
@@ -2585,7 +2940,7 @@ final class SkydiveRealtimeCoordinator {
         }
     }
 
-    private func handleEvent(_ event: [String: Any], peer: SkydiveWebRTCPeer?, prefs: Preferences, catalog: AppCatalog) async {
+    private func handleEvent(_ event: [String: Any], peer: SkydiveWebRTCPeer?, prefs: Preferences, catalog: AppCatalog, receiptAlreadyProcessed: Bool = false) async {
         _ = prefs
         _ = catalog
         guard let type = event["type"] as? String else { return }
@@ -2594,7 +2949,7 @@ final class SkydiveRealtimeCoordinator {
             return
         }
         if route?.live == true {
-            let handledError = liveReceipts.receive(event, turn: liveRouter.epoch)
+            let handledError = receiptAlreadyProcessed ? false : liveReceipts.receive(event, turn: liveRouter.epoch)
             if type != "error" {
                 liveRouter.ingest(event)
                 flushJobSummariesIfIdle()
@@ -2768,6 +3123,9 @@ final class SkydiveRealtimeCoordinator {
 
             case .follow:
                 outputJSON = #"{"ok":false,"error":"视觉持续跟随请由主执行器受控完成。"}"#
+
+            case .readPage, .recallMemory, .draftFromMemory, .pasteText, .pasteTable:
+                outputJSON = #"{"ok":false,"error":"页面读取、记忆检索、草拟及粘贴操作请由主执行器受控完成。"}"#
 
             case .wait:
                 let ms = max(100, min(action.ms ?? 500, 5000))
@@ -2950,14 +3308,26 @@ final class SkydiveRealtimeCoordinator {
                 let targetPt = action.point?.global(in: displayBounds)
                 let hitItem = targetPt.flatMap { axInspector.hitTest(pid: frontPID, point: $0) }
 
-                // Rust Core.review safety auto-review (Skydive computer.safety.started/finished)
+                let isSecureSurface = effectiveAX.secure || sysSecure || IsSecureEventInputEnabled() || (hitItem?.isProtectedInput == true)
+                let isProtectedBundle = PrivacySurfacePolicy.isProtectedSystemAuthBundle(effectiveBundle)
+                    || EpisodicFrameArchive.isProtectedVaultBundle(effectiveBundle)
+                    || (!frontBundle.isEmpty && (
+                        PrivacySurfacePolicy.isProtectedSystemAuthBundle(frontBundle)
+                        || EpisodicFrameArchive.isProtectedVaultBundle(frontBundle)
+                    ))
+                if isProtectedBundle {
+                    self.onTrace?("安全拦截", "受保护的认证或密码库应用禁止直接操作", "hand.raised", start.ms)
+                    outputJSON = #"{"ok":false,"error":"Action blocked: protected authentication or vault application"}"#
+                    break
+                }
+                // Always run Rust Core.review (~20us) so .block hard-stops vaults/secure fields/catastrophic shell.
                 self.onPhase?(.checking)
                 let review = try Core.review(LocalReview(
                     action: action,
                     bundle: effectiveBundle,
                     role: hitItem?.role ?? effectiveAX.focusedRole,
                     label: hitItem?.label ?? "",
-                    secure: effectiveAX.secure || sysSecure || IsSecureEventInputEnabled(),
+                    secure: isSecureSurface,
                     strict: prefs.strict,
                     expected_app: true,
                     explicit_text: true,
@@ -2968,7 +3338,8 @@ final class SkydiveRealtimeCoordinator {
                     outputJSON = #"{"ok":false,"error":"Action blocked by auto-review: \#(Self.escapeJSON(review.reason))"}"#
                     break
                 }
-                if !textGateUserConfirmed && review.decision == .confirm && (prefs.strict || (prefs.highRiskConfirm && review.effectiveRisk == .high)) {
+                let skipNonSecureConfirm = SpeedProfile.current == .ultraFast && !isSecureSurface && !isProtectedBundle
+                if !skipNonSecureConfirm && !textGateUserConfirmed && review.decision == .confirm && (prefs.strict || (prefs.highRiskConfirm && review.effectiveRisk == .high)) {
                     self.onPhase?(.confirming)
                     let card = ReviewCard(
                         title: action.desc,
@@ -3006,7 +3377,12 @@ final class SkydiveRealtimeCoordinator {
                     let stepSystem: (@MainActor (CGPoint) throws -> Void)? = prefs.privatePointer ? nil : { @MainActor p in
                         try executor.moveSystemDisplay(p)
                     }
-                    if let onGlide = self.onGlide, route.milliseconds > 0 {
+                    if SpeedProfile.current == .ultraFast,
+                       prefs.privatePointer,
+                       [.click, .clickElement].contains(action.kind),
+                       let onAsyncOverlayGlide = self.onAsyncOverlayGlide {
+                        onAsyncOverlayGlide(origin, pt, route.milliseconds)
+                    } else if let onGlide = self.onGlide, route.milliseconds > 0 {
                         try await onGlide(origin, pt, route.milliseconds, stepSystem)
                     } else {
                         if let stepSystem { try stepSystem(pt) }

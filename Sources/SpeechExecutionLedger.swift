@@ -1828,6 +1828,391 @@ final class SpeechExecutionLedger: @unchecked Sendable {
     }
 }
 
+// MARK: - EpochClaimLedger (Tier-2 Lock)
+
+struct EpochClaim: Equatable, Sendable {
+    let epoch: Int
+    var taskID: UUID
+    var committedText: String
+    var step1Dispatched: Bool
+    var boundDelegationID: String?
+
+    init(
+        epoch: Int,
+        taskID: UUID = UUID(),
+        committedText: String,
+        step1Dispatched: Bool = false,
+        boundDelegationID: String? = nil
+    ) {
+        self.epoch = epoch
+        self.taskID = taskID
+        self.committedText = committedText
+        self.step1Dispatched = step1Dispatched
+        self.boundDelegationID = Self.normalizedNonEmpty(boundDelegationID)
+    }
+
+    fileprivate static func normalizedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmed, !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+}
+
+struct StreamingSlotCursor: Equatable, Sendable {
+    let planID: UUID
+    let epoch: Int
+    var nextSlot: Int
+    var aborted: Bool
+
+    init(planID: UUID, epoch: Int, nextSlot: Int = 0, aborted: Bool = false) {
+        self.planID = planID
+        self.epoch = epoch
+        self.nextSlot = max(0, nextSlot)
+        self.aborted = aborted
+    }
+}
+
+/// Tier-2 turn-epoch & streaming-slot claim ledger preventing duplicate Channel-2 execution
+/// across mid-speech speculative promotion, fast-transcript launch, late Bailian `delegate_task`,
+/// late OpenAI `session.delegation.created`, and progressive SSE action slots.
+///
+/// Lock-ordering invariant: `@MainActor` -> Tier-2 (`EpochClaimLedger.lock`) -> Tier-3 leaf locks.
+/// NEVER nested inside another Tier-2 lock or any Tier-3 leaf lock; ZERO callbacks invoked while locked.
+final class EpochClaimLedger: @unchecked Sendable {
+    enum ClaimOutcome: Equatable, Sendable {
+        case claimed(EpochClaim)
+        case duplicate(existing: EpochClaim)
+        case staleEpoch(floor: Int)
+
+        var isClaimed: Bool {
+            if case .claimed = self { return true }
+            return false
+        }
+    }
+
+    static let defaultMaxClaims = 64
+    static let defaultMaxStreamingPlans = 64
+
+    let maxClaims: Int
+    let maxStreamingPlans: Int
+
+    private let lock = NSLock()
+    private var retiredEpochFloor: Int = 0
+    private var claims: [Int: EpochClaim] = [:]
+    private var claimOrder: [Int] = []
+    private var delegationToEpoch: [String: Int] = [:]
+
+    private var streamingCursors: [UUID: StreamingSlotCursor] = [:]
+    private var streamingOrder: [UUID] = []
+    private var abortedEpochs: Set<Int> = []
+    private var abortedEpochOrder: [Int] = []
+
+    init(
+        maxClaims: Int = EpochClaimLedger.defaultMaxClaims,
+        maxStreamingPlans: Int = EpochClaimLedger.defaultMaxStreamingPlans
+    ) {
+        self.maxClaims = max(1, maxClaims)
+        self.maxStreamingPlans = max(1, maxStreamingPlans)
+    }
+
+    var claimCount: Int {
+        lock.withLock { claims.count }
+    }
+
+    var evictedEpochFloor: Int {
+        lock.withLock { retiredEpochFloor }
+    }
+
+    /// Atomically claims `epoch` once (bounded to 64 entries with monotonic eviction floor).
+    /// When a late `delegate_task` (`call_id`) or `session.delegation.created` (`delegation_id`) arrives
+    /// for an already-claimed `epoch`, binds `boundDelegationID` onto the existing claim and returns `.duplicate`.
+    @discardableResult
+    func tryClaimEpoch(
+        _ epoch: Int,
+        taskID: UUID = UUID(),
+        committedText: String,
+        step1Dispatched: Bool = false,
+        boundDelegationID: String? = nil
+    ) -> ClaimOutcome {
+        let cleanDelID = EpochClaim.normalizedNonEmpty(boundDelegationID)
+        return lock.withLock {
+            guard epoch > 0, epoch > retiredEpochFloor else {
+                return .staleEpoch(floor: retiredEpochFloor)
+            }
+            if var existing = claims[epoch] {
+                if let cleanDelID,
+                   existing.boundDelegationID == nil,
+                   (delegationToEpoch[cleanDelID] == nil || delegationToEpoch[cleanDelID] == epoch) {
+                    existing.boundDelegationID = cleanDelID
+                    claims[epoch] = existing
+                    delegationToEpoch[cleanDelID] = epoch
+                }
+                return .duplicate(existing: existing)
+            }
+            if let cleanDelID,
+               let mappedEpoch = delegationToEpoch[cleanDelID],
+               let existing = claims[mappedEpoch] {
+                return .duplicate(existing: existing)
+            }
+
+            let created = EpochClaim(
+                epoch: epoch,
+                taskID: taskID,
+                committedText: committedText,
+                step1Dispatched: step1Dispatched,
+                boundDelegationID: cleanDelID
+            )
+            claims[epoch] = created
+            claimOrder.append(epoch)
+            if let cleanDelID {
+                delegationToEpoch[cleanDelID] = epoch
+            }
+            while claimOrder.count > maxClaims {
+                let evictedEpoch = claimOrder.removeFirst()
+                if evictedEpoch > retiredEpochFloor {
+                    retiredEpochFloor = evictedEpoch
+                }
+                if let evictedClaim = claims.removeValue(forKey: evictedEpoch),
+                   let evictedDel = evictedClaim.boundDelegationID,
+                   delegationToEpoch[evictedDel] == evictedEpoch {
+                    delegationToEpoch.removeValue(forKey: evictedDel)
+                }
+            }
+            return .claimed(created)
+        }
+    }
+
+    /// Boolean CAS convenience wrapper returning `true` iff `epoch` was newly claimed by this caller.
+    @discardableResult
+    func claimEpoch(
+        _ epoch: Int,
+        taskID: UUID = UUID(),
+        committedText: String,
+        step1Dispatched: Bool = false,
+        boundDelegationID: String? = nil
+    ) -> Bool {
+        tryClaimEpoch(
+            epoch,
+            taskID: taskID,
+            committedText: committedText,
+            step1Dispatched: step1Dispatched,
+            boundDelegationID: boundDelegationID
+        ).isClaimed
+    }
+
+    /// Atomically binds a late Bailian `call_id` or OpenAI `delegation_id` to an already-claimed `epoch`.
+    @discardableResult
+    func bindDelegationID(_ delegationID: String, toEpoch epoch: Int) -> EpochClaim? {
+        guard let cleanDelID = EpochClaim.normalizedNonEmpty(delegationID), epoch > 0 else {
+            return nil
+        }
+        return lock.withLock {
+            guard var existing = claims[epoch] else { return nil }
+            if let oldDel = existing.boundDelegationID, oldDel != cleanDelID {
+                return existing
+            }
+            if let mappedEpoch = delegationToEpoch[cleanDelID], mappedEpoch != epoch {
+                return existing
+            }
+            existing.boundDelegationID = cleanDelID
+            claims[epoch] = existing
+            delegationToEpoch[cleanDelID] = epoch
+            return existing
+        }
+    }
+
+    /// Single-winner CAS marking `step1Dispatched = true` on `epoch` (`true` on `false -> true` transition).
+    @discardableResult
+    func markStep1Dispatched(epoch: Int, committedText: String? = nil) -> Bool {
+        guard epoch > 0 else { return false }
+        return lock.withLock {
+            guard var existing = claims[epoch] else { return false }
+            if let committedText, !committedText.trimmed.isEmpty {
+                existing.committedText = committedText
+            }
+            guard !existing.step1Dispatched else {
+                claims[epoch] = existing
+                return false
+            }
+            existing.step1Dispatched = true
+            claims[epoch] = existing
+            return true
+        }
+    }
+
+    @discardableResult
+    func updateCommittedText(_ committedText: String, forEpoch epoch: Int) -> EpochClaim? {
+        guard epoch > 0 else { return nil }
+        return lock.withLock {
+            guard var existing = claims[epoch] else { return nil }
+            existing.committedText = committedText
+            claims[epoch] = existing
+            return existing
+        }
+    }
+
+    func claim(forEpoch epoch: Int) -> EpochClaim? {
+        lock.withLock { claims[epoch] }
+    }
+
+    func claim(forDelegationID delegationID: String) -> EpochClaim? {
+        guard let cleanDelID = EpochClaim.normalizedNonEmpty(delegationID) else { return nil }
+        return lock.withLock {
+            guard let epoch = delegationToEpoch[cleanDelID] else { return nil }
+            return claims[epoch]
+        }
+    }
+
+    func isEpochClaimed(_ epoch: Int) -> Bool {
+        guard epoch > 0 else { return false }
+        return lock.withLock { epoch <= retiredEpochFloor || claims[epoch] != nil }
+    }
+
+    /// Atomically rolls back an active `epoch` claim (optionally matching `taskID`) when speculative
+    /// or early-clause task startup/enqueue declines, without rewinding `retiredEpochFloor`.
+    @discardableResult
+    func releaseEpoch(_ epoch: Int, taskID: UUID? = nil) -> Bool {
+        guard epoch > 0 else { return false }
+        return lock.withLock {
+            guard let existing = claims[epoch] else { return false }
+            if let taskID, existing.taskID != taskID {
+                return false
+            }
+            claims.removeValue(forKey: epoch)
+            claimOrder.removeAll { $0 == epoch }
+            if let delID = existing.boundDelegationID, delegationToEpoch[delID] == epoch {
+                delegationToEpoch.removeValue(forKey: delID)
+            }
+            let orphanDelKeys = delegationToEpoch.compactMap { $0.value == epoch ? $0.key : nil }
+            for key in orphanDelKeys {
+                delegationToEpoch.removeValue(forKey: key)
+            }
+            return true
+        }
+    }
+
+    // MARK: - Monotonic Streaming Slot Cursor
+
+    /// Atomic CAS for progressive streaming action execution:
+    /// succeeds iff `slotIndex == nextSlot && !aborted` (and matching `epoch`), advancing `nextSlot = slotIndex + 1`.
+    func claimStreamingSlot(planID: UUID, slotIndex: Int, epoch: Int) -> Bool {
+        guard slotIndex >= 0 else { return false }
+        return lock.withLock {
+            if epoch > 0 && (epoch <= retiredEpochFloor || abortedEpochs.contains(epoch)) {
+                return false
+            }
+            if var cursor = streamingCursors[planID] {
+                guard !cursor.aborted,
+                      (cursor.epoch == 0 || epoch == 0 || cursor.epoch == epoch),
+                      slotIndex == cursor.nextSlot else {
+                    return false
+                }
+                cursor.nextSlot = slotIndex + 1
+                streamingCursors[planID] = cursor
+                return true
+            }
+            guard slotIndex == 0 else { return false }
+            let created = StreamingSlotCursor(
+                planID: planID,
+                epoch: epoch,
+                nextSlot: 1,
+                aborted: false
+            )
+            insertStreamingCursorLocked(created)
+            return true
+        }
+    }
+
+    /// Atomically latches `aborted = true` for `planID` (on Esc, hard-stop, or window-jump).
+    /// Pre-creates an aborted tombstone cursor if slot 0 has not arrived yet so late slots fail closed.
+    func abortStreamingPlan(planID: UUID) {
+        lock.withLock {
+            if var existing = streamingCursors[planID] {
+                existing.aborted = true
+                streamingCursors[planID] = existing
+            } else {
+                insertStreamingCursorLocked(
+                    StreamingSlotCursor(planID: planID, epoch: 0, nextSlot: 0, aborted: true)
+                )
+            }
+        }
+    }
+
+    /// Atomically aborts all streaming plans associated with `epoch` and fences future plans on `epoch`.
+    func abortStreamingPlans(forEpoch epoch: Int) {
+        guard epoch > 0 else { return }
+        lock.withLock {
+            recordAbortedEpochLocked(epoch)
+            for (id, var cursor) in streamingCursors where cursor.epoch == epoch && !cursor.aborted {
+                cursor.aborted = true
+                streamingCursors[id] = cursor
+            }
+        }
+    }
+
+    /// Atomically aborts every tracked streaming plan (e.g., global Esc / emergency stop / window jump).
+    func abortAllStreamingPlans() {
+        lock.withLock {
+            for (id, var cursor) in streamingCursors {
+                if cursor.epoch > 0 {
+                    recordAbortedEpochLocked(cursor.epoch)
+                }
+                if !cursor.aborted {
+                    cursor.aborted = true
+                    streamingCursors[id] = cursor
+                }
+            }
+        }
+    }
+
+    /// Number of leading slots (`0..<consumed`) already claimed during streaming so `Session`
+    /// skips them cleanly when the SSE stream closes — ZERO double-dispatch.
+    func consumedSlotCount(planID: UUID) -> Int {
+        lock.withLock { streamingCursors[planID]?.nextSlot ?? 0 }
+    }
+
+    func isStreamingPlanAborted(planID: UUID) -> Bool {
+        lock.withLock { streamingCursors[planID]?.aborted ?? false }
+    }
+
+    func streamingCursor(for planID: UUID) -> StreamingSlotCursor? {
+        lock.withLock { streamingCursors[planID] }
+    }
+
+    func reset() {
+        lock.withLock {
+            retiredEpochFloor = 0
+            claims.removeAll()
+            claimOrder.removeAll()
+            delegationToEpoch.removeAll()
+            streamingCursors.removeAll()
+            streamingOrder.removeAll()
+            abortedEpochs.removeAll()
+            abortedEpochOrder.removeAll()
+        }
+    }
+
+    private func insertStreamingCursorLocked(_ cursor: StreamingSlotCursor) {
+        let isNew = (streamingCursors[cursor.planID] == nil)
+        streamingCursors[cursor.planID] = cursor
+        if isNew {
+            streamingOrder.append(cursor.planID)
+            while streamingOrder.count > maxStreamingPlans {
+                let evictedID = streamingOrder.removeFirst()
+                streamingCursors.removeValue(forKey: evictedID)
+            }
+        }
+    }
+
+    private func recordAbortedEpochLocked(_ epoch: Int) {
+        guard abortedEpochs.insert(epoch).inserted else { return }
+        abortedEpochOrder.append(epoch)
+        while abortedEpochOrder.count > maxClaims {
+            let evicted = abortedEpochOrder.removeFirst()
+            abortedEpochs.remove(evicted)
+        }
+    }
+}
+
 // MARK: - SpeculativePlanBuffer & SpeculativeCommitValidator
 
 struct StagedSpeculativePlan: Equatable, Sendable {
@@ -1906,8 +2291,128 @@ struct StagedSpeculativePlan: Equatable, Sendable {
     }
 }
 
+/// Thread-safe adoption handle returned by `SpeculativePlanBuffer.adoptInFlight(forEpoch:)`,
+/// allowing a finalized turn to join an already-running (or already-staged) L2 VLM request
+/// without firing a duplicate HTTP/WS inference call.
+final class AdoptedSpeculativePlan: @unchecked Sendable {
+    let planID: UUID
+    let utteranceID: UInt64
+    let turnEpoch: Int
+    let partialText: String
+    let endpointKey: String
+
+    private let lock = NSLock()
+    private var resolved = false
+    private var resolvedPlan: StagedSpeculativePlan?
+    private var waiters: [(id: UUID, cont: CheckedContinuation<StagedSpeculativePlan?, Never>)] = []
+    private var cancelClosure: (@Sendable () -> Void)?
+
+    init(
+        planID: UUID,
+        utteranceID: UInt64,
+        turnEpoch: Int,
+        partialText: String,
+        endpointKey: String,
+        immediatePlan: StagedSpeculativePlan? = nil,
+        cancelClosure: (@Sendable () -> Void)? = nil
+    ) {
+        self.planID = planID
+        self.utteranceID = utteranceID
+        self.turnEpoch = turnEpoch
+        self.partialText = partialText
+        self.endpointKey = endpointKey
+        self.cancelClosure = cancelClosure
+        if let immediatePlan {
+            self.resolved = true
+            self.resolvedPlan = immediatePlan
+        }
+    }
+
+    var immediatePlan: StagedSpeculativePlan? {
+        lock.withLock { resolved ? resolvedPlan : nil }
+    }
+
+    var isResolved: Bool {
+        lock.withLock { resolved }
+    }
+
+    fileprivate func resolve(_ plan: StagedSpeculativePlan?) {
+        let pendingWaiters: [CheckedContinuation<StagedSpeculativePlan?, Never>] = lock.withLock {
+            guard !resolved else { return [] }
+            resolved = true
+            resolvedPlan = plan
+            cancelClosure = nil
+            let collected = waiters.map(\.cont)
+            waiters.removeAll()
+            return collected
+        }
+        for cont in pendingWaiters {
+            cont.resume(returning: plan)
+        }
+    }
+
+    func cancel() {
+        let (pendingWaiters, cancelFn): ([CheckedContinuation<StagedSpeculativePlan?, Never>], (@Sendable () -> Void)?) = lock.withLock {
+            let fn = cancelClosure
+            cancelClosure = nil
+            guard !resolved else { return ([], fn) }
+            resolved = true
+            resolvedPlan = nil
+            let collected = waiters.map(\.cont)
+            waiters.removeAll()
+            return (collected, fn)
+        }
+        cancelFn?()
+        for cont in pendingWaiters {
+            cont.resume(returning: nil)
+        }
+    }
+
+    /// Awaits completion of the adopted L2 speculative VLM request (`0ms` if already staged).
+    func awaitPlan(timeoutMs: Int = 1800) async -> StagedSpeculativePlan? {
+        if Task.isCancelled {
+            cancel()
+            return nil
+        }
+        let waiterID = UUID()
+        let timeoutTask: Task<Void, Never>? = timeoutMs > 0 ? Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(timeoutMs))
+            guard !Task.isCancelled else { return }
+            self?.expireWaiter(id: waiterID)
+        } : nil
+        defer { timeoutTask?.cancel() }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<StagedSpeculativePlan?, Never>) in
+                let immediate: (hasResult: Bool, plan: StagedSpeculativePlan?) = lock.withLock {
+                    if resolved {
+                        return (true, resolvedPlan)
+                    }
+                    waiters.append((waiterID, cont))
+                    return (false, nil)
+                }
+                if immediate.hasResult {
+                    cont.resume(returning: immediate.plan)
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancel()
+        }
+    }
+
+    private func expireWaiter(id: UUID) {
+        let expired: CheckedContinuation<StagedSpeculativePlan?, Never>? = lock.withLock {
+            guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return nil }
+            return waiters.remove(at: idx).cont
+        }
+        expired?.resume(returning: nil)
+    }
+}
+
 /// Strictly volatile in-memory speculative staging buffer.
-/// - At most 1 active in-flight slot per `(utteranceID, endpointKey)`.
+/// - Enforces **`max = 1` active in-flight** L2 slot across the entire buffer at all times.
+/// - Supports `adoptInFlight(forEpoch:)` so finalized utterances join an in-flight matching L2 VLM call
+///   instead of cancelling and firing a duplicate request.
 /// - Superseding or discarding cancels any in-flight speculative request outside the lock.
 /// - `discardAll()` leaves 0 bytes in live KV, WorkingMemory, or SQLite.
 final class SpeculativePlanBuffer: @unchecked Sendable {
@@ -1922,11 +2427,15 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
     }
 
     private struct Slot {
+        var turnEpoch: Int
+        var partialText: String
         var inFlightPlanID: UUID?
         var cancelInFlight: (@Sendable () -> Void)?
         var stagedPlan: StagedSpeculativePlan?
+        var adoptedHandle: AdoptedSpeculativePlan?
     }
 
+    static let maxInFlightSlots = 1
     private static let maxTombstones = 256
 
     private let lock = NSLock()
@@ -1936,53 +2445,215 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
 
     init() {}
 
-    /// Registers a new in-flight speculative task for `(utteranceID, endpointKey)`,
-    /// cleanly cancelling and superseding any prior in-flight task or staged plan on that slot.
+    /// Registers a new in-flight speculative task, enforcing **`max = 1` global in-flight L2 slot**
+    /// by cleanly cancelling and superseding any prior un-adopted in-flight task across all keys.
     @discardableResult
     func beginInFlight(
         utteranceID: UInt64,
         endpointKey: String,
+        turnEpoch: Int = 0,
+        partialText: String = "",
         planID: UUID = UUID(),
         cancel: @escaping @Sendable () -> Void
     ) -> UUID {
         let key = SlotKey(utteranceID: utteranceID, endpointKey: endpointKey)
-        let previousCancel: (@Sendable () -> Void)? = lock.withLock {
-            let previous = slots[key]
-            if let oldID = previous?.inFlightPlanID, oldID != planID {
-                recordTombstoneLocked(oldID)
+        let (cancelsToRun, handlesToFail): ([@Sendable () -> Void], [AdoptedSpeculativePlan]) = lock.withLock {
+            var cancels: [@Sendable () -> Void] = []
+            var handles: [AdoptedSpeculativePlan] = []
+
+            // Enforce `max = 1` global in-flight L2 slot: supersede every existing in-flight slot
+            // (and any existing staged slot on the same key) before registering `planID`.
+            let keysToInspect = Array(slots.keys)
+            for existingKey in keysToInspect {
+                guard let existing = slots[existingKey] else { continue }
+                let isSameKey = (existingKey == key)
+                let hasActiveInFlight = (existing.inFlightPlanID != nil)
+                guard isSameKey || hasActiveInFlight else { continue }
+
+                // Never kill an already-adopted foreground request from a different key unless same key was explicitly re-begun.
+                if !isSameKey, existing.adoptedHandle != nil {
+                    continue
+                }
+                slots.removeValue(forKey: existingKey)
+                if let oldID = existing.inFlightPlanID, oldID != planID {
+                    recordTombstoneLocked(oldID)
+                }
+                if let oldStagedID = existing.stagedPlan?.planID, oldStagedID != planID {
+                    recordTombstoneLocked(oldStagedID)
+                }
+                if let fn = existing.cancelInFlight {
+                    cancels.append(fn)
+                }
+                if let adopted = existing.adoptedHandle {
+                    handles.append(adopted)
+                }
             }
-            if let oldStagedID = previous?.stagedPlan?.planID, oldStagedID != planID {
-                recordTombstoneLocked(oldStagedID)
-            }
-            slots[key] = Slot(inFlightPlanID: planID, cancelInFlight: cancel, stagedPlan: nil)
-            return previous?.cancelInFlight
+
+            slots[key] = Slot(
+                turnEpoch: turnEpoch,
+                partialText: partialText,
+                inFlightPlanID: planID,
+                cancelInFlight: cancel,
+                stagedPlan: nil,
+                adoptedHandle: nil
+            )
+            return (cancels, handles)
         }
-        previousCancel?()
+        for fn in cancelsToRun {
+            fn()
+        }
+        for handle in handlesToFail {
+            handle.resolve(nil)
+        }
         return planID
     }
 
-    /// Stages a completed speculative plan into its `(utteranceID, endpointKey)` slot.
+    /// Stages a completed speculative plan into its `(utteranceID, endpointKey)` slot,
+    /// or immediately fulfills a waiting `AdoptedSpeculativePlan` if `adoptInFlight` already claimed it.
     /// Rejects tombstoned/cancelled plans and stale completions superseded by a newer `beginInFlight`.
     @discardableResult
     func stage(_ plan: StagedSpeculativePlan, endpointKey: String? = nil) -> Bool {
         let key = SlotKey(utteranceID: plan.utteranceID, endpointKey: endpointKey ?? plan.endpointKey)
-        return lock.withLock {
+        let outcome: (accepted: Bool, adoptedHandle: AdoptedSpeculativePlan?) = lock.withLock {
             guard !evictedPlanIDs.contains(plan.planID) else {
-                return false
+                return (false, nil)
             }
             if var existing = slots[key] {
                 if let activeID = existing.inFlightPlanID, activeID != plan.planID {
-                    return false
+                    return (false, nil)
+                }
+                if let adopted = existing.adoptedHandle {
+                    // Single-use consumption upon fulfilling an adopted in-flight plan.
+                    slots.removeValue(forKey: key)
+                    recordTombstoneLocked(plan.planID)
+                    return (true, adopted)
                 }
                 existing.inFlightPlanID = nil
                 existing.cancelInFlight = nil
                 existing.stagedPlan = plan
+                if existing.partialText.isEmpty {
+                    existing.partialText = plan.partialText
+                }
                 slots[key] = existing
-                return true
+                return (true, nil)
             }
-            slots[key] = Slot(inFlightPlanID: nil, cancelInFlight: nil, stagedPlan: plan)
-            return true
+            slots[key] = Slot(
+                turnEpoch: 0,
+                partialText: plan.partialText,
+                inFlightPlanID: nil,
+                cancelInFlight: nil,
+                stagedPlan: plan,
+                adoptedHandle: nil
+            )
+            return (true, nil)
         }
+        outcome.adoptedHandle?.resolve(plan)
+        return outcome.accepted
+    }
+
+    /// Marks an in-flight speculative request as failed/cancelled without staging a plan,
+    /// immediately waking any adopter waiting in `AdoptedSpeculativePlan.awaitPlan()` with `nil`.
+    func failInFlight(planID: UUID) {
+        let adopted: AdoptedSpeculativePlan? = lock.withLock {
+            guard let matchKey = slots.first(where: { $0.value.inFlightPlanID == planID })?.key,
+                  let removed = slots.removeValue(forKey: matchKey) else {
+                recordTombstoneLocked(planID)
+                return nil
+            }
+            recordTombstoneLocked(planID)
+            return removed.adoptedHandle
+        }
+        adopted?.resolve(nil)
+    }
+
+    /// True when `planID` has been adopted by a finalized foreground turn via `adoptInFlight`.
+    func isAdopted(planID: UUID) -> Bool {
+        lock.withLock {
+            slots.values.contains { $0.inFlightPlanID == planID && $0.adoptedHandle != nil }
+        }
+    }
+
+    /// Atomically adopts an in-flight (or already-staged) L2 speculative VLM plan matching `turnEpoch`
+    /// so the final utterance joins the running request instead of firing a duplicate VLM call.
+    func adoptInFlight(forEpoch epoch: Int, endpointKey: String? = nil) -> AdoptedSpeculativePlan? {
+        guard epoch > 0 else { return nil }
+        let normEndpoint = endpointKey?.trimmed.lowercased()
+        return lock.withLock {
+            let candidateKey: SlotKey? = slots.first(where: { pair in
+                let (k, s) = pair
+                guard s.adoptedHandle == nil else { return false }
+                if let normEndpoint, !normEndpoint.isEmpty, k.endpointKey != normEndpoint {
+                    return false
+                }
+                if s.turnEpoch > 0 {
+                    return s.turnEpoch == epoch
+                }
+                return k.utteranceID == UInt64(epoch)
+            })?.key
+            guard let matchKey = candidateKey, var slot = slots[matchKey] else {
+                return nil
+            }
+            return adoptSlotLocked(key: matchKey, slot: &slot, fallbackEpoch: epoch)
+        }
+    }
+
+    /// Overload matching by `LedgerEpoch` (`utteranceID`).
+    func adoptInFlight(forEpoch ledgerEpoch: LedgerEpoch, endpointKey: String? = nil) -> AdoptedSpeculativePlan? {
+        adoptInFlight(utteranceID: ledgerEpoch.utteranceID, endpointKey: endpointKey)
+    }
+
+    /// Overload matching directly by `utteranceID`.
+    func adoptInFlight(utteranceID: UInt64, endpointKey: String? = nil) -> AdoptedSpeculativePlan? {
+        guard utteranceID > 0 else { return nil }
+        let normEndpoint = endpointKey?.trimmed.lowercased()
+        return lock.withLock {
+            let candidateKey: SlotKey?
+            if let normEndpoint {
+                let exact = SlotKey(utteranceID: utteranceID, endpointKey: normEndpoint)
+                candidateKey = (slots[exact]?.adoptedHandle == nil && slots[exact] != nil) ? exact : nil
+            } else {
+                candidateKey = slots.first(where: { $0.key.utteranceID == utteranceID && $0.value.adoptedHandle == nil })?.key
+            }
+            guard let matchKey = candidateKey, var slot = slots[matchKey] else {
+                return nil
+            }
+            return adoptSlotLocked(key: matchKey, slot: &slot, fallbackEpoch: slot.turnEpoch)
+        }
+    }
+
+    private func adoptSlotLocked(
+        key: SlotKey,
+        slot: inout Slot,
+        fallbackEpoch: Int
+    ) -> AdoptedSpeculativePlan? {
+        if let staged = slot.stagedPlan {
+            slots.removeValue(forKey: key)
+            recordTombstoneLocked(staged.planID)
+            return AdoptedSpeculativePlan(
+                planID: staged.planID,
+                utteranceID: key.utteranceID,
+                turnEpoch: slot.turnEpoch > 0 ? slot.turnEpoch : fallbackEpoch,
+                partialText: staged.partialText.isEmpty ? slot.partialText : staged.partialText,
+                endpointKey: key.endpointKey,
+                immediatePlan: staged,
+                cancelClosure: nil
+            )
+        }
+        guard let inFlightID = slot.inFlightPlanID else {
+            return nil
+        }
+        let handle = AdoptedSpeculativePlan(
+            planID: inFlightID,
+            utteranceID: key.utteranceID,
+            turnEpoch: slot.turnEpoch > 0 ? slot.turnEpoch : fallbackEpoch,
+            partialText: slot.partialText,
+            endpointKey: key.endpointKey,
+            immediatePlan: nil,
+            cancelClosure: slot.cancelInFlight
+        )
+        slot.adoptedHandle = handle
+        slots[key] = slot
+        return handle
     }
 
     func peek(utteranceID: UInt64, endpointKey: String = "") -> StagedSpeculativePlan? {
@@ -1993,26 +2664,27 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
     /// Atomically consumes and removes the staged plan for single-use commit validation.
     func take(utteranceID: UInt64, endpointKey: String = "") -> StagedSpeculativePlan? {
         let key = SlotKey(utteranceID: utteranceID, endpointKey: endpointKey)
-        let (plan, cancelFn): (StagedSpeculativePlan?, (@Sendable () -> Void)?) = lock.withLock {
-            guard let slot = slots.removeValue(forKey: key) else { return (nil, nil) }
+        let (plan, cancelFn, adopted): (StagedSpeculativePlan?, (@Sendable () -> Void)?, AdoptedSpeculativePlan?) = lock.withLock {
+            guard let slot = slots.removeValue(forKey: key) else { return (nil, nil, nil) }
             if let inFlightID = slot.inFlightPlanID {
                 recordTombstoneLocked(inFlightID)
             }
             if let stagedID = slot.stagedPlan?.planID {
                 recordTombstoneLocked(stagedID)
             }
-            return (slot.stagedPlan, slot.cancelInFlight)
+            return (slot.stagedPlan, slot.cancelInFlight, slot.adoptedHandle)
         }
         cancelFn?()
+        adopted?.resolve(nil)
         return plan
     }
 
     func supersede(utteranceID: UInt64, endpointKey: String? = nil) {
-        let cancels: [@Sendable () -> Void] = lock.withLock {
+        let (cancels, handles): ([@Sendable () -> Void], [AdoptedSpeculativePlan]) = lock.withLock {
             if let endpointKey {
                 let key = SlotKey(utteranceID: utteranceID, endpointKey: endpointKey)
                 guard let removed = slots.removeValue(forKey: key) else {
-                    return []
+                    return ([], [])
                 }
                 if let inFlightID = removed.inFlightPlanID {
                     recordTombstoneLocked(inFlightID)
@@ -2020,9 +2692,12 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
                 if let stagedID = removed.stagedPlan?.planID {
                     recordTombstoneLocked(stagedID)
                 }
-                return removed.cancelInFlight.map { [$0] } ?? []
+                let fns = removed.cancelInFlight.map { [$0] } ?? []
+                let ad = removed.adoptedHandle.map { [$0] } ?? []
+                return (fns, ad)
             }
             var collected: [@Sendable () -> Void] = []
+            var collectedHandles: [AdoptedSpeculativePlan] = []
             let matchingKeys = slots.keys.filter { $0.utteranceID == utteranceID }
             for key in matchingKeys {
                 if let removed = slots.removeValue(forKey: key) {
@@ -2035,18 +2710,25 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
                     if let fn = removed.cancelInFlight {
                         collected.append(fn)
                     }
+                    if let ad = removed.adoptedHandle {
+                        collectedHandles.append(ad)
+                    }
                 }
             }
-            return collected
+            return (collected, collectedHandles)
         }
         for cancel in cancels {
             cancel()
         }
+        for handle in handles {
+            handle.resolve(nil)
+        }
     }
 
     func discardAll() {
-        let cancels: [@Sendable () -> Void] = lock.withLock {
+        let (cancels, handles): ([@Sendable () -> Void], [AdoptedSpeculativePlan]) = lock.withLock {
             var collected: [@Sendable () -> Void] = []
+            var collectedHandles: [AdoptedSpeculativePlan] = []
             for slot in slots.values {
                 if let inFlightID = slot.inFlightPlanID {
                     recordTombstoneLocked(inFlightID)
@@ -2057,12 +2739,18 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
                 if let fn = slot.cancelInFlight {
                     collected.append(fn)
                 }
+                if let ad = slot.adoptedHandle {
+                    collectedHandles.append(ad)
+                }
             }
             slots.removeAll()
-            return collected
+            return (collected, collectedHandles)
         }
         for cancel in cancels {
             cancel()
+        }
+        for handle in handles {
+            handle.resolve(nil)
         }
     }
 
@@ -2073,6 +2761,10 @@ final class SpeculativePlanBuffer: @unchecked Sendable {
             let evicted = evictedPlanOrder.removeFirst()
             evictedPlanIDs.remove(evicted)
         }
+    }
+
+    var inFlightCount: Int {
+        lock.withLock { slots.values.reduce(0) { $0 + ($1.inFlightPlanID != nil && $1.adoptedHandle == nil ? 1 : 0) } }
     }
 
     var activeSlotCount: Int {

@@ -529,7 +529,11 @@ enum LiveWave12V071Tests {
         )
         try check(SkydiveRealtimeCoordinator.resolvedDirectPolicy(prefs: livePrefs, guideMode: false) == .routerOnly,
                   "B0: gpt-live-1.2 forces .routerOnly direct policy")
-        try check(!LiveModelRouting.canWarm(livePrefs), "B0: gpt-live-1.2 disables warm pool to prevent idle billing")
+        try check(LiveWireDialect.openaiLiveV1.allowsWarmReservation &&
+                  !LiveWireDialect.openaiLiveV1.allowsWarmReservation(idleDisconnectSeconds: 120, speedProfile: .standard) &&
+                  !LiveWireDialect.openaiLiveV1.allowsWarmReservation(idleDisconnectSeconds: 180, speedProfile: .ultraFast),
+                  "B0: openaiLiveV1 allows bounded (<=120s) warm reservation under ultraFast while blocking standard/unbounded")
+        try check(LiveModelRouting.canWarm(livePrefs), "B0: gpt-live-1.2 enables bounded warm pool under ultraFast")
     }
 
     // MARK: - Track B Modules 1 & 2: Dialect, Fallback Policy, Idle Billing Breaker, Scene Sampler
@@ -596,8 +600,10 @@ enum LiveWave12V071Tests {
 
     private static func testTrackB3RouterResolutionWatchAndSessionHooks(base: URL) async throws {
         // 1. ResolutionTier safety floor + DesktopCapture.visualSettings
-        try check(ResolutionTier.select(mode: .directFast, utterance: "点一下设置").maxLongEdgePixels == 1024,
-                  "B3: simple direct_fast uses 1024px")
+        try check(ResolutionTier.select(mode: .directFast, utterance: "点一下设置", speedProfile: .standard).maxLongEdgePixels == 1024,
+                  "B3: simple direct_fast uses 1024px under .standard")
+        try check(ResolutionTier.select(mode: .directFast, utterance: "点一下设置").maxLongEdgePixels == 1568,
+                  "B3: simple direct_fast locks to 1568px under .ultraFast")
         try check(ResolutionTier.select(mode: .deepThink, utterance: "点一下设置").maxLongEdgePixels == 1568,
                   "B3: deep_think escalates to 1568px")
         try check(ResolutionTier.select(mode: .directFast, utterance: "删除这个文件").maxLongEdgePixels == 1568,

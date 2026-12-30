@@ -234,8 +234,8 @@ import Foundation
                       "hold_ms=\(badMs) rejected with actionable bounds diagnostic: \(caughtMsg)")
         }
 
-        // Dangerous chords MUST remain blocked with actionable error
-        for chord in [#"["CMD","Q"]"#, #"["CMD","W"]"#, #"["CMD","SHIFT","W"]"#, #"["CMD","OPTION","ESC"]"#, #"["CMD","SHIFT","Q"]"#, #"["CMD","CTRL","Q"]"#, #"["CMD","TAB"]"#] {
+        // Dangerous chords MUST remain blocked with actionable error (CMD+W without hold_ms now auto-coerces to close(tab))
+        for chord in [#"["CMD","Q"]"#, #"["CMD","SHIFT","W"]"#, #"["CMD","OPTION","ESC"]"#, #"["CMD","SHIFT","Q"]"#, #"["CMD","CTRL","Q"]"#, #"["CMD","TAB"]"#] {
             var caughtMsg = ""
             do {
                 _ = try Core.parse(#"{"kind":"key","keys":\#(chord)}"#)
@@ -245,6 +245,16 @@ import Foundation
             try check(!caughtMsg.isEmpty && (caughtMsg.contains("close") || caughtMsg.contains("CMD+W")),
                       "dangerous chord \(chord) blocked with actionable message: \(caughtMsg)")
         }
+        let coercedCmdW = try Core.parse(#"{"kind":"key","keys":["CMD","W"]}"#)
+        try check(coercedCmdW.kind == .close && coercedCmdW.close_target == "tab" && coercedCmdW.closeTarget == .tab && coercedCmdW.app == nil,
+                  "CMD+W auto-coerces to Action(kind: .close, close_target: \"tab\")")
+        var caughtHeldCmdW = ""
+        do {
+            _ = try Core.parse(#"{"kind":"key","keys":["CMD","W"],"hold_ms":100}"#)
+        } catch {
+            caughtHeldCmdW = error.localizedDescription
+        }
+        try check(!caughtHeldCmdW.isEmpty, "CMD+W with hold_ms remains rejected")
 
         // Actionable errors for drag / stroke / follow / click
         do {

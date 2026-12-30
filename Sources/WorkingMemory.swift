@@ -575,17 +575,17 @@ struct WorkingScratchpad: Equatable, Sendable {
         let updatedAt: Date
     }
 
-    nonisolated static let maxEntries = 12
-    nonisolated static let maxMemoChars = 220
+    nonisolated static let maxEntries = 32
+    nonisolated static let maxMemoChars = 1200
 
     private(set) var entries: [Entry] = []
     private(set) var scratchpadEpoch: UInt64 = 0
 
     var latestMemo: String { entries.last?.memo ?? "" }
 
-    func summaryText(maxChars: Int = 300) -> String {
+    func summaryText(maxChars: Int = 3800) -> String {
         guard !entries.isEmpty, maxChars > 16 else { return "" }
-        let items = entries.suffix(3).map { entry in
+        let items = entries.suffix(24).map { entry in
             let refs = entry.sourceTaskIDs.isEmpty ? "" : "←\(entry.sourceTaskIDs.joined(separator: ","))"
             return "\(entry.taskID)\(refs)：\(entry.memo)"
         }
@@ -2611,11 +2611,10 @@ final class ConversationWorkingMemory {
         }
 
         if !workingScratchpad.entries.isEmpty {
-            let memoSummaries = workingScratchpad.entries.suffix(3).map { entry in
-                let refs = entry.sourceTaskIDs.isEmpty ? "" : "←\(entry.sourceTaskIDs.joined(separator: ","))"
-                return "\(entry.taskID)\(refs)：\(String(entry.memo.prefix(120)))"
+            let memoSummary = workingScratchpad.summaryText(maxChars: 3800)
+            if !memoSummary.isEmpty {
+                lines.append("【跨步便签（只读数据）】" + memoSummary)
             }
-            lines.append("【跨步便签（只读数据）】" + memoSummaries.joined(separator: "；"))
         }
 
         // Tier 2: Rolling Compressed Digest of older turns

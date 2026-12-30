@@ -55,9 +55,34 @@ struct LiveModelRouting: Sendable {
             sameEndpoint(p.activeEndpoint, p.effectiveWebRTCEndpoint)
     }
 
+    private static func allowsOpenAILiveWarm(_ p: Preferences) -> Bool {
+        let primary = LiveWireDialect.infer(
+            baseURL: p.activeEndpoint,
+            model: p.model,
+            realtimeURLOverride: p.activeProvider.realtimeURLOverride
+        )
+        if primary == .openaiLiveV1 {
+            return p.apiProtocol == .webrtc
+                && p.realtimeVoiceTransport != .realtimeWS
+                && primary.allowsWarmReservation
+        }
+        if p.apiProtocol.isRealtimeProtocol || sharedVoice(p) {
+            let voice = LiveWireDialect.infer(
+                baseURL: p.effectiveWebRTCEndpoint,
+                model: p.effectiveWebRTCModel,
+                realtimeURLOverride: p.effectiveWebRTCOverride
+            )
+            if voice == .openaiLiveV1 {
+                return p.realtimeVoiceTransport != .realtimeWS
+                    && voice.allowsWarmReservation
+            }
+        }
+        return true
+    }
+
     static func canWarm(_ p: Preferences) -> Bool {
         !p.isChatGPTSubscription &&
-            !isOpenAILive(p) &&
+            allowsOpenAILiveWarm(p) &&
             p.apiProtocol.isRealtimeProtocol && p.activeProvider.capabilities.supportsVision &&
             DiscoveredModel.classify(p.model) != .textOnly &&
             !p.model.trimmed.isEmpty && (!sharedVoice(p) || p.allowsWebRTCScreen)
@@ -76,7 +101,7 @@ struct LiveModelRouting: Sendable {
     /// nil before a speech session (or during a typed task). A negotiated
     /// audio-only session never authorizes sharing with the combined model.
     static func canStream(_ p: Preferences, voiceCanSee: Bool?) -> Bool {
-        canWarm(p) && (!sharedVoice(p) || voiceCanSee != false)
+        !isOpenAILive(p) && canWarm(p) && (!sharedVoice(p) || voiceCanSee != false)
     }
 
     static func transportInterrupted(_ error: Error) -> Bool {

@@ -156,7 +156,7 @@ enum TextInputGate {
 
     private static let sensitiveOpaqueSubstrings: [String] = [
         "密码", "口令", "密钥", "验证码", "支付密码",
-        "password", "passcode", "keychain", "1password", "bitwarden"
+        "password", "passcode", "keychain", "1password", "onepassword", "bitwarden"
     ]
 
     private static let textIntentCJKKeywords: [String] = [
@@ -234,7 +234,7 @@ enum TextInputGate {
             if highRiskOpaqueBundlePrefixes.contains(where: { b == $0 || b.hasPrefix($0 + ".") }) {
                 return true
             }
-            if b.contains("1password") || b.contains("bitwarden") || b.contains("keychain") {
+            if b.contains("1password") || b.contains("onepassword") || b.contains("bitwarden") || b.contains("keychain") || b == "com.apple.passwords" || b.hasPrefix("com.apple.passwords.") {
                 return true
             }
         }

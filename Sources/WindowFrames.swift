@@ -1,4 +1,6 @@
+import Accelerate
 import AppKit
+import Carbon
 import CoreMedia
 import CoreGraphics
 import Foundation
@@ -165,7 +167,11 @@ enum WindowFrames {
         }
         return false
     }
-    fileprivate static func usable(_ image:CGImage)->Bool {
+    static func hasContent(luma320x200: [UInt8]) -> Bool {
+        guard luma320x200.count == Picture.sampleWidth * Picture.sampleHeight else { return false }
+        return hasContent(luma320x200)
+    }
+    static func usable(_ image:CGImage)->Bool {
         guard let sample=try? Picture.luma(image,width:192,height:120) else {return false}
         return hasContent(sample)
     }
@@ -669,5 +675,761 @@ final class FrameSlot: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Se
         }
         invalidate()
         return try await WindowFrames.capture(window: window, available: available, size: size, validate: validate)
+    }
+}
+
+/// Persistent zero-copy display `SCStream` (`420f`) 4-slot ring buffer with adaptive rate control
+/// (`0 Hz` stopped/idle, `3 Hz` listening, `15 Hz` active task), lazy `VTCreateCGImageFromCVPixelBuffer`
+/// materialization, `Accelerate` `vImageScale_Planar8` Plane-0 `320×200` luma extraction, and
+/// synchronous privacy purge on lock, secure input, vault/blocked app switch, and display/space change.
+final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
+    static let stoppedRateHz: Double = 0
+    static let listeningRateHz: Double = 3
+    static let activeTaskRateHz: Double = 15
+    static let slotCount = 4
+
+    private struct RingSlot {
+        let pixelBuffer: CVPixelBuffer
+        let capturedNs: UInt64
+        let displayID: CGDirectDisplayID
+        let bounds: CGRect
+        let filterGen: UInt64
+    }
+
+    private struct StreamTarget {
+        let display: SCDisplay
+        let displayID: CGDirectDisplayID
+        let bounds: CGRect
+        let ownApps: [SCRunningApplication]
+        let ownPIDs: Set<pid_t>
+        let size: (width: Int, height: Int)
+    }
+
+    private let lock = NSLock()
+    private let sampleQueue = DispatchQueue(label: "com.aircue.mac.display-ring", qos: .userInitiated)
+    private let privacyFloorProvider: @Sendable () -> Bool
+    private let usesCustomPrivacyFloor: Bool
+    private let nowNsProvider: @Sendable () -> UInt64
+
+    private var slots = [RingSlot?](repeating: nil, count: DisplayFrameRing.slotCount)
+    private var writeIndex = 0
+    private var stream: SCStream?
+    private var activeTarget: StreamTarget?
+    private var configuredTarget: StreamTarget?
+    private var desiredRateHz: Double = 0
+    private var activeRateHz: Double = 0
+    private var isScreensaverActive = false
+    private var filterGeneration: UInt64 = 1
+    private var streamEpoch: UInt64 = 0
+    private var minTimestampNs: UInt64 = 0
+    private var transitionChain: Task<Void, Never>?
+    private var observerTokens = [(NotificationCenter, NSObjectProtocol)]()
+
+    var currentRateHz: Double {
+        lock.withLock { activeRateHz }
+    }
+
+    var isRunning: Bool {
+        lock.withLock { stream != nil && activeRateHz > 0 }
+    }
+
+    var bufferedSlotCount: Int {
+        lock.withLock { slots.reduce(0) { $0 + ($1 != nil ? 1 : 0) } }
+    }
+
+    init(
+        privacyFloor: (@Sendable () -> Bool)? = nil,
+        nowNsProvider: (@Sendable () -> UInt64)? = nil
+    ) {
+        self.usesCustomPrivacyFloor = privacyFloor != nil
+        self.privacyFloorProvider = privacyFloor ?? { Self.defaultPrivacyFloorPasses() }
+        self.nowNsProvider = nowNsProvider ?? { Self.hostNowNs() }
+        super.init()
+        registerPrivacyObservers()
+    }
+
+    deinit {
+        let tokens = lock.withLock { () -> [(NotificationCenter, NSObjectProtocol)] in
+            let current = observerTokens
+            observerTokens.removeAll()
+            return current
+        }
+        for (center, token) in tokens {
+            center.removeObserver(token)
+        }
+        stop()
+    }
+
+    private static func hostNowNs() -> UInt64 {
+        let scaled = CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 1_000_000_000, method: .default)
+        return UInt64(max(0, scaled.value))
+    }
+
+    private static func defaultPrivacyFloorPasses() -> Bool {
+        guard CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return false
+        }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            let pid = front.processIdentifier
+            let bundle = front.bundleIdentifier ?? ""
+            if pid != getpid(),
+               (AppTarget.blocked(bundle)
+                || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func checkPrivacyFloor(displayBounds: CGRect?) -> Bool {
+        guard !lock.withLock({ isScreensaverActive }) else { return false }
+        guard privacyFloorProvider() else { return false }
+        if !usesCustomPrivacyFloor, let bounds = displayBounds, !bounds.isNull, !bounds.isEmpty {
+            guard VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                ownPID: getpid(),
+                displayBounds: bounds,
+                excludingNotificationBundles: false
+            ) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func registerPrivacyObservers() {
+        let distCenter = DistributedNotificationCenter.default()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let appCenter = NotificationCenter.default
+
+        let lockToken = distCenter.addObserver(
+            forName: AudioInputGuard.screenLockedNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.stop()
+        }
+        let unlockToken = distCenter.addObserver(
+            forName: AudioInputGuard.screenUnlockedNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.lock.withLock { self?.isScreensaverActive = false }
+        }
+        let saverStartToken = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screensaver.didstart"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.withLock { self.isScreensaverActive = true }
+            self.stop()
+        }
+        let saverStopToken = distCenter.addObserver(
+            forName: Notification.Name("com.apple.screensaver.didstop"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.lock.withLock { self?.isScreensaverActive = false }
+        }
+        let spaceToken = wsCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.stop()
+        }
+        let appToken = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let self else { return }
+            if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+                self.stop()
+                return
+            }
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.processIdentifier != getpid() {
+                let bundle = app.bundleIdentifier ?? ""
+                if AppTarget.blocked(bundle)
+                    || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                    || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle) {
+                    self.stop()
+                }
+            }
+        }
+        let screenToken = appCenter.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.stop()
+        }
+
+        lock.withLock {
+            observerTokens = [
+                (distCenter, lockToken),
+                (distCenter, unlockToken),
+                (distCenter, saverStartToken),
+                (distCenter, saverStopToken),
+                (wsCenter, spaceToken),
+                (wsCenter, appToken),
+                (appCenter, screenToken)
+            ]
+        }
+    }
+
+    private static func makeConfiguration(size: (width: Int, height: Int), hz: Double) -> SCStreamConfiguration {
+        let evenW = max(2, (size.width / 2) * 2)
+        let evenH = max(2, (size.height / 2) * 2)
+        let config = SCStreamConfiguration()
+        config.width = evenW
+        config.height = evenH
+        config.capturesAudio = false
+        config.showsCursor = false
+        config.shouldBeOpaque = true
+        config.scalesToFit = true
+        config.preservesAspectRatio = false
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        config.queueDepth = 8
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        let clampedHz = max(0.1, min(60.0, hz))
+        let intervalMs = max(16, Int32((1000.0 / clampedHz).rounded()))
+        config.minimumFrameInterval = CMTime(value: CMTimeValue(intervalMs), timescale: 1000)
+        return config
+    }
+
+    private static func resolveOwnApps(_ ownApps: [SCRunningApplication]) async -> [SCRunningApplication] {
+        if !ownApps.isEmpty { return ownApps }
+        if #available(macOS 14.4, *), let own = try? await SCShareableContent.currentProcess {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let matched = (own.applications + own.windows.compactMap(\.owningApplication)).filter { $0.processID == ownPID }
+            if !matched.isEmpty { return matched }
+        }
+        return []
+    }
+
+    private func enqueueTransition(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        let prev = lock.withLock { transitionChain }
+        let task = Task {
+            _ = await prev?.value
+            try await work()
+        }
+        let anchor = Task<Void, Never> {
+            _ = try? await task.value
+        }
+        lock.withLock {
+            transitionChain = anchor
+        }
+        try await task.value
+    }
+
+    /// Ensures the persistent `onlyWindow: nil` display stream is running for `display` at `hz`.
+    func ensureActive(
+        display: SCDisplay,
+        ownApps: [SCRunningApplication],
+        size: (width: Int, height: Int),
+        hz: Double
+    ) async throws {
+        try Task.checkCancellation()
+        let resolvedOwnApps = await Self.resolveOwnApps(ownApps)
+        guard !resolvedOwnApps.isEmpty else {
+            throw DiveError("无法排除自身应用窗口，已拒绝启动显示采集环。")
+        }
+        let target = StreamTarget(
+            display: display,
+            displayID: display.displayID,
+            bounds: display.frame,
+            ownApps: resolvedOwnApps,
+            ownPIDs: Set(resolvedOwnApps.map(\.processID)),
+            size: (width: max(2, (size.width / 2) * 2), height: max(2, (size.height / 2) * 2))
+        )
+        lock.withLock {
+            configuredTarget = target
+            desiredRateHz = hz > 0 ? hz : 0
+        }
+        try await enqueueTransition { [weak self] in
+            guard let self else { return }
+            try await self.applyTransition(target: target, hz: hz)
+        }
+    }
+
+    /// Adaptive frame rate control (`0 Hz` stops stream cleanly; `3 Hz` listening; `15 Hz` active task).
+    func setRate(hz: Double) async {
+        let normalized = (hz.isFinite && hz > 0) ? hz : 0
+        let target = lock.withLock { () -> StreamTarget? in
+            desiredRateHz = normalized
+            return configuredTarget ?? activeTarget
+        }
+        if normalized <= 0 {
+            // Immediately drop buffered frames and stop active capture synchronously so zero
+            // idle menu-bar sharing pills remain even while awaiting transition completion.
+            stop()
+            try? await enqueueTransition { [weak self] in
+                guard let self else { return }
+                try await self.applyTransition(target: target, hz: 0)
+            }
+            return
+        }
+        guard let target else { return }
+        try? await enqueueTransition { [weak self] in
+            guard let self else { return }
+            try await self.applyTransition(target: target, hz: normalized)
+        }
+    }
+
+    private func applyTransition(target: StreamTarget?, hz: Double) async throws {
+        try Task.checkCancellation()
+        let normalized = (hz.isFinite && hz > 0) ? hz : 0
+        guard normalized > 0, let target, checkPrivacyFloor(displayBounds: target.bounds) else {
+            let old = lock.withLock { () -> SCStream? in
+                streamEpoch &+= 1
+                let s = stream
+                stream = nil
+                activeTarget = nil
+                activeRateHz = 0
+                filterGeneration &+= 1
+                minTimestampNs = max(minTimestampNs, nowNsProvider())
+                for i in slots.indices { slots[i] = nil }
+                return s
+            }
+            if let old {
+                try? old.removeStreamOutput(self, type: .screen)
+                try? await old.stopCapture()
+            }
+            return
+        }
+
+        enum Step {
+            case updateConfig(SCStream, sizeChanged: Bool)
+            case updateFilterAndConfig(SCStream)
+            case recreate(SCStream?, UInt64)
+        }
+
+        let step = lock.withLock { () -> Step in
+            if let existing = stream, let cur = activeTarget, cur.displayID == target.displayID {
+                let sameFilter = cur.ownPIDs == target.ownPIDs && cur.bounds.equalTo(target.bounds)
+                let sizeChanged = cur.size.width != target.size.width || cur.size.height != target.size.height
+                if sameFilter {
+                    return .updateConfig(existing, sizeChanged: sizeChanged)
+                }
+                return .updateFilterAndConfig(existing)
+            }
+            streamEpoch &+= 1
+            let epoch = streamEpoch
+            let old = stream
+            stream = nil
+            activeTarget = nil
+            activeRateHz = 0
+            filterGeneration &+= 1
+            minTimestampNs = max(minTimestampNs, nowNsProvider())
+            for i in slots.indices { slots[i] = nil }
+            return .recreate(old, epoch)
+        }
+
+        let config = Self.makeConfiguration(size: target.size, hz: normalized)
+        // Proven `onlyWindow: nil` display filter excluding AirCue's own processes.
+        let filter = SCContentFilter(display: target.display, excludingApplications: target.ownApps, exceptingWindows: [])
+
+        switch step {
+        case .updateConfig(let existing, let sizeChanged):
+            if sizeChanged {
+                let now = nowNsProvider()
+                lock.withLock {
+                    self.filterGeneration &+= 1
+                    self.minTimestampNs = max(self.minTimestampNs, now)
+                    for i in self.slots.indices { self.slots[i] = nil }
+                }
+            }
+            do {
+                try await existing.updateConfiguration(config)
+                guard checkPrivacyFloor(displayBounds: target.bounds) else {
+                    stop()
+                    return
+                }
+                let now = nowNsProvider()
+                lock.withLock {
+                    if self.stream === existing {
+                        self.activeTarget = target
+                        self.activeRateHz = normalized
+                        if sizeChanged {
+                            self.filterGeneration &+= 1
+                            self.minTimestampNs = max(self.minTimestampNs, now)
+                            for i in self.slots.indices { self.slots[i] = nil }
+                        }
+                    }
+                }
+                return
+            } catch {
+                lock.withLock {
+                    if self.stream === existing {
+                        self.stream = nil
+                        self.activeTarget = nil
+                        self.activeRateHz = 0
+                    }
+                }
+                try? existing.removeStreamOutput(self, type: .screen)
+                try? await existing.stopCapture()
+            }
+
+        case .updateFilterAndConfig(let existing):
+            let preNow = nowNsProvider()
+            lock.withLock {
+                self.filterGeneration &+= 1
+                self.minTimestampNs = max(self.minTimestampNs, preNow)
+                for i in self.slots.indices { self.slots[i] = nil }
+            }
+            do {
+                try await existing.updateContentFilter(filter)
+                try await existing.updateConfiguration(config)
+                guard checkPrivacyFloor(displayBounds: target.bounds) else {
+                    stop()
+                    return
+                }
+                let postNow = nowNsProvider()
+                lock.withLock {
+                    if self.stream === existing {
+                        self.activeTarget = target
+                        self.activeRateHz = normalized
+                        self.filterGeneration &+= 1
+                        self.minTimestampNs = max(self.minTimestampNs, postNow)
+                        for i in self.slots.indices { self.slots[i] = nil }
+                    }
+                }
+                return
+            } catch {
+                lock.withLock {
+                    if self.stream === existing {
+                        self.stream = nil
+                        self.activeTarget = nil
+                        self.activeRateHz = 0
+                    }
+                }
+                try? existing.removeStreamOutput(self, type: .screen)
+                try? await existing.stopCapture()
+            }
+
+        case .recreate(let old, _):
+            if let old {
+                try? old.removeStreamOutput(self, type: .screen)
+                try? await old.stopCapture()
+            }
+        }
+
+        // Start a fresh SCStream.
+        guard checkPrivacyFloor(displayBounds: target.bounds) else { return }
+        let startEpoch = lock.withLock { () -> UInt64 in
+            streamEpoch &+= 1
+            return streamEpoch
+        }
+        let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+
+        let installed = lock.withLock { () -> Bool in
+            guard streamEpoch == startEpoch, desiredRateHz > 0 else { return false }
+            stream = newStream
+            activeTarget = target
+            activeRateHz = normalized
+            filterGeneration &+= 1
+            return true
+        }
+        guard installed else {
+            try? newStream.removeStreamOutput(self, type: .screen)
+            return
+        }
+
+        do {
+            try await newStream.startCapture()
+        } catch {
+            lock.withLock {
+                if self.stream === newStream {
+                    self.stream = nil
+                    self.activeTarget = nil
+                    self.activeRateHz = 0
+                }
+            }
+            try? newStream.removeStreamOutput(self, type: .screen)
+            throw error
+        }
+
+        let stillValid = lock.withLock {
+            self.stream === newStream && self.streamEpoch == startEpoch && self.desiredRateHz > 0
+        } && checkPrivacyFloor(displayBounds: target.bounds)
+        if !stillValid {
+            lock.withLock {
+                if self.stream === newStream {
+                    self.stream = nil
+                    self.activeTarget = nil
+                    self.activeRateHz = 0
+                    self.filterGeneration &+= 1
+                    for i in self.slots.indices { self.slots[i] = nil }
+                }
+            }
+            try? newStream.removeStreamOutput(self, type: .screen)
+            try? await newStream.stopCapture()
+        }
+    }
+
+    /// Synchronously drops all retained `CVPixelBuffer` references and invalidates prior timestamps/generations.
+    func purge() {
+        let now = nowNsProvider()
+        lock.withLock {
+            filterGeneration &+= 1
+            minTimestampNs = max(minTimestampNs, now)
+            for i in slots.indices {
+                slots[i] = nil
+            }
+        }
+    }
+
+    /// Synchronously stops any active display stream and purges all ring slots (zero idle sharing pill).
+    func stop() {
+        let now = nowNsProvider()
+        let activeStream = lock.withLock { () -> SCStream? in
+            streamEpoch &+= 1
+            desiredRateHz = 0
+            activeRateHz = 0
+            filterGeneration &+= 1
+            minTimestampNs = max(minTimestampNs, now)
+            for i in slots.indices {
+                slots[i] = nil
+            }
+            let s = stream
+            stream = nil
+            activeTarget = nil
+            return s
+        }
+        if let activeStream {
+            try? activeStream.removeStreamOutput(self, type: .screen)
+            activeStream.stopCapture(completionHandler: nil)
+        }
+    }
+
+    /// Lazy consumer pull: enforces privacy floor + WindowServer display sweep, extracts
+    /// `320×200` luma from `420f` Plane 0 via `Accelerate` `vImageScale_Planar8` (`<0.3ms`),
+    /// and materializes `CGImage` lazily via `VTCreateCGImageFromCVPixelBuffer` only when pulled.
+    func pullLatest(
+        displayID: CGDirectDisplayID,
+        notBeforeNs: UInt64 = 0,
+        maxAgeNs: UInt64
+    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64)? {
+        guard let result = pullLatestWithBounds(
+            displayID: displayID,
+            notBeforeNs: notBeforeNs,
+            maxAgeNs: maxAgeNs
+        ) else {
+            return nil
+        }
+        return (image: result.image, luma320x200: result.luma320x200, capturedNs: result.capturedNs)
+    }
+
+    /// Extended lazy consumer pull returning the slot's locked `bounds` alongside `image`,
+    /// `luma320x200`, and `capturedNs` for caller-side display-coordinate consistency checks.
+    func pullLatestWithBounds(
+        displayID: CGDirectDisplayID,
+        notBeforeNs: UInt64 = 0,
+        maxAgeNs: UInt64
+    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64, bounds: CGRect)? {
+        let liveBounds = CGDisplayBounds(displayID)
+        let preBounds = lock.withLock { activeTarget?.bounds } ?? (liveBounds.isEmpty ? nil : liveBounds)
+        guard checkPrivacyFloor(displayBounds: preBounds) else {
+            stop()
+            return nil
+        }
+
+        let nowNs = nowNsProvider()
+        let picked: (slot: RingSlot, gen: UInt64, expectedSize: (width: Int, height: Int)?)? = lock.withLock {
+            let thresholdNs = max(notBeforeNs, minTimestampNs)
+            var newest: RingSlot?
+            for candidate in slots {
+                guard let slot = candidate,
+                      slot.displayID == displayID,
+                      slot.filterGen == filterGeneration,
+                      slot.capturedNs >= thresholdNs else { continue }
+                let ageNs = nowNs >= slot.capturedNs ? (nowNs - slot.capturedNs) : 0
+                guard ageNs <= maxAgeNs else { continue }
+                if let existing = newest {
+                    if slot.capturedNs > existing.capturedNs {
+                        newest = slot
+                    }
+                } else {
+                    newest = slot
+                }
+            }
+            let expected = activeTarget.flatMap { $0.displayID == displayID ? $0.size : nil }
+            return newest.map { ($0, filterGeneration, expected) }
+        }
+        guard let (slot, pulledGen, expectedSize) = picked else { return nil }
+
+        if let expectedSize {
+            let pbWidth = CVPixelBufferGetWidth(slot.pixelBuffer)
+            let pbHeight = CVPixelBufferGetHeight(slot.pixelBuffer)
+            guard pbWidth == expectedSize.width && pbHeight == expectedSize.height else {
+                purge()
+                return nil
+            }
+        }
+
+        let liveDisplayBounds = CGDisplayBounds(displayID)
+        if !liveDisplayBounds.isEmpty && !liveDisplayBounds.equalTo(slot.bounds) {
+            stop()
+            return nil
+        }
+
+        guard checkPrivacyFloor(displayBounds: slot.bounds) else {
+            stop()
+            return nil
+        }
+
+        var materialized: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(slot.pixelBuffer, options: nil, imageOut: &materialized) == noErr,
+              let image = materialized else {
+            return nil
+        }
+        guard let luma = Self.extractLuma320x200(from: slot.pixelBuffer)
+                ?? (try? Picture.luma(image, width: Picture.sampleWidth, height: Picture.sampleHeight)) else {
+            return nil
+        }
+
+        guard checkPrivacyFloor(displayBounds: slot.bounds) else {
+            stop()
+            return nil
+        }
+        let stillValid = lock.withLock {
+            slot.filterGen == filterGeneration && slot.capturedNs >= minTimestampNs && pulledGen == filterGeneration
+        }
+        guard stillValid else { return nil }
+        return (image: image, luma320x200: luma, capturedNs: slot.capturedNs, bounds: slot.bounds)
+    }
+
+    static func extractLuma320x200(from pixelBuffer: CVPixelBuffer) -> [UInt8]? {
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+           || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange else {
+            return nil
+        }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return nil
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard CVPixelBufferIsPlanar(pixelBuffer),
+              CVPixelBufferGetPlaneCount(pixelBuffer) >= 1,
+              let srcBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
+            return nil
+        }
+        let srcWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let srcHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let srcBytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard srcWidth > 0, srcHeight > 0, srcBytesPerRow >= srcWidth else { return nil }
+
+        let dstWidth = Picture.sampleWidth
+        let dstHeight = Picture.sampleHeight
+        var out = [UInt8](repeating: 0, count: dstWidth * dstHeight)
+        let err: vImage_Error = out.withUnsafeMutableBytes { dstRaw in
+            var src = vImage_Buffer(
+                data: srcBase,
+                height: vImagePixelCount(srcHeight),
+                width: vImagePixelCount(srcWidth),
+                rowBytes: srcBytesPerRow
+            )
+            var dst = vImage_Buffer(
+                data: dstRaw.baseAddress,
+                height: vImagePixelCount(dstHeight),
+                width: vImagePixelCount(dstWidth),
+                rowBytes: dstWidth
+            )
+            return vImageScale_Planar8(&src, &dst, nil, vImage_Flags(kvImageHighQualityResampling))
+        }
+        guard err == kvImageNoError else { return nil }
+        return out
+    }
+
+    /// Deterministic headless test hook for inserting a `420f` `CVPixelBuffer` directly into the ring.
+    func enqueuePixelBufferForTesting(
+        _ pixelBuffer: CVPixelBuffer,
+        displayID: CGDirectDisplayID,
+        bounds: CGRect,
+        capturedNs: UInt64
+    ) {
+        guard checkPrivacyFloor(displayBounds: bounds) else {
+            stop()
+            return
+        }
+        lock.withLock {
+            guard capturedNs >= minTimestampNs else { return }
+            slots[writeIndex] = RingSlot(
+                pixelBuffer: pixelBuffer,
+                capturedNs: capturedNs,
+                displayID: displayID,
+                bounds: bounds,
+                filterGen: filterGeneration
+            )
+            writeIndex = (writeIndex + 1) % slots.count
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        _ = error
+        let stoppedActive = lock.withLock { () -> Bool in
+            guard self.stream === stream else { return false }
+            self.stream = nil
+            self.activeTarget = nil
+            self.activeRateHz = 0
+            self.filterGeneration &+= 1
+            for i in self.slots.indices { self.slots[i] = nil }
+            return true
+        }
+        if stoppedActive {
+            try? stream.removeStreamOutput(self, type: .screen)
+        }
+    }
+
+    // Zero-copy producer: NEVER call `VTCreateCGImageFromCVPixelBuffer` here.
+    func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, buffer.isValid,
+              let info = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let status = info.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let pixelBuffer = buffer.imageBuffer else { return }
+
+        let targetBounds = lock.withLock { () -> CGRect? in
+            guard self.stream === stream, self.activeRateHz > 0, let target = self.activeTarget else { return nil }
+            return target.bounds
+        }
+        guard let targetBounds else { return }
+        guard checkPrivacyFloor(displayBounds: targetBounds) else {
+            stop()
+            return
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        let capturedNs: UInt64
+        if pts.isNumeric {
+            let scaled = CMTimeConvertScale(pts, timescale: 1_000_000_000, method: .default)
+            capturedNs = scaled.value > 0 ? UInt64(scaled.value) : nowNsProvider()
+        } else {
+            capturedNs = nowNsProvider()
+        }
+
+        let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
+
+        lock.withLock {
+            guard self.stream === stream, self.activeRateHz > 0, let target = self.activeTarget else { return }
+            guard pbWidth == target.size.width && pbHeight == target.size.height else { return }
+            guard capturedNs >= self.minTimestampNs else { return }
+            self.slots[self.writeIndex] = RingSlot(
+                pixelBuffer: pixelBuffer,
+                capturedNs: capturedNs,
+                displayID: target.displayID,
+                bounds: target.bounds,
+                filterGen: self.filterGeneration
+            )
+            self.writeIndex = (self.writeIndex + 1) % self.slots.count
+        }
     }
 }

@@ -73,8 +73,24 @@ final class ClickAlignment {
             $0.confidence >= threshold && nearby($0.rect) && key($0.value) == wanted
         }.map(\.rect) : native
         if matches.contains(where: { $0.insetBy(dx: -3, dy: -3).contains(point) }) { return .original }
-        guard matches.count <= 1 else { return .ambiguous }
-        guard let rect = matches.first else { return .original }
+        let rect: CGRect
+        if matches.count == 1 {
+            rect = matches[0]
+        } else if matches.count > 1 {
+            let ranked = matches
+                .map { (rect: $0, dist: hypot($0.midX - point.x, $0.midY - point.y)) }
+                .sorted { $0.dist < $1.dist }
+            guard let best = ranked.first, ranked.count >= 2 else { return .original }
+            let second = ranked[1]
+            // Snap to nearest match only when unambiguously close to model's point;
+            // otherwise trust the 1568px VLM coordinates (.original) instead of aborting via .ambiguous.
+            guard best.dist <= 24.0, (second.dist - best.dist) >= 12.0 else {
+                return .original
+            }
+            rect = best.rect
+        } else {
+            return .original
+        }
         let unit = UnitPoint(rect.center, in: frame.bounds)
         let final = unit.global(in: frame.bounds)
         guard rect.contains(final), viewport.contains(final),
