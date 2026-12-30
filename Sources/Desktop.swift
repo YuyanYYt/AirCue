@@ -397,9 +397,9 @@ final class AppCatalog {
         try await LiveDispatchGate.beforeInput()
         let launched=try await workspace.openApplication(at:target.path,configuration:configuration)
         guard launched.bundleIdentifier==target.id else { throw DiveError("启动的应用与所选应用不一致。") }
-        for attempt in 0..<45 {
+        for attempt in 0..<165 {
             try Task.checkCancellation()
-            if attempt==9,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
+            if attempt==30,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
                DesktopCapture.window(for:launched.processIdentifier)==nil,let blank=URL(string:"about:blank") {
                 try await LiveDispatchGate.beforeInput()
                 guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
@@ -408,11 +408,11 @@ final class AppCatalog {
             }
             if workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
                DesktopCapture.window(for:launched.processIdentifier) != nil {
-                try await Task.sleep(for:.milliseconds(175))
+                try await Task.sleep(for:.milliseconds(65))
                 guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier else { break }
                 return launched.processIdentifier
             }
-            try await Task.sleep(for:.milliseconds(110))
+            try await Task.sleep(for:.milliseconds(30))
         }
         throw DiveError("没有找到「\(target.name)」的前台窗口，请先打开一个可见窗口再继续。")
     }
@@ -444,9 +444,69 @@ struct PointerObstruction:LocalizedError {
     var diagnostic:String {"窗口 #\(expected) · 点击落点 #\(recipient)"}
 }
 
+/// Lock-protected registry of in-process AirCue window numbers currently set
+/// to pass mouse events through, avoiding any actor hop during hit-testing.
+enum PassThroughWindowRegistry {
+    private final class Storage: @unchecked Sendable {
+        private let lock = NSLock()
+        private var numbers = Set<Int>()
+
+        func set(_ windowNumber: Int, passThrough: Bool) {
+            guard windowNumber > 0 else { return }
+            lock.withLock {
+                if passThrough {
+                    numbers.insert(windowNumber)
+                } else {
+                    numbers.remove(windowNumber)
+                }
+            }
+        }
+
+        func contains(_ windowNumber: Int) -> Bool {
+            guard windowNumber > 0 else { return false }
+            return lock.withLock { numbers.contains(windowNumber) }
+        }
+    }
+
+    private static let storage = Storage()
+
+    static func set(_ windowNumber: Int, passThrough: Bool) {
+        storage.set(windowNumber, passThrough: passThrough)
+    }
+
+    static func contains(_ windowNumber: Int) -> Bool {
+        storage.contains(windowNumber)
+    }
+}
+
 struct DesktopCapture: Sendable {
+    let replyBackdrop: ReplyBackdrop?
+    init(replyBackdrop: ReplyBackdrop? = nil) { self.replyBackdrop = replyBackdrop }
     let inspector=AXInspector()
     let frameSlot=FrameSlot()
+    private let backdropRateLimiter = BackdropRateLimiter()
+
+    private final class BackdropRateLimiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastSampleByDisplay = [CGDirectDisplayID: UInt64]()
+        private static let minIntervalNs: UInt64 = 250_000_000
+
+        func shouldSample(displayID: CGDirectDisplayID, force: Bool, now: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+            lock.withLock {
+                if !force, let prev = lastSampleByDisplay[displayID], now >= prev, now - prev < Self.minIntervalNs {
+                    return false
+                }
+                lastSampleByDisplay[displayID] = now
+                return true
+            }
+        }
+
+        func stamp(displayID: CGDirectDisplayID, now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+            lock.withLock {
+                lastSampleByDisplay[displayID] = now
+            }
+        }
+    }
     static func transientCaptureError(_ error:NSError)->WindowTransition? {
         // Only temporary capture startup and service failures. In particular
         // never retry a user decline, user stop or missing entitlement.
@@ -500,10 +560,22 @@ struct DesktopCapture: Sendable {
     }
     /// Shared geometry for the speculative Live frame and the executor's
     /// observation, even when the grounding model lives in a separate profile.
-    static func visualSettings(_ prefs: Preferences) -> (limit: Int, quality: Double) {
-        let detailed = !prefs.strict && (prefs.apiProtocol.isRealtimeProtocol || prefs.usesWebRTCVoiceSession)
-        return (max(detailed ? 1568 : 0, prefs.pace.imageLimit),
-                max(detailed ? 0.82 : 0, prefs.pace.jpegQuality))
+    static func visualSettings(
+        _ prefs: Preferences,
+        overrideLimit: Int? = nil,
+        overrideQuality: CGFloat? = nil
+    ) -> (limit: Int, quality: Double) {
+        let isGPTLive = LiveModelRouting.isOpenAILive(prefs)
+            || (prefs.usesWebRTCVoiceSession && (
+                LiveModelRouting.isOpenAILive(baseURL: prefs.effectiveWebRTCEndpoint, model: prefs.effectiveWebRTCModel)
+                || (prefs.effectiveWebRTCOverride.map { LiveModelRouting.isOpenAILive(baseURL: $0, model: prefs.effectiveWebRTCModel) } ?? false)
+            ))
+        let detailed = !isGPTLive && !prefs.strict && (prefs.apiProtocol.isRealtimeProtocol || prefs.usesWebRTCVoiceSession)
+        let baseLimit = max(detailed ? 1568 : 0, prefs.pace.imageLimit)
+        let baseQuality = max(detailed ? 0.82 : 0, prefs.pace.jpegQuality)
+        let finalLimit = overrideLimit.map { max(2, $0) } ?? baseLimit
+        let finalQuality = overrideQuality.map { min(1.0, max(0.1, Double($0))) } ?? baseQuality
+        return (finalLimit, finalQuality)
     }
     struct Window: Equatable, Sendable {
         let id: CGWindowID
@@ -573,7 +645,15 @@ struct DesktopCapture: Sendable {
     }
     static func recipient(at point:CGPoint)->Int {
         if !Thread.isMainThread {return DispatchQueue.main.sync {recipient(at:point)}}
-        return NSWindow.windowNumber(at:appKitPoint(point),belowWindowWithWindowNumber:0)
+        let pt = appKitPoint(point)
+        var below = 0
+        for _ in 0..<12 {
+            let hit = NSWindow.windowNumber(at: pt, belowWindowWithWindowNumber: below)
+            if hit > 0 && hit == below { return 0 }
+            guard hit > 0, PassThroughWindowRegistry.contains(hit) else { return hit }
+            below = hit
+        }
+        return 0
     }
     static func matchesRecipient(_ number:Int,expected:CGWindowID,pid:pid_t?=nil)->Bool {
         if number>0 && number==Int(expected) {return true}
@@ -631,22 +711,35 @@ struct DesktopCapture: Sendable {
     static func ensure(_ frame:Observation,point:CGPoint?=nil) throws {
         try Task.checkCancellation()
         guard AXIsProcessTrusted(),CGPreflightScreenCaptureAccess() else { throw DiveError("请在「权限」开启屏幕录制和辅助功能。") }
-        if frame.isDesktop {
+        if frame.isIsolatedUnderlay {
             guard !IsSecureEventInputEnabled() else { throw DiveError("安全输入已开启，无法继续。") }
-            if frame.isIsolatedUnderlay {
-                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                guard front == getpid() || front == frame.pid,
-                      let top = topWindow(in:windows(), owner:nil, excluding:getpid()), top.shared,
-                      top.pid == frame.pid, top.window.id == frame.windowID,
-                      top.window.bounds.close(to:frame.effectiveWindowBounds, tolerance:0.5)
-                else { throw DiveError("开麦时的目标窗口已改变，已停止使用原画面。") }
-                if let point {
-                    let hit = recipient(at:point)
-                    guard frame.effectiveWindowBounds.contains(point), hit == Int(frame.windowID) else {
-                        throw PointerObstruction(expected:frame.windowID, recipient:hit)
-                    }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            guard front == getpid() || front == frame.pid,
+                  let top = topWindow(in:windows(), owner:nil, excluding:getpid()), top.shared,
+                  top.pid == frame.pid, top.window.id == frame.windowID,
+                  top.window.bounds.close(to:frame.effectiveWindowBounds, tolerance:0.5)
+            else { throw DiveError("开麦时的目标窗口已改变，已停止使用原画面。") }
+            if !frame.isDesktop {
+                guard frame.bounds.close(to: frame.effectiveWindowBounds, tolerance: 0.5) else {
+                    throw WindowTransition.changing
                 }
             }
+            if let point {
+                guard frame.bounds.contains(point), frame.effectiveWindowBounds.contains(point) else {
+                    throw DiveError(frame.isDesktop ? "目标位置已超出当前桌面范围。" : "目标位置已超出当前窗口。")
+                }
+                let hit = recipient(at: point)
+                guard hit == Int(frame.windowID) else {
+                    throw PointerObstruction(expected: frame.windowID, recipient: hit)
+                }
+                if frame.isDesktop {
+                    try verifyDesktopTargetOwnership(frame, point: point)
+                }
+            }
+            return
+        }
+        if frame.isDesktop {
+            guard !IsSecureEventInputEnabled() else { throw DiveError("安全输入已开启，无法继续。") }
             if let point {
                 guard frame.bounds.contains(point) else { throw DiveError("目标位置已超出当前桌面范围。") }
                 try verifyDesktopTargetOwnership(frame, point: point)
@@ -708,7 +801,38 @@ struct DesktopCapture: Sendable {
         }
     }
 
+    private final class BackdropShareableCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entry: (content: SCShareableContent, ownApps: [SCRunningApplication], expires: ContinuousClock.Instant)?
+
+        func get(matching point: CGPoint) -> (content: SCShareableContent, ownApps: [SCRunningApplication])? {
+            lock.withLock {
+                guard let entry, ContinuousClock.now < entry.expires else {
+                    self.entry = nil
+                    return nil
+                }
+                guard let display = entry.content.displays.first(where: { $0.frame.contains(point) }),
+                      CGDisplayBounds(display.displayID).equalTo(display.frame) else {
+                    self.entry = nil
+                    return nil
+                }
+                return (entry.content, entry.ownApps)
+            }
+        }
+
+        func set(_ content: SCShareableContent, ownApps: [SCRunningApplication], ttlSeconds: Double = 5.5) {
+            lock.withLock {
+                entry = (content, ownApps, ContinuousClock.now + .milliseconds(Int((ttlSeconds * 1000).rounded())))
+            }
+        }
+
+        func invalidate() {
+            lock.withLock { entry = nil }
+        }
+    }
+
     private let shareableCache = ShareableCache()
+    private let backdropShareableCache = BackdropShareableCache()
 
     func markActionCompleted() {
         frameSlot.invalidateCachedFrame()
@@ -716,12 +840,32 @@ struct DesktopCapture: Sendable {
     func invalidateSlot() {
         frameSlot.invalidate()
         shareableCache.invalidate()
+        backdropShareableCache.invalidate()
     }
     func invalidateShareableCache() {
         shareableCache.invalidate()
+        backdropShareableCache.invalidate()
+    }
+    func invalidateBackdropShareableCache() {
+        backdropShareableCache.invalidate()
     }
     func setAmbientFrameHandler(_ handler: (@Sendable (CGImage) -> Void)?) {
         frameSlot.setFrameObserver(handler)
+    }
+    private func fetchBackdropShareableContent(forPoint point: CGPoint) async -> (content: SCShareableContent, ownApps: [SCRunningApplication])? {
+        if let cached = backdropShareableCache.get(matching: point),
+           !cached.content.displays.isEmpty,
+           !cached.ownApps.isEmpty {
+            return cached
+        }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+              !content.displays.isEmpty else {
+            return nil
+        }
+        let ownApps = await WindowFrames.ownApplications(in: content)
+        guard !ownApps.isEmpty else { return nil }
+        backdropShareableCache.set(content, ownApps: ownApps, ttlSeconds: 5.5)
+        return (content, ownApps)
     }
     private func fetchShareableContent(
         onScreenWindowsOnly: Bool,
@@ -785,7 +929,7 @@ struct DesktopCapture: Sendable {
     private func captureDesktop(requestedPID:pid_t,limit:Int,quality:Double) async throws -> Observation {
         try Task.checkCancellation()
         guard CGPreflightScreenCaptureAccess(),AXIsProcessTrusted() else { throw DiveError("需要屏幕录制与辅助功能权限。") }
-        guard !IsSecureEventInputEnabled() else { throw WindowTransition.focusUnavailable }
+        guard !IsSecureEventInputEnabled(), !AudioInputGuard.shared.isScreenLocked else { throw WindowTransition.focusUnavailable }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
         let effectivePID: pid_t
@@ -826,8 +970,11 @@ struct DesktopCapture: Sendable {
         } else {
             frontWin = effectivePID > 0 ? Self.window(for:effectivePID) : nil
         }
+        if ownMenu {
+            shareableCache.invalidate()
+        }
         let (available, ownApps) = try await fetchShareableContent(
-            onScreenWindowsOnly: ownMenu,
+            onScreenWindowsOnly: false,
             retryOnEmptyDisplays: true
         )
         let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
@@ -839,52 +986,152 @@ struct DesktopCapture: Sendable {
         let displayBounds = display.frame
         let winBounds = frontWin?.bounds ?? displayBounds
         let ownPID = getpid()
-        let included: SCWindow?
+        let underlayTarget: SCWindow?
+        var ownMenuFrontTitle = appName
         if ownMenu {
             guard let frontWin, displayBounds.contains(refPoint),
                   let target = available.windows.first(where: { $0.windowID == frontWin.id }),
                   target.isOnScreen, target.owningApplication?.processID == effectivePID,
                   target.frame.close(to:frontWin.bounds,tolerance:1) else { throw WindowTransition.notShared }
-            included = target
-        } else { included = nil }
-        let excluded = ownMenu ? [] : available.windows.filter { $0.owningApplication?.processID == ownPID }
+            underlayTarget = target
+            let axFrontTitle = inspector.focusInfo(pid: effectivePID).title?.trimmed ?? ""
+            let targetTitle = (target.title ?? "").trimmed
+            if !axFrontTitle.isEmpty {
+                ownMenuFrontTitle = axFrontTitle
+            } else if !targetTitle.isEmpty {
+                ownMenuFrontTitle = targetTitle
+            }
+        } else {
+            underlayTarget = nil
+        }
+        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+        let preDisplaySafe: Bool
+        if ownMenu {
+            preDisplaySafe = ownApps.contains(where: { $0.processID == ownPID })
+                && VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                    ownPID: ownPID,
+                    displayBounds: displayBounds,
+                    excludingNotificationBundles: false,
+                    frontmostWindowContext: (pid: effectivePID, title: ownMenuFrontTitle)
+                )
+        } else {
+            preDisplaySafe = false
+        }
 
         async let context: AXContext = effectivePID > 0
             ? snapshot(pid: effectivePID, bounds: winBounds)
             : AXContext(windowTitle: "桌面", windowFrame: displayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
 
         let size = Self.dimensions(displayBounds, limit: limit)
-        let captureTicks = DispatchTime.now().uptimeNanoseconds
-        let (cg, route, limited) = try await WindowFrames.captureDesktop(display:display, available:available,
-            excludedWindows:excluded, onlyWindow:included, ownApps:ownMenu ? nil : ownApps, size:size) {
-            try Task.checkCancellation()
-            guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
-                throw WindowTransition.changing
+        var captureTicks = DispatchTime.now().uptimeNanoseconds
+        var usedIsolatedWindow = false
+        var cg: CGImage
+        var route: String
+        var limited: Bool
+        if ownMenu, !preDisplaySafe, let underlayTarget {
+            usedIsolatedWindow = true
+            let winSize = Self.dimensions(winBounds, limit: limit)
+            (cg, route, limited) = try await WindowFrames.capture(
+                window: underlayTarget,
+                available: available,
+                size: winSize
+            ) {
+                try Task.checkCancellation()
+                guard CGPreflightScreenCaptureAccess(),
+                      AXIsProcessTrusted(),
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked else {
+                    throw WindowTransition.changing
+                }
+            }
+        } else {
+            (cg, route, limited) = try await WindowFrames.captureDesktop(
+                display: display,
+                available: available,
+                excludedWindows: excluded,
+                onlyWindow: nil,
+                ownApps: ownApps,
+                size: size
+            ) {
+                try Task.checkCancellation()
+                guard CGPreflightScreenCaptureAccess(),
+                      AXIsProcessTrusted(),
+                      !IsSecureEventInputEnabled(),
+                      !AudioInputGuard.shared.isScreenLocked else {
+                    throw WindowTransition.changing
+                }
             }
         }
         try Task.checkCancellation()
         let ax = await context
-        guard !ax.secure, !IsSecureEventInputEnabled(), !ownMenu || inspector.focusProtection(pid:0) == .clear,
+        guard !AudioInputGuard.shared.isScreenLocked,
+              !ax.secure,
+              !IsSecureEventInputEnabled(),
+              !ownMenu || inspector.focusProtection(pid: 0) == .clear,
               (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
             throw DiveError("检测到安全输入，已停止。")
+        }
+        if ownMenu, preDisplaySafe, let underlayTarget {
+            let resolvedTitle = ax.windowTitle.trimmed.isEmpty ? ownMenuFrontTitle : ax.windowTitle
+            let postDisplaySafe = !ax.secure
+                && VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                    ownPID: ownPID,
+                    displayBounds: displayBounds,
+                    excludingNotificationBundles: false,
+                    frontmostWindowContext: (pid: effectivePID, title: resolvedTitle)
+                )
+            if !postDisplaySafe {
+                usedIsolatedWindow = true
+                captureTicks = DispatchTime.now().uptimeNanoseconds
+                let winSize = Self.dimensions(winBounds, limit: limit)
+                (cg, route, limited) = try await WindowFrames.capture(
+                    window: underlayTarget,
+                    available: available,
+                    size: winSize
+                ) {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
+                }
+                try Task.checkCancellation()
+                guard !AudioInputGuard.shared.isScreenLocked,
+                      !IsSecureEventInputEnabled(),
+                      inspector.focusProtection(pid: 0) == .clear,
+                      (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
+                    throw DiveError("检测到安全输入，已停止。")
+                }
+            }
         }
         let frame = Observation(
             pid: effectivePID,
             bundle: bundle,
             name: appName,
             windowID: frontWin?.id ?? 0,
-            bounds: displayBounds,
+            bounds: usedIsolatedWindow ? winBounds : displayBounds,
             ax: ax,
             picture: try Picture(cg, quality: quality),
             captured: Date(),
-            captureRoute: route,
+            captureRoute: ownMenu
+                ? (usedIsolatedWindow ? "SC.underlay.window" : route.replacingOccurrences(of: "SC.desktop", with: "SC.underlay"))
+                : route,
             limitedSharing: limited,
-            isDesktop: true,
+            isDesktop: !usedIsolatedWindow,
             isIsolatedUnderlay: ownMenu,
             windowBounds: winBounds,
             capturedTicks: captureTicks
         )
         try Self.ensure(frame)
+        if replyBackdrop != nil, !limited, !ownMenu, ownApps.contains(where: { $0.processID == ownPID }),
+           !frame.ax.secure,
+           !AudioInputGuard.shared.isScreenLocked,
+           isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: displayBounds) {
+            replyBackdrop?.offer(frame.picture.sample, width: Picture.sampleWidth, height: Picture.sampleHeight,
+                                 display: displayBounds, ticks: captureTicks)
+        }
         return frame
     }
     private func validateProbeSurface(
@@ -983,6 +1230,549 @@ struct DesktopCapture: Sendable {
         return (effectivePID, targetWin, bundle, resolvedTitle)
     }
 
+    /// Never activate a named app for a mark. When AirCue itself has focus,
+    /// bind to the top non-AirCue window, subject to the normal probe checks.
+    static func circleWindow() -> (pid: pid_t, window: Window)? {
+        guard let top = topWindow(in: windows(), owner: nil, excluding: getpid()),
+              top.shared, top.pid > 0, let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier == top.pid || front.processIdentifier == getpid() else { return nil }
+        return (top.pid, top.window)
+    }
+
+    func circleFrame(pid: pid_t, window: Window, prefs: Preferences) async throws -> Observation {
+        try Task.checkCancellation()
+        guard CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            throw DiveError("当前窗口不再可用。")
+        }
+        let ownPID = getpid()
+        guard let current = Self.circleWindow(), current.pid == pid, current.window == window,
+              let preSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
+              preSurface.pid == pid, preSurface.window.id == window.id else {
+            throw DiveError("当前窗口不再可用。")
+        }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let ownIsFront = frontPID == ownPID
+        let ax: AXContext
+        if !ownIsFront {
+            let capturedAX = await snapshot(pid: pid, bounds: window.bounds)
+            let zeroAXEligible = !capturedAX.axReadable || !capturedAX.axFocusQueryClean
+            if zeroAXEligible {
+                guard !capturedAX.secure,
+                      inspector.focusProtection(pid: pid) == .clear else {
+                    throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+                }
+            } else {
+                guard !capturedAX.secure else {
+                    throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+                }
+            }
+            let effectiveTitle = capturedAX.windowTitle.trimmed.isEmpty ? preSurface.title : capturedAX.windowTitle
+            ax = AXContext(
+                windowTitle: effectiveTitle,
+                windowFrame: capturedAX.windowFrame ?? window.bounds,
+                items: capturedAX.items,
+                focusedRole: capturedAX.focusedRole,
+                secure: capturedAX.secure,
+                focusedFrame: capturedAX.focusedFrame,
+                scrollAreas: capturedAX.scrollAreas,
+                focusedIsEmpty: capturedAX.focusedIsEmpty,
+                focusedIsEditable: capturedAX.focusedIsEditable,
+                textRegions: capturedAX.textRegions,
+                readouts: capturedAX.readouts,
+                axReadable: capturedAX.axReadable,
+                axTraversalComplete: capturedAX.axTraversalComplete,
+                axFocusQueryClean: capturedAX.axFocusQueryClean,
+                hasNonShellAXNode: capturedAX.hasNonShellAXNode,
+                focusedEditableAncestor: capturedAX.focusedEditableAncestor,
+                windowControlCount: capturedAX.windowControlCount,
+                hasModalOrSheet: capturedAX.hasModalOrSheet,
+                modalSignature: capturedAX.modalSignature,
+                nonWindowControlCount: capturedAX.nonWindowControlCount
+            )
+        } else {
+            let focus = inspector.focusInfo(pid: pid)
+            guard !focus.secure else {
+                throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+            }
+            ax = AXContext(windowTitle: preSurface.title, windowFrame: window.bounds, items: [],
+                           focusedRole: focus.role, secure: false, focusedFrame: focus.frame)
+        }
+        let resolvedTitle = ax.windowTitle.isEmpty ? preSurface.title : ax.windowTitle
+        guard !PrivacySurfacePolicy.isEphemeralOnly(
+                  bundle: preSurface.bundle,
+                  windowTitle: resolvedTitle,
+                  axSecure: ax.secure,
+                  focusedRole: ax.focusedRole,
+                  limitedSharing: false,
+                  focusProtected: false,
+                  checkLiveSecureInput: true
+              ) else {
+            throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+        }
+
+        let settings = Self.visualSettings(prefs)
+        guard let (available, ownApps) = try? await fetchShareableContent(
+            onScreenWindowsOnly: false,
+            retryOnEmptyDisplays: false
+        ), !available.displays.isEmpty,
+              ownApps.contains(where: { $0.processID == ownPID }),
+              let display = available.displays.first(where: { $0.frame.contains(window.bounds.center) }) else {
+            throw DiveError("当前窗口不再可用。")
+        }
+        let displaySafe: Bool
+        if let hardGuards = checkBackdropHardGuards(ownPID: ownPID) {
+            displaySafe = VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                ownPID: ownPID,
+                displayBounds: display.frame,
+                excludingNotificationBundles: false,
+                frontmostWindowContext: hardGuards.frontmostContext
+            )
+        } else {
+            displaySafe = false
+        }
+        let otherWindowsOnDisplay = Self.windows().contains { row in
+            let layer = row[kCGWindowLayer as String] as? Int ?? -1
+            let alpha = row[kCGWindowAlpha as String] as? Double ?? 1
+            let onscreen = (row[kCGWindowIsOnscreen as String] as? Bool) != false
+            guard onscreen, layer == 0, alpha > 0.01,
+                  let bounds = Self.rect(row), !bounds.isEmpty,
+                  bounds.intersects(display.frame) else { return false }
+            let wPID = row[kCGWindowOwnerPID as String] as? pid_t ?? 0
+            let wID = row[kCGWindowNumber as String] as? CGWindowID ?? 0
+            return wPID != ownPID && !(wPID == pid && wID == window.id)
+        }
+        let isolatedWindow: SCWindow?
+        if ownIsFront || !displaySafe || otherWindowsOnDisplay {
+            guard let target = available.windows.first(where: {
+                $0.windowID == window.id && $0.isOnScreen && $0.owningApplication?.processID == pid
+            }) else {
+                throw DiveError("当前窗口不再可用。")
+            }
+            isolatedWindow = target
+        } else {
+            isolatedWindow = nil
+        }
+
+        let captureTicks = DispatchTime.now().uptimeNanoseconds
+        let cg: CGImage
+        if let target = isolatedWindow {
+            let winSize = Self.dimensions(window.bounds, limit: max(settings.limit, 2048))
+            guard let (captured, _, limited) = try? await WindowFrames.capture(
+                window: target,
+                available: available,
+                size: winSize,
+                validate: {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
+                }
+            ), !limited else {
+                throw DiveError("当前窗口不再可用。")
+            }
+            cg = captured
+        } else {
+            let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+            let size = Self.dimensions(display.frame, limit: max(settings.limit, 2048))
+            guard let (captured, _, limited) = try? await WindowFrames.captureDesktop(
+                display: display,
+                available: available,
+                excludedWindows: excluded,
+                onlyWindow: nil,
+                ownApps: ownApps,
+                size: size,
+                validate: {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
+                }
+            ), !limited else {
+                throw DiveError("当前窗口不再可用。")
+            }
+            cg = captured
+        }
+
+        // Post-capture TOCTOU verification: reject if window/focus/privacy changed mid-capture.
+        guard !Task.isCancelled,
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked,
+              let postSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
+              postSurface.pid == pid, postSurface.window.id == window.id, postSurface.bundle == preSurface.bundle,
+              Self.circleWindow()?.window == window else {
+            throw DiveError("当前窗口不再可用。")
+        }
+        if isolatedWindow == nil, replyBackdrop != nil,
+           ownApps.contains(where: { $0.processID == ownPID }),
+           isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: display.frame),
+           let luma = try? Picture.luma(cg, width: Picture.sampleWidth, height: Picture.sampleHeight) {
+            replyBackdrop?.offer(luma, width: Picture.sampleWidth, height: Picture.sampleHeight,
+                                 display: display.frame, ticks: captureTicks)
+        }
+        if isolatedWindow != nil {
+            return Observation(pid: pid, bundle: preSurface.bundle, name: preSurface.bundle, windowID: window.id,
+                               bounds: window.bounds, ax: ax, picture: try Picture(cg, quality: max(0.85, settings.quality)),
+                               captured: Date(), captureRoute: "circle.window",
+                               isDesktop: false, isIsolatedUnderlay: ownIsFront, windowBounds: window.bounds, capturedTicks: captureTicks)
+        }
+        return Observation(pid: pid, bundle: preSurface.bundle, name: preSurface.bundle, windowID: window.id,
+                           bounds: display.frame, ax: ax, picture: try Picture(cg, quality: max(0.85, settings.quality)),
+                           captured: Date(), captureRoute: "circle",
+                           isDesktop: true, isIsolatedUnderlay: ownIsFront, windowBounds: window.bounds, capturedTicks: captureTicks)
+    }
+
+    private static func circleTitlesCompatible(frameTitle: String, nowTitle: String, marks: [AnnotationItem]) -> Bool {
+        let a = frameTitle.trimmed
+        let b = nowTitle.trimmed
+        if a == b { return true }
+        if marks.contains(where: \.textRange) { return false }
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        func stripDynamicSuffix(_ raw: String) -> String {
+            var s = raw.trimmed
+            let suffixes = [" — Edited", " — 已编辑", " (Edited)", " (Modified)", " [Edited]", " •", " *", " ●"]
+            var changed = true
+            while changed {
+                changed = false
+                for suf in suffixes where s.hasSuffix(suf) && s.count > suf.count {
+                    s = String(s.dropLast(suf.count)).trimmed
+                    changed = true
+                }
+            }
+            return s
+        }
+        let sa = stripDynamicSuffix(a)
+        let sb = stripDynamicSuffix(b)
+        if sa == sb && !sa.isEmpty { return true }
+        let seps = [" — ", " - ", " (", " ["]
+        if sb.count > sa.count && sa.count >= 4 && seps.contains(where: { sb.hasPrefix(sa + $0) }) { return true }
+        if sa.count > sb.count && sb.count >= 4 && seps.contains(where: { sa.hasPrefix(sb + $0) }) { return true }
+        return false
+    }
+
+    func circleStillVisible(_ marks: [AnnotationItem], in frame: Observation) async -> Bool {
+        let size = (width: max(2, frame.picture.image.width), height: max(2, frame.picture.image.height))
+        let usesIsolatedWindowCapture = !frame.isDesktop || frame.captureRoute.hasSuffix(".window")
+        if usesIsolatedWindowCapture {
+            let ownPID = getpid()
+            guard !Task.isCancelled,
+                  frame.bounds.close(to: frame.effectiveWindowBounds, tolerance: 0.5),
+                  let preSurface = validateProbeSurface(requestedPID: frame.pid, ownPID: ownPID),
+                  preSurface.pid == frame.pid,
+                  preSurface.window.id == frame.windowID,
+                  let top = Self.circleWindow(),
+                  top.pid == frame.pid,
+                  top.window.id == frame.windowID,
+                  top.window.bounds.close(to: frame.effectiveWindowBounds, tolerance: 0.5),
+                  Self.circleTitlesCompatible(frameTitle: frame.ax.windowTitle, nowTitle: preSurface.title, marks: marks) else {
+                return false
+            }
+            guard let (available, _) = try? await fetchShareableContent(
+                onScreenWindowsOnly: false,
+                retryOnEmptyDisplays: false
+            ), !available.windows.isEmpty else {
+                return false
+            }
+            guard let targetWindow = available.windows.first(where: {
+                $0.windowID == frame.windowID &&
+                $0.isOnScreen &&
+                $0.owningApplication?.processID == frame.pid
+            }) else {
+                return false
+            }
+            guard let (cg, _, limited) = try? await WindowFrames.capture(
+                window: targetWindow,
+                available: available,
+                size: size,
+                validate: {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
+                }
+            ), !limited else {
+                return false
+            }
+            guard !Task.isCancelled,
+                  let postSurface = validateProbeSurface(requestedPID: frame.pid, ownPID: ownPID),
+                  postSurface.pid == frame.pid,
+                  postSurface.window.id == frame.windowID,
+                  postSurface.bundle == frame.bundle,
+                  Self.circleWindow()?.window.id == frame.windowID,
+                  Self.circleTitlesCompatible(frameTitle: frame.ax.windowTitle, nowTitle: postSurface.title, marks: marks) else {
+                return false
+            }
+            return ScreenLocator.stillVisible(marks, before: frame, after: cg)
+        }
+        if frame.isIsolatedUnderlay && frame.isDesktop {
+            let ownPID = getpid()
+            guard !Task.isCancelled,
+                  let preSurface = validateProbeSurface(requestedPID: frame.pid, ownPID: ownPID),
+                  preSurface.pid == frame.pid,
+                  preSurface.window.id == frame.windowID,
+                  let top = Self.circleWindow(),
+                  top.pid == frame.pid,
+                  top.window.id == frame.windowID,
+                  top.window.bounds.close(to: frame.effectiveWindowBounds, tolerance: 0.5),
+                  Self.circleTitlesCompatible(frameTitle: frame.ax.windowTitle, nowTitle: preSurface.title, marks: marks) else {
+                return false
+            }
+            guard let (available, _) = try? await fetchShareableContent(
+                onScreenWindowsOnly: false,
+                retryOnEmptyDisplays: false
+            ), !available.displays.isEmpty else {
+                return false
+            }
+            let refPoint = preSurface.window.bounds.center
+            guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
+                ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? available.displays.first,
+                  display.frame == frame.bounds else {
+                return false
+            }
+            let ownApps = available.applications.filter { $0.processID == ownPID }
+            guard ownApps.contains(where: { $0.processID == ownPID }),
+                  VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                      ownPID: ownPID,
+                      displayBounds: display.frame,
+                      excludingNotificationBundles: false,
+                      frontmostWindowContext: (pid: frame.pid, title: preSurface.title)
+                  ) else {
+                return false
+            }
+            let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+            guard let (cg, _, limited) = try? await WindowFrames.captureDesktop(
+                display: display,
+                available: available,
+                excludedWindows: excluded,
+                onlyWindow: nil,
+                ownApps: ownApps,
+                size: size,
+                validate: {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
+                }
+            ), !limited else {
+                return false
+            }
+            guard !Task.isCancelled,
+                  let postSurface = validateProbeSurface(requestedPID: frame.pid, ownPID: ownPID),
+                  postSurface.pid == frame.pid,
+                  postSurface.window.id == frame.windowID,
+                  postSurface.bundle == frame.bundle,
+                  Self.circleWindow()?.window.id == frame.windowID,
+                  Self.circleTitlesCompatible(frameTitle: frame.ax.windowTitle, nowTitle: postSurface.title, marks: marks) else {
+                return false
+            }
+            return ScreenLocator.stillVisible(marks, before: frame, after: cg)
+        }
+
+        guard !Task.isCancelled, let now = await sampleTimelineProbe(pid: frame.pid, exactSize: size),
+              now.pid == frame.pid, now.windowID == frame.windowID, now.displayBounds == frame.bounds,
+              Self.circleTitlesCompatible(frameTitle: frame.ax.windowTitle, nowTitle: now.windowTitle, marks: marks),
+              let top = Self.circleWindow(), top.pid == frame.pid,
+              top.window.id == frame.windowID, top.window.bounds.close(to: frame.effectiveWindowBounds, tolerance: 0.5) else { return false }
+        return ScreenLocator.stillVisible(marks, before: frame, after: now.image)
+    }
+
+    private static func displayID(containing mid: CGPoint) -> CGDirectDisplayID? {
+        var id: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(mid, 1, &id, &count) == .success, count > 0 else { return nil }
+        return id
+    }
+
+    private struct BackdropHardGuardOutcome {
+        let frontmostContext: (pid: pid_t, title: String)?
+    }
+
+    private func checkBackdropHardGuards(ownPID: pid_t) -> BackdropHardGuardOutcome? {
+        guard !Task.isCancelled,
+              CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return nil
+        }
+        guard inspector.focusProtection(pid: 0) == .clear else {
+            return nil
+        }
+        if let frontApp = NSWorkspace.shared.frontmostApplication,
+           frontApp.processIdentifier != ownPID {
+            let frontPID = frontApp.processIdentifier
+            guard frontPID > 0 else { return nil }
+            guard inspector.focusProtection(pid: frontPID) == .clear else { return nil }
+            let focus = inspector.focusInfo(pid: frontPID)
+            guard !focus.secure else { return nil }
+            let frontBundle = frontApp.bundleIdentifier ?? ""
+            guard !PrivacySurfacePolicy.isProtectedSystemAuthBundle(frontBundle) else {
+                return nil
+            }
+            let axTitle = focus.title?.trimmed ?? ""
+            let appTitle = frontApp.localizedName ?? ""
+            let resolvedTitle = !axTitle.isEmpty ? axTitle : appTitle
+            return BackdropHardGuardOutcome(frontmostContext: (pid: frontPID, title: resolvedTitle))
+        }
+        return BackdropHardGuardOutcome(frontmostContext: nil)
+    }
+
+    private func isBackdropSurfaceSafe(ownPID: pid_t, displayBounds: CGRect) -> Bool {
+        guard let hardGuards = checkBackdropHardGuards(ownPID: ownPID) else { return false }
+        return VisibleWindowPrivacySweep.evaluateBackdropContrast(
+            ownPID: ownPID,
+            displayBounds: displayBounds,
+            sampleRect: displayBounds,
+            frontmostWindowContext: hardGuards.frontmostContext
+        ) == .displaySafe
+    }
+
+    /// Lightweight, strictly privacy-safe on-demand luma sample for reply bubble contrast.
+    /// Rate-limited per display (>= 250ms), caches SCShareableContent (>= 5s TTL), excludes AirCue's
+    /// own apps, uses occlusion-aware 2-tier contrast sweep (falling back to bubble-scoped ROI capture
+    /// when a vault/private hazard exists elsewhere on screen), and fails silently on any privacy guard.
+    func sampleBackdropLuma(for screenRect: CGRect, into backdrop: ReplyBackdrop, force: Bool = false) async {
+        guard !Task.isCancelled,
+              !screenRect.isNull, !screenRect.isEmpty,
+              screenRect.minX.isFinite, screenRect.minY.isFinite,
+              screenRect.maxX.isFinite, screenRect.maxY.isFinite,
+              CGPreflightScreenCaptureAccess(),
+              AXIsProcessTrusted(),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked else {
+            return
+        }
+        let mid = CGPoint(x: screenRect.midX, y: screenRect.midY)
+        guard let preliminaryDisplayID = Self.displayID(containing: mid) else { return }
+        guard backdropRateLimiter.shouldSample(displayID: preliminaryDisplayID, force: force) else { return }
+
+        let ownPID = getpid()
+        guard let (available, ownApps) = await fetchBackdropShareableContent(forPoint: mid),
+              let display = available.displays.first(where: { $0.frame.contains(mid) }) else {
+            return
+        }
+        if display.displayID != preliminaryDisplayID,
+           !backdropRateLimiter.shouldSample(displayID: display.displayID, force: force) {
+            return
+        }
+        guard let preGuards = checkBackdropHardGuards(ownPID: ownPID) else { return }
+
+        let verdict = VisibleWindowPrivacySweep.evaluateBackdropContrast(
+            ownPID: ownPID,
+            displayBounds: display.frame,
+            sampleRect: screenRect,
+            frontmostWindowContext: preGuards.frontmostContext
+        )
+        let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+
+        switch verdict {
+        case .blocked:
+            return
+        case .displaySafe:
+            let config = SCStreamConfiguration()
+            config.width = Picture.sampleWidth
+            config.height = Picture.sampleHeight
+            config.capturesAudio = false
+            config.showsCursor = false
+            config.shouldBeOpaque = true
+            config.scalesToFit = true
+            config.preservesAspectRatio = false
+            config.colorSpaceName = CGColorSpace.sRGB
+
+            guard !Task.isCancelled,
+                  let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else {
+                return
+            }
+            let captureTicks = DispatchTime.now().uptimeNanoseconds
+            guard !Task.isCancelled,
+                  let postGuards = checkBackdropHardGuards(ownPID: ownPID),
+                  VisibleWindowPrivacySweep.evaluateBackdropContrast(
+                      ownPID: ownPID,
+                      displayBounds: display.frame,
+                      sampleRect: screenRect,
+                      frontmostWindowContext: postGuards.frontmostContext
+                  ) == .displaySafe,
+                  let luma = try? Picture.luma(cg, width: Picture.sampleWidth, height: Picture.sampleHeight) else {
+                return
+            }
+            backdropRateLimiter.stamp(displayID: display.displayID, now: captureTicks)
+            backdrop.offer(
+                luma,
+                width: Picture.sampleWidth,
+                height: Picture.sampleHeight,
+                display: display.frame,
+                ticks: captureTicks,
+                force: force
+            )
+        case .roiOnlySafe(let roiQuartz):
+            let w = max(80, min(Picture.sampleWidth, Int(roiQuartz.width)))
+            let h = max(50, min(Picture.sampleHeight, Int(roiQuartz.height)))
+            let config = SCStreamConfiguration()
+            config.sourceRect = roiQuartz.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+            config.width = w
+            config.height = h
+            config.capturesAudio = false
+            config.showsCursor = false
+            config.shouldBeOpaque = true
+            config.scalesToFit = true
+            config.preservesAspectRatio = false
+            config.colorSpaceName = CGColorSpace.sRGB
+
+            guard !Task.isCancelled,
+                  let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else {
+                return
+            }
+            let captureTicks = DispatchTime.now().uptimeNanoseconds
+            guard !Task.isCancelled,
+                  let postGuards = checkBackdropHardGuards(ownPID: ownPID) else {
+                return
+            }
+            let postVerdict = VisibleWindowPrivacySweep.evaluateBackdropContrast(
+                ownPID: ownPID,
+                displayBounds: display.frame,
+                sampleRect: screenRect,
+                frontmostWindowContext: postGuards.frontmostContext
+            )
+            let postSafeForROI: Bool
+            switch postVerdict {
+            case .displaySafe:
+                postSafeForROI = true
+            case .roiOnlySafe(let postROI):
+                postSafeForROI = postROI.contains(roiQuartz) || postROI.close(to: roiQuartz, tolerance: 0.5)
+            case .blocked:
+                postSafeForROI = false
+            }
+            guard postSafeForROI,
+                  let luma = try? Picture.luma(cg, width: w, height: h) else {
+                return
+            }
+            backdropRateLimiter.stamp(displayID: display.displayID, now: captureTicks)
+            backdrop.offerROI(
+                luma,
+                width: w,
+                height: h,
+                region: roiQuartz,
+                ticks: captureTicks,
+                force: force
+            )
+        }
+    }
+
     /// Lightweight, read-only pixel luma probe for thinking-phase drift monitoring.
     /// NEVER invalidates `frameSlot`, NEVER walks the AX tree, skips capture when secure input is active,
     /// and excludes AirCue's own windows so floating capsule animations never cause false drift.
@@ -1048,6 +1838,11 @@ struct DesktopCapture: Sendable {
             return nil
         }
         guard let luma = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
+        if replyBackdrop != nil, ownApps.contains(where: { $0.processID == ownPID }), !Task.isCancelled,
+           !AudioInputGuard.shared.isScreenLocked,
+           isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: display.frame) {
+            replyBackdrop?.offer(luma, width: 320, height: 200, display: display.frame, ticks: captureTicks)
+        }
         return (preSurface.pid, preSurface.window.id, preSurface.bundle, preSurface.title, display.frame, luma, cg, captureTicks)
     }
 
@@ -1067,14 +1862,46 @@ struct DesktopCapture: Sendable {
         return 1.0
     }
 
+    /// Converts crop-local normalized coordinates `[0..1000]` inside `roiGlobal`
+    /// back into frame-global normalized coordinates `[0..1000]`, clamped cleanly.
+    static func invertCropCoordinate(
+        u: Double,
+        v: Double,
+        roiGlobal: CGRect,
+        frameBounds: CGRect
+    ) -> (x: Int, y: Int) {
+        guard roiGlobal.origin.x.isFinite, roiGlobal.origin.y.isFinite,
+              roiGlobal.width.isFinite, roiGlobal.height.isFinite,
+              frameBounds.origin.x.isFinite, frameBounds.origin.y.isFinite,
+              frameBounds.width.isFinite, frameBounds.height.isFinite,
+              roiGlobal.width > 0, roiGlobal.height > 0,
+              frameBounds.width > 0, frameBounds.height > 0,
+              u.isFinite, v.isFinite else {
+            return (0, 0)
+        }
+        let clampedU = max(0.0, min(1000.0, u))
+        let clampedV = max(0.0, min(1000.0, v))
+        let globalX = Double(roiGlobal.minX) + (clampedU / 1000.0) * Double(roiGlobal.width)
+        let globalY = Double(roiGlobal.minY) + (clampedV / 1000.0) * Double(roiGlobal.height)
+        let normX = ((globalX - Double(frameBounds.minX)) / Double(frameBounds.width)) * 1000.0
+        let normY = ((globalY - Double(frameBounds.minY)) / Double(frameBounds.height)) * 1000.0
+        guard normX.isFinite, normY.isFinite else { return (0, 0) }
+        return (
+            max(0, min(1000, Int(normX.rounded()))),
+            max(0, min(1000, Int(normY.rounded())))
+        )
+    }
+
     /// On-demand 1:1 native Retina ROI capture for opaque zero-AX / hybrid visual caret checks.
     /// Multi-display safe; never affects normal full-frame captures and never throws into normal flows.
     func captureNativeROI(
         pid: pid_t,
         windowID: CGWindowID,
         windowBounds: CGRect,
-        roiGlobal: CGRect
+        roiGlobal: CGRect,
+        frame: Observation? = nil
     ) async -> NativeROICapture? {
+        _ = frame
         guard !Task.isCancelled,
               CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
@@ -1127,8 +1954,11 @@ struct DesktopCapture: Sendable {
             guard inspector.focusProtection(pid: 0) != .protected else { return nil }
         }
 
+        if ownMenu {
+            shareableCache.invalidate()
+        }
         guard let (available, ownApps) = try? await fetchShareableContent(
-            onScreenWindowsOnly: ownMenu,
+            onScreenWindowsOnly: false,
             retryOnEmptyDisplays: false
         ), !available.displays.isEmpty else {
             return nil
@@ -1152,32 +1982,17 @@ struct DesktopCapture: Sendable {
         let roiInDisplay = alignedGlobal.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
         let scale = Self.backingScale(for: display.displayID)
 
-        // Mirror captureDesktop: pass `onlyWindow: nil` (display capture excluding AirCue's own apps)
-        // whenever AirCue is NOT the frontmost/overlay app so same-PID popovers/sheets are preserved
-        // and occluding foreign windows are never seen underneath. Reserve `onlyWindow` ONLY for the
-        // `ownMenu` underlay case.
-        let matchedWindow: SCWindow?
-        if ownMenu {
-            guard windowID != 0,
-                  let target = available.windows.first(where: {
-                      $0.windowID == windowID && $0.isOnScreen &&
-                      $0.owningApplication?.processID == pid &&
-                      $0.frame.intersects(alignedGlobal)
-                  }) else {
-                return nil
-            }
-            matchedWindow = target
-        } else {
-            matchedWindow = nil
-        }
-        let excluded = matchedWindow != nil ? [] : available.windows.filter { $0.owningApplication?.processID == ownPID }
+        // Use full-display capture excluding AirCue's own apps (`onlyWindow: nil`) even when
+        // `ownMenu == true`, keeping 1:1 native display coordinates (`y = win.minY...`) without
+        // ScreenCaptureKit's `including: [onlyWindow]` top-left shift.
+        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
 
         guard let cg = try? await WindowFrames.captureNativeROI(
             display: display,
             available: available,
-            onlyWindow: matchedWindow,
+            onlyWindow: nil,
             excludedWindows: excluded,
-            ownApps: matchedWindow != nil ? nil : ownApps,
+            ownApps: ownApps,
             roiInDisplayPoints: roiInDisplay,
             backingScale: scale,
             ignoreBlankValidation: true,

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreAudio
 import Speech
 
 /// Updates are cumulative, including changes to punctuation, timestamps and
@@ -289,6 +290,7 @@ struct TranscriptCursor {
         return false
     }
     static func earlyClause(_ tail:String)->String? {
+        if AssistantSurface.ownsClause(tail) { return nil }
         let connectors=["然后","接着","再帮我","接下来","继续","打开","切换到","请帮我","再","并","帮我",
                         "在","我要","我想","去","用","搜","点","播","把","给","进入","进","选","看","找","切","关","退","新","按","滚","往","输"]
         let conditionalOpeners=["等到","如果","画面","屏幕","出现","一旦","只要","当","等"]
@@ -411,6 +413,7 @@ struct TranscriptCursor {
             let f1=stripPolite(first), f2=stripPolite(following)
             // A stammer or restart is not a second action.
             if !f2.isEmpty && (f2.hasPrefix(f1) || f1.hasPrefix(f2)) {return nil}
+            guard !AssistantSurface.needsPredicate(piece, before: rawFollowing) else { return nil }
             return piece
         }
         return nil
@@ -445,11 +448,48 @@ struct TranscriptCursor {
         livePartial=nil
         guard begin(event) else {return []}
         pendingText=settled || event.last || event.sentenceEnded ? nil:event.text
+        let isSettled = settled || event.last || event.sentenceEnded
+        // The first question may already have been answered. A later
+        // comparison in this same cumulative sentence is never a new action.
+        func extendsQuestion(_ previous: String?, _ whole: String) -> Bool {
+            guard let previous, whole.count > previous.count, whole.count <= 80,
+                  AssistantSurface.isAppearanceQuestion(previous),
+                  Self.normalized(whole).hasPrefix(Self.normalized(previous)) else { return false }
+            return AssistantSurface.isAppearanceQuestion(whole)
+        }
         var output=[String]()
         var through=""
         for part in event.parts where part.final && part.end>=0 {
             through+=part.text
             guard part.end>lastTime else {continue}
+            if extendsQuestion(rawCommitted, through) {
+                lastTime = part.end
+                consume(Self.normalized(through), raw: through)
+                continue
+            }
+            if !isSettled, let leading = uncommitted(through),
+               Self.normalized(through) == Self.normalized(event.text),
+               AssistantSurface.unfinishedAssistantPhrase(leading) { continue }
+            // A definite utterance is available before the stream ends.
+            // Keep only an unresolved prefix with its visible continuation.
+            if let piece = uncommitted(through), let full = uncommitted(event.text),
+               full.count > piece.count, Self.normalized(full).hasPrefix(Self.normalized(piece)),
+               !Self.normalized(piece).isEmpty, SpeechBargeIn.splitStop(piece) == nil,
+               SpeechBargeIn.splitRelease(piece, partial: false) == nil {
+                let following = suffix(full, after: Self.normalized(piece).count)
+                if !following.isEmpty && (SpeechBargeIn.splitStop(following) != nil ||
+                    SpeechBargeIn.splitRelease(following, partial: false) != nil) {
+                    // Discard a dangling confirmation before yielding the stop.
+                    if AssistantSurface.unfinishedAssistantPhrase(piece) {
+                        lastTime = part.end
+                        consume(Self.normalized(through), raw: through)
+                        continue
+                    }
+                } else if !following.isEmpty,
+                   AssistantSurface.shouldJoin(piece, following: following, full: full) {
+                    continue
+                }
+            }
             lastTime=part.end
             if (consumedStopPrefix != nil || consumedReleasePrefix != nil),Self.normalized(through)==committed {
                 // A separately finalized utterance is an explicit boundary
@@ -462,7 +502,10 @@ struct TranscriptCursor {
                 consume(Self.normalized(through),raw:through)
             }
         }
-        let isSettled = settled || event.last || event.sentenceEnded
+        if extendsQuestion(rawCommitted, event.text) {
+            if isSettled { consume(Self.normalized(event.text), raw: event.text) }
+            return output
+        }
         guard let tail=uncommitted(event.text,settled:isSettled),!Self.normalized(tail).isEmpty else {return output}
         let full=Self.normalized(event.text)
         if isSettled {
@@ -616,24 +659,130 @@ final class VoiceSpeechOutput: NSObject, AVSpeechSynthesizerDelegate, Observable
 
 @MainActor
 final class VoiceInput:ObservableObject {
+    /// Checks the active CoreAudio default output route without touching input devices.
+    /// Returns `true` only for verified headphone/headset/earbud routes (`'hdpn'` data source,
+    /// or Bluetooth/BLE/USB devices whose name indicates headphones and never speakers/monitors).
+    nonisolated static func isHeadphoneOutputRoute() -> Bool {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var defaultOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let outStatus = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultOutAddr,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        guard outStatus == noErr, deviceID != kAudioObjectUnknown else { return false }
+
+        // Check explicit output data source first ('hdpn' vs 'ispk'/'spkr').
+        var dataSource: UInt32 = 0
+        var dataSourceSize = UInt32(MemoryLayout<UInt32>.size)
+        var dataSourceAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let sourceStatus = AudioObjectGetPropertyData(
+            deviceID,
+            &dataSourceAddr,
+            0,
+            nil,
+            &dataSourceSize,
+            &dataSource
+        )
+        if sourceStatus == noErr {
+            if dataSource == 0x6864706E { return true } // 'hdpn'
+            if dataSource == 0x6973706B || dataSource == 0x73706B72 { return false } // 'ispk' / 'spkr'
+        }
+
+        var transport: UInt32 = 0
+        var transportSize = UInt32(MemoryLayout<UInt32>.size)
+        var transportAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let transportStatus = AudioObjectGetPropertyData(
+            deviceID,
+            &transportAddr,
+            0,
+            nil,
+            &transportSize,
+            &transport
+        )
+        guard transportStatus == noErr else { return false }
+        guard transport == kAudioDeviceTransportTypeBluetooth ||
+              transport == kAudioDeviceTransportTypeBluetoothLE ||
+              transport == kAudioDeviceTransportTypeUSB else {
+            return false
+        }
+
+        var nameCF: Unmanaged<CFString>?
+        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var nameAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioObjectPropertyName,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let nameStatus = AudioObjectGetPropertyData(
+            deviceID,
+            &nameAddr,
+            0,
+            nil,
+            &nameSize,
+            &nameCF
+        )
+        guard nameStatus == noErr, let deviceName = nameCF?.takeRetainedValue() as String? else {
+            return false
+        }
+        return Self.isHeadphoneDeviceName(deviceName)
+    }
+
+    nonisolated static func isHeadphoneDeviceName(_ rawName: String) -> Bool {
+        let lower = rawName.lowercased()
+        let speakerMarkers = ["speaker", "display", "monitor", "soundbar", "dock", "studio", "扬声器", "音箱"]
+        if speakerMarkers.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let headphoneMarkers = ["airpods", "headphone", "headset", "earbud", "earphone", "beats", "buds", "耳机", "耳麦"]
+        return headphoneMarkers.contains(where: { lower.contains($0) })
+    }
+
     private final class EchoGate: @unchecked Sendable {
         private let lock = NSLock()
+        private let isHeadphoneRoute: @Sendable () -> Bool
         private var speaking = false
         private var cooldownUntilNs: UInt64 = 0
-        private static let tailCooldownNs: UInt64 = 220_000_000 // ~220ms post-TTS tail cooldown
+        static let speakerTailCooldownNs: UInt64 = 220_000_000 // ~220ms post-TTS tail cooldown on speakers
+        static let headphoneTailCooldownNs: UInt64 = 40_000_000 // ~40ms on headphones only
+
+        init(isHeadphoneRoute: @escaping @Sendable () -> Bool = { VoiceInput.isHeadphoneOutputRoute() }) {
+            self.isHeadphoneRoute = isHeadphoneRoute
+        }
 
         func setSpeaking(_ active: Bool) {
-            let now = DispatchTime.now().uptimeNanoseconds
-            lock.withLock {
-                if active {
+            if active {
+                lock.withLock {
                     speaking = true
                     cooldownUntilNs = 0
-                } else {
-                    if speaking {
-                        cooldownUntilNs = now &+ Self.tailCooldownNs
-                    }
-                    speaking = false
                 }
+                return
+            }
+            // Query CoreAudio BEFORE acquiring `lock` (no lock-drop TOCTOU, zero IPC under lock).
+            let headphone = isHeadphoneRoute()
+            let cooldownNs: UInt64 = headphone ? Self.headphoneTailCooldownNs : Self.speakerTailCooldownNs
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.withLock {
+                if speaking {
+                    cooldownUntilNs = now &+ cooldownNs
+                }
+                speaking = false
             }
         }
 
@@ -657,9 +806,22 @@ final class VoiceInput:ObservableObject {
         private var localSpeechOpen = false
         private var remoteSpeechOpen = false
         private var currentlySuppressed = false
+        private var immediateVoiceInterruptArmed = false
 
         var isSpeechCurrentlyOpen: Bool {
             lock.withLock { localSpeechOpen || remoteSpeechOpen }
+        }
+
+        var isLocalSpeechOpen: Bool {
+            lock.withLock { localSpeechOpen }
+        }
+
+        var allowsImmediateVoiceInterrupt: Bool {
+            lock.withLock { immediateVoiceInterruptArmed }
+        }
+
+        func setImmediateVoiceInterruptArmed(_ armed: Bool) {
+            lock.withLock { immediateVoiceInterruptArmed = armed }
         }
 
         func setLocalSpeechOpen(_ active: Bool) {
@@ -724,11 +886,28 @@ final class VoiceInput:ObservableObject {
     private let echoGate = EchoGate()
     private let speechGateState = SpeechGateState()
     var onResult:((String)->Void)?
+    struct AudioSegment: Hashable, Sendable {
+        let stream: UUID
+        let sentence: Int
+    }
+    var onHTTPStart: ((AudioSegment, UInt64) -> Void)?
+    var onHTTPEnd: ((AudioSegment, Bool) -> Void)?
+    var onHTTPResult: ((AudioSegment, String) -> Void)?
     var onFailure:((String)->Void)?
     var onPartial:((String)->Void)?
     var onUncommittedPartial:((String)->Void)?
-    var onSpeechActivity:((Bool, UInt64)->Void)?
+    enum ActivityOrigin { case device, provider }
+    var onSpeechActivity:((Bool, UInt64, ActivityOrigin)->Void)?
+    /// Optional zero-RTT interrupt callback invoked with `(irqEpoch, ticks, origin)`.
+    /// Return `false` if `@MainActor` declines the interrupt so `onVoiceInterruptDeclined` can clear it.
+    var onVoiceInterruptEpoch:((UInt64, UInt64, ActivityOrigin)->Bool)?
+    var onVoiceInterruptDeclined:((UInt64)->Void)?
     var onSilencePrefetch:((UInt64)->Void)?
+    /// Mirror of active non-dictation barge-in eligibility for the real-time audio tap thread.
+    var isImmediateVoiceInterruptArmed: Bool {
+        get { speechGateState.allowsImmediateVoiceInterrupt }
+        set { speechGateState.setImmediateVoiceInterruptArmed(newValue) }
+    }
     var onTiming:((String,Date,String)->Void)?
     private let localVAD = LocalAcousticVAD()
     var hasMicAccess:Bool { AVCaptureDevice.authorizationStatus(for:.audio) == .authorized }
@@ -746,6 +925,7 @@ final class VoiceInput:ObservableObject {
     private var generation=UUID()
     private var tap=false
     private var cursor=TranscriptCursor()
+    var hasUncommittedTranscript: Bool { cursor.livePartial?.trimmed.isEmpty == false }
     private let speaker=AVSpeechSynthesizer()
     private var first=Date()
     private var lastWord=Date()
@@ -851,9 +1031,6 @@ final class VoiceInput:ObservableObject {
         speechOutput.internalSpeakingObserver = { speaking in
             gate.setSpeaking(speaking)
         }
-        speechOutput.onSpeakingChanged = { speaking in
-            gate.setSpeaking(speaking)
-        }
     }
 
     /// The listener can consume only the suffix presented by the active
@@ -904,9 +1081,9 @@ final class VoiceInput:ObservableObject {
                 let lookup=Date()
                 let key: String
                 if Endpoint.isLocal(account) {
-                    key = (try? Vault.speechKey(for: account)) ?? ""
+                    key = (try? Vault.speechKey(for: account, allowSharedLLMFallback: prefs.allowsSharedSpeechKeyFallback)) ?? ""
                 } else {
-                    key = try Vault.speechKey(for:account)
+                    key = try Vault.speechKey(for: account, allowSharedLLMFallback: prefs.allowsSharedSpeechKeyFallback)
                 }
                 onTiming?("asr.credentials",lookup,"语音凭据读取完成")
                 let cloudHotwords = Self.sanitizeCloudSafeHotwords(cloudSafeHotwords, limit: 32)
@@ -918,7 +1095,20 @@ final class VoiceInput:ObservableObject {
                     let customModel = prefs.effectiveCustomSpeechModel
                     switch prefs.customSpeechProtocol {
                     case .openaiAudio:
-                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: customModel, hotwords: cloudHotwords)
+                        transport = try OpenAITranscriptionSpeech(baseURL: account, key: key, model: customModel,
+                                                                  hotwords: cloudHotwords) { [weak self] sentence, event in
+                            DispatchQueue.main.async { [weak self] in
+                                MainActor.assumeIsolated {
+                                    guard let self, self.generation == current else { return }
+                                    let key = AudioSegment(stream: current, sentence: sentence)
+                                    switch event {
+                                    case .onset(let ticks): self.onHTTPStart?(key, ticks)
+                                    case .uploading: self.onHTTPEnd?(key, true)
+                                    case .discarded: self.onHTTPEnd?(key, false)
+                                    }
+                                }
+                            }
+                        }
                     case .realtimeWS:
                         let lowerModel = customModel.lowercased()
                         let automatic = prefs.customSpeechRealtimeURL.trimmed.isEmpty && prefs.customTranscriptionModel.trimmed.isEmpty
@@ -993,6 +1183,15 @@ final class VoiceInput:ObservableObject {
             let sampleRate = format.sampleRate
             let process: @Sendable (AVAudioPCMBuffer)->Void = { [weak self] buffer in
                 if gate.shouldSuppressMicInput {
+                    if speechGate.isLocalSpeechOpen {
+                        speechGate.setLocalSpeechOpen(false)
+                        vad.reset()
+                        let closedAtNs = DispatchTime.now().uptimeNanoseconds
+                        Task { @MainActor [weak self] in
+                            guard let self, self.generation == current, self.isRecording else { return }
+                            self.onSpeechActivity?(false, closedAtNs, .device)
+                        }
+                    }
                     return
                 }
                 let nowNs = DispatchTime.now().uptimeNanoseconds
@@ -1019,7 +1218,7 @@ final class VoiceInput:ObservableObject {
                             guard let self, self.generation == current, self.isRecording else { return }
                             self.level = 0
                             if notifySpeechClosed {
-                                self.onSpeechActivity?(false, nowNs)
+                                self.onSpeechActivity?(false, nowNs, .device)
                             }
                         }
                     }
@@ -1041,27 +1240,46 @@ final class VoiceInput:ObservableObject {
                 for i in stride(from:0,to:n,by:4) {sum += samples[i]*samples[i]}
                 let value=min(1,Double(sqrt(sum/Float(max(n/4,1))))*10)
                 let vadEvent = vad.process(samples: samples, count: n, sampleRate: sampleRate, uptimeNs: nowNs)
+                let bus = RealtimeInterruptBus.shared
+                var irqEpoch: UInt64?
                 switch vadEvent {
                 case .speechStarted:
                     speechGate.setLocalSpeechOpen(true)
+                    if speechGate.allowsImmediateVoiceInterrupt {
+                        irqEpoch = bus.signalVoiceInterrupt()
+                    }
                 case .speechEnded:
                     speechGate.setLocalSpeechOpen(false)
                 case .none, .silencePrefetch:
                     break
                 }
                 Task { @MainActor [weak self] in
-                    guard let self,self.generation==current,self.isRecording else {return}
+                    guard let self, self.generation == current, self.isRecording else {
+                        if let irqEpoch {
+                            bus.clearVoiceInterrupt(ifMatching: irqEpoch)
+                            self?.onVoiceInterruptDeclined?(irqEpoch)
+                        }
+                        return
+                    }
                     self.level=value
                     if value>0.055 {self.lastAudio=Date()}
                     switch vadEvent {
                     case .none:
                         break
                     case .speechStarted(let ticks):
-                        self.onSpeechActivity?(true, ticks)
+                        if let irqEpoch {
+                            let accepted = self.isImmediateVoiceInterruptArmed
+                                && (self.onVoiceInterruptEpoch?(irqEpoch, ticks, .device) == true)
+                            if !accepted {
+                                bus.clearVoiceInterrupt(ifMatching: irqEpoch)
+                                self.onVoiceInterruptDeclined?(irqEpoch)
+                            }
+                        }
+                        self.onSpeechActivity?(true, ticks, .device)
                     case .silencePrefetch(let ticks):
                         self.onSilencePrefetch?(ticks)
                     case .speechEnded(let ticks):
-                        self.onSpeechActivity?(false, ticks)
+                        self.onSpeechActivity?(false, ticks, .device)
                     }
                 }
             }
@@ -1171,8 +1389,10 @@ final class VoiceInput:ObservableObject {
     private func renew(_ session:UUID) {
         guard isRecording,session==generation else {return}
         let prefs=config
+        let wasArmed = isImmediateVoiceInterruptArmed
         cancel()
         begin(prefs,preserveReconnectCount:false)
+        isImmediateVoiceInterruptArmed = wasArmed
     }
     private func appleSettle(_ text:String,session:UUID) {
         settling?.cancel()
@@ -1186,7 +1406,7 @@ final class VoiceInput:ObservableObject {
         guard session==generation else {return}
         if let active = packet.speechActivity {
             speechGateState.setRemoteSpeechOpen(active)
-            onSpeechActivity?(active, DispatchTime.now().uptimeNanoseconds)
+            onSpeechActivity?(active, DispatchTime.now().uptimeNanoseconds, .provider)
         } else if settled || packet.last || packet.sentenceEnded {
             speechGateState.setRemoteSpeechOpen(false)
         }
@@ -1204,7 +1424,9 @@ final class VoiceInput:ObservableObject {
         for line in completed where session==generation {
             guard !line.trimmed.isEmpty else {continue}
             onTiming?("asr.segment",lastAudio,"已稳定分句，共 \(line.count) 字")
-            onResult?(line)
+            if let sentence = packet.sentenceID, socket is OpenAITranscriptionSpeech, let onHTTPResult {
+                onHTTPResult(AudioSegment(stream: session, sentence: sentence), line)
+            } else { onResult?(line) }
         }
         if session==generation,let tail=cursor.livePartial {onUncommittedPartial?(tail)}
     }
@@ -1262,6 +1484,7 @@ final class VoiceInput:ObservableObject {
         speechOutput.stopSpeaking()
         echoGate.reset()
         speechGateState.reset()
+        speechGateState.setImmediateVoiceInterruptArmed(false)
         settling?.cancel();rotate?.cancel()
         sending?.cancel();receiving?.cancel()
         stopCapture()

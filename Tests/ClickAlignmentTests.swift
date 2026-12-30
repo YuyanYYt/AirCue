@@ -287,7 +287,7 @@ enum ClickAlignmentTests {
                       Action(kind: .click, x: 15, y: 31, button: "right"), Action(kind: .move, x: 15, y: 31)] {
             try check(!preview(other), "never preview semantic clicks, gestures or hardware moves")
         }
-        for (quiet, final, minimum) in [(0, true, 85), (60, true, 85), (135, true, 135), (60, false, 160)] {
+        for (quiet, final, minimum) in [(0, true, 85), (60, true, 85), (135, true, 135), (60, false, 75)] {
             let pacing = ClickPacing(config: .init(clickQuietPeriodMs: quiet))
             let start = ContinuousClock.now
             try await pacing.afterMouseUp(final: final)

@@ -13,6 +13,20 @@ struct ModelConfigView: View {
     private var form: Preferences { viewModel.form }
     private var rtc: Bool { form.usesWebRTCVoiceSession }
     private var usesRealtimeWS: Bool { rtc && form.realtimeVoiceTransport == .realtimeWS }
+    private var activeRealtimeModelID: String {
+        let speech = form.customSpeechModel.trimmed
+        if (rtc && !viewModel.linked && !speech.isEmpty) ||
+            (!speech.isEmpty && (rtc || form.speechRoute != .system) && DiscoveredModel.isOpenAILive(speech)) {
+            return speech
+        }
+        return form.model
+    }
+    private var isOpenAILiveActive: Bool {
+        let speechActive = rtc || form.speechRoute != .system
+        return DiscoveredModel.isOpenAILive(activeRealtimeModelID) ||
+            DiscoveredModel.isOpenAILive(form.model) ||
+            (speechActive && DiscoveredModel.isOpenAILive(form.customSpeechModel))
+    }
     private var blocked: Bool { state.busy || state.listening || state.testing }
     private var webRTCStatus: String? {
         guard rtc, let status = state.webRTCStatusText else { return nil }
@@ -179,6 +193,9 @@ struct ModelConfigView: View {
             modeButton(true, title: "WebRTC", subtitle: "实时音视频", icon: "waveform")
             modeButton(false, title: "ASR + 视觉", subtitle: "语音转文字", icon: "text.bubble")
         }
+        if isOpenAILiveActive {
+            openAILiveBillingPill
+        }
         if rtc {
             hint(webRTCStatus ?? (form.allowsWebRTCScreen
                 ? "已允许实时模型看画面，连接后根据模型能力自动启用 Live。"
@@ -202,13 +219,29 @@ struct ModelConfigView: View {
     }
 
     private var visionBadge: String {
+        if isOpenAILiveActive && form.activeGroundingProvider == nil && viewModel.linked { return "API Key" }
         if viewModel.linked && form.activeGroundingProvider == nil { return "共用模型" }
+        if !viewModel.linked && form.apiProtocol.isRealtimeProtocol && form.activeGroundingProvider?.isChatGPTSubscription == true {
+            return "GPT 订阅"
+        }
+        if DiscoveredModel.isOpenAILive(form.model) { return "API Key" }
         if form.activeProvider.isChatGPTSubscription { return "GPT 订阅" }
         if form.apiProtocol.isRealtimeProtocol && form.activeGroundingProvider?.isChatGPTSubscription == true {
             return "GPT 订阅"
         }
         let proto = form.apiProtocol.isRealtimeProtocol ? (form.activeGroundingProvider?.apiProtocol ?? form.apiProtocol) : form.apiProtocol
         return proto.isRealtimeProtocol ? "WebSocket" : proto.shortTitle
+    }
+
+    private var openAILiveBillingPill: some View {
+        Label("API Key · 按分钟计费", systemImage: "dollarsign.circle.fill")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(Color.orange)
+            .padding(.horizontal, 7.5)
+            .padding(.vertical, 2.5)
+            .background(Color.orange.opacity(0.14), in: Capsule())
+            .overlay(Capsule().stroke(Color.orange.opacity(0.32), lineWidth: 0.7))
+            .help("OpenAI Live API 使用 API Key 按分钟计费，不属于 GPT 订阅额度。")
     }
 
     private func modeButton(_ isRTC: Bool, title: String, subtitle: String, icon: String) -> some View {
@@ -292,6 +325,9 @@ struct ModelConfigView: View {
                         }.fixedSize().controlSize(.small)
                     }
                 }
+                if isOpenAILiveActive {
+                    openAILiveBillingPill
+                }
                 Toggle("允许实时模型看画面", isOn: Binding(
                     get: { form.allowsWebRTCScreen },
                     set: { viewModel.setWebRTCScreenAllowed($0, in: state) }
@@ -306,15 +342,15 @@ struct ModelConfigView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color.quiet)
                     Picker("全双工传输方式", selection: $viewModel.form.realtimeVoiceTransport) {
-                        Text("自动（WebRTC 优先）").tag(RealtimeVoiceTransport.auto)
+                        Text("自动").tag(RealtimeVoiceTransport.auto)
                         Text("WebRTC").tag(RealtimeVoiceTransport.webrtc)
-                        Text("Realtime WS（百炼全双工）").tag(RealtimeVoiceTransport.realtimeWS)
+                        Text("WS").tag(RealtimeVoiceTransport.realtimeWS)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .accessibilityLabel("全双工传输方式")
-                    hint("若 WebRTC 出现静默卡顿可切 Realtime WS")
+                    hint("若 WebRTC 出现静默卡顿可切 WS")
                 }
                 Divider()
                 if viewModel.linked {
@@ -326,7 +362,7 @@ struct ModelConfigView: View {
                     serviceFields(.speech)
                 }
                 hint(usesRealtimeWS
-                     ? "通过百炼 Realtime WebSocket 直连全双工语音与事件画面；地址留空时自动推导。"
+                     ? "通过 Realtime WebSocket 直连全双工语音；地址留空时自动推导。"
                      : "需要支持 SDP 协商和实时转写事件。信令地址留空时自动推导。")
             }
             Button("选择视觉模型与连接方式", systemImage: "viewfinder") { viewModel.channelTab = .brain }
@@ -385,6 +421,9 @@ struct ModelConfigView: View {
         if viewModel.linked {
             Card(8, padding: 12) {
                 SectionTitleBadge(icon: "waveform", title: form.model.isEmpty ? "待导入实时模型" : form.model)
+                if DiscoveredModel.isOpenAILive(form.model) {
+                    openAILiveBillingPill
+                }
                 hint("视觉规划使用同一模型的 WebSocket 接口。如果实时服务仅支持语音，请选择独立视觉模型。")
                 labeledField("视觉直连") {
                     input("选填，wss://…", text: Binding(
@@ -806,9 +845,10 @@ struct ModelConfigView: View {
         let endpoint = viewModel.endpoint(slot)
         let speech = slot == .speech
         let isChatGPTVision = form.activeProvider.isChatGPTSubscription
+        let usesChatGPTSub = isChatGPTVision || (form.apiProtocol.isRealtimeProtocol && form.activeGroundingProvider?.isChatGPTSubscription == true)
         let hasKey = speech ? Vault.hasDedicatedSpeechKey(endpoint) : Vault.hasSavedKey(endpoint)
-        let shares = speech && (Vault.speechConfigured(endpoint) ||
-            (!isChatGPTVision && !viewModel.apiKeyInput.isEmpty && endpoint == form.activeEndpoint))
+        let shares = speech && !usesChatGPTSub && (Vault.speechConfigured(endpoint, allowSharedLLMFallback: true) ||
+            (!viewModel.apiKeyInput.isEmpty && endpoint == form.activeEndpoint))
         let prompt = hasKey ? "已在本机保存，留空保留" : (Endpoint.isLocal(endpoint) ? "本地服务可留空" : (shares ? "留空复用同地址密钥" : "粘贴 API Key"))
         let key = speech ? $viewModel.speechKeyInput : (slot == .grounding ? $viewModel.groundingKeyInput : $viewModel.apiKeyInput)
         return VStack(alignment: .leading, spacing: 5) {
@@ -819,7 +859,7 @@ struct ModelConfigView: View {
                         .font(.system(size: 11.5))
                         .accessibilityLabel(label)
                         .help(speech
-                              ? (isChatGPTVision ? "语音服务 API 密钥（独立于 GPT 订阅）" : "独立语音密钥优先，留空可复用相同地址的模型密钥")
+                              ? (usesChatGPTSub ? "语音服务 API 密钥（独立于 GPT 订阅）" : "独立语音密钥优先，留空可复用相同地址的模型密钥")
                               : "使用相同服务地址的方案共用密钥")
                         .onChange(of: key.wrappedValue) { _, _ in viewModel.feedback = nil }
                     if hasKey && key.wrappedValue.isEmpty {
@@ -828,7 +868,7 @@ struct ModelConfigView: View {
                     }
                 }
             }
-            if speech && !isChatGPTVision && Vault.hasDedicatedSpeechKey(endpoint) && Vault.hasSavedKey(endpoint) {
+            if speech && !usesChatGPTSub && Vault.hasDedicatedSpeechKey(endpoint) && Vault.hasSavedKey(endpoint) {
                 HStack(spacing: 6) {
                     Label("独立语音密钥生效中", systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5, weight: .medium))

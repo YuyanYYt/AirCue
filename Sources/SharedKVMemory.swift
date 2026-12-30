@@ -5,6 +5,20 @@ import UniformTypeIdentifiers
 
 // MARK: - Strict Append-Only Multi-Turn Shared KV-Cache Memory
 
+/// Immutable read-only snapshot of an initialized `SharedVisionKVSession` prefix so
+/// speculative or hedged lanes can build byte-identical requests without mutating live KV state.
+struct ReadOnlyKVPrefixSnapshot: Sendable {
+    let signature: SharedVisionKVSession.Signature
+    let systemPrompt: String
+    let turns: [SharedVisionKVSession.Turn]
+    let kvGeneration: UInt64
+    let prefixEpoch: Int
+    let syncedMemoryEpoch: UInt64
+    let syncedScratchpadEpoch: UInt64
+    let scratchpadEpoch: UInt64
+    let scratchpadHeader: String?
+}
+
 /// Append-only shared KV-cache memory for AirCue's multi-protocol
 /// HTTP vision stack (`/chat/completions` & `/responses`):
 /// 1. Immutable Message 0 (`system` / `instructions`) locked for the active signature -> 100% prefix stability.
@@ -71,19 +85,29 @@ final class SharedVisionKVSession: @unchecked Sendable {
     static let keepTailTurnsAfterCompaction = 18
     static let maxArchivedSnippets = 60
     static let maxSnippetChars = 180
+    static let maxScratchpadHeaderChars = 320
 
     private let lock = NSLock()
+    private let snapshotLock = NSLock()
     private var signature: Signature?
     private var systemPrompt: String = ""
     private var turns: [Turn] = []
     private var archivedSnippets: [String] = []
     private var generation: UInt64 = 0
     private(set) var prefixEpoch: Int = 0
+    private var ownerThreadIDStorage: UUID? = nil
     private var syncedMemoryEpochStorage: UInt64 = 0
+    private var syncedScratchpadEpochStorage: UInt64 = 0
+    private var scratchpadSnapshotStorage: (epoch: UInt64, text: String) = (0, "")
+    private var compactionAnchorSnapshotStorage: String = ""
     private var compactionAnchorProviderStorage: (() -> String)?
 
+    var ownerThreadID: UUID? { lock.withLock { ownerThreadIDStorage } }
     var currentGeneration: UInt64 { lock.withLock { generation } }
     var lastSyncedMemoryEpoch: UInt64 { lock.withLock { syncedMemoryEpochStorage } }
+    var syncedScratchpadEpoch: UInt64 { lock.withLock { syncedScratchpadEpochStorage } }
+    var scratchpadSnapshot: (epoch: UInt64, text: String) { snapshotLock.withLock { scratchpadSnapshotStorage } }
+    var compactionAnchorSnapshot: String { snapshotLock.withLock { compactionAnchorSnapshotStorage } }
     var compactionAnchorProvider: (() -> String)? {
         get { lock.withLock { compactionAnchorProviderStorage } }
         set { lock.withLock { compactionAnchorProviderStorage = newValue } }
@@ -99,6 +123,44 @@ final class SharedVisionKVSession: @unchecked Sendable {
         }
     }
 
+    nonisolated static func formatScratchpadHeader(_ rawText: String, maxChars: Int = maxScratchpadHeaderChars) -> String {
+        let redacted = SensitivePayloadFilter.redact(rawText).redactedForLog.singleLine
+        guard !redacted.isEmpty, maxChars > 24 else { return "" }
+        let prefix = "[SCRATCHPAD_DATA] "
+        let full = redacted.hasPrefix("[SCRATCHPAD_DATA]") ? redacted : (prefix + redacted)
+        return full.count <= maxChars ? full : String(full.prefix(maxChars - 1)) + "…"
+    }
+
+    func updateScratchpadSnapshot(epoch: UInt64, rawText: String) {
+        let formatted = Self.formatScratchpadHeader(rawText, maxChars: Self.maxScratchpadHeaderChars)
+        snapshotLock.withLock {
+            if epoch >= scratchpadSnapshotStorage.epoch || (epoch == 0 && formatted.isEmpty) {
+                scratchpadSnapshotStorage = (epoch, formatted)
+            }
+        }
+    }
+
+    func updateCompactionAnchorSnapshot(_ rawAnchor: String) {
+        let clean = SensitivePayloadFilter.redact(rawAnchor).redactedForLog.singleLine
+        let bounded = clean.count <= Self.maxScratchpadHeaderChars
+            ? clean
+            : String(clean.prefix(Self.maxScratchpadHeaderChars - 1)) + "…"
+        snapshotLock.withLock {
+            compactionAnchorSnapshotStorage = bounded
+        }
+    }
+
+    /// Thread-safe snapshot reader for off-main-thread `compactionAnchorProvider` invocations.
+    func compactionAnchorForBackground() -> String {
+        snapshotLock.withLock {
+            let anchor = compactionAnchorSnapshotStorage.trimmed
+            let sp = scratchpadSnapshotStorage.text.trimmed
+            if anchor.isEmpty { return sp }
+            if sp.isEmpty || anchor.contains("[SCRATCHPAD_DATA]") { return anchor }
+            return "\(anchor)\n\(sp)"
+        }
+    }
+
     func markSyncedMemoryEpoch(_ epoch: UInt64) {
         lock.withLock {
             if epoch > syncedMemoryEpochStorage {
@@ -107,15 +169,70 @@ final class SharedVisionKVSession: @unchecked Sendable {
         }
     }
 
-    func reset() {
+    func markSyncedScratchpadEpoch(_ epoch: UInt64) {
         lock.withLock {
-            signature = nil
-            systemPrompt = ""
-            turns.removeAll()
-            archivedSnippets.removeAll()
-            syncedMemoryEpochStorage = 0
-            generation &+= 1
-            prefixEpoch += 1
+            if epoch > syncedScratchpadEpochStorage {
+                syncedScratchpadEpochStorage = epoch
+            }
+        }
+    }
+
+    /// Returns `[SCRATCHPAD_DATA]` (`<= 320` chars) ONLY on KV reset (empty committed turns) or when
+    /// `scratchpadSnapshot.epoch > syncedScratchpadEpoch`. Normal follow-up steps return `nil` (0 bytes).
+    func scratchpadDeltaForTurn(isKVReset: Bool = false) -> (text: String?, epoch: UInt64) {
+        let snap = snapshotLock.withLock { scratchpadSnapshotStorage }
+        return lock.withLock {
+            guard !snap.text.isEmpty else {
+                return (nil, syncedScratchpadEpochStorage)
+            }
+            let needsSync = isKVReset || turns.isEmpty || snap.epoch > syncedScratchpadEpochStorage
+            return needsSync ? (snap.text, snap.epoch) : (nil, syncedScratchpadEpochStorage)
+        }
+    }
+
+    func bindOwnerThread(_ threadID: UUID?) {
+        lock.withLock {
+            ownerThreadIDStorage = threadID
+        }
+    }
+
+    /// Ensures the KV session is owned by `threadID`. If a different non-nil owner thread
+    /// previously populated this session (`ownerThreadID != nil && threadID != ownerThreadID`)
+    /// OR an unowned session already accumulated turns (`ownerThreadID == nil && !turns.isEmpty`),
+    /// atomically resets the rolling KV state (clearing stale compaction anchor snapshots)
+    /// before stamping the new `ownerThreadID`.
+    func ensureOwnerThread(_ threadID: UUID?) {
+        lock.withLock {
+            let threadChanged = ownerThreadIDStorage != nil && threadID != ownerThreadIDStorage
+            let adoptingPopulatedUnowned = ownerThreadIDStorage == nil && !turns.isEmpty
+            if threadChanged || adoptingPopulatedUnowned {
+                resetLocked(clearSnapshots: true)
+            }
+            ownerThreadIDStorage = threadID
+        }
+    }
+
+    private func resetLocked(clearSnapshots: Bool = false) {
+        signature = nil
+        systemPrompt = ""
+        turns.removeAll()
+        archivedSnippets.removeAll()
+        ownerThreadIDStorage = nil
+        syncedMemoryEpochStorage = 0
+        syncedScratchpadEpochStorage = 0
+        generation &+= 1
+        prefixEpoch += 1
+        if clearSnapshots {
+            // Strict lock order: `lock` -> `snapshotLock`.
+            snapshotLock.withLock {
+                compactionAnchorSnapshotStorage = ""
+            }
+        }
+    }
+
+    func reset(clearSnapshots: Bool = false) {
+        lock.withLock {
+            resetLocked(clearSnapshots: clearSnapshots)
         }
     }
 
@@ -125,7 +242,9 @@ final class SharedVisionKVSession: @unchecked Sendable {
         guard text.contains("[OBSERVATION_ONLY") ||
               text.contains("[/OBSERVATION_ONLY]") ||
               text.contains("【当前画面同音候选") ||
-              text.contains("【当前屏幕可见词条") else {
+              text.contains("【当前屏幕可见词条") ||
+              text.contains("【当前助手气泡") ||
+              text.contains("【当前屏幕标注") else {
             return text
         }
         var result = text
@@ -153,7 +272,9 @@ final class SharedVisionKVSession: @unchecked Sendable {
             if trimmedLine.hasPrefix("[OBSERVATION_ONLY") ||
                trimmedLine.hasPrefix("[/OBSERVATION_ONLY]") ||
                trimmedLine.hasPrefix("【当前画面同音候选") ||
-               trimmedLine.hasPrefix("【当前屏幕可见词条") {
+               trimmedLine.hasPrefix("【当前屏幕可见词条") ||
+               trimmedLine.hasPrefix("【当前助手气泡") ||
+               trimmedLine.hasPrefix("【当前屏幕标注") {
                 continue
             }
             kept.append(line)
@@ -178,6 +299,28 @@ final class SharedVisionKVSession: @unchecked Sendable {
         return text.trimmed
     }
 
+    /// Returns an immutable prefix snapshot if and only if the session is initialized for `sig`.
+    /// Never mutates `signature`, `turns`, `generation`, `prefixEpoch`, or sync epochs.
+    func readOnlySnapshot(matching sig: Signature) -> ReadOnlyKVPrefixSnapshot? {
+        lock.withLock {
+            guard let currentSig = self.signature, currentSig == sig, !self.systemPrompt.isEmpty else {
+                return nil
+            }
+            let snap = snapshotLock.withLock { scratchpadSnapshotStorage }
+            return ReadOnlyKVPrefixSnapshot(
+                signature: currentSig,
+                systemPrompt: self.systemPrompt,
+                turns: self.turns,
+                kvGeneration: self.generation,
+                prefixEpoch: self.prefixEpoch,
+                syncedMemoryEpoch: self.syncedMemoryEpochStorage,
+                syncedScratchpadEpoch: self.syncedScratchpadEpochStorage,
+                scratchpadEpoch: snap.epoch,
+                scratchpadHeader: snap.text.isEmpty ? nil : snap.text
+            )
+        }
+    }
+
     /// Ensures the session's immutable Message 0 matches the active provider/protocol signature.
     /// If the model, endpoint, or protocol changed (e.g., escalation to another model), starts a clean prefix.
     func ensureSystemPrompt(_ prompt: String, signature sig: Signature) -> String {
@@ -192,6 +335,7 @@ final class SharedVisionKVSession: @unchecked Sendable {
             self.archivedSnippets.removeAll()
             if wasInitialized {
                 self.syncedMemoryEpochStorage = 0
+                self.syncedScratchpadEpochStorage = 0
                 self.generation &+= 1
             }
             self.prefixEpoch += 1
@@ -209,29 +353,64 @@ final class SharedVisionKVSession: @unchecked Sendable {
         image: Data?,
         previousImage: Data?,
         extraImages: [Data] = [],
-        extraImageLabels: [String] = []
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
     ) -> [[String: Any]] {
         let lockedSys = ensureSystemPrompt(sys, signature: sig)
         let snapshot = lock.withLock { turns }
-        var messages: [[String: Any]] = [["role": "system", "content": lockedSys]]
-        for t in snapshot {
-            messages.append(Self.formatChatTurn(t))
-        }
-        if snapshot.last?.role == .user {
-            messages.append(["role": "assistant", "content": "(interrupted before reply)"])
-        }
-        let probe = Turn(
-            role: .user,
-            text: userText,
-            imageDataURL: image.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
-            previousImageDataURL: previousImage.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
-            extraImageDataURLs: extraImages.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+        return Self.assembleChatMessages(
+            systemPrompt: lockedSys,
+            committedTurns: snapshot,
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
             extraImageLabels: extraImageLabels,
-            stepTag: "probe",
-            timestamp: Date()
+            imageFirst: imageFirst
         )
-        messages.append(Self.formatChatTurn(probe))
-        return messages
+    }
+
+    /// Pure chat message builder from an immutable `ReadOnlyKVPrefixSnapshot` (zero live KV mutation).
+    nonisolated static func buildChatMessages(
+        from snapshot: ReadOnlyKVPrefixSnapshot,
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
+    ) -> [[String: Any]] {
+        assembleChatMessages(
+            systemPrompt: snapshot.systemPrompt,
+            committedTurns: snapshot.turns,
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
+            imageFirst: imageFirst
+        )
+    }
+
+    /// Instance convenience forwarding to `Self.buildChatMessages(from:...)`.
+    func buildChatMessages(
+        from snapshot: ReadOnlyKVPrefixSnapshot,
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
+    ) -> [[String: Any]] {
+        Self.buildChatMessages(
+            from: snapshot,
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
+            imageFirst: imageFirst
+        )
     }
 
     /// Builds ephemeral reflection `/chat/completions` messages sharing Message 0 and committed turns,
@@ -242,7 +421,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         reflectionPrompt: String,
         latestFrame: Data?,
         extraImages: [Data] = [],
-        extraImageLabels: [String] = []
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
     ) -> [[String: Any]] {
         buildChatMessages(
             systemPrompt: sys,
@@ -251,7 +431,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
             image: latestFrame,
             previousImage: nil,
             extraImages: extraImages,
-            extraImageLabels: extraImageLabels
+            extraImageLabels: extraImageLabels,
+            imageFirst: imageFirst
         )
     }
 
@@ -263,29 +444,64 @@ final class SharedVisionKVSession: @unchecked Sendable {
         image: Data?,
         previousImage: Data?,
         extraImages: [Data] = [],
-        extraImageLabels: [String] = []
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
     ) -> (instructions: String, input: [[String: Any]]) {
         let lockedSys = ensureSystemPrompt(sys, signature: sig)
         let snapshot = lock.withLock { turns }
-        var input: [[String: Any]] = []
-        for t in snapshot {
-            input.append(Self.formatResponsesTurn(t))
-        }
-        if snapshot.last?.role == .user {
-            input.append(["role": "assistant", "content": "(interrupted before reply)"])
-        }
-        let probe = Turn(
-            role: .user,
-            text: userText,
-            imageDataURL: image.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
-            previousImageDataURL: previousImage.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
-            extraImageDataURLs: extraImages.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+        return Self.assembleResponsesInput(
+            systemPrompt: lockedSys,
+            committedTurns: snapshot,
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
             extraImageLabels: extraImageLabels,
-            stepTag: "probe",
-            timestamp: Date()
+            imageFirst: imageFirst
         )
-        input.append(Self.formatResponsesTurn(probe))
-        return (lockedSys, input)
+    }
+
+    /// Pure Responses API input builder from an immutable `ReadOnlyKVPrefixSnapshot` (zero live KV mutation).
+    nonisolated static func buildResponsesInput(
+        from snapshot: ReadOnlyKVPrefixSnapshot,
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
+    ) -> (instructions: String, input: [[String: Any]]) {
+        assembleResponsesInput(
+            systemPrompt: snapshot.systemPrompt,
+            committedTurns: snapshot.turns,
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
+            imageFirst: imageFirst
+        )
+    }
+
+    /// Instance convenience forwarding to `Self.buildResponsesInput(from:...)`.
+    func buildResponsesInput(
+        from snapshot: ReadOnlyKVPrefixSnapshot,
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data] = [],
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
+    ) -> (instructions: String, input: [[String: Any]]) {
+        Self.buildResponsesInput(
+            from: snapshot,
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
+            imageFirst: imageFirst
+        )
     }
 
     /// Builds ephemeral reflection `/responses` input sharing instructions and committed turns,
@@ -296,7 +512,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         reflectionPrompt: String,
         latestFrame: Data?,
         extraImages: [Data] = [],
-        extraImageLabels: [String] = []
+        extraImageLabels: [String] = [],
+        imageFirst: Bool = false
     ) -> (instructions: String, input: [[String: Any]]) {
         buildResponsesInput(
             systemPrompt: sys,
@@ -305,8 +522,84 @@ final class SharedVisionKVSession: @unchecked Sendable {
             image: latestFrame,
             previousImage: nil,
             extraImages: extraImages,
+            extraImageLabels: extraImageLabels,
+            imageFirst: imageFirst
+        )
+    }
+
+    private nonisolated static func makeProbeTurn(
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data],
+        extraImageLabels: [String]
+    ) -> Turn {
+        Turn(
+            role: .user,
+            text: userText,
+            imageDataURL: image.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+            previousImageDataURL: previousImage.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+            extraImageDataURLs: extraImages.map { "data:image/jpeg;base64," + $0.base64EncodedString() },
+            extraImageLabels: extraImageLabels,
+            stepTag: "probe",
+            timestamp: Date()
+        )
+    }
+
+    private nonisolated static func assembleChatMessages(
+        systemPrompt lockedSys: String,
+        committedTurns snapshot: [Turn],
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data],
+        extraImageLabels: [String],
+        imageFirst: Bool
+    ) -> [[String: Any]] {
+        var messages: [[String: Any]] = [["role": "system", "content": lockedSys]]
+        for t in snapshot {
+            messages.append(formatChatTurn(t))
+        }
+        if snapshot.last?.role == .user {
+            messages.append(["role": "assistant", "content": "(interrupted before reply)"])
+        }
+        let probe = makeProbeTurn(
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
             extraImageLabels: extraImageLabels
         )
+        messages.append(formatChatTurn(probe, imageFirst: imageFirst))
+        return messages
+    }
+
+    private nonisolated static func assembleResponsesInput(
+        systemPrompt lockedSys: String,
+        committedTurns snapshot: [Turn],
+        userText: String,
+        image: Data?,
+        previousImage: Data?,
+        extraImages: [Data],
+        extraImageLabels: [String],
+        imageFirst: Bool
+    ) -> (instructions: String, input: [[String: Any]]) {
+        var input: [[String: Any]] = []
+        for t in snapshot {
+            input.append(formatResponsesTurn(t))
+        }
+        if snapshot.last?.role == .user {
+            input.append(["role": "assistant", "content": "(interrupted before reply)"])
+        }
+        let probe = makeProbeTurn(
+            userText: userText,
+            image: image,
+            previousImage: previousImage,
+            extraImages: extraImages,
+            extraImageLabels: extraImageLabels
+        )
+        input.append(formatResponsesTurn(probe, imageFirst: imageFirst))
+        return (lockedSys, input)
     }
 
     /// Commits a completed `(user, assistant)` exchange onto the append-only tail, applying block
@@ -324,7 +617,8 @@ final class SharedVisionKVSession: @unchecked Sendable {
         stepTag: String = "",
         expectedGeneration: UInt64? = nil,
         commitImages: Bool = false,
-        syncedMemoryEpoch: UInt64? = nil
+        syncedMemoryEpoch: UInt64? = nil,
+        syncedScratchpadEpoch: UInt64? = nil
     ) -> Bool {
         lock.withLock {
             if let expectedGeneration, expectedGeneration != generation {
@@ -357,6 +651,9 @@ final class SharedVisionKVSession: @unchecked Sendable {
             ))
             if let syncedMemoryEpoch, syncedMemoryEpoch > syncedMemoryEpochStorage {
                 syncedMemoryEpochStorage = syncedMemoryEpoch
+            }
+            if let syncedScratchpadEpoch, syncedScratchpadEpoch > syncedScratchpadEpochStorage {
+                syncedScratchpadEpochStorage = syncedScratchpadEpoch
             }
             compactIfNeededLocked()
             return true
@@ -456,10 +753,23 @@ final class SharedVisionKVSession: @unchecked Sendable {
         if archivedSnippets.count > Self.maxArchivedSnippets {
             archivedSnippets = Array(archivedSnippets.suffix(Self.maxArchivedSnippets))
         }
-        let anchor = (compactionAnchorProviderStorage?() ?? "").trimmed
-        let header = anchor.isEmpty
-            ? "[较早步骤压缩摘要]\n"
-            : "[核心任务锚点]\n\(anchor)\n[较早步骤压缩摘要]\n"
+        let fallbackSnapshot = snapshotLock.withLock {
+            (anchor: compactionAnchorSnapshotStorage.trimmed, scratchpad: scratchpadSnapshotStorage)
+        }
+        let anchor = compactionAnchorProviderStorage.map { $0().trimmed } ?? fallbackSnapshot.anchor
+        let scratchpadHeader = fallbackSnapshot.scratchpad.text.trimmed
+        var headerLines: [String] = []
+        if !anchor.isEmpty {
+            headerLines.append("[核心任务锚点]\n\(anchor)")
+        }
+        if !scratchpadHeader.isEmpty && !anchor.contains("[SCRATCHPAD_DATA]") {
+            headerLines.append(scratchpadHeader)
+        }
+        if !scratchpadHeader.isEmpty && fallbackSnapshot.scratchpad.epoch > syncedScratchpadEpochStorage {
+            syncedScratchpadEpochStorage = fallbackSnapshot.scratchpad.epoch
+        }
+        headerLines.append("[较早步骤压缩摘要]\n")
+        let header = headerLines.joined(separator: "\n")
         let summaryText = header + archivedSnippets.joined(separator: "\n")
         let now = Date()
         turns.insert(contentsOf: [
@@ -469,61 +779,64 @@ final class SharedVisionKVSession: @unchecked Sendable {
         prefixEpoch += 1
     }
 
-    private static func formatChatTurn(_ turn: Turn) -> [String: Any] {
+    private nonisolated static func buildImageParts(
+        for turn: Turn,
+        makeText: (String) -> [String: Any],
+        makeImage: (String) -> [String: Any]
+    ) -> [[String: Any]] {
+        var imageParts: [[String: Any]] = []
+        for (idx, extraURL) in turn.extraImageDataURLs.enumerated() {
+            let customLabel = idx < turn.extraImageLabels.count ? turn.extraImageLabels[idx].trimmed : ""
+            let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
+            imageParts.append(makeText(label))
+            imageParts.append(makeImage(extraURL))
+        }
+        if let prev = turn.previousImageDataURL {
+            imageParts.append(makeText("【上一帧画面（动作前对比）】"))
+            imageParts.append(makeImage(prev))
+            if turn.imageDataURL != nil {
+                imageParts.append(makeText("【当前最新画面（请以此帧坐标为准）】"))
+            }
+        } else if !turn.extraImageDataURLs.isEmpty && turn.imageDataURL != nil {
+            imageParts.append(makeText("【当前最新画面（请以此帧坐标为准）】"))
+        }
+        if let img = turn.imageDataURL {
+            imageParts.append(makeImage(img))
+        }
+        return imageParts
+    }
+
+    nonisolated static func formatChatTurn(_ turn: Turn, imageFirst: Bool = false) -> [String: Any] {
         if turn.role == .assistant {
             return ["role": "assistant", "content": turn.text]
         }
         guard turn.imageDataURL != nil || turn.previousImageDataURL != nil || !turn.extraImageDataURLs.isEmpty else {
             return ["role": "user", "content": turn.text]
         }
-        var parts: [[String: Any]] = [["type": "text", "text": turn.text]]
-        for (idx, extraURL) in turn.extraImageDataURLs.enumerated() {
-            let customLabel = idx < turn.extraImageLabels.count ? turn.extraImageLabels[idx].trimmed : ""
-            let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
-            parts.append(["type": "text", "text": label])
-            parts.append(["type": "image_url", "image_url": ["url": extraURL]])
-        }
-        if let prev = turn.previousImageDataURL {
-            parts.append(["type": "text", "text": "【上一帧画面（动作前对比）】"])
-            parts.append(["type": "image_url", "image_url": ["url": prev]])
-            if turn.imageDataURL != nil {
-                parts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准）】"])
-            }
-        } else if !turn.extraImageDataURLs.isEmpty && turn.imageDataURL != nil {
-            parts.append(["type": "text", "text": "【当前最新画面（请以此帧坐标为准）】"])
-        }
-        if let img = turn.imageDataURL {
-            parts.append(["type": "image_url", "image_url": ["url": img]])
-        }
+        let textPart: [String: Any] = ["type": "text", "text": turn.text]
+        let imageParts = buildImageParts(
+            for: turn,
+            makeText: { ["type": "text", "text": $0] },
+            makeImage: { ["type": "image_url", "image_url": ["url": $0]] }
+        )
+        let parts = imageFirst ? (imageParts + [textPart]) : ([textPart] + imageParts)
         return ["role": "user", "content": parts]
     }
 
-    private static func formatResponsesTurn(_ turn: Turn) -> [String: Any] {
+    nonisolated static func formatResponsesTurn(_ turn: Turn, imageFirst: Bool = false) -> [String: Any] {
         if turn.role == .assistant {
             return ["role": "assistant", "content": turn.text]
         }
         guard turn.imageDataURL != nil || turn.previousImageDataURL != nil || !turn.extraImageDataURLs.isEmpty else {
             return ["role": "user", "content": [["type": "input_text", "text": turn.text]]]
         }
-        var parts: [[String: Any]] = [["type": "input_text", "text": turn.text]]
-        for (idx, extraURL) in turn.extraImageDataURLs.enumerated() {
-            let customLabel = idx < turn.extraImageLabels.count ? turn.extraImageLabels[idx].trimmed : ""
-            let label = customLabel.isEmpty ? "【回顾历史参考帧 #\(idx + 1)】" : customLabel
-            parts.append(["type": "input_text", "text": label])
-            parts.append(["type": "input_image", "image_url": extraURL])
-        }
-        if let prev = turn.previousImageDataURL {
-            parts.append(["type": "input_text", "text": "【上一帧画面（动作前对比）】"])
-            parts.append(["type": "input_image", "image_url": prev])
-            if turn.imageDataURL != nil {
-                parts.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
-            }
-        } else if !turn.extraImageDataURLs.isEmpty && turn.imageDataURL != nil {
-            parts.append(["type": "input_text", "text": "【当前最新画面（请以此帧坐标为准）】"])
-        }
-        if let img = turn.imageDataURL {
-            parts.append(["type": "input_image", "image_url": img])
-        }
+        let textPart: [String: Any] = ["type": "input_text", "text": turn.text]
+        let imageParts = buildImageParts(
+            for: turn,
+            makeText: { ["type": "input_text", "text": $0] },
+            makeImage: { ["type": "input_image", "image_url": $0] }
+        )
+        let parts = imageFirst ? (imageParts + [textPart]) : ([textPart] + imageParts)
         return ["role": "user", "content": parts]
     }
 }
@@ -621,12 +934,14 @@ struct CycleDetectorCarryover: Equatable, Sendable {
         let progressTier: ProgressTier
         let isEditorLocalMutation: Bool
         let isCanvasStrokeOrDrag: Bool
+        let strokePath: StrokePath?
         let hasWindowTitleEffect: Bool
         let hasOutputEffect: Bool
         let hasExplicitV2Signals: Bool
         var textPayload: String? = nil
     }
 
+    var strokeRun: StrokeRun?
     var entries: [EntrySnapshot] = []
     var prepOscillationCount: Int = 0
     var distinctPrepStreak: Int = 0
@@ -634,7 +949,7 @@ struct CycleDetectorCarryover: Equatable, Sendable {
     var lastPrepClusterPoint: CGPoint? = nil
 
     var isEmpty: Bool {
-        entries.isEmpty && prepOscillationCount == 0 && distinctPrepStreak == 0 &&
+        strokeRun == nil && entries.isEmpty && prepOscillationCount == 0 && distinctPrepStreak == 0 &&
         visitedPrepClusters.isEmpty && lastPrepClusterPoint == nil
     }
 }
@@ -664,14 +979,27 @@ struct FastBurstCycleDetector: Sendable {
         let progressTier: ProgressTier
         let isEditorLocalMutation: Bool
         let isCanvasStrokeOrDrag: Bool
+        let strokePath: StrokePath?
+
+        func matches(_ other: Entry) -> Bool {
+            if let strokePath {
+                guard let prior = other.strokePath else { return false }
+                // Do not merge distinct, closely spaced lines that each made progress.
+                return strokePath.matches(prior, limit: progressed || other.progressed ? 0.25 : 3)
+            }
+            return sig == other.sig
+        }
         let hasWindowTitleEffect: Bool
         let hasOutputEffect: Bool
         let hasExplicitV2Signals: Bool
         let textPayload: String?
     }
 
+    private var strokeRun: StrokeRun?
+    private var strokeSeal: StrokeSeal?
     private var entries: [Entry] = []
     private let maxHistory = 10
+    private var productiveStrokeAnchor: StrokePath?
     private var consecutiveProductiveSig: String?
     private var consecutiveProductiveWindowKey: String = ""
     private var consecutiveProductiveCount: Int = 0
@@ -693,6 +1021,8 @@ struct FastBurstCycleDetector: Sendable {
 
     mutating func reset() {
         entries.removeAll()
+        invalidateStrokeSequence()
+        productiveStrokeAnchor = nil
         consecutiveProductiveSig = nil
         consecutiveProductiveWindowKey = ""
         consecutiveProductiveCount = 0
@@ -709,6 +1039,8 @@ struct FastBurstCycleDetector: Sendable {
     /// and visited control cluster memory until a genuine `.substantive` step occurs.
     mutating func resetCycleRingKeepingPrepState() {
         entries.removeAll()
+        invalidateStrokeSequence()
+        productiveStrokeAnchor = nil
         consecutiveProductiveSig = nil
         consecutiveProductiveWindowKey = ""
         consecutiveProductiveCount = 0
@@ -716,6 +1048,7 @@ struct FastBurstCycleDetector: Sendable {
 
     func exportCarryover() -> CycleDetectorCarryover {
         CycleDetectorCarryover(
+            strokeRun: strokeRun,
             entries: entries.map {
                 CycleDetectorCarryover.EntrySnapshot(
                     sig: $0.sig,
@@ -731,6 +1064,7 @@ struct FastBurstCycleDetector: Sendable {
                     progressTier: $0.progressTier,
                     isEditorLocalMutation: $0.isEditorLocalMutation,
                     isCanvasStrokeOrDrag: $0.isCanvasStrokeOrDrag,
+                    strokePath: $0.strokePath,
                     hasWindowTitleEffect: $0.hasWindowTitleEffect,
                     hasOutputEffect: $0.hasOutputEffect,
                     hasExplicitV2Signals: $0.hasExplicitV2Signals,
@@ -751,6 +1085,8 @@ struct FastBurstCycleDetector: Sendable {
     }
 
     mutating func hydrate(from carryover: CycleDetectorCarryover) {
+        strokeSeal = nil
+        strokeRun = carryover.strokeRun
         entries = carryover.entries.suffix(maxHistory).map {
             Entry(
                 sig: $0.sig,
@@ -767,6 +1103,7 @@ struct FastBurstCycleDetector: Sendable {
                 progressTier: $0.progressTier,
                 isEditorLocalMutation: $0.isEditorLocalMutation,
                 isCanvasStrokeOrDrag: $0.isCanvasStrokeOrDrag,
+                strokePath: $0.strokePath,
                 hasWindowTitleEffect: $0.hasWindowTitleEffect,
                 hasOutputEffect: $0.hasOutputEffect,
                 hasExplicitV2Signals: $0.hasExplicitV2Signals,
@@ -783,6 +1120,7 @@ struct FastBurstCycleDetector: Sendable {
         }
         lastObservedWindowIdentity = entries.last.map { Self.windowIdentity(from: $0.windowKey) }
             ?? visitedPrepClusters.last?.windowKey
+        productiveStrokeAnchor = nil
         consecutiveProductiveSig = nil
         consecutiveProductiveWindowKey = ""
         consecutiveProductiveCount = 0
@@ -904,12 +1242,21 @@ struct FastBurstCycleDetector: Sendable {
         contentTextDigest: Int? = nil,
         point: CGPoint? = nil,
         pointNorm: CGPoint? = nil,
-        evidence: ActionFeedback.Evidence? = nil
+        evidence: ActionFeedback.Evidence? = nil,
+        strokeObservation: StrokeObservation? = nil,
+        strokeBounds: CGRect? = nil
     ) -> Int {
         didRevisitPrepClusterThisStep = false
         lastRevisitedPoint = nil
+        if action.kind == .release { invalidateStrokeSequence() }
         guard action.effect else { return 0 }
         let sig = Self.signature(of: action)
+        let strokePath: StrokePath? = action.kind == .stroke
+            ? (strokeObservation?.path ?? StrokePath(action: action, in: strokeBounds ?? CGRect(x: 0, y: 0, width: 1000, height: 1000)))
+            : nil
+        if action.kind == .stroke || strokeRun != nil {
+            updateStrokeRun(isHighRisk || visualSample == nil ? nil : strokeObservation, key: windowKey)
+        }
         let currentWindowID = Self.windowIdentity(from: windowKey)
         // Carbon Security Invariant: scrub retained visual samples whenever the window or title changes
         // (preserving samples across same-window focus moves between toolbar controls).
@@ -1018,13 +1365,19 @@ struct FastBurstCycleDetector: Sendable {
             }
         }
 
-        if sig == consecutiveProductiveSig && progressed && !isHighRisk && windowKey == consecutiveProductiveWindowKey {
+        let sameProductiveAction = strokePath.map { path in
+            productiveStrokeAnchor.map { path.matches($0, limit: 0.25) } ?? false
+        } ?? (sig == consecutiveProductiveSig)
+        if sameProductiveAction && progressed && !isHighRisk && windowKey == consecutiveProductiveWindowKey {
+            consecutiveProductiveSig = sig
             consecutiveProductiveCount += 1
         } else if progressed && !isHighRisk {
+            productiveStrokeAnchor = strokePath
             consecutiveProductiveSig = sig
             consecutiveProductiveWindowKey = windowKey
             consecutiveProductiveCount = 1
         } else {
+            productiveStrokeAnchor = nil
             consecutiveProductiveSig = nil
             consecutiveProductiveWindowKey = ""
             consecutiveProductiveCount = 0
@@ -1044,6 +1397,7 @@ struct FastBurstCycleDetector: Sendable {
             progressTier: resolvedTier,
             isEditorLocalMutation: isEditorLocal,
             isCanvasStrokeOrDrag: isCanvasStrokeOrDrag,
+            strokePath: strokePath,
             hasWindowTitleEffect: hasWindowTitleEffect,
             hasOutputEffect: hasOutputEffect,
             hasExplicitV2Signals: hasExplicitV2Signals,
@@ -1060,7 +1414,7 @@ struct FastBurstCycleDetector: Sendable {
         guard n >= 2 else { return 0 }
 
         // Period 1: repeated identical action (strictly untouched ceilings: 5 high-risk, 12 non-high-risk).
-        if entries[n - 1].sig == entries[n - 2].sig {
+        if entries[n - 1].matches(entries[n - 2]) {
             // Rule 1A: 2 consecutive non-progressing repeats -> immediate cycle.
             if !entries[n - 1].progressed && !entries[n - 2].progressed {
                 return 1
@@ -1068,7 +1422,7 @@ struct FastBurstCycleDetector: Sendable {
             // Rule 1B: 3 consecutive identical actions that strictly revert UI state after an intermediate state change
             // (AX digest reversion OR zero-AX visual sample reversion such as Play/Pause/Play).
             if n >= 3,
-               entries[n - 1].sig == entries[n - 3].sig,
+               entries[n - 1].matches(entries[n - 3]),
                entries[n - 1].windowKey == entries[n - 3].windowKey {
                 let axReverted = !entries[n - 1].windowKey.isEmpty &&
                     entries[n - 1].axDigest == entries[n - 3].axDigest &&
@@ -1091,7 +1445,7 @@ struct FastBurstCycleDetector: Sendable {
             var sameRun = 1
             var anyUnprogressedOrHighRisk = !entries[n - 1].progressed || entries[n - 1].isHighRisk
             for idx in stride(from: n - 2, through: 0, by: -1) {
-                if entries[idx].sig == entries[n - 1].sig {
+                if entries[idx].matches(entries[n - 1]) {
                     sameRun += 1
                     if !entries[idx].progressed || entries[idx].isHighRisk {
                         anyUnprogressedOrHighRisk = true
@@ -1119,9 +1473,8 @@ struct FastBurstCycleDetector: Sendable {
             guard n >= period * 2 else { continue }
             let recentSlice = entries[(n - period)..<n]
             let priorSlice = entries[(n - period * 2)..<(n - period)]
-            let recent = recentSlice.map(\.sig)
-            let prior = priorSlice.map(\.sig)
-            guard recent == prior, Set(recent).count > 1 else { continue }
+            guard recentSlice.elementsEqual(priorSlice, by: { $0.matches($1) }),
+                  recentSlice.dropFirst().contains(where: { !$0.matches(entries[n - period]) }) else { continue }
 
             let eCur = entries[n - 1]
             let ePrev = entries[n - 1 - period]
@@ -1216,6 +1569,59 @@ struct FastBurstCycleDetector: Sendable {
         return 0
     }
 
+    var hasStrokeSequence: Bool { strokeRun != nil }
+    var shouldWarnAboutRepeatedStroke: Bool { strokeRun?.warned == true && strokeRun?.corrected == false }
+
+    mutating func invalidateStrokeSequence() {
+        strokeRun = nil
+        strokeSeal = nil
+    }
+
+    private mutating func updateStrokeRun(_ observation: StrokeObservation?, key: String) {
+        strokeSeal = nil
+        guard let o = observation else { strokeRun = nil; return }
+        if var run = strokeRun, run.matches(o.path, window: o.window, key: key) {
+            let sameTrace = run.path.matches(o.path, limit: Self.halfPixel(in: o.after))
+            if run.corrected && sameTrace { return }
+            if !run.corrected, o.proof == nil, run.stillPresent(before: o) {
+                run.warned = true
+                strokeRun = run
+                // A loose match can trigger a reminder. A hard stop also needs
+                // sub-pixel agreement and no new color along the actual path.
+                // The edges of a wide brush can change beyond the sampled center.
+                if !o.targetChanged, sameTrace,
+                   let seal = StrokeSeal(o.path, frame: o.after, region: run.rect), seal.unchanged(in: o.before) {
+                    strokeSeal = seal
+                }
+                return
+            }
+        }
+        guard let proof = o.proof, let patch = o.patch else { strokeRun = nil; return }
+        let repeated = strokeRun?.matches(o.path, window: o.window, key: key, limit: Self.halfPixel(in: o.after)) == true
+        strokeRun = StrokeRun(path: o.path, window: o.window, key: key, rect: patch.rect, proof: proof, warned: repeated)
+    }
+
+    private static func halfPixel(in frame: Observation) -> CGFloat {
+        min(1, 0.5 * min(frame.bounds.width / CGFloat(frame.picture.image.width),
+                         frame.bounds.height / CGFloat(frame.picture.image.height)))
+    }
+
+    mutating func consumeStrokeCorrection(_ action: Action, in frame: Observation,
+                                          plannedAt: UInt64, remainingSteps: Int, intent: String?,
+                                          proposedSamples: [CGPoint]? = nil) -> Bool {
+        guard action.kind == .stroke, intent != "重描", remainingSteps >= 2,
+              let run = strokeRun, run.warned, !run.corrected, let seal = strokeSeal,
+              frame.capturedTicks > plannedAt, frame.capturedTicks > seal.capturedTicks,
+              !frame.limitedSharing, !frame.ax.secure,
+              let path = StrokePath(action: action, in: frame.bounds, dispatched: proposedSamples),
+              run.matches(path, window: frame.effectiveWindowBounds, key: Self.windowKey(of: frame),
+                          limit: Self.halfPixel(in: frame)),
+              seal.unchanged(in: frame) else { return false }
+        strokeRun?.corrected = true
+        strokeSeal = nil
+        return true
+    }
+
     static func signature(of action: Action) -> String {
         switch action.kind {
         case .click, .move, .scroll:
@@ -1248,19 +1654,19 @@ struct FastBurstCycleDetector: Sendable {
             return "activate:\((action.app ?? "").trimmed.lowercased())"
         case .close:
             return "close:\(action.close_target ?? ""):\(action.app ?? "")"
-        default:
-            let raw = action.kind.rawValue
-            if (raw == "shell" || raw == "stroke"),
-               let data = try? JSONEncoder().encode(action),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if raw == "shell", let cmd = (obj["command"] as? String)?.trimmed {
-                    return "shell:\(cmd.prefix(80))"
-                }
-                if raw == "stroke", let pts = obj["points"] as? [[String: Any]], let first = pts.first, let last = pts.last {
-                    return "stroke:\(pts.count):\(first["x"] ?? 0),\(first["y"] ?? 0)->\(last["x"] ?? 0),\(last["y"] ?? 0)"
-                }
+        case .stroke:
+            guard let pts = action.points, let first = pts.first, let last = pts.last else { return "stroke" }
+            var count = 1, prior = first
+            for p in pts.dropFirst() where p != prior {
+                count += 1
+                prior = p
             }
-            return raw
+            return "stroke:\(count):\(first.x),\(first.y)->\(last.x),\(last.y)"
+        case .shell:
+            guard let cmd = action.command?.trimmed else { return "shell" }
+            return "shell:\(cmd.prefix(80))"
+        default:
+            return action.kind.rawValue
         }
     }
 }

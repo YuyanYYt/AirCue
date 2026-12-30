@@ -1,6 +1,8 @@
 import Foundation
 import CoreGraphics
 
+typealias StrategicMatchResult = AdvisoryPhase.StrategicMatchResult
+
 /// A strategy may outlive one capture. It never supplies executable input.
 /// Barge-in, a goal/constraint change, a modal sheet/dialog, or a new stage retires even a pixel-identical view.
 struct AdvisoryPhase: Sendable {
@@ -16,6 +18,11 @@ struct AdvisoryPhase: Sendable {
             self.progress = progress
             self.constraintEpoch = constraintEpoch
         }
+    }
+
+    struct StrategicMatchResult: Equatable, Sendable {
+        let matched: Bool
+        let relocated: Bool
     }
 
     let version: Version
@@ -45,25 +52,132 @@ struct AdvisoryPhase: Sendable {
         sample = frame.picture.sample
     }
 
-    /// Strategic `.execute` phase match: enforces all 9 task/surface/modal invariants while
-    /// tolerating toolbar/popover pixel drift and focus shifts inside the same work surface.
-    func matchesStrategic(_ frame: Observation, version: Version, isEphemeral: Bool = false) -> Bool {
+    /// Strips leading and trailing transient unread-count badges (e.g., `"微信 (3)"`, `"微信 (99+)"`,
+    /// `"(2) 收件箱"`, `"[3] 钉钉"`) so badge count changes never invalidate live strategic advice.
+    static func normalizedTitleForStrategicMatch(_ title: String) -> String {
+        let originalTrimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !originalTrimmed.isEmpty else { return "" }
+
+        func isUnreadBadgeContent(_ inner: Substring) -> Bool {
+            var body = inner.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+            guard !body.isEmpty else { return false }
+            let lower = body.lowercased()
+            var hasKeyword = false
+            for suffix in ["条未读", "封未读", "未读", "unread", "new"] where lower.hasSuffix(suffix) {
+                body = body.dropLast(suffix.count).trimmingCharacters(in: .whitespacesAndNewlines)[...]
+                hasKeyword = true
+                break
+            }
+            let hasPlus = (body.last == "+")
+            if hasPlus {
+                body = body.dropLast()
+            }
+            guard !body.isEmpty, body.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return false
+            }
+            if hasKeyword || hasPlus {
+                return true
+            }
+            // Reject bare integers > 999 and 4-digit year-like values (1900...2099)
+            // so distinct documents like "报告 (2025)" vs "报告 (2026)" or "订单 (100234)" never collapse.
+            guard body.count <= 3, let value = Int(body), value <= 999, !(1900...2099).contains(value) else {
+                return false
+            }
+            return true
+        }
+
+        let pairs: [(open: Character, close: Character)] = [
+            ("(", ")"),
+            ("[", "]"),
+            ("（", "）"),
+            ("【", "】")
+        ]
+
+        var s = originalTrimmed[...]
+        while true {
+            var stripped = false
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+            if let first = s.first, let pair = pairs.first(where: { $0.open == first }) {
+                let afterOpen = s.index(after: s.startIndex)
+                if let closeIdx = s[afterOpen...].firstIndex(of: pair.close),
+                   isUnreadBadgeContent(s[afterOpen..<closeIdx]) {
+                    s = s[s.index(after: closeIdx)...]
+                    stripped = true
+                }
+            }
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+            if let last = s.last, let pair = pairs.first(where: { $0.close == last }) {
+                let beforeClose = s.index(before: s.endIndex)
+                if let openIdx = s[..<beforeClose].lastIndex(of: pair.open),
+                   isUnreadBadgeContent(s[s.index(after: openIdx)..<beforeClose]) {
+                    s = s[..<openIdx]
+                    stripped = true
+                }
+            }
+            if !stripped { break }
+        }
+        let result = String(s).trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? originalTrimmed : result
+    }
+
+    private func matchesCoreSurfaceInvariants(_ frame: Observation, version: Version, isEphemeral: Bool) -> Bool {
         self.version.owner == version.owner &&
             self.version.constraintEpoch == version.constraintEpoch &&
             self.version.generation == version.generation &&
             !isEphemeral && !frame.limitedSharing && !frame.ax.secure &&
             pid == frame.pid && bundle == frame.bundle && window == frame.windowID &&
             bounds.close(to: frame.effectiveWindowBounds, tolerance: 4) &&
-            title == frame.ax.windowTitle &&
             hasModalOrSheet == frame.ax.hasModalOrSheet &&
-            modalSignature == frame.ax.modalSignature &&
-            self.version.progress == version.progress
+            modalSignature == frame.ax.modalSignature
+    }
+
+    private func pixelDriftExceeded(against frame: Observation) -> Bool {
+        sample.count != frame.picture.sample.count || Core.change(sample, frame.picture.sample) >= 0.18
+    }
+
+    /// Returns `true` when strategic advice matched across a progress change (`!= self.version.progress`),
+    /// raw title badge update, focus/role shift, or pixel drift (`>= 0.18`), signaling `Session` to prepend `relocatedPrefix`.
+    func requiresRelocatedPrefix(for currentVersion: Version, frame: Observation? = nil) -> Bool {
+        if currentVersion.progress != self.version.progress {
+            return true
+        }
+        if let frame {
+            return title != frame.ax.windowTitle ||
+                focus != frame.ax.focusedFrame ||
+                role != frame.ax.focusedRole ||
+                pixelDriftExceeded(against: frame)
+        }
+        return false
+    }
+
+    /// Evaluates strategic phase compatibility while tolerating transient unread-count badge updates
+    /// and up to +2 steps of forward `version.progress`, reporting whether coordinate re-verification is needed.
+    func evaluateStrategic(_ frame: Observation, version: Version, isEphemeral: Bool = false) -> StrategicMatchResult {
+        guard matchesCoreSurfaceInvariants(frame, version: version, isEphemeral: isEphemeral),
+              Self.normalizedTitleForStrategicMatch(title) == Self.normalizedTitleForStrategicMatch(frame.ax.windowTitle) else {
+            return StrategicMatchResult(matched: false, relocated: false)
+        }
+        let (delta, overflow) = version.progress.subtractingReportingOverflow(self.version.progress)
+        guard !overflow, delta >= 0, delta <= 2 else {
+            return StrategicMatchResult(matched: false, relocated: false)
+        }
+        let relocated = requiresRelocatedPrefix(for: version, frame: frame)
+        return StrategicMatchResult(matched: true, relocated: relocated)
+    }
+
+    /// Strategic `.execute` phase match: enforces all task/surface/modal invariants while
+    /// tolerating unread-count badge updates, up to +2 progress steps, and local pixel drift.
+    func matchesStrategic(_ frame: Observation, version: Version, isEphemeral: Bool = false) -> Bool {
+        evaluateStrategic(frame, version: version, isEphemeral: isEphemeral).matched
     }
 
     /// Strict terminal frame-lock reserved for `.complete` / `done_audit` / `.ask` verdicts:
-    /// requires all 9 strategic invariants plus identical focus geometry/role and `Core.change < 0.18`.
+    /// requires all surface invariants, exact title and progress equality, identical focus geometry/role,
+    /// and `Core.change < 0.18`.
     func matchesTerminal(_ frame: Observation, version: Version, isEphemeral: Bool = false) -> Bool {
-        matchesStrategic(frame, version: version, isEphemeral: isEphemeral) &&
+        matchesCoreSurfaceInvariants(frame, version: version, isEphemeral: isEphemeral) &&
+            title == frame.ax.windowTitle &&
+            self.version.progress == version.progress &&
             focus == frame.ax.focusedFrame && role == frame.ax.focusedRole &&
             sample.count == frame.picture.sample.count && Core.change(sample, frame.picture.sample) < 0.18
     }

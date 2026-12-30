@@ -279,6 +279,17 @@ private struct ConsoleView: View {
     let onOpenSpeechConfig: () -> Void
     let onOpenPermissions: () -> Void
     @FocusState private var typing: Bool
+    // Keep the read-only entry separate from the ordinary command field.
+    // Editing its contents can never change how Return dispatches this draft.
+    // Use the property wrapper also available in the command-line SDK.
+    private typealias DraftState = SwiftUI.State<String?>
+    @DraftState private var circleDraft: String?
+    private var entry: Binding<String> {
+        if circleDraft != nil {
+            return Binding(get: { circleDraft ?? "" }, set: { if circleDraft != nil { circleDraft = $0 } })
+        }
+        return $state.instruction
+    }
 
     private var headlineText: String {
         if state.busy {
@@ -288,7 +299,7 @@ private struct ConsoleView: View {
             return "正在聆听"
         }
         if !state.prefs.hasModelSettings { return "先添加一个模型方案" }
-        return state.prefs.guideMode ? "引导模式 · 只标不点" : "点按说话"
+        return state.prefs.guideMode ? "安全引导 · 只标不点" : "点按说话"
     }
 
     private var subheadlineText: String {
@@ -328,6 +339,17 @@ private struct ConsoleView: View {
 
     private var chatgptActionTitle: String {
         chatgptStatus.stoppedReason != nil ? "重新登录 GPT 订阅" : "登录 GPT 订阅"
+    }
+
+    private func realtimeTransportCaption(for p: Preferences) -> String {
+        if p.realtimeVoiceTransport == .realtimeWS {
+            return "实时协同 · WS"
+        }
+        if let status = state.webRTCStatusText?.lowercased(),
+           status.contains("ws") || status.contains("websocket") {
+            return "实时协同 · WS"
+        }
+        return "实时协同"
     }
 
     private var profileCard: some View {
@@ -376,7 +398,7 @@ private struct ConsoleView: View {
             }
             Divider()
             HStack(spacing: 11) {
-                consoleSpecCell(icon: "waveform", caption: p.usesWebRTCVoiceSession ? "WebRTC 实时" : "ASR · \(p.speechRoute.title)",
+                consoleSpecCell(icon: "waveform", caption: p.usesWebRTCVoiceSession ? realtimeTransportCaption(for: p) : "ASR · \(p.speechRoute.title)",
                                 value: p.speechTitle.isEmpty ? "添加语音模型" : p.speechTitle, highlighted: state.voiceReady,
                                 action: onOpenSpeechConfig)
                 Divider().frame(height: 26)
@@ -424,16 +446,19 @@ private struct ConsoleView: View {
                     .padding(.leading, 4)
 
                 TextField(
-                    state.busy ? "输入补充或纠偏指令，回车热切换…" : "输入桌面指令或问题，回车执行…",
-                    text: $state.instruction
+                    circleDraft != nil ? "想圈出什么？输入问题或目标…" :
+                        (state.busy ? "输入补充或纠偏指令，回车热切换…" : "输入桌面指令或问题，回车执行…"),
+                    text: entry
                 )
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .focused($typing)
                 .onSubmit { submit() }
 
-                if !state.instruction.isEmpty {
-                    Button { state.instruction = "" } label: {
+                if circleDraft != nil || !state.instruction.isEmpty {
+                    Button {
+                        if circleDraft != nil { circleDraft = nil } else { state.instruction = "" }
+                    } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 12))
                             .foregroundStyle(Color.quiet)
@@ -445,11 +470,11 @@ private struct ConsoleView: View {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 11.5, weight: .semibold))
                         .frame(width: 26, height: 26)
-                        .foregroundStyle(state.instruction.trimmed.isEmpty ? Color.quiet : Color.white)
-                        .background(state.instruction.trimmed.isEmpty ? Color.pane : Color.accentBlue, in: Circle())
+                        .foregroundStyle(entry.wrappedValue.trimmed.isEmpty ? Color.quiet : Color.white)
+                        .background(entry.wrappedValue.trimmed.isEmpty ? Color.pane : Color.accentBlue, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(state.instruction.trimmed.isEmpty)
+                .disabled(entry.wrappedValue.trimmed.isEmpty)
             }
             .padding(.leading, 7)
             .padding(.trailing, 6)
@@ -472,7 +497,7 @@ private struct ConsoleView: View {
                     HStack(spacing: 4) {
                         Image(systemName: state.prefs.guideMode ? "highlighter" : "hand.point.up.left")
                             .font(.system(size: 10.5))
-                        Text(state.prefs.guideMode ? "引导标注：开" : "引导标注：关")
+                        Text(state.prefs.guideMode ? "只标不点：开" : "只标不点：关")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .foregroundStyle(state.prefs.guideMode ? Color.menuLink : Color.ink)
@@ -484,14 +509,38 @@ private struct ConsoleView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .help(state.prefs.guideMode
+                      ? "安全引导 · 只标不点：仅在屏幕上高亮指引"
+                      : "默认模式：既可点击操作，也可直接说“圈出…”")
 
-                if !state.annotations.isEmpty {
+                Button {
+                    if circleDraft == nil {
+                        let prior = state.instruction == state.lastUserUtterance || state.instruction == state.activeGoal
+                        circleDraft = prior ? "" : state.instruction
+                    }
+                    typing = true
+                } label: {
+                    Label("自动圈选", systemImage: "scope")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.ink)
+                        .padding(.horizontal, 8)
+                        .frame(height: 25)
+                        .background(Color.tile, in: Capsule())
+                        .overlay(Capsule().stroke(Color.rule, lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .contextMenu {
+                    Button("手动画圈") { state.onCircleRequest?() }
+                }
+                .disabled(!state.canCircle)
+
+                if !state.annotations.isEmpty || state.hasManualCircles {
                     Button {
                         state.clearAnnotations()
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "eraser").font(.system(size: 10))
-                            Text("清标注").font(.system(size: 11, weight: .medium))
+                            Text(state.annotations.count > 1 ? "清标注 (\(state.annotations.count))" : "清标注").font(.system(size: 11, weight: .medium))
                         }
                         .foregroundStyle(Color.ink)
                         .padding(.horizontal, 8)
@@ -514,7 +563,38 @@ private struct ConsoleView: View {
             .padding(.horizontal, 15)
             .padding(.top, 8)
 
-            Spacer(minLength: 6)
+            // Bubble Tone Preference Pill
+            HStack(spacing: 6) {
+                Label("气泡配色", systemImage: "bubble.left")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.quiet)
+                Spacer()
+                HStack(spacing: 2) {
+                    ForEach([(ReplyTone.automatic, "自动"), (.white, "白"), (.black, "黑"), (.blue, "蓝")], id: \.0) { tone, title in
+                        let selected = state.prefs.preferredReplyTone == tone
+                        Button {
+                            state.updateReplyPreferences(size: state.prefs.preferredReplySize, tone: tone)
+                        } label: {
+                            Text(title)
+                                .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.menuLink : Color.quiet)
+                                .padding(.horizontal, 8)
+                                .frame(height: 20)
+                                .background(selected ? Color.lightSea : Color.clear, in: Capsule())
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(2)
+                .background(Color.tile, in: Capsule())
+                .overlay(Capsule().stroke(Color.rule, lineWidth: 0.7))
+            }
+            .padding(.horizontal, 15)
+            .padding(.top, 6)
+
+            Spacer(minLength: 4)
 
             Divider()
                 .padding(.horizontal, 15)
@@ -597,9 +677,15 @@ private struct ConsoleView: View {
     }
 
     private func submit() {
-        let text = state.instruction.trimmed
+        let text = entry.wrappedValue.trimmed
         guard !text.isEmpty else { return }
         typing = false
+        if circleDraft != nil {
+            circleDraft = nil
+            if state.instruction.trimmed == text { state.instruction = "" }
+            state.submitCircle(text)
+            return
+        }
         if state.busy || state.pending != nil {
             state.instruction = ""
             state.steerFromLauncher(text)

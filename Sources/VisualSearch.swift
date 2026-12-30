@@ -10,6 +10,16 @@ enum VisualSearch {
         let value:String
         let rect:CGRect
         let confidence:Float
+        // Only the transient, foreground annotation request asks for character geometry.
+        var candidate: VNRecognizedText? = nil
+
+        func bounds(of range: Range<String.Index>, in display: CGRect) -> CGRect? {
+            if range == value.startIndex..<value.endIndex { return rect }
+            guard let candidate, candidate.string == value,
+                  let box = try? candidate.boundingBox(for: range)?.boundingBox else { return nil }
+            return CGRect(x: display.minX + display.width * box.minX, y: display.minY + display.height * (1 - box.maxY),
+                          width: display.width * box.width, height: display.height * box.height)
+        }
     }
     static func region(around point:CGPoint,in bounds:CGRect)->CGRect {
         CGRect(x:point.x-315,y:point.y-26,width:630,height:52).intersection(bounds)
@@ -73,12 +83,23 @@ enum VisualSearch {
     }
     private final class Attempt:@unchecked Sendable {
         private let lock=NSLock()
-        private var completion:CheckedContinuation<[Line],Never>?
-        init(_ continuation:CheckedContinuation<[Line],Never>) {completion=continuation}
-        var pending:Bool {lock.withLock{completion != nil}}
-        func finish(_ result:[Line]) {
-            let callback=lock.withLock {let value=completion;completion=nil;return value}
-            callback?.resume(returning:result)
+        private var completion: CheckedContinuation<[Line]?, Never>?
+        private var finished = false
+        func begin(_ continuation: CheckedContinuation<[Line]?, Never>) -> Bool {
+            lock.withLock {
+                guard !finished else { return false }
+                completion = continuation
+                return true
+            }
+        }
+        var pending: Bool { lock.withLock { completion != nil } }
+        func finish(_ result: [Line]?) {
+            let callback = lock.withLock {
+                finished = true
+                defer { completion = nil }
+                return completion
+            }
+            callback?.resume(returning: result)
         }
     }
     // A cold Vision request may keep running after the caller no longer
@@ -87,34 +108,53 @@ enum VisualSearch {
         // Diagnostic only. Do not return or persist any recognized strings.
         await lines(in:frame,region:frame.bounds,timeout:2200).count
     }
-    static func lines(in frame:Observation,region:CGRect,timeout:Int=650) async -> [Line] {
-        guard !Task.isCancelled,!frame.ax.secure else {return []}
-        return await withCheckedContinuation { continuation in
-            let job=Attempt(continuation)
-            DispatchQueue.global(qos:.userInitiated).asyncAfter(deadline:.now() + .milliseconds(timeout)) {job.finish([])}
-            recognition.async {
-                guard job.pending else {return}
-                job.finish(recognize(in:frame,region:region))
-            }
-        }
+    // Do not place a full-page read in front of a latency-sensitive editor check.
+    private static let annotationQueue = DispatchQueue(label: "com.aircue.mac.circle.ocr", qos: .userInitiated)
+    static func lines(in frame:Observation,region:CGRect,timeout:Int=650, characterBounds: Bool = false) async -> [Line] {
+        await read(in: frame, region: region, timeout: timeout, characterBounds: characterBounds) ?? []
     }
-    private static func recognize(in frame:Observation,region:CGRect) -> [Line] {
-        guard !Task.isCancelled,!frame.ax.secure,!region.isEmpty,!region.isNull else {return []}
+
+    // Distinguish an image with no words from an unsuccessful inspection.
+    // A failed inspection cannot validate even an icon-only proposal.
+    static func annotationLines(in frame: Observation) async -> [Line]? {
+        await read(in: frame, region: frame.bounds, timeout: 25_000, characterBounds: true)
+    }
+
+    private static func read(in frame: Observation, region: CGRect, timeout: Int, characterBounds: Bool) async -> [Line]? {
+        guard !Task.isCancelled, !frame.ax.secure else { return nil }
+        let job = Attempt()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard job.begin(continuation) else { continuation.resume(returning: nil); return }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(timeout)) {
+                    job.finish(nil)
+                }
+                let queue = characterBounds ? annotationQueue : recognition
+                queue.async {
+                    guard job.pending else { return }
+                    job.finish(recognize(in: frame, region: region, characterBounds: characterBounds, isPending: { job.pending }))
+                }
+            }
+        } onCancel: { job.finish(nil) }
+    }
+    private static func recognize(in frame:Observation,region:CGRect, characterBounds: Bool, isPending: () -> Bool) -> [Line]? {
+        guard isPending(),!frame.ax.secure,!region.isEmpty,!region.isNull else {return nil}
         let image=frame.picture.image
         let sx=CGFloat(image.width)/frame.bounds.width,sy=CGFloat(image.height)/frame.bounds.height
         let box=CGRect(x:(region.minX-frame.bounds.minX)*sx,y:(region.minY-frame.bounds.minY)*sy,
                        width:region.width*sx,height:region.height*sy).integral
-        guard let crop=image.cropping(to:box),crop.width>10,crop.height>8 else {return []}
+        guard let crop=image.cropping(to:box),crop.width>10,crop.height>8 else {return nil}
         let req=request(height:region.height)
         let handler=VNImageRequestHandler(cgImage:crop,options:[:])
-        do {try handler.perform([req])} catch {return []}
-        guard !Task.isCancelled else {return []}
-        return (req.results ?? []).compactMap { item in
+        do {try handler.perform([req])} catch {return nil}
+        guard isPending(), let results = req.results else {return nil}
+        return results.compactMap { item in
             guard let t=item.topCandidates(1).first,t.confidence>=0.3 else {return nil}
             let r=item.boundingBox
             return Line(value:t.string,rect:CGRect(x:region.minX+region.width*r.minX,
                         y:region.minY+region.height*(1-r.maxY),
-                        width:region.width*r.width,height:region.height*r.height),confidence:t.confidence)
+                        width:region.width*r.width,height:region.height*r.height),confidence:t.confidence,
+                        candidate: characterBounds ? t : nil)
         }
     }
     static func prompt(near point:CGPoint,in frame:Observation) async -> CGRect? {

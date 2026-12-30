@@ -35,10 +35,28 @@ enum CustomSpeechProtocol: String, Codable, CaseIterable, Identifiable, Sendable
 /// Segments incoming 16 kHz mono PCM16 audio on natural speech pauses (and rolling clauses during long speech)
 /// so users get progressive mid-speech execution even on standard HTTP Whisper / GPT-4o-transcribe / local STT servers.
 final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
+    private enum BufferedSegment {
+        case text(String)
+        case empty
+    }
+
+    private static let defaultHeadOfLineTimeoutSeconds: TimeInterval = 1.2
+    private static let maxReorderBufferCount = 64
+
     private let transcriptionURL: URL
     private let apiKey: String
     private let model: String
     private let promptHint: String?
+    // A segment may include short isolated sounds separated by silence.
+    // Report the control window without changing the PCM sent to ASR.
+    enum SegmentEvent: Sendable {
+        case onset(UInt64)
+        case uploading
+        case discarded
+    }
+    private let onSegment: (@Sendable (Int, SegmentEvent) -> Void)?
+    private let headOfLineTimeoutSeconds: TimeInterval
+    private let transcribeOverride: (@Sendable (Data, Int) async -> String)?
     private let session: URLSession
     private let packetsStream: AsyncStream<SpeechPacket>
     private let packetsCont: AsyncStream<SpeechPacket>.Continuation
@@ -50,11 +68,19 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
     private var speechMs = 0
     private var silenceMs = 0
     private var nextSentenceID = 1
+    private var nextExpectedSentenceID = 1
+    private var consumedSentenceWatermark = 0
     private var pendingRequests = 0
+    private var streamEnded = false
+    private var emittedLastPacket = false
     private var closed = false
     private var lastHTTPStatus = 0
     private var promptRejectedByServer = false
     private var inFlightTasks = [UUID: Task<Void, Never>]()
+    private var inFlightSentenceIDs = Set<Int>()
+    private var reorderBuffer = [Int: BufferedSegment]()
+    private var holBlockedSince: ContinuousClock.Instant?
+    private var holGuardTask: Task<Void, Never>?
 
     var status: Int {
         stateLock.withLock { lastHTTPStatus }
@@ -83,7 +109,34 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         return out.isEmpty ? nil : out
     }
 
-    init(baseURL: String, key: String, model: String, hotwords: [String] = []) throws {
+    convenience init(
+        baseURL: String,
+        key: String,
+        model: String,
+        hotwords: [String] = [],
+        onSegment: (@Sendable (Int, SegmentEvent) -> Void)? = nil
+    ) throws {
+        try self.init(
+            baseURL: baseURL,
+            key: key,
+            model: model,
+            hotwords: hotwords,
+            headOfLineTimeoutSeconds: Self.defaultHeadOfLineTimeoutSeconds,
+            transcribeOverride: nil,
+            onSegment: onSegment
+        )
+    }
+
+    init(
+        baseURL: String,
+        key: String,
+        model: String,
+        hotwords: [String] = [],
+        headOfLineTimeoutSeconds: TimeInterval,
+        transcribeOverride: (@Sendable (Data, Int) async -> String)?,
+        onSegment: (@Sendable (Int, SegmentEvent) -> Void)? = nil
+    ) throws {
+        self.onSegment = onSegment
         let cleanModel = model.trimmed
         guard !cleanModel.isEmpty, cleanModel.count <= 180, cleanModel == cleanModel.redacted else {
             throw DiveError("请先在语音通道中手动填写或导入语音模型名称。")
@@ -96,6 +149,8 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         self.apiKey = cleanKey
         self.model = cleanModel
         self.promptHint = Self.formatPromptHint(from: hotwords, maxChars: 180)
+        self.headOfLineTimeoutSeconds = max(0.05, headOfLineTimeoutSeconds)
+        self.transcribeOverride = transcribeOverride
 
         let conf = URLSessionConfiguration.ephemeral
         conf.timeoutIntervalForRequest = 18
@@ -116,11 +171,17 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
 
     func connect() async throws {
         // HTTP multipart endpoint requires no persistent socket handshake; ready immediately.
+        stateLock.withLock {
+            guard !closed else { return }
+            streamEnded = false
+            emittedLastPacket = false
+        }
     }
 
     func push(_ bytes: Data, last: Bool) async throws {
         try Task.checkCancellation()
-        var segmentsToTranscribe = [(pcm: Data, sentenceID: Int, isFinalStreamEnd: Bool)]()
+        var segmentsToTranscribe = [(pcm: Data, sentenceID: Int)]()
+        var events = [(Int, SegmentEvent)]()
 
         stateLock.withLock {
             guard !closed else { return }
@@ -130,6 +191,9 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
                 let voiced = rms >= 0.013
 
                 if voiced {
+                    if !inSpeech || silenceMs >= 360 {
+                        events.append((nextSentenceID, .onset(DispatchTime.now().uptimeNanoseconds)))
+                    }
                     if !inSpeech {
                         inSpeech = true
                         activePCM = preRollPCM
@@ -141,7 +205,11 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
                     silenceMs = 0
                 } else if inSpeech {
                     activePCM.append(bytes)
+                    let previousSilence = silenceMs
                     silenceMs += chunkMs
+                    if speechMs < 280, previousSilence < 360, silenceMs >= 360 {
+                        events.append((nextSentenceID, .discarded))
+                    }
                     // Natural clause boundary (~360ms pause after >=280ms speech)
                     // OR rolling long-speech clause boundary (~2400ms speech + >=160ms micro-pause)
                     let naturalPause = silenceMs >= 360 && speechMs >= 280
@@ -152,7 +220,8 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
                         let sid = nextSentenceID
                         nextSentenceID += 1
                         pendingRequests += 1
-                        segmentsToTranscribe.append((captured, sid, false))
+                        inFlightSentenceIDs.insert(sid)
+                        segmentsToTranscribe.append((captured, sid))
                         activePCM.removeAll(keepingCapacity: true)
                         inSpeech = false
                         speechMs = 0
@@ -168,22 +237,37 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
             }
 
             if last {
+                streamEnded = true
                 if inSpeech && speechMs >= 180 && !activePCM.isEmpty {
                     let captured = activePCM
                     let sid = nextSentenceID
                     nextSentenceID += 1
                     pendingRequests += 1
-                    segmentsToTranscribe.append((captured, sid, true))
+                    inFlightSentenceIDs.insert(sid)
+                    segmentsToTranscribe.append((captured, sid))
                     activePCM.removeAll(keepingCapacity: true)
                     inSpeech = false
-                } else if pendingRequests == 0 {
-                    packetsCont.yield(SpeechPacket(text: "", parts: [], last: true))
+                    speechMs = 0
+                    silenceMs = 0
+                } else {
+                    if inSpeech && silenceMs < 360 {
+                        events.append((nextSentenceID, .discarded))
+                    }
+                    activePCM.removeAll(keepingCapacity: true)
+                    inSpeech = false
+                    speechMs = 0
+                    silenceMs = 0
+                    drainReorderBufferLocked()
                 }
             }
         }
 
+        // Bind this exact HTTP utterance before upload. No PCM, text or
+        // response ordering is changed, and the sender never waits on UI.
+        for (id, event) in events { onSegment?(id, event) }
         for seg in segmentsToTranscribe {
-            spawnTranscription(pcm: seg.pcm, sentenceID: seg.sentenceID, isStreamEnd: seg.isFinalStreamEnd)
+            onSegment?(seg.sentenceID, .uploading)
+            spawnTranscription(pcm: seg.pcm, sentenceID: seg.sentenceID)
         }
     }
 
@@ -199,8 +283,15 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         let tasksToCancel: [Task<Void, Never>] = stateLock.withLock {
             guard !closed else { return [] }
             closed = true
-            let list = Array(inFlightTasks.values)
+            var list = Array(inFlightTasks.values)
+            if let holGuardTask {
+                list.append(holGuardTask)
+                self.holGuardTask = nil
+            }
+            holBlockedSince = nil
             inFlightTasks.removeAll()
+            inFlightSentenceIDs.removeAll()
+            reorderBuffer.removeAll()
             return list
         }
         tasksToCancel.forEach { $0.cancel() }
@@ -208,18 +299,24 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         session.invalidateAndCancel()
     }
 
-    private func spawnTranscription(pcm: Data, sentenceID: Int, isStreamEnd: Bool) {
+    private func spawnTranscription(pcm: Data, sentenceID: Int) {
         let taskID = UUID()
         let url = transcriptionURL
         let key = apiKey
         let modelName = model
         let urlSession = session
+        let overrideHandler = transcribeOverride
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
                 _ = self.stateLock.withLock {
                     self.inFlightTasks.removeValue(forKey: taskID)
                 }
+            }
+            if let overrideHandler {
+                let recognized = await overrideHandler(pcm, sentenceID)
+                self.finishSegment(text: recognized, sentenceID: sentenceID)
+                return
             }
             do {
                 let wav = Self.makeWAV(pcm16Mono16k: pcm)
@@ -252,14 +349,14 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
                         if http.statusCode == 401 || http.statusCode == 403 {
                             self.packetsCont.finish()
                         }
-                        self.finishSegment(text: "", sentenceID: sentenceID, forceLast: isStreamEnd)
+                        self.finishSegment(text: "", sentenceID: sentenceID)
                         return
                     }
                 }
                 let recognized = Self.extractTranscribedText(from: data)
-                self.finishSegment(text: recognized, sentenceID: sentenceID, forceLast: isStreamEnd)
+                self.finishSegment(text: recognized, sentenceID: sentenceID)
             } catch {
-                self.finishSegment(text: "", sentenceID: sentenceID, forceLast: isStreamEnd)
+                self.finishSegment(text: "", sentenceID: sentenceID)
             }
         }
         stateLock.withLock {
@@ -271,22 +368,204 @@ final class OpenAITranscriptionSpeech: SpeechTransport, @unchecked Sendable {
         }
     }
 
-    private func finishSegment(text: String, sentenceID: Int, forceLast: Bool) {
+    func finishSegment(text: String, sentenceID: Int) {
         let clean = text.trimmed
+        var discardedIDs = [Int]()
         stateLock.withLock {
             guard !closed else { return }
+            inFlightSentenceIDs.remove(sentenceID)
             pendingRequests = max(0, pendingRequests - 1)
-            let isLast = forceLast && pendingRequests == 0
-            if !clean.isEmpty || isLast {
+
+            // Discard late segments superseded by a stop/release watermark or already skipped.
+            if sentenceID <= consumedSentenceWatermark || sentenceID < nextExpectedSentenceID {
+                discardedIDs.append(sentenceID)
+                drainReorderBufferLocked()
+                return
+            }
+
+            if clean.isEmpty {
+                discardedIDs.append(sentenceID)
+            }
+
+            let isFastLaneStopOrRelease = !clean.isEmpty && (
+                SpeechBargeIn.isStop(clean, partial: false) ||
+                SpeechBargeIn.splitStop(clean, partial: false) != nil ||
+                SpeechBargeIn.splitRelease(clean, partial: false) != nil
+            )
+
+            if isFastLaneStopOrRelease {
+                // 0ms Stop/Release Fast Lane: bypass reorderBuffer, advance watermark to K,
+                // discard any buffered/in-flight packets < K, and emit immediately.
+                consumedSentenceWatermark = max(consumedSentenceWatermark, sentenceID)
+                for key in reorderBuffer.keys where key <= sentenceID {
+                    if key < sentenceID, case .text = reorderBuffer[key] {
+                        discardedIDs.append(key)
+                    }
+                    reorderBuffer.removeValue(forKey: key)
+                }
+                nextExpectedSentenceID = max(nextExpectedSentenceID, sentenceID + 1)
+                holBlockedSince = nil
+                holGuardTask?.cancel()
+                holGuardTask = nil
+
+                if streamEnded && pendingRequests == 0 {
+                    let maxKnownID = max(nextSentenceID - 1, reorderBuffer.keys.max() ?? 0)
+                    while nextExpectedSentenceID <= maxKnownID,
+                          case .empty = reorderBuffer[nextExpectedSentenceID] {
+                        reorderBuffer.removeValue(forKey: nextExpectedSentenceID)
+                        nextExpectedSentenceID += 1
+                    }
+                }
+
+                let isVeryFinal = streamEnded && pendingRequests == 0 && reorderBuffer.isEmpty && !emittedLastPacket
+                if isVeryFinal {
+                    emittedLastPacket = true
+                }
                 let packet = SpeechPacket(
                     text: clean,
-                    parts: clean.isEmpty ? [] : [SpeechPart(text: clean, start: sentenceID * 100, end: sentenceID * 100 + 50, final: true)],
-                    last: isLast,
+                    parts: [SpeechPart(text: clean, start: sentenceID * 100, end: sentenceID * 100 + 50, final: true)],
+                    last: isVeryFinal,
                     sentenceID: sentenceID,
                     sentenceEnded: true
                 )
                 packetsCont.yield(packet)
+                drainReorderBufferLocked()
+                return
             }
+
+            while reorderBuffer.count >= Self.maxReorderBufferCount {
+                if let minBufferedID = reorderBuffer.keys.min() {
+                    if nextExpectedSentenceID <= minBufferedID {
+                        nextExpectedSentenceID = minBufferedID
+                    }
+                    drainReorderBufferLocked()
+                    if reorderBuffer.count >= Self.maxReorderBufferCount,
+                       let oldestID = reorderBuffer.keys.min() {
+                        if case .text = reorderBuffer[oldestID] {
+                            discardedIDs.append(oldestID)
+                        }
+                        reorderBuffer.removeValue(forKey: oldestID)
+                        if nextExpectedSentenceID <= oldestID {
+                            nextExpectedSentenceID = oldestID + 1
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+
+            reorderBuffer[sentenceID] = clean.isEmpty ? .empty : .text(clean)
+            drainReorderBufferLocked()
+        }
+        for sid in discardedIDs {
+            onSegment?(sid, .discarded)
+        }
+    }
+
+    private func drainReorderBufferLocked() {
+        guard !closed else { return }
+
+        let floorID = max(nextExpectedSentenceID, consumedSentenceWatermark + 1)
+        if nextExpectedSentenceID < floorID {
+            nextExpectedSentenceID = floorID
+        }
+        for key in reorderBuffer.keys where key < nextExpectedSentenceID {
+            reorderBuffer.removeValue(forKey: key)
+        }
+
+        let maxKnownID = max(nextSentenceID - 1, reorderBuffer.keys.max() ?? 0)
+        var readyPackets = [(sid: Int, text: String)]()
+        while nextExpectedSentenceID <= maxKnownID {
+            if let entry = reorderBuffer.removeValue(forKey: nextExpectedSentenceID) {
+                holBlockedSince = nil
+                if case .text(let text) = entry {
+                    readyPackets.append((nextExpectedSentenceID, text))
+                }
+                nextExpectedSentenceID += 1
+            } else if !inFlightSentenceIDs.contains(nextExpectedSentenceID) {
+                holBlockedSince = nil
+                nextExpectedSentenceID += 1
+            } else {
+                break
+            }
+        }
+
+        if streamEnded && pendingRequests == 0 {
+            while nextExpectedSentenceID <= maxKnownID,
+                  case .empty = reorderBuffer[nextExpectedSentenceID] {
+                reorderBuffer.removeValue(forKey: nextExpectedSentenceID)
+                nextExpectedSentenceID += 1
+            }
+        }
+
+        let allDrained = streamEnded && pendingRequests == 0 && reorderBuffer.isEmpty
+        if !readyPackets.isEmpty {
+            for (idx, item) in readyPackets.enumerated() {
+                let isVeryFinal = allDrained && (idx == readyPackets.count - 1) && !emittedLastPacket
+                if isVeryFinal {
+                    emittedLastPacket = true
+                }
+                let packet = SpeechPacket(
+                    text: item.text,
+                    parts: [SpeechPart(text: item.text, start: item.sid * 100, end: item.sid * 100 + 50, final: true)],
+                    last: isVeryFinal,
+                    sentenceID: item.sid,
+                    sentenceEnded: true
+                )
+                packetsCont.yield(packet)
+            }
+        } else if allDrained && !emittedLastPacket {
+            emittedLastPacket = true
+            packetsCont.yield(SpeechPacket(text: "", parts: [], last: true))
+        }
+
+        if reorderBuffer.isEmpty {
+            holBlockedSince = nil
+            holGuardTask?.cancel()
+            holGuardTask = nil
+        } else {
+            scheduleHeadOfLineGuardLocked()
+        }
+    }
+
+    private func scheduleHeadOfLineGuardLocked() {
+        guard !closed, !reorderBuffer.isEmpty else { return }
+        let now = ContinuousClock.now
+        if holBlockedSince == nil {
+            holBlockedSince = now
+        }
+        guard holGuardTask == nil else { return }
+        let timeoutDuration = Duration.seconds(headOfLineTimeoutSeconds)
+        let blockedSince = holBlockedSince ?? now
+        let elapsed = blockedSince.duration(to: now)
+        let remaining = elapsed >= timeoutDuration ? Duration.zero : (timeoutDuration - elapsed)
+        holGuardTask = Task { [weak self] in
+            if remaining > .zero {
+                try? await Task.sleep(for: remaining)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.handleHeadOfLineTimeout()
+        }
+    }
+
+    private func handleHeadOfLineTimeout() {
+        stateLock.withLock {
+            holGuardTask = nil
+            guard !closed, !reorderBuffer.isEmpty else {
+                holBlockedSince = nil
+                return
+            }
+            if let blockedSince = holBlockedSince {
+                let elapsed = blockedSince.duration(to: .now)
+                let threshold = Duration.seconds(headOfLineTimeoutSeconds)
+                guard elapsed >= threshold else {
+                    scheduleHeadOfLineGuardLocked()
+                    return
+                }
+            }
+            holBlockedSince = nil
+            nextExpectedSentenceID += 1
+            drainReorderBufferLocked()
         }
     }
 

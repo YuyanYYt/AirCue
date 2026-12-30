@@ -168,6 +168,10 @@ import Carbon
     private let focusClear: FocusCheck
     enum Mode { case webrtc, prefetchOnly }
     private var mode: Mode = .webrtc
+    /// When continuous WebRTC `SCStream` (`ScreenVideoCapturer.start`) is active (e.g. OpenAI Live V1 `watch`),
+    /// `LiveSceneSampler` stays strictly in `.prefetchOnly` mode for Channel 2 RAM prefetch + OCR with zero `onFrame` calls.
+    var continuousWebRTCStreamActive: Bool = false
+    var effectiveMode: Mode { continuousWebRTCStreamActive ? .prefetchOnly : mode }
     private var directClicksEnabled = true
     var suppressSpeechCapture = false
     private var revision: UInt64 = 0
@@ -185,8 +189,8 @@ import Carbon
     private var cached: (surface: Surface, frame: Observation, until: ContinuousClock.Instant)?
     private var expiry: Task<Void, Never>?
 
-    convenience init() {
-        let desktop = DesktopCapture()
+    convenience init(replyBackdrop: ReplyBackdrop? = nil) {
+        let desktop = DesktopCapture(replyBackdrop: replyBackdrop)
         self.init(capture: { pid, limit, quality in
             try await desktop.observe(pid: pid, limit: limit, quality: quality)
         }, resolve: Self.frontSurface, focusClear: { pid in
@@ -346,7 +350,7 @@ import Carbon
             nextCapture = start + .milliseconds(180)
             beginSampling()
             defer { endSampling() }
-            let isPrefetchOnly = mode == .prefetchOnly
+            let isPrefetchOnly = effectiveMode == .prefetchOnly
             let result: (Observation, CGImage)
             do {
                 result = try await Self.prepare(capture, event.surface, settings.limit, settings.quality, focusClear, buildPreview: !isPrefetchOnly)
@@ -406,6 +410,17 @@ import Carbon
                 ? (!duplicate || event.reason == .speechEnd)
                 : (!duplicate && !recentSpeechDuplicate)
             openingSurface = nil
+            guard !continuousWebRTCStreamActive, effectiveMode == .webrtc else {
+                openingSurface = nil
+                previous = (event.surface, frame.picture.sample)
+                Task.detached(priority: .userInitiated) { frame.picture.warmJPEG() }
+                if event.includesSpeechStart {
+                    keep(Evidence(surface: event.surface, owner: self, revision: revision, source: frame,
+                                  supplement: nil, scan: makeAlignment(for: frame), expires: start + .seconds(5)))
+                }
+                onMetric?("prefetch.frame", anchor, "\(reason) · \(frame.picture.image.width)×\(frame.picture.image.height)")
+                continue
+            }
             let accepted = !submitted || onFrame?(preview) == true
             guard !Task.isCancelled else { return }
             guard requestRevision == revision else { continue }
@@ -466,7 +481,8 @@ import Carbon
     /// Reuse the executor's post-action image. Never recapture an unrelated
     /// window or issue a second desktop read merely to follow up a tool call.
     func publishFeedback(_ frame: Observation) async -> Evidence? {
-        guard !Task.isCancelled, let settings, worker == nil, evidence == nil,
+        guard effectiveMode == .webrtc,
+              !Task.isCancelled, let settings, worker == nil, evidence == nil,
               let surface = currentSurface(), surface.matches(frame) else { return nil }
         reset()
         let token = revision
@@ -475,6 +491,7 @@ import Carbon
         defer { endSampling() }
         let result = try? await Self.prepare({ _, _, _ in frame }, surface, settings.limit, settings.quality, focusClear)
         guard !Task.isCancelled, token == revision, let (_, preview) = result,
+              !continuousWebRTCStreamActive, effectiveMode == .webrtc,
               currentSurface() == surface, (0...0.7).contains(-frame.captured.timeIntervalSinceNow),
               onFrame?(preview) == true, !Task.isCancelled, token == revision else { return nil }
         previous = (surface, frame.picture.sample)
@@ -587,6 +604,7 @@ import Carbon
         guard surface.matches(frame) else { throw SurfaceIssue.moved }
         guard !frame.ax.secure else { throw SurfaceIssue.secure }
         guard !frame.limitedSharing else { throw SurfaceIssue.limited }
+        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else { throw SurfaceIssue.secure }
         guard frame.hasStructure else { throw SurfaceIssue.blank }
         guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { throw SurfaceIssue.expired }
         let image = frame.picture.image

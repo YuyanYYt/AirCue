@@ -302,7 +302,7 @@ final class ModelConfigViewModel: ObservableObject {
             }
         }
         if setup.activeProvider.isChatGPTSubscription {
-            if setup.speechRoute != .system && !Vault.speechConfigured(setup.speechService) {
+            if setup.speechRoute != .system && !Vault.speechConfigured(setup.speechService, allowSharedLLMFallback: setup.allowsSharedSpeechKeyFallback) {
                 feedback = Feedback(text: "已保存，请补充语音密钥", isPositive: false)
             } else {
                 feedback = Feedback(text: success, isPositive: true)
@@ -312,7 +312,7 @@ final class ModelConfigViewModel: ObservableObject {
         if !state.configured {
             let role = setup.activeProvider.isCredentialConfigured ? "定位" : (setup.apiProtocol == .webrtc ? "实时" : "视觉")
             feedback = Feedback(text: "已保存，请补充\(role)密钥", isPositive: false)
-        } else if setup.speechRoute != .system && !Vault.speechConfigured(setup.speechService) {
+        } else if setup.speechRoute != .system && !Vault.speechConfigured(setup.speechService, allowSharedLLMFallback: setup.allowsSharedSpeechKeyFallback) {
             feedback = Feedback(text: "已保存，请补充语音密钥", isPositive: false)
         } else {
             feedback = Feedback(text: success, isPositive: true)
@@ -1009,6 +1009,7 @@ final class ModelConfigViewModel: ObservableObject {
         catalogSlot = slot
         let service = endpoint(slot).trimmed
         let isChatGPTVision = form.activeProvider.isChatGPTSubscription
+        let allowSharedSpeechFallback = form.allowsSharedSpeechKeyFallback
         if slot == .speech && isChatGPTVision && service.isEmpty {
             catalogStatus = "请先填写语音服务地址（独立于 GPT 订阅）。"
             fetchingModels = false
@@ -1027,7 +1028,7 @@ final class ModelConfigViewModel: ObservableObject {
                            try Endpoint.normalize(primary) == Endpoint.normalize(service),
                            let typed = self?.apiKeyInput.trimmed, !typed.isEmpty {
                             key = typed
-                        } else { key = (try? Vault.speechKey(for: service)) ?? "" }
+                        } else { key = (try? Vault.speechKey(for: service, allowSharedLLMFallback: allowSharedSpeechFallback)) ?? "" }
                     } else { key = (try? Vault.key(for: service)) ?? "" }
                 }
                 let models = try await ModelCatalogClient.fetch(baseURL: service, key: key)

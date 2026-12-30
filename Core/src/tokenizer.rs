@@ -458,30 +458,51 @@ fn try_parse_drawing_json(bytes: &[u8]) -> Option<Result<Value, String>> {
             .unwrap_or("box")
             .trim()
             .to_ascii_lowercase();
-        let has_extended_drawing_fields = obj.contains_key("points")
+        let has_semantic_annotate_fields = obj.contains_key("mark_box")
+            || obj.contains_key("mark_id")
+            || obj.contains_key("stay")
+            || obj.contains_key("summary");
+        let has_freehand_only_fields = obj.contains_key("points")
             || obj.contains_key("radius")
             || obj.contains_key("r")
             || obj.contains_key("startAngle")
             || obj.contains_key("start_angle")
             || obj.contains_key("endAngle")
             || obj.contains_key("end_angle")
-            || obj.contains_key("color")
-            || obj.contains_key("size")
-            || obj.contains_key("strokeWidth")
-            || obj.contains_key("stroke_width")
-            || obj.contains_key("speed")
-            || obj.contains_key("from")
-            || obj.contains_key("to")
-            || matches!(shape.as_str(), "line" | "polyline" | "arc" | "rectangle" | "rect" | "text1" | "label");
-        if has_extended_drawing_fields {
+            || obj.contains_key("center")
+            || obj.contains_key("point")
+            || (!has_semantic_annotate_fields
+                && (obj.contains_key("size")
+                    || obj.contains_key("strokeWidth")
+                    || obj.contains_key("stroke_width")
+                    || obj.contains_key("speed")));
+        let has_endpoints = obj.contains_key("from") || obj.contains_key("to");
+        let has_box_coords = obj.contains_key("x")
+            || obj.contains_key("y")
+            || obj.contains_key("w")
+            || obj.contains_key("h")
+            || obj.contains_key("mark_box");
+        let is_pure_drawing_shape =
+            matches!(shape.as_str(), "line" | "polyline" | "arc" | "text1" | "label")
+                || (matches!(shape.as_str(), "rectangle" | "rect")
+                    && !has_semantic_annotate_fields
+                    && !obj.contains_key("color"));
+        let is_freehand_endpoints =
+            has_endpoints && !has_box_coords && shape != "arrow" && !has_semantic_annotate_fields;
+        if has_freehand_only_fields || is_pure_drawing_shape || is_freehand_endpoints {
             return Some(validate_drawing_json_obj(&shape, obj));
         }
     }
 
     match kind.as_str() {
         "rectangle" | "rect" | "box" | "circle" | "arc" | "line" | "arrow"
-        | "text1" | "label" | "background" | "bg" | "erase" | "selection" | "clear" => {
+        | "text1" | "label" | "background" | "bg" | "erase" | "selection" => {
             return Some(validate_drawing_json_obj(&kind, obj));
+        }
+        "clear" => {
+            if !obj.contains_key("mark_id") {
+                return Some(validate_drawing_json_obj(&kind, obj));
+            }
         }
         "polyline" => {
             let has_drawing_fields = obj.contains_key("color")
@@ -1523,14 +1544,14 @@ fn parse_wait(rest: &str) -> Result<Value, String> {
 
 fn parse_inspect(rest: &str) -> Result<Value, String> {
     if rest.is_empty() {
-        return wrap_action(Action::Inspect { x: 500, y: 500 });
+        return wrap_action(Action::Inspect { x: 500, y: 500, w: None, h: None });
     }
     let toks = tokenize_ws(rest);
     if toks.len() != 1 {
         return Err("inspect 格式应为 inspect [X,Y]".into());
     }
     let (x, y) = parse_abs_point_token(toks[0])?;
-    wrap_action(Action::Inspect { x, y })
+    wrap_action(Action::Inspect { x, y, w: None, h: None })
 }
 
 // --- Drawing DSL Helpers ---

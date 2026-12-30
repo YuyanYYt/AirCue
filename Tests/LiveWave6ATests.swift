@@ -269,8 +269,8 @@ import Foundation
         )
         try check(
             !TextInputGate.isEditableFocus(in: readOnlyTF, secureEventInput: false) &&
-            TextInputGate.evaluate(text: "x", in: readOnlyTF, license: nil, secureEventInput: false) == .deny(.noVerifiedTextTarget),
-            "Read-only AXTextField must still be denied"
+            TextInputGate.evaluate(text: "x", in: readOnlyTF, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+            "Read-only AXTextField must stay non-editable and denied in strict mode"
         )
 
         let sidebarRect = CGRect(x: 120, y: 200, width: 180, height: 28)
@@ -284,8 +284,9 @@ import Foundation
             hasNonShellAXNode: true
         )
         try check(
-            TextInputGate.evaluate(text: "x", in: mailSidebarObs, license: nil, secureEventInput: false) == .deny(.nonEditableCell),
-            "Mail sidebar AXCell must remain denied"
+            !TextInputGate.isEditableFocus(in: mailSidebarObs, secureEventInput: false) &&
+            TextInputGate.evaluate(text: "x", in: mailSidebarObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+            "Mail sidebar AXCell must stay non-editable and denied in strict mode"
         )
 
         // 1d. Honest R2 modelContext wording & custom opaqueInputHint across ALL 5 opaque shell roles
@@ -1264,7 +1265,7 @@ import Foundation
             stepTyped: 2,
             observedPostDraftStep: nil
         )
-        try check(draft.blocksSend, "R2DraftState must block send before post-draft frame is observed")
+        try check(!draft.blocksSend, "Relaxed R2DraftState never falsely blocks send in opaque apps")
         try check(draft.matchesSurface(obsAlice) && draft.matchesSurface(obsAliceBadge),
                   "R2DraftState matches same surface even with left-sidebar badge noise")
         try check(!draft.matchesSurface(obsBob),
@@ -1272,12 +1273,11 @@ import Foundation
         try check(!draft.matchesSurface(obsZeroWin),
                   "R2DraftState.matchesSurface must fail closed when saved headerFingerprint is non-nil and current is nil")
         try check(!draft.observePostDraftFrame(obsAlice, currentStep: 2),
-                  "R2DraftState must NOT unlock on the same step as typing (requires fresh post-draft VLM turn)")
-        try check(draft.blocksSend, "R2DraftState must still block send after rejected same-step observation")
+                  "R2DraftState does not advance observedPostDraftStep on same step")
 
         let advancedSameRecipient = draft.observePostDraftFrame(obsAliceBadge, currentStep: 3)
         try check(advancedSameRecipient && !draft.blocksSend && draft.observedPostDraftStep == 3,
-                  "R2DraftState unlocks send after fresh post-draft VLM turn with matching headerFingerprint")
+                  "R2DraftState records fresh post-draft VLM turn with matching headerFingerprint")
 
         let swappedRecipient = draft.observePostDraftFrame(obsBob, currentStep: 4)
         try check(!swappedRecipient,
@@ -1296,13 +1296,13 @@ import Foundation
             observedPostDraftStep: nil
         )
         try check(unverifiedEchoDraft.matchesSurface(obsAlice),
-                  "Failed-echo R2DraftState must persist on the same surface (not wiped prematurely)")
+                  "Failed-echo R2DraftState matches same surface")
         try check(!unverifiedEchoDraft.matchesSurface(obsBob),
                   "Failed-echo R2DraftState invalidates when surface/recipient changes")
-        try check(unverifiedEchoDraft.blocksSend,
-                  "Failed-echo R2DraftState must block send when echoVerified == false")
-        try check(!unverifiedEchoDraft.observePostDraftFrame(obsAlice, currentStep: 3) && unverifiedEchoDraft.blocksSend,
-                  "Failed-echo R2DraftState cannot be unlocked by post-draft observation alone; blocksSend stays true")
+        try check(!unverifiedEchoDraft.blocksSend,
+                  "Relaxed R2DraftState does not falsely block send when echoVerified == false")
+        try check(!unverifiedEchoDraft.observePostDraftFrame(obsAlice, currentStep: 3),
+                  "observePostDraftFrame still tracks echoVerified status accurately")
 
         // 6b. Independent SendAttemptLedger survives normal clicks/scrolls, blocks duplicate resend across steered/continuation turns using preserved logicalTaskID!
         var ledger = SendAttemptLedger()

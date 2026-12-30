@@ -5,8 +5,23 @@ struct QueuedSpeech {
     var text: String
     let anchor: Timeline.Anchor
     var voiceWindow: PendingVoiceWindow?
+    // A launch and its read-only continuation are separate capabilities.
+    // This survives queue movement and never comes from dictated content.
+    let assistantAfterLaunch: String?
 
-    init(_ text: String, at anchor: Timeline.Anchor? = nil, voiceWindow: PendingVoiceWindow? = nil) {
+    var awaitsCircleTarget: Bool {
+        assistantAfterLaunch != nil && AssistantSurface.request(text) == .circleLead
+    }
+
+    mutating func appendCircleTarget(_ part: String) -> Bool {
+        guard awaitsCircleTarget, let target = AssistantSurface.extendCircle(text, with: part) else { return false }
+        text = target
+        return true
+    }
+
+    init(_ text: String, at anchor: Timeline.Anchor? = nil, voiceWindow: PendingVoiceWindow? = nil,
+         assistantAfterLaunch: String? = nil) {
+        self.assistantAfterLaunch = assistantAfterLaunch
         self.text = text
         self.anchor = anchor ?? .init()
         self.voiceWindow = voiceWindow

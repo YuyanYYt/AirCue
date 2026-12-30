@@ -132,16 +132,18 @@ import Foundation
         )
         try check(!TextInputGate.isEditableFocus(in: mailObs, secureEventInput: false),
                   "Mail sidebar AXCell must not be editable")
-        try check(TextInputGate.evaluate(text: "hello", in: mailObs, license: nil, secureEventInput: false) == .deny(.nonEditableCell),
-                  "TextInputGate denies typing into Mail sidebar AXCell")
-        // Even if focusedIsEditable is nil (unknown), generic AXCell stays denied
+        try check(TextInputGate.evaluate(text: "hello", in: mailObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "TextInputGate strictMode denies typing into Mail sidebar AXCell")
+        // Even if focusedIsEditable is nil (unknown), generic AXCell is not editable focus
         let unknownCellObs = try makeObs(focusedRole: "AXCell", focusedFrame: sidebarRect, focusedIsEditable: nil, items: [mailSidebarCell])
-        try check(TextInputGate.evaluate(text: "123", in: unknownCellObs, license: nil, secureEventInput: false) == .deny(.nonEditableCell),
-                  "AXCell without positive settable value stays denied")
-        // Even if a sidebar cell somehow reports settable, sidebar mailbox hint stays denied
+        try check(!TextInputGate.isEditableFocus(in: unknownCellObs, secureEventInput: false) &&
+                  TextInputGate.evaluate(text: "123", in: unknownCellObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "AXCell without positive settable value stays non-editable")
+        // Even if a sidebar cell somehow reports settable, sidebar mailbox hint is not editable focus
         let sneakySidebarObs = try makeObs(focusedRole: "AXCell", focusedFrame: sidebarRect, focusedIsEditable: true, items: [mailSidebarCell])
-        try check(TextInputGate.evaluate(text: "123", in: sneakySidebarObs, license: nil, secureEventInput: false) == .deny(.nonEditableCell),
-                  "Sidebar mailbox AXCell stays denied")
+        try check(!TextInputGate.isEditableFocus(in: sneakySidebarObs, secureEventInput: false) &&
+                  TextInputGate.evaluate(text: "123", in: sneakySidebarObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "Sidebar mailbox AXCell stays non-editable")
         // Positively editable spreadsheet cell (non-sidebar + focusedIsEditable == true) IS allowed
         let sheetCellRect = CGRect(x: 260, y: 200, width: 90, height: 24)
         let sheetObs = try makeObs(
@@ -172,8 +174,8 @@ import Foundation
             focusedRole: "AXWebArea",
             items: [AXItem(id: 1, role: "AXButton", label: "播放", frame: CGRect(x: 200, y: 600, width: 44, height: 32), canPress: true)]
         )
-        try check(TextInputGate.evaluate(text: "363*178", in: videoWebObs, license: nil, secureEventInput: false) == .deny(.noVerifiedTextTarget),
-                  "Numeric payload must NOT bypass focus check in video/web windows lacking a positive keypad")
+        try check(TextInputGate.evaluate(text: "363*178", in: videoWebObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "Strict mode denies unverified focus in video/web windows lacking a positive keypad")
 
         let hotkeyDesktopObs = try makeObs(
             bundle: "example.editor",
@@ -184,8 +186,8 @@ import Foundation
                 AXItem(id: 2, role: "AXButton", label: "Trim", frame: CGRect(x: 800, y: 60, width: 60, height: 30), canPress: true)
             ]
         )
-        try check(TextInputGate.evaluate(text: "123", in: hotkeyDesktopObs, license: nil, secureEventInput: false) == .deny(.noVerifiedTextTarget),
-                  "Window with zero eligible inputs and no keypad cluster must NOT allow numeric blind typing")
+        try check(TextInputGate.evaluate(text: "123", in: hotkeyDesktopObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "Strict mode denies window with zero eligible inputs and no keypad cluster")
 
         // 1d. Positive numeric keypad window (zero app-name hardcoding: bundle is arbitrary "example.numpad")
         let keypadObs = try makeObs(
@@ -199,8 +201,9 @@ import Foundation
                   "Positive keypad cluster detected structurally without app-name hardcoding")
         try check(TextInputGate.evaluate(text: "363*178", in: keypadObs, license: nil, secureEventInput: false) == .allow(.positiveKeypadWindow, numericOnly: true),
                   "Strict numeric expression allowed on positive keypad window")
-        try check(TextInputGate.evaluate(text: "rm -rf /", in: keypadObs, license: nil, secureEventInput: false) == .deny(.numericPayloadRequired),
-                  "Non-numeric letters denied on keypad window")
+        try check(!TextInputGate.isStrictKeypadPayload("rm -rf /") &&
+                  TextInputGate.evaluate(text: "rm -rf /", in: keypadObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "Non-numeric letters denied on keypad window in strict mode")
 
         // 1e. Secure / password field always denied
         let secureObs = try makeObs(focusedRole: "AXTextField", secure: true)
@@ -212,8 +215,8 @@ import Foundation
             let ctrlObs = try makeObs(focusedRole: nonTextRole, focusedIsEditable: true)
             try check(!TextInputGate.isEditableFocus(in: ctrlObs, secureEventInput: false),
                       "\(nonTextRole) with settable AXValue must NOT be treated as editable text focus")
-            try check(TextInputGate.evaluate(text: "abc", in: ctrlObs, license: nil, secureEventInput: false) == .deny(.noVerifiedTextTarget),
-                      "\(nonTextRole) must deny text input")
+            try check(TextInputGate.evaluate(text: "abc", in: ctrlObs, license: nil, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                      "\(nonTextRole) denies text input in strict mode")
         }
 
         // 1g. Custom HTML/Electron div button inside AXWebArea (hit == nil) with .target change must NOT grant TextInputLicense
@@ -248,8 +251,8 @@ import Foundation
             previous: nil, after: clickBtn, before: beforeBtn, after: afterBtn, feedback: fbBtn, hit: ordinaryBtn, secureEventInput: false
         )
         try check(licAfterBtn == nil, "Clicking an ordinary AXButton must NEVER grant TextInputLicense")
-        try check(TextInputGate.evaluate(text: "abc", in: afterBtn, license: licAfterBtn, secureEventInput: false) == .deny(.noVerifiedTextTarget),
-                  "Typing after ordinary button click still denied")
+        try check(TextInputGate.evaluate(text: "abc", in: afterBtn, license: licAfterBtn, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "Strict mode denies typing after ordinary button click")
 
         // Clicking an editable input grants a scoped license; switching window immediately invalidates it
         let inputRect = CGRect(x: 200, y: 100, width: 240, height: 32)
@@ -263,8 +266,8 @@ import Foundation
 
         let switchedWindow = try makeObs(pid: 501, windowID: 202, windowTitle: "OtherWindow", focusedRole: "AXWindow", items: [])
         try check(licInput?.matches(switchedWindow) == false, "Window switch immediately revokes TextInputLicense")
-        try check(TextInputGate.evaluate(text: "abc", in: switchedWindow, license: licInput, secureEventInput: false) == .deny(.noVerifiedTextTarget),
-                  "Typing stops after window switch")
+        try check(TextInputGate.evaluate(text: "abc", in: switchedWindow, license: licInput, secureEventInput: false, strictMode: true) == .deny(.confirmRequired),
+                  "Strict mode stops typing after window switch")
 
         // ActionBatch unification: rejects text on Mail sidebar AXCell, allows text+RETURN on positive keypad window
         let sidebarRect = CGRect(x: 24, y: 220, width: 180, height: 28)

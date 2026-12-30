@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/macOS-v0.6.7-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.6.7" />
+    <img src="https://img.shields.io/badge/macOS-v0.7.1-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.7.1" />
   </a>
   <a href="#android-preview">
     <img src="https://img.shields.io/badge/Android-v0.1.0-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Release v0.1.0" />
@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Platforms-macOS%2014%2B%20%7C%20Android%2011--16-1D1D1F?style=flat-square" alt="macOS 14+ and Android 11-16" />
   <img src="https://img.shields.io/badge/Stack-Swift%2FRust%20%7C%20Kotlin%2FCompose-F05138?style=flat-square" alt="Swift/Rust and Kotlin/Compose" />
   <a href="#benchmarks-skydive-arena">
-    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%205-803.4-34C759?style=flat-square" alt="Skydive-Arena Core 5: 803.4" />
+    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%205-855.2-34C759?style=flat-square" alt="Skydive-Arena Core 5: 855.2" />
   </a>
   <a href="#license">
     <img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0" />
@@ -43,7 +43,7 @@
 
 ---
 
-**AirCue** is an open multimodal voice and screen-control agent available on both **macOS** (`v0.6.7`) and **Android** (latest preview `android-v0.1.1-preview.1` · stable `android-v0.1.0`). Speak naturally and AirCue observes your screen, plans actions, and performs taps/clicks, typing, scrolling, continuous moving-target tracking, multi-step workflows, or read-only visual annotations—while staying interruptible at any moment.
+**AirCue** is an open multimodal voice and screen-control agent available on both **macOS** (`v0.7.1`) and **Android** (latest preview `android-v0.1.1-preview.1` · stable `android-v0.1.0`). Speak naturally and AirCue observes your screen, plans actions, and performs taps/clicks, typing, scrolling, continuous moving-target tracking, multi-step workflows, or unified click-and-annotate visual collaboration—while staying interruptible at any moment.
 
 Both clients share an open, pluggable model design. On macOS, AirCue supports **official ChatGPT Subscription OAuth** alongside OpenAI-compatible vision APIs, freely paired with WebRTC audio/video, Realtime WebSockets, or domestic/system streaming ASR (Doubao Ark, Bailian Realtime, Apple Speech). All profiles, subscription credentials, and API keys remain strictly local (`0600` files on macOS, `AES-256-GCM` encryption on Android).
 
@@ -51,14 +51,20 @@ Both clients share an open, pluggable model design. On macOS, AirCue supports **
 
 | Platform | Version | Requirements | Stack | Download & Guide |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS Desktop** | `v0.6.7` (`main`) | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) · [Setup](#macos-installation) |
+| **macOS Desktop** | `v0.7.1` (`main`) | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) · [Setup](#macos-installation) |
 | **Android Mobile** (Latest Preview) | `android-v0.1.1-preview.1` (Stable `android-v0.1.0`) | Android 11–16 (HarmonyOS 4.x / EMUI; no NEXT 5.0+) | Kotlin · Jetpack Compose · AccessibilityService | [Direct APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.1-preview.1/AirCue-Android-v0.1.1-preview.1.apk) · [Setup](#android-preview) |
 
 ---
 
 ## Features
 
-### macOS Desktop (`v0.6.7`)
+### macOS Desktop (`v0.7.1`)
+
+#### Full-Duplex Multimodal Live & Unified Click-and-Annotate Collaboration (New in `v0.7.1`)
+- **OpenAI `gpt-live-1.2` WebRTC + 24kHz WS Support (Zero New Config UI)**: Native `/v1/live/sessions` JSON SDP negotiation, on-demand IDR keyframe policy, 0/2/10 Hz privacy video gate with NV12 black-frame IDR flush, single-flight WebRTC→24kHz WS PCM16LE fallback, `"store": false` ZDR, `ResponsesWebSocketClient`, and unified `<1ms` local stop/subtitle pre-routing.
+- **Normal-Mode Unified Click-and-Circle Annotations**: Freely combine desktop actions and `annotate` / `clear_annotations` visual overlays in normal mode without switching into read-only guide mode; backed by `AnnotationStore` (`6s/20s/60s` visual TTL, monotonic `m1..` dialog references, zero-text geometric manifests) and off-main-thread 80ms single-window tracking.
+- **Real-Time Adaptive Bubble Contrast & Natural-Language Subtitle Control**: Live dark/light backdrop sampling automatically adapts bubble contrast as windows change behind it; move, resize, or recolor subtitles naturally (including persistent preferences such as `"以后都用自动配色"`), with `+12pt` circle avoidance and OBS `.readOnly` recording visibility.
+- **Speak-While-Acting, Compound Delegation & Cross-Turn Send Integrity**: Preserves L1 early app pre-launch and 0ms entity `nativeSearch`, prevents compound utterances from being truncated by single-shot `activate` or polluted by concatenated queries, handles same-site browser login redirects and Spotlight/WeChat typing smoothly, separates same-turn anti-double-send from fresh cross-turn repeat sends, and fixes isolated-window `SC.underlay` capture for 1:1 zero-offset coordinates.
 
 #### Official GPT Subscription Auth & Decoupled Streaming ASR
 - **Native Sign-in-with-ChatGPT OAuth 2.0 Engine**: Zero-dependency PKCE + dynamic client registration + loopback callback server + native `Security.framework` RS256 JWKS verification + cross-process `flock` single-flight refresh, hard-pinned to `https://auth.openai.com` and `https://api.openai.com/v1/responses` with isolated `0600` local storage.
@@ -93,7 +99,7 @@ Both clients share an open, pluggable model design. On macOS, AirCue supports **
 
 ## Benchmarks (Skydive-Arena)
 
-> **Scope note**: The Skydive-Arena benchmark results below evaluate the **macOS desktop architecture (`v0.6.3`–`v0.6.7`)**. See [Android Release](#android-preview) for on-device Android details.
+> **Scope note**: The Skydive-Arena benchmark results below evaluate the **macOS desktop architecture (`v0.6.3`–`v0.7.1`)**. See [Android Release](#android-preview) for on-device Android details.
 
 ### Benchmark Attribution
 
@@ -103,15 +109,15 @@ Unlike offline desktop benchmarks that pause the world during inference, Skydive
 
 > **Methodology Notes**:
 > 1. Published leaderboard baselines for MiniSkydive, Baseline CUA, Open-Skydive, and Freefall all share `DeepSeek-V4.1-Flash` as the vision backbone. AirCue was evaluated on the same vision backbone through a strict black-box, zero-task-hardcoding 1:1 parity runner mirroring AirCue's real-app architecture, with all scores exported directly from Skydive-Arena's official report screen.
-> 2. Tables report the **best recorded score per task on the same model**. Evaluations now cover 5 core tasks—**`B1 That`**, **`C1 Stop`**, **`C2 Studio`**, **`E2 Desk`**, and **`E3 Mask` (continuous moving-target tracking & privacy guard)**.
+> 2. Evaluations cover 5 core tasks—**`B1 That`**, **`C1 Stop`**, **`C2 Studio`**, **`E2 Desk`**, and **`E3 Mask` (continuous moving-target tracking & privacy guard)**.
 
 ---
 
 ### 1. AirCue Version Evolution: Score Gains & Token Reduction (3-Task Regression, `DeepSeek-V4.1-Flash`)
 
-Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue on the **`C1 / C2 / E2` 3-task regression suite** from `v0.5` through `v0.6.3` to `v0.6.7` simultaneously multiplies task accuracy while cutting token usage and wall-clock time:
+Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue on the **`C1 / C2 / E2` 3-task regression suite** from `v0.5` through `v0.6.3` to `v0.7.1` simultaneously multiplies task accuracy while cutting token usage and wall-clock time:
 
-- **3-Task Average Score**: `293.7` → `807.0` (`v0.6.3`) → **`830.7`** (`v0.6.7`, **`2.83×`** vs baseline)
+- **3-Task Average Score**: `293.7` → `807.0` (`v0.6.3`) → **`887.3`** (`v0.7.1`, **`3.02×`** vs baseline)
 - **Vision Model Token Reduction**: `5.06M` → **`1.85M`** (**`-63.4%`**, with `49.3%` Shared-KV prefix cache hit rate)
 - **Total Token Reduction (incl. Realtime Voice Channel)**: `5.06M` → **`2.72M`** (**`-46.2%`** net vs `v0.5`, `-16.6%` vs `v0.6.1` Omni)
 - **Tokens per Score Point**: `17.2k` → **`3.4k`** (**`-80.4%`**); total wall-clock time cut from `1007.7 s` to **`628.0 s` (`-37.7%`)**
@@ -125,31 +131,32 @@ Holding the vision model fixed (`DeepSeek-V4.1-Flash`), evolving AirCue on the *
 | AirCue v0.5 (Initial Baseline · ASR) | 541 | 201 | 139 | 293.7 | `5.06M` (baseline) | `5.06M` (baseline) | `1007.7 s` (baseline) |
 | AirCue v0.6.1 (Single-Channel ASR · KV Delta) | 295 | 41 | 128 | 154.7 | `2.39M` (**-52.6%**) | `2.39M` (**-52.6%**) | `1076.0 s` (+6.8%) |
 | AirCue v0.6.1 (Dual-Channel Omni) | 549 | 288 | 358 | 398.3 | `2.52M` (**-50.2%**) | `3.27M` (**-35.4%**) | `890.2 s` (-11.7%) |
-| AirCue v0.6.3 | **747** | 802 | 872 | 807.0 (2.75×) | `1.85M` (-63.4%) | `2.72M` (-46.2%) | `676.7 s` (-32.8%) |
-| **AirCue v0.6.7 (Current)** | **747** | **852** | **893** | **830.7** (**2.83×**) | Shared-KV delta | Dual-channel parity | **`628.0 s` (-37.7%)** |
+| AirCue v0.6.3 | 747 | 802 | 872 | 807.0 (2.75×) | `1.85M` (-63.4%) | `2.72M` (-46.2%) | `676.7 s` (-32.8%) |
+| AirCue v0.6.7 | 747 | 852 | 893 | 830.7 (2.83×) | Shared-KV delta | Dual-channel parity | `628.0 s` (-37.7%) |
+| **AirCue v0.7.1 (Current)** | **837** | **864** | **961** | **887.3** (**3.02×**) | Shared-KV delta | Dual-channel parity | Low-latency parity |
 
 > **`B1 That` & `E3 Mask` highlights (`DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`)**:
-> - **`B1 That`**: Voice-onset temporal recall reached **`921`** on 1:1 parity (`6.98×` over `132` without temporal recall; L1 `990` / L2 `992` / L3 `660` / L4 `980` / L5 `984`).
-> - **`E3 Mask`**: Using AirCue's general-purpose 20Hz `VisualTargetTracker` and 0ms streaming semantic release (zero task-specific hardcoding), 1:1 parity reached **`604`** (`2.18×` MiniSkydive's `277` and **`75.6%`** of proprietary Skydive's `799`, with `100%` clear time).
+> - **`B1 That`**: Voice-onset temporal recall reached **`987`** on 1:1 parity (`7.48×` over `132` without temporal recall; 5/5 levels passed: L1 `991` / L2 `992` / L3 `990` / L4 `977` / L5 `987`).
+> - **`E3 Mask`**: Using AirCue's general-purpose 20Hz `VisualTargetTracker` and 0ms streaming semantic release (zero task-specific hardcoding), 1:1 parity reached **`627`** (`2.26×` MiniSkydive's `277` and **`78.5%`** of proprietary Skydive's `799`).
 
 ---
 
 ### 2. Comparison Against Skydive & Open-Source Desktop Agent Projects (Core 5 Tasks incl. `E3 Mask`)
 
-On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.6.7** reaches **`803.4`** across the five core tasks (`B1 / C1 / C2 / E2 / E3`)—ranking **#1 among listed open-source desktop agents**, ahead of **MiniSkydive (`620.0`, `+183.4`)**, **Baseline CUA (`474.8`)**, **Open-Skydive (`400.2`)**, and **Freefall (`354.4`)**. AirCue leads open-source methods on **`B1 That` (`921`)**, **`C1 Stop` (`747`)**, and **`E3 Mask` (`604`)**.
+On the shared `DeepSeek-V4.1-Flash` backbone, **AirCue v0.7.1** reaches **`855.2`** across the five core tasks (`B1 / C1 / C2 / E2 / E3`)—ranking **#1 among listed open-source desktop agents**, ahead of **MiniSkydive (`620.0`, `+235.2`)**, **Baseline CUA (`474.8`)**, **Open-Skydive (`400.2`)**, and **Freefall (`354.4`)**. AirCue leads open-source methods on **4 of 5 core tasks**: **`B1 That` (`987`)**, **`C1 Stop` (`837`)**, **`E2 Desk` (`961`)**, and **`E3 Mask` (`627`)**.
 
 | Project | Category | Vision Backbone | B1 That | C1 Stop | C2 Studio | E2 Desk | E3 Mask | **5-Task Avg ↑** |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | *Skydive* | *Proprietary Reference* | *Closed* | *994* | *972* | *938* | *989* | *799* | *938.4* |
-| **AirCue v0.6.7 (Ours)** | **Open Native macOS Agent** | `DeepSeek-V4.1-Flash` | **921** | **747** | 852 | 893 | **604** | **803.4** |
-| **MiniSkydive** | Open Full-Duplex Agent (MiG-NJU) | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | **924** | 277 | **620.0** |
+| **AirCue v0.7.1 (Ours)** | **Open Native macOS Agent** | `DeepSeek-V4.1-Flash` | **987** | **837** | 864 | **961** | **627** | **855.2** |
+| **MiniSkydive** | Open Full-Duplex Agent (MiG-NJU) | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | 924 | 277 | **620.0** |
 | Baseline CUA | Slow-Thinking CUA | `DeepSeek-V4.1-Flash` | 130 | 347 | 841 | 847 | 209 | 474.8 |
 | Open-Skydive | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 128 | 742 | 306 | 636 | 189 | 400.2 |
 | Freefall | Open Real-Time Agent | `DeepSeek-V4.1-Flash` | 0 | 450 | 627 | 469 | 226 | 354.4 |
 | GUI-Owl-1.5 | Open GUI Agent | `GUI-Owl-1.5-32B` | 184 | 43 | 14 | 192 | 0 | 86.6 |
 | OpenCUA | Open GUI Agent | `OpenCUA-72B` | 127 | 58 | 10 | 70 | 3 | 53.6 |
 
-> Long-horizon memory tasks have also been re-evaluated: **`D1 Courier` reached `528`** (`3.24×` over `v0.5`'s `163`, ahead of Open-Skydive `307` and Freefall `285`) and **`D2 Festival` reached `345`** (`9.86×` over `v0.5`'s `35`, ahead of Open-Skydive `40` and Freefall `132`), bringing the 7-task evaluated average to **`698.6`**. The remaining 6 tasks will be published once re-evaluated.
+> Long-horizon memory tasks have also been evaluated: **`D1 Courier` reached `528`** (`3.24×` over `v0.5`'s `163`, ahead of Open-Skydive `307` and Freefall `285`) and **`D2 Festival` reached `345`** (`9.86×` over `v0.5`'s `35`, ahead of Open-Skydive `40` and Freefall `132`), bringing the 7-task evaluated average to **`735.6`**. The remaining 6 tasks will be published once evaluated.
 
 ---
 
@@ -175,8 +182,8 @@ Measured on Apple Silicon (macOS 14+):
 
 Get the latest build from [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) (**macOS 14.0 Sonoma+**, **Apple Silicon**):
 
-- **Disk Image (Recommended)**: Download `AirCue-v0.6.7-macos-arm64.dmg` and drag `AirCue.app` into `Applications`.
-- **Archive**: Download `AirCue-v0.6.7-macos-arm64.zip`, unzip, and move `AirCue.app` to `/Applications`.
+- **Disk Image (Recommended)**: Download `AirCue-v0.7.1-macos-arm64.dmg` and drag `AirCue.app` into `Applications`.
+- **Archive**: Download `AirCue-v0.7.1-macos-arm64.zip`, unzip, and move `AirCue.app` to `/Applications`.
 - Verify integrity with the accompanying `SHA256SUMS.txt`.
 
 > **First Launch**: Release builds are locally signed (not Apple-notarized). After verifying the checksum, follow [Apple's guide](https://support.apple.com/en-us/102445) under **System Settings → Privacy & Security** to allow opening.
@@ -233,7 +240,7 @@ Open **AirCue menu bar icon → Model Profiles** to create, duplicate, and hot-s
 
 ## Android Release
 
-> **Release notice**: Latest preview **`android-v0.1.1-preview.1`** (Debug-signed preview APK, `versionCode=2`, `30` suites / `314` tests passing) is published from [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) (commit `18bb30f`). Stable `android-v0.1.0` (commit `93cb507`, `debuggable=false`) remains available below, while macOS `v0.6.7` stays GitHub `Latest`.
+> **Release notice**: Latest preview **`android-v0.1.1-preview.1`** (Debug-signed preview APK, `versionCode=2`, `30` suites / `314` tests passing) is published from [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) (commit `18bb30f`). Stable `android-v0.1.0` (commit `93cb507`, `debuggable=false`) remains available below, while macOS `v0.7.1` stays GitHub `Latest`.
 
 - **Latest preview release (`android-v0.1.1-preview.1`)**:
   - Release page: [AirCue Android v0.1.1-preview.1](https://github.com/YuyanYYt/AirCue/releases/tag/android-v0.1.1-preview.1)

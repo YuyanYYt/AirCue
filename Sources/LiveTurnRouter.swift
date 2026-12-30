@@ -117,11 +117,22 @@ enum LiveEarlyClauseGate {
     /// Return `true` ONLY when a held mouse button was actually released; when `false` or `nil`,
     /// normal Live routing proceeds completely untouched.
     var onRelease: ((String, Bool) -> Bool)?
+    var onLocalReplyControl: ((_ control: ReplyControl?, _ utterance: String, _ epoch: Int, _ isOrphanAbsorbed: Bool) -> Void)?
+    var onLocalAssistantSurface: ((_ surface: AssistantSurface, _ utterance: String, _ epoch: Int) -> Void)?
     var onCancelResponse: (() -> Void)?
     var onMissingSpeech: ((String) -> Void)?
     var onRequest: ((LiveRequest) -> Void)?
     var onRejectedFollowUp: ((LiveRequest) -> Void)?
     var onMetric: ((String, Timeline.Anchor, String) -> Void)?
+    var onUnifiedOutcome: ((UnifiedLiveTurnOutcome) -> Void)?
+
+    var hasPendingReviewCard: (() -> Bool)?
+    var hasVisibleReply: (() -> Bool)?
+    var hasRecentReply: (() -> Bool)?
+    var hasPriorReplyStep: (() -> Bool)?
+    var canHandleAssistantSurface: ((AssistantSurface) -> Bool)?
+    var answersDesktopChoice: ((ReplyControl) -> Bool)?
+    var isPTTInteraction: (() -> Bool)?
 
     private final class Turn {
         let id: String
@@ -131,6 +142,7 @@ enum LiveEarlyClauseGate {
         var end: Timeline.Anchor?
         var partial = ""
         var transcript: String?
+        var hadNonEmptyTranscript = false
         var stopSent = false
         var releaseSent = false
         var negationPoisoned = false
@@ -158,18 +170,44 @@ enum LiveEarlyClauseGate {
     // request was retired before receiving one, quarantine overlaps only within
     // a short window so a silently cancelled response never poisons a turn seconds later.
     private var unassignedExpiries = [(created: ContinuousClock.Instant, expires: ContinuousClock.Instant)]()
+    // Bounded map of item_ids retired early on `transcription.completed` BEFORE their
+    // matching `speech_stopped` arrived (TTL 1500ms, cap 16). If a late `speech_stopped`
+    // later triggers an unwanted server response, quarantine its `response.created` cleanly.
+    private var retiredBeforeSpeechStopped = [String: ContinuousClock.Instant]()
     private var seen = [String]()
+    private var watermark = MonotonicTurnWatermark(capacity: 64)
     private var responseBudget = 950
     var waiting: Bool { turn != nil }
     var isSpeechOpen: Bool { turn != nil && turn?.end == nil && turn?.parent == nil }
+    var forgottenEpochFloor: Int { watermark.forgottenEpochFloor }
+    var appliedSequence: UInt64 { watermark.appliedSequence }
+
+    func isEpochRetired(_ turnEpoch: Int) -> Bool {
+        watermark.isRetired(turnEpoch: turnEpoch)
+    }
 
     private func pruneUnassigned() {
         let now = ContinuousClock.now
         unassignedExpiries.removeAll { $0.expires <= now }
     }
 
+    private func pruneRetiredBeforeSpeechStopped(now: ContinuousClock.Instant) {
+        retiredBeforeSpeechStopped = retiredBeforeSpeechStopped.filter { $0.value > now }
+    }
+
+    private func recordRetiredBeforeSpeechStopped(_ itemID: String) {
+        guard !itemID.isEmpty else { return }
+        let now = ContinuousClock.now
+        pruneRetiredBeforeSpeechStopped(now: now)
+        retiredBeforeSpeechStopped[itemID] = now + .milliseconds(1500)
+        if retiredBeforeSpeechStopped.count > 16,
+           let oldestKey = retiredBeforeSpeechStopped.min(by: { $0.value < $1.value })?.key {
+            retiredBeforeSpeechStopped.removeValue(forKey: oldestKey)
+        }
+    }
+
     func isCurrent(_ request: LiveRequest) -> Bool {
-        request.epoch == epoch && turn == nil
+        request.epoch == epoch && turn == nil && !watermark.isRetired(turnEpoch: request.epoch)
     }
 
     /// The only speech-free way to get another decision is the outcome of
@@ -198,17 +236,24 @@ enum LiveEarlyClauseGate {
     }
 
     func supersede() {
-        if let current = turn { retire(current) }
+        if let current = turn {
+            watermark.retireTurnEpoch(current.epoch, delegationID: current.responseID, itemID: current.id)
+            retire(current)
+        } else if epoch > 0 {
+            watermark.retireTurnEpoch(epoch)
+        }
         epoch += 1
     }
 
     func reset() {
         unassignedExpiries.removeAll()
+        retiredBeforeSpeechStopped.removeAll()
         turn?.timeout?.cancel()
         turn?.reply?.resume(returning: nil)
         turn?.reply = nil
         turn = nil
         seen.removeAll()
+        watermark.reset()
         epoch = 0
         responseBudget = 950
     }
@@ -251,8 +296,13 @@ enum LiveEarlyClauseGate {
     }
 
     private func begin(_ id: String) {
-        guard !id.isEmpty, id != turn?.id, !seen.contains(id) else { return }
-        if let prior = turn { retire(prior) }
+        guard !id.isEmpty, id != turn?.id, !seen.contains(id), !watermark.isRetired(itemID: id) else { return }
+        if let prior = turn {
+            watermark.retireTurnEpoch(prior.epoch, delegationID: prior.responseID, itemID: prior.id)
+            retire(prior)
+        } else if epoch > 0 {
+            watermark.retireTurnEpoch(epoch)
+        }
         epoch += 1
         turn = Turn(id, epoch: epoch)
         onSpeech?()
@@ -290,6 +340,17 @@ enum LiveEarlyClauseGate {
                 return
             }
         }
+        if type == "input_audio_buffer.speech_stopped",
+           let itemID, !itemID.isEmpty {
+            let now = ContinuousClock.now
+            pruneRetiredBeforeSpeechStopped(now: now)
+            if retiredBeforeSpeechStopped.removeValue(forKey: itemID) != nil {
+                pruneUnassigned()
+                unassignedExpiries.append((created: now, expires: now + .milliseconds(450)))
+                onCancelResponse?()
+                return
+            }
+        }
         guard let active = turn else { return }
         if type.hasPrefix("conversation.item.input_audio_transcription.") || type == "input_audio_buffer.speech_stopped" {
             guard active.parent == nil, itemID == nil || itemID == active.id else { return }
@@ -312,59 +373,37 @@ enum LiveEarlyClauseGate {
                 return
             }
             onHeard?(active.partial.redacted)
-            // 1. Emergency stop ALWAYS wins at 0ms.
-            if !active.stopSent,
-               (SpeechBargeIn.isStop(active.partial, partial: true) ||
-                SpeechBargeIn.splitStop(active.partial, partial: true) != nil) {
-                active.stopSent = true
-                onStop?()
-            } else if !active.stopSent,
-                      let rel = SpeechBargeIn.splitRelease(active.partial, partial: true) {
-                let remainderIsStop = !rel.remainder.isEmpty && (
-                    SpeechBargeIn.isStop(rel.remainder, partial: true) ||
-                    SpeechBargeIn.splitStop(rel.remainder, partial: true) != nil
+            // Priority 0 (0ms): hard stop (including ReviewCard verbal cancel) & mouse release via shared pre-router.
+            if !active.stopSent {
+                let pendingReview = hasPendingReviewCard?() ?? false
+                let partialRes = LiveLocalPreRouter.evaluatePartial(
+                    text: active.partial,
+                    releaseSent: active.releaseSent,
+                    negationPoisoned: active.negationPoisoned,
+                    hasPendingReviewCard: pendingReview,
+                    onRelease: onRelease
                 )
-                let remainderNegatesRelease = !rel.remainder.isEmpty &&
-                    !remainderIsStop &&
-                    SpeechBargeIn.containsReleaseNegation(rel.remainder)
-                if remainderNegatesRelease {
-                    active.negationPoisoned = true
-                }
-                var handledRelease = active.releaseSent
-                if !active.releaseSent, !active.negationPoisoned {
-                    if onRelease?(rel.release, true) == true {
-                        active.releaseSent = true
-                        handledRelease = true
-                    }
-                }
-                if remainderIsStop {
+                active.releaseSent = partialRes.releaseSent
+                active.negationPoisoned = partialRes.negationPoisoned
+                switch partialRes.kind {
+                case .hardStop:
                     active.stopSent = true
                     onStop?()
-                } else if !handledRelease, active.end == nil, !active.partial.trimmed.isEmpty {
-                    onPrepare?()
-                    if active.parent == nil, active.transcript == nil {
-                        onSpeechPartial?(active.epoch, active.partial)
-                        if !active.earlyClauseDispatched,
-                           let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
-                            active.earlyClauseDispatched = true
-                            onEarlyClause?(active.epoch, safeClause, active.start)
-                        }
-                    }
-                }
-            } else if !active.stopSent {
-                if !active.releaseSent && SpeechBargeIn.containsReleaseNegation(active.partial) {
-                    active.negationPoisoned = true
-                }
-                if active.end == nil, !active.partial.trimmed.isEmpty {
-                    // Keep cross-turn response isolation intact (`active.end != nil` on `response.created`).
-                    // Safe non-input app pre-launch AND strictly verified reversible leading clauses may start early.
-                    onPrepare?()
-                    if active.parent == nil, active.transcript == nil {
-                        onSpeechPartial?(active.epoch, active.partial)
-                        if !active.earlyClauseDispatched,
-                           let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
-                            active.earlyClauseDispatched = true
-                            onEarlyClause?(active.epoch, safeClause, active.start)
+                case .releaseHandled:
+                    break
+                case .none:
+                    if active.end == nil, !active.partial.trimmed.isEmpty {
+                        // Keep cross-turn response isolation intact (`active.end != nil` on `response.created`).
+                        // Safe non-input app pre-launch AND strictly verified reversible leading clauses may start early.
+                        onPrepare?()
+                        if active.parent == nil, active.transcript == nil {
+                            onSpeechPartial?(active.epoch, active.partial)
+                            if !active.earlyClauseDispatched,
+                               !LiveLocalPreRouter.isRestrainedTargetIntent(active.partial),
+                               let safeClause = LiveEarlyClauseGate.safeLeadingClause(from: active.partial) {
+                                active.earlyClauseDispatched = true
+                                onEarlyClause?(active.epoch, safeClause, active.start)
+                            }
                         }
                     }
                 }
@@ -373,37 +412,83 @@ enum LiveEarlyClauseGate {
              "conversation.item.input_audio_transcription.completed":
             guard active.transcript == nil, !active.failed else { return }
             let text = (event["transcript"] as? String ?? "").trimmed
+            active.hadNonEmptyTranscript = !text.isEmpty
             if type.hasSuffix(".failed") || text.isEmpty || text.count > 4000 || text != text.redacted {
                 active.failed = true
             } else {
                 onHeard?(text)
-                if SpeechBargeIn.isStop(text, partial: false) {
-                    retire(active)
-                    if !active.stopSent { onStop?() }
+                let hadSpeechStopped = (active.end != nil)
+                if !hadSpeechStopped {
+                    markSpeechEnded(active)
+                }
+                let pendingReview = hasPendingReviewCard?() ?? false
+                let hasLocalHooks = onLocalReplyControl != nil || hasVisibleReply != nil || onLocalAssistantSurface != nil
+                let eval = LiveLocalPreRouter.evaluateFinal(
+                    text: text,
+                    releaseSent: active.releaseSent,
+                    negationPoisoned: active.negationPoisoned,
+                    hasPendingReviewCard: pendingReview,
+                    hasVisibleReply: hasVisibleReply?() ?? false,
+                    hasRecentReply: hasRecentReply?() ?? false,
+                    hasPriorReplyStep: hasPriorReplyStep?() ?? false,
+                    canHandleAssistantSurface: canHandleAssistantSurface,
+                    answersDesktopChoice: answersDesktopChoice,
+                    onRelease: onRelease,
+                    options: LiveLocalPreRouter.FinalOptions(
+                        filterStandaloneFiller: false,
+                        filterNoiseAndMicTest: false,
+                        enableBubbleAndSurfaceIntercept: hasLocalHooks,
+                        hasExplicitVisibleReplyContext: hasVisibleReply != nil
+                    )
+                )
+                active.releaseSent = eval.releaseSent
+                active.negationPoisoned = eval.negationPoisoned
+
+                switch eval.outcome {
+                case .hardStop:
+                    watermark.retireTurnEpoch(active.epoch, delegationID: active.responseID, itemID: active.id)
+                    if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                    retire(active, quarantine: hadSpeechStopped)
+                    if !active.stopSent {
+                        active.stopSent = true
+                        onStop?()
+                    }
                     onSettled?()
                     return
-                }
-                if let rel = SpeechBargeIn.splitRelease(text, partial: false),
-                   active.releaseSent || (!active.negationPoisoned && onRelease?(rel.release, false) == true) {
-                    active.releaseSent = true
-                    if rel.remainder.isEmpty {
-                        retire(active)
+
+                case .localReleaseOnly:
+                    watermark.retireTurnEpoch(active.epoch, delegationID: active.responseID, itemID: active.id)
+                    if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                    retire(active, quarantine: hadSpeechStopped)
+                    onSettled?()
+                    return
+
+                case .localReplyControl(let control, let utterance, let isOrphanAbsorbed, _):
+                    if onLocalReplyControl != nil || (isOrphanAbsorbed && hasVisibleReply != nil) {
+                        let seq = watermark.allocateSequence()
+                        _ = watermark.commitApplied(sequence: seq, turnEpoch: active.epoch, delegationID: active.responseID, itemID: active.id)
+                        if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                        retire(active, quarantine: hadSpeechStopped)
+                        onLocalReplyControl?(control, utterance, active.epoch, isOrphanAbsorbed)
                         onSettled?()
                         return
                     }
-                    if SpeechBargeIn.isStop(rel.remainder, partial: false) ||
-                       SpeechBargeIn.splitStop(rel.remainder, partial: false) != nil {
-                        retire(active)
-                        if !active.stopSent {
-                            active.stopSent = true
-                            onStop?()
-                        }
+                    active.transcript = utterance
+
+                case .localAssistantSurface(let surface, let utterance):
+                    if surface == .conversation, let surfaceHandler = onLocalAssistantSurface {
+                        let seq = watermark.allocateSequence()
+                        _ = watermark.commitApplied(sequence: seq, turnEpoch: active.epoch, delegationID: active.responseID, itemID: active.id)
+                        if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                        retire(active, quarantine: hadSpeechStopped)
+                        surfaceHandler(surface, utterance, active.epoch)
                         onSettled?()
                         return
                     }
-                    active.transcript = rel.remainder
-                } else {
-                    active.transcript = text
+                    active.transcript = utterance
+
+                case .ignored(let utterance, _), .passThrough(let utterance):
+                    active.transcript = utterance
                 }
             }
             if active.end == nil {
@@ -525,7 +610,7 @@ enum LiveEarlyClauseGate {
                             decision = decoded
                         }
                     } else if let fallback = LiveDecision.decode(stream.arguments, function: name),
-                              fallback.kind == .answer || fallback.kind == .ask {
+                              !fallback.controlsReply, fallback.answerColor == nil, fallback.kind == .answer || fallback.kind == .ask {
                         decision = fallback
                     }
                 }
@@ -542,7 +627,7 @@ enum LiveEarlyClauseGate {
 
         if let parent = active.parent {
             guard !timedOut, let callID else { return }
-            guard let decision, decision.kind != .steer,
+            guard let decision, decision.kind != .steer, !decision.controlsReply, decision.answerColor == nil,
                   ![.status, .resume].contains(decision.kind) else {
                 onRejectedFollowUp?(LiveRequest(id: parent.id, epoch: parent.epoch,
                     utterance: parent.utterance, decision: .init(kind: .ask, text: "回看结果不明确"),
@@ -559,15 +644,100 @@ enum LiveEarlyClauseGate {
         if decision?.kind == .finish || decision?.kind == .observe { decision = nil }
         guard let transcript = active.transcript else {
             if active.releaseSent { return }
+            func emitMissingTranscriptIgnore(
+                decision ignoreDecision: LiveDecision,
+                provenance: IntentProvenance,
+                metricName: String,
+                metricDetail: String,
+                reason: String
+            ) {
+                let seq = watermark.allocateSequence()
+                onMetric?(metricName, elapsed, metricDetail)
+                if let callID {
+                    _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+                    let ignoredReq = LiveRequest(
+                        epoch: active.epoch,
+                        utterance: "",
+                        decision: ignoreDecision,
+                        callID: callID,
+                        anchor: active.start
+                    )
+                    onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+                        for: ignoredReq,
+                        sequence: seq,
+                        provenance: provenance,
+                        timedOutFallback: timedOut
+                    ))
+                    onRequest?(ignoredReq)
+                } else {
+                    _ = watermark.commitApplied(
+                        sequence: seq,
+                        turnEpoch: active.epoch,
+                        delegationID: active.responseID,
+                        itemID: active.id
+                    )
+                    onUnifiedOutcome?(UnifiedLiveTurnOutcome(
+                        epoch: active.epoch,
+                        sequence: seq,
+                        utterance: "",
+                        intent: .ignore,
+                        anchor: active.start,
+                        delegationID: nil,
+                        timedOutFallback: timedOut,
+                        payload: nil,
+                        provenance: provenance,
+                        reason: reason
+                    ))
+                }
+            }
+            // Suppress "没有听清完整指令，请再说一次。" strictly on empty-ASR open-mic coughs
+            // (`active.transcript == nil && !active.hadNonEmptyTranscript && active.partial.trimmed.isEmpty && decision?.kind != .ask && !isPTTInteraction`),
+            // preserving `LiveClickTests:277` (`active.transcript != nil` + invalid stream) 100% intact.
+            let isOpenMicEmptyCough = !active.hadNonEmptyTranscript
+                && active.partial.trimmed.isEmpty
+                && decision?.kind != .ask
+                && !(isPTTInteraction?() ?? false)
+            if isOpenMicEmptyCough {
+                emitMissingTranscriptIgnore(
+                    decision: .init(kind: .ignore, text: ""),
+                    provenance: .localFirewall,
+                    metricName: "live.cough_suppressed",
+                    metricDetail: "开麦空转写噪声静默忽略",
+                    reason: "open_mic_empty_asr_cough"
+                )
+                return
+            }
+            if let decision, decision.kind == .ignore, !active.failed, !(isPTTInteraction?() ?? false) {
+                emitMissingTranscriptIgnore(
+                    decision: decision,
+                    provenance: callID != nil ? .bailianToolCall : .bailianJSON,
+                    metricName: "live.route",
+                    metricDetail: decision.kind.rawValue,
+                    reason: decision.text.trimmed.isEmpty ? "ignore_ambient" : decision.text.trimmed
+                )
+                return
+            }
             // When ASR fails, a native audio model can still ask for clarification.
             // It cannot authorize a desktop action without a usable user turn.
             let clarification = decision?.kind == .ask ? decision?.text : nil
             let message = clarification ?? "没有听清完整指令，请再说一次。"
             onMetric?("live.missing", elapsed, "无有效原话，未执行")
+            let seq = watermark.allocateSequence()
             if let callID {
-                onRequest?(LiveRequest(epoch:active.epoch, utterance:"", decision:.init(kind:.ask, text:message),
-                                       callID:callID, anchor:active.start))
-            } else { onMissingSpeech?(message) }
+                _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+                let req = LiveRequest(epoch:active.epoch, utterance:"", decision:.init(kind:.ask, text:message),
+                                      callID:callID, anchor:active.start)
+                onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+                    for: req,
+                    sequence: seq,
+                    provenance: .bailianToolCall,
+                    timedOutFallback: timedOut
+                ))
+                onRequest?(req)
+            } else {
+                _ = watermark.commitApplied(sequence: seq, turnEpoch: active.epoch, delegationID: active.responseID, itemID: active.id)
+                onMissingSpeech?(message)
+            }
             return
         }
         guard let decision else {
@@ -600,8 +770,18 @@ enum LiveEarlyClauseGate {
                 onMetric?("live.recover", elapsed, note)
                 var review = LiveDecision(kind:.delegate, text:transcript, needsIntentReview:true)
                 review.proposedCloseChord = closeChord
-                onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:review,
-                                       callID:callID, anchor:active.start))
+                let req = LiveRequest(epoch:active.epoch, utterance:transcript, decision:review,
+                                      callID:callID, anchor:active.start)
+                let seq = watermark.allocateSequence()
+                _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+                let provenance: IntentProvenance = timedOut ? .timeoutFallback : .bailianProseFallback
+                onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+                    for: req,
+                    sequence: seq,
+                    provenance: provenance,
+                    timedOutFallback: timedOut
+                ))
+                onRequest?(req)
                 return
             }
             let message = timedOut ? "实时模型未及时回复，未操作。请再说一次。" : "没有收到完整答复，未操作。请再说一次。"
@@ -619,13 +799,38 @@ enum LiveEarlyClauseGate {
             }
             onMetric?("live.incomplete", elapsed, reason)
             if let callID {
-                onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:.init(kind:.ask, text:message),
-                                       callID:callID, anchor:active.start))
-            } else { onMissingSpeech?(message) }
+                let req = LiveRequest(epoch:active.epoch, utterance:transcript, decision:.init(kind:.ask, text:message),
+                                      callID:callID, anchor:active.start)
+                let seq = watermark.allocateSequence()
+                _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+                onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+                    for: req,
+                    sequence: seq,
+                    provenance: timedOut ? .timeoutFallback : .bailianToolCall,
+                    timedOutFallback: timedOut
+                ))
+                onRequest?(req)
+            } else {
+                let seq = watermark.allocateSequence()
+                _ = watermark.commitApplied(sequence: seq, turnEpoch: active.epoch, delegationID: active.responseID, itemID: active.id)
+                onMissingSpeech?(message)
+            }
             return
         }
         onMetric?("live.route", elapsed, decision.kind.rawValue)
-        onRequest?(LiveRequest(epoch:active.epoch, utterance:transcript, decision:decision,
-                               callID:callID, anchor:active.start))
+        let req = LiveRequest(epoch:active.epoch, utterance:transcript, decision:decision,
+                              callID:callID, anchor:active.start)
+        let seq = watermark.allocateSequence()
+        let provenance: IntentProvenance = callID != nil ? .bailianToolCall : .bailianJSON
+        // Advance monotonic appliedSequence while keeping `active.epoch` current until the next turn
+        // or `supersede()` so `Session` can deliver `acceptQueued`, `complete`, and `next(after:)` receipts.
+        _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
+        onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
+            for: req,
+            sequence: seq,
+            provenance: provenance,
+            timedOutFallback: timedOut
+        ))
+        onRequest?(req)
     }
 }

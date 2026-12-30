@@ -462,7 +462,15 @@ enum DirectorBrainClient {
         当前画面状态：\(modelContext)
         请快速思考并只输出单个 JSON 对象。
         """
-        let priority: RequestPriority = (fastBrainQuestion != nil || fastBrainDoneClaim != nil) ? .foreground : .background
+        let isBlockingAudit = (fastBrainQuestion != nil || fastBrainDoneClaim != nil)
+        let priority: RequestPriority
+        if isBlockingAudit {
+            priority = .foreground
+        } else if !provider.isChatGPTSubscription {
+            priority = .advisory
+        } else {
+            priority = .background
+        }
         let raw = try await client.completeStructuredText(
             provider: provider,
             systemPrompt: fastBrainDoneClaim != nil ? doneAuditSystemPrompt : advisorySystemPrompt,

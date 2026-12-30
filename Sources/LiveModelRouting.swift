@@ -23,6 +23,30 @@ struct LiveModelRouting: Sendable {
         sameEndpoint(lhs.activeProvider, rhs.activeProvider)
     }
 
+    static func isOpenAILive(_ p: Preferences) -> Bool {
+        if LiveWireDialect.infer(
+            baseURL: p.activeEndpoint,
+            model: p.model,
+            realtimeURLOverride: p.activeProvider.realtimeURLOverride
+        ) == .openaiLiveV1 {
+            return true
+        }
+        if p.apiProtocol.isRealtimeProtocol || sharedVoice(p) {
+            if LiveWireDialect.infer(
+                baseURL: p.effectiveWebRTCEndpoint,
+                model: p.effectiveWebRTCModel,
+                realtimeURLOverride: p.effectiveWebRTCOverride
+            ) == .openaiLiveV1 {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isOpenAILive(baseURL: String, model: String, realtimeURLOverride: String? = nil) -> Bool {
+        LiveWireDialect.infer(baseURL: baseURL, model: model, realtimeURLOverride: realtimeURLOverride) == .openaiLiveV1
+    }
+
     /// A separately configured visual WebSocket is independent of the speech
     /// channel. A shared recipient must additionally have permission to see.
     private static func sharedVoice(_ p: Preferences) -> Bool {
@@ -33,9 +57,20 @@ struct LiveModelRouting: Sendable {
 
     static func canWarm(_ p: Preferences) -> Bool {
         !p.isChatGPTSubscription &&
+            !isOpenAILive(p) &&
             p.apiProtocol.isRealtimeProtocol && p.activeProvider.capabilities.supportsVision &&
             DiscoveredModel.classify(p.model) != .textOnly &&
             !p.model.trimmed.isEmpty && (!sharedVoice(p) || p.allowsWebRTCScreen)
+    }
+
+    /// True when the active provider uses a non-realtime HTTP API eligible for
+    /// zero-token `HEAD /models` HTTP/2 + TLS keep-alive warming.
+    static func canWarmHTTP(_ p: Preferences) -> Bool {
+        !p.activeProvider.isChatGPTSubscription &&
+            !isOpenAILive(p) &&
+            !p.activeProvider.apiProtocol.isRealtimeProtocol &&
+            !p.activeProvider.baseURL.trimmed.isEmpty &&
+            !p.activeProvider.model.trimmed.isEmpty
     }
 
     /// nil before a speech session (or during a typed task). A negotiated
@@ -113,19 +148,22 @@ struct LiveModelRouting: Sendable {
         let grounding = source.effectiveGroundingModel.trimmed
         guard !grounding.isEmpty,
               !DiscoveredModel.isRealtimeVision(grounding),
+              !LiveWireDialect.isOpenAILiveModel(grounding),
               DiscoveredModel.classify(grounding) != .textOnly else { return false }
         let candidate = source.groundingPreferences(
             overrideModel: grounding,
             thinking: source.activeGroundingProvider?.thinking ?? .off
         )
         guard !candidate.apiProtocol.isRealtimeProtocol,
+              !isOpenAILive(candidate),
               candidate.activeProvider.capabilities.supportsVision,
               !candidate.activeEndpoint.trimmed.isEmpty else { return false }
         if candidate.model.trimmed == source.model.trimmed &&
             sameEndpoint(candidate, source) {
             return false
         }
-        if let director = source.directorPreferences(),
+        if sameEndpoint(candidate, source),
+           let director = source.directorPreferences(),
            director.model.trimmed == candidate.model.trimmed,
            sameEndpoint(director, candidate),
            candidate.activeProvider.thinking != .off {
@@ -136,19 +174,22 @@ struct LiveModelRouting: Sendable {
 
     init(_ source: Preferences, voiceCanSee: Bool? = nil, requireSiteEvidence: Bool = false,
          deepSelection: Bool = false, directorModel: String? = nil, practice: Bool = false) {
+        let sourceIsOpenAILive = Self.isOpenAILive(source)
         if source.activeProvider.isChatGPTSubscription {
             reason = .http
-            stages = [source]
+            stages = sourceIsOpenAILive ? [] : [source]
             return
         }
-        let streaming = source.apiProtocol.isRealtimeProtocol
-        let allowStream = Self.canStream(source, voiceCanSee: voiceCanSee)
+        let streaming = source.apiProtocol.isRealtimeProtocol || sourceIsOpenAILive
+        let allowStream = !sourceIsOpenAILive && Self.canStream(source, voiceCanSee: voiceCanSee)
         let independent = source.activeGroundingProvider.map {
             !Self.sameEndpoint($0, source.activeProvider)
         } ?? false
         var alternatives = [Preferences]()
         func add(_ p: Preferences) {
-            guard !p.apiProtocol.isRealtimeProtocol, p.activeProvider.capabilities.supportsVision,
+            guard !p.apiProtocol.isRealtimeProtocol,
+                  !Self.isOpenAILive(p),
+                  p.activeProvider.capabilities.supportsVision,
                   DiscoveredModel.classify(p.model) != .textOnly,
                   !p.model.trimmed.isEmpty, !p.activeEndpoint.trimmed.isEmpty else { return }
             let matches: (Preferences) -> Bool = {
@@ -185,7 +226,7 @@ struct LiveModelRouting: Sendable {
         } else {
             reason = .realtime
         }
-        if reason == .realtime || reason == .http {
+        if !sourceIsOpenAILive && (reason == .realtime || reason == .http) {
             alternatives.insert(source, at: 0)
         }
         stages = Array(alternatives.prefix(3))

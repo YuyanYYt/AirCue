@@ -27,7 +27,7 @@ enum LiveOperation {
         let hasSearch = exposedSet.contains(.search)
         let coordinate: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 1000]
         var fields: [String: Any] = [
-            "goal": ["type": "string", "description": "用户的完整目标和限制"],
+            "goal": ["type": "string", "description": "用户的完整目标、后续步骤与约束，严禁截断或省略"],
             "kind": ["type": "string", "enum": exposedKinds.map(\.rawValue)]
         ]
         if hasScroll || hasDrag {
@@ -70,7 +70,7 @@ enum LiveOperation {
             case .key: hints.append("key 给 keys（禁止 CMD+W/Q）")
             case .text: hints.append("text 给 text")
             case .search: hints.append("search 给 scope 和 text")
-            case .activate: hints.append("activate 给 app")
+            case .activate: hints.append("activate 给 app（仅限无后续动作的纯打开；含后续动作如「打开A后做B」必须用 delegate_task）")
             case .close: hints.append("close 给 close_target（tab/window/app）及可选 app")
             default: break
             }
@@ -81,7 +81,7 @@ enum LiveOperation {
             "required": ["kind", "goal"], "additionalProperties": false]
         return [
             "type": "function", "name": LiveDecision.Kind.perform.rawValue,
-            "description": "\(header)\(detail)只填该动作字段。",
+            "description": "\(header)\(detail)只填该动作字段；复合多步指令严禁拆成单步，必须用 delegate_task。",
             "parameters": parameters
         ]
     }

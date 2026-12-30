@@ -551,7 +551,7 @@ enum LiveWave4Tests {
         try check(DiscoveredModel.classify("deepseek-r1") == .textOnly, "legacy deepseek-r1 remains .textOnly")
         try check(DiscoveredModel.classify("deepseek-chat") == .textOnly, "legacy deepseek-chat remains .textOnly")
 
-        // Verify Qwen3.8 Realtime WS + DeepSeek-V4.1-Flash (chat + imagePixels) routes cleanly with .keyboardSafe!
+        // Verify Qwen3.8 Realtime WS + DeepSeek-V4.1-Flash (chat + imagePixels) routes cleanly with .routerOnly!
         let dsPreset = ProviderPreset(
             id: "volc-ds-v4",
             name: "Volces DeepSeek V4",
@@ -585,8 +585,8 @@ enum LiveWave4Tests {
         prefs.dualBrainEnabled = false
 
         try check(LiveModelRouting.hasDedicatedGroundingVL(prefs), "DeepSeek-V4.1-Flash recognized as dedicated grounding VL")
-        try check(SkydiveRealtimeCoordinator.resolvedDirectPolicy(prefs: prefs, guideMode: false) == .keyboardSafe,
-                  "Qwen3.8 WS + DeepSeek-V4.1-Flash resolves to .keyboardSafe policy")
+        try check(SkydiveRealtimeCoordinator.resolvedDirectPolicy(prefs: prefs, guideMode: false) == .routerOnly,
+                  "Qwen3.8 WS + DeepSeek-V4.1-Flash resolves to .routerOnly policy")
         let routing = LiveModelRouting(prefs, voiceCanSee: true)
         try check(routing.stages.first?.model == "deepseek-v4.1-flash", "Stage 0 routes to deepseek-v4.1-flash")
         try check(routing.stages.first?.apiProtocol == .chat, "Stage 0 preserves chat_completions protocol")

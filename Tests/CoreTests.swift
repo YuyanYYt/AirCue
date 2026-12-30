@@ -48,6 +48,9 @@ actor Stub:ActionPlanner {
             defer { try? FileManager.default.removeItem(at: base) }
             let suites: [(name: String, offline: Bool, run: @MainActor () async throws -> Void)] = [
                 ("every_example_can_be_carried_out", true, { try every_example_can_be_carried_out() }),
+                ("LiveAssistantSurfaceTests", true, { try await LiveAssistantSurfaceTests.run(base: base) }),
+                ("LiveScreenReplyTests", true, { try LiveScreenReplyTests.run(base: base) }),
+                ("ReplyWallClock", false, { try await LiveScreenReplyTests.verifyWallClock(base: base) }),
                 ("LiveWave8SubscriptionAndPrecisionTests", true, { try await LiveWave8SubscriptionAndPrecisionTests.run() }),
                 ("LiveReceiptLogTests", true, { try LiveReceiptLogTests.run() }),
                 ("LiveLogRetentionTests", true, { try await LiveLogRetentionTests.run() }),
@@ -71,6 +74,11 @@ actor Stub:ActionPlanner {
                 ("LiveWave6BTests", true, { try await LiveWave6BTests.run() }),
                 ("LiveWave6CTrackerTests", false, { try await LiveWave6CTrackerTests.run() }),
                 ("LiveWave7UnifiedTests", true, { try await LiveWave7UnifiedTests.run() }),
+                ("LiveWave9V6Tests", true, { try await LiveWave9V6Tests.run() }),
+                ("LiveWave10V070WaveATests", true, { try await LiveWave10V070WaveATests.run(base: base) }),
+                ("LiveWave11V070WaveBPlusTests", true, { try await LiveWave11V070WaveBPlusTests.run(base: base) }),
+                ("LiveWave12V071Tests", true, { try await LiveWave12V071Tests.run(base: base) }),
+                ("LiveWave13AlignedCollabTests", true, { try await LiveWave13AlignedCollabTests.run(base: base) }),
                 ("ActionFeedbackTests", true, { try await ActionFeedbackTests.run() }),
                 ("AppRoutingTests", true, { try AppRoutingTests.run() }),
                 ("SpeechCommandsTests", true, { try SpeechCommandsTests.run() }),
@@ -92,6 +100,8 @@ actor Stub:ActionPlanner {
             return
         }
         if CommandLine.arguments.contains("--live") {
+            try LiveScreenReplyTests.run(base: base)
+            try await LiveAssistantSurfaceTests.run(base: base)
             try every_example_can_be_carried_out()
             try LiveReceiptLogTests.run()
             try await LiveLogRetentionTests.run()
@@ -115,6 +125,11 @@ actor Stub:ActionPlanner {
             try await LiveWave6CTrackerTests.run()
             try await LiveWave7UnifiedTests.run()
             try await LiveWave8SubscriptionAndPrecisionTests.run()
+            try await LiveWave9V6Tests.run()
+            try await LiveWave10V070WaveATests.run(base: base)
+            try await LiveWave11V070WaveBPlusTests.run(base: base)
+            try await LiveWave12V071Tests.run(base: base)
+            try await LiveWave13AlignedCollabTests.run(base: base)
             try WebScopeTests.run()
             return
         }
@@ -776,6 +791,8 @@ actor Stub:ActionPlanner {
         try testP0TranscriptAndHotkeys()
         try await testP1EscalationVoiceAndTokenizers(base:base,key:key)
         try await testP2FrameSlotRiskBannerAndGlide(base:base,key:key)
+        try LiveScreenReplyTests.run(base: base)
+        try await LiveAssistantSurfaceTests.run(base: base)
         try await testP3AnnotationsGuideAndStore(base:base,key:key)
         try await testGate2Regressions(base:base,key:key)
         try testRealtimeVideoStreaming(base:base)
@@ -792,6 +809,11 @@ actor Stub:ActionPlanner {
         try await LiveWave6CTrackerTests.run()
         try await LiveWave7UnifiedTests.run()
         try await LiveWave8SubscriptionAndPrecisionTests.run()
+        try await LiveWave9V6Tests.run()
+        try await LiveWave10V070WaveATests.run(base: base)
+        try await LiveWave11V070WaveBPlusTests.run(base: base)
+        try await LiveWave12V071Tests.run(base: base)
+        try await LiveWave13AlignedCollabTests.run(base: base)
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
@@ -973,9 +995,12 @@ private extension CoreTests {
         try check((respToolBody["max_output_tokens"] as? Int) == 1024, "responses max_output_tokens off")
         try check((respToolBody["tool_choice"] as? [String: Any])?["name"] as? String == "operate", "responses forced operate tool")
         try check((respToolBody["tools"] as? [[String: Any]])?.count == 1, "responses tools array")
-        let normalToolKinds = (((respToolBody["tools"] as? [[String: Any]])?.first?["parameters"] as? [String: Any])?["properties"] as? [String: Any])?["kind"] as? [String: Any]
+        let normalToolProps = ((respToolBody["tools"] as? [[String: Any]])?.first?["parameters"] as? [String: Any])?["properties"] as? [String: Any]
+        let normalToolKinds = normalToolProps?["kind"] as? [String: Any]
         let normalEnum = (normalToolKinds?["enum"] as? [String]) ?? []
-        try check(!normalEnum.contains("annotate") && !normalEnum.contains("clear_annotations") && normalEnum.contains("click"), "normal mode tool schema excludes annotate")
+        try check(normalEnum.contains("annotate") && normalEnum.contains("clear_annotations") && normalEnum.contains("click")
+                  && normalToolProps?["mark_box"] != nil && normalToolProps?["shape"] != nil,
+                  "normal mode unified tool schema exposes click + annotate/mark_box/shape")
 
         var guideRespPrefs = respPrefs
         guideRespPrefs.guideMode = true

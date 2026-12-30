@@ -2,16 +2,193 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
-/// Full-duplex DashScope Realtime WebSocket transport (`wss://{host}/api-ws/v1/realtime?model=...`).
-/// Serves as Channel 1 drop-in peer alongside `SkydiveWebRTCPeer`:
-/// - Identical `events: AsyncStream<[String: Any]>` contract for `LiveTurnRouter`
-/// - Passive `AVAudioEngine` + `PCM16Encoder` 16 kHz PCM16 capture (never enables VoiceProcessingIO,
-///   preserving AirPods / Bluetooth A2DP stereo fidelity; `modalities: ["text"]` has zero self-echo)
-/// - Serialized FIFO send queue preventing concurrent audio/image/control writes on WebSocket
-/// - Strict Audio-Before-Image invariant (never emits `input_image_buffer.append` while `audioFramesSent == 0`)
-/// - Adaptive image compression via `BailianRealtimeSocket.encodeFrame(..., maxRawBytes: retryMaxRawImageBytes)`
-///   (`<= 120 KB` raw / `<= 160 KB` wire, zero silent oversize drops)
-/// - Idle-only rollover (`shouldRolloverWhenIdle` / `rolloverIfIdle`) that never breaks active speech or replies
+private final class OpenAILiveWSSocketDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var capturedCloseCode: URLSessionWebSocketTask.CloseCode = .invalid
+    private var capturedCloseReason: Data?
+
+    var closeInfo: (code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        lock.withLock { (capturedCloseCode, capturedCloseReason) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        lock.withLock {
+            capturedCloseCode = closeCode
+            capturedCloseReason = reason
+        }
+    }
+}
+
+/// API-key-only audio WebSocket socket for OpenAI Live v1 (`wss://api.openai.com/v1/live/sessions`).
+final class OpenAILiveWSSocket: RealtimePlannerSocket, @unchecked Sendable {
+    private let session: URLSession
+    private let delegate: OpenAILiveWSSocketDelegate
+    private let socket: URLSessionWebSocketTask
+    private let stateLock = NSLock()
+    private var locallyClosed = false
+    let url: URL
+
+    init(endpoint: String, key: String, realtimeURLOverride: String? = nil) throws {
+        let targetRaw = (realtimeURLOverride?.trimmed.isEmpty == false) ? realtimeURLOverride! : endpoint
+        let cleanKey = try LiveWireDialect.validateOpenAIAPIKey(
+            key,
+            isChatGPTSubscription: false,
+            endpoint: targetRaw
+        )
+        guard let url = LiveWireDialect.openAILiveWSURL(baseURL: targetRaw) else {
+            throw DiveError("OpenAI Live WebSocket 服务地址无效。")
+        }
+        self.url = url
+        let conf = URLSessionConfiguration.ephemeral
+        conf.urlCache = nil
+        conf.httpCookieStorage = nil
+        conf.urlCredentialStorage = nil
+        conf.timeoutIntervalForRequest = 20
+        let delegate = OpenAILiveWSSocketDelegate()
+        self.delegate = delegate
+        self.session = URLSession(configuration: conf, delegate: delegate, delegateQueue: nil)
+        var req = URLRequest(url: url)
+        if !cleanKey.isEmpty {
+            req.setValue("Bearer " + cleanKey, forHTTPHeaderField: "Authorization")
+        }
+        self.socket = session.webSocketTask(with: req)
+        self.socket.maximumMessageSize = 4 * 1024 * 1024
+    }
+
+    deinit { close() }
+
+    private var statusCode: Int { (socket.response as? HTTPURLResponse)?.statusCode ?? 0 }
+
+    private func currentCloseInfo() -> (code: URLSessionWebSocketTask.CloseCode, reason: String?) {
+        let isLocal = stateLock.withLock { locallyClosed }
+        let delegateInfo = delegate.closeInfo
+        let code: URLSessionWebSocketTask.CloseCode
+        if delegateInfo.code != .invalid {
+            code = delegateInfo.code
+        } else if !isLocal && socket.closeCode != .invalid {
+            code = socket.closeCode
+        } else {
+            code = .invalid
+        }
+        let reasonData = delegateInfo.reason ?? (isLocal ? nil : socket.closeReason)
+        let reason = reasonData.flatMap { String(data: $0, encoding: .utf8) }
+        return (code, reason)
+    }
+
+    private func transportError(from error: Error) -> Error {
+        if error is CancellationError { return error }
+        if Task.isCancelled { return CancellationError() }
+        let close = currentCloseInfo()
+        return BailianRealtimeSocket.classifyTransportError(
+            error,
+            httpStatus: statusCode,
+            closeCode: close.code,
+            closeReason: close.reason
+        )
+    }
+
+    func connect() {
+        socket.resume()
+    }
+
+    func sendJSON(_ object: [String: Any]) async throws {
+        try Task.checkCancellation()
+        let data = try BailianRealtimeSocket.serializeJSON(object)
+        let text = String(decoding: data, as: UTF8.self)
+        do {
+            try await socket.send(.string(text))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw transportError(from: error)
+        }
+    }
+
+    func sendCancelBestEffort() {
+        // OpenAI Live v1 does not use legacy `response.cancel`.
+    }
+
+    func receiveJSON(timeoutSec: Double = 22) async throws -> [String: Any] {
+        try Task.checkCancellation()
+        return try await withThrowingTaskGroup(of: [String: Any].self) { group in
+            group.addTask {
+                let message: URLSessionWebSocketTask.Message
+                do {
+                    message = try await self.socket.receive()
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw self.transportError(from: error)
+                }
+                let data: Data
+                switch message {
+                case .string(let s): data = Data(s.utf8)
+                case .data(let d): data = d
+                @unknown default: throw DiveError("未知 WebSocket 消息类型。")
+                }
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw DiveError("实时事件不是合法 JSON。")
+                }
+                return obj
+            }
+            group.addTask {
+                try await Task.sleep(for: .milliseconds(Int(timeoutSec * 1000)))
+                let status = self.statusCode
+                let close = self.currentCloseInfo()
+                throw RealtimeTransportError(
+                    httpStatus: status,
+                    closeCode: close.code,
+                    closeReason: close.reason,
+                    underlyingDescription: "等待实时流模型响应超时（\(Int(timeoutSec))s）",
+                    isRetryable: status != 401 && status != 403
+                )
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                let status = self.statusCode
+                let close = self.currentCloseInfo()
+                throw RealtimeTransportError(
+                    httpStatus: status,
+                    closeCode: close.code,
+                    closeReason: close.reason,
+                    underlyingDescription: "实时流连接已中断",
+                    isRetryable: status != 401 && status != 403
+                )
+            }
+            return first
+        }
+    }
+
+    func close() {
+        stateLock.withLock { locallyClosed = true }
+        socket.cancel(with: .goingAway, reason: nil)
+        session.invalidateAndCancel()
+    }
+}
+
+typealias DuplexOmniWSClient = DuplexOmniWSPeer
+
+/// Full-duplex Realtime WebSocket transport supporting both:
+/// - `.legacyRealtime` (DashScope `wss://{host}/api-ws/v1/realtime?model=...`, 16 kHz / 1,280 B PCM16,
+///   `session.created` + `session.update`, Audio-Before-Image JPEG frames, and idle-only 12-turn rollover)
+/// - `.openaiLiveV1` (OpenAI Live `wss://api.openai.com/v1/live/sessions`, 24 kHz / 1,920 B PCM16,
+///   API-key Bearer auth only, immediate `session.start` -> `session.started`, strictly audio-only,
+///   `session.input_audio.{append,mute,unmute}`, `session.{thinking,commentary}.append`, and 0 ms Tier-3 interrupt hook)
 final class DuplexOmniWSPeer: @unchecked Sendable {
     typealias SocketFactory = @Sendable (
         _ endpoint: String,
@@ -22,6 +199,8 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
 
     /// 40 ms @ 16 kHz mono PCM16 = 1,280 bytes (640 samples * 2 bytes/sample).
     static let pcmChunkBytes = 1280
+    /// 40 ms @ 24 kHz mono PCM16 = 1,920 bytes (960 samples * 2 bytes/sample).
+    static let openAILivePCMChunkBytes = 1920
     private static let silent40msPCM16Base64 = Data(count: pcmChunkBytes).base64EncodedString()
     private static let maxQueuedAudioChunks = 64
     private static let maxQueuedImages = 4
@@ -41,15 +220,20 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     }
 
     private final class PCMChunker: @unchecked Sendable {
+        let chunkBytes: Int
         private var buffer = Data()
+
+        init(chunkBytes: Int) {
+            self.chunkBytes = max(2, chunkBytes)
+        }
 
         func append(_ data: Data) -> [Data] {
             guard !data.isEmpty else { return [] }
             buffer.append(data)
             var chunks = [Data]()
-            while buffer.count >= DuplexOmniWSPeer.pcmChunkBytes {
-                chunks.append(Data(buffer.prefix(DuplexOmniWSPeer.pcmChunkBytes)))
-                buffer.removeFirst(DuplexOmniWSPeer.pcmChunkBytes)
+            while buffer.count >= chunkBytes {
+                chunks.append(Data(buffer.prefix(chunkBytes)))
+                buffer.removeFirst(chunkBytes)
             }
             return chunks
         }
@@ -62,8 +246,13 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     let endpoint: String
     let model: String
     let realtimeURLOverride: String?
+    let dialect: LiveWireDialect
+
+    var isVideoCapable: Bool { dialect.supportsVideoOnWebSocket }
+    var pcmChunkBytesForDialect: Int { dialect.pcm40msChunkBytes }
 
     private let audioInputGuard: AudioInputGuard
+    private let interruptBus: RealtimeInterruptBus
     private let socketFactory: SocketFactory
     private let lock = NSLock()
 
@@ -90,6 +279,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     private var _isSpeechOpen = false
     private var _isResponseInFlight = false
     private var _lastInboundEventAt: Date?
+    private var _liveInputTranscriptBuffer = ""
 
     private var controlQueue = [OutboundEnvelope]()
     private var mediaQueue = [OutboundEnvelope]()
@@ -101,7 +291,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
 
     private var audioEngine: AVAudioEngine?
     private var audioTapInstalled = false
-    private let pcmChunker = PCMChunker()
+    private let pcmChunker: PCMChunker
     private var localOnsetTracker = LocalPCMOnsetTracker()
 
     let events: AsyncStream<[String: Any]>
@@ -167,21 +357,39 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         endpoint: String,
         model: String,
         realtimeURLOverride: String? = nil,
+        dialect: LiveWireDialect = .legacyRealtime,
         audioInputGuard: AudioInputGuard = .shared,
-        socketFactory: @escaping SocketFactory = { endpoint, apiKey, model, override in
-            try BailianRealtimeSocket(
-                endpoint: endpoint,
-                key: apiKey,
-                model: model,
-                realtimeURLOverride: override
-            )
-        }
+        interruptBus: RealtimeInterruptBus = .shared,
+        socketFactory: SocketFactory? = nil
     ) {
         self.endpoint = endpoint
         self.model = model.trimmed
         self.realtimeURLOverride = realtimeURLOverride
+        self.dialect = dialect
         self.audioInputGuard = audioInputGuard
-        self.socketFactory = socketFactory
+        self.interruptBus = interruptBus
+        self.pcmChunker = PCMChunker(chunkBytes: dialect.pcm40msChunkBytes)
+        if let socketFactory {
+            self.socketFactory = socketFactory
+        } else {
+            self.socketFactory = { endpoint, apiKey, model, override in
+                switch dialect {
+                case .legacyRealtime:
+                    return try BailianRealtimeSocket(
+                        endpoint: endpoint,
+                        key: apiKey,
+                        model: model,
+                        realtimeURLOverride: override
+                    )
+                case .openaiLiveV1:
+                    return try OpenAILiveWSSocket(
+                        endpoint: endpoint,
+                        key: apiKey,
+                        realtimeURLOverride: override
+                    )
+                }
+            }
+        }
 
         let pipe = AsyncStream<[String: Any]>.makeStream(bufferingPolicy: .unbounded)
         self.events = pipe.stream
@@ -202,14 +410,31 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         return prepared
     }
 
-    func connect(apiKey: String) async throws {
+    func connect(
+        apiKey: String,
+        isChatGPTSubscription: Bool = false,
+        initialSessionPayload: [String: Any]? = nil,
+        handshakeTimeoutMs: Int = 8000
+    ) async throws {
         try Task.checkCancellation()
+        let effectiveKey: String
+        if dialect == .openaiLiveV1 {
+            let targetRaw = (realtimeURLOverride?.trimmed.isEmpty == false) ? realtimeURLOverride! : endpoint
+            effectiveKey = try LiveWireDialect.validateOpenAIAPIKey(
+                apiKey,
+                isChatGPTSubscription: isChatGPTSubscription,
+                endpoint: targetRaw
+            )
+        } else {
+            effectiveKey = apiKey
+        }
+
         let alreadyActive = lock.withLock { closed || connected || activeSocket != nil }
         guard !alreadyActive else {
             throw DiveError("Realtime WS 会话已存在或已关闭。")
         }
 
-        let socket = try socketFactory(endpoint, apiKey, model, realtimeURLOverride)
+        let socket = try socketFactory(endpoint, effectiveKey, model, realtimeURLOverride)
         let generation: UInt64 = lock.withLock {
             guard !closed else { return 0 }
             socketGeneration &+= 1
@@ -217,13 +442,14 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             connected = true
             _sessionCreated = false
             _sessionID = ""
-            _declaredInputVision = nil
+            _declaredInputVision = (dialect == .openaiLiveV1) ? false : nil
             _acknowledgedTools = nil
             _audioFramesSent = 0
             _audioFrameQueued = false
             _completedTurnCount = 0
             _isSpeechOpen = false
             _isResponseInFlight = false
+            _liveInputTranscriptBuffer = ""
             _lastInboundEventAt = Date()
             return socketGeneration
         }
@@ -236,8 +462,21 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         ensureSenderLoopStarted()
         startReceiveLoop(socket: socket, generation: generation)
 
+        if dialect == .openaiLiveV1 {
+            let sessionPayload = initialSessionPayload
+                ?? LiveWireDialect.buildOpenAILiveSessionPayload(
+                    model: model,
+                    instructions: "",
+                    includeAudioFormat: true
+                )
+            enqueueControl(
+                LiveWireDialect.buildOpenAILiveSessionStartEvent(sessionPayload: sessionPayload),
+                generation: generation
+            )
+        }
+
         do {
-            try await awaitSessionCreatedOrThrow(timeoutMs: 8000)
+            try await awaitSessionCreatedOrThrow(timeoutMs: handshakeTimeoutMs)
             try Task.checkCancellation()
         } catch {
             close()
@@ -248,7 +487,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         callback?(true)
     }
 
-    /// Wait for server `session.created` event (returns true immediately once received).
+    /// Wait for server `session.created` (legacy) or `session.started` (OpenAI Live v1) event.
     func awaitSessionCreated(timeoutMs: Int = 5000) async -> Bool {
         do {
             try await awaitSessionCreatedOrThrow(timeoutMs: timeoutMs)
@@ -258,13 +497,24 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         }
     }
 
+    /// Explicit alias for OpenAI Live v1 `session.started` handshake completion.
+    func awaitSessionStarted(timeoutMs: Int = 5000) async -> Bool {
+        await awaitSessionCreated(timeoutMs: timeoutMs)
+    }
+
     private func awaitSessionCreatedOrThrow(timeoutMs: Int) async throws {
         try Task.checkCancellation()
         let waiterID = UUID()
+        let expectedEventName = dialect == .openaiLiveV1
+            ? LiveWireDialect.OpenAILiveEventType.sessionStarted
+            : "session.created"
         let timer = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(timeoutMs))
             guard !Task.isCancelled else { return }
-            self?.finishSessionCreatedWaiter(id: waiterID, result: .failure(DiveError("Realtime WS 等待 session.created 超时。")))
+            self?.finishSessionCreatedWaiter(
+                id: waiterID,
+                result: .failure(DiveError("Realtime WS 等待 \(expectedEventName) 超时。"))
+            )
         }
         defer { timer.cancel() }
         let result = await withTaskCancellationHandler {
@@ -287,7 +537,11 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     }
 
     /// Send `session.update` (ensuring `input_audio_format: "pcm16"`) and wait for `session.updated` ACK.
+    /// Legacy Realtime dialect only; OpenAI Live v1 configures sessions via `session.start`.
     func updateSessionAndAwaitAck(_ config: [String: Any], timeoutMs: Int = 5000) async throws {
+        guard dialect == .legacyRealtime else {
+            throw DiveError("OpenAI Live WS 使用 session.start 配置会话，不支持 session.update。")
+        }
         try Task.checkCancellation()
         let prepared = Self.prepareSessionConfig(config)
         let waiterID = UUID()
@@ -343,7 +597,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw DiveError("没有可用的麦克风。")
         }
-        let encoder = try PCM16Encoder(source: format)
+        let encoder = try PCM16Encoder(source: format, targetSampleRate: dialect.targetAudioSampleRate)
         pcmChunker.reset()
 
         // Never enable `setVoiceProcessingEnabled(true)`: preserves AirPods / Bluetooth A2DP fidelity.
@@ -403,6 +657,78 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                 localOnsetTracker.reset(clearLastOnset: true)
             }
         }
+    }
+
+    /// Toggles microphone mute locally and, on OpenAI Live v1 WS, emits `session.input_audio.mute` /
+    /// `session.input_audio.unmute` on the serialized control channel.
+    /// When muting, purges any queued outbound `.audio` chunks so stale audio never transmits after `mute`.
+    func setMicMuted(_ muted: Bool) {
+        if !muted {
+            audioInputGuard.startMonitoring()
+        }
+        let wireGen: UInt64? = lock.withLock {
+            _micEnabled = !muted
+            if muted {
+                _micAudioLevel = 0
+                _isSpeechOpen = false
+                pcmChunker.reset()
+                localOnsetTracker.reset(clearLastOnset: true)
+                mediaQueue.removeAll(where: { $0.kind == .audio })
+            }
+            guard dialect == .openaiLiveV1, !closed, connected, activeSocket != nil else { return nil }
+            return socketGeneration
+        }
+        if let wireGen {
+            let type = muted
+                ? LiveWireDialect.OpenAILiveEventType.inputAudioMute
+                : LiveWireDialect.OpenAILiveEventType.inputAudioUnmute
+            enqueueControl(["type": type], generation: wireGen)
+        }
+    }
+
+    /// Enqueues raw mono PCM16LE bytes using the dialect's 40 ms chunk size (1,280 B for 16 kHz legacy,
+    /// 1,920 B for 24 kHz OpenAI Live v1). Useful both for audio pipelines and deterministic tests.
+    func enqueueRawPCM(_ pcmData: Data) {
+        let state = lock.withLock { () -> (ok: Bool, generation: UInt64, chunks: [Data]) in
+            guard !closed, connected, activeSocket != nil else { return (false, 0, []) }
+            return (true, socketGeneration, pcmChunker.append(pcmData))
+        }
+        guard state.ok else { return }
+        for chunk in state.chunks {
+            enqueueAudioChunk(chunk.base64EncodedString(), generation: state.generation)
+        }
+    }
+
+    /// Sends OpenAI Live v1 `session.thinking.append` (e.g. immediate silent delegation ACK `content: ""`).
+    func sendThinkingAppend(delegationID: String, content: String) throws {
+        guard dialect == .openaiLiveV1 else {
+            throw DiveError("session.thinking.append 仅支持 OpenAI Live v1 协议。")
+        }
+        let cleanID = delegationID.trimmed
+        guard !cleanID.isEmpty else {
+            throw DiveError("delegation_id 不能为空。")
+        }
+        try sendEvent([
+            "type": LiveWireDialect.OpenAILiveEventType.thinkingAppend,
+            "delegation_id": cleanID,
+            "content": content
+        ])
+    }
+
+    /// Sends OpenAI Live v1 `session.commentary.append` for client-delegated spoken/text progress updates.
+    func sendCommentaryAppend(delegationID: String, content: String) throws {
+        guard dialect == .openaiLiveV1 else {
+            throw DiveError("session.commentary.append 仅支持 OpenAI Live v1 协议。")
+        }
+        let cleanID = delegationID.trimmed
+        guard !cleanID.isEmpty else {
+            throw DiveError("delegation_id 不能为空。")
+        }
+        try sendEvent([
+            "type": LiveWireDialect.OpenAILiveEventType.commentaryAppend,
+            "delegation_id": cleanID,
+            "content": content
+        ])
     }
 
     func stopAudioCaptureSynchronously() {
@@ -470,7 +796,12 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         }
 
         guard let pcm = encoder.convert(buffer) else { return }
-        let chunks = lock.withLock { pcmChunker.append(pcm) }
+        let chunks: [Data] = lock.withLock {
+            guard !closed, connected, _micEnabled, socketGeneration == activeState.generation else {
+                return []
+            }
+            return pcmChunker.append(pcm)
+        }
         for chunk in chunks {
             enqueueAudioChunk(chunk.base64EncodedString(), generation: activeState.generation)
         }
@@ -500,8 +831,10 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     /// Adaptive JPEG encoding guaranteed `<= 120 KB` raw (`<= 160 KB` wire) so frames never trip
     /// DashScope's 256 KiB WebSocket limit or get silently dropped.
     /// Enforces Audio-Before-Image: never emits `input_image_buffer.append` while `audioFramesSent == 0`.
+    /// Strictly rejected (returns `false`) on `.openaiLiveV1` WS because OpenAI Live WebSocket is audio-only.
     @discardableResult
     func pushFrame(_ image: CGImage) -> Bool {
+        guard isVideoCapable else { return false }
         let gate = lock.withLock { () -> (ok: Bool, generation: UInt64) in
             guard !closed, connected, activeSocket != nil else { return (false, 0) }
             return (true, socketGeneration)
@@ -611,12 +944,15 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                 mediaQueue.remove(at: oldestAudioIdx)
             }
             _audioFrameQueued = true
+            let audioEventType = (dialect == .openaiLiveV1)
+                ? LiveWireDialect.OpenAILiveEventType.inputAudioAppend
+                : "input_audio_buffer.append"
             mediaQueue.append(
                 OutboundEnvelope(
                     kind: .audio,
                     generation: generation,
                     payload: [
-                        "type": "input_audio_buffer.append",
+                        "type": audioEventType,
                         "audio": base64PCM
                     ]
                 )
@@ -664,7 +1000,7 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
                 if item.kind == .image {
                     inFlightImageGeneration = gen
                 }
-                let needPreamble = (item.kind == .image && _audioFramesSent == 0)
+                let needPreamble = (dialect == .legacyRealtime && item.kind == .image && _audioFramesSent == 0)
                 return (item, socket, needPreamble)
             }
             return nil
@@ -771,10 +1107,84 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     private func handleInboundEvent(_ event: [String: Any], generation: UInt64, yieldToStream: Bool) {
         var createdResult: Result<Void, Error>?
         var updateResult: Result<Void, Error>?
+        var shouldSignalVoiceInterrupt = false
         let shouldYield: Bool = lock.withLock {
             guard !closed, socketGeneration == generation else { return false }
             _lastInboundEventAt = Date()
             let type = event["type"] as? String ?? ""
+            if dialect == .openaiLiveV1 {
+                switch type {
+                case LiveWireDialect.OpenAILiveEventType.sessionStarted:
+                    if let sess = event["session"] as? [String: Any] {
+                        _sessionID = (sess["id"] as? String) ?? _sessionID
+                    } else if let sid = event["session_id"] as? String {
+                        _sessionID = sid
+                    }
+                    _declaredInputVision = false
+                    _sessionCreated = true
+                    createdResult = .success(())
+                case LiveWireDialect.OpenAILiveEventType.inputSpeechStarted,
+                     "input_audio_buffer.speech_started",
+                     "session.user_speech.started",
+                     "session.speech.started",
+                     "session.wake":
+                    _isSpeechOpen = true
+                    _liveInputTranscriptBuffer = ""
+                    shouldSignalVoiceInterrupt = true
+                case LiveWireDialect.OpenAILiveEventType.inputSpeechStopped,
+                     "input_audio_buffer.speech_stopped",
+                     "session.user_speech.stopped",
+                     "session.speech.stopped":
+                    _isSpeechOpen = false
+                    _liveInputTranscriptBuffer = ""
+                case LiveWireDialect.OpenAILiveEventType.inputTranscriptDelta:
+                    let delta = (event["delta"] as? String) ?? (event["text"] as? String) ?? ""
+                    if !delta.isEmpty {
+                        if !_isSpeechOpen {
+                            _isSpeechOpen = true
+                            shouldSignalVoiceInterrupt = true
+                        }
+                        if _liveInputTranscriptBuffer.count + delta.count <= 4000 {
+                            _liveInputTranscriptBuffer += delta
+                        } else {
+                            _liveInputTranscriptBuffer = String((_liveInputTranscriptBuffer + delta).suffix(4000))
+                        }
+                        if SpeechBargeIn.isStop(delta, partial: true)
+                            || SpeechBargeIn.splitStop(delta, partial: true) != nil
+                            || SpeechBargeIn.isStop(_liveInputTranscriptBuffer, partial: true)
+                            || SpeechBargeIn.splitStop(_liveInputTranscriptBuffer, partial: true) != nil {
+                            shouldSignalVoiceInterrupt = true
+                        }
+                    }
+                    if (event["is_final"] as? Bool) == true || (event["final"] as? Bool) == true {
+                        _isSpeechOpen = false
+                    }
+                case LiveWireDialect.OpenAILiveEventType.inputTranscriptDone,
+                     "session.input_transcript.completed":
+                    let finalText = (event["transcript"] as? String) ?? (event["text"] as? String) ?? ""
+                    if !finalText.isEmpty,
+                       (SpeechBargeIn.isStop(finalText, partial: false)
+                        || SpeechBargeIn.splitStop(finalText, partial: false) != nil) {
+                        shouldSignalVoiceInterrupt = true
+                    }
+                    _isSpeechOpen = false
+                    _liveInputTranscriptBuffer = ""
+                case LiveWireDialect.OpenAILiveEventType.delegationCreated:
+                    _isSpeechOpen = false
+                    _liveInputTranscriptBuffer = ""
+                case LiveWireDialect.OpenAILiveEventType.error, "session.error":
+                    let msg = (event["error"] as? [String: Any])?["message"] as? String
+                        ?? (event["message"] as? String)
+                        ?? "OpenAI Live WS 错误"
+                    let err = DiveError("OpenAI Live WS 会话错误：\(String(msg.redacted.compact.prefix(120)))")
+                    if !_sessionCreated {
+                        createdResult = .failure(err)
+                    }
+                default:
+                    break
+                }
+                return yieldToStream
+            }
             switch type {
             case "session.created":
                 if let sess = event["session"] as? [String: Any] {
@@ -817,6 +1227,10 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
             return yieldToStream
         }
 
+        // Tier-3 0 ms fast path directly on the receive thread (strictly outside `self.lock`).
+        if shouldSignalVoiceInterrupt {
+            interruptBus.signalVoiceInterrupt()
+        }
         if let createdResult { finishSessionCreatedWaiters(createdResult) }
         if let updateResult { resolveSessionUpdate(result: updateResult) }
         if shouldYield { eventsCont.yield(event) }
@@ -888,7 +1302,8 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         minIdleSeconds: TimeInterval = 3.0,
         now: Date = Date()
     ) -> Bool {
-        lock.withLock {
+        guard dialect == .legacyRealtime else { return false }
+        return lock.withLock {
             guard !closed, connected, !_isRollingOver,
                   _completedTurnCount >= maxTurns,
                   !_isSpeechOpen,
@@ -903,12 +1318,14 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
     /// Rebuilds the WebSocket strictly when idle while keeping the existing connection alive
     /// for microphone audio and control events throughout the candidate handshake.
     /// Aborts cleanly and closes the candidate if speech, a reply, or any control event arrives mid-handshake.
+    /// Disabled on `.openaiLiveV1` (legacy Bailian 12-turn rollover only).
     func rolloverIfIdle(
         apiKey: String,
         sessionConfig: [String: Any],
         maxTurns: Int = 12,
         minIdleSeconds: TimeInterval = 3.0
     ) async throws {
+        guard dialect == .legacyRealtime else { return }
         let now = Date()
         let begin: (ok: Bool, originalGeneration: UInt64) = lock.withLock {
             guard !closed, connected, !_isRollingOver,

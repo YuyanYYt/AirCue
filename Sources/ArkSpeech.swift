@@ -143,19 +143,28 @@ final class ArkSpeech: @unchecked Sendable {
     var status:Int { (socket.response as? HTTPURLResponse)?.statusCode ?? 0 }
 }
 
-/// Down-mix/resample directly into a bounded in-memory 16 kHz PCM stream.
+/// Down-mix/resample directly into a bounded in-memory mono PCM16 stream (default 16 kHz; supports 24 kHz for OpenAI Live).
 /// Audio buffers are read on the serial audio tap callback, never on the UI thread.
 final class PCM16Encoder: @unchecked Sendable {
     private let converter:AVAudioConverter
     private let target:AVAudioFormat
-    init(source:AVAudioFormat) throws {
-        guard let target=AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:16000,channels:1,interleaved:true),
-              let converter=AVAudioConverter(from:source,to:target) else {throw DiveError("无法将录音转为 16 kHz。")}
+    let targetSampleRate: Double
+    init(source:AVAudioFormat, targetSampleRate: Double = 16000) throws {
+        guard targetSampleRate.isFinite, targetSampleRate > 0, targetSampleRate <= 192_000 else {
+            throw DiveError("无法将录音转为目标采样率。")
+        }
+        guard let target=AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:targetSampleRate,channels:1,interleaved:true),
+              let converter=AVAudioConverter(from:source,to:target) else {
+            let khz = Int((targetSampleRate / 1000.0).rounded())
+            throw DiveError("无法将录音转为 \(khz > 0 ? khz : 16) kHz。")
+        }
+        self.targetSampleRate=targetSampleRate
         self.target=target
         self.converter=converter
     }
     func convert(_ input:AVAudioPCMBuffer) -> Data? {
-        let frames=AVAudioFrameCount(ceil(Double(input.frameLength)*16000/input.format.sampleRate)+48)
+        guard input.format.sampleRate > 0 else { return nil }
+        let frames=AVAudioFrameCount(ceil(Double(input.frameLength)*targetSampleRate/input.format.sampleRate)+48)
         guard let output=AVAudioPCMBuffer(pcmFormat:target,frameCapacity:frames) else {return nil}
         var err:NSError?
         var supplied=false

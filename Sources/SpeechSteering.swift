@@ -350,7 +350,7 @@ struct SpeechSteering {
         "在对话框里面输入", "在对话框里输入", "在对话框中输入", "在对话框输入",
         "在对话框里面写", "在对话框里写", "在对话框中写",
         "在输入框里面说", "在输入框里说", "在输入框里面输入", "在输入框里输入", "在输入框中输入", "在输入框输入", "在输入框里写",
-        "在聊天框里面说", "在聊天框里说", "在聊天框里输入", "在消息框里输入", "在编辑框里输入",
+        "在聊天框里面说", "在聊天框里说", "在聊天框里输入", "在聊天框输入", "在消息框里输入", "在编辑框里输入",
         "在里面说", "在里面输入", "在里面写", "往里面输入", "往对话框里输入", "往输入框里输入",
         "输入提示词", "写一段提示词", "输入内容", "输入文字",
         "跟他说", "跟它说", "对他说", "对它说", "向它提问", "问一下它", "问它"
@@ -366,6 +366,13 @@ struct SpeechSteering {
             s = String(s.dropFirst(matched.count)).trimmingCharacters(in: trimSet)
         }
         return dialogInputLeadIns.contains(s)
+    }
+
+    /// The same lead-ins can carry their payload within a single ASR result.
+    /// This only prevents interception by an overlay, never authorizes input.
+    static func beginsDialogInput(_ phrase: String) -> Bool {
+        let s = stripCourtesyForClassification(SpokenPrefix.clean(phrase).trimmed)
+        return isDialogInputInstruction(s) || dialogInputLeadIns.contains(where: s.hasPrefix)
     }
 
     static func isDialogInputInstruction(_ phrase: String) -> Bool {
@@ -409,9 +416,7 @@ struct SpeechSteering {
         var raw=phrase.trimmed
         for prefix in connectors where raw.hasPrefix(prefix) {
             raw=String(raw.dropFirst(prefix.count)).trimmingCharacters(in:.punctuationCharacters.union(.whitespaces))
-            let stripped = stripCourtesyForClassification(raw)
-            return !corrections.contains(where:stripped.hasPrefix) &&
-                !multiCharCorrectionMarkers.contains(where:stripped.contains)
+            return !isCorrectionIntent(raw)
         }
         return false
     }
@@ -565,7 +570,7 @@ struct SpeechSteering {
             return "前一指令「\(turn.goal)」· \(turn.state.label) · \(receipt)"
         }
         guard !lines.isEmpty else {return []}
-        return ["同一听写会话中的历史，仅供理解指代和纠正。当前目标优先。对照最新画面检查已发生的操作，勿重放旧指令或再次发送。"]+lines
+        return ["同一听写会话中的历史，仅供理解指代和纠正。当前目标优先。以下为先前轮次上下文（仅供衔接）；若当前新轮次明确要求发送或再执行，须在本轮正常执行，历史旧气泡不算本轮已完成。"]+lines
     }
 }
 

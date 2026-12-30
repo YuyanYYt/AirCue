@@ -103,12 +103,14 @@ import Foundation
     }
 
     func stageResult(_ request: LiveRequest, state: RunState, outcome: String, steps: Int,
-                     effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil) {
+                     effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil,
+                     sendDispatchedCount: Int? = nil) {
         guard let i = jobs.firstIndex(where: {
             $0.id == request.id && $0.epoch == request.epoch && $0.callID == request.callID && !$0.downgraded
         }), jobs[i].result == nil,
               let result = request.receipt(state: state, outcome: outcome, steps: steps, background: true,
-                                           effects: effects, inAppEffects: inAppEffects, memoryDelta: memoryDelta)
+                                           effects: effects, inAppEffects: inAppEffects, memoryDelta: memoryDelta,
+                                           sendDispatchedCount: sendDispatchedCount)
         else { return }
         jobs[i].result = result
         var fields = jobs[i].tags

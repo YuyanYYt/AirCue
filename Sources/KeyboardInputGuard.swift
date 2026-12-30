@@ -251,18 +251,19 @@ enum TextInputGate {
         return false
     }
 
-    /// True ONLY when `hasEditorBoundsHint` is set OR the goal/target indicates messaging, typing,
+    /// True ONLY when `hasEditorBoundsHint` is set OR the goal/target/intent indicates messaging, typing,
     /// searching, form-filling, or editing. Keeps ordinary non-input clicks in zero-AX apps at 0ms.
     static func hasTextInputIntent(
         goal: String,
         metadataTarget: String? = nil,
-        hasEditorBoundsHint: Bool = false
+        hasEditorBoundsHint: Bool = false,
+        actionIntent: String? = nil
     ) -> Bool {
         if hasEditorBoundsHint { return true }
-        let texts = [goal, metadataTarget ?? ""].map { $0.trimmed }.filter { !$0.isEmpty }
+        let texts = [goal, metadataTarget ?? "", actionIntent ?? ""].map { $0.trimmed }.filter { !$0.isEmpty }
         guard !texts.isEmpty else { return false }
         for text in texts {
-            if textIntentCJKKeywords.contains(where: { text.contains($0) }) {
+            if text.contains("编辑") || textIntentCJKKeywords.contains(where: { text.contains($0) }) {
                 return true
             }
             let lower = text.lowercased()
@@ -372,8 +373,9 @@ enum TextInputGate {
         electronHydrating: Bool = false,
         goal: String = ""
     ) -> Decision {
-        // 1. R0 Security / Secure / Window Missing / AX Unavailable
+        // 1. Security / Secure / Window Missing / AX Unavailable
         if secureEventInput || frame.ax.secure ||
+            frame.ax.focusedRole == "AXSecureTextField" ||
             frame.ax.focusedRole == kAXSecureTextFieldSubrole ||
             isFocusedProtected(in: frame) ||
             !focusProtectionClear {
@@ -383,24 +385,13 @@ enum TextInputGate {
             return .deny(.axUnavailable)
         }
 
-        // 2. Non-editable container / non-editable AXCell
-        let role = frame.ax.focusedRole
-        if nonEditableContainerRoles.contains(role) {
-            return .deny(.nonEditableContainer)
-        }
-        if role == "AXCell" {
-            if frame.ax.focusedIsEditable == true && !looksLikeSidebarListCell(in: frame) {
-                return .allow(.editableFocus, numericOnly: false)
-            }
-            return .deny(.nonEditableCell)
-        }
-
-        // 3. R1 Positive AX Editable Focus
+        // 2. R1 Positive AX Editable Focus (keeps editable AXCell & contenteditable fast)
         if isEditableFocus(in: frame, secureEventInput: secureEventInput) {
             return .allow(.editableFocus, numericOnly: false)
         }
 
-        // 4. Strict mode OR High-Risk Opaque Environment when in R2
+        // 3. High-Risk Opaque Environment (e.g. password managers, terminals, VMs, PIN/payment surfaces)
+        // or strict confirmation mode in R2 zero-AX surfaces
         let capability = classify(
             frame,
             focusProtectionClear: focusProtectionClear,
@@ -412,36 +403,44 @@ enum TextInputGate {
             windowTitle: frame.ax.windowTitle,
             goal: goal
         )
-        if capability == .r2VerifiedOpaqueZeroAX && (strictMode || highRiskOpaque) {
+        if highRiskOpaque || (capability == .r2VerifiedOpaqueZeroAX && strictMode) {
             return .deny(.confirmRequired)
         }
 
-        // 5. R1 Positive Numeric Keypad
-        if hasPositiveNumericKeypad(in: frame) {
-            if isStrictKeypadPayload(text) {
-                return .allow(.positiveKeypadWindow, numericOnly: true)
-            }
-            return .deny(.numericPayloadRequired)
+        // 4. R1 Positive Numeric Keypad
+        if hasPositiveNumericKeypad(in: frame) && isStrictKeypadPayload(text) {
+            return .allow(.positiveKeypadWindow, numericOnly: true)
         }
 
-        // 6. Valid matching TextInputLicense
+        // 5. Valid matching TextInputLicense
         if let license, license.matches(frame) {
             if license.source == .visualCaretFocus || license.source == .opaqueLocalEditState {
-                if strictMode || highRiskOpaque {
+                if strictMode {
                     return .deny(.confirmRequired)
                 }
                 return .allow(license.source, numericOnly: false)
             }
             if license.numericOnly {
-                return isStrictKeypadPayload(text)
-                    ? .allow(license.source, numericOnly: true)
-                    : .deny(.numericPayloadRequired)
+                if isStrictKeypadPayload(text) {
+                    return .allow(license.source, numericOnly: true)
+                }
+                if strictMode {
+                    return .deny(.numericPayloadRequired)
+                }
+            } else {
+                return .allow(license.source, numericOnly: false)
             }
-            return .allow(license.source, numericOnly: false)
         }
 
-        // 7. Otherwise
-        return .deny(.noVerifiedTextTarget)
+        // 6. Strict mode requires verification; normal mode allows ordinary non-secure typing
+        // directly (covering Spotlight CMD+SPACE overlay & zero-AX opaque apps like WeChat).
+        if strictMode {
+            return .deny(.confirmRequired)
+        }
+        return .allow(
+            capability == .r2VerifiedOpaqueZeroAX ? .opaqueLocalEditState : .verifiedDirectText,
+            numericOnly: false
+        )
     }
 
     /// Computes the updated scoped `TextInputLicense` after an action completes.
@@ -538,6 +537,10 @@ enum TextInputGate {
             }
             return (existing?.matches(frame) == true) ? existing : nil
         case .key:
+            let chord = action.keys.flatMap { LiveOperation.normalizedChord($0) } ?? ""
+            if chord == "CMD+SPACE" {
+                return makeLicense(in: frame, source: .editorFocusShortcut, numericOnly: false)
+            }
             if let existing, existing.isOpaqueR2 {
                 let normalizedKeys = (action.keys ?? []).map { $0.trimmed.uppercased() }
                 if (normalizedKeys == ["BACKSPACE"] || normalizedKeys == ["FORWARD_DELETE"]) && existing.matches(frame) {
@@ -545,10 +548,9 @@ enum TextInputGate {
                 }
                 return nil
             }
-            let chord = action.keys.flatMap { LiveOperation.normalizedChord($0) } ?? ""
-            let focusChords: Set<String> = ["CMD+L", "CMD+F", "CMD+K"]
+            let focusChords: Set<String> = ["CMD+L", "CMD+F", "CMD+K", "CMD+SPACE"]
             if focusChords.contains(chord),
-               (feedback.evidence == .focus || feedback.evidence == .focusReady || isEditableFocus(in: frame, secureEventInput: secureEventInput)) {
+               (feedback.changed || feedback.evidence == .focus || feedback.evidence == .focusReady || isEditableFocus(in: frame, secureEventInput: secureEventInput)) {
                 return makeLicense(in: frame, source: .editorFocusShortcut, numericOnly: false)
             }
             return (existing?.matches(frame) == true) ? existing : nil

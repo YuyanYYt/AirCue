@@ -286,7 +286,7 @@ private extension SkydiveParityTests {
         let commands = try await client.nextStreaming(provider: provider, input: "点一下", image: nil) { ev in
             switch ev {
             case .spokenDelta(let text): streamEvents.append("spoken:\(text)")
-            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview: break
+            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview, .earlyAimPreview, .operateSay: break
             case .command(let cmd):
                 if case .action(let act) = cmd { streamEvents.append("action:\(act.kind.rawValue)") }
             }
@@ -908,12 +908,12 @@ private extension SkydiveParityTests {
         ) { ev in
             switch ev {
             case .spokenDelta(let s): spokenEvents.append(s)
-            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview: break
+            case .thinking, .turnMetadata, .siteStatus, .earlyClickPreview, .earlyAimPreview, .operateSay: break
             case .command(let cmd):
                 switch cmd {
                 case .speech(let s): speechCommands.append(s)
                 case .action(let a): actionCommands.append(a)
-                case .drawing: break
+                case .drawing, .replyUI: break
                 }
             }
         }

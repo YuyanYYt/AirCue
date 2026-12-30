@@ -22,11 +22,10 @@ struct ModelSearchPlan: Equatable, Sendable {
     let destinationHost: String?
 
     static let directive = """
-    发起 search 前，先核对当前可见画面与列表中是否已有精确匹配或唯一合理的同音/近音匹配项；若已有则直接点选，严禁跳过可见同音项去盲搜字面转写词。
-    检索前结合本轮原话、刚刚打开的应用、当前网页用途与对话，自己决定范围和实际输入。浏览器中用 search 并明确 scope，禁止靠按键、直接粘贴或点击无关搜索框绕开范围。当前非空页面和可见搜索框本身不代表用户要站内搜。
-    • navigate 访问确定的网址，text 只放可信的域名或 HTTP(S) 网址。域名不确定时用 web 找官方入口，再看结果选正确站点，避开广告。想访问网站时，看到搜索结果不能算已到站。
-    • web 用浏览器全网检索。page 只在当前网页正文检索，限定了站名时另填 site，核实后再输入。在无关页面先导航到正确站点。app 只用于原生应用内。需要换应用先用 activate，等待新画面。
-    • text 只放实际要输入的内容。结合发音、实体、上下文修正同音和数字读法，去掉口头指令和无关修饰，保留用户明确要求的原文、否定、数量和限定词。无法区分意图时只问关键歧义。提交后用新画面核实，保留后续目标。
+    search 先核对可见项（遵循可见优先与同音分级规则）；浏览器中用 search 并明确 scope：
+    • navigate：访问可信域名或 HTTP(S) 网址（域名不确定先 web 找官方入口）。
+    • web：浏览器全网检索；page：当前网页正文检索（限站填 site）；app：原生应用内搜索（换应用先 activate）。
+    • text：仅放修正同音/数字后的实际检索词，保留原文/否定/数量；提交后看新画面核实结果区。
     """
 
     init(action: Action, inBrowser: Bool) throws {
@@ -37,8 +36,13 @@ struct ModelSearchPlan: Equatable, Sendable {
         }
         // Older planners used a bare search for a native app. A browser
         // always needs an explicit choice, including on an empty tab.
-        guard let scope = action.scope ?? (inBrowser ? nil : .app),
-              (scope != .app) == inBrowser,
+        guard let scope = action.scope ?? (inBrowser ? nil : .app) else {
+            throw DiveError("模型尚未明确检索范围，未输入。")
+        }
+        if !inBrowser && scope != .app {
+            throw DiveError("当前前台应用不是浏览器，不能直接执行网页\(scope.title)，请先用 activate 切换到浏览器。")
+        }
+        guard (scope != .app) == inBrowser,
               action.site == nil || scope == .page else {
             throw DiveError("模型尚未明确检索范围，未输入。")
         }

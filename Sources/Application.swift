@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import SwiftUI
 import AVFoundation
 import QuartzCore
@@ -214,6 +215,239 @@ final class DisplayLinkCursor: NSObject {
     }
 }
 
+/// Dedicated lightweight accessibility + workspace watcher for real-time adaptive reply bubble
+/// contrast (`A5-B3`). Completely isolated from execution-time `LiveSurfaceMonitor.shared`.
+/// Only binds a foreground `AXObserver` while automatic-tone bubbles are visible and idle.
+@MainActor
+final class ReplyBackdropAXWatcher {
+    private var isActive = false
+    private var observedPID: pid_t = 0
+    private nonisolated(unsafe) var axObserver: AXObserver?
+    private nonisolated(unsafe) var observedAppElement: AXUIElement?
+    private nonisolated(unsafe) var observedWindowElement: AXUIElement?
+    private var debounceTask: Task<Void, Never>?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedThemeObserver: NSObjectProtocol?
+    private var screenParamsObserver: NSObjectProtocol?
+
+    var onRefreshNeeded: ((_ clearBackdrop: Bool, _ invalidateCache: Bool) -> Void)?
+
+    private static let appNotifications: [String] = [
+        kAXFocusedWindowChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXTitleChangedNotification,
+        kAXMovedNotification,
+        kAXResizedNotification
+    ]
+
+    private static let windowNotifications: [String] = [
+        kAXTitleChangedNotification,
+        kAXMovedNotification,
+        kAXResizedNotification
+    ]
+
+    init() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    let frontPID = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                    guard frontPID > 0, frontPID != getpid() else { return }
+                    self.bindAX(to: frontPID)
+                    self.onRefreshNeeded?(false, false)
+                }
+            }
+        )
+        workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.rebindCurrentFrontmostApp()
+                    self.onRefreshNeeded?(true, false)
+                }
+            }
+        )
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                self.onRefreshNeeded?(true, true)
+            }
+        }
+        distributedThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive else { return }
+                self.onRefreshNeeded?(true, false)
+            }
+        }
+    }
+
+    deinit {
+        debounceTask?.cancel()
+        if let observer = axObserver {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
+        if let distributedThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedThemeObserver)
+        }
+    }
+
+    func setActive(_ active: Bool) {
+        guard isActive != active else { return }
+        isActive = active
+        if active {
+            rebindCurrentFrontmostApp()
+        } else {
+            unbindAX()
+        }
+    }
+
+    func stopAll() {
+        isActive = false
+        unbindAX()
+        for obs in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+            self.screenParamsObserver = nil
+        }
+        if let distributedThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedThemeObserver)
+            self.distributedThemeObserver = nil
+        }
+    }
+
+    private func rebindCurrentFrontmostApp() {
+        guard let front = NSWorkspace.shared.frontmostApplication else {
+            unbindAX()
+            return
+        }
+        let pid = front.processIdentifier
+        guard pid > 0, pid != getpid() else { return }
+        bindAX(to: pid)
+    }
+
+    private func bindAX(to pid: pid_t) {
+        guard AXIsProcessTrusted(), pid > 0, pid != getpid() else {
+            unbindAX()
+            return
+        }
+        if observedPID == pid, axObserver != nil {
+            refreshFocusedWindowRegistration()
+            return
+        }
+        unbindAX()
+
+        var created: AXObserver?
+        let callback: AXObserverCallback = { _, _, notification, refcon in
+            guard let refcon else { return }
+            let watcher = Unmanaged<ReplyBackdropAXWatcher>.fromOpaque(refcon).takeUnretainedValue()
+            let notifName = notification as String
+            MainActor.assumeIsolated {
+                watcher.handleAXNotification(notifName)
+            }
+        }
+        guard AXObserverCreate(pid, callback, &created) == .success, let observer = created else {
+            return
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for name in Self.appNotifications {
+            _ = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        self.axObserver = observer
+        self.observedAppElement = appElement
+        self.observedPID = pid
+        refreshFocusedWindowRegistration()
+    }
+
+    private func refreshFocusedWindowRegistration() {
+        guard let observer = axObserver, let appElement = observedAppElement else { return }
+        if let oldWin = observedWindowElement {
+            for name in Self.windowNotifications {
+                _ = AXObserverRemoveNotification(observer, oldWin, name as CFString)
+            }
+            observedWindowElement = nil
+        }
+        var rawWin: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &rawWin) == .success,
+              let rawWin, CFGetTypeID(rawWin) == AXUIElementGetTypeID() else {
+            return
+        }
+        let winElement = unsafeBitCast(rawWin, to: AXUIElement.self)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for name in Self.windowNotifications {
+            _ = AXObserverAddNotification(observer, winElement, name as CFString, refcon)
+        }
+        observedWindowElement = winElement
+    }
+
+    private func unbindAX() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        if let observer = axObserver {
+            if let oldWin = observedWindowElement {
+                for name in Self.windowNotifications {
+                    _ = AXObserverRemoveNotification(observer, oldWin, name as CFString)
+                }
+            }
+            if let appElement = observedAppElement {
+                for name in Self.appNotifications {
+                    _ = AXObserverRemoveNotification(observer, appElement, name as CFString)
+                }
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        axObserver = nil
+        observedAppElement = nil
+        observedWindowElement = nil
+        observedPID = 0
+    }
+
+    private func handleAXNotification(_ name: String) {
+        guard isActive else { return }
+        if name == kAXFocusedWindowChangedNotification || name == kAXMainWindowChangedNotification {
+            refreshFocusedWindowRegistration()
+        }
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.isActive else { return }
+            self.onRefreshNeeded?(false, false)
+        }
+    }
+}
+
 @MainActor
 final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     var state: Session!
@@ -229,6 +463,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var reserved: CGRect?
     private var priorApp: NSRunningApplication?
     private let annotationOverlay = AnnotationOverlayController()
+    private let reply = ScreenReplies()
+    private let progressOverlay = ExecutionProgressPanelController()
+    private let circlePicker = ScreenCirclePicker()
+    private var replyCancellable: AnyCancellable?
+    private var interactionCancellable: AnyCancellable?
+    private var prefsCancellable: AnyCancellable?
+    private var backdropSampleTasks: [CGDirectDisplayID: (id: UUID, task: Task<Void, Never>)] = [:]
+    private var latestBackdropSampleRect: [CGDirectDisplayID: CGRect] = [:]
+    private var lastBackdropSampleTicks: [CGDirectDisplayID: UInt64] = [:]
+    private let backdropAXWatcher = ReplyBackdropAXWatcher()
+    private var backdropTickerTask: Task<Void, Never>?
+    private var workspaceSpaceObserver: NSObjectProtocol?
+    private var circleBoards = [NSValue: AnnotationOverlayController]()
     private let capsuleVisibility = CapsuleVisibilityController.shared
     private var deferredHUDVisible = false
     private var screenObserver: NSObjectProtocol?
@@ -277,6 +524,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         reviewPanel.contentView = NSHostingView(rootView: ReviewOverlayView(state: state))
 
         pointer = panel()
+        if pointer.windowNumber > 0 {
+            PassThroughWindowRegistry.set(pointer.windowNumber, passThrough: true)
+        }
         pointer.ignoresMouseEvents = true
         pointer.hasShadow = false
         pointer.animationBehavior = .none
@@ -308,6 +558,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             self?.reserved = nil
             self?.deferredHUDVisible = false
             self?.hud.orderOut(nil)
+            self?.progressOverlay.updateAnchorRect(nil)
             self?.syncReviewPanel()
         }
         state.onHighlight = { [weak self] p in
@@ -366,14 +617,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             self?.closeLauncher(restoreFocus: false)
             if self?.state.listening == true { self?.displayStatus() }
         }
+        installScreenReplies()
+        annotationOverlay.onActiveMarksRectChanged = { [weak self] rect in
+            self?.reply.setAvoidanceRect(rect)
+        }
         annotationOverlay.onExpired = { [weak self] in
-            self?.state.clearAnnotations()
+            self?.state.handleAnnotationOverlayExpired()
         }
-        state.onAnnotate = { [weak self] items, bounds in
-            self?.annotationOverlay.show(items, in: bounds)
+        state.onAnnotate = { [weak self] items, bounds, ephemeralZeroText in
+            self?.annotationOverlay.show(items, in: bounds, ephemeralZeroText: ephemeralZeroText)
         }
-        state.onApplyDrawing = { [weak self] primitives, bounds in
-            self?.annotationOverlay.apply(primitives, in: bounds)
+        state.onApplyDrawing = { [weak self] primitives, bounds, ephemeralZeroText in
+            self?.annotationOverlay.apply(primitives, in: bounds, ephemeralZeroText: ephemeralZeroText)
         }
         state.onClearAnnotations = { [weak self] in
             self?.annotationOverlay.clear()
@@ -406,10 +661,26 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         let sessionStopHandler: @Sendable (Notification) -> Void = { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.annotationOverlay.clear()
+                self.circlePicker.cancel()
+                self.progressOverlay.hide()
+                self.state.clearAnnotations()
+                self.state.clearScreenReplies()
+                self.state.replyBackdrop.clear()
+                self.stopBackdropRefreshEngine()
+                self.cancelAllBackdropSamples()
                 if self.state.busy || self.state.listening {
                     self.state.stop("系统锁屏或休眠，已自动停止操作。", show: false)
                 }
+            }
+        }
+        workspaceSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.circlePicker.cancel()
             }
         }
         for name in [
@@ -443,9 +714,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 }
             }
 
-        dialogueCancellable = Publishers.Merge6(
+        dialogueCancellable = Publishers.Merge5(
             state.$heard.map { _ in () },
-            state.$bubbleReply.map { _ in () },
             state.$capsuleIntentTag.map { _ in () },
             state.$slowConnection.map { _ in () },
             state.$result.map { _ in () },
@@ -505,6 +775,363 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
     }
 
+    private func installScreenReplies() {
+        reply.preferredSize = state.prefs.preferredReplySize
+        reply.preferredTone = state.prefs.preferredReplyTone
+        reply.onPreferenceChanged = { [weak self] size, tone in
+            self?.state.updateReplyPreferences(size: size, tone: tone)
+        }
+        prefsCancellable = state.$prefs
+            .dropFirst()
+            .sink { [weak self] prefs in
+                guard let self else { return }
+                if self.reply.preferredSize != prefs.preferredReplySize {
+                    self.reply.preferredSize = prefs.preferredReplySize
+                }
+                if self.reply.preferredTone != prefs.preferredReplyTone {
+                    self.reply.applyPersistentTonePreference(prefs.preferredReplyTone, persist: false)
+                    if prefs.preferredReplyTone == .automatic {
+                        self.sampleAutomaticFramesAfterSwitch()
+                    }
+                }
+                self.syncBackdropRefreshEngine()
+            }
+        backdropAXWatcher.onRefreshNeeded = { [weak self] clearBackdrop, invalidateCache in
+            guard let self, !self.state.practiceMode, !self.state.busy,
+                  !self.state.prefs.usesWebRTCVoiceSession || self.state.prefs.allowsWebRTCScreen else { return }
+            if invalidateCache {
+                self.state.invalidateBackdropShareableCache()
+            }
+            if clearBackdrop {
+                self.state.replyBackdrop.clear()
+            }
+            self.sampleAutomaticFramesAfterSwitch()
+        }
+        reply.onClose = { [weak self] id in
+            self?.state.dismissScreenReply(manual: true, ifShowing: id)
+            self?.syncBackdropRefreshEngine()
+        }
+        state.isReadingReply = { [weak self] id in
+            self?.reply.controller(id)?.reading == true || self?.circlePicker.active == true || self?.state.pending != nil
+        }
+        state.replyTargets = { [weak self] ticks in self?.reply.targets(at: ticks) ?? [] }
+        state.onKeepReply = { [weak self] id in self?.reply.keep(id) == true }
+        state.onRemoveReply = { [weak self] id in
+            self?.reply.dismiss(id)
+            self?.syncBackdropRefreshEngine()
+        }
+        state.onClearReplies = { [weak self] in
+            self?.reply.hide()
+            self?.syncBackdropRefreshEngine()
+        }
+        state.onClearUnpinnedReplies = { [weak self] in
+            self?.reply.clearUnpinned()
+            self?.syncBackdropRefreshEngine()
+        }
+        state.onShowReply = { [weak self] _, _, _, ephemeral in
+            self?.displayScreenReply(ephemeral: ephemeral)
+        }
+        reply.onDragStart = { [weak self] rect in
+            self?.requestBackdropSample(for: rect, afterAppSwitch: false)
+        }
+        reply.onDragged = { [weak self] in self?.state.resetReplyDirection() }
+        reply.onDragEnded = { [weak self] in
+            guard let self else { return }
+            self.state.notifyReplyDragEnded()
+            self.sampleAutomaticFramesAfterSwitch()
+            self.syncBackdropRefreshEngine()
+        }
+        state.onPreparePointerTarget = { [weak self] quartzRect in
+            guard let self else { return false }
+            return self.reply.prepareForPointerTarget(self.appKitRect(quartzRect))
+        }
+        state.onMoveReply = { [weak self] id, step in
+            guard let self, let controller = self.reply.controller(id) else { return false }
+            return controller.nudgeOutcome(by: step, avoiding: self.reply.siblingFrame(of: id)) == .moved
+        }
+        state.onNudgeReply = { [weak self] id, step in
+            guard let self, let controller = self.reply.controller(id) else { return .unavailable }
+            return controller.nudgeOutcome(by: step, avoiding: self.reply.siblingFrame(of: id))
+        }
+        state.onMoveReplyAnchor = { [weak self] id, anchor in
+            guard let self, let controller = self.reply.controller(id) else { return .unavailable }
+            return controller.moveToAnchor(anchor, avoiding: self.reply.siblingFrame(of: id))
+        }
+        state.onMoveReplyPoint = { [weak self] id, pt in
+            guard let self, let controller = self.reply.controller(id) else { return .unavailable }
+            return controller.moveToScreenPoint(pt)
+        }
+        state.onExecutionCue = { [weak self] cue, forceReplace in
+            guard let self else { return }
+            let anchor = self.hud.isVisible ? self.hud.frame : nil
+            self.progressOverlay.show(cue, anchorRect: anchor, forceReplace: forceReplace)
+        }
+        state.onCancelPendingExecutionCue = { [weak self] kind in
+            self?.progressOverlay.cancelPending(ifKind: kind)
+        }
+        state.onHideExecutionCue = { [weak self] in
+            self?.progressOverlay.hide()
+        }
+        state.onExecutionEphemeralSurfaceChanged = { [weak self] isEphemeral in
+            self?.progressOverlay.setEphemeralSurface(isEphemeral)
+        }
+        state.onResizeReply = { [weak self] id, step in
+            guard let self, let controller = self.reply.controller(id) else { return false }
+            return controller.resize(by: step, beside: self.reply.siblingFrame(of: id))
+        }
+        state.onSetReplySize = { [weak self] id, size in
+            guard let self, let controller = self.reply.controller(id) else { return false }
+            return controller.setSize(size, beside: self.reply.siblingFrame(of: id))
+        }
+        state.onResetReplySize = { [weak self] id in
+            guard let self, let controller = self.reply.controller(id) else { return false }
+            return controller.resetSize(beside: self.reply.siblingFrame(of: id))
+        }
+        state.onTintReply = { [weak self] id, tone in
+            guard let self, let item = self.reply.controller(id) else { return false }
+            item.tint(tone, persist: false)
+            self.syncBackdropRefreshEngine()
+            if tone == .automatic {
+                self.sampleAutomaticFramesAfterSwitch()
+            }
+            return true
+        }
+        state.onPersistentReplyTone = { [weak self] tone in
+            guard let self else { return }
+            self.state.updateReplyPreferences(size: self.state.prefs.preferredReplySize, tone: tone)
+            if self.reply.preferredTone != tone || self.reply.hasActivePanelWithDifferentTone(tone) {
+                self.reply.applyPersistentTonePreference(tone, persist: false)
+                if tone == .automatic {
+                    self.sampleAutomaticFramesAfterSwitch()
+                }
+                self.syncBackdropRefreshEngine()
+            }
+        }
+        reply.backdropTone = { [weak self] rect, previous in
+            guard let self, !self.state.practiceMode,
+                  !self.state.prefs.usesWebRTCVoiceSession || self.state.prefs.allowsWebRTCScreen else { return nil }
+            // AppKit and Quartz use opposite vertical axes about the primary screen.
+            return self.state.replyBackdrop.tone(under: self.appKitRect(rect), previous: previous)
+        }
+        reply.needsBackdropRefresh = { [weak self] rect in
+            guard let self else { return false }
+            return self.state.replyBackdrop.needsRefresh(for: self.appKitRect(rect))
+        }
+        reply.onNeedBackdropSample = { [weak self] rect in
+            self?.requestBackdropSample(for: rect, afterAppSwitch: false)
+        }
+        state.replyBackdrop.observe { [weak self] in
+            if self?.reply.frame != nil { self?.reply.refreshTone(allowSample: false) }
+        }
+        state.onCircleRequest = { [weak self] in
+            guard let self, self.state.canCircle else { return }
+            self.popover.performClose(nil)
+            self.circlePicker.begin()
+        }
+        reply.onRead = { [weak self] id in self?.state.noteReplyInteraction(id) }
+        state.onCancelCircle = { [weak self] in self?.circlePicker.cancel() }
+        state.onClearCircles = { [weak self] in
+            guard let self else { return }
+            self.circleBoards.values.forEach { $0.clear() }
+            self.circleBoards.removeAll()
+        }
+        circlePicker.onSelection = { [weak self] id, rect, screen in
+            guard let self, self.state.canCircle else { return }
+            let key = NSValue(rect: screen)
+            let board = self.circleBoards[key] ?? AnnotationOverlayController()
+            self.circleBoards[key] = board
+            board.onExpired = { [weak self, weak board] in
+                guard let self, let board, self.circleBoards[key] === board else { return }
+                self.circleBoards[key] = nil
+                self.state.hasManualCircles = !self.circleBoards.isEmpty
+            }
+            board.addCircle(id, rect: rect, on: screen)
+            self.state.hasManualCircles = true
+            self.reply.avoid(self.appKitRect(rect))
+        }
+        // Coalesce bursts without adding an await, network request or screen
+        // capture to the planner, voice or input path.
+        replyCancellable = state.$bubbleReply
+            .dropFirst()
+            .throttle(for: .milliseconds(32), scheduler: RunLoop.main, latest: true)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.displayScreenReply() }
+        interactionCancellable = Publishers.CombineLatest4(state.$phase, state.$pending, state.$practiceMode, state.$passiveExecution)
+            .dropFirst()
+            .sink { [weak self] phase, pending, practice, passive in
+                guard let self else { return }
+                let canCircle = Session.allowsCircle(phase, pending: pending, practice: practice)
+                if !canCircle { self.circlePicker.cancel() }
+                if practice {
+                    self.cancelAllBackdropSamples()
+                    self.reply.hide()
+                }
+                let mode: ReplyInteractionMode
+                if pending != nil || practice {
+                    mode = .hidden
+                } else if phase == .executing && passive == nil {
+                    mode = .passThrough
+                } else {
+                    mode = .interactive
+                }
+                self.reply.setInteractionMode(mode)
+                self.progressOverlay.setSuspended(pending != nil || practice)
+                self.syncBackdropRefreshEngine()
+            }
+    }
+
+    private var shouldRunAdaptiveBackdropRefresh: Bool {
+        !reply.automaticFrames.isEmpty
+            && !state.busy
+            && !state.practiceMode
+            && (!state.prefs.usesWebRTCVoiceSession || state.prefs.allowsWebRTCScreen)
+    }
+
+    private func syncBackdropRefreshEngine() {
+        let shouldRun = shouldRunAdaptiveBackdropRefresh
+        backdropAXWatcher.setActive(shouldRun)
+        if !shouldRun {
+            backdropTickerTask?.cancel()
+            backdropTickerTask = nil
+            return
+        }
+        guard backdropTickerTask == nil else { return }
+        backdropTickerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(750))
+                } catch {
+                    break
+                }
+                guard let self, !Task.isCancelled else { break }
+                guard self.shouldRunAdaptiveBackdropRefresh else { break }
+                var seenDisplays = Set<CGDirectDisplayID>()
+                for frame in self.reply.automaticFrames {
+                    let quartzRect = self.appKitRect(frame)
+                    guard let displayID = self.displayID(forQuartzRect: quartzRect),
+                          seenDisplays.insert(displayID).inserted else { continue }
+                    await self.state.sampleReplyBackdropIfNeeded(for: quartzRect, force: true)
+                    guard !Task.isCancelled, self.shouldRunAdaptiveBackdropRefresh else { break }
+                    self.lastBackdropSampleTicks[displayID] = DispatchTime.now().uptimeNanoseconds
+                }
+                if !Task.isCancelled, self.reply.frame != nil {
+                    self.reply.refreshTone(allowSample: false)
+                }
+            }
+            if let self {
+                self.backdropTickerTask = nil
+                if !self.shouldRunAdaptiveBackdropRefresh {
+                    self.backdropAXWatcher.setActive(false)
+                }
+            }
+        }
+    }
+
+    private func stopBackdropRefreshEngine() {
+        backdropTickerTask?.cancel()
+        backdropTickerTask = nil
+        backdropAXWatcher.setActive(false)
+    }
+
+    private func displayID(forQuartzRect quartzRect: CGRect) -> CGDirectDisplayID? {
+        guard !quartzRect.isNull, !quartzRect.isEmpty,
+              quartzRect.minX.isFinite, quartzRect.minY.isFinite,
+              quartzRect.maxX.isFinite, quartzRect.maxY.isFinite else { return nil }
+        let mid = CGPoint(x: quartzRect.midX, y: quartzRect.midY)
+        var id: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(mid, 1, &id, &count) == .success, count > 0 else { return nil }
+        return id
+    }
+
+    private func cancelAllBackdropSamples() {
+        backdropSampleTasks.values.forEach { $0.task.cancel() }
+        backdropSampleTasks.removeAll()
+        latestBackdropSampleRect.removeAll()
+    }
+
+    private func sampleAutomaticFramesAfterSwitch() {
+        var seenDisplays = Set<CGDirectDisplayID>()
+        for frame in reply.automaticFrames {
+            let quartzRect = appKitRect(frame)
+            guard let displayID = displayID(forQuartzRect: quartzRect),
+                  seenDisplays.insert(displayID).inserted else { continue }
+            requestBackdropSample(for: frame, afterAppSwitch: true)
+        }
+    }
+
+    private func requestBackdropSample(for rect: CGRect, afterAppSwitch: Bool = false) {
+        guard !state.practiceMode,
+              !state.prefs.usesWebRTCVoiceSession || state.prefs.allowsWebRTCScreen else { return }
+        let quartzRect = appKitRect(rect)
+        guard let displayID = displayID(forQuartzRect: quartzRect) else { return }
+        latestBackdropSampleRect[displayID] = quartzRect
+        if !afterAppSwitch, backdropSampleTasks[displayID] != nil { return }
+        let previous = backdropSampleTasks[displayID]?.task
+        if afterAppSwitch { previous?.cancel() }
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if self?.backdropSampleTasks[displayID]?.id == token {
+                    self?.backdropSampleTasks[displayID] = nil
+                }
+            }
+            if afterAppSwitch {
+                _ = await previous?.result
+                guard let self, !Task.isCancelled else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let last = self.lastBackdropSampleTicks[displayID] ?? 0
+                let elapsed = now >= last ? (now - last) : 0
+                let remainingFrom260ms: UInt64 = (last > 0 && elapsed < 260_000_000) ? (260_000_000 - elapsed) : 0
+                let delayNs = max(160_000_000, remainingFrom260ms)
+                try? await Task.sleep(for: .nanoseconds(Int64(delayNs)))
+            } else {
+                guard let self, !Task.isCancelled else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let last = self.lastBackdropSampleTicks[displayID] ?? 0
+                let elapsed = now >= last ? (now - last) : 0
+                if last > 0 && elapsed < 260_000_000 {
+                    let delayNs = 260_000_000 - elapsed
+                    try? await Task.sleep(for: .nanoseconds(Int64(delayNs)))
+                }
+            }
+            guard let self, !Task.isCancelled,
+                  !self.state.practiceMode,
+                  !self.state.prefs.usesWebRTCVoiceSession || self.state.prefs.allowsWebRTCScreen else { return }
+            let targetRect = self.latestBackdropSampleRect[displayID] ?? quartzRect
+            await self.state.sampleReplyBackdropIfNeeded(for: targetRect, force: afterAppSwitch)
+            guard !Task.isCancelled else { return }
+            self.lastBackdropSampleTicks[displayID] = DispatchTime.now().uptimeNanoseconds
+            if self.backdropSampleTasks[displayID]?.id == token {
+                self.backdropSampleTasks[displayID] = nil
+            }
+            guard self.reply.frame != nil else { return }
+            self.reply.refreshTone(allowSample: false)
+        }
+        backdropSampleTasks[displayID] = (token, task)
+    }
+
+    private func appKitRect(_ rect: CGRect) -> CGRect {
+        CGRect(x: rect.minX, y: CGDisplayBounds(CGMainDisplayID()).height - rect.maxY,
+               width: rect.width, height: rect.height)
+    }
+
+    private func displayScreenReply(ephemeral: Bool? = nil) {
+        let value = state.bubbleReply.trimmed
+        guard !value.isEmpty, !state.practiceMode else { return }
+        let targets = state.annotations.reversed().map { appKitRect($0.rect) }
+        let target = targets.first
+        let point = target.map { CGPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main else { return }
+        let occupied = targets + [reserved, hud.isVisible ? hud.frame : nil,
+                        pointer.isVisible ? pointer.frame : nil, launcher.isVisible ? launcher.frame : nil]
+            .compactMap { $0 }
+        reply.show(value, id: state.replyRevision, on: screen, avoiding: occupied,
+                   color: state.replyColor, hasTarget: target != nil,
+                   ephemeral: ephemeral ?? state.replyIsEphemeral)
+        syncBackdropRefreshEngine()
+    }
+
     private func panel() -> Panel {
         let p = Panel(contentRect: .zero, styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
         // Visible to external screen recording / sharing; AI's own capture excludes AirCue via SCContentFilter(excludingApplications: ownApps).
@@ -526,7 +1153,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private func handleScreenChange() {
+        circlePicker.cancel()
+        state.invalidateBackdropShareableCache()
+        state.replyBackdrop.clear()
+        cancelAllBackdropSamples()
         state.clearAnnotations()
+        reply.screensChanged()
+        sampleAutomaticFramesAfterSwitch()
+        syncBackdropRefreshEngine()
         if hud.isVisible { displayStatus() }
         if launcher.isVisible {
             let r = visible
@@ -551,7 +1185,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     @objc func openMain() {
-        if !state.busy && !state.listening { hud.orderOut(nil) }
+        if !state.busy && !state.listening {
+            hud.orderOut(nil)
+            progressOverlay.updateAnchorRect(nil)
+        }
         closeLauncher(restoreFocus: false)
         syncReviewPanel()
         guard let button = status?.button else { return }
@@ -598,6 +1235,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     @objc func toggle() {
+        circlePicker.cancel()
         if launcher.isVisible {
             cancelLauncher()
             return
@@ -617,9 +1255,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             rootView: Launcher(state: state) { [weak self] in self?.cancelLauncher() }
         )
         hud.orderOut(nil)
+        progressOverlay.updateAnchorRect(nil)
         state.setLauncherActive(true)
         launcher.alphaValue = 1
         launcher.setFrame(NSRect(x: r.midX - 220, y: r.maxY - 12 - 46, width: 440, height: 46), display: true)
+        reply.avoid(launcher.frame)
         launcher.makeKeyAndOrderFront(nil)
     }
 
@@ -650,6 +1290,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             dismiss?.cancel()
             hud.alphaValue = 0
             hud.orderOut(nil)
+            progressOverlay.updateAnchorRect(nil)
             if launcher.isVisible {
                 closeLauncher(restoreFocus: false)
             } else {
@@ -669,12 +1310,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
     private func syncReviewPanel() {
         if state.pending != nil && !state.practiceMode {
+            // The interaction subscription temporarily orders the reply out.
+            // Keep the drag anchor and the in-progress text until review ends.
             let r = (reviewPanel.isVisible ? reviewPanel.screen?.visibleFrame : nil) ?? visible
             let frame = OverlayPlacement.reviewPanelFrame(visible: r, size: NSSize(width: 416, height: 438))
             reviewPanel.setFrame(frame, display: true)
             reviewPanel.alphaValue = 1
             reviewPanel.orderFrontRegardless()
         } else {
+            if reviewPanel.isVisible { displayScreenReply() }
             reviewPanel.orderOut(nil)
         }
     }
@@ -703,6 +1347,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             deferredHUDVisible = true
             hud.alphaValue = 0
             hud.orderOut(nil)
+            progressOverlay.updateAnchorRect(nil)
             return
         }
 
@@ -717,19 +1362,24 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             hud.setFrame(position, display: true)
         }
         hud.orderFrontRegardless()
+        progressOverlay.updateAnchorRect(hud.frame)
         if !state.busy && !state.listening && state.hudBanner.isEmpty {
             dismiss = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(8))
                 guard !Task.isCancelled else { return }
                 self?.hud.orderOut(nil)
+                self?.progressOverlay.updateAnchorRect(nil)
             }
         }
     }
 
     private func avoid(_ p: CGPoint) {
-        guard hud.isVisible else { return }
+        guard hud.isVisible || reply.frame != nil else { return }
         let pt = DesktopCapture.appKitPoint(p)
         let marker = NSRect(x: pt.x - 28, y: pt.y - 38, width: 66, height: 66)
+        if let reserved { reply.avoid(reserved) }
+        reply.avoid(marker)
+        guard hud.isVisible else { return }
         let collision = [reserved, marker].compactMap { $0 }
         guard collision.contains(where: { hud.frame.intersects($0) }) else { return }
         let position = OverlayPlacement.frame(
@@ -739,6 +1389,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             avoiding: collision
         )
         hud.setFrameOrigin(position.origin)
+        progressOverlay.updateAnchorRect(hud.frame)
     }
 
     private func mark(_ p: CGPoint) {
@@ -760,6 +1411,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         } else {
             pointer.setFrame(r, display: true)
             pointer.orderFrontRegardless()
+        }
+        if pointer.windowNumber > 0 {
+            PassThroughWindowRegistry.set(pointer.windowNumber, passThrough: true)
         }
     }
 
@@ -859,15 +1513,30 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        replyCancellable?.cancel()
+        interactionCancellable?.cancel()
+        prefsCancellable?.cancel()
+        backdropAXWatcher.stopAll()
+        stopBackdropRefreshEngine()
+        cancelAllBackdropSamples()
+        circlePicker.cancel()
+        circleBoards.values.forEach { $0.clear() }
+        circleBoards.removeAll()
+        reply.hide()
+        progressOverlay.hide()
         bannerCancellable?.cancel()
         dialogueCancellable?.cancel()
         pendingCancellable?.cancel()
         residentCancellable?.cancel()
         phaseCancellable?.cancel()
         annotationOverlay.clear()
+        if let p = pointer, p.windowNumber > 0 {
+            PassThroughWindowRegistry.set(p.windowNumber, passThrough: false)
+        }
         displayCursor?.stopAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
+        if let workspaceSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceSpaceObserver) }
         for obs in workspaceSessionObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         workspaceSessionObservers.removeAll()
         if let distributedLockObserver { DistributedNotificationCenter.default().removeObserver(distributedLockObserver) }
@@ -1298,6 +1967,22 @@ struct AirCueApp {
             return
         }
 
+        if args.contains("--probe-openai-live") {
+            let modelArg: String? = args.firstIndex(of: "--probe-openai-live").flatMap { idx in
+                let next = idx + 1
+                return next < args.count && !args[next].hasPrefix("--") ? args[next] : nil
+            }
+            let semaphore = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                await OpenAILiveProbe.run(modelArg: modelArg)
+                semaphore.signal()
+            }
+            while semaphore.wait(timeout: .now() + .milliseconds(25)) == .timedOut {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.025))
+            }
+            return
+        }
+
         if args.contains("--status") {
             #if AIRCUE_ISOLATED
             print("Isolated profile:", LocalFiles.defaultDirectory.path)
@@ -1308,7 +1993,7 @@ struct AirCueApp {
             #endif
             let active = p.activeProvider
             let visionKeyOK = active.isCredentialConfigured
-            let asrKeyOK = p.speechRoute == .system || Vault.speechConfigured(p.speechService)
+            let asrKeyOK = p.speechRoute == .system || Vault.speechConfigured(p.speechService, allowSharedLLMFallback: p.allowsSharedSpeechKeyFallback)
             let micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             print("Provider:", active.name, "Protocol:", active.apiProtocol.rawValue, "Model:", active.model.isEmpty ? "(unset)" : active.model, "Fallback:", active.fallbackModel.isEmpty ? "(none)" : active.fallbackModel)
             if active.isChatGPTSubscription {

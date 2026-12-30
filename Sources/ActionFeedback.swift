@@ -198,6 +198,7 @@ struct ActionFeedback: Sendable {
     var wasCompactPopoverToggle: Bool = false
     private let kind: Kind
     private let editingKey: Bool
+    private(set) var strokePatch: StrokePatch? = nil
 
     private static let editableRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
@@ -601,6 +602,7 @@ struct ActionFeedback: Sendable {
             guard nx.isFinite, ny.isFinite else { return nil }
             return CGPoint(x: min(1.0, max(0.0, nx)), y: min(1.0, max(0.0, ny)))
         }()
+        var patch: StrokePatch?
         func result(_ evidence: Evidence) -> Self {
             let classified = classifyProgressTier(
                 evidence: evidence,
@@ -621,7 +623,8 @@ struct ActionFeedback: Sendable {
                 progressTier: classified.tier,
                 wasCompactPopoverToggle: classified.wasCompactPopoverToggle,
                 kind: kind,
-                editingKey: editingKey
+                editingKey: editingKey,
+                strokePatch: patch
             )
         }
         let visual = !before.limitedSharing && !after.limitedSharing
@@ -654,7 +657,9 @@ struct ActionFeedback: Sendable {
             if before.ax.items.map(\.label) != after.ax.items.map(\.label) { return result(.controls) }
             return result(.unchanged)
         }
-        if region.differs(before, after, total: total, editingKey: editingKey) { return result(region.evidence) }
+        if region.differs(before, after, total: total, editingKey: editingKey, strokePatch: &patch, stroke: kind == .stroke) {
+            return result(region.evidence)
+        }
         if (kind == .drag || kind == .stroke), total > 0.0012 {
             return result(.screen)
         }
@@ -1141,7 +1146,8 @@ struct ActionFeedback: Sendable {
             return counts
         }
 
-        func differs(_ before: Observation, _ after: Observation, total: Double, editingKey: Bool = false) -> Bool {
+        func differs(_ before: Observation, _ after: Observation, total: Double, editingKey: Bool,
+                     strokePatch: inout StrokePatch?, stroke: Bool) -> Bool {
             switch self {
             case .point(let point):
                 let a = before.picture.patch(point, in: before.bounds)
@@ -1198,7 +1204,11 @@ struct ActionFeedback: Sendable {
                 }
                 guard let a = sample(before), let b = sample(after) else { return false }
                 let editorThreshold = editingKey ? 0.016 : 0.001
-                return Core.change(a, b) > (type == .editor ? editorThreshold : 0.003)
+                let changed = Core.change(a, b) > (type == .editor ? editorThreshold : 0.003)
+                if stroke && type == .target {
+                    strokePatch = StrokePatch(rect: rect, before: a, after: b)
+                }
+                return changed
             case .workspace(let rect):
                 if rect.close(to: before.bounds, tolerance: 2) {
                     return total > 0.00012

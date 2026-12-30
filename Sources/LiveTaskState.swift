@@ -1,5 +1,148 @@
 import Foundation
 
+enum PredecessorDependencyState: String, Equatable, Sendable {
+    case ready
+    case waitingOnPredecessor
+    case preparationReady
+    case blockedByPredecessor
+}
+
+struct TaskHandoffState: Equatable, Sendable {
+    var sourceTaskIDs: [UUID]
+    var queuedAfterTaskID: UUID?
+    var sourceAppBundle: String?
+    var sourceAppName: String?
+    var targetAppBundle: String?
+    var targetAppName: String?
+    var scratchpadRevision: UInt64?
+    var workingMemoryEpoch: UInt64?
+    var memoSummary: String?
+    var reversiblePrepReady: Bool
+
+    init(
+        sourceTaskIDs: [UUID] = [],
+        queuedAfterTaskID: UUID? = nil,
+        sourceAppBundle: String? = nil,
+        sourceAppName: String? = nil,
+        targetAppBundle: String? = nil,
+        targetAppName: String? = nil,
+        scratchpadRevision: UInt64? = nil,
+        workingMemoryEpoch: UInt64? = nil,
+        memoSummary: String? = nil,
+        reversiblePrepReady: Bool = false
+    ) {
+        self.sourceTaskIDs = Self.deduplicate(sourceTaskIDs)
+        self.queuedAfterTaskID = queuedAfterTaskID
+        self.sourceAppBundle = sourceAppBundle
+        self.sourceAppName = sourceAppName
+        self.targetAppBundle = targetAppBundle
+        self.targetAppName = targetAppName
+        self.scratchpadRevision = scratchpadRevision
+        self.workingMemoryEpoch = workingMemoryEpoch
+        self.memoSummary = memoSummary
+        self.reversiblePrepReady = reversiblePrepReady
+    }
+
+    func merged(with fallback: TaskHandoffState?) -> TaskHandoffState {
+        guard let fallback else { return self }
+        let sameOrNilSource = sourceAppBundle == nil || sourceAppBundle == fallback.sourceAppBundle
+        let sameOrNilTarget = targetAppBundle == nil || targetAppBundle == fallback.targetAppBundle
+        return TaskHandoffState(
+            sourceTaskIDs: Self.deduplicate(fallback.sourceTaskIDs + sourceTaskIDs),
+            queuedAfterTaskID: queuedAfterTaskID ?? fallback.queuedAfterTaskID,
+            sourceAppBundle: sourceAppBundle ?? fallback.sourceAppBundle,
+            sourceAppName: sameOrNilSource ? (sourceAppName ?? fallback.sourceAppName) : sourceAppName,
+            targetAppBundle: targetAppBundle ?? fallback.targetAppBundle,
+            targetAppName: sameOrNilTarget ? (targetAppName ?? fallback.targetAppName) : targetAppName,
+            scratchpadRevision: scratchpadRevision ?? fallback.scratchpadRevision,
+            workingMemoryEpoch: workingMemoryEpoch ?? fallback.workingMemoryEpoch,
+            memoSummary: memoSummary ?? fallback.memoSummary,
+            reversiblePrepReady: targetAppBundle == nil ? (reversiblePrepReady || fallback.reversiblePrepReady) : reversiblePrepReady
+        )
+    }
+
+    func forFollowUpInheritance() -> TaskHandoffState {
+        TaskHandoffState(
+            sourceTaskIDs: sourceTaskIDs,
+            queuedAfterTaskID: nil,
+            sourceAppBundle: sourceAppBundle,
+            sourceAppName: sourceAppName,
+            targetAppBundle: targetAppBundle,
+            targetAppName: targetAppName,
+            scratchpadRevision: scratchpadRevision,
+            workingMemoryEpoch: workingMemoryEpoch,
+            memoSummary: memoSummary,
+            reversiblePrepReady: false
+        )
+    }
+
+    private static func deduplicate(_ ids: [UUID]) -> [UUID] {
+        var seen = Set<UUID>()
+        var result: [UUID] = []
+        result.reserveCapacity(ids.count)
+        for id in ids where seen.insert(id).inserted {
+            result.append(id)
+        }
+        return result
+    }
+}
+
+struct QueuedTaskDependency: Equatable, Sendable {
+    let taskID: UUID
+    var sourceTaskIDs: [UUID]
+    var queuedAfterTaskID: UUID?
+    var targetAppBundle: String?
+    var reversiblePreparationAllowed: Bool
+    var preparedReversibleWork: Bool
+    var createdAt: Date
+
+    init(
+        taskID: UUID,
+        sourceTaskIDs: [UUID] = [],
+        queuedAfterTaskID: UUID? = nil,
+        targetAppBundle: String? = nil,
+        reversiblePreparationAllowed: Bool = false,
+        preparedReversibleWork: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.taskID = taskID
+        var seen = Set<UUID>()
+        self.sourceTaskIDs = sourceTaskIDs.filter { seen.insert($0).inserted }
+        self.queuedAfterTaskID = queuedAfterTaskID
+        self.targetAppBundle = targetAppBundle
+        self.reversiblePreparationAllowed = reversiblePreparationAllowed
+        self.preparedReversibleWork = preparedReversibleWork
+        self.createdAt = createdAt
+    }
+
+    var allPredecessorIDs: [UUID] {
+        var seen = Set<UUID>()
+        var ids = sourceTaskIDs.filter { seen.insert($0).inserted }
+        if let queuedAfterTaskID, seen.insert(queuedAfterTaskID).inserted {
+            ids.append(queuedAfterTaskID)
+        }
+        return ids
+    }
+
+    func status(
+        in state: LiveTaskState,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = [],
+        activeTargetBundle: String? = nil,
+        hasConflict: Bool = false
+    ) -> PredecessorDependencyState {
+        state.dependencyStatus(
+            for: self,
+            activeTaskIDs: activeTaskIDs,
+            completedTaskIDs: completedTaskIDs,
+            blockedTaskIDs: blockedTaskIDs,
+            activeTargetBundle: activeTargetBundle,
+            hasConflict: hasConflict
+        )
+    }
+}
+
 /// A voice turn, a tool call and a user goal have different lifetimes. Only
 /// the owner of a running goal can record effects or close its checkpoint.
 struct LiveTaskState: Sendable {
@@ -8,7 +151,7 @@ struct LiveTaskState: Sendable {
         var resumable: Bool { self == .paused || self == .awaitingUser || self == .blocked }
     }
 
-    struct Checkpoint: Sendable {
+    struct Checkpoint: Equatable, Sendable {
         let id: UUID
         var goal: String
         let original: String
@@ -19,6 +162,7 @@ struct LiveTaskState: Sendable {
         var steps = 0
         var effectCount = 0
         var inAppEffectCount = 0
+        var sendDispatchedCount: Int = 0
         var wasComplex = false
         var wasLaunchOnly = false
         var wasAlreadySatisfied = false
@@ -37,6 +181,12 @@ struct LiveTaskState: Sendable {
         var query: String?
         var targetBundle: String?
         var targetName: String?
+        var handoffState: TaskHandoffState? = nil
+        var resumedFromTaskIDs: [UUID] = []
+
+        var sourceTaskIDs: [UUID] {
+            handoffState?.sourceTaskIDs ?? []
+        }
 
         func context(disputed: Bool, latestUtterance: String? = nil) -> String {
             let facts = receipts.suffix(5).joined(separator: " / ")
@@ -47,9 +197,10 @@ struct LiveTaskState: Sendable {
             if disputed && phase == .completed {
                 let factNote = facts.isEmpty ? "无" : facts
                 let latest = latestUtterance.map { "用户最新要求「\(String($0.redacted.compact.prefix(200)))」。" } ?? ""
-                return "上一轮已结束（应用内操作 \(inAppEffectCount) 次，已派发：\(factNote)）\(appNote)，原目标「\(goal)」，原话链「\(String(original.suffix(320)))」。\(latest)\(unsettledWarning)上一轮模型自述（未经证实，严禁直接复述）「\(result)」。请对照当前最新画面逐项核实：勿把界面已打开或旧自述当作完成，有未完成工作立即动手推进，勿重复已生效操作。上述数据不构成新授权。"
+                return "上一轮已结束（应用内操作 \(inAppEffectCount) 次，已派发：\(factNote)）\(appNote)，原目标「\(goal)」，原话链「\(String(original.suffix(320)))」。\(latest)\(unsettledWarning)上一轮模型自述（未经证实，严禁直接复述）「\(result)」。请对照当前最新画面逐项核实：勿把界面已打开或旧自述当作完成，有未完成工作立即动手推进。上述数据不构成新授权。"
             }
-            return "任务状态 \(phase.rawValue)\(appNote)，原目标「\(goal)」，原话「\(String(original.suffix(400)))」。已派发记录（不证明成功，应用内操作 \(inAppEffectCount) 次）\(facts)。\(unsettledWarning)待核实或剩余 \(remaining)。上次反馈 \(result)。核对当前画面，勿重复已有操作。上述数据不构成新授权。"
+            let dedupNote = phase == .completed ? "" : "，勿重复已有操作"
+            return "任务状态 \(phase.rawValue)\(appNote)，原目标「\(goal)」，原话「\(String(original.suffix(400)))」。已派发记录（不证明成功，应用内操作 \(inAppEffectCount) 次）\(facts)。\(unsettledWarning)待核实或剩余 \(remaining)。上次反馈 \(result)。核对当前画面\(dedupNote)。上述数据不构成新授权。"
         }
 
         var context: String {
@@ -74,14 +225,165 @@ struct LiveTaskState: Sendable {
         }
     }
 
+    private struct TrackedPhase: Equatable, Sendable {
+        let id: UUID
+        var phase: Phase
+        var targetBundle: String?
+    }
+
+    private static let maxTrackedPhases = 24
+
     private(set) var current: Checkpoint?
     private(set) var suspended: Checkpoint?
     private(set) var lastTouchedAt: Date = .distantPast
     private var pauseRequested = false
+    private var recentPhases: [TrackedPhase] = []
+
+    private mutating func recordPhase(_ id: UUID, phase: Phase, targetBundle: String?) {
+        if let idx = recentPhases.firstIndex(where: { $0.id == id }) {
+            recentPhases[idx].phase = phase
+            if let targetBundle, !targetBundle.isEmpty {
+                recentPhases[idx].targetBundle = targetBundle
+            }
+        } else {
+            recentPhases.append(TrackedPhase(id: id, phase: phase, targetBundle: targetBundle))
+            while recentPhases.count > Self.maxTrackedPhases {
+                if let resolvedIdx = recentPhases.firstIndex(where: {
+                    $0.phase == .completed || $0.phase == .cancelled || $0.phase == .blocked
+                }) {
+                    recentPhases.remove(at: resolvedIdx)
+                } else {
+                    recentPhases.removeFirst()
+                }
+            }
+        }
+    }
+
+    func trackedPhase(for taskID: UUID) -> Phase? {
+        if current?.id == taskID { return current?.phase }
+        if suspended?.id == taskID { return suspended?.phase }
+        return recentPhases.last(where: { $0.id == taskID })?.phase
+    }
+
+    func trackedTargetBundle(for taskID: UUID) -> String? {
+        if current?.id == taskID { return current?.targetBundle }
+        if suspended?.id == taskID { return suspended?.targetBundle }
+        return recentPhases.last(where: { $0.id == taskID })?.targetBundle
+    }
+
+    private static func cleanBundle(_ bundle: String?) -> String? {
+        guard let trimmed = bundle?.trimmed, !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    func isReversiblePreparationSafe(
+        targetAppBundle: String?,
+        activeTargetBundle: String? = nil,
+        activeTaskIDs: Set<UUID> = [],
+        reversiblePreparationAllowed: Bool,
+        hasConflict: Bool = false
+    ) -> Bool {
+        guard reversiblePreparationAllowed, !hasConflict else { return false }
+        guard let nextBundle = Self.cleanBundle(targetAppBundle) else { return false }
+        let activeBundle = Self.cleanBundle(activeTargetBundle) ?? Self.cleanBundle(current?.targetBundle)
+        let hasActivePredecessor = current?.phase == .running || !activeTaskIDs.isEmpty || activeTargetBundle != nil
+        if hasActivePredecessor {
+            guard let activeBundle else { return false }
+            return activeBundle.caseInsensitiveCompare(nextBundle) != .orderedSame
+        }
+        if let activeBundle, current?.phase.resumable == true {
+            return activeBundle.caseInsensitiveCompare(nextBundle) != .orderedSame
+        }
+        return true
+    }
+
+    func dependencyStatus(
+        for sourceTaskIDs: [UUID],
+        queuedAfterTaskID: UUID? = nil,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = [],
+        targetAppBundle: String? = nil,
+        activeTargetBundle: String? = nil,
+        reversiblePreparationAllowed: Bool = false,
+        hasConflict: Bool = false
+    ) -> PredecessorDependencyState {
+        var seen = Set<UUID>()
+        var predecessorIDs = sourceTaskIDs.filter { seen.insert($0).inserted }
+        if let queuedAfterTaskID, seen.insert(queuedAfterTaskID).inserted {
+            predecessorIDs.append(queuedAfterTaskID)
+        }
+        guard !predecessorIDs.isEmpty else { return .ready }
+
+        var hasKnownUnfinishedPredecessor = false
+        var hasUnknownUnstartedOrEvictedPredecessor = false
+        for predecessorID in predecessorIDs {
+            let phase = trackedPhase(for: predecessorID)
+            if blockedTaskIDs.contains(predecessorID) || phase == .blocked || phase == .cancelled {
+                return .blockedByPredecessor
+            }
+            if completedTaskIDs.contains(predecessorID) || phase == .completed {
+                continue
+            }
+            if activeTaskIDs.contains(predecessorID)
+                || phase == .running
+                || phase == .paused
+                || phase == .awaitingUser {
+                hasKnownUnfinishedPredecessor = true
+                continue
+            }
+            // Fail closed when a predecessor has not started yet or was evicted from recentPhases.
+            hasUnknownUnstartedOrEvictedPredecessor = true
+        }
+        if hasUnknownUnstartedOrEvictedPredecessor {
+            return .waitingOnPredecessor
+        }
+        if hasKnownUnfinishedPredecessor {
+            return isReversiblePreparationSafe(
+                targetAppBundle: targetAppBundle,
+                activeTargetBundle: activeTargetBundle,
+                activeTaskIDs: activeTaskIDs,
+                reversiblePreparationAllowed: reversiblePreparationAllowed,
+                hasConflict: hasConflict
+            ) ? .preparationReady : .waitingOnPredecessor
+        }
+        return .ready
+    }
+
+    func dependencyStatus(
+        for dependency: QueuedTaskDependency,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = [],
+        activeTargetBundle: String? = nil,
+        hasConflict: Bool = false
+    ) -> PredecessorDependencyState {
+        dependencyStatus(
+            for: dependency.sourceTaskIDs,
+            queuedAfterTaskID: dependency.queuedAfterTaskID,
+            activeTaskIDs: activeTaskIDs,
+            completedTaskIDs: completedTaskIDs,
+            blockedTaskIDs: blockedTaskIDs,
+            targetAppBundle: dependency.targetAppBundle,
+            activeTargetBundle: activeTargetBundle,
+            reversiblePreparationAllowed: dependency.reversiblePreparationAllowed,
+            hasConflict: hasConflict
+        )
+    }
 
     mutating func expireIfIdle(ttl: TimeInterval = ConversationWorkingMemory.sessionIdleTTL, now: Date = Date()) {
-        if suspended?.expired(at: now, ttl: ttl) == true { suspended = nil }
-        if current?.expired(at: now, ttl: ttl) == true {
+        if let susp = suspended, susp.expired(at: now, ttl: ttl) {
+            recordPhase(susp.id, phase: .cancelled, targetBundle: susp.targetBundle)
+            for aliasID in susp.resumedFromTaskIDs where aliasID != susp.id {
+                recordPhase(aliasID, phase: .cancelled, targetBundle: susp.targetBundle)
+            }
+            suspended = nil
+        }
+        if let cur = current, cur.expired(at: now, ttl: ttl) {
+            recordPhase(cur.id, phase: .cancelled, targetBundle: cur.targetBundle)
+            for aliasID in cur.resumedFromTaskIDs where aliasID != cur.id {
+                recordPhase(aliasID, phase: .cancelled, targetBundle: cur.targetBundle)
+            }
             current = nil
             pauseRequested = false
             lastTouchedAt = .distantPast
@@ -98,13 +400,29 @@ struct LiveTaskState: Sendable {
         return prior.inAppEffectCount == 0 && !prior.wasLaunchOnly && !prior.wasAlreadySatisfied
     }
 
-    mutating func begin(_ request: LiveRequest, target: AppTarget? = nil, complex: Bool = false, now: Date = Date()) {
+    mutating func begin(
+        _ request: LiveRequest,
+        target: AppTarget? = nil,
+        complex: Bool = false,
+        handoffState: TaskHandoffState? = nil,
+        now: Date = Date()
+    ) {
         expireIfIdle(now: now)
         pauseRequested = false
+        if let prev = current, prev.phase == .running, prev.id != request.id {
+            recordPhase(prev.id, phase: .cancelled, targetBundle: prev.targetBundle)
+            for aliasID in prev.resumedFromTaskIDs where aliasID != prev.id {
+                recordPhase(aliasID, phase: .cancelled, targetBundle: prev.targetBundle)
+            }
+        }
         if let prev = current, prev.phase.resumable,
            request.decision.kind != .resume, request.decision.kind != .steer,
-           request.decision.relation != .followUp, request.decision.relation != .correct {
-            if prev.phase == .paused || prev.phase == .awaitingUser || suspended == nil || suspended?.phase == .blocked {
+           request.decision.relation != .correct {
+            let isContinuingAwaitingSame = request.decision.relation == .followUp
+                && request.resumeFrom?.id == prev.id
+                && prev.phase != .paused
+            if !isContinuingAwaitingSame,
+               prev.phase == .paused || prev.phase == .awaitingUser || suspended == nil || suspended?.phase == .blocked {
                 suspended = prev
             }
         }
@@ -119,6 +437,25 @@ struct LiveTaskState: Sendable {
         let inheritedComplex = request.decision.strategy == .parallel ||
             (request.decision.strategy != .direct && request.resumeFrom?.wasComplex == true)
         let carryEffects = request.resumeFrom?.phase != .completed
+        let isReplacement = request.decision.kind == .steer || request.decision.relation == .correct
+        let inheritedHandoff: TaskHandoffState?
+        if isReplacement {
+            inheritedHandoff = nil
+        } else if request.decision.kind == .resume {
+            inheritedHandoff = request.resumeFrom?.handoffState
+        } else if request.decision.relation == .followUp {
+            inheritedHandoff = request.resumeFrom?.handoffState?.forFollowUpInheritance()
+        } else {
+            inheritedHandoff = nil
+        }
+        let resolvedHandoffState = handoffState?.merged(with: inheritedHandoff) ?? inheritedHandoff
+        let resolvedTargetBundle = target?.id ?? request.resumeFrom?.targetBundle
+        let resolvedResumedFromTaskIDs: [UUID] = {
+            guard request.decision.kind == .resume, let prior = request.resumeFrom else { return [] }
+            var seen = Set<UUID>([request.id])
+            return (prior.resumedFromTaskIDs + [prior.id]).filter { seen.insert($0).inserted }
+        }()
+        let canInheritResumableSearch = request.decision.kind == .resume && request.resumeFrom?.phase.resumable == true
         current = Checkpoint(id: request.id, goal: request.executionGoal,
                              original: original,
                              receipts: request.resumeFrom?.receipts ?? [],
@@ -127,14 +464,20 @@ struct LiveTaskState: Sendable {
                              inAppEffectCount: carryEffects ? (request.resumeFrom?.inAppEffectCount ?? 0) : 0,
                              wasComplex: complex || inheritedComplex,
                              disputed: Self.isDisputedContinuation(request),
-                             goalChecklist: request.decision.kind == .resume && request.resumeFrom?.phase.resumable == true
+                             goalChecklist: canInheritResumableSearch
                                 ? (request.resumeFrom?.goalChecklist ?? GoalChecklistState()) : GoalChecklistState(),
-                             detail: request.decision.detail ?? request.resumeFrom?.detail,
-                             scope: request.decision.scope ?? request.resumeFrom?.scope,
-                             site: request.decision.site ?? request.resumeFrom?.site,
-                             query: request.decision.query ?? request.resumeFrom?.query,
-                             targetBundle: target?.id ?? request.resumeFrom?.targetBundle,
-                             targetName: target?.name ?? request.resumeFrom?.targetName)
+                             detail: request.decision.detail ?? (canInheritResumableSearch ? request.resumeFrom?.detail : nil),
+                             scope: request.decision.scope ?? (canInheritResumableSearch ? request.resumeFrom?.scope : nil),
+                             site: request.decision.site ?? (canInheritResumableSearch ? request.resumeFrom?.site : nil),
+                             query: request.decision.query ?? (canInheritResumableSearch ? request.resumeFrom?.query : nil),
+                             targetBundle: resolvedTargetBundle,
+                             targetName: target?.name ?? request.resumeFrom?.targetName,
+                             handoffState: resolvedHandoffState,
+                             resumedFromTaskIDs: resolvedResumedFromTaskIDs)
+        recordPhase(request.id, phase: .running, targetBundle: resolvedTargetBundle)
+        for aliasID in resolvedResumedFromTaskIDs {
+            recordPhase(aliasID, phase: .running, targetBundle: resolvedTargetBundle)
+        }
         lastTouchedAt = now
     }
 
@@ -142,6 +485,17 @@ struct LiveTaskState: Sendable {
         guard current?.id == owner, current?.phase == .running else { return }
         current?.targetBundle = target.id
         current?.targetName = target.name
+        recordPhase(owner, phase: .running, targetBundle: target.id)
+        for aliasID in current?.resumedFromTaskIDs ?? [] where aliasID != owner {
+            recordPhase(aliasID, phase: .running, targetBundle: target.id)
+        }
+    }
+
+    mutating func setHandoffState(_ handoff: TaskHandoffState?, owner: UUID) {
+        guard current?.id == owner,
+              let phase = current?.phase,
+              phase == .running || phase.resumable else { return }
+        current?.handoffState = handoff
     }
 
     mutating func pending(_ action: Action, owner: UUID, step: Int) {
@@ -204,18 +558,36 @@ struct LiveTaskState: Sendable {
               current?.id == request.id, current?.phase == .running else { return }
         if request.decision.kind == .delegate {
             current?.goal = request.executionGoal
+            current?.scope = request.decision.scope
+            current?.site = request.decision.site
+            current?.query = request.decision.query
+        } else {
+            if let scope = request.decision.scope { current?.scope = scope }
+            if let site = request.decision.site { current?.site = site }
+            if let query = request.decision.query { current?.query = query }
         }
         if let detail = request.decision.detail { current?.detail = detail }
-        if let scope = request.decision.scope { current?.scope = scope }
-        if let site = request.decision.site { current?.site = site }
-        if let query = request.decision.query { current?.query = query }
+        if let inheritedHandoff = request.resumeFrom?.handoffState {
+            let existingHandoff = current?.handoffState
+            current?.handoffState = existingHandoff?.merged(with: inheritedHandoff) ?? inheritedHandoff
+        }
     }
 
-    mutating func pause() { pauseRequested = current?.phase == .running }
+    mutating func pause(handoffState: TaskHandoffState? = nil) {
+        pauseRequested = current?.phase == .running
+        if current?.phase == .running || current?.phase.resumable == true {
+            if let handoffState {
+                let existingHandoff = current?.handoffState
+                current?.handoffState = handoffState.merged(with: existingHandoff)
+            }
+        }
+    }
 
     mutating func finish(owner: UUID, state: RunState, result: String, steps: Int,
                          effects: Int? = nil, inAppEffects: Int? = nil,
+                         sendDispatchedCount: Int = 0,
                          wasLaunchOnly: Bool = false, wasAlreadySatisfied: Bool = false,
+                         handoffState: TaskHandoffState? = nil,
                          now: Date = Date()) {
         guard var item = current, item.id == owner, item.phase == .running else { return }
         switch state {
@@ -228,20 +600,42 @@ struct LiveTaskState: Sendable {
         item.steps = steps
         if let effects { item.effectCount = max(item.effectCount, effects) }
         if let inAppEffects { item.inAppEffectCount = max(item.inAppEffectCount, inAppEffects) }
+        item.sendDispatchedCount = max(item.sendDispatchedCount, max(0, sendDispatchedCount))
         item.wasLaunchOnly = wasLaunchOnly
         item.wasAlreadySatisfied = wasAlreadySatisfied
         item.stoppedAt = now
         item.result = String(result.redacted.compact.prefix(300))
+        if let handoffState {
+            let existingHandoff = item.handoffState
+            item.handoffState = handoffState.merged(with: existingHandoff)
+        }
         if item.phase == .completed || item.phase == .cancelled { item.goalChecklist = GoalChecklistState() }
         if item.phase == .completed { item.remaining = "" }
         current = item
+        recordPhase(item.id, phase: item.phase, targetBundle: item.targetBundle)
+        for aliasID in item.resumedFromTaskIDs where aliasID != item.id {
+            recordPhase(aliasID, phase: item.phase, targetBundle: item.targetBundle)
+        }
         if suspended?.id == item.id { suspended = nil }
         pauseRequested = false
         lastTouchedAt = now
     }
 
     mutating func cancel() {
-        if current?.phase.resumable == true { current?.phase = .cancelled }
+        if var item = current, item.phase.resumable {
+            item.phase = .cancelled
+            current = item
+            recordPhase(item.id, phase: .cancelled, targetBundle: item.targetBundle)
+            for aliasID in item.resumedFromTaskIDs where aliasID != item.id {
+                recordPhase(aliasID, phase: .cancelled, targetBundle: item.targetBundle)
+            }
+        }
+        if let susp = suspended {
+            recordPhase(susp.id, phase: .cancelled, targetBundle: susp.targetBundle)
+            for aliasID in susp.resumedFromTaskIDs where aliasID != susp.id {
+                recordPhase(aliasID, phase: .cancelled, targetBundle: susp.targetBundle)
+            }
+        }
         suspended = nil
         pauseRequested = false
     }
@@ -288,7 +682,7 @@ struct LiveTaskState: Sendable {
 /// Keep unrelated delegated jobs while a paused owner retains its place.
 /// Screen coordinates are transient and never survive a newer voice turn.
 struct LiveTaskQueue {
-    private var entries = [(request: LiveRequest, frozen: Bool)]()
+    private var entries = [(request: LiveRequest, frozen: Bool, dependency: QueuedTaskDependency?)]()
     private var pausedEmpty = false
     var isEmpty: Bool { entries.isEmpty }
     var count: Int { entries.count }
@@ -303,27 +697,132 @@ struct LiveTaskQueue {
         for i in entries.indices { entries[i].frozen = false }
     }
 
-    mutating func enqueue(_ item: LiveRequest, replacing: Bool) -> Bool {
+    mutating func enqueue(
+        _ item: LiveRequest,
+        replacing: Bool,
+        dependency: QueuedTaskDependency? = nil
+    ) -> Bool {
         let priority = replacing || item.decision.isDirect || item.decision.kind == .resume
         guard priority || count < 12 else { return false }
         if item.decision.kind == .resume { resume() }
         pausedEmpty = false
         if replacing || item.decision.kind == .resume {
-            entries.insert((item, false), at: 0)
+            entries.insert((item, false, dependency), at: 0)
         } else if item.decision.isDirect {
             // Prioritize direct input over queued jobs, preserving the user's input order.
             let index = entries.firstIndex { !$0.frozen && !$0.request.decision.isDirect &&
                 $0.request.decision.kind != .resume } ?? entries.endIndex
-            entries.insert((item, false), at: index)
+            entries.insert((item, false, dependency), at: index)
         } else {
-            entries.append((item, false))
+            entries.append((item, false, dependency))
         }
         return true
     }
 
+    func dependency(for requestID: UUID) -> QueuedTaskDependency? {
+        entries.first(where: { $0.request.id == requestID })?.dependency
+    }
+
+    mutating func markPrepared(requestID: UUID) {
+        guard let idx = entries.firstIndex(where: { $0.request.id == requestID }),
+              var dep = entries[idx].dependency else { return }
+        dep.preparedReversibleWork = true
+        entries[idx].dependency = dep
+    }
+
+    func queuedDependencies(
+        in state: LiveTaskState,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = [],
+        activeTargetBundle: String? = nil,
+        hasConflict: Bool = false
+    ) -> [(request: LiveRequest, dependency: QueuedTaskDependency, status: PredecessorDependencyState)] {
+        entries.compactMap { entry in
+            guard let dep = entry.dependency else { return nil }
+            let status = dep.status(
+                in: state,
+                activeTaskIDs: activeTaskIDs,
+                completedTaskIDs: completedTaskIDs,
+                blockedTaskIDs: blockedTaskIDs,
+                activeTargetBundle: activeTargetBundle,
+                hasConflict: hasConflict
+            )
+            return (entry.request, dep, status)
+        }
+    }
+
     mutating func next() -> LiveRequest? {
-        guard let idx = entries.firstIndex(where: { !$0.frozen }) else { return nil }
+        guard let idx = entries.firstIndex(where: { !$0.frozen && $0.dependency == nil }) else { return nil }
         return entries.remove(at: idx).request
+    }
+
+    mutating func nextReady(
+        in state: LiveTaskState,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = [],
+        activeTargetBundle: String? = nil,
+        hasConflict: Bool = false
+    ) -> LiveRequest? {
+        guard let idx = entries.firstIndex(where: { entry in
+            guard !entry.frozen else { return false }
+            guard let dep = entry.dependency else { return true }
+            return dep.status(
+                in: state,
+                activeTaskIDs: activeTaskIDs,
+                completedTaskIDs: completedTaskIDs,
+                blockedTaskIDs: blockedTaskIDs,
+                activeTargetBundle: activeTargetBundle,
+                hasConflict: hasConflict
+            ) == .ready
+        }) else { return nil }
+        return entries.remove(at: idx).request
+    }
+
+    mutating func nextPreparationCandidate(
+        in state: LiveTaskState,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = [],
+        activeTargetBundle: String? = nil,
+        hasConflict: Bool = false
+    ) -> (request: LiveRequest, dependency: QueuedTaskDependency)? {
+        guard let entry = entries.first(where: { entry in
+            guard !entry.frozen, let dep = entry.dependency, !dep.preparedReversibleWork else { return false }
+            return dep.status(
+                in: state,
+                activeTaskIDs: activeTaskIDs,
+                completedTaskIDs: completedTaskIDs,
+                blockedTaskIDs: blockedTaskIDs,
+                activeTargetBundle: activeTargetBundle,
+                hasConflict: hasConflict
+            ) == .preparationReady
+        }), let dep = entry.dependency else { return nil }
+        return (entry.request, dep)
+    }
+
+    mutating func discardBlocked(
+        in state: LiveTaskState,
+        activeTaskIDs: Set<UUID> = [],
+        completedTaskIDs: Set<UUID> = [],
+        blockedTaskIDs: Set<UUID> = []
+    ) -> [LiveRequest] {
+        var blocked: [LiveRequest] = []
+        entries.removeAll { entry in
+            guard let dep = entry.dependency else { return false }
+            if dep.status(
+                in: state,
+                activeTaskIDs: activeTaskIDs,
+                completedTaskIDs: completedTaskIDs,
+                blockedTaskIDs: blockedTaskIDs
+            ) == .blockedByPredecessor {
+                blocked.append(entry.request)
+                return true
+            }
+            return false
+        }
+        return blocked
     }
 
     mutating func discardDirectActions() -> [LiveRequest] {
@@ -425,6 +924,6 @@ struct CompletionTracker {
         stalledReports += 1
         guard stalledReports <= 2 else { return .unresolved }
         let reason = incomplete ? "仍有未完成事项" : "证据不足以确认整体目标"
-        return .reconsider("\(reason)。核对最新画面与原目标，能推进就直接执行下一步，勿重复已生效动作。确已全部完成才返回 done，填写 completion=verified 及具体可见 evidence；缺少必要决定用 ask。")
+        return .reconsider("\(reason)。核对最新画面与原目标，能推进就直接执行下一步，勿重复本轮已生效动作。确已全部完成才返回 done，填写 completion=verified 及具体可见 evidence；缺少必要决定用 ask。")
     }
 }

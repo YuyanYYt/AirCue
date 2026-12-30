@@ -135,6 +135,7 @@ import Foundation
         // Wave 2: 3-Tier ExecutionOutcome, Dual-Track Cycle Detector v2, ProgressGuard & Two-Tier LiveAdvisory
         try testWave2ProgressTierPopoverMaskAndZeroAXAntiFalseDemotion()
         try testWave2FastBurstCycleDetectorPaintingS026C1AndPrepStreaks()
+        try testRepeatedStrokeAcrossSteer()
         try testWave2ProgressGuardAntiSelfUnlockAndCrossSteerCarryover()
         try testWave2UnifiedWorkBoundaryAndDualTierLiveAdvisory()
 
@@ -765,6 +766,204 @@ import Foundation
                   "7 distinct prep clicks reach diagnostic threshold with 0 oscillation")
     }
 
+    private static func testRepeatedStrokeAcrossSteer() throws {
+        let stroke = Action(kind: .stroke, points: [UnitPoint(100, 500), UnitPoint(900, 500)], smooth: false)
+        let blank = try makeObs()
+        func painted(_ luma: UInt8 = 80, y: CGFloat = 99, height: CGFloat = 3) throws -> Observation {
+            try makeObs(highlightRectPx: CGRect(x: 32, y: y, width: 256, height: height), highlightLuma: luma)
+        }
+        let line = try painted(), darker = try painted(40), fresh = try painted()
+        func record(_ d: inout FastBurstCycleDetector, _ a: Action, _ from: Observation, _ to: Observation,
+                    _ override: ActionFeedback.Evidence? = nil, interrupted: Bool = false, intent: String? = nil) {
+            let fb = ActionFeedback.compare(before: from, after: to, action: a)
+            let evidence = override ?? fb.evidence
+            let signal = interrupted ? nil : StrokeObservation(action: a, before: from, after: to,
+                                                               evidence: evidence, intent: intent, feedback: fb)
+            _ = d.record(a, progressed: fb.changed, windowKey: FastBurstCycleDetector.windowKey(of: to),
+                         visualSample: to.picture.sample, progressTier: fb.progressTier,
+                         point: a.point?.global(in: from.bounds), evidence: evidence, strokeObservation: signal)
+        }
+        func skips(_ d: FastBurstCycleDetector, _ a: Action, _ frame: Observation,
+                   intent: String? = nil, remaining: Int = 2, stale: Bool = false) -> Bool {
+            var copy = d
+            return copy.consumeStrokeCorrection(a, in: frame, plannedAt: frame.capturedTicks - (stale ? 0 : 1),
+                                                 remainingSteps: remaining, intent: intent)
+        }
+
+        var first = FastBurstCycleDetector()
+        record(&first, stroke, blank, line)
+        try check(!skips(first, stroke, fresh), "allow a second pass")
+        var pair = FastBurstCycleDetector()
+        pair.hydrate(from: first.exportCarryover())
+        record(&pair, stroke, line, line)
+        try check(pair.shouldWarnAboutRepeatedStroke && skips(pair, stroke, fresh), "suppress third pass after a continuation")
+        try check(!skips(pair, stroke, fresh, stale: true), "old AX-only observation")
+        try check(!skips(pair, stroke, fresh, intent: "重描"), "explicit retrace")
+        try check(!skips(pair, stroke, fresh, remaining: 1), "leave room to act and finish")
+        try check(!skips(pair, stroke, blank) && !skips(pair, stroke, darker), "local edit before dispatch")
+        var erased = first
+        record(&erased, stroke, blank, blank)
+        try check(!skips(erased, stroke, try makeObs()), "an intervening manual undo must not suppress a new attempt")
+        var parallel = stroke
+        parallel.points = [UnitPoint(100,503),UnitPoint(900,503)]
+        try check(!skips(pair, parallel, fresh), "a neighboring thin line is new work")
+        var series = FastBurstCycleDetector()
+        for i in 0..<14 {
+            let y = UInt16(300 + i * 2)
+            let line = Action(kind: .stroke, points: [UnitPoint(100,y), UnitPoint(900,y)], smooth: false)
+            try check(series.record(line, progressed: true, progressTier: .substantive, evidence: .target) == 0,
+                      "parallel lines must not reach the productive ceiling")
+        }
+        var moved = fresh
+        moved.windowBounds = fresh.effectiveWindowBounds.offsetBy(dx: 40, dy: 0)
+        try check(!skips(pair, stroke, moved), "window moved on desktop")
+        var secure = fresh
+        secure.limitedSharing = true
+        try check(!skips(pair, stroke, secure), "limited sharing")
+        var untrusted = FastBurstCycleDetector()
+        untrusted.hydrate(from: pair.exportCarryover())
+        try check(!skips(untrusted, stroke, fresh) && untrusted.retainedVisualSampleCount == 0, "no pixels carried over")
+        var alternate = stroke
+        alternate.points = [UnitPoint(100,499), UnitPoint(500,500), UnitPoint(500,500), UnitPoint(900,500)]
+        try check(skips(pair, alternate, fresh), "linear resampling, duplicate points and 499/500 boundary")
+        alternate.points = [UnitPoint(100,500), UnitPoint(500,540), UnitPoint(900,500)]
+        try check(!skips(pair, alternate, fresh), "different path with same endpoints")
+        alternate = stroke
+        alternate.duration_ms = 650
+        alternate.hold_end_ms = 45
+        try check(skips(pair, alternate, fresh), "speed alone does not change the path")
+        alternate.hold_end_ms = 800
+        try check(!skips(pair, alternate, fresh), "different snap dwell")
+        alternate = stroke
+        alternate.smooth = true
+        try check(!skips(pair, alternate, fresh), "different interpolation")
+        alternate = stroke
+        alternate.button = "right"
+        try check(!skips(pair, alternate, fresh), "different button")
+
+        let overlay = try painted(25, y: 86, height: 7)
+        try check(ActionFeedback.compare(before: blank, after: overlay, action: stroke).evidence == .target,
+                  "the existing broad target crop includes a nearby popover")
+        var unrelated = FastBurstCycleDetector()
+        record(&unrelated, stroke, blank, overlay)
+        record(&unrelated, stroke, overlay, overlay)
+        try check(!skips(unrelated, stroke, try painted(25, y: 86, height: 7)), "no stroke under the popover")
+        var dimmed = FastBurstCycleDetector()
+        let dim = try makeObs(baseLuma: 150)
+        record(&dimmed, stroke, blank, dim)
+        record(&dimmed, stroke, dim, dim)
+        try check(!skips(dimmed, stroke, try makeObs(baseLuma: 150)), "a uniform brightness shift is not ink")
+        var wide = first
+        record(&wide, stroke, line, line, .target)
+        try check(!skips(wide, stroke, fresh), "local feedback can include ink at the edge of a wide brush")
+        var layering = first
+        record(&layering, stroke, line, darker)
+        try check(!skips(layering, stroke, try painted(40)), "two successful layers must not block a third")
+        for evidence in [ActionFeedback.Evidence.background, .screen, .unchanged, .controls, .loading, .focus] {
+            var delayed = FastBurstCycleDetector()
+            record(&delayed, stroke, blank, blank, evidence)
+            record(&delayed, stroke, blank, line)
+            try check(!skips(delayed, stroke, fresh), "the first pass must have visible local evidence")
+            var sequence = first
+            record(&sequence, stroke, line, line, evidence)
+            try check(skips(sequence, stroke, fresh) == [.background, .screen, .unchanged].contains(evidence),
+                      "accept only a non-structural second pass")
+        }
+        for kind: Kind in [.key, .shell, .close, .search, .drag, .click, .release] {
+            var interrupted = pair
+            record(&interrupted, Action(kind: kind), line, line)
+            try check(!skips(interrupted, stroke, fresh), "intervening \(kind) invalidates the pair")
+        }
+        var interrupted = pair
+        interrupted.invalidateStrokeSequence()
+        try check(!skips(interrupted, stroke, fresh), "interrupted before normal feedback")
+        record(&interrupted, stroke, blank, line, interrupted: true)
+        record(&interrupted, stroke, line, line)
+        try check(!skips(interrupted, stroke, fresh), "partial stroke")
+        var run = pair
+        try check(run.consumeStrokeCorrection(stroke, in: fresh, plannedAt: line.capturedTicks, remainingSteps: 3, intent: nil),
+                  "one correction")
+        var tracker = CompletionTracker()
+        tracker.observed(stroke, evidence: .target)
+        tracker.observed(stroke, evidence: .unchanged)
+        tracker.reobserved()
+        let done = Action(kind: .done, summary: "完成", completion: .verified, evidence: "笔迹可见")
+        try check(tracker.effects == 2 && tracker.assess(done, wholeGoal: true) == .accept, "reuse the verified preflight")
+        var resumed = FastBurstCycleDetector()
+        resumed.hydrate(from: run.exportCarryover())
+        for _ in 0..<4 {
+            record(&resumed, stroke, line, line)
+            try check(!skips(resumed, stroke, fresh), "no alternating skip/execute after a continuation")
+        }
+        let box = CGRect(x: 0, y: 0, width: 2000, height: 1000)
+        func spike(_ y: UInt16) -> StrokePath? {
+            StrokePath(action: Action(kind: .stroke, points: [UnitPoint(50,80), UnitPoint(184,100),
+                UnitPoint(188,y), UnitPoint(192,100), UnitPoint(327,120)], smooth: false), in: box)
+        }
+        try check(spike(80)?.matches(spike(120)!) == false, "local excursion between equally spaced anchors")
+        let tiny = Action(kind: .stroke, points: [UnitPoint(500,500), UnitPoint(501,500)])
+        let offset = Action(kind: .stroke, points: [UnitPoint(501,500), UnitPoint(502,500)])
+        try check(StrokePath(action: tiny, in: box)?.matches(StrokePath(action: offset, in: box)!) == false,
+                  "nearby small dots are distinct")
+        var petals = FastBurstCycleDetector()
+        for step in 1...14 {
+            let curve = Action(kind: .stroke, points: [UnitPoint(500,500), UnitPoint(UInt16(step * 60),200), UnitPoint(500,500)])
+            try check(petals.record(curve, progressed: true, progressTier: .substantive, evidence: .target) == 0,
+                      "distinct curves with common endpoints never hit the productive ceiling")
+        }
+        var failures = FastBurstCycleDetector()
+        _ = failures.record(stroke)
+        try check(failures.record(Action(kind: .stroke, points: [UnitPoint(100,499),UnitPoint(900,500)], smooth: false)) == 1,
+                  "small jitter must not defeat the existing failed-action guard")
+        let command = "  " + String(repeating: "a", count: 82)
+        try check(FastBurstCycleDetector.signature(of: Action(kind: .shell, command: command)) ==
+                  "shell:" + String(repeating: "a", count: 80), "preserve the trimmed shell signature")
+        try testStrokeIntentIsolation()
+    }
+
+    private static func testStrokeIntentIsolation() throws {
+        func reply(_ slots: [String]) throws -> ReplyStream {
+            var reply = ReplyStream(allowMicroBatch: true)
+            let calls: [[String: Any]] = slots.enumerated().map { i, arg in
+                ["id": "c\(i)", "type": "function", "index": i, "function": ["name": "operate", "arguments": arg]]
+            }
+            let body: [String: Any] = ["choices": [["message": ["tool_calls": calls], "finish_reason": "tool_calls"]]]
+            try reply.add(JSONSerialization.data(withJSONObject: body))
+            return reply
+        }
+        let plain = #"{"kind":"stroke","points":[[100,500],[900,500]]}"#
+        let explicit = #"{"kind":"stroke","points":[[100,500],[900,500]],"intent":"重描"}"#
+        let mixed = "speak 开始\n" + #"{"type":"drawing","primitive":"clear","intent":"重描"}"# + "\n" + plain
+        let single = try reply([explicit])
+        try check(try single.commands().count == 1 && single.plannerMetadata().strokeIntent == "重描", "own action intent")
+        let batch = try reply([plain, explicit])
+        try check(try batch.commands().count == 2 && batch.plannerMetadata().strokeIntent == nil, "no later slot intent")
+        let combo = try reply([mixed])
+        try check(try combo.commands().count == 3 && combo.plannerMetadata().strokeIntent == nil, "no drawing intent")
+        let spokenJSON = try reply([#"speak {"kind":"done","intent":"重描"}"# + "\n" + plain])
+        try check(try spokenJSON.commands().count == 2 && spokenJSON.plannerMetadata().strokeIntent == nil, "ignore speech JSON")
+        for name in ["stroke", "path", "drag_path"] {
+            let arg = explicit.replacingOccurrences(of: "stroke", with: name)
+            let spoken = try reply(["speak 开始\n" + arg])
+            guard case .action(let a) = try spoken.commands().last, a.kind == .stroke else {
+                throw DiveError("missing stroke for alias")
+            }
+            try check(spoken.plannerMetadata().strokeIntent == "重描", "explicit stroke after speech")
+        }
+        for arg in ["正在重描。" + explicit, "SPEAK 开始\n" + explicit + "\nspeak 完成", "speak\t开始\n" + explicit + "\nwait 200",
+                    #"speak {"kind":"done"}"# + "\n" + explicit, "[" + explicit + "]"] {
+            let mixed = try reply([arg])
+            let actions = try mixed.commands().compactMap { command -> Action? in
+                if case .action(let a) = command { return a }
+                return nil
+            }
+            try check(actions.first?.kind == .stroke && mixed.plannerMetadata().strokeIntent == "重描",
+                      "bind retrace to the first executable stroke")
+        }
+        let wait = try reply([plain, #"{"kind":"wait","ms":300,"wait_mode":"condition"}"#])
+        try check(wait.plannerMetadata().waitMode == "condition", "ordinary metadata stays compatible")
+    }
+
     private static func testWave2ProgressGuardAntiSelfUnlockAndCrossSteerCarryover() throws {
         let obs = try makeObs(bundle: "com.google.Chrome", name: "Chrome", windowTitle: "画板")
         let actA = Action(kind: .click, x: 118, y: 405)
@@ -869,9 +1068,17 @@ import Foundation
         // (c) generation change (barge-in)
         try check(!phase.matchesStrategic(baseObs, version: .init(owner: threadID, generation: 1, progress: 0, constraintEpoch: 0)),
                   "gate generation change invalidates matchesStrategic")
-        // (d) progress change
-        try check(!phase.matchesStrategic(baseObs, version: .init(owner: threadID, generation: 0, progress: 1, constraintEpoch: 0)),
-                  "majorProgress change invalidates matchesStrategic")
+        // (d) progress change: Wave B+ tolerates progress +1/+2 (relocated=true), rejects +3 and -1
+        let evalPlus1 = phase.evaluateStrategic(baseObs, version: .init(owner: threadID, generation: 0, progress: 1, constraintEpoch: 0))
+        let evalPlus2 = phase.evaluateStrategic(baseObs, version: .init(owner: threadID, generation: 0, progress: 2, constraintEpoch: 0))
+        let evalPlus3 = phase.evaluateStrategic(baseObs, version: .init(owner: threadID, generation: 0, progress: 3, constraintEpoch: 0))
+        let evalMinus1 = phase.evaluateStrategic(baseObs, version: .init(owner: threadID, generation: 0, progress: -1, constraintEpoch: 0))
+        try check(evalPlus1.matched && evalPlus1.relocated &&
+                  evalPlus2.matched && evalPlus2.relocated &&
+                  !evalPlus3.matched && !evalMinus1.matched,
+                  "strategic phase tolerates progress +1/+2 with relocated=true and rejects +3/-1")
+        try check(!phase.matchesTerminal(baseObs, version: .init(owner: threadID, generation: 0, progress: 1, constraintEpoch: 0)),
+                  "matchesTerminal still strictly rejects any progress change")
         // (e) isEphemeral surface
         try check(!phase.matchesStrategic(baseObs, version: v0, isEphemeral: true),
                   "ephemeral surface invalidates matchesStrategic")

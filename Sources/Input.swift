@@ -44,8 +44,8 @@ struct PacingConfig: Equatable, Sendable {
     }
 }
 
-/// Replicates Skydive `ClickPacing` (`FUN_100a32228`): configurable quiet periods
-/// with cancellable `ContinuousClock` sleep so steering or abort interrupts cleanly.
+/// Configurable quiet periods with cancellable `ContinuousClock` sleep
+/// so steering or abort interrupts cleanly.
 final class ClickPacing: @unchecked Sendable {
     enum Category: Sendable { case click, keyboard, pointer }
 
@@ -133,12 +133,10 @@ final class ClickPacing: @unchecked Sendable {
     func afterMouseUp(final: Bool) async throws {
         if final {
             markCompleted(.click)
-        }
-        try await Task.sleep(for: .milliseconds(85))
-        if final {
+            try await Task.sleep(for: .milliseconds(85))
             try await waitIfNeeded()
         } else {
-            // Preserve the spacing between presses in a multi-click gesture.
+            // Keep inter-click spacing tight so double-/triple-clicks stay inside fast macOS thresholds.
             try await Task.sleep(for: .milliseconds(75))
         }
     }
@@ -154,7 +152,7 @@ final class ClickPacing: @unchecked Sendable {
     }
 }
 
-/// Replicates Skydive `DesktopText` (`textEventMilliseconds` configurable delay + `<= 20` UTF-16 chunking).
+/// Configurable inter-event text delay with `<= 20` UTF-16 chunking.
 struct DesktopText: Sendable {
     let textEventMilliseconds: Double
 
@@ -193,8 +191,14 @@ struct DesktopText: Sendable {
         return result
     }
 
+    static func isPurePrintableASCII(_ text: String) -> Bool {
+        !text.isEmpty && text.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
+    }
+
     func segments(for text: String) -> [[UInt16]] {
-        text.count <= 160 ? text.flatMap { Self.chunks(String($0)) } : Self.chunks(text)
+        (Self.isPurePrintableASCII(text) || text.count > 160)
+            ? Self.chunks(text)
+            : text.flatMap { Self.chunks(String($0)) }
     }
 }
 
@@ -605,24 +609,29 @@ struct PartialTextInterruptedError: LocalizedError, Equatable, Sendable {
     let totalChars: Int
     let dispatchedSegments: Int
     let totalSegments: Int
+    let cause: String?
 
     init(
         dispatchedChars: Int = 0,
         totalChars: Int = 0,
         dispatchedSegments: Int,
-        totalSegments: Int
+        totalSegments: Int,
+        cause: String? = nil
     ) {
         self.dispatchedChars = max(0, dispatchedChars)
         self.totalChars = max(0, totalChars)
         self.dispatchedSegments = max(0, dispatchedSegments)
         self.totalSegments = max(0, totalSegments)
+        let cleanCause = cause?.trimmed
+        self.cause = (cleanCause?.isEmpty == false) ? cleanCause : nil
     }
 
     var errorDescription: String? {
+        let detail = cause.map { "（\($0)）" } ?? ""
         if totalChars > 0 {
-            return "输入途中被打断（已派发 \(dispatchedChars)/\(totalChars) 字，\(dispatchedSegments)/\(totalSegments) 段），输入框可能已残留部分草稿。"
+            return "输入途中被打断（已派发 \(dispatchedChars)/\(totalChars) 字，\(dispatchedSegments)/\(totalSegments) 段）\(detail)，输入框可能已残留部分草稿。"
         }
-        return "输入途中被打断（已派发 \(dispatchedSegments)/\(totalSegments) 段），输入框可能已残留部分草稿。"
+        return "输入途中被打断（已派发 \(dispatchedSegments)/\(totalSegments) 段）\(detail)，输入框可能已残留部分草稿。"
     }
 }
 
@@ -634,6 +643,15 @@ struct InputExecutor {
     let pacing: ClickPacing
     let heldState: HeldInputState
     let virtualInput: VirtualInput
+
+    /// A per-dispatch receipt. Early voice releases, thrown errors and lost
+    /// button ownership never produce a completed trajectory.
+    final class StrokeReceipt {
+        fileprivate(set) var completed: [CGPoint]?
+    }
+    var strokeReceipt: StrokeReceipt?
+    var onBeforeFirstSendEvent: (@Sendable () -> Void)?
+    var onResetNotDispatchedSendAttempt: (@Sendable () -> Void)?
 
     init(isolated: Bool) {
         self.isolated = isolated
@@ -960,6 +978,7 @@ struct InputExecutor {
                     throw DiveError("安全输入已开启，无法继续。")
                 }
             }
+            onBeforeFirstSendEvent?()
             for event in events { try post(event) }
             try await pacing.waitQuietPeriod(.keyboard)
             return
@@ -1024,6 +1043,7 @@ struct InputExecutor {
 
         defer { unwindPostedKeys() }
 
+        onBeforeFirstSendEvent?()
         for mod in modifierDownEvents {
             try post(mod.event)
             heldState.recordModifierDown(mod.code, flag: mod.flag)
@@ -1075,6 +1095,11 @@ struct InputExecutor {
 
     static func chunks(_ text: String) -> [[UInt16]] {
         DesktopText.chunks(text)
+    }
+
+    static func strokeSamples(_ units: [UnitPoint], in bounds: CGRect, smooth: Bool) -> [CGPoint] {
+        let controls = units.map { DisplayGeometry.clampQuartzPoint($0.global(in: bounds), to: bounds) }
+        return sampleStrokePoints(controls, smooth: smooth).map { DisplayGeometry.clampQuartzPoint($0, to: bounds) }
     }
 
     /// Pure Barry–Goldman centripetal Catmull-Rom (alpha = 0.5) spline sampler.
@@ -1469,11 +1494,14 @@ struct InputExecutor {
             (target.x - start.x) / max(1, bounds.width),
             (target.y - start.y) / max(1, bounds.height)
         ) * 1000.0
+        let route = CursorRoute(start: start, end: target)
         let durationMs: Int
         if let speed, speed > 0, normDist >= 1 {
             durationMs = min(1500, max(16, Int((normDist / speed * 1000.0).rounded())))
+        } else if !heldState.hasHeldMouseButton, route.milliseconds > 0 {
+            durationMs = route.duration(for: .fast)
         } else {
-            durationMs = CursorRoute(start: start, end: target).milliseconds
+            durationMs = route.milliseconds
         }
 
         let heldPress = heldState.primaryHeldPress
@@ -1556,14 +1584,14 @@ struct InputExecutor {
                 }
             } else {
                 let steps = max(2, min(60, durationMs / 16))
-                let route = CursorRoute(start: start, end: target)
+                let glideRoute = CursorRoute(start: start, end: target)
                 for i in 1...steps {
                     try Task.checkCancellation()
                     if activeButton != nil, !stillOwnsHeldButton() {
                         keepHeldOnExit = true
                         return false
                     }
-                    let p = DisplayGeometry.clampQuartzPoint(route.point(at: Double(i) / Double(steps)), to: bounds)
+                    let p = DisplayGeometry.clampQuartzPoint(glideRoute.point(at: Double(i) / Double(steps)), to: bounds)
                     if activeButton == nil, let frame {
                         try DesktopCapture.ensure(frame, point: p)
                     } else if let frame {
@@ -1860,6 +1888,7 @@ struct InputExecutor {
                 if !editable, item.canPress, item.role != "AXLink",
                    (a.kind == .clickElement || frame.limitedSharing) {
                     try DesktopCapture.ensure(frame, point: clickPoint)
+                    onBeforeFirstSendEvent?()
                     switch inspector.press(pid: frame.pid, item: item, at: clickPoint) {
                     case .accepted:
                         try await pacing.waitQuietPeriod(.click)
@@ -1868,6 +1897,7 @@ struct InputExecutor {
                         try await pacing.waitQuietPeriod(.click)
                         return "已调用控件，系统响应超时。先核对新画面，不要重复点击"
                     case .notDispatched:
+                        onResetNotDispatchedSendAttempt?()
                         if snappedSmallControl == nil, let expectedHit = fresh ?? hit {
                             _ = try await recheck(expectedHit, at: clickPoint, in: frame, stage: "fallback", report: reportRecheck)
                         }
@@ -1900,6 +1930,7 @@ struct InputExecutor {
                 let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
+                if n == 1 { onBeforeFirstSendEvent?() }
                 try post(downEv, payload: downPayload)
                 clickTiming?.mark(.beforeDown)
                 let press = heldState.recordMouseDown(spec.button, at: clickPoint)
@@ -1931,6 +1962,7 @@ struct InputExecutor {
             try ready(frame, at: point)
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
             try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
+            onBeforeFirstSendEvent?()
             try post(downEv, payload: downPayload)
             heldState.recordMouseDown(spec.button, at: point)
             try await pacing.waitQuietPeriod(.pointer)
@@ -1987,6 +2019,7 @@ struct InputExecutor {
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
             let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
             try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
+            onBeforeFirstSendEvent?()
             try post(downEv, payload: downPayload)
             let press = heldState.recordMouseDown(spec.button, at: point)
             defer {
@@ -2160,11 +2193,7 @@ struct InputExecutor {
             guard !frame.limitedSharing else {
                 throw DiveError("此窗口没有可共享画面，未派发路径拖动。")
             }
-            let controlPoints = rawUnits.map {
-                DisplayGeometry.clampQuartzPoint($0.global(in: frame.bounds), to: frame.bounds)
-            }
-            let samples = Self.sampleStrokePoints(controlPoints, smooth: a.smooth ?? true)
-                .map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
+            let samples = Self.strokeSamples(rawUnits, in: frame.bounds, smooth: a.smooth ?? true)
             guard let startPt = samples.first, let endPt = samples.last, samples.count >= 2 else {
                 throw DiveError("路径拖动采样失败。")
             }
@@ -2187,10 +2216,11 @@ struct InputExecutor {
             try post(downEv, payload: downPayload)
             let press = heldState.recordMouseDown(spec.button, at: startPt)
             let dragGeneration = LiveDispatchGate.current?.generation
-            func releaseStroke() {
-                guard heldState.takePress(spec.button, owner: press) else { return }
+            @discardableResult func releaseStroke() -> Bool {
+                guard heldState.takePress(spec.button, owner: press) else { return false }
                 let (upEv, upPayload) = mouseEvent(spec.up, last, button: spec.button, buttonNumber: spec.number, count: 1)
-                _ = try? post(upEv, payload: upPayload)
+                do { try post(upEv, payload: upPayload); return true }
+                catch { return false }
             }
             var dragging = true
             defer { if dragging { releaseStroke() } }
@@ -2230,7 +2260,7 @@ struct InputExecutor {
                 dragging = false
                 return "已由语音松开鼠标"
             }
-            releaseStroke()
+            if releaseStroke() { strokeReceipt?.completed = samples }
             dragging = false
             try await pacing.waitQuietPeriod(.click)
             return "已完成路径拖动"
@@ -2253,8 +2283,10 @@ struct InputExecutor {
             for (index, chars) in parts.enumerated() {
                 let pair = try keyPair(0, chars: chars)
                 do {
-                    try await LiveDispatchGate.beforeInput(frame, at:nil, since:inputGeneration)
+                    try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
                     try ready(frame, requiresTextFocus: true)
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     if index > 0 {
                         let dispatchedSegments = index
@@ -2274,6 +2306,8 @@ struct InputExecutor {
                 if index + 1 < parts.count, delay > .zero {
                     do {
                         try await Task.sleep(for: delay)
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
                         let dispatchedSegments = index + 1
                         let dispatchedChars = String(decoding: parts.prefix(dispatchedSegments).joined(), as: UTF16.self).count
@@ -2295,7 +2329,7 @@ struct InputExecutor {
         }
     }
 
-    /// Full-display 1:1 Skydive execution path for WebRTC H.264 sessions.
+    /// Full-display 1:1 execution path for WebRTC H.264 sessions.
     /// Coordinates `[0..1000]` map directly onto the captured `displayBounds` (Quartz top-left origin)
     /// while preserving Secure Input blocking, held-key protection, AXPress-first, and balanced events.
     func performOnDisplay(

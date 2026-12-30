@@ -129,6 +129,10 @@ pub(crate) enum Action {
     Inspect {
         x: u16,
         y: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        w: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        h: Option<i32>,
     },
     Key {
         keys: Vec<String>,
@@ -181,8 +185,10 @@ pub(crate) enum Action {
         decision_required: Option<bool>,
     },
     Annotate {
-        x: u16,
-        y: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<u16>,
         #[serde(default)]
         w: u16,
         #[serde(default)]
@@ -193,8 +199,21 @@ pub(crate) enum Action {
         label: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stay: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<Point>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<Point>,
     },
-    ClearAnnotations,
+    ClearAnnotations {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark_id: Option<String>,
+    },
 }
 
 pub(crate) fn clean(s: &str, max: usize) -> bool {
@@ -228,9 +247,12 @@ pub(crate) fn parse_color(tok: &str) -> Option<String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
-        "red" | "blue" | "green" | "yellow" | "orange" | "purple" | "white" | "black" | "cyan" => {
-            Some(lower)
-        }
+        "red" | "blue" | "green" | "yellow" | "orange" | "purple" | "white" | "black" | "cyan"
+        | "gray" => Some(lower),
+        "grey" => Some("gray".into()),
+        "violet" => Some("purple".into()),
+        "amber" => Some("orange".into()),
+        "teal" => Some("cyan".into()),
         _ => None,
     }
 }
@@ -632,7 +654,17 @@ impl Action {
                         .as_deref()
                         .map_or(true, |b| matches!(b, "left" | "right" | "middle"))
             }
-            Inspect { x, y } => *x <= 1000 && *y <= 1000,
+            Inspect { x, y, w, h } => {
+                *x <= 1000
+                    && *y <= 1000
+                    && match (w, h) {
+                        (None, None) => true,
+                        (Some(wv), Some(hv)) => {
+                            (1..=1000).contains(wv) && (1..=1000).contains(hv)
+                        }
+                        _ => false,
+                    }
+            }
             Drag {
                 from,
                 to,
@@ -799,25 +831,91 @@ impl Action {
                 shape,
                 label,
                 color,
+                summary,
+                mark_id,
+                stay,
+                from,
+                to,
             } => {
                 *shape = shape.trim().to_ascii_lowercase();
+                if *shape == "rect" {
+                    *shape = "box".into();
+                }
                 if let Some(c) = color {
                     let Some(norm) = parse_color(c) else {
                         return Err("动作参数不符合本机限制，请换一种操作方式。");
                     };
                     *c = norm;
                 }
-                *x <= 1000
-                    && *y <= 1000
-                    && *w <= 1000
+                if let Some(mid) = mark_id.as_mut() {
+                    let trimmed = mid.trim().to_owned();
+                    if !clean(&trimmed, 32) || secret(&trimmed) {
+                        return Err("动作参数不符合本机限制，请换一种操作方式。");
+                    }
+                    *mid = trimmed;
+                }
+                if let Some(st) = stay.as_mut() {
+                    let trimmed = st.trim().to_ascii_lowercase();
+                    if !matches!(trimmed.as_str(), "short" | "long" | "awaiting") {
+                        return Err("动作参数不符合本机限制，请换一种操作方式。");
+                    }
+                    *st = trimmed;
+                }
+                match (from.as_ref(), to.as_ref()) {
+                    (Some(fp), Some(tp)) => {
+                        if !fp.valid() || !tp.valid() {
+                            return Err("动作参数不符合本机限制，请换一种操作方式。");
+                        }
+                        match (*x, *y) {
+                            (None, None) => {
+                                *x = Some(tp.x);
+                                *y = Some(tp.y);
+                            }
+                            (Some(xv), Some(yv)) if xv <= 1000 && yv <= 1000 => {}
+                            _ => return Err("动作参数不符合本机限制，请换一种操作方式。"),
+                        }
+                    }
+                    (None, None) => match (*x, *y) {
+                        (Some(xv), Some(yv)) if xv <= 1000 && yv <= 1000 => {}
+                        _ => return Err("动作参数不符合本机限制，请换一种操作方式。"),
+                    },
+                    _ => return Err("动作参数不符合本机限制，请换一种操作方式。"),
+                }
+                *w <= 1000
                     && *h <= 1000
                     && matches!(
                         shape.as_str(),
-                        "box" | "rectangle" | "circle" | "arc" | "line" | "polyline" | "arrow" | "text1" | "label"
+                        "box"
+                            | "rectangle"
+                            | "circle"
+                            | "underline"
+                            | "arc"
+                            | "line"
+                            | "polyline"
+                            | "arrow"
+                            | "text1"
+                            | "label"
                     )
                     && (label.is_empty() || (clean(label, 120) && !secret(label)))
+                    && summary
+                        .as_deref()
+                        .map_or(true, |s| s.trim().is_empty() || (clean(s, 600) && !secret(s)))
             }
-            ClearAnnotations => true,
+            ClearAnnotations { mark_id } => {
+                if let Some(mid) = mark_id.as_mut() {
+                    let trimmed = mid.trim().to_owned();
+                    if trimmed.is_empty() {
+                        *mark_id = None;
+                    } else if trimmed.eq_ignore_ascii_case("all") {
+                        *mid = "all".into();
+                    } else if !clean(&trimmed, 32) || secret(&trimmed) {
+                        return Err("动作参数不符合本机限制，请换一种操作方式。");
+                    } else {
+                        *mid = trimmed;
+                    }
+                }
+                true
+            }
         };
         if ok {
             Ok(())
@@ -1504,7 +1602,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             | Done { .. }
             | Ask { .. }
             | Annotate { .. }
-            | ClearAnnotations
+            | ClearAnnotations { .. }
             | Move { .. }
             | Release
     ) {
@@ -1678,11 +1776,19 @@ struct CompatibleCall {
     shape: Option<String>,
     label: Option<String>,
     color: Option<serde_json::Value>,
+    #[serde(default)]
+    mark_box: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    mark_id: Option<String>,
+    #[serde(default)]
+    stay: Option<String>,
     #[serde(alias = "element_id")]
     id: Option<serde_json::Value>,
     count: Option<serde_json::Value>,
     button: Option<String>,
+    #[serde(default)]
     from: Option<serde_json::Value>,
+    #[serde(default)]
     to: Option<serde_json::Value>,
     points: Option<serde_json::Value>,
     smooth: Option<serde_json::Value>,
@@ -1734,6 +1840,14 @@ struct CompatibleCall {
     intent_tag: Option<String>,
     #[serde(default)]
     target: Option<String>,
+    #[serde(default)]
+    memo: Option<String>,
+    #[serde(default)]
+    source_task_ids: Option<Vec<String>>,
+    #[serde(default)]
+    say: Option<String>,
+    #[serde(default)]
+    reply_ui: Option<serde_json::Value>,
 }
 
 fn parse_compatible_int(value: &serde_json::Value) -> Option<i32> {
@@ -1827,8 +1941,38 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         || c.y.is_some()
         || c.w.is_some()
         || c.h.is_some()
+        || c.mark_box.is_some()
+        || c.mark_id.is_some()
+        || c.stay.is_some()
         || c.shape.is_some()
         || c.label.is_some();
+    let has_non_chat_payload = c.x.is_some()
+        || c.y.is_some()
+        || c.w.is_some()
+        || c.h.is_some()
+        || c.mark_box.is_some()
+        || c.mark_id.is_some()
+        || c.stay.is_some()
+        || c.id.is_some()
+        || c.count.is_some()
+        || c.button.is_some()
+        || c.from.is_some()
+        || c.to.is_some()
+        || c.point.is_some()
+        || c.points.is_some()
+        || c.command.is_some()
+        || c.timeout_s.is_some()
+        || c.timeout_ms.is_some()
+        || c.cwd.is_some()
+        || c.dx.is_some()
+        || c.dy.is_some()
+        || c.keys.is_some()
+        || c.scope.is_some()
+        || c.site.is_some()
+        || c.app.is_some()
+        || c.close_target.is_some()
+        || c.ms.is_some()
+        || c.duration_ms.is_some();
     let raw_kind = c.kind.trim().to_ascii_lowercase();
     let (kind, implied_button, implied_count): (String, Option<&'static str>, Option<i32>) = match raw_kind.as_str() {
         "type_text" | "input_text" | "type" => ("text".into(), None, None),
@@ -1836,6 +1980,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "activate_app" | "open_app" | "switch_app" | "open" => ("activate".into(), None, None),
         "close_tab" | "close_window" | "close_app" | "quit_app" => ("close".into(), None, None),
         "finish" | "complete" => ("done".into(), None, None),
+        "reply" | "answer" | "chat" | "respond" | "speak" if !has_non_chat_payload => ("done".into(), None, None),
         "progress" | "replan" => ("done".into(), None, None),
         "noop" | "no_op" | "ignore" | "ambient_ignored" => ("done".into(), None, None),
         "draw" | "highlight" if has_annotate_payload => ("annotate".into(), None, None),
@@ -1886,6 +2031,23 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
     if let Some(cnt) = implied_count {
         obj["count"] = json!(cnt);
     }
+    let has_explicit_xywh = c.x.is_some() || c.y.is_some() || c.w.is_some() || c.h.is_some();
+    if let Some(mb) = c.mark_box {
+        if kind != "annotate" || has_explicit_xywh || mb.len() != 4 {
+            return None;
+        }
+        let x1 = parse_compatible_int(&mb[0])?;
+        let y1 = parse_compatible_int(&mb[1])?;
+        let x2 = parse_compatible_int(&mb[2])?;
+        let y2 = parse_compatible_int(&mb[3])?;
+        if x1 < 0 || x2 > 1000 || x1 >= x2 || y1 < 0 || y2 > 1000 || y1 >= y2 {
+            return None;
+        }
+        obj["x"] = json!(x1);
+        obj["y"] = json!(y1);
+        obj["w"] = json!(x2 - x1);
+        obj["h"] = json!(y2 - y1);
+    }
     for (key, v) in [
         ("x", c.x),
         ("y", c.y),
@@ -1915,7 +2077,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             }
             if number == 0
                 && ((matches!(key, "dx" | "dy") && kind != "scroll" && kind != "move")
-                    || (matches!(key, "w" | "h") && kind != "annotate" && kind != "follow")
+                    || (matches!(key, "w" | "h") && kind != "annotate" && kind != "follow" && kind != "inspect")
                     || (key == "ms" && kind != "wait")
                     || (key == "duration_ms" && kind != "drag" && kind != "stroke" && kind != "follow"))
             {
@@ -1967,7 +2129,12 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             obj["from"] = json!(parse_compatible_point(fv)?);
         }
         if let Some(tv) = &c.to {
-            obj["to"] = json!(parse_compatible_point(tv)?);
+            let tp = parse_compatible_point(tv)?;
+            obj["to"] = json!(tp);
+            if kind == "annotate" && obj.get("x").is_none() && obj.get("y").is_none() {
+                obj["x"] = json!(tp.x);
+                obj["y"] = json!(tp.y);
+            }
         }
     } else if matches!(
         kind.as_str(),
@@ -2127,12 +2294,16 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         &c.intent,
         &c.intent_tag,
         &c.target,
+        &c.memo,
+        &c.source_task_ids,
+        &c.say,
+        &c.reply_ui,
     );
     if kind == "annotate" {
         if let Some(shape) = c.shape {
             let s = shape.trim().to_ascii_lowercase();
             if !s.is_empty() {
-                obj["shape"] = json!(s);
+                obj["shape"] = json!(if s == "rect" { "box" } else { s.as_str() });
             }
         }
         if let Some(label) = c.label {
@@ -2151,13 +2322,31 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                 _ => return None,
             }
         }
+        if let Some(mid) = c.mark_id {
+            obj["mark_id"] = json!(mid);
+        }
+        if let Some(st) = c.stay {
+            obj["stay"] = json!(st);
+        }
+    } else if kind == "clear_annotations" {
+        if c.stay.is_some() || c.color.is_some() {
+            return None;
+        }
+        if let Some(mid) = c.mark_id {
+            obj["mark_id"] = json!(mid);
+        }
     } else if kind == "follow" {
+        if c.mark_id.is_some() || c.stay.is_some() || c.color.is_some() {
+            return None;
+        }
         if let Some(label) = c.label {
             let l = label.trim();
             if !l.is_empty() {
                 obj["label"] = json!(l);
             }
         }
+    } else if c.mark_id.is_some() || c.stay.is_some() || c.color.is_some() {
+        return None;
     }
     if let Some(scope) = c.scope.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         if kind != "search" {
@@ -2172,13 +2361,13 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         obj["site"] = json!(site);
     }
     for (name, value) in [
-        ("text", c.text),
-        ("app", c.app),
         ("summary", c.summary),
         ("question", c.question),
+        ("text", c.text),
+        ("app", c.app),
     ] {
         if let Some(s) = value.filter(|s| !s.trim().is_empty()) {
-            if name == "summary" && kind != "done" {
+            if name == "summary" && kind != "done" && kind != "annotate" {
                 continue;
             }
             if name == "question" && kind != "ask" {
@@ -2190,6 +2379,9 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                 _ => name,
             };
             if obj.get(key).is_some() {
+                if name == "text" && (kind == "done" || kind == "ask") {
+                    continue;
+                }
                 return None;
             }
             obj[key] = json!(s)
@@ -2808,7 +3000,7 @@ clearAnnotations
             assert!(res.get("error").is_none(), "should parse UTF-8 DSL without panic: {utf8_ok} -> {res}");
         }
 
-        // Guide-mode annotate JSON with color/label and optional w/h
+        // Guide-mode / semantic annotate JSON routes to Action::Annotate preserving top-left (x,y,w,h), color, label, from/to
         for guide_json in [
             r#"{"kind":"annotate","shape":"arrow","x":500,"y":500,"color":"blue","label":"点这里"}"#,
             r#"{"kind":"annotate","shape":"box","x":500,"y":500,"color":"blue","label":"点这里"}"#,
@@ -2818,8 +3010,10 @@ clearAnnotations
         ] {
             let res = tokenizer::parse_dsl(guide_json.as_bytes());
             assert!(res.get("error").is_none(), "guide json failed: {guide_json} -> {res}");
-            assert_eq!(res["commands"][0]["type"], "drawing");
-            assert!(res["commands"][0]["label"].as_str().is_some(), "label dropped for {guide_json}");
+            assert_eq!(res["commands"][0]["type"], "action", "expected action for {guide_json}: {res}");
+            assert_eq!(res["commands"][0]["action"]["kind"], "annotate");
+            assert!(res["commands"][0]["action"]["label"].as_str().is_some(), "label dropped for {guide_json}");
+            assert!(res["commands"][0]["action"]["color"].as_str().is_some(), "color dropped for {guide_json}");
         }
     }
 
@@ -3420,6 +3614,341 @@ clearAnnotations
             "xoxb-short",
         ] {
             assert!(!secret(safe), "benign text MUST NOT trigger Core::secret: {safe}");
+        }
+    }
+
+    #[test]
+    fn compatible_call_accepts_optional_memo_and_source_task_ids_while_action_stays_strict() {
+        // 1. Direct Action deserialization MUST keep #[serde(deny_unknown_fields)] intact.
+        for strict_reject in [
+            r#"{"kind":"click","x":100,"y":200,"memo":"step note"}"#,
+            r#"{"kind":"click","x":100,"y":200,"source_task_ids":["T1"]}"#,
+            r#"{"kind":"done","summary":"ok","memo":"result","source_task_ids":["T1","T2"]}"#,
+            r#"{"kind":"click","x":100,"y":200,"unexpected_field":true}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Action>(strict_reject).is_err(),
+                "Action must reject unknown field: {strict_reject}"
+            );
+        }
+
+        // 2. CompatibleCall parses JSON with memo/source_task_ids (strings, arrays, or null) and without them.
+        for (raw, expect_memo, expect_ids) in [
+            (
+                r#"{"kind":"click","x":100,"y":200,"memo":"captured note","source_task_ids":["T1","T2"]}"#,
+                Some("captured note"),
+                Some(vec!["T1", "T2"]),
+            ),
+            (
+                r#"{"kind":"text","text":"hello","memo":"draft note"}"#,
+                Some("draft note"),
+                None,
+            ),
+            (
+                r#"{"kind":"done","summary":"Finished","source_task_ids":[]}"#,
+                None,
+                Some(vec![]),
+            ),
+            (
+                r#"{"kind":"activate","app":"Notes","memo":null,"source_task_ids":null}"#,
+                None,
+                None,
+            ),
+            (
+                r#"{"kind":"click","x":100,"y":200}"#,
+                None,
+                None,
+            ),
+        ] {
+            let parsed: CompatibleCall = serde_json::from_str(raw)
+                .unwrap_or_else(|e| panic!("CompatibleCall failed for {raw}: {e}"));
+            assert_eq!(parsed.memo.as_deref(), expect_memo);
+            let actual_ids: Option<Vec<&str>> = parsed
+                .source_task_ids
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            assert_eq!(actual_ids, expect_ids);
+
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_some(), "validated must accept {raw}: {v}");
+            assert!(v["action"].get("memo").is_none(), "memo must not leak into Action: {v}");
+            assert!(
+                v["action"].get("source_task_ids").is_none(),
+                "source_task_ids must not leak into Action: {v}"
+            );
+        }
+
+        // Canonical Action without memo/source_task_ids parses directly without repair flag.
+        let clean_v = validated(br#"{"kind":"click","x":100,"y":200}"#);
+        assert_eq!(clean_v["repaired"], false);
+        let with_meta_v = validated(
+            br#"{"kind":"click","x":100,"y":200,"memo":"note","source_task_ids":["T1"]}"#,
+        );
+        assert_eq!(with_meta_v["repaired"], true);
+        assert_eq!(with_meta_v["action"]["kind"], "click");
+        assert_eq!(with_meta_v["action"]["x"], 100);
+        assert_eq!(with_meta_v["action"]["y"], 200);
+
+        // 3. Unknown fields outside CompatibleCall allowlist and malformed memo/source_task_ids still fail.
+        for bad in [
+            r#"{"kind":"click","x":100,"y":200,"memo":"ok","confirmed":true}"#,
+            r#"{"kind":"click","x":100,"y":200,"source_task_ids":["T1"],"extra_unknown":1}"#,
+            r#"{"kind":"click","x":100,"y":200,"memo":123}"#,
+            r#"{"kind":"click","x":100,"y":200,"source_task_ids":"T1"}"#,
+            r#"{"kind":"click","x":100,"y":200,"memo":"a","memo":"b"}"#,
+        ] {
+            assert!(!valid(bad), "validated must reject invalid payload: {bad}");
+        }
+    }
+
+    #[test]
+    fn compatible_call_accepts_optional_say_and_reply_ui_while_action_stays_strict() {
+        // 1. Direct Action deserialization MUST keep #[serde(deny_unknown_fields)] intact.
+        for strict_reject in [
+            r#"{"kind":"click","x":100,"y":200,"say":"点开设置"}"#,
+            r#"{"kind":"click","x":100,"y":200,"reply_ui":{"target":"r1","move":"left"}}"#,
+            r#"{"kind":"click","x":100,"y":200,"say":"点开设置","reply_ui":{"target":"r1","move":"left"}}"#,
+            r#"{"kind":"click","x":100,"y":200,"bogus_field":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Action>(strict_reject).is_err(),
+                "Action must reject unknown field: {strict_reject}"
+            );
+        }
+
+        // 2. CompatibleCall parses JSON with say/reply_ui and strips them cleanly from Action.
+        let payload = r#"{"kind":"click","x":100,"y":200,"say":"点开设置","reply_ui":{"target":"r1","move":"left"}}"#;
+        let parsed: CompatibleCall = serde_json::from_str(payload)
+            .unwrap_or_else(|e| panic!("CompatibleCall failed for {payload}: {e}"));
+        assert_eq!(parsed.say.as_deref(), Some("点开设置"));
+        assert_eq!(
+            parsed.reply_ui,
+            Some(json!({"target": "r1", "move": "left"}))
+        );
+
+        for raw in [
+            payload,
+            r#"{"kind":"click","x":100,"y":200,"say":"点开设置","reply_ui":null}"#,
+            r#"{"kind":"click","x":100,"y":200,"say":null,"reply_ui":{"target":"r1","move":"left"}}"#,
+        ] {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_some(), "validated must accept {raw}: {v}");
+            assert_eq!(v["repaired"], true);
+            assert_eq!(v["action"]["kind"], "click");
+            assert_eq!(v["action"]["x"], 100);
+            assert_eq!(v["action"]["y"], 200);
+            assert!(v["action"].get("say").is_none(), "say must not leak into Action: {v}");
+            assert!(v["action"].get("reply_ui").is_none(), "reply_ui must not leak into Action: {v}");
+        }
+
+        // 3. Unknown garbage fields, malformed say, and duplicate keys are STILL rejected.
+        for bad in [
+            r#"{"kind":"click","x":100,"y":200,"say":"点开设置","reply_ui":{"target":"r1","move":"left"},"bogus_field":1}"#,
+            r#"{"kind":"click","x":100,"y":200,"bogus_field":1}"#,
+            r#"{"kind":"click","x":100,"y":200,"say":123}"#,
+            r#"{"kind":"click","x":100,"y":200,"say":"a","say":"b"}"#,
+        ] {
+            assert!(!valid(bad), "validated must reject invalid payload: {bad}");
+        }
+    }
+
+    #[test]
+    fn annotate_accepts_summary_and_compatible_maps_conversational_aliases() {
+        assert!(valid(
+            r#"{"kind":"annotate","x":120,"y":240,"w":80,"h":40,"shape":"circle","label":"设置","summary":"已圈出设置按钮"}"#
+        ));
+        assert!(valid(
+            r#"{"kind":"annotate","x":120,"y":240,"w":80,"h":40,"summary":""}"#
+        ));
+        assert!(valid(
+            r#"{"kind":"annotate","x":120,"y":240,"w":80,"h":40,"summary":"   "}"#
+        ));
+        assert!(!valid(r#"{"kind":"reply","x":500,"y":500,"text":"ok"}"#));
+        let done_dup = validated(r#"{"kind":"done","summary":"ok","text":"ok"}"#.as_bytes());
+        assert_eq!(done_dup["action"]["kind"], "done");
+        assert_eq!(done_dup["action"]["summary"], "ok");
+        assert!(!valid(
+            r#"{"kind":"annotate","x":120,"y":240,"w":80,"h":40,"summary":"sk-proj-secret12345"}"#
+        ));
+        assert!(!valid(
+            r#"{"kind":"annotate","x":120,"y":240,"w":80,"h":40,"summary":"line1\nline2"}"#
+        ));
+        let via_compat = validated(
+            r#"{"action":"highlight","x":100,"y":200,"w":60,"h":40,"shape":"circle","summary":"已标注"}"#
+                .as_bytes(),
+        );
+        assert_eq!(via_compat["action"]["kind"], "annotate");
+        assert_eq!(via_compat["action"]["summary"], "已标注");
+        for alias in ["reply", "answer", "chat", "respond", "speak"] {
+            let raw = format!(r#"{{"kind":"{alias}","summary":"你好"}}"#);
+            let v = validated(raw.as_bytes());
+            assert_eq!(v["action"]["kind"], "done", "alias {alias} should map to done");
+            assert_eq!(v["action"]["summary"], "你好");
+            assert_eq!(v["repaired"], true);
+        }
+    }
+
+    #[test]
+    fn unified_annotate_contract_color_aliases_mark_box_stay_clear_and_inspect_crop() {
+        // 1. Unified parse_color aliases & gray
+        for (input, expected) in [
+            ("red", Some("red")),
+            ("blue", Some("blue")),
+            ("green", Some("green")),
+            ("yellow", Some("yellow")),
+            ("orange", Some("orange")),
+            ("purple", Some("purple")),
+            ("white", Some("white")),
+            ("black", Some("black")),
+            ("cyan", Some("cyan")),
+            ("violet", Some("purple")),
+            ("VIOLET", Some("purple")),
+            ("amber", Some("orange")),
+            ("teal", Some("cyan")),
+            ("gray", Some("gray")),
+            ("grey", Some("gray")),
+            ("#FF8800", Some("#ff8800")),
+            ("#112233AA", Some("#112233aa")),
+            ("magenta", None),
+            ("#12345", None),
+        ] {
+            assert_eq!(parse_color(input).as_deref(), expected, "parse_color({input})");
+        }
+
+        // 2. Semantic annotate with color + summary + mark_id + stay MUST NOT be hijacked into drawing
+        let semantic_circle = r#"{"kind":"annotate","x":120,"y":240,"w":80,"h":40,"shape":"circle","color":"violet","mark_id":"m1","stay":"awaiting","label":"代理入口","summary":"已用紫圈标出代理入口。"}"#;
+        let dsl_circle = tokenizer::parse_dsl(semantic_circle.as_bytes());
+        assert!(dsl_circle.get("error").is_none(), "semantic circle failed: {dsl_circle}");
+        assert_eq!(dsl_circle["commands"][0]["type"], "action");
+        assert_eq!(dsl_circle["commands"][0]["action"]["kind"], "annotate");
+        assert_eq!(dsl_circle["commands"][0]["action"]["x"], 120);
+        assert_eq!(dsl_circle["commands"][0]["action"]["y"], 240);
+        assert_eq!(dsl_circle["commands"][0]["action"]["w"], 80);
+        assert_eq!(dsl_circle["commands"][0]["action"]["h"], 40);
+        assert_eq!(dsl_circle["commands"][0]["action"]["color"], "purple");
+        assert_eq!(dsl_circle["commands"][0]["action"]["mark_id"], "m1");
+        assert_eq!(dsl_circle["commands"][0]["action"]["stay"], "awaiting");
+        assert_eq!(dsl_circle["commands"][0]["action"]["summary"], "已用紫圈标出代理入口。");
+
+        // 3. mark_box normalization -> top-left (x,y,w,h) + color + stay + mark_id + summary
+        let mb_payload = r#"{"kind":"annotate","mark_box":[100,200,400,500],"shape":"underline","color":"amber","mark_id":"m2","stay":"long","label":"保存","summary":"已划出保存按钮"}"#;
+        let mb_dsl = tokenizer::parse_dsl(mb_payload.as_bytes());
+        assert_eq!(mb_dsl["commands"][0]["type"], "action");
+        assert_eq!(mb_dsl["commands"][0]["action"]["x"], 100);
+        assert_eq!(mb_dsl["commands"][0]["action"]["y"], 200);
+        assert_eq!(mb_dsl["commands"][0]["action"]["w"], 300);
+        assert_eq!(mb_dsl["commands"][0]["action"]["h"], 300);
+        assert_eq!(mb_dsl["commands"][0]["action"]["shape"], "underline");
+        assert_eq!(mb_dsl["commands"][0]["action"]["color"], "orange");
+        assert_eq!(mb_dsl["commands"][0]["action"]["mark_id"], "m2");
+        assert_eq!(mb_dsl["commands"][0]["action"]["stay"], "long");
+        assert_eq!(mb_dsl["commands"][0]["action"]["summary"], "已划出保存按钮");
+
+        // Curved arrow with from/to + summary + mark_id routes cleanly to Action::Annotate
+        let arrow_payload = r#"{"kind":"annotate","shape":"arrow","from":[100,150],"to":[520,420],"color":"teal","mark_id":"m3","stay":"short","label":"点这里","summary":"箭头已指向"}"#;
+        let arrow_dsl = tokenizer::parse_dsl(arrow_payload.as_bytes());
+        assert_eq!(arrow_dsl["commands"][0]["type"], "action");
+        assert_eq!(arrow_dsl["commands"][0]["action"]["kind"], "annotate");
+        assert_eq!(arrow_dsl["commands"][0]["action"]["from"]["x"], 100);
+        assert_eq!(arrow_dsl["commands"][0]["action"]["to"]["x"], 520);
+        assert_eq!(arrow_dsl["commands"][0]["action"]["color"], "cyan");
+        assert_eq!(arrow_dsl["commands"][0]["action"]["mark_id"], "m3");
+        assert_eq!(arrow_dsl["commands"][0]["action"]["stay"], "short");
+        assert_eq!(arrow_dsl["commands"][0]["action"]["summary"], "箭头已指向");
+
+        // Freehand drawing payloads still route to DrawingPrimitive
+        let freehand_poly = r#"{"kind":"annotate","shape":"polyline","points":[[10,20],[100,200]],"color":"gray"}"#;
+        assert_eq!(tokenizer::parse_dsl(freehand_poly.as_bytes())["commands"][0]["type"], "drawing");
+        let freehand_circle = r#"{"kind":"annotate","shape":"circle","center":{"x":500,"y":500},"radius":40,"color":"amber"}"#;
+        assert_eq!(tokenizer::parse_dsl(freehand_circle.as_bytes())["commands"][0]["type"], "drawing");
+
+        // Reject invalid mark_box (reversed, out-of-range, conflict with explicit x/y/w/h), invalid stay, invalid mark_id
+        for bad in [
+            r#"{"kind":"annotate","mark_box":[400,200,100,500]}"#,
+            r#"{"kind":"annotate","mark_box":[100,200,100,500]}"#,
+            r#"{"kind":"annotate","mark_box":[-1,200,100,500]}"#,
+            r#"{"kind":"annotate","mark_box":[100,200,400,1001]}"#,
+            r#"{"kind":"annotate","mark_box":[100,200,400,500],"x":100}"#,
+            r#"{"kind":"annotate","mark_box":[100,200,400,500],"w":300}"#,
+            r#"{"kind":"annotate","x":100,"y":200,"stay":"forever"}"#,
+            r#"{"kind":"annotate","x":100,"y":200,"stay":""}"#,
+            r#"{"kind":"annotate","x":100,"y":200,"mark_id":""}"#,
+            r#"{"kind":"annotate","x":100,"y":200,"mark_id":"sk-proj-secret12345"}"#,
+            &format!(r#"{{"kind":"annotate","x":100,"y":200,"mark_id":"{}"}}"#, "m".repeat(33)),
+            r#"{"kind":"annotate","shape":"arrow","from":[100,100]}"#,
+            r#"{"kind":"click","x":100,"y":200,"mark_box":[10,20,30,40]}"#,
+            r#"{"kind":"click","x":100,"y":200,"mark_id":"m1"}"#,
+            r#"{"kind":"click","x":100,"y":200,"stay":"short"}"#,
+        ] {
+            assert!(!valid(bad), "must reject invalid annotate/mark_box/stay/mark_id: {bad}");
+        }
+
+        // 3b. shape:"rect" normalization + float/string mark_box elements via parse_compatible_int
+        let rect_dsl = tokenizer::parse_dsl(
+            br#"{"kind":"annotate","shape":"rect","mark_box":[100,200,400,500],"color":"blue"}"#,
+        );
+        assert!(rect_dsl.get("error").is_none(), "shape:rect failed: {rect_dsl}");
+        assert_eq!(rect_dsl["commands"][0]["type"], "action");
+        assert_eq!(rect_dsl["commands"][0]["action"]["shape"], "box");
+        assert_eq!(rect_dsl["commands"][0]["action"]["x"], 100);
+        assert_eq!(rect_dsl["commands"][0]["action"]["y"], 200);
+        assert_eq!(rect_dsl["commands"][0]["action"]["w"], 300);
+        assert_eq!(rect_dsl["commands"][0]["action"]["h"], 300);
+        assert_eq!(rect_dsl["commands"][0]["action"]["color"], "blue");
+
+        let compat_mb = validated(
+            br#"{"kind":"annotate","shape":"rect","mark_box":[100.0,"200",400.0,"500"],"color":"teal"}"#,
+        );
+        assert_eq!(compat_mb["action"]["shape"], "box");
+        assert_eq!(compat_mb["action"]["x"], 100);
+        assert_eq!(compat_mb["action"]["y"], 200);
+        assert_eq!(compat_mb["action"]["w"], 300);
+        assert_eq!(compat_mb["action"]["h"], 300);
+        assert_eq!(compat_mb["action"]["color"], "cyan");
+        assert!(!valid(r#"{"kind":"annotate","mark_box":[100.5,200,400,500]}"#));
+
+        // 4. clear_annotations with mark_id (including {"kind":"clear","mark_id":...})
+        let clr_all = validated(br#"{"kind":"clear_annotations"}"#);
+        assert_eq!(clr_all["action"]["kind"], "clear_annotations");
+        assert!(clr_all["action"].get("mark_id").is_none());
+
+        let clr_short = tokenizer::parse_dsl(br#"{"kind":"clear","mark_id":"m2"}"#);
+        assert!(clr_short.get("error").is_none(), "clear with mark_id failed: {clr_short}");
+        assert_eq!(clr_short["commands"][0]["type"], "action");
+        assert_eq!(clr_short["commands"][0]["action"]["kind"], "clear_annotations");
+        assert_eq!(clr_short["commands"][0]["action"]["mark_id"], "m2");
+
+        let clr_drawing = tokenizer::parse_dsl(br#"{"kind":"clear"}"#);
+        assert_eq!(clr_drawing["commands"][0]["type"], "drawing");
+        assert_eq!(clr_drawing["commands"][0]["primitive"], "clear");
+
+        let clr_empty = validated(br#"{"kind":"clear_annotations","mark_id":""}"#);
+        assert_eq!(clr_empty["action"]["kind"], "clear_annotations");
+        assert!(clr_empty["action"].get("mark_id").is_none());
+
+        let clr_all_kw = validated(br#"{"kind":"clear_annotations","mark_id":"ALL"}"#);
+        assert_eq!(clr_all_kw["action"]["mark_id"], "all");
+
+        let clr_one = validated(br#"{"kind":"clear_annotations","mark_id":"m2"}"#);
+        assert_eq!(clr_one["action"]["mark_id"], "m2");
+        assert!(!valid(r#"{"kind":"clear_annotations","mark_id":"sk-proj-secret12345"}"#));
+        assert!(!valid(&format!(r#"{{"kind":"clear_annotations","mark_id":"{}"}}"#, "x".repeat(33))));
+
+        // 5. Action::Inspect optional w/h crop region + backward compatibility
+        let insp_legacy = validated(br#"{"kind":"inspect","x":500,"y":500}"#);
+        assert_eq!(insp_legacy["action"]["kind"], "inspect");
+        assert!(insp_legacy["action"].get("w").is_none());
+        let insp_crop = validated(br#"{"kind":"inspect","x":250,"y":300,"w":200,"h":120}"#);
+        assert_eq!(insp_crop["action"]["w"], 200);
+        assert_eq!(insp_crop["action"]["h"], 120);
+        assert_eq!(review(&ctx(&insp_crop["action"].to_string())).0, Decision::Allow);
+        for bad_insp in [
+            r#"{"kind":"inspect","x":250,"y":300,"w":0,"h":120}"#,
+            r#"{"kind":"inspect","x":250,"y":300,"w":200,"h":1001}"#,
+            r#"{"kind":"inspect","x":250,"y":300,"w":200}"#,
+            r#"{"kind":"inspect","x":250,"y":300,"h":120}"#,
+        ] {
+            assert!(!valid(bad_insp), "must reject invalid inspect crop: {bad_insp}");
         }
     }
 }

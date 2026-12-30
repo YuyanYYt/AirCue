@@ -131,8 +131,7 @@ final class ScreenSharingMonitor {
     }
 }
 
-/// Sleek, Apple-native dark-obsidian frosted top capsule restored from the classic AirCue design,
-/// paired with a compact conversational reply pill underneath when chatting or answering questions.
+/// The top capsule retains controls and status. ScreenReplyController owns the answer.
 struct HUD: View {
     @ObservedObject var state: Session
     @ObservedObject var voice: VoiceInput
@@ -140,50 +139,10 @@ struct HUD: View {
     static let activeWidth: CGFloat = 328
     static let idleWidth: CGFloat = 224
 
-    private static let replyFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-    private static let replyParagraph: NSParagraphStyle = {
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = 2
-        style.lineBreakMode = .byWordWrapping
-        return (style.copy() as? NSParagraphStyle) ?? style
-    }()
-    private static let replyAttributes: [NSAttributedString.Key: Any] = [
-        .font: replyFont,
-        .paragraphStyle: replyParagraph
-    ]
-    private static let replySingleLineHeight: CGFloat = ceil(
-        ("Ag中文" as NSString).boundingRect(
-            with: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: replyAttributes
-        ).height
-    )
-    private static let replyMaxTextHeight: CGFloat = ceil(replySingleLineHeight * 4 + 2 * 3)
-
     static func preferredSize(for state: Session) -> NSSize {
-        let reply = state.bubbleReply.trimmed
-        let banner = state.hudBanner.trimmed
-        let isIdle = !state.listening && !state.busy && reply.isEmpty && banner.isEmpty
-        if isIdle {
-            return NSSize(width: idleWidth, height: 42)
-        }
-        var height: CGFloat = 42
-        if !banner.isEmpty || (state.slowConnection && state.busy) {
-            height += 27
-        }
-        if !reply.isEmpty {
-            let sample = String(reply.prefix(400))
-            let measured = ceil(
-                (sample as NSString).boundingRect(
-                    with: NSSize(width: 278, height: CGFloat.greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: replyAttributes
-                ).height
-            )
-            let textHeight = min(replyMaxTextHeight, max(replySingleLineHeight, measured))
-            height += 5 + 17 + textHeight
-        }
-        return NSSize(width: activeWidth, height: min(168, max(42, ceil(height + 2))))
+        let banner = !state.hudBanner.trimmed.isEmpty || (state.slowConnection && state.busy)
+        let active = state.listening || state.busy || banner
+        return NSSize(width: active ? activeWidth : idleWidth, height: active ? (banner ? 71 : 44) : 42)
     }
 
     private var liveLevel: CGFloat {
@@ -226,8 +185,7 @@ struct HUD: View {
     }
 
     var body: some View {
-        let replyText = state.bubbleReply.trimmed
-        let isIdle = !state.listening && !state.busy && replyText.isEmpty && bannerText == nil
+        let isIdle = !state.listening && !state.busy && bannerText == nil
 
         VStack(spacing: 5) {
             if let banner = bannerText {
@@ -331,33 +289,6 @@ struct HUD: View {
             .background(Color.obsidian.opacity(state.reduceTransparency ? 1.0 : 0.90), in: Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.8))
             .foregroundStyle(Color.white)
-
-            // Compact Conversational Reply Pill (only shown when AI speaks back or answers a question)
-            if !replyText.isEmpty {
-                HStack(alignment: .top, spacing: 7) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentBlue)
-                        .padding(.top, 2)
-                    Text(replyText)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.95))
-                        .lineSpacing(2)
-                        .lineLimit(4)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 8.5)
-                .frame(maxWidth: Self.activeWidth, alignment: .leading)
-                .background(Color.obsidian.opacity(state.reduceTransparency ? 1.0 : 0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.75))
-                .onTapGesture {
-                    if !state.busy {
-                        state.bubbleReply = ""
-                    }
-                }
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }

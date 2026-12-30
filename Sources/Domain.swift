@@ -345,7 +345,7 @@ enum RiskLevel: String, Codable, Sendable {
 }
 
 enum AnnotationShape: String, Codable, Sendable {
-    case box, circle, arrow
+    case box, circle, arrow, underline
 }
 
 struct AnnotationItem: Identifiable, Equatable, Sendable {
@@ -354,13 +354,36 @@ struct AnnotationItem: Identifiable, Equatable, Sendable {
     let shape: AnnotationShape
     let label: String
     let createdAt: Date
+    let textRange: Bool
+    // Geometry only. Revalidate the disambiguating line before showing a mark.
+    let contextRect: CGRect?
+    var color: String?
+    let markID: String?
+    let stay: String?
+    let fromPoint: CGPoint?
+    let toPoint: CGPoint?
+    let windowID: CGWindowID?
+    let ownerPID: pid_t?
 
-    init(id: UUID = UUID(), rect: CGRect, shape: AnnotationShape = .box, label: String = "", createdAt: Date = Date()) {
+    init(id: UUID = UUID(), rect: CGRect, shape: AnnotationShape = .box, label: String = "", createdAt: Date = Date(),
+         textRange: Bool = false, contextRect: CGRect? = nil,
+         color: String? = nil, markID: String? = nil, stay: String? = nil,
+         fromPoint: CGPoint? = nil, toPoint: CGPoint? = nil,
+         windowID: CGWindowID? = nil, ownerPID: pid_t? = nil) {
+        self.contextRect = contextRect
+        self.textRange = textRange
         self.id = id
         self.rect = rect
         self.shape = shape
-        self.label = label
+        self.label = SensitivePayloadFilter.redact(label).redacted
         self.createdAt = createdAt
+        self.color = color
+        self.markID = markID
+        self.stay = stay
+        self.fromPoint = fromPoint
+        self.toPoint = toPoint
+        self.windowID = windowID
+        self.ownerPID = ownerPID
     }
 }
 
@@ -394,25 +417,34 @@ enum DrawingPrimitive: Equatable, Sendable {
     func annotationItem(in bounds: CGRect) -> AnnotationItem? {
         guard bounds.width >= 1, bounds.height >= 1 else { return nil }
         switch self {
-        case let .rectangle(rect, _, _, _):
+        case let .rectangle(rect, color, _, _):
             let px = bounds.minX + bounds.width * rect.minX / 1000.0
             let py = bounds.minY + bounds.height * rect.minY / 1000.0
             let rw = max(18, bounds.width * rect.width / 1000.0)
             let rh = max(18, bounds.height * rect.height / 1000.0)
-            return AnnotationItem(rect: CGRect(x: px, y: py, width: rw, height: rh), shape: .box, label: "")
-        case let .circle(center, radius, _, _, _):
+            return AnnotationItem(rect: CGRect(x: px, y: py, width: rw, height: rh), shape: .box, label: "", color: color)
+        case let .circle(center, radius, color, _, _):
             let cx = cpt_map(center.x, bounds.minX, bounds.width)
             let cy = cpt_map(center.y, bounds.minY, bounds.height)
             let rPx = max(9, min(bounds.width, bounds.height) * CGFloat(radius) / 1000.0)
-            return AnnotationItem(rect: CGRect(x: cx - rPx, y: cy - rPx, width: rPx * 2, height: rPx * 2), shape: .circle, label: "")
-        case let .arrow(_, to, _, _, _):
+            return AnnotationItem(rect: CGRect(x: cx - rPx, y: cy - rPx, width: rPx * 2, height: rPx * 2), shape: .circle, label: "", color: color)
+        case let .arrow(from, to, color, _, _):
+            let fx = cpt_map(from.x, bounds.minX, bounds.width)
+            let fy = cpt_map(from.y, bounds.minY, bounds.height)
             let tx = cpt_map(to.x, bounds.minX, bounds.width)
             let ty = cpt_map(to.y, bounds.minY, bounds.height)
-            return AnnotationItem(rect: CGRect(x: tx - 36, y: ty - 36, width: 72, height: 72), shape: .arrow, label: "")
-        case let .text1(point, text, _, _):
+            return AnnotationItem(
+                rect: CGRect(x: tx - 36, y: ty - 36, width: 72, height: 72),
+                shape: .arrow,
+                label: "",
+                color: color,
+                fromPoint: CGPoint(x: fx, y: fy),
+                toPoint: CGPoint(x: tx, y: ty)
+            )
+        case let .text1(point, text, color, _):
             let px = cpt_map(point.x, bounds.minX, bounds.width)
             let py = cpt_map(point.y, bounds.minY, bounds.height)
-            return AnnotationItem(rect: CGRect(x: px - 36, y: py - 36, width: 72, height: 72), shape: .box, label: text.redacted)
+            return AnnotationItem(rect: CGRect(x: px - 36, y: py - 36, width: 72, height: 72), shape: .box, label: SensitivePayloadFilter.redact(text).redacted, color: color)
         default:
             return nil
         }
@@ -423,6 +455,7 @@ enum DecodedCommand: Equatable, Sendable {
     case action(Action)
     case drawing(DrawingPrimitive)
     case speech(String)
+    case replyUI(ReplyUISpec)
 }
 
 enum CompletionClaim: String, Codable, Sendable {
@@ -473,6 +506,8 @@ struct Action: Codable, Equatable, Sendable {
     var hold_end_ms: Int?
     var hold: Bool?
     var hold_ms: Int?
+    var mark_id: String?
+    var stay: String?
     var point: UnitPoint? {
         if kind == .move, relative == true { return nil }
         if let x, let y { return UnitPoint(x,y) }
@@ -555,7 +590,7 @@ struct Action: Codable, Equatable, Sendable {
         case .follow:
             let mode = (hold == false) ? "悬停跟随" : "持续跟随"
             if let label, !label.trimmed.isEmpty {
-                return "\(mode)「\(label.trimmed)」\(formatPoint(x ?? 0, y ?? 0))"
+                return "\(mode)「\(SensitivePayloadFilter.redact(label.trimmed).redacted)」\(formatPoint(x ?? 0, y ?? 0))"
             }
             return "\(mode) \(formatPoint(x ?? 0, y ?? 0))"
         case .stroke:
@@ -565,7 +600,11 @@ struct Action: Codable, Equatable, Sendable {
             }
             return "路径拖动 \(count) 点"
         case .scroll: return "滚动页面 (\(dx ?? 0), \(dy ?? 0))"
-        case .inspect: return "检查位置 \(formatPoint(x ?? 0, y ?? 0))"
+        case .inspect:
+            if let w, let h, w > 0, h > 0 {
+                return "检查区域 \(formatPoint(x ?? 0, y ?? 0)) (\(w)×\(h))"
+            }
+            return "检查位置 \(formatPoint(x ?? 0, y ?? 0))"
         case .key:
             let combo = (keys ?? []).joined(separator: " + ")
             if let hold_ms, hold_ms > 0 {
@@ -579,12 +618,16 @@ struct Action: Codable, Equatable, Sendable {
             let base = closeTarget?.title ?? "关闭窗口"
             return (app?.trimmed.isEmpty == false) ? "\(base)（\(app ?? "")）" : base
         case .wait: return "等待 \(ms ?? 0) 毫秒"
-        case .done: return summary ?? "已完成"
-        case .ask: return question ?? "等待补充"
-        case .annotate: return "标注" + ((label?.isEmpty == false) ? "「\(label ?? "")」" : " \(formatPoint(x ?? 0, y ?? 0))")
-        case .clearAnnotations: return "清除标注"
+        case .done: return summary.map { SensitivePayloadFilter.redact($0).redacted } ?? "已完成"
+        case .ask: return question.map { SensitivePayloadFilter.redact($0).redacted } ?? "等待补充"
+        case .annotate: return "标注" + ((label?.isEmpty == false) ? "「\(SensitivePayloadFilter.redact(label ?? "").redacted)」" : " \(formatPoint(x ?? 0, y ?? 0))")
+        case .clearAnnotations:
+            if let mid = mark_id?.trimmed, !mid.isEmpty, mid.lowercased() != "all" {
+                return "清除标注 \(SensitivePayloadFilter.redact(mid).redacted)"
+            }
+            return "清除标注"
         case .shell:
-            let preview = String((command ?? "").redacted.compact.prefix(64))
+            let preview = String(SensitivePayloadFilter.redact(command ?? "").redacted.compact.prefix(64))
             return preview.isEmpty ? "执行本地命令" : "执行命令：\(preview)"
         }
     }
@@ -611,7 +654,56 @@ struct Action: Codable, Equatable, Sendable {
         }
     }
     func annotationItem(in bounds: CGRect) -> AnnotationItem? {
-        guard kind == .annotate, let x, let y, bounds.width >= 1, bounds.height >= 1 else { return nil }
+        guard kind == .annotate, bounds.width >= 1, bounds.height >= 1 else { return nil }
+        let lowerShape = (shape ?? "box").trimmed.lowercased()
+        let mappedShape = (lowerShape == "rectangle" || lowerShape == "rect") ? "box" : lowerShape
+        let parsedShape = AnnotationShape(rawValue: mappedShape) ?? .box
+        let cleanLabel = SensitivePayloadFilter.redact(label ?? "").redacted
+        let cleanColor = color.flatMap { s -> String? in
+            let t = s.trimmed.lowercased()
+            return t.isEmpty ? nil : t
+        }
+        let cleanMarkID = mark_id.flatMap { s -> String? in
+            let t = s.trimmed
+            return t.isEmpty ? nil : SensitivePayloadFilter.redact(t).redacted
+        }
+        let cleanStay = stay.flatMap { s -> String? in
+            let t = s.trimmed.lowercased()
+            return t.isEmpty ? nil : t
+        }
+        if let from, let to {
+            let fromPt = from.global(in: bounds)
+            let toPt = to.global(in: bounds)
+            guard fromPt.x.isFinite, fromPt.y.isFinite, toPt.x.isFinite, toPt.y.isFinite else { return nil }
+            let rect: CGRect
+            if let x, let y, (w ?? 0) > 0 || (h ?? 0) > 0 {
+                let px = cpt_map(x, bounds.minX, bounds.width)
+                let py = cpt_map(y, bounds.minY, bounds.height)
+                guard px.isFinite, py.isFinite else { return nil }
+                let nw = w ?? 0
+                let nh = h ?? 0
+                let rw = nw > 0 ? max(18, bounds.width * CGFloat(nw) / 1000.0) : 72
+                let rh = nh > 0 ? max(18, bounds.height * CGFloat(nh) / 1000.0) : 72
+                rect = CGRect(x: px, y: py, width: rw, height: rh)
+            } else {
+                let minX = min(fromPt.x, toPt.x)
+                let minY = min(fromPt.y, toPt.y)
+                let rw = max(24, abs(toPt.x - fromPt.x))
+                let rh = max(24, abs(toPt.y - fromPt.y))
+                rect = CGRect(x: minX, y: minY, width: rw, height: rh)
+            }
+            return AnnotationItem(
+                rect: rect,
+                shape: parsedShape,
+                label: cleanLabel,
+                color: cleanColor,
+                markID: cleanMarkID,
+                stay: cleanStay,
+                fromPoint: fromPt,
+                toPoint: toPt
+            )
+        }
+        guard let x, let y else { return nil }
         let px = cpt_map(x, bounds.minX, bounds.width)
         let py = cpt_map(y, bounds.minY, bounds.height)
         guard px.isFinite, py.isFinite else { return nil }
@@ -625,10 +717,14 @@ struct Action: Codable, Equatable, Sendable {
         } else {
             rect = CGRect(x: px - 36, y: py - 36, width: 72, height: 72)
         }
-        let lowerShape = (shape ?? "box").lowercased()
-        let mappedShape = lowerShape == "rectangle" ? "box" : lowerShape
-        let parsedShape = AnnotationShape(rawValue: mappedShape) ?? .box
-        return AnnotationItem(rect: rect, shape: parsedShape, label: (label ?? "").redacted)
+        return AnnotationItem(
+            rect: rect,
+            shape: parsedShape,
+            label: cleanLabel,
+            color: cleanColor,
+            markID: cleanMarkID,
+            stay: cleanStay
+        )
     }
     func target(in frame: Observation) throws -> CGPoint? {
         if let id {
@@ -646,12 +742,12 @@ struct Action: Codable, Equatable, Sendable {
             imageSize: CGSize(width: frame.picture.image.width, height: frame.picture.image.height)
         )
         if let id, let label = frame.ax.items.first(where: { $0.id == id })?.label, !label.isEmpty {
-            return "\(actionDesc)「\(label)」"
+            return "\(actionDesc)「\(SensitivePayloadFilter.redact(label).redacted)」"
         }
         if kind == .shell, let command {
-            return "执行命令「\(String(command.redacted.compact.prefix(160)))」"
+            return "执行命令「\(String(SensitivePayloadFilter.redact(command).redacted.compact.prefix(160)))」"
         }
-        if let text { return "输入「\(String(text.redacted.prefix(240)))」" }
+        if let text { return "输入「\(String(SensitivePayloadFilter.redact(text).redacted.prefix(240)))」" }
         return actionDesc
     }
 }

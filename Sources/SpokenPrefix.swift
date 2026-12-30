@@ -8,6 +8,8 @@ enum SpokenPrefix {
     private static let introTailPunct = Set("，,、。；;：:！!")
     private static let numberDelim = Set("、，,。．.：:)）")
     private static let fillerDelim = Set("，,。")
+    private static let pureVocalFillers: Set<Character> = ["呃", "嗯", "啊", "哎", "诶", "唔"]
+    private static let fillerPunct = Set("，,。.")
     private static let courtesyPunct = Set("，,")
 
     private static let openingWords = [
@@ -139,6 +141,47 @@ enum SpokenPrefix {
             if !nextChar.isLetter && !nextChar.isNumber && nextChar != "_" { return true }
         }
         return false
+    }
+
+    /// Strips leading pure vocal hesitation fillers (`呃`, `嗯`, `啊`, `哎`, `诶`, `唔`,
+    /// repeated runs like `呃呃`/`嗯嗯`, plus optional trailing comma/period/space)
+    /// and strictly comma-delimited `"那个，"`/`"嗯，"`/`"啊，"` without ever stripping
+    /// bare demonstratives such as `"这个字幕"`, `"那个气泡"`, or `"左侧那个 Codex"`.
+    static func stripLeadingFillers(_ text: String) -> String {
+        var slice = skipSpaces(text[...])
+        var didStrip = false
+        for _ in 0..<8 {
+            let head = skipSpaces(slice)
+            if head.hasPrefix("那个") {
+                let afterWord = head.dropFirst(2)
+                if let punct = afterWord.first, punct == "，" || punct == "," {
+                    slice = afterWord.drop(while: { $0.isWhitespace || fillerPunct.contains($0) })
+                    didStrip = true
+                    continue
+                }
+                break
+            }
+            if let first = head.first, pureVocalFillers.contains(first) {
+                let afterRun = head.drop(while: { $0 == first })
+                if let next = afterRun.first, !next.isWhitespace, !fillerPunct.contains(next) {
+                    if (first == "哎" && (next == "呀" || next == "哟" || next == "呦")) ||
+                        (first == "啊" && next == "哈") ||
+                        (first == "嗯" && next == "哼") {
+                        break
+                    }
+                }
+                slice = afterRun.drop(while: { $0.isWhitespace || fillerPunct.contains($0) })
+                didStrip = true
+                continue
+            }
+            break
+        }
+        guard didStrip else { return text }
+        let remaining = String(slice)
+        let substantive = remaining.trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        )
+        return substantive.isEmpty ? text : remaining
     }
 
     static func clean(_ text: String) -> String {

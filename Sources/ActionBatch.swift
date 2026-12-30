@@ -274,7 +274,8 @@ struct ActionBatch: Sendable {
                 text: candidate.text ?? "",
                 in: frame,
                 license: license,
-                secureEventInput: secureEventInput
+                secureEventInput: secureEventInput,
+                strictMode: true
             )
             guard case .allow(let src, _) = decision,
                   src != .visualCaretFocus, src != .opaqueLocalEditState else {

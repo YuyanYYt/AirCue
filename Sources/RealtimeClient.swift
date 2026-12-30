@@ -1181,7 +1181,8 @@ actor RealtimeVideoPlanner {
             editorBoundsNorm: rawMeta.editorBoundsNorm,
             waitMode: rawMeta.waitMode,
             verifiedRecipient: rawMeta.verifiedRecipient,
-            verifiedDraft: rawMeta.verifiedDraft
+            verifiedDraft: rawMeta.verifiedDraft,
+            strokeIntent: rawMeta.strokeIntent
         )
         if turnMeta.intent != nil || turnMeta.thought != nil || turnMeta.target != nil {
             await onEvent(.thinking(intent: turnMeta.intent, thought: turnMeta.thought, target: turnMeta.target))

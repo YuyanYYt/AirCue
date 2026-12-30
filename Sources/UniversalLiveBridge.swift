@@ -164,6 +164,7 @@ struct SoftFreezeController: Sendable {
     enum ActivityAction: Equatable, Sendable {
         case none
         case softFreeze
+        case refreshSoftFreeze
         case deferAfterGesture
         case scheduleNoiseCheck
         case ignoreDegraded
@@ -193,8 +194,8 @@ struct SoftFreezeController: Sendable {
     }
 
     /// Consumes the captured acoustic speech start ticks for the newly dispatched utterance.
-    mutating func consumeSpeechStartTicks() -> UInt64? {
-        defer { speechStartedTicks = nil }
+    mutating func consumeSpeechStartTicks(continuingAt next: UInt64? = nil) -> UInt64? {
+        defer { speechStartedTicks = next }
         return speechStartedTicks
     }
 
@@ -220,7 +221,7 @@ struct SoftFreezeController: Sendable {
                 sawPartialSinceFreeze = false
                 return .softFreeze
             }
-            return .none
+            return .refreshSoftFreeze
         } else {
             deferredFreezeAfterGesture = false
             if softFrozenByAcoustic && !sawPartialSinceFreeze {
@@ -273,10 +274,11 @@ struct SoftFreezeController: Sendable {
 
     /// Invoked when a finalized utterance turns out to be ambient noise / ignored narration while busy.
     mutating func recordAmbientIgnored(busy: Bool) {
+        let wasSoftFrozen = softFrozenByAcoustic
         softFrozenByAcoustic = false
         deferredFreezeAfterGesture = false
         sawPartialSinceFreeze = false
-        guard busy else { return }
+        guard busy, wasSoftFrozen else { return }
         falseFreezeCount += 1
         if falseFreezeCount >= Self.maxFalseFreezesBeforeBackoff {
             degradedToPartialOnly = true

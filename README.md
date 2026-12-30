@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/YuyanYYt/AirCue/releases/latest">
-    <img src="https://img.shields.io/badge/macOS-v0.6.7-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.6.7" />
+    <img src="https://img.shields.io/badge/macOS-v0.7.1-007AFF?style=flat-square&logo=apple&logoColor=white" alt="macOS Release v0.7.1" />
   </a>
   <a href="#安卓版下载与配置">
     <img src="https://img.shields.io/badge/Android-v0.1.0-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android Release v0.1.0" />
@@ -23,7 +23,7 @@
   <img src="https://img.shields.io/badge/Platforms-macOS%2014%2B%20%7C%20Android%2011--16-1D1D1F?style=flat-square" alt="macOS 14+ and Android 11-16" />
   <img src="https://img.shields.io/badge/Stack-Swift%2FRust%20%7C%20Kotlin%2FCompose-F05138?style=flat-square" alt="Swift/Rust and Kotlin/Compose" />
   <a href="#基准测试skydive-arena">
-    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%205-803.4-34C759?style=flat-square" alt="Skydive-Arena Core 5: 803.4" />
+    <img src="https://img.shields.io/badge/Skydive--Arena%20Core%205-855.2-34C759?style=flat-square" alt="Skydive-Arena Core 5: 855.2" />
   </a>
   <a href="#开源协议">
     <img src="https://img.shields.io/badge/License-Apache--2.0-blue?style=flat-square" alt="License: Apache-2.0" />
@@ -43,7 +43,7 @@
 
 ---
 
-**AirCue** 是一款开放的多模态实时语音与屏幕操作助手，同时提供 **macOS 原生桌面端**（最新 `v0.6.7`）与 **Android 移动端**（最新预览版 `android-v0.1.1-preview.1` · 正式版 `android-v0.1.0`）。它通过语音与屏幕视觉理解当前界面，自主规划并执行点击、输入、滑动、移动目标持续追踪、多步任务编排或「只标不点」的屏幕标注引导，并支持随时打断与人工接管。
+**AirCue** 是一款开放的多模态实时语音与屏幕操作助手，同时提供 **macOS 原生桌面端**（最新 `v0.7.1`）与 **Android 移动端**（最新预览版 `android-v0.1.1-preview.1` · 正式版 `android-v0.1.0`）。它通过语音与屏幕视觉理解当前界面，自主规划并执行点击、输入、滑动、移动目标持续追踪、多步任务编排或「既可点也可圈」的屏幕标注协作，并支持随时打断与人工接管。
 
 两个客户端均采用开放的多模型接入架构，macOS 端支持 **官方 GPT 订阅直连** 与任意 OpenAI 兼容视觉模型，并可自由组合 WebRTC 音视频、Realtime WebSocket 或国内流式语音识别（豆包双向流式 / 百炼实时语音 / Apple Speech）；所有配置、订阅凭据与 API 密钥均仅保存在本机（macOS 本地 `0600` 隔离文件，Android 本地 `AES-256-GCM` 加密保存）。
 
@@ -51,14 +51,20 @@
 
 | 平台 | 当前版本 | 系统要求 | 技术栈 | 下载与教程 |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS 桌面端**（正式版） | `v0.6.7`（`main`） | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) · [安装与配置](#macos-快速安装) |
+| **macOS 桌面端**（正式版） | `v0.7.1`（`main`） | macOS 14+ · Apple Silicon | Swift 5 · AppKit · Rust | [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) · [安装与配置](#macos-快速安装) |
 | **Android 移动端**（最新预览） | `android-v0.1.1-preview.1`（正式版 `android-v0.1.0`） | Android 11–16（兼容 HarmonyOS 4.x / EMUI，不支持 NEXT 5.0+） | Kotlin · Jetpack Compose · 无障碍服务 | [直链下载最新 APK](https://github.com/YuyanYYt/AirCue/releases/download/android-v0.1.1-preview.1/AirCue-Android-v0.1.1-preview.1.apk) · [下载与配置](#安卓版下载与配置) |
 
 ---
 
 ## 核心特性
 
-### macOS 桌面端（`v0.6.7`）
+### macOS 桌面端（`v0.7.1`）
+
+#### 全双工实时协同与统一点击/圈选协作（`v0.7.1` 新增）
+- **OpenAI `gpt-live-1.2` 全双工接入（零新增配置 UI）**：完整支持 `/v1/live/sessions` WebRTC JSON SDP 协商、按需 IDR 关键帧控制、0/2/10 Hz 隐私视频门禁 + 黑帧 NV12 IDR 隐私冲刷、WebRTC→24kHz WS PCM16LE 单飞降级、`"store": false` ZDR 与 `ResponsesWebSocketClient`，并统一多模态 Live 前端路由与 `<1ms` 本地急停/字幕预路由。
+- **普通模式「既可点也可圈」与屏幕标注管理**：无需强制切入引导模式即可在普通模式下自由组合桌面操作与 `annotate` / `clear_annotations` 屏幕标注；内置 `AnnotationStore`（`6s/20s/60s` 视觉 TTL、单调 `m1..` 对话引用、零文本几何清单）与 80ms 脱离主线程单窗跟随。
+- **气泡实时自适应黑白反差与自然语言字幕控制**：切换深浅背景窗口时气泡实时切换黑白高反差配色，支持自然语言调整字幕位置、字号、配色与持久偏好（`"以后都用自动配色"`），自动避让屏幕红圈，并保持 OBS `.readOnly` 录屏可见与零文本脱敏。
+- **边说边做、复合任务与跨轮发送一致性**：保留 L1 边说边预启动与纯查找 0ms 快路径，修复复合语音被单步激活截断、应用前缀拼接污染搜索框、浏览器同站登录跳转误报错及跨轮重复发送被旧历史气泡误判「已发送」的问题，同时保留 Spotlight 与微信自绘输入框的流畅输入体验以及 `SC.underlay` 1:1 零偏移采帧。
 
 #### 官方 GPT 订阅接入与国内流式语音解耦
 - **原生 Sign-in-with-ChatGPT OAuth 2.0 引擎**：内置零外部依赖的 PKCE + 动态客户端注册 + 本地回环回调 + 原生 `Security.framework` RS256 JWKS 验签与跨进程 `flock` 单飞刷新，严格锁定官方 `https://auth.openai.com` / `https://api.openai.com/v1/responses` 通道与独立 `0600` 本地存储。
@@ -94,7 +100,7 @@
 
 ## 基准测试（Skydive-Arena）
 
-> **评测范围说明**：以下 Skydive-Arena 基准测试针对 **macOS 桌面端架构（`v0.6.3`–`v0.6.7`）** 进行；Android 端真机延迟实测见 [安卓版下载与配置](#安卓版下载与配置)。
+> **评测范围说明**：以下 Skydive-Arena 基准测试针对 **macOS 桌面端架构（`v0.6.3`–`v0.7.1`）** 进行；Android 端真机延迟实测见 [安卓版下载与配置](#安卓版下载与配置)。
 
 ### 基准说明与出处
 
@@ -104,15 +110,15 @@
 
 > **评测口径说明**：
 > 1. 官方榜单中的 MiniSkydive、Baseline CUA、Open-Skydive 与 Freefall 均统一使用 `DeepSeek-V4.1-Flash` 作为视觉基座；AirCue 在同一视觉模型下通过纯黑盒、零题面硬编码的 1:1 真实应用同构评测端复现架构策略，所有成绩直接由 Skydive-Arena 官方结算页导出。
-> 2. 为公平对比项目架构能力，下方所有分数均取**相同模型下的各题历次最佳成绩**；当前已覆盖 5 项核心任务——**`B1 That`（起音时序指示）**、**`C1 Stop`（实时语音叫停）**、**`C2 Studio`（语音+画布协作）**、**`E2 Desk`（长程电子表格）**与 **`E3 Mask`（动态目标追踪与直播隐私遮挡）**，其余任务待后续复测补充。
+> 2. 当前已覆盖 5 项核心任务——**`B1 That`（起音时序指示）**、**`C1 Stop`（实时语音叫停）**、**`C2 Studio`（语音+画布协作）**、**`E2 Desk`（长程电子表格）**与 **`E3 Mask`（动态目标追踪与直播隐私遮挡）**，其余任务待后续评测补充。
 
 ---
 
 ### 1. 与自身原版本的对比：得分跃升与 Token 减少率（核心 3 题回归，`DeepSeek-V4.1-Flash`）
 
-在视觉基座完全相同的前提下，AirCue 在 **`C1 / C2 / E2` 核心 3 题回归集**上从初版单通道（`v0.5`）演进至 `v0.6.3` 与 `v0.6.7`（14px 原图像素坐标 + 逐拍红十字 + 共享 KV 按需反思 + 键盘优先微批 + 通用移动追踪 + 精细化执行内核），实现了**得分近 3 倍增长与 Token、耗时同步大幅下降**：
+在视觉基座完全相同的前提下，AirCue 在 **`C1 / C2 / E2` 核心 3 题回归集**上从初版单通道（`v0.5`）演进至 `v0.6.3` 与 `v0.7.1`（14px 原图像素坐标 + 逐拍红十字 + 共享 KV 按需反思 + 键盘优先微批 + 通用移动追踪 + 统一实时协同与精细化执行内核），实现了**得分超 3 倍增长与 Token、耗时同步大幅下降**：
 
-- **核心 3 题均分**：`293.7` → `807.0`（`v0.6.3`）→ **`830.7`**（`v0.6.7`，提升 **`2.83×`**）
+- **核心 3 题均分**：`293.7` → `807.0`（`v0.6.3`）→ **`887.3`**（`v0.7.1`，提升 **`3.02×`**）
 - **视觉主模型 Token 减少率**：`505.5 万` → **`185.1 万`**（**减少 `63.4%`**，共享 KV 前缀缓存命中率达 `49.3%`）
 - **总 Token 减少率（含实时语音通道）**：`505.5 万` → **`272.2 万`**（**净减少 `46.2%`**，较 `v0.6.1` 双通道再减少 `16.6%`）
 - **单分 Token 成本**：`17.2k / 分` → **`3.4k / 分`**（**下降 `80.4%`**）；3 题总耗时从 `1007.7 s` 缩短至 **`628.0 s`（缩短 `37.7%`）**
@@ -126,31 +132,32 @@
 | AirCue v0.5（原版基线 · ASR） | 541 | 201 | 139 | 293.7 | `505.5 万`（基线） | `505.5 万`（基线） | `1007.7 s`（基线） |
 | AirCue v0.6.1（单通道 ASR · KV 增量） | 295 | 41 | 128 | 154.7 | `239.4 万`（**-52.6%**） | `239.4 万`（**-52.6%**） | `1076.0 s`（+6.8%） |
 | AirCue v0.6.1（双通道 Omni） | 549 | 288 | 358 | 398.3 | `251.9 万`（**-50.2%**） | `326.5 万`（**-35.4%**） | `890.2 s`（-11.7%） |
-| AirCue v0.6.3 | **747** | 802 | 872 | 807.0（2.75×） | `185.1 万`（-63.4%） | `272.2 万`（-46.2%） | `676.7 s`（-32.8%） |
-| **AirCue v0.6.7（当前版本）** | **747** | **852** | **893** | **830.7**（**2.83×**） | 同构共享 KV 增量 | 同构双通道 | **`628.0 s`（-37.7%）** |
+| AirCue v0.6.3 | 747 | 802 | 872 | 807.0（2.75×） | `185.1 万`（-63.4%） | `272.2 万`（-46.2%） | `676.7 s`（-32.8%） |
+| AirCue v0.6.7 | 747 | 852 | 893 | 830.7（2.83×） | 同构共享 KV 增量 | 同构双通道 | `628.0 s`（-37.7%） |
+| **AirCue v0.7.1（当前版本）** | **837** | **864** | **961** | **887.3**（**3.02×**） | 同构共享 KV 增量 | 同构双通道 | 同构低延迟实测 |
 
 > **`B1 That` 与 `E3 Mask` 实测亮点（同基座 `DeepSeek-V4.1-Flash` + `qwen3.8-omni-flash-realtime`）**：
-> - **`B1 That`**：引入时间轴起音回溯后，1:1 同构实测达到 **`921`**（L1 `990` / L2 `992` / L3 `660` / L4 `980` / L5 `984`，较无回溯基线 `132` 提升 **`6.98×`**）。
-> - **`E3 Mask`（动态目标遮挡追踪）**：依托通用 20Hz `VisualTargetTracker` 与 0ms 流式语义松手（零题面硬编码），1:1 纯黑盒同构实测取得 **`604`**（L1 `761` / L2 `732` / L3 `642` / L4 `537` / L5 `346`，`Clear time 100%`），达 **MiniSkydive (`277`) 的 `2.18×`**、闭源参考 `Skydive` (`799`) 的 **`75.6%`**。
+> - **`B1 That`**：引入时间轴起音回溯后，1:1 同构实测达到 **`987`**（L1 `991` / L2 `992` / L3 `990` / L4 `977` / L5 `987`，5/5 满关通过，较无回溯基线 `132` 提升 **`7.48×`**）。
+> - **`E3 Mask`（动态目标遮挡追踪）**：依托通用 20Hz `VisualTargetTracker` 与 0ms 流式语义松手（零题面硬编码），1:1 纯黑盒同构实测取得 **`627`**，达 **MiniSkydive (`277`) 的 `2.26×`**、闭源参考 `Skydive` (`799`) 的 **`78.5%`**。
 
 ---
 
 ### 2. 与主流 Skydive 及开源桌面智能体项目对比（核心 5 题，含 `E3 Mask`）
 
-在相同的 `DeepSeek-V4.1-Flash` 视觉基座下，**AirCue v0.6.7** 在 5 项核心任务（`B1 / C1 / C2 / E2 / E3`）上均分达到 **`803.4`**，在开源桌面 Agent 项目中稳居第一——领先 **MiniSkydive（`620.0`，`+183.4` 分）**、**Baseline CUA（`474.8`）**、**Open-Skydive（`400.2`）** 与 **Freefall（`354.4`）**；其中 **`B1 That`（`921`）**、**`C1 Stop`（`747`）** 与 **`E3 Mask`（`604`）** 三项均位列开源项目第一。
+在相同的 `DeepSeek-V4.1-Flash` 视觉基座下，**AirCue v0.7.1** 在 5 项核心任务（`B1 / C1 / C2 / E2 / E3`）上均分达到 **`855.2`**，在开源桌面 Agent 项目中稳居第一——领先 **MiniSkydive（`620.0`，`+235.2` 分）**、**Baseline CUA（`474.8`）**、**Open-Skydive（`400.2`）** 与 **Freefall（`354.4`）**；其中 **`B1 That`（`987`）**、**`C1 Stop`（`837`）**、**`E2 Desk`（`961`）** 与 **`E3 Mask`（`627`）** 四项均位列开源项目第一。
 
 | 项目 | 类别 | 视觉基座 | B1 That | C1 Stop | C2 Studio | E2 Desk | E3 Mask | **5 题均分 ↑** |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | *Skydive* | *闭源专有系统（参考）* | *闭源专有* | *994* | *972* | *938* | *989* | *799* | *938.4* |
-| **AirCue v0.6.7 (Ours)** | **开源原生 macOS 桌面助手** | `DeepSeek-V4.1-Flash` | **921** | **747** | 852 | 893 | **604** | **803.4** |
-| **MiniSkydive** | 开源全双工桌面 Agent（南京大学 MiG-NJU） | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | **924** | 277 | **620.0** |
+| **AirCue v0.7.1 (Ours)** | **开源原生 macOS 桌面助手** | `DeepSeek-V4.1-Flash` | **987** | **837** | 864 | **961** | **627** | **855.2** |
+| **MiniSkydive** | 开源全双工桌面 Agent（南京大学 MiG-NJU） | `DeepSeek-V4.1-Flash` | 330 | 680 | **889** | 924 | 277 | **620.0** |
 | Baseline CUA | 标准慢思考 CUA 架构 | `DeepSeek-V4.1-Flash` | 130 | 347 | 841 | 847 | 209 | 474.8 |
 | Open-Skydive | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 128 | 742 | 306 | 636 | 189 | 400.2 |
 | Freefall | 开源实时桌面 Agent | `DeepSeek-V4.1-Flash` | 0 | 450 | 627 | 469 | 226 | 354.4 |
 | GUI-Owl-1.5 | 开源 GUI Agent 项目 | `GUI-Owl-1.5-32B` | 184 | 43 | 14 | 192 | 0 | 86.6 |
 | OpenCUA | 开源 GUI Agent 项目 | `OpenCUA-72B` | 127 | 58 | 10 | 70 | 3 | 53.6 |
 
-> 长程记忆任务已同步完成复测：**`D1 Courier` 达 `528`**（较 `v0.5` `163` 提升 `3.24×`，领先 Open-Skydive `307` / Freefall `285`），**`D2 Festival` 达 `345`**（较 `v0.5` `35` 提升 `9.86×`，领先 Open-Skydive `40` / Freefall `132`）；7 项已测均分达 **`698.6`**，其余 6 项将在复测完成后陆续公布。
+> 长程记忆任务已同步完成评测：**`D1 Courier` 达 `528`**（较 `v0.5` `163` 提升 `3.24×`，领先 Open-Skydive `307` / Freefall `285`），**`D2 Festival` 达 `345`**（较 `v0.5` `35` 提升 `9.86×`，领先 Open-Skydive `40` / Freefall `132`）；7 项已测均分达 **`735.6`**，其余 6 项将在评测完成后陆续公布。
 
 ---
 
@@ -176,8 +183,8 @@
 
 前往 [GitHub Releases](https://github.com/YuyanYYt/AirCue/releases/latest) 下载最新版（需要 **macOS 14.0 Sonoma 及以上**、**Apple Silicon**）：
 
-- **磁盘镜像（推荐）**：下载 `AirCue-v0.6.7-macos-arm64.dmg`，双击后将 `AirCue.app` 拖入 `Applications`。
-- **压缩包**：下载 `AirCue-v0.6.7-macos-arm64.zip`，解压后移入 `/Applications`。
+- **磁盘镜像（推荐）**：下载 `AirCue-v0.7.1-macos-arm64.dmg`，双击后将 `AirCue.app` 拖入 `Applications`。
+- **压缩包**：下载 `AirCue-v0.7.1-macos-arm64.zip`，解压后移入 `/Applications`。
 - 同页附有 `SHA256SUMS.txt` 可用于核验安装包完整性。
 
 > **首次打开提示**：当前发布包使用本地签名，未经 Apple 公证。如系统拦截，请先核对校验值，再参考 [Apple 支持文档](https://support.apple.com/zh-cn/102445) 在「系统设置 → 隐私与安全性」中选择「仍要打开」。
@@ -242,7 +249,7 @@ https://raw.githubusercontent.com/YuyanYYt/AirCue/main/docs/INSTALL_AGENT.md
 
 ## 安卓版下载与配置
 
-> **版本说明**：最新预览版 **`android-v0.1.1-preview.1`** 已发布，源码位于 [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) 分支（commit `18bb30f`，30 套 314 项单测通过，Debug 签名预览包）；正式版 `android-v0.1.0`（commit `93cb507`，`debuggable=false`）继续保留作为稳定回退。macOS 正式版 `v0.6.7` 保持 GitHub `Latest`。
+> **版本说明**：最新预览版 **`android-v0.1.1-preview.1`** 已发布，源码位于 [`feat/android-aircue`](https://github.com/YuyanYYt/AirCue/tree/feat/android-aircue) 分支（commit `18bb30f`，30 套 314 项单测通过，Debug 签名预览包）；正式版 `android-v0.1.0`（commit `93cb507`，`debuggable=false`）继续保留作为稳定回退。macOS 正式版 `v0.7.1` 保持 GitHub `Latest`。
 
 ### 1. 下载链接与文件校验
 

@@ -1200,8 +1200,10 @@ enum LiveWave8SubscriptionAndPrecisionTests {
 
     // MARK: - 15. HUD.preferredSize(for:)
 
-    private static func testHUDPreferredSize() throws {
-        let session = Session(ephemeral: true)
+    static func testHUDPreferredSize() throws {
+        let directory = URL(fileURLWithPath: ".build/test-hud-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = Session(directory: directory, ephemeral: true)
         session.listening = false
         session.bubbleReply = ""
         session.hudBanner = ""
@@ -1220,8 +1222,7 @@ enum LiveWave8SubscriptionAndPrecisionTests {
         session.hudBanner = ""
         session.bubbleReply = "这是一段包含中文和表情符号的多行测试回复内容 🚀✨，用来验证胶囊气泡能够正确自动换行并计算高度，确保不会超出最大视觉高度限制。"
         let multiLine = HUD.preferredSize(for: session)
-        try check(multiLine.width == 328 && multiLine.height > 42 && multiLine.height <= 168,
-                  "HUD multi-line CJK+emoji reply fits in [42, 168] (got \(multiLine))")
+        try check(multiLine == activeEmpty, "Independent reply must not resize the active controls")
 
         let reply400 = String(repeating: "测", count: 400)
         let reply600 = String(repeating: "测", count: 600)
@@ -1229,8 +1230,9 @@ enum LiveWave8SubscriptionAndPrecisionTests {
         let size400 = HUD.preferredSize(for: session)
         session.bubbleReply = reply600
         let size600 = HUD.preferredSize(for: session)
-        try check(size400.height <= 168 && size600.height == size400.height,
-                  "HUD reply height caps at 400 chars and <= 168pt (400=\(size400.height), 600=\(size600.height))")
+        try check(size400 == activeEmpty && size600 == activeEmpty, "Long answers leave the HUD fixed")
+        session.listening = false
+        try check(HUD.preferredSize(for: session) == idle, "An independent reply leaves idle controls compact")
         session.tearDown()
     }
 

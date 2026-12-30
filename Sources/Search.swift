@@ -288,9 +288,43 @@ enum ClickRequest {
     }
     private static func isExplicitWindowButtonCommand(_ text:String)->Bool {
         let lower=text.lowercased()
+        let compact=lower.filter { !$0.isWhitespace }
+        let negations=["不要点红绿灯","别点红绿灯","不用点红绿灯","不要点击红绿灯","别点击红绿灯","不用点击红绿灯",
+                       "不要点左上角","别点左上角","不用点左上角","不要点击左上角","别点击左上角","不用点击左上角",
+                       "don't click traffic light","do not click traffic light",
+                       "don't click the traffic light","do not click the traffic light"]
+        if negations.contains(where:{ lower.contains($0) || compact.contains($0) }) {
+            return false
+        }
+        let relationalTargets=["红绿灯下面","红绿灯下方","红绿灯底下","红绿灯旁边","红绿灯右边","红绿灯右侧",
+                               "红绿灯的下面","红绿灯的下方","红绿灯的底下","红绿灯的旁边","红绿灯的右边","红绿灯的右侧",
+                               "左上角下面","左上角下方","左上角底下","左上角旁边",
+                               "左上角的下面","左上角的下方","左上角的底下","左上角的旁边",
+                               "below the traffic light","under the traffic light","next to the traffic light"]
+        if relationalTargets.contains(where:{ lower.contains($0) || compact.contains($0) }) {
+            return false
+        }
         if ["关闭","关掉","关了","关上","还没关","没关","退出","最小化","最大化","缩放窗口","进入全屏","退出全屏","全屏",
             "close","minimise","minimize","maximise","maximize","full screen","quit"].contains(where:lower.contains) {
             return true
+        }
+        let nonChromeNouns=["购买","商品","提交","确认","返回","筛选","搜索","小红书","弹窗"]
+        if !nonChromeNouns.contains(where:lower.contains) {
+            if ["红绿灯","窗口按钮","窗口控制","traffic light","traffic-light","window button","window control"]
+                .contains(where:lower.contains) {
+                return true
+            }
+            let chromeAnchors=["左上角","top left","top-left","窗口顶部","窗口左上角"]
+            let chromeButtons=["红色按钮","黄色按钮","绿色按钮","红按钮","黄按钮","绿按钮",
+                               "小红点","小黄点","小绿点","红色圆点","黄色圆点","绿色圆点",
+                               "红点","黄点","绿点","红灯","黄灯","绿灯",
+                               "关闭按钮","最小化按钮","全屏按钮","缩放按钮",
+                               "red button","yellow button","green button",
+                               "close button","minimize button","zoom button"]
+            if chromeAnchors.contains(where:lower.contains),
+               chromeButtons.contains(where:lower.contains) {
+                return true
+            }
         }
         var r=text[...]
         if let verb=["点一下","点击","单击","按下","点"].first(where:r.hasPrefix) {
@@ -329,6 +363,7 @@ enum ClickRequest {
         // Episode numbers identify labels in a picker, independent of
         // visible row order and accessibility element numbers.
         guard !["窗口","标签页","选项卡","最小化","最大化","关闭","全屏","退出","输入","发送"].contains(where:text.contains),
+              !isExplicitWindowButtonCommand(text),
               !text.hasSuffix("多集"),!text.hasSuffix("多话"),SearchSequence.episodeLabel(effective)==nil else {return false}
         // If a real prerequisite search verb precedes the ordinal ("搜索A，然后点击第4个"), do not block top search/address bars before searching.
         if let vIdx=SearchSyntax.firstVerb(in:text),let oIdx=text.firstIndex(of:"第"),vIdx<oIdx {
