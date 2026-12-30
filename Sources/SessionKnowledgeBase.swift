@@ -62,6 +62,28 @@ struct KBTable: Identifiable, Equatable, Sendable {
     let headers: [String]
     let rows: [[String]]
     let anchor: EvidenceAnchor?
+    let rowScrollIndices: [Int]
+    let conflicts: [String]
+
+    init(
+        id: String,
+        pageRef: String,
+        title: String,
+        headers: [String],
+        rows: [[String]],
+        anchor: EvidenceAnchor? = nil,
+        rowScrollIndices: [Int] = [],
+        conflicts: [String] = []
+    ) {
+        self.id = id
+        self.pageRef = pageRef
+        self.title = title
+        self.headers = headers
+        self.rows = rows
+        self.anchor = anchor
+        self.rowScrollIndices = rowScrollIndices
+        self.conflicts = conflicts
+    }
 
     var columnCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0)
@@ -88,6 +110,9 @@ struct KBTable: Identifiable, Equatable, Sendable {
         }
         if rows.count > cap {
             lines.append("…（共 \(rows.count) 行，仅展示前 \(cap) 行）")
+        }
+        if !conflicts.isEmpty {
+            lines.append("> ⚠️ 跨屏冲突：" + conflicts.prefix(4).joined(separator: "；"))
         }
         return lines.joined(separator: "\n")
     }
@@ -211,7 +236,11 @@ struct KBRecallResult: Equatable, Sendable {
 final class SessionKnowledgeBase: @unchecked Sendable {
     static let defaultMaxPages = 64
     static let defaultMaxTotalChars = 300_000
-    static let defaultMaxCharsPerPage = 16_000
+    static let defaultMaxCharsPerPage = 48_000
+    static let maxTablesPerPage = 16
+    static let maxRowsPerTable = 250
+    static let defaultChunkTargetChars = 2_000
+    static let defaultMaxPinnedRefs = 24
     static let defaultMaxDrafts = 16
     static let defaultMaxDraftTotalChars = 120_000
     static let maxRecallOutputChars = 3_200
@@ -266,6 +295,8 @@ final class SessionKnowledgeBase: @unchecked Sendable {
 
     private var pagesByRef: [String: KBPage] = [:]
     private var pageOrder: [String] = [] // oldest -> newest updated
+    private var pinnedRefs: Set<String> = []
+    private var pinOrder: [String] = [] // oldest -> newest pinned
     private var tablesByID: [String: KBTable] = [:] // "T1" -> KBTable
     private var scopedTablesByKey: [String: String] = [:] // "P1.T1" -> "T1"
     private var draftsByID: [String: KBDraft] = [:]
@@ -348,9 +379,20 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             for raw in refs {
                 let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 guard seen.insert(key).inserted, let page = pagesByRef[key] else { continue }
+                pinPageLocked(key)
                 out.append(page)
             }
             return out
+        }
+    }
+
+    func pinPages(_ refs: [String]) {
+        lock.withLock {
+            for raw in refs {
+                let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                guard !key.isEmpty, pagesByRef[key] != nil else { continue }
+                pinPageLocked(key)
+            }
         }
     }
 
@@ -378,6 +420,8 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         lock.withLock {
             pagesByRef.removeAll()
             pageOrder.removeAll()
+            pinnedRefs.removeAll()
+            pinOrder.removeAll()
             tablesByID.removeAll()
             scopedTablesByKey.removeAll()
             draftsByID.removeAll()
@@ -429,18 +473,13 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             let s = Self.sanitizeText(raw, maxChars: 600)
             return s.isEmpty ? nil : s
         }
-        let cleanChunks: [ScrollChunk] = scrollChunks.compactMap { chunk in
-            let t = Self.sanitizeText(chunk.text, maxChars: maxCharsPerPage)
-            guard !t.isEmpty else { return nil }
-            let h = Self.sanitizeText(chunk.heading, maxChars: 160)
-            return ScrollChunk(
-                scrollIdx: chunk.scrollIdx,
-                heading: h,
-                unitBBox: chunk.unitBBox,
-                text: t,
-                capturedAt: chunk.capturedAt
-            )
-        }
+        let cleanChunks = Self.shardScrollChunks(
+            scrollChunks,
+            fallbackText: cleanText,
+            fallbackHeading: cleanHeadings.first ?? "",
+            targetChunkChars: Self.defaultChunkTargetChars,
+            maxTotalChars: maxCharsPerPage
+        )
 
         return lock.withLock {
             if let existing = findMatchingPageLocked(
@@ -469,11 +508,10 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                     effectiveTier = tier
                     mergedHeadings = cleanHeadings.isEmpty ? existing.headings : cleanHeadings
                     mergedText = Self.sanitizeText(cleanText, maxChars: maxCharsPerPage)
-                    mergedChunks = cleanChunks.map {
-                        ScrollChunk(scrollIdx: $0.scrollIdx, heading: $0.heading, unitBBox: $0.unitBBox, text: $0.text, capturedAt: $0.capturedAt)
-                    }
+                    mergedChunks = Self.sanitizeChunkSeams(cleanChunks)
                     removeTablesLocked(forPageRef: pageRef)
-                    mergedTables = registerTablesLocked(tables, pageRef: pageRef, pid: pid, windowID: windowID)
+                    let cappedIncoming = Array(tables.prefix(Self.maxTablesPerPage))
+                    mergedTables = registerTablesLocked(cappedIncoming, pageRef: pageRef, pid: pid, windowID: windowID)
                     mergedAnchors = Self.retargetAnchors(anchors, pageRef: pageRef, pid: pid, windowID: windowID)
                     mergedScreens = max(1, scrollScreens)
                 } else {
@@ -481,7 +519,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                     effectiveTier = existing.tier
                     mergedHeadings = Self.dedupePreserveOrder(existing.headings + cleanHeadings)
                     let deduped = Self.deduplicateOverlap(existing: existing.verbatimText, incoming: cleanText)
-                    mergedText = Self.truncatePreservingTailIfNeeded(deduped, maxChars: maxCharsPerPage)
+                    mergedText = Self.sanitizeText(deduped, maxChars: maxCharsPerPage)
                     var nextChunks = existing.scrollChunks
                     for chunk in cleanChunks {
                         let duplicate = nextChunks.contains { $0.scrollIdx == chunk.scrollIdx && $0.text == chunk.text }
@@ -489,19 +527,21 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                             nextChunks.append(chunk)
                         }
                     }
-                    if nextChunks.count > 24 {
-                        nextChunks.removeFirst(nextChunks.count - 24)
-                    }
+                    nextChunks = Self.sanitizeChunkSeams(Self.boundChunksToCharBudget(nextChunks, maxTotalChars: maxCharsPerPage))
                     mergedChunks = nextChunks
                     var nextTables = existing.tables
-                    let newlyAdded = registerTablesLocked(
-                        tables.filter { !Self.isDuplicateTable($0, in: nextTables) },
-                        pageRef: pageRef,
-                        pid: pid,
-                        windowID: windowID,
-                        startingLocalIndex: nextTables.count + 1
-                    )
-                    nextTables.append(contentsOf: newlyAdded)
+                    let remainingTableSlots = max(0, Self.maxTablesPerPage - nextTables.count)
+                    if remainingTableSlots > 0 {
+                        let candidateNew = tables.filter { !Self.isDuplicateTable($0, in: nextTables) }
+                        let newlyAdded = registerTablesLocked(
+                            Array(candidateNew.prefix(remainingTableSlots)),
+                            pageRef: pageRef,
+                            pid: pid,
+                            windowID: windowID,
+                            startingLocalIndex: nextTables.count + 1
+                        )
+                        nextTables.append(contentsOf: newlyAdded)
+                    }
                     mergedTables = nextTables
                     let newAnchors = Self.retargetAnchors(anchors, pageRef: pageRef, pid: pid, windowID: windowID)
                     mergedAnchors = Self.dedupeAnchors(existing.anchors + newAnchors)
@@ -530,13 +570,15 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 touchPageOrderLocked(pageRef)
                 reindexPageLocked(updated)
                 enforcePageBudgetsLocked(protecting: pageRef)
-                return updated
+                return pagesByRef[pageRef] ?? updated
             }
 
             let pageRef = "P\(nextPageSequence)"
             nextPageSequence += 1
-            let registeredTables = registerTablesLocked(tables, pageRef: pageRef, pid: pid, windowID: windowID)
+            let cappedIncoming = Array(tables.prefix(Self.maxTablesPerPage))
+            let registeredTables = registerTablesLocked(cappedIncoming, pageRef: pageRef, pid: pid, windowID: windowID)
             let retargetedAnchors = Self.retargetAnchors(anchors, pageRef: pageRef, pid: pid, windowID: windowID)
+            let sanitizedChunks = Self.sanitizeChunkSeams(cleanChunks)
             let page = KBPage(
                 id: UUID(),
                 pageRef: pageRef,
@@ -551,7 +593,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 headings: cleanHeadings,
                 verbatimText: cleanText,
                 tables: registeredTables,
-                scrollChunks: cleanChunks,
+                scrollChunks: sanitizedChunks,
                 anchors: retargetedAnchors,
                 summary: cleanSummary
             )
@@ -559,7 +601,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             touchPageOrderLocked(pageRef)
             reindexPageLocked(page)
             enforcePageBudgetsLocked(protecting: pageRef)
-            return page
+            return pagesByRef[pageRef] ?? page
         }
     }
 
@@ -591,6 +633,9 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             )
             draftsByID[draftID] = draft
             draftOrder.append(draftID)
+            for ref in cleanRefs {
+                pinPageLocked(ref)
+            }
             reindexDraftLocked(draft)
             enforceDraftBudgetsLocked(protecting: draftID)
             return draft
@@ -624,6 +669,9 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 guard let draft = draftsByID[ref] else {
                     return KBRecallResult(query: cleanQuery, hits: [], formattedText: "", anchors: [], totalPages: totalPages, totalTables: totalTables, totalDrafts: totalDrafts)
                 }
+                for srcRef in draft.sourcePageRefs {
+                    pinPageLocked(srcRef)
+                }
                 let header = "[\(draft.id) · 稿件 · 来源:\(draft.sourcePageRefs.joined(separator: ","))]"
                 let body = Self.boundedExcerpt("\(header)\n\(draft.content)", maxChars: Self.maxRecallOutputChars)
                 let hit = KBRecallHit(pageRef: draft.sourcePageRefs.first ?? "", tableRef: nil, draftRef: draft.id, score: 100.0, excerpt: body, anchor: nil, tableMarkdown: nil)
@@ -636,6 +684,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 guard let tid = resolvedID, let table = tablesByID[tid] else {
                     return KBRecallResult(query: cleanQuery, hits: [], formattedText: "", anchors: [], totalPages: totalPages, totalTables: totalTables, totalDrafts: totalDrafts)
                 }
+                pinPageLocked(table.pageRef)
                 let md = table.toMarkdown(maxRows: 40)
                 let anchorText = table.anchor.map { " (\($0.compactLabel))" } ?? ""
                 let full = Self.boundedExcerpt("[\(table.pageRef).\(table.id)\(anchorText)]\n\(md)", maxChars: Self.maxRecallOutputChars)
@@ -649,6 +698,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 guard let page = pagesByRef[ref] else {
                     return KBRecallResult(query: cleanQuery, hits: [], formattedText: "", anchors: [], totalPages: totalPages, totalTables: totalTables, totalDrafts: totalDrafts)
                 }
+                pinPageLocked(page.pageRef)
                 return formatDirectPageRecallLocked(
                     page: page,
                     section: normSection,
@@ -659,10 +709,12 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 )
             }
 
-            // 4. Zero-Regex CJK-Bigram + ASCII Token BM25 Ranking
-            let queryTokens = Self.tokenize(cleanQuery)
+            // 4. Zero-Regex CJK-Bigram + Exact-Literal + ASCII Token BM25 Ranking
+            let weightedQuery = Self.tokenizeWeighted(cleanQuery)
+            let queryTokens = weightedQuery.map(\.token)
             guard !queryTokens.isEmpty else {
                 if let ref = normPageRef, let page = pagesByRef[ref] {
+                    pinPageLocked(page.pageRef)
                     return formatDirectPageRecallLocked(
                         page: page,
                         section: normSection,
@@ -680,13 +732,23 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 return KBRecallResult(query: cleanQuery, hits: [], formattedText: "", anchors: [], totalPages: totalPages, totalTables: totalTables, totalDrafts: totalDrafts)
             }
 
+            var queryWeightByToken: [String: Double] = [:]
+            queryWeightByToken.reserveCapacity(weightedQuery.count)
+            for item in weightedQuery {
+                if let prev = queryWeightByToken[item.token] {
+                    if item.weight > prev { queryWeightByToken[item.token] = item.weight }
+                } else {
+                    queryWeightByToken[item.token] = item.weight
+                }
+            }
+
             let avgDocLen = max(1.0, Double(totalDocLength) / Double(docCount))
             let k1 = 1.2
             let b = 0.75
             var scores: [Int: Double] = [:]
             var sectionMatches: [Int: Bool] = [:]
 
-            for token in Set(queryTokens) {
+            for (token, qWeight) in queryWeightByToken {
                 guard let postings = invertedIndex[token], !postings.isEmpty else { continue }
                 let df = Double(postings.count)
                 let idf = log(1.0 + (Double(docCount) - df + 0.5) / (df + 0.5))
@@ -715,7 +777,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                     }
                     let docLen = Double(max(1, doc.length))
                     let denom = tf + k1 * (1.0 - b + b * (docLen / avgDocLen))
-                    let termScore = idf * ((tf * (k1 + 1.0)) / max(0.0001, denom))
+                    let termScore = idf * ((tf * (k1 + 1.0)) / max(0.0001, denom)) * qWeight
                     scores[docID, default: 0.0] += termScore
                 }
             }
@@ -734,6 +796,9 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 guard let doc = docsByID[docID], remaining > 40 else { continue }
                 let hit = buildRecallHitLocked(doc: doc, score: score, queryTokens: queryTokens, maxChars: min(remaining, 1_100))
                 hits.append(hit)
+                if !hit.pageRef.isEmpty {
+                    pinPageLocked(hit.pageRef)
+                }
                 if let anchor = hit.anchor, !anchors.contains(anchor) {
                     anchors.append(anchor)
                 }
@@ -806,7 +871,7 @@ final class SessionKnowledgeBase: @unchecked Sendable {
     }
 
     /// Compact KV-friendly index line; returns `""` when knowledge base is empty so idle turns incur 0 token bloat.
-    func compactIndexLine(maxChars: Int = 220) -> String {
+    func compactIndexLine(maxChars: Int = 280) -> String {
         guard maxChars >= 24 else { return "" }
         return lock.withLock {
             guard !pagesByRef.isEmpty || !draftsByID.isEmpty else { return "" }
@@ -838,21 +903,50 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             var pageItems: [String] = []
             for ref in pageOrder.reversed() {
                 guard let page = pagesByRef[ref] else { continue }
-                var tags: [String] = []
-                if page.scrollScreens > 1 { tags.append("\(page.scrollScreens)屏") }
-                if let firstTable = page.tables.first {
-                    if page.tables.count == 1 {
-                        tags.append(firstTable.id)
-                    } else if let lastTable = page.tables.last {
-                        tags.append("\(firstTable.id)-\(lastTable.id)")
+                let slug = Self.compactURLSlug(page.urlSanitized)
+                let tableSchema: String? = {
+                    guard let firstTable = page.tables.first else { return nil }
+                    let schema = Self.compactTableSchema(firstTable)
+                    if page.tables.count == 1 { return schema }
+                    if let lastTable = page.tables.last {
+                        return "\(schema)~\(lastTable.id)"
+                    }
+                    return schema
+                }()
+                let tableSimple: String? = {
+                    guard let firstTable = page.tables.first else { return nil }
+                    if page.tables.count == 1 { return firstTable.id }
+                    if let lastTable = page.tables.last { return "\(firstTable.id)-\(lastTable.id)" }
+                    return firstTable.id
+                }()
+
+                func buildEntry(includeSlug: Bool, includeSchema: Bool) -> String {
+                    var tags: [String] = []
+                    if includeSlug, let slug { tags.append(slug) }
+                    if page.scrollScreens > 1 { tags.append("\(page.scrollScreens)屏") }
+                    if includeSchema, let tableSchema {
+                        tags.append(tableSchema)
+                    } else if let tableSimple {
+                        tags.append(tableSimple)
+                    }
+                    let tagText = tags.isEmpty ? "" : "(\(tags.joined(separator: ",")))"
+                    return "\(page.pageRef)「\(String(page.displayTitle.prefix(12)))」\(tagText)"
+                }
+
+                let candidates = [
+                    buildEntry(includeSlug: true, includeSchema: true),
+                    buildEntry(includeSlug: false, includeSchema: true),
+                    buildEntry(includeSlug: false, includeSchema: false)
+                ]
+                var chosen: String?
+                for entry in candidates {
+                    let lineCandidate = result + " | " + (pageItems + [entry]).joined(separator: " ")
+                    if lineCandidate.count <= maxChars {
+                        chosen = entry
+                        break
                     }
                 }
-                let tagText = tags.isEmpty ? "" : "(\(tags.joined(separator: ",")))"
-                let entry = "\(page.pageRef)「\(String(page.displayTitle.prefix(12)))」\(tagText)"
-                let candidate = result + (pageItems.isEmpty ? " | " : " ") + (pageItems + [entry]).joined(separator: " ")
-                if candidate.count > maxChars {
-                    break
-                }
+                guard let entry = chosen else { break }
                 pageItems.append(entry)
             }
             if !pageItems.isEmpty {
@@ -864,7 +958,11 @@ final class SessionKnowledgeBase: @unchecked Sendable {
 
     // MARK: - Sanitization & Overlap Deduplication (Zero Regex)
 
-    static func sanitizeText(_ raw: String, maxChars: Int? = nil) -> String {
+    static func sanitizeText(_ raw: String) -> String {
+        sanitizeText(raw, maxChars: nil)
+    }
+
+    static func sanitizeText(_ raw: String, maxChars: Int?) -> String {
         guard !raw.isEmpty else { return "" }
         var text = SensitivePayloadFilter.redact(raw).redacted
         text = text.replacingOccurrences(of: "\r\n", with: "\n")
@@ -983,79 +1081,177 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         return base + "\n" + nextLines.joined(separator: "\n")
     }
 
-    // MARK: - Zero-Regex Tokenizer (CJK Bigrams + ASCII Tokens)
+    // MARK: - Zero-Regex Tokenizer (Exact Compound Literals + CJK Bigrams + ASCII Sub-Tokens)
+
+    static let exactLiteralWeight = 1.8
 
     static func tokenize(_ raw: String) -> [String] {
+        tokenizeWeighted(raw).map(\.token)
+    }
+
+    static func tokenizeWeighted(_ raw: String) -> [(token: String, weight: Double)] {
         guard !raw.isEmpty else { return [] }
         let scalars = Array(raw.unicodeScalars)
-        var tokens: [String] = []
+        let n = scalars.count
+        var out: [(token: String, weight: Double)] = []
+        out.reserveCapacity(max(8, n / 3))
         var i = 0
 
-        while i < scalars.count {
+        @inline(__always)
+        func toLowerASCII(_ s: UnicodeScalar) -> UnicodeScalar {
+            let v = s.value
+            return (v >= 65 && v <= 90) ? (UnicodeScalar(v + 32) ?? s) : s
+        }
+
+        @inline(__always)
+        func isCompoundConnector(_ s: UnicodeScalar) -> Bool {
+            s == "-" || s == "/" || s == ":" || s == "."
+        }
+
+        while i < n {
             let s = scalars[i]
-            if isASCIITokenChar(s) {
-                var j = i
-                var word = ""
+
+            // 1. Currency-prefixed numbers ($199.50, ¥399)
+            if (s == "$" || s == "¥"), i + 1 < n, scalars[i + 1].value >= 48 && scalars[i + 1].value <= 57 {
+                var j = i + 1
+                var numBody = ""
                 var hasDot = false
-                while j < scalars.count {
+                while j < n {
                     let cur = scalars[j]
-                    if isASCIITokenChar(cur) {
-                        let v = cur.value
-                        let lower = (v >= 65 && v <= 90) ? v + 32 : v
-                        if let ls = UnicodeScalar(lower) { word.unicodeScalars.append(ls) }
+                    if cur.value >= 48 && cur.value <= 57 {
+                        numBody.unicodeScalars.append(cur)
                         j += 1
-                    } else if cur == ".", j + 1 < scalars.count, isASCIITokenChar(scalars[j + 1]) {
-                        word.append(".")
+                    } else if cur == ".", j + 1 < n, scalars[j + 1].value >= 48 && scalars[j + 1].value <= 57 {
+                        numBody.append(".")
                         hasDot = true
                         j += 1
                     } else {
                         break
                     }
                 }
-                if !word.isEmpty {
-                    tokens.append(word)
+                if !numBody.isEmpty {
+                    let full = String(s) + numBody
+                    out.append((full, exactLiteralWeight))
                     if hasDot {
-                        for part in word.split(separator: ".") where !part.isEmpty {
-                            tokens.append(String(part))
+                        out.append((numBody, exactLiteralWeight))
+                        for part in numBody.split(separator: ".") where !part.isEmpty {
+                            out.append((String(part), 1.0))
                         }
+                    } else {
+                        out.append((numBody, 1.0))
+                    }
+                }
+                i = j
+                continue
+            }
+
+            // 2. ASCII alphanumeric / compound literals (2026-12-31, v0.7.1, github.com/org/repo, ORD-9821, 45.2%)
+            if isASCIITokenChar(s) {
+                var j = i
+                var word = ""
+                var hasCompoundMarker = s == "_"
+                var endedWithPercent = false
+
+                while j < n {
+                    let cur = scalars[j]
+                    if isASCIITokenChar(cur) {
+                        if cur == "_" { hasCompoundMarker = true }
+                        word.unicodeScalars.append(toLowerASCII(cur))
+                        j += 1
+                    } else if cur == "%", j > i, scalars[j - 1].value >= 48 && scalars[j - 1].value <= 57 {
+                        word.append("%")
+                        hasCompoundMarker = true
+                        endedWithPercent = true
+                        j += 1
+                        break
+                    } else if cur == ":",
+                              j + 3 < n,
+                              scalars[j + 1] == "/",
+                              scalars[j + 2] == "/",
+                              isASCIITokenChar(scalars[j + 3]) {
+                        word.append("://")
+                        hasCompoundMarker = true
+                        j += 3
+                    } else if isCompoundConnector(cur),
+                              j + 1 < n,
+                              isASCIITokenChar(scalars[j + 1]) {
+                        word.unicodeScalars.append(cur)
+                        hasCompoundMarker = true
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+
+                if !word.isEmpty {
+                    if hasCompoundMarker {
+                        out.append((word, exactLiteralWeight))
+                        if word.hasPrefix("https://") {
+                            let stripped = String(word.dropFirst(8))
+                            if !stripped.isEmpty { out.append((stripped, exactLiteralWeight)) }
+                        } else if word.hasPrefix("http://") {
+                            let stripped = String(word.dropFirst(7))
+                            if !stripped.isEmpty { out.append((stripped, exactLiteralWeight)) }
+                        }
+                        if endedWithPercent {
+                            let withoutPct = String(word.dropLast())
+                            if !withoutPct.isEmpty && withoutPct.contains(".") {
+                                out.append((withoutPct, exactLiteralWeight))
+                            }
+                        }
+                        // Emit alphanumeric sub-tokens split by compound separators
+                        var sub = ""
+                        for scalar in word.unicodeScalars {
+                            if isASCIITokenChar(scalar) && scalar != "_" {
+                                sub.unicodeScalars.append(scalar)
+                            } else if !sub.isEmpty {
+                                if sub != word { out.append((sub, 1.0)) }
+                                sub.removeAll(keepingCapacity: true)
+                            }
+                        }
+                        if !sub.isEmpty && sub != word {
+                            out.append((sub, 1.0))
+                        }
+                    } else {
+                        out.append((word, 1.0))
                     }
                 }
                 i = j
             } else if isCJKIdeograph(s) {
                 var run: [UnicodeScalar] = []
                 var j = i
-                while j < scalars.count && isCJKIdeograph(scalars[j]) {
+                while j < n && isCJKIdeograph(scalars[j]) {
                     run.append(scalars[j])
                     j += 1
                 }
                 if run.count == 1 {
-                    tokens.append(String(run[0]))
+                    out.append((String(run[0]), 1.0))
                 } else {
                     for k in 0..<(run.count - 1) {
                         var bg = ""
                         bg.unicodeScalars.append(run[k])
                         bg.unicodeScalars.append(run[k + 1])
-                        tokens.append(bg)
+                        out.append((bg, 1.0))
                     }
                 }
                 i = j
             } else if s.properties.isAlphabetic {
                 var word = ""
                 var j = i
-                while j < scalars.count && scalars[j].properties.isAlphabetic && !isCJKIdeograph(scalars[j]) && !scalars[j].isASCII {
+                while j < n && scalars[j].properties.isAlphabetic && !isCJKIdeograph(scalars[j]) && !scalars[j].isASCII {
                     word.unicodeScalars.append(scalars[j])
                     j += 1
                 }
                 let lower = word.lowercased()
                 if lower.count >= 2 {
-                    tokens.append(lower)
+                    out.append((lower, 1.0))
                 }
                 i = j
             } else {
                 i += 1
             }
         }
-        return tokens
+        return out
     }
 
     // MARK: - Private Locked Helpers
@@ -1069,9 +1265,15 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         for ref in pageOrder.reversed() {
             guard let page = pagesByRef[ref] else { continue }
             guard page.appBundle == appBundle && page.windowID == windowID else { continue }
-            if let url = urlSanitized, !url.isEmpty {
-                if page.urlSanitized == url { return page }
-            } else if page.urlSanitized == nil && page.windowTitle == windowTitle {
+            if let url = urlSanitized, !url.isEmpty,
+               let existingURL = page.urlSanitized, !existingURL.isEmpty {
+                if existingURL == url { return page }
+                continue
+            }
+            if !windowTitle.isEmpty && page.windowTitle == windowTitle {
+                return page
+            }
+            if (urlSanitized ?? "").isEmpty && (page.urlSanitized ?? "").isEmpty && page.windowTitle == windowTitle {
                 return page
             }
         }
@@ -1088,11 +1290,18 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         var out: [KBTable] = []
         var localIdx = startingLocalIndex
         for tbl in incoming {
+            guard localIdx <= Self.maxTablesPerPage else { break }
             let tid = "T\(nextTableSequence)"
             nextTableSequence += 1
             let cleanTitle = Self.sanitizeText(tbl.title, maxChars: 160)
             let cleanHeaders = tbl.headers.map { Self.sanitizeText($0, maxChars: 240) }
-            let cleanRows = tbl.rows.map { row in row.map { Self.sanitizeText($0, maxChars: 480) } }
+            let cleanRows = tbl.rows.prefix(Self.maxRowsPerTable).map { row in
+                row.map { Self.sanitizeText($0, maxChars: 480) }
+            }
+            let cleanScrollIndices = tbl.rowScrollIndices.isEmpty
+                ? []
+                : Array(tbl.rowScrollIndices.prefix(cleanRows.count))
+            let cleanConflicts = tbl.conflicts.map { Self.sanitizeText($0, maxChars: 240) }.filter { !$0.isEmpty }
             let anchor = tbl.anchor.map {
                 EvidenceAnchor(
                     pageRef: pageRef,
@@ -1109,7 +1318,9 @@ final class SessionKnowledgeBase: @unchecked Sendable {
                 title: cleanTitle,
                 headers: cleanHeaders,
                 rows: cleanRows,
-                anchor: anchor
+                anchor: anchor,
+                rowScrollIndices: cleanScrollIndices,
+                conflicts: cleanConflicts
             )
             tablesByID[tid] = registered
             scopedTablesByKey["\(pageRef).T\(localIdx)"] = tid
@@ -1133,16 +1344,171 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         pageOrder.append(pageRef)
     }
 
+    private func pinPageLocked(_ pageRef: String) {
+        guard !pageRef.isEmpty, pagesByRef[pageRef] != nil else { return }
+        pinnedRefs.insert(pageRef)
+        pinOrder.removeAll { $0 == pageRef }
+        pinOrder.append(pageRef)
+        let pinCap = min(Self.defaultMaxPinnedRefs, max(1, maxPages / 2))
+        while pinnedRefs.count > pinCap, let oldest = pinOrder.first {
+            pinOrder.removeFirst()
+            pinnedRefs.remove(oldest)
+        }
+    }
+
     private func enforcePageBudgetsLocked(protecting protectedRef: String) {
+        // 1. Evict cold unpinned pages first (oldest -> newest).
         while pagesByRef.count > maxPages || currentPageTotalCharsLocked() > maxTotalChars {
+            guard let victim = pageOrder.first(where: { $0 != protectedRef && !pinnedRefs.contains($0) }) else {
+                break
+            }
+            removePageLocked(victim)
+        }
+
+        // 2. If still over maxPages, evict oldest non-protected pages (even if pinned).
+        while pagesByRef.count > maxPages {
             guard let victim = pageOrder.first(where: { $0 != protectedRef }) else { break }
             removePageLocked(victim)
         }
+
+        // 3. If still over maxTotalChars, truncate oldest chunks of older pinned pages first; evict only if empty/tables dominate.
+        while currentPageTotalCharsLocked() > maxTotalChars {
+            let excess = currentPageTotalCharsLocked() - maxTotalChars
+            if let olderVictim = pageOrder.first(where: { $0 != protectedRef }) {
+                let shed = truncateOldestChunksLocked(ref: olderVictim, reduceByAtLeast: excess)
+                if shed <= 0 || (pagesByRef[olderVictim]?.totalCharCount ?? 0) == 0 {
+                    removePageLocked(olderVictim)
+                }
+                continue
+            }
+            // 4. Last resort: `protectedRef` itself exceeds `maxTotalChars`. Truncate oldest chunks/tables
+            //    of `protectedRef` in-place — NEVER evict `protectedRef` mid-`read_page` and NEVER blow past `maxTotalChars`.
+            if pagesByRef[protectedRef] != nil {
+                truncatePageToMaxCharsLocked(ref: protectedRef, maxAllowedChars: maxTotalChars)
+            }
+            break
+        }
+    }
+
+    @discardableResult
+    private func truncateOldestChunksLocked(ref: String, reduceByAtLeast neededReduction: Int) -> Int {
+        guard let page = pagesByRef[ref], neededReduction > 0 else { return 0 }
+        let beforeTotal = page.totalCharCount
+        let targetTotal = max(0, beforeTotal - neededReduction)
+        truncatePageToMaxCharsLocked(ref: ref, maxAllowedChars: targetTotal)
+        let afterTotal = pagesByRef[ref]?.totalCharCount ?? 0
+        return max(0, beforeTotal - afterTotal)
+    }
+
+    private func truncatePageToMaxCharsLocked(ref: String, maxAllowedChars: Int) {
+        guard let page = pagesByRef[ref] else { return }
+        let budget = max(0, maxAllowedChars)
+        if page.totalCharCount <= budget { return }
+
+        var remainingTables = page.tables
+        let tableChars = remainingTables.reduce(0) { sum, tbl in
+            sum + tbl.title.count + tbl.headers.reduce(0) { $0 + $1.count } + tbl.rows.reduce(0) { rSum, row in
+                rSum + row.reduce(0) { $0 + $1.count }
+            }
+        }
+        let allowedTextChars = max(0, budget - tableChars)
+
+        var newChunks = page.scrollChunks
+        while newChunks.count > 1 {
+            let chunkChars = newChunks.reduce(0) { $0 + $1.text.count }
+            if chunkChars <= allowedTextChars { break }
+            newChunks.removeFirst()
+        }
+        if newChunks.count == 1 && newChunks[0].text.count > allowedTextChars {
+            let tail = allowedTextChars > 0 ? String(newChunks[0].text.suffix(allowedTextChars)) : ""
+            if tail.isEmpty {
+                newChunks.removeAll()
+            } else {
+                let c = newChunks[0]
+                newChunks[0] = ScrollChunk(scrollIdx: c.scrollIdx, heading: c.heading, unitBBox: c.unitBBox, text: tail, capturedAt: c.capturedAt)
+            }
+        }
+
+        let newText: String
+        if allowedTextChars == 0 {
+            newText = ""
+            newChunks.removeAll()
+        } else if !newChunks.isEmpty {
+            let joined = newChunks.map(\.text).joined(separator: "\n")
+            newText = Self.sanitizeText(joined.count > allowedTextChars ? String(joined.suffix(allowedTextChars)) : joined, maxChars: allowedTextChars)
+        } else if page.verbatimText.count > allowedTextChars {
+            newText = Self.sanitizeText(String(page.verbatimText.suffix(allowedTextChars)), maxChars: allowedTextChars)
+        } else {
+            newText = page.verbatimText
+        }
+
+        // If tables alone blow past budget, trim rows from oldest/last tables or drop excess tables.
+        if tableChars + newText.count > budget {
+            removeTablesLocked(forPageRef: ref)
+            var keptTables: [KBTable] = []
+            var running = newText.count
+            for tbl in remainingTables {
+                let tblHeaderChars = tbl.title.count + tbl.headers.reduce(0) { $0 + $1.count }
+                if running + tblHeaderChars > budget { continue }
+                var keptRows: [[String]] = []
+                var keptIndices: [Int] = []
+                var candRunning = running + tblHeaderChars
+                for (rIdx, row) in tbl.rows.enumerated() {
+                    let rowChars = row.reduce(0) { $0 + $1.count }
+                    if candRunning + rowChars > budget { break }
+                    keptRows.append(row)
+                    if rIdx < tbl.rowScrollIndices.count {
+                        keptIndices.append(tbl.rowScrollIndices[rIdx])
+                    }
+                    candRunning += rowChars
+                }
+                if !keptRows.isEmpty {
+                    running = candRunning
+                    let trimmed = KBTable(
+                        id: tbl.id,
+                        pageRef: ref,
+                        title: tbl.title,
+                        headers: tbl.headers,
+                        rows: keptRows,
+                        anchor: tbl.anchor,
+                        rowScrollIndices: keptIndices,
+                        conflicts: tbl.conflicts
+                    )
+                    keptTables.append(trimmed)
+                    tablesByID[trimmed.id] = trimmed
+                    scopedTablesByKey["\(ref).T\(keptTables.count)"] = trimmed.id
+                }
+            }
+            remainingTables = keptTables
+        }
+
+        let updated = KBPage(
+            id: page.id,
+            pageRef: page.pageRef,
+            appBundle: page.appBundle,
+            appName: page.appName,
+            windowID: page.windowID,
+            windowTitle: page.windowTitle,
+            urlSanitized: page.urlSanitized,
+            tier: page.tier,
+            capturedAt: page.capturedAt,
+            scrollScreens: page.scrollScreens,
+            headings: page.headings,
+            verbatimText: newText,
+            tables: remainingTables,
+            scrollChunks: Self.sanitizeChunkSeams(newChunks),
+            anchors: page.anchors,
+            summary: page.summary
+        )
+        pagesByRef[ref] = updated
+        reindexPageLocked(updated)
     }
 
     private func removePageLocked(_ pageRef: String) {
         pagesByRef.removeValue(forKey: pageRef)
         pageOrder.removeAll { $0 == pageRef }
+        pinnedRefs.remove(pageRef)
+        pinOrder.removeAll { $0 == pageRef }
         removeTablesLocked(forPageRef: pageRef)
         removeDocsLocked(ownerRef: pageRef)
     }
@@ -1189,13 +1555,13 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         previewText: String
     ) {
         var freqs: [String: Double] = [:]
-        let bodyTokens = Self.tokenize(bodyText)
-        for tok in bodyTokens {
-            freqs[tok, default: 0.0] += 1.0
+        let bodyTokens = Self.tokenizeWeighted(bodyText)
+        for (tok, weight) in bodyTokens {
+            freqs[tok, default: 0.0] += weight
         }
-        let titleTokens = Self.tokenize(boostedTitleText)
-        for tok in titleTokens {
-            freqs[tok, default: 0.0] += 1.4
+        let titleTokens = Self.tokenizeWeighted(boostedTitleText)
+        for (tok, weight) in titleTokens {
+            freqs[tok, default: 0.0] += 1.4 * weight
         }
         let length = max(1, bodyTokens.count + titleTokens.count)
         guard !freqs.isEmpty else { return }
@@ -1499,11 +1865,6 @@ final class SessionKnowledgeBase: @unchecked Sendable {
         return 0
     }
 
-    private static func truncatePreservingTailIfNeeded(_ text: String, maxChars: Int) -> String {
-        guard text.count > maxChars else { return text }
-        return String(text.prefix(maxChars))
-    }
-
     private static func boundedExcerpt(_ text: String, maxChars: Int) -> String {
         guard maxChars > 1 else { return "" }
         if text.count <= maxChars { return text }
@@ -1513,14 +1874,23 @@ final class SessionKnowledgeBase: @unchecked Sendable {
     private static func extractBestWindow(from text: String, queryTokens: [String], maxChars: Int) -> String {
         guard text.count > maxChars else { return text }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let tokenSet = Set(queryTokens)
+        var queryWeights: [String: Double] = [:]
+        for tok in queryTokens {
+            let isCompound = tok.contains(where: { "-/:._%$¥".contains($0) })
+            queryWeights[tok] = max(queryWeights[tok] ?? 0.0, isCompound ? exactLiteralWeight : 1.0)
+        }
         var bestIdx = 0
-        var bestScore = -1
+        var bestScore = -1.0
         for (idx, line) in lines.enumerated() {
             let lineTokens = Set(tokenize(line))
-            let hits = lineTokens.intersection(tokenSet).count
-            if hits > bestScore {
-                bestScore = hits
+            var score = 0.0
+            for tok in lineTokens {
+                if let w = queryWeights[tok] {
+                    score += w
+                }
+            }
+            if score > bestScore {
+                bestScore = score
                 bestIdx = idx
             }
         }
@@ -1593,5 +1963,184 @@ final class SessionKnowledgeBase: @unchecked Sendable {
             value = value * 10 + Int(scalar.value - 48)
         }
         return value
+    }
+
+    private static func compactURLSlug(_ rawURL: String?) -> String? {
+        guard let raw = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let comps = URLComponents(string: raw),
+              let rawHost = comps.host, !rawHost.isEmpty else {
+            return nil
+        }
+        let host = rawHost.lowercased().hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+        let pathParts = comps.path.split(separator: "/").prefix(2).map(String.init)
+        let combined = pathParts.isEmpty ? host : "\(host)/\(pathParts.joined(separator: "/"))"
+        if combined.count <= 24 { return combined }
+        return String(combined.prefix(23)) + "…"
+    }
+
+    private static func compactTableSchema(_ table: KBTable) -> String {
+        let cols = table.headers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !cols.isEmpty else { return table.id }
+        let shown = cols.prefix(3).map { col -> String in
+            col.count <= 6 ? col : String(col.prefix(5)) + "…"
+        }
+        let suffix = cols.count > 3 ? "|…" : ""
+        return "\(table.id)[\(shown.joined(separator: "|"))\(suffix)]"
+    }
+
+    static func shardScrollChunks(
+        _ incoming: [ScrollChunk],
+        fallbackText: String,
+        fallbackHeading: String = "",
+        targetChunkChars: Int = defaultChunkTargetChars,
+        maxTotalChars: Int = defaultMaxCharsPerPage
+    ) -> [ScrollChunk] {
+        let target = max(256, targetChunkChars)
+        let splitThreshold = max(target + 400, 2_400)
+        var sanitizedInputs: [ScrollChunk] = []
+
+        if !incoming.isEmpty {
+            for chunk in incoming {
+                let cleanText = Self.sanitizeText(chunk.text, maxChars: maxTotalChars)
+                guard !cleanText.isEmpty else { continue }
+                let cleanHeading = Self.sanitizeText(chunk.heading, maxChars: 160)
+                sanitizedInputs.append(ScrollChunk(
+                    scrollIdx: chunk.scrollIdx,
+                    heading: cleanHeading,
+                    unitBBox: chunk.unitBBox,
+                    text: cleanText,
+                    capturedAt: chunk.capturedAt
+                ))
+            }
+        } else if !fallbackText.isEmpty {
+            let cleanFallback = Self.sanitizeText(fallbackText, maxChars: maxTotalChars)
+            if !cleanFallback.isEmpty {
+                sanitizedInputs.append(ScrollChunk(
+                    scrollIdx: 0,
+                    heading: Self.sanitizeText(fallbackHeading, maxChars: 160),
+                    unitBBox: CGRect(x: 0, y: 0, width: 1, height: 1),
+                    text: cleanFallback,
+                    capturedAt: Date()
+                ))
+            }
+        }
+
+        var sharded: [ScrollChunk] = []
+        for chunk in sanitizedInputs {
+            if chunk.text.count <= splitThreshold {
+                sharded.append(chunk)
+                continue
+            }
+            let pieces = splitTextIntoSlices(chunk.text, targetChars: target)
+            for piece in pieces where !piece.isEmpty {
+                sharded.append(ScrollChunk(
+                    scrollIdx: chunk.scrollIdx,
+                    heading: chunk.heading,
+                    unitBBox: chunk.unitBBox,
+                    text: piece,
+                    capturedAt: chunk.capturedAt
+                ))
+            }
+        }
+        return boundChunksToCharBudget(sharded, maxTotalChars: maxTotalChars)
+    }
+
+    private static func splitTextIntoSlices(_ text: String, targetChars: Int) -> [String] {
+        guard text.count > targetChars else { return text.isEmpty ? [] : [text] }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var slices: [String] = []
+        var current = ""
+
+        func flushCurrent() {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { slices.append(trimmed) }
+            current.removeAll(keepingCapacity: true)
+        }
+
+        for line in lines {
+            if line.count > targetChars {
+                if !current.isEmpty { flushCurrent() }
+                var start = line.startIndex
+                while start < line.endIndex {
+                    let end = line.index(start, offsetBy: targetChars, limitedBy: line.endIndex) ?? line.endIndex
+                    let seg = String(line[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !seg.isEmpty { slices.append(seg) }
+                    start = end
+                }
+                continue
+            }
+            let addedCost = current.isEmpty ? line.count : (1 + line.count)
+            if !current.isEmpty && current.count + addedCost > targetChars {
+                flushCurrent()
+            }
+            if current.isEmpty {
+                current = line
+            } else {
+                current += "\n" + line
+            }
+        }
+        flushCurrent()
+        return slices
+    }
+
+    private static func boundChunksToCharBudget(_ chunks: [ScrollChunk], maxTotalChars: Int) -> [ScrollChunk] {
+        var result = chunks
+        var total = result.reduce(0) { $0 + $1.text.count }
+        while total > maxTotalChars, result.count > 1 {
+            total -= result[0].text.count
+            result.removeFirst()
+        }
+        if result.count == 1 && result[0].text.count > maxTotalChars {
+            let c = result[0]
+            result[0] = ScrollChunk(
+                scrollIdx: c.scrollIdx,
+                heading: c.heading,
+                unitBBox: c.unitBBox,
+                text: String(c.text.suffix(maxTotalChars)),
+                capturedAt: c.capturedAt
+            )
+        }
+        return result
+    }
+
+    private static func sanitizeBoundary(_ raw: String) -> String {
+        neutralizeDelimiterTags(SensitivePayloadFilter.redact(raw).redacted)
+    }
+
+    private static func sanitizeChunkSeams(_ chunks: [ScrollChunk]) -> [ScrollChunk] {
+        guard !chunks.isEmpty else { return [] }
+        var out = chunks.map { chunk in
+            ScrollChunk(
+                scrollIdx: chunk.scrollIdx,
+                heading: Self.sanitizeText(chunk.heading, maxChars: 160),
+                unitBBox: chunk.unitBBox,
+                text: Self.sanitizeText(chunk.text, maxChars: nil),
+                capturedAt: chunk.capturedAt
+            )
+        }
+        guard out.count >= 2 else { return out }
+        for idx in 1..<out.count {
+            let prev = out[idx - 1].text
+            let curr = out[idx].text
+            guard !prev.isEmpty, !curr.isEmpty else { continue }
+            let tail = String(prev.suffix(80))
+            let head = String(curr.prefix(80))
+            let combined = tail + head
+            let redactedCombined = Self.sanitizeBoundary(combined)
+            if redactedCombined != combined {
+                let prefixKeep = String(prev.dropLast(tail.count))
+                let suffixKeep = String(curr.dropFirst(head.count))
+                let splitOffset = min(tail.count, redactedCombined.count)
+                let splitIdx = redactedCombined.index(redactedCombined.startIndex, offsetBy: splitOffset)
+                let newPrev = prefixKeep + String(redactedCombined[..<splitIdx])
+                let newCurr = String(redactedCombined[splitIdx...]) + suffixKeep
+                let p = out[idx - 1]
+                let c = out[idx]
+                out[idx - 1] = ScrollChunk(scrollIdx: p.scrollIdx, heading: p.heading, unitBBox: p.unitBBox, text: newPrev, capturedAt: p.capturedAt)
+                out[idx] = ScrollChunk(scrollIdx: c.scrollIdx, heading: c.heading, unitBBox: c.unitBBox, text: newCurr, capturedAt: c.capturedAt)
+            }
+        }
+        return out.filter { !$0.text.isEmpty }
     }
 }

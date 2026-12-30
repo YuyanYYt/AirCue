@@ -302,6 +302,81 @@ final class AXInspector: Sendable {
     // A system-wide element sets the timeout for this process. Set it once,
     // since child references don't inherit per-application timeouts.
     private static let timeout = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.055)
+    private static let axSnapshotQueue = DispatchQueue(label: "com.aircue.mac.ax.snapshot", qos: .userInitiated)
+    private static let axFastProbeQueue = DispatchQueue(label: "com.aircue.mac.ax.fastprobe", qos: .userInitiated)
+
+    private final class OffloadGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var cancelled = false
+
+        func install(_ continuation: CheckedContinuation<T, Never>, onAlreadyCancelled: () -> T) -> Bool {
+            let alreadyCancelled: Bool = lock.withLock {
+                if cancelled {
+                    return true
+                }
+                self.continuation = continuation
+                return false
+            }
+            if alreadyCancelled {
+                continuation.resume(returning: onAlreadyCancelled())
+                return false
+            }
+            return true
+        }
+
+        var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        func cancel(fallback: () -> T) {
+            let pending: CheckedContinuation<T, Never>? = lock.withLock {
+                cancelled = true
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            pending?.resume(returning: fallback())
+        }
+
+        func complete(_ value: T) {
+            let pending: CheckedContinuation<T, Never>? = lock.withLock {
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            pending?.resume(returning: value)
+        }
+    }
+
+    /// Offloads synchronous AX IPC onto a dedicated serial GCD queue without blocking
+    /// `@MainActor` or the Swift cooperative thread pool.
+    /// Invariant: `axSnapshotQueue` and `axFastProbeQueue` never synchronously wait on each other
+    /// and never synchronously wait on `DispatchQueue.main`.
+    private static func runOffloaded<T: Sendable>(
+        on queue: DispatchQueue,
+        cancelledValue: @escaping @Sendable () -> T,
+        work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) -> T
+    ) async -> T {
+        if Task.isCancelled {
+            return cancelledValue()
+        }
+        let gate = OffloadGate<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard gate.install(continuation, onAlreadyCancelled: cancelledValue) else {
+                    return
+                }
+                queue.async {
+                    guard !gate.isCancelled else { return }
+                    let result = work { gate.isCancelled }
+                    gate.complete(result)
+                }
+            }
+        } onCancel: {
+            gate.cancel(fallback: cancelledValue)
+        }
+    }
     private static let controls: Set<String> = [
         "AXButton", "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXMenuButton",
         "AXLink", "AXMenuItem", "AXMenuBarItem", "AXDisclosureTriangle", "AXSwitch",
@@ -345,8 +420,22 @@ final class AXInspector: Sendable {
     ]
 
     func snapshot(pid: pid_t, bounds: CGRect) -> AXContext {
+        snapshotImpl(pid: pid, bounds: bounds, isCancelled: { Task.isCancelled })
+    }
+
+    func snapshotAsync(pid: pid_t, bounds: CGRect) async -> AXContext {
+        await Self.runOffloaded(
+            on: Self.axSnapshotQueue,
+            cancelledValue: { Self.empty(secure: IsSecureEventInputEnabled()) },
+            work: { isCancelled in
+                self.snapshotImpl(pid: pid, bounds: bounds, isCancelled: isCancelled)
+            }
+        )
+    }
+
+    private func snapshotImpl(pid: pid_t, bounds: CGRect, isCancelled: () -> Bool) -> AXContext {
         if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
-        guard canRead(pid), Self.valid(bounds) else { return Self.empty() }
+        guard !isCancelled(), canRead(pid), Self.valid(bounds) else { return Self.empty() }
         let deadline = DispatchTime.now() + .milliseconds(160)
         let app = AXUIElementCreateApplication(pid)
         guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute,
@@ -384,7 +473,7 @@ final class AXInspector: Sendable {
             seenFocus.insert(currentElem)
             var passedWebArea = (currentNode.role == "AXWebArea")
             for _ in 0..<4 {
-                guard unwrapContainers.contains(currentNode.role), !Task.isCancelled else { break }
+                guard unwrapContainers.contains(currentNode.role), !isCancelled() else { break }
                 if DispatchTime.now() >= deadline {
                     axFocusQueryClean = false
                     break
@@ -440,7 +529,7 @@ final class AXInspector: Sendable {
         var next = 0
         var visited = Set<AXUIElement>()
         while next < queue.count, next < 200, result.count < 48,
-              DispatchTime.now() < deadline, !Task.isCancelled {
+              DispatchTime.now() < deadline, !isCancelled() {
             let (current, depth) = queue[next]
             next += 1
             guard visited.insert(current).inserted else { continue }
@@ -506,7 +595,7 @@ final class AXInspector: Sendable {
             traversalIncomplete = true
         }
         if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
-        guard !Task.isCancelled, let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {
+        guard !isCancelled(), let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {
             return Self.empty()
         }
         let focusFrame = focus?.frame.flatMap { visible.contains($0) ? $0 : nil }
@@ -590,8 +679,90 @@ final class AXInspector: Sendable {
                          nonWindowControlCount: nonWindowControlCount)
     }
 
+    private enum AsyncHitPhase1: Sendable {
+        case resolved(AXItem?)
+        case needsSystemWideFallback
+    }
+
+    private struct AXElementBox: @unchecked Sendable {
+        let element: AXUIElement
+    }
+
     func hitTest(pid: pid_t, point: CGPoint, allowSystemWideFallback: Bool = true) -> AXItem? {
-        guard canRead(pid), !IsSecureEventInputEnabled(),
+        hitTestImpl(pid: pid, point: point, allowSystemWideFallback: allowSystemWideFallback, isCancelled: { Task.isCancelled })
+    }
+
+    func hitTestAsync(pid: pid_t, point: CGPoint, allowSystemWideFallback: Bool = true) async -> AXItem? {
+        let phase1: AsyncHitPhase1 = await Self.runOffloaded(
+            on: Self.axFastProbeQueue,
+            cancelledValue: { .resolved(nil) },
+            work: { isCancelled in
+                guard !isCancelled(), self.canRead(pid), !IsSecureEventInputEnabled(),
+                      let window = self.focusedWindow(pid: pid) else {
+                    return .resolved(nil)
+                }
+                switch self.appTopmost(at: point, pid: pid) {
+                case .hit(let initial):
+                    var protected = false
+                    let target = self.resolveControl(
+                        startingAt: initial,
+                        at: point,
+                        pid: pid,
+                        window: window,
+                        onProtected: { protected = true },
+                        isCancelled: isCancelled
+                    )
+                    return .resolved(protected ? .protectedInput(at: point) : target?.item)
+                case .terminalMiss:
+                    return .resolved(nil)
+                case .fallbackEligible:
+                    return allowSystemWideFallback ? .needsSystemWideFallback : .resolved(nil)
+                }
+            }
+        )
+        switch phase1 {
+        case .resolved(let item):
+            return item
+        case .needsSystemWideFallback:
+            guard allowSystemWideFallback, !Task.isCancelled, !IsSecureEventInputEnabled() else { return nil }
+            let fallbackBox: AXElementBox? = await MainActor.run {
+                guard !Task.isCancelled, !IsSecureEventInputEnabled(),
+                      let elem = self.querySystemWideElement(at: point, pid: pid) else {
+                    return nil
+                }
+                return AXElementBox(element: elem)
+            }
+            guard let fallbackBox, !Task.isCancelled else { return nil }
+            return await Self.runOffloaded(
+                on: Self.axFastProbeQueue,
+                cancelledValue: { nil },
+                work: { isCancelled in
+                    guard !isCancelled(), self.canRead(pid), !IsSecureEventInputEnabled(),
+                          let window = self.focusedWindow(pid: pid) else {
+                        return nil
+                    }
+                    var protected = false
+                    let target = self.resolveControl(
+                        startingAt: fallbackBox.element,
+                        at: point,
+                        pid: pid,
+                        window: window,
+                        onProtected: { protected = true },
+                        isCancelled: isCancelled
+                    )
+                    return protected ? .protectedInput(at: point) : target?.item
+                }
+            )
+        }
+    }
+
+    private func hitTestImpl(
+        pid: pid_t,
+        point: CGPoint,
+        allowSystemWideFallback: Bool,
+        isCancelled: () -> Bool
+    ) -> AXItem? {
+        guard !isCancelled(), canRead(pid), !IsSecureEventInputEnabled(),
               let window = focusedWindow(pid: pid) else { return nil }
         var protected = false
         let target = control(
@@ -599,7 +770,8 @@ final class AXInspector: Sendable {
             pid: pid,
             window: window,
             allowSystemWideFallback: allowSystemWideFallback,
-            onProtected: { protected = true }
+            onProtected: { protected = true },
+            isCancelled: isCancelled
         )
         return protected ? .protectedInput(at:point) : target?.item
     }
@@ -612,14 +784,28 @@ final class AXInspector: Sendable {
     /// Never reads `AXValue` or sensitive content, and never mutates `AXContext.items`.
     /// Returns `true` ONLY when an actionable UI control explicitly reports `kAXEnabledAttribute == false`.
     func isDisabledControl(pid: pid_t, at point: CGPoint) -> Bool {
-        guard canRead(pid), !IsSecureEventInputEnabled(),
+        isDisabledControlImpl(pid: pid, at: point, isCancelled: { Task.isCancelled })
+    }
+
+    func isDisabledControlAsync(pid: pid_t, at point: CGPoint) async -> Bool {
+        await Self.runOffloaded(
+            on: Self.axFastProbeQueue,
+            cancelledValue: { false },
+            work: { isCancelled in
+                self.isDisabledControlImpl(pid: pid, at: point, isCancelled: isCancelled)
+            }
+        )
+    }
+
+    private func isDisabledControlImpl(pid: pid_t, at point: CGPoint, isCancelled: () -> Bool) -> Bool {
+        guard !isCancelled(), canRead(pid), !IsSecureEventInputEnabled(),
               pid != getpid(),
               point.x.isFinite, point.y.isFinite,
               let window = focusedWindow(pid: pid),
               var current = topmost(at: point, pid: pid, allowSystemWideFallback: false) else { return false }
         let deadline = DispatchTime.now() + .milliseconds(35)
         for _ in 0..<4 {
-            guard DispatchTime.now() < deadline, !Task.isCancelled, !CFEqual(current, window) else { return false }
+            guard DispatchTime.now() < deadline, !isCancelled(), !CFEqual(current, window) else { return false }
             guard let v = attributes(current, [
                 kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute, kAXHiddenAttribute, "AXProtectedContent"
             ]), let role = v[0] as? String else { return false }
@@ -643,22 +829,82 @@ final class AXInspector: Sendable {
         return false
     }
 
-    func focusInfo(pid: pid_t) -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
-        if IsSecureEventInputEnabled() { return ("AXSecureTextField", nil, true, nil, true) }
-        guard canRead(pid) else { return ("", nil, false, nil, false) }
-        let app = AXUIElementCreateApplication(pid)
-        guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute]),
-              state[0] as? Bool == true else { return ("", nil, false, nil, false) }
-        let focus = element(state[2], pid: pid).flatMap(readNode)
-        let window = element(state[1], pid: pid).flatMap(readNode)
-        let secure = (focus?.secure == true) || (window?.secure == true) || IsSecureEventInputEnabled()
-        return (focus?.role ?? "", focus?.frame, secure, window?.label, window != nil)
+    private struct FocusInfoResult: Sendable {
+        let role: String
+        let frame: CGRect?
+        let secure: Bool
+        let title: String?
+        let readable: Bool
+
+        var tuple: (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
+            (role, frame, secure, title, readable)
+        }
+
+        static func cancelled() -> FocusInfoResult {
+            let s = IsSecureEventInputEnabled()
+            return FocusInfoResult(
+                role: s ? "AXSecureTextField" : "",
+                frame: nil,
+                secure: s,
+                title: nil,
+                readable: s
+            )
+        }
     }
 
-    enum FocusProtection {case clear, protected, unavailable}
+    func focusInfo(pid: pid_t) -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
+        focusInfoImpl(pid: pid, isCancelled: { false }).tuple
+    }
+
+    func focusInfoAsync(pid: pid_t) async -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
+        await Self.runOffloaded(
+            on: Self.axFastProbeQueue,
+            cancelledValue: { FocusInfoResult.cancelled() },
+            work: { isCancelled in
+                self.focusInfoImpl(pid: pid, isCancelled: isCancelled)
+            }
+        ).tuple
+    }
+
+    private func focusInfoImpl(pid: pid_t, isCancelled: () -> Bool) -> FocusInfoResult {
+        if IsSecureEventInputEnabled() {
+            return FocusInfoResult(role: "AXSecureTextField", frame: nil, secure: true, title: nil, readable: true)
+        }
+        guard !isCancelled() else { return FocusInfoResult.cancelled() }
+        guard canRead(pid) else {
+            return FocusInfoResult(role: "", frame: nil, secure: false, title: nil, readable: false)
+        }
+        let app = AXUIElementCreateApplication(pid)
+        guard let state = attributes(app, [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute]),
+              state[0] as? Bool == true else {
+            return FocusInfoResult(role: "", frame: nil, secure: false, title: nil, readable: false)
+        }
+        guard !isCancelled() else { return FocusInfoResult.cancelled() }
+        let focus = element(state[2], pid: pid).flatMap(readNode)
+        guard !isCancelled() else { return FocusInfoResult.cancelled() }
+        let window = element(state[1], pid: pid).flatMap(readNode)
+        let secure = (focus?.secure == true) || (window?.secure == true) || IsSecureEventInputEnabled()
+        return FocusInfoResult(role: focus?.role ?? "", frame: focus?.frame, secure: secure, title: window?.label, readable: window != nil)
+    }
+
+    enum FocusProtection: Sendable { case clear, protected, unavailable }
+
+    func focusProtectionAsync(pid: pid_t) async -> FocusProtection {
+        await Self.runOffloaded(
+            on: Self.axFastProbeQueue,
+            cancelledValue: { .protected },
+            work: { isCancelled in
+                self.focusProtectionImpl(pid: pid, isCancelled: isCancelled)
+            }
+        )
+    }
     func secureInput(pid: pid_t) -> Bool {focusProtection(pid:pid) != .clear}
-    private func systemWideFocusProtection(allowNoValue: Bool) -> FocusProtection {
+    private func systemWideFocusProtection(
+        allowNoValue: Bool,
+        isCancelled: () -> Bool = { false }
+    ) -> FocusProtection {
         if IsSecureEventInputEnabled() { return .protected }
+        guard !isCancelled() else { return .protected }
         guard AXIsProcessTrusted() else { return .unavailable }
         let sys = AXUIElementCreateSystemWide()
         var value: CFTypeRef?
@@ -667,6 +913,7 @@ final class AXInspector: Sendable {
             return IsSecureEventInputEnabled() ? .protected : .clear
         }
         if status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            guard !isCancelled() else { return .protected }
             let elem = value as! AXUIElement
             if let node = readNode(elem) {
                 return (node.secure || IsSecureEventInputEnabled()) ? .protected : .clear
@@ -676,31 +923,40 @@ final class AXInspector: Sendable {
         return .unavailable
     }
     func focusProtection(pid:pid_t) -> FocusProtection {
+        focusProtectionImpl(pid: pid, isCancelled: { false })
+    }
+    private func focusProtectionImpl(pid: pid_t, isCancelled: () -> Bool) -> FocusProtection {
         if IsSecureEventInputEnabled() {return .protected}
-        if pid == 0 { return systemWideFocusProtection(allowNoValue: true) }
+        guard !isCancelled() else { return .protected }
+        if pid == 0 { return systemWideFocusProtection(allowNoValue: true, isCancelled: isCancelled) }
         guard canRead(pid) else {return .unavailable}
         let app = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
         var status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
         if status == .cannotComplete {
+            guard !isCancelled() else { return .protected }
             // Busy Electron / WebKit renderers (e.g. video players) may exceed the 55ms global timeout.
             AXUIElementSetMessagingTimeout(app, 0.16)
             status = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
             AXUIElementSetMessagingTimeout(app, 0)
         }
         if status == .noValue || status == .attributeUnsupported || status == .notImplemented {
-            return systemWideFocusProtection(allowNoValue: true) == .protected ? .protected : .clear
+            guard !isCancelled() else { return .protected }
+            return systemWideFocusProtection(allowNoValue: true, isCancelled: isCancelled) == .protected ? .protected : .clear
         }
         // When Spotlight or a system overlay holds keyboard focus over `pid`, verify system-wide focus protection.
         guard status == .success, let value else {
-            return systemWideFocusProtection(allowNoValue: false)
+            guard !isCancelled() else { return .protected }
+            return systemWideFocusProtection(allowNoValue: false, isCancelled: isCancelled)
         }
+        guard !isCancelled() else { return .protected }
         if let focus = element(value, pid: pid), let node = readNode(focus) {
             return node.secure || IsSecureEventInputEnabled() ? .protected:.clear
         }
         // Embedded Electron/WebKit child helper processes may own the focused node;
         // still inspect its role/subrole directly so password fields are always blocked.
         if CFGetTypeID(value) == AXUIElementGetTypeID() {
+            guard !isCancelled() else { return .protected }
             let childFocus = value as! AXUIElement
             if let node = readNode(childFocus) {
                 return node.secure || IsSecureEventInputEnabled() ? .protected:.clear
@@ -1002,47 +1258,75 @@ final class AXInspector: Sendable {
         return false
     }
 
+    private enum AppTopmostOutcome {
+        case hit(AXUIElement)
+        case terminalMiss
+        case fallbackEligible
+    }
+
+    private func appTopmost(
+        at point: CGPoint,
+        pid: pid_t,
+        precomputedWindows: [(pid_t, CGRect)]? = nil
+    ) -> AppTopmostOutcome {
+        let x = Float(point.x), y = Float(point.y)
+        guard x.isFinite, y.isFinite else { return .terminalMiss }
+        // Check third-party window occlusion directly via CGWindowList, completely ignoring our own
+        // floating HUD capsule / pointer / overlay panels (`getpid()`) so `Panel.accessibilityHitTest -> nil`
+        // can never return `kAXErrorNoValue` and flip `none -> AXTextField` when `hud` moves aside.
+        guard !Self.thirdPartyOccludes(point: point, expectedPID: pid, precomputedWindows: precomputedWindows) else {
+            return .terminalMiss
+        }
+        if pid != getpid() {
+            var local: AXUIElement?
+            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local)
+            if status == .success {
+                if let local, let resolved = element(local, pid: pid) {
+                    return .hit(resolved)
+                }
+                return .terminalMiss
+            }
+            if status == .noValue {
+                return .terminalMiss
+            }
+        }
+        return .fallbackEligible
+    }
+
+    private func querySystemWideElement(at point: CGPoint, pid: pid_t) -> AXUIElement? {
+        let x = Float(point.x), y = Float(point.y)
+        guard x.isFinite, y.isFinite else { return nil }
+        var hit: AXUIElement?
+        if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
+           let hit {
+            var owner: pid_t = 0
+            if AXUIElementGetPid(hit, &owner) == .success, owner == pid {
+                return element(hit, pid: pid)
+            }
+        }
+        return nil
+    }
+
     private func topmost(
         at point: CGPoint,
         pid: pid_t,
         allowSystemWideFallback: Bool = true,
         precomputedWindows: [(pid_t, CGRect)]? = nil
     ) -> AXUIElement? {
-        let x = Float(point.x), y = Float(point.y)
-        guard x.isFinite, y.isFinite else { return nil }
-        // Check third-party window occlusion directly via CGWindowList, completely ignoring our own
-        // floating HUD capsule / pointer / overlay panels (`getpid()`) so `Panel.accessibilityHitTest -> nil`
-        // can never return `kAXErrorNoValue` and flip `none -> AXTextField` when `hud` moves aside.
-        guard !Self.thirdPartyOccludes(point: point, expectedPID: pid, precomputedWindows: precomputedWindows) else { return nil }
-        if pid != getpid() {
-            var local: AXUIElement?
-            let status = AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), x, y, &local)
-            if status == .success {
-                if let local, let resolved = element(local, pid: pid) {
-                    return resolved
-                }
-                return nil
-            }
-            if status == .noValue {
-                return nil
-            }
-        }
-        guard allowSystemWideFallback else { return nil }
-        let querySystemWide: () -> AXUIElement? = {
-            var hit: AXUIElement?
-            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
-               let hit {
-                var owner: pid_t = 0
-                if AXUIElementGetPid(hit, &owner) == .success, owner == pid {
-                    return self.element(hit, pid: pid)
-                }
-            }
+        switch appTopmost(at: point, pid: pid, precomputedWindows: precomputedWindows) {
+        case .hit(let elem):
+            return elem
+        case .terminalMiss:
             return nil
+        case .fallbackEligible:
+            guard allowSystemWideFallback else { return nil }
+            if Thread.isMainThread {
+                return querySystemWideElement(at: point, pid: pid)
+            }
+            return DispatchQueue.main.sync {
+                self.querySystemWideElement(at: point, pid: pid)
+            }
         }
-        if Thread.isMainThread {
-            return querySystemWide()
-        }
-        return DispatchQueue.main.sync(execute: querySystemWide)
     }
 
     private func isTarget(_ element: AXUIElement, hit: AXUIElement, pid: pid_t,
@@ -1056,17 +1340,18 @@ final class AXInspector: Sendable {
         return false
     }
 
-    private func control(
+    private func resolveControl(
+        startingAt initial: AXUIElement,
         at point: CGPoint,
         pid: pid_t,
         window: AXUIElement,
-        allowSystemWideFallback: Bool = true,
-        onProtected: (() -> Void)? = nil
+        onProtected: (() -> Void)? = nil,
+        isCancelled: () -> Bool = { Task.isCancelled }
     ) -> (item: AXItem, element: AXUIElement)? {
         let deadline = DispatchTime.now() + .milliseconds(140)
-        guard var current = topmost(at: point, pid: pid, allowSystemWideFallback: allowSystemWideFallback) else { return nil }
+        var current = initial
         for _ in 0..<5 {
-            guard DispatchTime.now() < deadline, !Task.isCancelled,
+            guard DispatchTime.now() < deadline, !isCancelled(),
                   !CFEqual(current, window), let node = readNode(current),
                   !node.hidden else { return nil }
             if node.secure {
@@ -1086,6 +1371,25 @@ final class AXInspector: Sendable {
             current = ancestor
         }
         return nil
+    }
+
+    private func control(
+        at point: CGPoint,
+        pid: pid_t,
+        window: AXUIElement,
+        allowSystemWideFallback: Bool = true,
+        onProtected: (() -> Void)? = nil,
+        isCancelled: () -> Bool = { Task.isCancelled }
+    ) -> (item: AXItem, element: AXUIElement)? {
+        guard let initial = topmost(at: point, pid: pid, allowSystemWideFallback: allowSystemWideFallback) else { return nil }
+        return resolveControl(
+            startingAt: initial,
+            at: point,
+            pid: pid,
+            window: window,
+            onProtected: onProtected,
+            isCancelled: isCancelled
+        )
     }
 
     private func makeItem(id: Int, node: Node, frame: CGRect, element: AXUIElement,

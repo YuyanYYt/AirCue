@@ -366,6 +366,15 @@ final class PasteboardBulkPaster: @unchecked Sendable {
         task?.cancel()
     }
 
+    static func restoreDelayMs(forPayloadBytes payloadByteCount: Int, baseDelayMs: Int = defaultRestoreDelayMs) -> Int {
+        guard baseDelayMs > 0 else { return 0 }
+        let bytes = max(0, payloadByteCount)
+        if baseDelayMs >= defaultRestoreDelayMs {
+            return max(baseDelayMs, min(250, max(defaultRestoreDelayMs, 120 + bytes / 512)))
+        }
+        return min(250, baseDelayMs + bytes / 512)
+    }
+
     private func performPaste(
         entries: [PasteboardEntry],
         dispatchPaste: () async throws -> Void
@@ -411,7 +420,7 @@ final class PasteboardBulkPaster: @unchecked Sendable {
             throw error
         }
 
-        let delayMs = restoreDelayMs
+        let delayMs = Self.restoreDelayMs(forPayloadBytes: totalBytes, baseDelayMs: restoreDelayMs)
         let restoreClient = client
         let task = Task<Void, Never> { [weak self] in
             if delayMs > 0 {

@@ -357,7 +357,8 @@ private func speechTapAtomicCAS64Barrier(
 /// Dual-mode mid-speech companion transcriber fed directly from WebRTC's post-AEC float PCM stream.
 /// - Mode 1 (preferred, 0ms offline free): strictly on-device `SFSpeechRecognizer` when authorized and supported.
 /// - Mode 2 (automatic fallback): cloud streaming WS ASR (`.ark` -> `.bailian` -> `.custom` WS; skips HTTP)
-///   gated by local RMS onset + 240ms pre-roll + 60ms PCM16 packets + 1.2s post-speech silence close.
+///   gated by local RMS onset + 240ms pre-roll (coalesced 2x120ms burst) + 30ms PCM16 packets +
+///   privacy-gated zero-billing warm WS standby + 1.2s post-speech silence close.
 /// Zero second `AVAudioEngine`, zero AEC disruption, zero lock/alloc on `feed(_:sampleRate:)`,
 /// and strict fail-closed privacy hard-stop across both modes.
 private final class PostAECPartialSpeechTap: @unchecked Sendable {
@@ -366,6 +367,21 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             case ark(key: String)
             case bailian(endpoint: String, key: String, model: SpeechSource)
             case customWS(endpoint: String, key: String, model: String, overrideURL: String?, transcriptionModel: String)
+
+            var warmTTL: Duration? {
+                switch self {
+                case .bailian: return .seconds(15)
+                case .ark: return .seconds(8)
+                case .customWS: return nil
+                }
+            }
+
+            var allowsPrewarmOnAttach: Bool {
+                switch self {
+                case .bailian: return true
+                case .ark, .customWS: return false
+                }
+            }
         }
         let backend: Backend
     }
@@ -389,16 +405,25 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         }
     }
 
+    private struct StandbyCloudTransport {
+        let config: CloudASRConfig
+        let transport: any SpeechTransport
+        let expiresAt: ContinuousClock.Instant
+        let generation: UInt64
+    }
+
     private static let ringSlotCount = 32
     private static let ringSlotMask = 31
     private static let ringChunkFrames = 480
     private static let targetSampleRate: Double = 16_000.0
-    private static let packetSamples = 960 // 60ms @ 16kHz
-    private static let packetBytes = 1_920 // 960 * Int16
-    private static let preRollSlotCount = 4 // 4 * 60ms = 240ms rolling pre-roll
+    private static let packetSamples = 480 // 30ms @ 16kHz (exact 3x10ms WebRTC chunk alignment)
+    private static let packetBytes = 960 // 480 * Int16
+    private static let preRollSlotCount = 8 // 8 * 30ms = 240ms rolling pre-roll
+    private static let preRollBurstMaxSamples = 1_920 // up to 120ms per burst (2 x 120ms for 240ms pre-roll)
+    private static let strongVocalOnsetMultiplier: Double = 2.2
     private static let postSpeechSilenceNs: UInt64 = 1_200_000_000 // 1.2s
     private static let turnBoundarySilenceNs: UInt64 = 240_000_000 // 240ms pause separates turns
-    private static let maxCloudPendingPackets = 64
+    private static let maxCloudPendingPackets = 128
 
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.aircue.mac.post-aec-speech", qos: .utility)
@@ -470,6 +495,9 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
     private var task: SFSpeechRecognitionTask?
     private var cachedFormat: AVAudioFormat?
     private var cloudStream: CloudStreamState?
+    private var standbyCloud: StandbyCloudTransport?
+    private var standbyPrewarmTask: Task<Void, Never>?
+    private var standbyGeneration: UInt64 = 0
     private var onPartial: (@MainActor (String) -> Void)?
 
     private var appActivateObserver: NSObjectProtocol?
@@ -760,11 +788,13 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             bundleAllowed = speechTapAtomicAdd64Barrier(0, frontmostAllowedFlagPtr) != 0
         }
 
-        let (oldReq, oldTask, oldCloud, gen) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?, UInt64) in
+        let (oldReq, oldTask, oldCloud, oldStandby, oldStandbyTask, gen) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?, StandbyCloudTransport?, Task<Void, Never>?, UInt64) in
             self.active = true
             self.mode = resolvedMode
             self.generation &+= 1
             self.streamGeneration &+= 1
+            self.standbyGeneration &+= 1
             self.onPartial = onPartial
             self.lastAttemptAt = 0
             self.cloudBackoffUntil = 0
@@ -780,15 +810,20 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             let r = self.request
             let t = self.task
             let c = self.cloudStream
+            let sb = self.standbyCloud
+            let sbTask = self.standbyPrewarmTask
             self.request = nil
             self.task = nil
             self.cloudStream = nil
-            return (r, t, c, self.generation)
+            self.standbyCloud = nil
+            self.standbyPrewarmTask = nil
+            return (r, t, c, sb, sbTask, self.generation)
         }
 
         oldReq?.endAudio()
         oldTask?.cancel()
         Self.closeCloudStreamObject(oldCloud, sendLast: false)
+        Self.teardownStandbyObject(oldStandby, task: oldStandbyTask)
 
         atomicStore64(isPausedOrMuted ? 1 : 0, into: pausedOrMutedFlagPtr)
         atomicStore64(bundleAllowed ? 1 : 0, into: frontmostAllowedFlagPtr)
@@ -803,6 +838,8 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             queue.async { [weak self] in
                 self?.ensureAppleTaskOrStart(expectedGeneration: gen)
             }
+        } else if safeNow {
+            scheduleCloudStandbyPrewarmIfEligible(forAttach: true, expectedGeneration: gen)
         }
         return true
     }
@@ -890,6 +927,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
                     self.externalSpeechPending = false
                     self.onsetTracker.reset(clearLastOnset: true)
                     self.zeroConsumerBuffersAndResetState(keepPreRoll: false)
+                    self.scheduleCloudStandbyPrewarmIfEligible(forAttach: false, expectedGeneration: snapshot.gen)
                 }
             }
         }
@@ -900,11 +938,13 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         atomicStore64(0, into: privacySafeFlagPtr)
         _ = speechTapAtomicAdd64Barrier(1, dropEpochPtr)
 
-        let (oldReq, oldTask, oldCloud) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?) in
+        let (oldReq, oldTask, oldCloud, oldStandby, oldStandbyTask) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?, StandbyCloudTransport?, Task<Void, Never>?) in
             active = false
             mode = .none
             generation &+= 1
             streamGeneration &+= 1
+            standbyGeneration &+= 1
             onPartial = nil
             lastAttemptAt = 0
             cloudBackoffUntil = 0
@@ -913,16 +953,21 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             let r = request
             let t = task
             let c = cloudStream
+            let sb = standbyCloud
+            let sbTask = standbyPrewarmTask
             request = nil
             task = nil
             cloudStream = nil
+            standbyCloud = nil
+            standbyPrewarmTask = nil
             recognizer = nil
             cachedFormat = nil
-            return (r, t, c)
+            return (r, t, c, sb, sbTask)
         }
         oldReq?.endAudio()
         oldTask?.cancel()
         Self.closeCloudStreamObject(oldCloud, sendLast: false)
+        Self.teardownStandbyObject(oldStandby, task: oldStandbyTask)
         wakeSource.add(data: 1)
     }
 
@@ -1003,25 +1048,188 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         }
     }
 
-    /// Immediately drops pending PCM and closes any active Mode 1 or Mode 2 companion ASR stream.
+    /// Immediately drops pending PCM, closes any active Mode 1 or Mode 2 companion ASR stream,
+    /// and synchronously invalidates any warm standby cloud socket.
     private func enforcePrivacyHardStopSynchronously() {
         atomicStore64(0, into: privacySafeFlagPtr)
         _ = speechTapAtomicAdd64Barrier(1, dropEpochPtr)
 
-        let (oldReq, oldTask, oldCloud) = lock.withLock { () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?) in
+        let (oldReq, oldTask, oldCloud, oldStandby, oldStandbyTask) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, CloudStreamState?, StandbyCloudTransport?, Task<Void, Never>?) in
             streamGeneration &+= 1
+            standbyGeneration &+= 1
             let r = request
             let t = task
             let c = cloudStream
+            let sb = standbyCloud
+            let sbTask = standbyPrewarmTask
             request = nil
             task = nil
             cloudStream = nil
-            return (r, t, c)
+            standbyCloud = nil
+            standbyPrewarmTask = nil
+            return (r, t, c, sb, sbTask)
         }
         oldReq?.endAudio()
         oldTask?.cancel()
         Self.closeCloudStreamObject(oldCloud, sendLast: false)
+        Self.teardownStandbyObject(oldStandby, task: oldStandbyTask)
         wakeSource.add(data: 1)
+    }
+
+    private static func teardownStandbyObject(_ standby: StandbyCloudTransport?, task: Task<Void, Never>?) {
+        task?.cancel()
+        guard let standby else { return }
+        standby.transport.invalidatePrewarmedSocket()
+        standby.transport.close()
+    }
+
+    private func canPrewarmCloudStandbyNow() -> Bool {
+        guard SpeedProfile.current == .ultraFast else { return false }
+        guard speechTapAtomicAdd64Barrier(0, tapEnabledFlagPtr) != 0,
+              speechTapAtomicAdd64Barrier(0, pausedOrMutedFlagPtr) == 0,
+              speechTapAtomicAdd64Barrier(0, frontmostAllowedFlagPtr) != 0,
+              speechTapAtomicAdd64Barrier(0, privacySafeFlagPtr) != 0,
+              speechTapAtomicAdd64Barrier(0, screenLockedFlagPtr) == 0,
+              !AudioInputGuard.shared.isScreenLocked,
+              !IsSecureEventInputEnabled() else {
+            return false
+        }
+        return isCompanionTapPrivacySafe()
+    }
+
+    private func clearStandbyIfMatches(expectedGeneration: UInt64, standbyGeneration expectedStandbyGen: UInt64) {
+        let popped = lock.withLock { () -> (StandbyCloudTransport, Task<Void, Never>?)? in
+            guard generation == expectedGeneration,
+                  let current = standbyCloud,
+                  current.generation == expectedStandbyGen else {
+                return nil
+            }
+            let task = standbyPrewarmTask
+            standbyCloud = nil
+            standbyPrewarmTask = nil
+            standbyGeneration &+= 1
+            return (current, task)
+        }
+        if let (standby, task) = popped {
+            Self.teardownStandbyObject(standby, task: task)
+        }
+    }
+
+    private func scheduleCloudStandbyPrewarmIfEligible(forAttach: Bool, expectedGeneration: UInt64) {
+        guard canPrewarmCloudStandbyNow() else { return }
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        let nowInstant = ContinuousClock.now
+
+        enum PrewarmPlan {
+            case skip
+            case start(config: CloudASRConfig, ttl: Duration, planStandbyGen: UInt64, stale: StandbyCloudTransport?, staleTask: Task<Void, Never>?)
+        }
+
+        let plan = lock.withLock { () -> PrewarmPlan in
+            guard active,
+                  generation == expectedGeneration,
+                  !pausedOrMuted,
+                  !cloudDisabledForSession,
+                  cloudBackoffUntil <= nowWall,
+                  cloudStream == nil,
+                  case .cloudStreaming(let cfg) = mode,
+                  let ttl = cfg.backend.warmTTL else {
+                return .skip
+            }
+            if forAttach && !cfg.backend.allowsPrewarmOnAttach {
+                return .skip
+            }
+            if let existing = standbyCloud,
+               existing.config == cfg,
+               nowInstant < existing.expiresAt {
+                return .skip
+            }
+            let stale = standbyCloud
+            let staleTask = standbyPrewarmTask
+            standbyCloud = nil
+            standbyPrewarmTask = nil
+            standbyGeneration &+= 1
+            return .start(config: cfg, ttl: ttl, planStandbyGen: standbyGeneration, stale: stale, staleTask: staleTask)
+        }
+
+        switch plan {
+        case .skip:
+            return
+        case .start(let config, let ttl, let planStandbyGen, let stale, let staleTask):
+            Self.teardownStandbyObject(stale, task: staleTask)
+            guard canPrewarmCloudStandbyNow() else { return }
+            let transport: any SpeechTransport
+            do {
+                transport = try Self.makeCloudTransport(config: config)
+            } catch {
+                // Zero-penalty standby creation failure: never increment cloudFailureCount or cloudBackoffUntil.
+                return
+            }
+
+            let expiresAt = ContinuousClock.now + ttl
+            let installedGen = lock.withLock { () -> UInt64? in
+                guard active,
+                      generation == expectedGeneration,
+                      standbyGeneration == planStandbyGen,
+                      speechTapAtomicAdd64Barrier(0, privacySafeFlagPtr) != 0,
+                      !pausedOrMuted,
+                      !cloudDisabledForSession,
+                      cloudStream == nil,
+                      standbyCloud == nil,
+                      case .cloudStreaming(let curCfg) = mode,
+                      curCfg == config else {
+                    return nil
+                }
+                standbyGeneration &+= 1
+                let myGen = standbyGeneration
+                standbyCloud = StandbyCloudTransport(
+                    config: config,
+                    transport: transport,
+                    expiresAt: expiresAt,
+                    generation: myGen
+                )
+                return myGen
+            }
+            guard let myGen = installedGen else {
+                transport.invalidatePrewarmedSocket()
+                transport.close()
+                return
+            }
+
+            let prewarmTask = Task.detached(priority: .utility) { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                guard self.canPrewarmCloudStandbyNow(),
+                      self.lock.withLock({
+                          self.active
+                              && self.generation == expectedGeneration
+                              && self.standbyCloud?.generation == myGen
+                      }) else {
+                    self.clearStandbyIfMatches(expectedGeneration: expectedGeneration, standbyGeneration: myGen)
+                    return
+                }
+                await transport.prewarmSocket()
+                let now = ContinuousClock.now
+                if now < expiresAt {
+                    try? await Task.sleep(for: now.duration(to: expiresAt), clock: .continuous)
+                }
+                guard !Task.isCancelled else { return }
+                self.clearStandbyIfMatches(expectedGeneration: expectedGeneration, standbyGeneration: myGen)
+            }
+
+            let keptTask = lock.withLock { () -> Bool in
+                guard active,
+                      generation == expectedGeneration,
+                      standbyCloud?.generation == myGen else {
+                    return false
+                }
+                standbyPrewarmTask = prewarmTask
+                return true
+            }
+            if !keptTask {
+                prewarmTask.cancel()
+            }
+        }
     }
 
     private func drainRingOnUtilityQueue() {
@@ -1270,9 +1478,6 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             guard let base = buf.baseAddress else { return 0 }
             return LocalPCMOnsetTracker.computeRMS(samples: base, count: frameCount, stride: 4)
         }
-        if onsetTracker.process(rms: rms, uptimeNs: nowNs) != nil {
-            pendingOnsetFlush = true
-        }
         if rms >= LocalPCMOnsetTracker.defaultSilenceRMSThreshold {
             lastVoicedNs = nowNs
             consecutiveSilenceNs = 0
@@ -1303,6 +1508,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             sawSilenceGapSinceStreamStart = false
             consecutiveSilenceNs = 0
             onsetTracker.reset(clearLastOnset: false)
+            scheduleCloudStandbyPrewarmIfEligible(forAttach: false, expectedGeneration: expectedGeneration)
         } else if !cloudStreamingActive
                     && (pendingOnsetFlush || externalSpeechPending)
                     && !onsetTracker.isSpeaking
@@ -1380,11 +1586,34 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         pcm16Scratch[pcm16ScratchCount] = sample
         pcm16ScratchCount += 1
         if pcm16ScratchCount >= Self.packetSamples {
-            flushCompleted60msPacket(expectedGeneration: expectedGeneration, nowNs: nowNs)
+            flushCompleted30msPacket(expectedGeneration: expectedGeneration, nowNs: nowNs)
         }
     }
 
-    private func flushCompleted60msPacket(expectedGeneration: UInt64, nowNs: UInt64) {
+    private static func computePCM16RMS(_ samples: [Int16], count: Int) -> Double {
+        guard count > 0 else { return 0 }
+        let n = min(count, samples.count)
+        guard n > 0 else { return 0 }
+        var sum: Double = 0
+        for i in 0..<n {
+            let v = Double(samples[i]) / 32768.0
+            sum += v * v
+        }
+        return sqrt(sum / Double(n))
+    }
+
+    private func evaluateCloudOnsetFrame(rms: Double, uptimeNs: UInt64) -> UInt64? {
+        let wasSpeaking = onsetTracker.isSpeaking
+        if let onset = onsetTracker.process(rms: rms, uptimeNs: uptimeNs) {
+            return onset
+        }
+        if !wasSpeaking && rms.isFinite && rms >= (onsetTracker.onsetRMSThreshold * Self.strongVocalOnsetMultiplier) {
+            return onsetTracker.process(rms: rms, uptimeNs: uptimeNs)
+        }
+        return nil
+    }
+
+    private func flushCompleted30msPacket(expectedGeneration: UInt64, nowNs: UInt64) {
         pcm16ScratchCount = 0
         guard checkPrivacySafeNoAppKitCall() else {
             zeroConsumerBuffersAndResetState(keepPreRoll: false)
@@ -1406,6 +1635,9 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             }
         }
 
+        let packetRMS = Self.computePCM16RMS(pcm16Scratch, count: Self.packetSamples)
+        let onsetTicks = evaluateCloudOnsetFrame(rms: packetRMS, uptimeNs: nowNs)
+
         if cloudStreamingActive {
             let cont = lock.withLock { () -> AsyncStream<(Data, Bool)>.Continuation? in
                 guard active, generation == expectedGeneration else { return nil }
@@ -1421,6 +1653,9 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         }
 
         writePreRollPacketFromScratch()
+        if onsetTicks != nil {
+            pendingOnsetFlush = true
+        }
         if pendingOnsetFlush || externalSpeechPending {
             openCloudStreamIfReady(expectedGeneration: expectedGeneration, nowNs: nowNs, flushEmptyPreRoll: false)
         }
@@ -1456,8 +1691,36 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         return packets
     }
 
+    private static func coalescePreRollPackets(
+        _ packets: [Data],
+        maxSamplesPerBurst: Int = preRollBurstMaxSamples
+    ) -> [Data] {
+        guard !packets.isEmpty else { return [] }
+        let maxBytes = max(packetBytes, maxSamplesPerBurst * MemoryLayout<Int16>.stride)
+        var bursts = [Data]()
+        bursts.reserveCapacity((packets.count * packetBytes + maxBytes - 1) / maxBytes)
+        var current = Data()
+        current.reserveCapacity(maxBytes)
+        for pkt in packets where !pkt.isEmpty {
+            if !current.isEmpty && (current.count + pkt.count) > maxBytes {
+                bursts.append(current)
+                current = Data()
+                current.reserveCapacity(maxBytes)
+            }
+            current.append(pkt)
+        }
+        if !current.isEmpty {
+            bursts.append(current)
+        }
+        return bursts
+    }
+
     private func openCloudStreamIfReady(expectedGeneration: UInt64, nowNs: UInt64, flushEmptyPreRoll: Bool) {
-        guard !cloudStreamingActive, isCompanionTapPrivacySafe() else { return }
+        guard !cloudStreamingActive else { return }
+        guard isCompanionTapPrivacySafe() else {
+            enforcePrivacyHardStopSynchronously()
+            return
+        }
         let nowWall = CFAbsoluteTimeGetCurrent()
         let configOpt = lock.withLock { () -> CloudASRConfig? in
             guard active, generation == expectedGeneration, !cloudDisabledForSession else { return nil }
@@ -1470,18 +1733,40 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         if preRollPackets.isEmpty && !flushEmptyPreRoll && !externalSpeechPending {
             return
         }
+        let preRollBursts = Self.coalescePreRollPackets(preRollPackets)
+
+        let nowInstant = ContinuousClock.now
+        let (claimedStandby, claimedTask) = lock.withLock { () -> (StandbyCloudTransport?, Task<Void, Never>?) in
+            standbyGeneration &+= 1
+            let sb = standbyCloud
+            let sbTask = standbyPrewarmTask
+            standbyCloud = nil
+            standbyPrewarmTask = nil
+            return (sb, sbTask)
+        }
+        claimedTask?.cancel()
 
         let transport: any SpeechTransport
-        do {
-            transport = try Self.makeCloudTransport(config: config)
-        } catch {
-            recordCloudFailure(error: error, status: 0, expectedGeneration: expectedGeneration)
-            return
+        if let claimedStandby,
+           claimedStandby.config == config,
+           nowInstant < claimedStandby.expiresAt {
+            transport = claimedStandby.transport
+        } else {
+            if let claimedStandby {
+                claimedStandby.transport.invalidatePrewarmedSocket()
+                claimedStandby.transport.close()
+            }
+            do {
+                transport = try Self.makeCloudTransport(config: config)
+            } catch {
+                recordCloudFailure(error: error, status: 0, expectedGeneration: expectedGeneration)
+                return
+            }
         }
 
         let (stream, cont) = AsyncStream.makeStream(of: (Data, Bool).self, bufferingPolicy: .bufferingOldest(Self.maxCloudPendingPackets))
-        for pkt in preRollPackets {
-            cont.yield((pkt, false))
+        for burst in preRollBursts {
+            cont.yield((burst, false))
         }
 
         let streamState = lock.withLock { () -> CloudStreamState? in
@@ -1528,6 +1813,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
                 }
                 let recvTask = Task.detached(priority: .utility) { [weak self] in
                     guard let self else { return }
+                    var finishedCleanly = false
                     do {
                         while !Task.isCancelled {
                             let packet = try await transport.receive()
@@ -1537,14 +1823,20 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
                             if !text.isEmpty {
                                 self.emitPartial(text, expectedGeneration: expectedGeneration, expectedStreamGeneration: myStreamGen)
                             }
-                            if packet.last { break }
+                            if packet.last {
+                                finishedCleanly = true
+                                break
+                            }
                         }
                     } catch is CancellationError {
                         return
                     } catch {
                         self.recordCloudFailure(error: error, status: transport.status, expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
                     }
-                    self.clearCloudStreamIfMatches(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
+                    let cleared = self.clearCloudStreamIfMatches(expectedGeneration: expectedGeneration, streamGeneration: myStreamGen)
+                    if finishedCleanly && cleared {
+                        self.scheduleCloudStandbyPrewarmIfEligible(forAttach: false, expectedGeneration: expectedGeneration)
+                    }
                 }
                 localRecvTask = recvTask
                 let keptRecv = self.lock.withLock { () -> Bool in
@@ -1626,7 +1918,8 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
         }
     }
 
-    private func clearCloudStreamIfMatches(expectedGeneration: UInt64, streamGeneration: UInt64) {
+    @discardableResult
+    private func clearCloudStreamIfMatches(expectedGeneration: UInt64, streamGeneration: UInt64) -> Bool {
         let toClose = lock.withLock { () -> CloudStreamState? in
             guard generation == expectedGeneration && self.streamGeneration == streamGeneration else { return nil }
             let s = cloudStream
@@ -1634,6 +1927,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
             return s
         }
         Self.closeCloudStreamObject(toClose, sendLast: false)
+        return toClose != nil
     }
 
     private func recordCloudFailure(error: Error, status: Int, expectedGeneration: UInt64, streamGeneration: UInt64? = nil) {

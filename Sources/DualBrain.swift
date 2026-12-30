@@ -540,7 +540,11 @@ enum DirectorBrainClient {
         }
         let clampedMaxTokens = min(max(512, maxTokens), 16_384)
         let format = outputFormat.trimmed.isEmpty ? "markdown" : outputFormat.trimmed.lowercased()
-        let sourceBundle = formatPagesForDrafting(pages, maxTotalChars: SessionKnowledgeBase.defaultRawPagesMaxChars)
+        let sourceBundle = formatPagesForDrafting(
+            pages,
+            maxTotalChars: SessionKnowledgeBase.defaultRawPagesMaxChars,
+            query: cleanInstruction
+        )
         let userPrompt = """
         任务指令：\(cleanInstruction)
         输出格式（outputFormat）：\(format)
@@ -579,82 +583,350 @@ enum DirectorBrainClient {
         return (content: cleanContent, extractedTable: table)
     }
 
-    private static func formatPagesForDrafting(_ pages: [KBPage], maxTotalChars: Int) -> String {
+    static func formatPagesForDrafting(
+        _ pages: [KBPage],
+        maxTotalChars: Int,
+        query: String = ""
+    ) -> String {
+        let cap = max(256, maxTotalChars)
+        guard !pages.isEmpty else { return "" }
+
+        let reconstructedPages: [(headerLines: [String], tableBlocks: [String], chunks: [ScrollChunk])] = pages.map { page in
+            var headerLines: [String] = []
+            let urlSuffix = page.urlSanitized.map { " | URL: \($0)" } ?? ""
+            headerLines.append("=== \(page.pageRef)「\(page.windowTitle.isEmpty ? page.displayTitle : page.windowTitle)」[\(page.appName), \(page.tier.rawValue), \(page.scrollScreens)屏]\(urlSuffix) ===")
+            if !page.headings.isEmpty {
+                headerLines.append("标题层级：" + page.headings.joined(separator: " / "))
+            }
+            let tableBlocks = page.tables.map { $0.toMarkdown(maxRows: 64) }
+            let chunks: [ScrollChunk]
+            if !page.scrollChunks.isEmpty {
+                chunks = page.scrollChunks
+            } else {
+                chunks = SessionKnowledgeBase.shardScrollChunks(
+                    [],
+                    fallbackText: page.verbatimText,
+                    fallbackHeading: page.headings.first ?? "",
+                    targetChunkChars: SessionKnowledgeBase.defaultChunkTargetChars,
+                    maxTotalChars: SessionKnowledgeBase.defaultMaxCharsPerPage
+                )
+            }
+            return (headerLines, tableBlocks, chunks)
+        }
+
+        // Fast full-content assembly when all pages fit comfortably inside `maxTotalChars`.
+        var fullBlocks: [String] = []
+        var fullTotalChars = 0
+        for (idx, item) in reconstructedPages.enumerated() {
+            var lines = item.headerLines
+            lines.append(contentsOf: item.tableBlocks)
+            let body = reconstructBodyFromChunks(item.chunks)
+            if !body.isEmpty {
+                lines.append(body)
+            }
+            let block = SessionKnowledgeBase.neutralizeDelimiterTags(
+                SessionKnowledgeBase.sanitizeText(lines.joined(separator: "\n"))
+            )
+            fullBlocks.append(block)
+            fullTotalChars += block.count + (idx > 0 ? 2 : 0)
+        }
+        if fullTotalChars <= cap {
+            return fullBlocks.joined(separator: "\n\n")
+        }
+
+        // Budget exceeded: perform query-scoped window selection over `ScrollChunk`s so tails of 48k pages stay reachable.
+        let weightedQuery = SessionKnowledgeBase.tokenizeWeighted(query)
+        var queryWeights: [String: Double] = [:]
+        for item in weightedQuery {
+            queryWeights[item.token] = max(queryWeights[item.token] ?? 0.0, item.weight)
+        }
+
         var blocks: [String] = []
         var used = 0
-        for page in pages {
-            guard used < maxTotalChars else { break }
-            var lines: [String] = []
-            let urlSuffix = page.urlSanitized.map { " | URL: \($0)" } ?? ""
-            lines.append("=== \(page.pageRef)「\(page.windowTitle.isEmpty ? page.displayTitle : page.windowTitle)」[\(page.appName), \(page.tier.rawValue), \(page.scrollScreens)屏]\(urlSuffix) ===")
-            if !page.headings.isEmpty {
-                lines.append("标题层级：" + page.headings.joined(separator: " / "))
-            }
-            for table in page.tables {
-                lines.append(table.toMarkdown(maxRows: 64))
-            }
-            if !page.verbatimText.isEmpty {
-                lines.append(page.verbatimText)
-            }
-            let block = SessionKnowledgeBase.neutralizeDelimiterTags(lines.joined(separator: "\n"))
-            let remaining = maxTotalChars - used
-            if block.count + (blocks.isEmpty ? 0 : 2) <= remaining {
-                blocks.append(block)
-                used += block.count + (blocks.count > 1 ? 2 : 0)
-            } else {
-                let allowance = remaining - (blocks.isEmpty ? 0 : 2)
-                if allowance > 64 {
-                    blocks.append(String(block.prefix(allowance - 1)) + "…")
+        for (pageIdx, item) in reconstructedPages.enumerated() {
+            let remaining = cap - used
+            guard remaining > 120 else { break }
+            let separatorCost = blocks.isEmpty ? 0 : 2
+            let pagesLeft = max(1, reconstructedPages.count - pageIdx)
+            let pageBudget = max(240, (remaining - separatorCost) / pagesLeft)
+
+            var lines = item.headerLines
+            var headerAndTablesLen = lines.joined(separator: "\n").count
+            let tableCap = max(120, pageBudget * 2 / 5)
+            for tBlock in item.tableBlocks {
+                if headerAndTablesLen + 1 + tBlock.count <= tableCap {
+                    lines.append(tBlock)
+                    headerAndTablesLen += 1 + tBlock.count
                 }
-                break
+            }
+
+            let bodyBudget = max(120, pageBudget - headerAndTablesLen - 16)
+            let selectedBody = selectChunkWindows(
+                chunks: item.chunks,
+                queryWeights: queryWeights,
+                maxChars: bodyBudget
+            )
+            if !selectedBody.isEmpty {
+                lines.append(selectedBody)
+            }
+            let block = SessionKnowledgeBase.neutralizeDelimiterTags(
+                SessionKnowledgeBase.sanitizeText(lines.joined(separator: "\n"))
+            )
+            let allowance = remaining - separatorCost
+            let finalBlock = block.count <= allowance ? block : String(block.prefix(max(0, allowance - 1))) + "…"
+            if !finalBlock.isEmpty {
+                blocks.append(finalBlock)
+                used += finalBlock.count + separatorCost
             }
         }
         return blocks.joined(separator: "\n\n")
     }
 
-    private static func parseDraftTable(from content: String, outputFormat: String, sourcePageRef: String) -> KBTable? {
-        if outputFormat == "tsv" {
-            let lines = content.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-            let splitRows = lines.map { $0.split(separator: "\t", omittingEmptySubsequences: false).map { String($0).trimmed } }
-            guard splitRows.count >= 2, splitRows[0].count >= 2 else { return nil }
-            return KBTable(id: "T_DRAFT", pageRef: sourcePageRef, title: "草稿提取表", headers: splitRows[0], rows: Array(splitRows.dropFirst()), anchor: nil)
+    private static func reconstructBodyFromChunks(_ chunks: [ScrollChunk]) -> String {
+        guard !chunks.isEmpty else { return "" }
+        var merged = ""
+        for chunk in chunks {
+            merged = SessionKnowledgeBase.deduplicateOverlap(existing: merged, incoming: chunk.text)
         }
-        if outputFormat == "json" {
-            if let obj = DirectorJSONExtractor.extractJSONObject(content),
-               let headers = obj["headers"] as? [String], !headers.isEmpty,
-               let rawRows = obj["rows"] as? [[Any]] {
-                let rows = rawRows.map { row in row.map { String(describing: $0) } }
-                return KBTable(id: "T_DRAFT", pageRef: sourcePageRef, title: (obj["title"] as? String) ?? "草稿提取表", headers: headers, rows: rows, anchor: nil)
+        return SessionKnowledgeBase.sanitizeText(merged)
+    }
+
+    private static func selectChunkWindows(
+        chunks: [ScrollChunk],
+        queryWeights: [String: Double],
+        maxChars: Int
+    ) -> String {
+        guard !chunks.isEmpty, maxChars > 40 else { return "" }
+        let fullBody = reconstructBodyFromChunks(chunks)
+        if fullBody.count <= maxChars { return fullBody }
+
+        if !queryWeights.isEmpty {
+            let scored: [(idx: Int, score: Double)] = chunks.enumerated().map { idx, chunk in
+                let tokens = Set(SessionKnowledgeBase.tokenize(chunk.heading + " " + chunk.text))
+                var score = 0.0
+                for tok in tokens {
+                    if let w = queryWeights[tok] { score += w }
+                }
+                return (idx, score)
             }
-            if let data = content.data(using: .utf8),
+            let matching = scored.filter { $0.score > 0 }
+            if !matching.isEmpty {
+                let prioritized = matching.sorted { lhs, rhs in
+                    if lhs.score != rhs.score { return lhs.score > rhs.score }
+                    return lhs.idx > rhs.idx
+                }
+                var chosenIndices: [Int] = []
+                var used = 0
+                for item in prioritized {
+                    let c = chunks[item.idx]
+                    let entry = "[scroll#\(c.scrollIdx)\(c.heading.isEmpty ? "" : "·\(c.heading)")]\n\(c.text)"
+                    let cost = entry.count + (chosenIndices.isEmpty ? 0 : 12)
+                    if used + cost <= maxChars || chosenIndices.isEmpty {
+                        chosenIndices.append(item.idx)
+                        used += cost
+                    }
+                    if used >= maxChars { break }
+                }
+                chosenIndices.sort()
+                var parts: [String] = []
+                var prevIdx = -1
+                for idx in chosenIndices {
+                    if prevIdx >= 0 && idx > prevIdx + 1 {
+                        parts.append("…[省略中间段落]…")
+                    }
+                    let c = chunks[idx]
+                    let tag = c.heading.isEmpty ? "[scroll#\(c.scrollIdx)]" : "[scroll#\(c.scrollIdx) · \(c.heading)]"
+                    parts.append("\(tag)\n\(c.text)")
+                    prevIdx = idx
+                }
+                let joined = parts.joined(separator: "\n")
+                return joined.count <= maxChars ? joined : String(joined.prefix(maxChars - 1)) + "…"
+            }
+        }
+
+        // Balanced head + tail window selection when no query terms matched so 48k page tails remain reachable.
+        if chunks.count >= 2 {
+            let headBudget = max(40, (maxChars - 18) / 2)
+            let tailBudget = max(40, maxChars - 18 - headBudget)
+            let headText = String(chunks[0].text.prefix(headBudget))
+            let tailText = String(chunks[chunks.count - 1].text.suffix(tailBudget))
+            return "\(headText)\n…[省略中间段落]…\n\(tailText)"
+        }
+        let half = max(20, (maxChars - 18) / 2)
+        return "\(fullBody.prefix(half))\n…[省略中间段落]…\n\(fullBody.suffix(half))"
+    }
+
+    static func parseDraftTable(
+        from content: String,
+        outputFormat: String = "markdown",
+        sourcePageRef: String = "D0"
+    ) -> KBTable? {
+        parseDraftTables(
+            from: content,
+            startIndex: 1,
+            outputFormat: outputFormat,
+            sourcePageRef: sourcePageRef
+        ).first
+    }
+
+    static func parseDraftTables(
+        from raw: String,
+        startIndex: Int = 1,
+        outputFormat: String = "auto",
+        sourcePageRef: String = "D0"
+    ) -> [KBTable] {
+        let stripped = DirectorJSONExtractor.stripThinkingOnly(raw)
+        let format = outputFormat.trimmed.lowercased()
+        var nextIdx = max(1, startIndex)
+        var tables: [KBTable] = []
+
+        func makeNormalizedTable(title: String, headers: [String], rows: [[String]]) -> KBTable? {
+            let cleanTitle = SessionKnowledgeBase.sanitizeText(title, maxChars: 160)
+            let cleanHeaders = headers.map { SessionKnowledgeBase.sanitizeText($0, maxChars: 240) }
+            let cleanRows = rows.map { row in row.map { SessionKnowledgeBase.sanitizeText($0, maxChars: 480) } }
+            let colCount = max(cleanHeaders.count, cleanRows.map(\.count).max() ?? 0)
+            guard colCount >= 2, !cleanRows.isEmpty else { return nil }
+            let normHeaders = padRow(cleanHeaders, to: colCount)
+            let normRows = cleanRows.map { padRow($0, to: colCount) }
+            let tid = "TD\(nextIdx)"
+            nextIdx += 1
+            return KBTable(
+                id: tid,
+                pageRef: sourcePageRef,
+                title: cleanTitle.isEmpty ? "草稿提取表" : cleanTitle,
+                headers: normHeaders,
+                rows: normRows,
+                anchor: nil
+            )
+        }
+
+        if format == "tsv" {
+            let unfenced = DirectorJSONExtractor.stripThinkingAndFences(stripped)
+            let lines = unfenced.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            let splitRows = lines.map { $0.split(separator: "\t", omittingEmptySubsequences: false).map { String($0).trimmed } }
+            if splitRows.count >= 2, splitRows[0].count >= 2,
+               let tbl = makeNormalizedTable(title: "草稿提取表", headers: splitRows[0], rows: Array(splitRows.dropFirst())) {
+                return [tbl]
+            }
+            return []
+        }
+
+        // Extract JSON `tables[]` or single JSON table if input is JSON (or outputFormat == "json").
+        let looksLikeJSON = format == "json" || {
+            let unfenced = DirectorJSONExtractor.stripThinkingAndFences(stripped)
+            return unfenced.hasPrefix("{") || unfenced.hasPrefix("[")
+        }()
+        if looksLikeJSON {
+            if let obj = DirectorJSONExtractor.extractJSONObject(stripped) {
+                if let rawTables = obj["tables"] as? [[String: Any]], !rawTables.isEmpty {
+                    for item in rawTables {
+                        let itemTitle = (item["title"] as? String) ?? "草稿提取表"
+                        if let headers = item["headers"] as? [String], !headers.isEmpty,
+                           let rawRows = item["rows"] as? [[Any]] {
+                            let rows = rawRows.map { row in row.map { String(describing: $0) } }
+                            if let tbl = makeNormalizedTable(title: itemTitle, headers: headers, rows: rows) {
+                                tables.append(tbl)
+                            }
+                        } else if let objRows = item["rows"] as? [[String: Any]], let first = objRows.first, !first.isEmpty {
+                            let headers = Array(first.keys).sorted()
+                            let rows = objRows.map { row in headers.map { row[$0].map { String(describing: $0) } ?? "" } }
+                            if let tbl = makeNormalizedTable(title: itemTitle, headers: headers, rows: rows) {
+                                tables.append(tbl)
+                            }
+                        }
+                    }
+                    if !tables.isEmpty { return tables }
+                }
+                if let headers = obj["headers"] as? [String], !headers.isEmpty,
+                   let rawRows = obj["rows"] as? [[Any]] {
+                    let rows = rawRows.map { row in row.map { String(describing: $0) } }
+                    if let tbl = makeNormalizedTable(title: (obj["title"] as? String) ?? "草稿提取表", headers: headers, rows: rows) {
+                        return [tbl]
+                    }
+                }
+            }
+            let unfenced = DirectorJSONExtractor.stripThinkingAndFences(stripped)
+            if let data = unfenced.data(using: .utf8),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                let first = arr.first, !first.isEmpty {
                 let headers = Array(first.keys).sorted()
                 let rows = arr.map { item in headers.map { item[$0].map { String(describing: $0) } ?? "" } }
-                return KBTable(id: "T_DRAFT", pageRef: sourcePageRef, title: "草稿提取表", headers: headers, rows: rows, anchor: nil)
+                if let tbl = makeNormalizedTable(title: "草稿提取表", headers: headers, rows: rows) {
+                    return [tbl]
+                }
             }
         }
-        // Extract first well-formed Markdown pipe table (zero regex).
-        let lines = content.split(separator: "\n", omittingEmptySubsequences: false).map { String($0).trimmed }
-        guard lines.count >= 3 else { return nil }
-        for idx in 0..<(lines.count - 2) {
-            let headerLine = lines[idx]
-            let sepLine = lines[idx + 1]
-            guard headerLine.contains("|"), isMarkdownSeparatorLine(sepLine) else { continue }
-            let headers = splitMarkdownPipeRow(headerLine)
-            guard headers.count >= 2 else { continue }
-            var rows: [[String]] = []
-            var r = idx + 2
-            while r < lines.count && lines[r].contains("|") {
-                let cells = splitMarkdownPipeRow(lines[r])
-                if !cells.isEmpty { rows.append(cells) }
-                r += 1
+
+        // Extract ALL Markdown pipe tables (tracking nearest preceding `#` heading as title).
+        let lines = stripped.split(separator: "\n", omittingEmptySubsequences: false).map { String($0).trimmed }
+        guard lines.count >= 3 else { return [] }
+        var nearestHeading = ""
+        var inCodeFence = false
+        var codeFenceIsNonMarkdown = false
+        var idx = 0
+
+        while idx < lines.count {
+            let line = lines[idx]
+            if line.hasPrefix("```") {
+                if !inCodeFence {
+                    inCodeFence = true
+                    let lang = String(line.dropFirst(3)).trimmed.lowercased()
+                    codeFenceIsNonMarkdown = !lang.isEmpty && lang != "markdown" && lang != "md"
+                } else {
+                    inCodeFence = false
+                    codeFenceIsNonMarkdown = false
+                }
+                idx += 1
+                continue
             }
-            if !rows.isEmpty {
-                return KBTable(id: "T_DRAFT", pageRef: sourcePageRef, title: "草稿提取表", headers: headers, rows: rows, anchor: nil)
+            if inCodeFence && codeFenceIsNonMarkdown {
+                idx += 1
+                continue
             }
+            if line.hasPrefix("#") {
+                let heading = String(line.drop(while: { $0 == "#" || $0 == " " || $0 == "\t" })).trimmed
+                if !heading.isEmpty {
+                    nearestHeading = heading
+                }
+                idx += 1
+                continue
+            }
+
+            if idx + 2 < lines.count {
+                let headerLine = lines[idx]
+                let sepLine = lines[idx + 1]
+                if headerLine.contains("|") && isMarkdownSeparatorLine(sepLine) {
+                    let headers = splitMarkdownPipeRow(headerLine)
+                    if headers.count >= 2 {
+                        var rows: [[String]] = []
+                        var r = idx + 2
+                        while r < lines.count && lines[r].contains("|") {
+                            if r + 1 < lines.count && isMarkdownSeparatorLine(lines[r + 1]) {
+                                break
+                            }
+                            let cells = splitMarkdownPipeRow(lines[r])
+                            if !cells.isEmpty { rows.append(cells) }
+                            r += 1
+                        }
+                        if !rows.isEmpty,
+                           let tbl = makeNormalizedTable(title: nearestHeading, headers: headers, rows: rows) {
+                            tables.append(tbl)
+                        }
+                        idx = r
+                        continue
+                    }
+                }
+            }
+            idx += 1
         }
-        return nil
+        return tables
+    }
+
+    private static func padRow(_ row: [String], to count: Int) -> [String] {
+        guard count > 0 else { return [] }
+        if row.count == count { return row }
+        if row.count > count { return Array(row.prefix(count)) }
+        return row + Array(repeating: "", count: count - row.count)
     }
 
     private static func isMarkdownSeparatorLine(_ line: String) -> Bool {
@@ -662,14 +934,38 @@ enum DirectorBrainClient {
         for ch in line where !"-|: ".contains(ch) {
             return false
         }
-        return true
+        let segments = splitMarkdownPipeRow(line)
+        return !segments.isEmpty && segments.contains(where: { $0.contains("-") })
     }
 
     private static func splitMarkdownPipeRow(_ line: String) -> [String] {
         var s = line
         if s.hasPrefix("|") { s.removeFirst() }
-        if s.hasSuffix("|") { s.removeLast() }
-        return s.split(separator: "|", omittingEmptySubsequences: false).map { String($0).trimmed }
+        if s.hasSuffix("|") && !s.hasSuffix("\\|") { s.removeLast() }
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        for ch in s {
+            if escaped {
+                if ch == "|" {
+                    current.append("|")
+                } else {
+                    current.append("\\")
+                    current.append(ch)
+                }
+                escaped = false
+            } else if ch == "\\" {
+                escaped = true
+            } else if ch == "|" {
+                cells.append(current.trimmed)
+                current.removeAll(keepingCapacity: true)
+            } else {
+                current.append(ch)
+            }
+        }
+        if escaped { current.append("\\") }
+        cells.append(current.trimmed)
+        return cells
     }
 
     static func review(

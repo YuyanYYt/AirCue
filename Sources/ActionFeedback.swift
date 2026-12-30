@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Carbon
 
 extension Observation {
     /// Returns the active scroll pane or window content band for regional feedback verification.
@@ -487,6 +488,8 @@ struct ActionFeedback: Sendable {
         afterContentTextDigest: Int? = nil,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
+        probeLight: (@Sendable (_ notBeforeNs: UInt64) async -> DesktopCapture.LightPostActionProbe?)? = nil,
+        actionDispatchNs: UInt64 = 0,
         observe: () async throws -> Observation
     ) async throws -> Self {
         let start = nowMS()
@@ -528,15 +531,64 @@ struct ActionFeedback: Sendable {
         let navOnlyKey = isNavigationOnlyKey(action)
         var prior: Self?
         var samples = 0
+        let maxSamples = single ? 1 : 3
+        let maxLightSample = (action.kind == .click || action.kind == .clickElement) ? 1 : (maxSamples - 1)
+        let isClickOnAlreadyFocusedEditor = (action.kind == .click || action.kind == .clickElement)
+            && editableRoles.contains(before.ax.focusedRole)
+            && region.matchesFocusedEditor(in: before)
+        let unchangedLimit = ultraFast
+            ? (isWebOrNav ? 260 : 240)
+            : (nominal + (canNavigate ? min(260, nominal) : 0))
         var lumaGridCache = LumaGridCache()
         while true {
             try Task.checkCancellation()
             let remaining = due - (nowMS() - start)
             if remaining > 0 { try await sleep(remaining) }
             try Task.checkCancellation()
+            samples += 1
+
+            // Intermediate settling probe short-circuit: skip full observe() ONLY in ultraFast when screen pixels
+            // and focus state are unchanged, leaving samples 2 & 3 on clicks for stableOutput(before:prior:after:)
+            // and preserving instant sample-1 .focusReady on already-focused editors.
+            // The returned ActionFeedback.frame ALWAYS comes from a fresh post-actionDispatchNs observe().
+            if let probeLight,
+               !single,
+               ultraFast,
+               samples <= maxLightSample,
+               !isClickOnAlreadyFocusedEditor,
+               (prior == nil || prior?.evidence == .unchanged),
+               !before.limitedSharing,
+               !before.ax.secure,
+               before.ax.axReadable,
+               !before.picture.sample.isEmpty,
+               (nowMS() - start) < unchangedLimit {
+                let probe = await probeLight(actionDispatchNs)
+                try Task.checkCancellation()
+                if let probe,
+                   probe.capturedNs >= actionDispatchNs,
+                   !probe.focusSecure,
+                   !IsSecureEventInputEnabled(),
+                   !AudioInputGuard.shared.isScreenLocked,
+                   probe.luma.count == before.picture.sample.count,
+                   Core.change(before.picture.sample, probe.luma) < 0.00012,
+                   probe.focusRole == before.ax.focusedRole {
+                    let focusFrameMatches: Bool
+                    switch (before.ax.focusedFrame, probe.focusFrame) {
+                    case (nil, nil): focusFrameMatches = true
+                    case let (a?, b?): focusFrameMatches = a.close(to: b, tolerance: 2.0)
+                    default: focusFrameMatches = false
+                    }
+                    let elapsedAfterProbe = nowMS() - start
+                    if focusFrameMatches && elapsedAfterProbe < unchangedLimit {
+                        let retry = min(unchangedLimit, max(first + 75, elapsedAfterProbe + 90))
+                        due = elapsedAfterProbe < retry ? retry : unchangedLimit
+                        continue
+                    }
+                }
+            }
+
             let frame = try await observe()
             try Task.checkCancellation()
-            samples += 1
             let result = compare(
                 before: before,
                 after: frame,

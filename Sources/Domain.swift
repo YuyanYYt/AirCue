@@ -1037,9 +1037,17 @@ struct Picture: @unchecked Sendable {
     }
 
     init(_ image: CGImage, quality: Double = 0.72) throws {
+        try self.init(image, quality: quality, precomputedSample: nil)
+    }
+
+    init(_ image: CGImage, quality: Double = 0.72, precomputedSample: [UInt8]?) throws {
         self.image = image
         self.quality = quality
-        sample = try Self.luma(image, width: Self.sampleWidth, height: Self.sampleHeight)
+        if let pre = precomputedSample, pre.count == Self.sampleWidth * Self.sampleHeight {
+            sample = pre
+        } else {
+            sample = try Self.luma(image, width: Self.sampleWidth, height: Self.sampleHeight)
+        }
     }
 
     private static func encodeJPEGData(_ cgImage: CGImage, quality: Double) throws -> Data {

@@ -1388,11 +1388,6 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
             return nil
         }
 
-        guard checkPrivacyFloor(displayBounds: slot.bounds) else {
-            stop()
-            return nil
-        }
-
         var materialized: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(slot.pixelBuffer, options: nil, imageOut: &materialized) == noErr,
               let image = materialized else {

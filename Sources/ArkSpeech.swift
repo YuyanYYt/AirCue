@@ -20,36 +20,306 @@ struct SpeechPacket: Sendable {
     var speechActivity: Bool? = nil
 }
 
+private final class ArkPrewarmDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private weak var owner: ArkSpeech?
+    private let generation: UInt64
+
+    init(owner: ArkSpeech, generation: UInt64) {
+        self.owner = owner
+        self.generation = generation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        owner?.teardownStandbyIfMatches(generation: generation)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if error != nil {
+            owner?.teardownStandbyIfMatches(generation: generation)
+        }
+    }
+}
+
 /// The Plan speech host has a different protocol and a separate, fixed origin.
 /// No ordinary pay-as-you-go fallback and no automatic redirect are allowed.
 final class ArkSpeech: @unchecked Sendable {
     static let planURL="https://ark.cn-beijing.volces.com/api/plan/v3"
     static let endpoint="wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_async"
     static let modelName="bigmodel"
-    private let session:URLSession
-    private let socket:URLSessionWebSocketTask
-    private let hotwords:[String]
+
+    private static let standbyTTL: Duration = .seconds(8)
+    private static let keepalivePingInterval: Duration = .seconds(4)
+    private static let pingTimeout: Duration = .seconds(3)
+    private static let maxBufferedInitialFrames = 32
+
+    private struct StandbySocket {
+        let session: URLSession
+        let ws: URLSessionWebSocketTask
+        let expiresAt: ContinuousClock.Instant
+        let generation: UInt64
+        var pingTask: Task<Void, Never>?
+    }
+
+    private let url: URL
+    private let key: String
+    private let hotwords: [String]
+    private let lock = NSLock()
+    private var activeSession: URLSession?
+    private var activeSocket: URLSessionWebSocketTask?
+    private var standby: StandbySocket?
+    private var standbyGeneration: UInt64 = 0
+    private var closed = false
+    private var promotedWarmAwaitingConfirm = false
+    private var promotedWarmSocketID: ObjectIdentifier?
+    private var coldFallbackAttempted = false
+    private var initialSentFrames: [(data: Data, last: Bool)] = []
+    private var recoveryTask: Task<URLSessionWebSocketTask, Error>?
+
     init(key:String, hotwords:[String] = []) throws {
         guard !key.isEmpty,!key.contains(where:\.isWhitespace),let url=URL(string:Self.endpoint) else {throw DiveError("没有可用的火山套餐密钥。")}
+        self.url = url
+        self.key = key
         self.hotwords = VoiceInput.sanitizeCloudSafeHotwords(hotwords, limit: 32)
+    }
+
+    private func makeSocketPair(delegate: URLSessionDelegate) -> (URLSession, URLSessionWebSocketTask) {
         let config=URLSessionConfiguration.ephemeral
         config.httpCookieStorage=nil
         config.urlCredentialStorage=nil
         config.urlCache=nil
         config.timeoutIntervalForRequest=20
-        session=URLSession(configuration:config,delegate:StopRedirects(),delegateQueue:nil)
+        let session=URLSession(configuration:config,delegate:delegate,delegateQueue:nil)
         var req=URLRequest(url:url)
         let id=UUID().uuidString
         for (field,value) in ["X-Api-Key":key,"X-Api-Resource-Id":"volc.seedasr.sauc.duration","X-Api-Request-Id":id,"X-Api-Connect-Id":id] {
             req.setValue(value,forHTTPHeaderField:field)
         }
-        socket=session.webSocketTask(with:req)
+        let socket=session.webSocketTask(with:req)
         socket.maximumMessageSize=1024*1024
+        return (session, socket)
     }
+
     deinit {close()}
+
     func close() {
-        socket.cancel(with:.goingAway,reason:nil)
-        session.invalidateAndCancel()
+        let (activePair, standbyEntry, pendingRecovery) = lock.withLock {
+            () -> ((URLSession, URLSessionWebSocketTask)?, StandbySocket?, Task<URLSessionWebSocketTask, Error>?) in
+            closed = true
+            standbyGeneration &+= 1
+            promotedWarmAwaitingConfirm = false
+            promotedWarmSocketID = nil
+            initialSentFrames.removeAll()
+            let active: (URLSession, URLSessionWebSocketTask)?
+            if let s = activeSession, let w = activeSocket {
+                active = (s, w)
+            } else {
+                active = nil
+            }
+            activeSession = nil
+            activeSocket = nil
+            let st = standby
+            standby = nil
+            let rec = recoveryTask
+            recoveryTask = nil
+            return (active, st, rec)
+        }
+        pendingRecovery?.cancel()
+        if let standbyEntry {
+            standbyEntry.pingTask?.cancel()
+            standbyEntry.ws.cancel(with: .goingAway, reason: nil)
+            standbyEntry.session.invalidateAndCancel()
+        }
+        if let (session, socket) = activePair {
+            socket.cancel(with:.goingAway,reason:nil)
+            session.invalidateAndCancel()
+        }
+    }
+
+    func invalidatePrewarmedSocket() {
+        let popped = lock.withLock { () -> StandbySocket? in
+            standbyGeneration &+= 1
+            let current = standby
+            standby = nil
+            return current
+        }
+        guard let popped else { return }
+        popped.pingTask?.cancel()
+        popped.ws.cancel(with: .goingAway, reason: nil)
+        popped.session.invalidateAndCancel()
+    }
+
+    fileprivate func teardownStandbyIfMatches(generation: UInt64) {
+        let popped = lock.withLock { () -> StandbySocket? in
+            guard let current = standby, current.generation == generation else { return nil }
+            standby = nil
+            standbyGeneration &+= 1
+            return current
+        }
+        guard let popped else { return }
+        popped.pingTask?.cancel()
+        popped.ws.cancel(with: .goingAway, reason: nil)
+        popped.session.invalidateAndCancel()
+    }
+
+    private func standbySocketIfValid(generation: UInt64) -> URLSessionWebSocketTask? {
+        let now = ContinuousClock.now
+        return lock.withLock {
+            guard !closed,
+                  activeSocket == nil,
+                  let current = standby,
+                  current.generation == generation,
+                  now < current.expiresAt else {
+                return nil
+            }
+            return current.ws
+        }
+    }
+
+    private static func sendPingWithTimeout(_ ws: URLSessionWebSocketTask, timeout: Duration) async -> Bool {
+        final class PingOnce: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Bool, Never>?
+            private var result: Bool?
+            func install(_ c: CheckedContinuation<Bool, Never>) -> Bool? {
+                lock.withLock {
+                    if let result { return result }
+                    cont = c
+                    return nil
+                }
+            }
+            func finish(_ ok: Bool) {
+                let c = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                    guard result == nil else { return nil }
+                    result = ok
+                    let out = cont
+                    cont = nil
+                    return out
+                }
+                c?.resume(returning: ok)
+            }
+        }
+        let once = PingOnce()
+        let timeoutTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: timeout, clock: .continuous)
+            once.finish(false)
+        }
+        let ok = await withTaskCancellationHandler {
+            await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                if let earlyResult = once.install(c) {
+                    c.resume(returning: earlyResult)
+                } else {
+                    ws.sendPing { error in
+                        once.finish(error == nil)
+                    }
+                }
+            }
+        } onCancel: {
+            once.finish(false)
+        }
+        timeoutTask.cancel()
+        return ok
+    }
+
+    /// Pre-warms the WebSocket 101 handshake + ping keepalive ONLY (`8s` TTL, `4s` ping),
+    /// sending ZERO `0x10` metadata and ZERO audio (zero billing).
+    func prewarmSocket() async {
+        let now = ContinuousClock.now
+        enum PrewarmAction {
+            case skip
+            case create(gen: UInt64, stale: StandbySocket?)
+        }
+        let action = lock.withLock { () -> PrewarmAction in
+            guard !closed, activeSocket == nil else { return .skip }
+            if let existing = standby {
+                if now < existing.expiresAt {
+                    return .skip
+                }
+                standby = nil
+                standbyGeneration &+= 1
+                let gen = standbyGeneration
+                return .create(gen: gen, stale: existing)
+            }
+            standbyGeneration &+= 1
+            return .create(gen: standbyGeneration, stale: nil)
+        }
+        let gen: UInt64
+        switch action {
+        case .skip:
+            return
+        case .create(let g, let stale):
+            if let stale {
+                stale.pingTask?.cancel()
+                stale.ws.cancel(with: .goingAway, reason: nil)
+                stale.session.invalidateAndCancel()
+            }
+            gen = g
+        }
+
+        let delegate = ArkPrewarmDelegate(owner: self, generation: gen)
+        let (session, ws) = makeSocketPair(delegate: delegate)
+        let expiresAt = ContinuousClock.now + Self.standbyTTL
+        let installed = lock.withLock { () -> Bool in
+            guard !closed, activeSocket == nil, standby == nil, standbyGeneration == gen else {
+                return false
+            }
+            standby = StandbySocket(session: session, ws: ws, expiresAt: expiresAt, generation: gen, pingTask: nil)
+            return true
+        }
+        guard installed else {
+            ws.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            return
+        }
+
+        ws.resume()
+        let pingTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                let currentNow = ContinuousClock.now
+                if currentNow >= expiresAt { break }
+                let waitDuration = min(Self.keepalivePingInterval, currentNow.duration(to: expiresAt))
+                if waitDuration > .zero {
+                    do {
+                        try await Task.sleep(for: waitDuration, clock: .continuous)
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled, let self else { return }
+                if ContinuousClock.now >= expiresAt { break }
+                guard let wsToPing = self.standbySocketIfValid(generation: gen) else { return }
+                let pingOK = await Self.sendPingWithTimeout(wsToPing, timeout: Self.pingTimeout)
+                if !pingOK { break }
+            }
+            self?.teardownStandbyIfMatches(generation: gen)
+        }
+
+        let keepTask = lock.withLock { () -> Bool in
+            guard !closed, activeSocket == nil, standby?.generation == gen else { return false }
+            standby?.pingTask = pingTask
+            return true
+        }
+        if !keepTask {
+            pingTask.cancel()
+        }
     }
     static func packet(_ type:UInt8, data:Data) -> Data {
         var result=Data([0x11,type,type==0x10 ? 0x10 : 0,0])
@@ -128,23 +398,346 @@ final class ArkSpeech: @unchecked Sendable {
             "request": request
         ]
     }
-    func connect() async throws {
-        let meta = Self.connectMetadata(hotwords: hotwords)
-        socket.resume()
-        try await socket.send(.data(Self.packet(0x10,data:try JSONSerialization.data(withJSONObject:meta))))
-    }
-    func push(_ bytes:Data,last:Bool=false) async throws {
-        try Task.checkCancellation()
-        try await socket.send(.data(Self.packet(last ? 0x22:0x20,data:bytes)))
-    }
-    func receive() async throws -> SpeechPacket {
-        switch try await socket.receive() {
-        case .data(let data):return try Self.unpack(data)
-        case .string:throw DiveError("火山语音未返回二进制数据。")
-        @unknown default:throw DiveError("无法处理语音响应。")
+    private var lastHTTPStatus: Int = 0
+
+    private func clearActiveIfMatches(_ ws: URLSessionWebSocketTask) {
+        lock.withLock {
+            if let code = (ws.response as? HTTPURLResponse)?.statusCode, code > 0 {
+                lastHTTPStatus = code
+            }
+            if activeSocket === ws {
+                activeSocket = nil
+                activeSession = nil
+            }
         }
     }
-    var status:Int { (socket.response as? HTTPURLResponse)?.statusCode ?? 0 }
+
+    private static func isTransportDropEligibleForWarmRetry(_ error: Error, status: Int) -> Bool {
+        if error is CancellationError || Task.isCancelled { return false }
+        if status == 401 || status == 403 { return false }
+        if error is DiveError { return false }
+        return true
+    }
+
+    private func recoverPromotedWarmSocketIfNeeded(
+        failedSocket: URLSessionWebSocketTask,
+        originalError: Error
+    ) async throws -> URLSessionWebSocketTask {
+        enum Plan {
+            case awaitExisting(Task<URLSessionWebSocketTask, Error>)
+            case alreadyRecovered(URLSessionWebSocketTask)
+            case startNew(Task<URLSessionWebSocketTask, Error>, oldSession: URLSession?, oldSocket: URLSessionWebSocketTask?)
+            case throwOriginal
+        }
+        let plan = lock.withLock { () -> Plan in
+            if closed { return .throwOriginal }
+            if let existing = recoveryTask {
+                return .awaitExisting(existing)
+            }
+            if coldFallbackAttempted,
+               promotedWarmSocketID == ObjectIdentifier(failedSocket),
+               let current = activeSocket,
+               current !== failedSocket {
+                return .alreadyRecovered(current)
+            }
+            guard activeSocket === failedSocket,
+                  promotedWarmAwaitingConfirm,
+                  !coldFallbackAttempted else {
+                return .throwOriginal
+            }
+            let oldSession = activeSession
+            let oldSocket = activeSocket
+            let framesToReplay = initialSentFrames
+            coldFallbackAttempted = true
+            promotedWarmAwaitingConfirm = false
+            initialSentFrames.removeAll()
+            activeSession = nil
+            activeSocket = nil
+            let task = Task<URLSessionWebSocketTask, Error> { [weak self] in
+                guard let self else { throw CancellationError() }
+                defer {
+                    self.lock.withLock {
+                        self.recoveryTask = nil
+                    }
+                }
+                try Task.checkCancellation()
+                if self.lock.withLock({ self.closed }) {
+                    throw CancellationError()
+                }
+                let meta = Self.connectMetadata(hotwords: self.hotwords)
+                let metaData = try JSONSerialization.data(withJSONObject: meta)
+                let (newSession, newWS) = self.makeSocketPair(delegate: StopRedirects())
+                let installed = self.lock.withLock { () -> Bool in
+                    guard !self.closed else { return false }
+                    self.lastHTTPStatus = 0
+                    self.activeSession = newSession
+                    self.activeSocket = newWS
+                    return true
+                }
+                guard installed else {
+                    newWS.cancel(with: .goingAway, reason: nil)
+                    newSession.invalidateAndCancel()
+                    throw CancellationError()
+                }
+                newWS.resume()
+                do {
+                    try await newWS.send(.data(Self.packet(0x10, data: metaData)))
+                    for frame in framesToReplay {
+                        try Task.checkCancellation()
+                        try await newWS.send(.data(Self.packet(frame.last ? 0x22 : 0x20, data: frame.data)))
+                    }
+                    return newWS
+                } catch {
+                    self.clearActiveIfMatches(newWS)
+                    newWS.cancel(with: .goingAway, reason: nil)
+                    newSession.invalidateAndCancel()
+                    throw error
+                }
+            }
+            recoveryTask = task
+            return .startNew(task, oldSession: oldSession, oldSocket: oldSocket)
+        }
+
+        switch plan {
+        case .throwOriginal:
+            if lock.withLock({ closed }) || Task.isCancelled {
+                throw CancellationError()
+            }
+            throw originalError
+        case .awaitExisting(let task):
+            return try await task.value
+        case .alreadyRecovered(let recoveredSocket):
+            return recoveredSocket
+        case .startNew(let task, let oldSession, let oldSocket):
+            oldSocket?.cancel(with: .goingAway, reason: nil)
+            oldSession?.invalidateAndCancel()
+            return try await task.value
+        }
+    }
+
+    func connect() async throws {
+        try Task.checkCancellation()
+        let meta = Self.connectMetadata(hotwords: hotwords)
+        let metaData = try JSONSerialization.data(withJSONObject: meta)
+
+        enum ConnectPlan {
+            case closed
+            case promoted(StandbySocket)
+            case cold
+        }
+        let now = ContinuousClock.now
+        var expiredStandby: StandbySocket?
+        let plan: ConnectPlan = lock.withLock {
+            if closed { return .closed }
+            lastHTTPStatus = 0
+            standbyGeneration &+= 1
+            if let existing = standby {
+                standby = nil
+                if now < existing.expiresAt {
+                    activeSession = existing.session
+                    activeSocket = existing.ws
+                    promotedWarmAwaitingConfirm = true
+                    promotedWarmSocketID = ObjectIdentifier(existing.ws)
+                    coldFallbackAttempted = false
+                    initialSentFrames.removeAll()
+                    return .promoted(existing)
+                } else {
+                    expiredStandby = existing
+                }
+            }
+            promotedWarmAwaitingConfirm = false
+            promotedWarmSocketID = nil
+            coldFallbackAttempted = false
+            initialSentFrames.removeAll()
+            return .cold
+        }
+        if let expiredStandby {
+            expiredStandby.pingTask?.cancel()
+            expiredStandby.ws.cancel(with: .goingAway, reason: nil)
+            expiredStandby.session.invalidateAndCancel()
+        }
+
+        switch plan {
+        case .closed:
+            throw CancellationError()
+        case .promoted(let warm):
+            warm.pingTask?.cancel()
+            do {
+                try await warm.ws.send(.data(Self.packet(0x10, data: metaData)))
+                return
+            } catch {
+                let statusCode = (warm.ws.response as? HTTPURLResponse)?.statusCode ?? 0
+                clearActiveIfMatches(warm.ws)
+                warm.ws.cancel(with: .goingAway, reason: nil)
+                warm.session.invalidateAndCancel()
+                try Task.checkCancellation()
+                if lock.withLock({ closed }) {
+                    throw CancellationError()
+                }
+                if statusCode == 401 || statusCode == 403 {
+                    throw error
+                }
+                // Zero-penalty 1-retry fresh cold connect fallback when promoted warm socket fails.
+                lock.withLock {
+                    promotedWarmAwaitingConfirm = false
+                    promotedWarmSocketID = nil
+                    coldFallbackAttempted = true
+                    initialSentFrames.removeAll()
+                    lastHTTPStatus = 0
+                }
+            }
+        case .cold:
+            break
+        }
+
+        let (session, ws) = makeSocketPair(delegate: StopRedirects())
+        let installed = lock.withLock { () -> Bool in
+            guard !closed else { return false }
+            activeSession = session
+            activeSocket = ws
+            return true
+        }
+        guard installed else {
+            ws.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            throw CancellationError()
+        }
+        ws.resume()
+        do {
+            try await ws.send(.data(Self.packet(0x10, data: metaData)))
+        } catch {
+            clearActiveIfMatches(ws)
+            ws.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            throw error
+        }
+    }
+
+    func push(_ bytes:Data,last:Bool=false) async throws {
+        try Task.checkCancellation()
+        while true {
+            try Task.checkCancellation()
+            let pendingRecovery = lock.withLock { closed ? nil : recoveryTask }
+            if let pendingRecovery {
+                _ = try await pendingRecovery.value
+            }
+            enum PushTarget {
+                case closed
+                case retryWait
+                case ready(ws: URLSessionWebSocketTask, canRecoverOnDrop: Bool)
+            }
+            let target = lock.withLock { () -> PushTarget in
+                if closed { return .closed }
+                if recoveryTask != nil { return .retryWait }
+                guard let ws = activeSocket else { return .closed }
+                var canRecover = promotedWarmAwaitingConfirm && !coldFallbackAttempted
+                if canRecover {
+                    if initialSentFrames.count < Self.maxBufferedInitialFrames {
+                        initialSentFrames.append((bytes, last))
+                    } else {
+                        promotedWarmAwaitingConfirm = false
+                        initialSentFrames.removeAll()
+                        canRecover = false
+                    }
+                }
+                return .ready(ws: ws, canRecoverOnDrop: canRecover)
+            }
+            switch target {
+            case .closed:
+                throw DiveError("火山语音连接未打开。")
+            case .retryWait:
+                continue
+            case .ready(let ws, let canRecoverOnDrop):
+                do {
+                    try await ws.send(.data(Self.packet(last ? 0x22 : 0x20, data: bytes)))
+                    return
+                } catch {
+                    let code = (ws.response as? HTTPURLResponse)?.statusCode ?? 0
+                    if code > 0 {
+                        lock.withLock { if activeSocket === ws { lastHTTPStatus = code } }
+                    }
+                    if canRecoverOnDrop,
+                       Self.isTransportDropEligibleForWarmRetry(error, status: code),
+                       !lock.withLock({ closed }) {
+                        _ = try await recoverPromotedWarmSocketIfNeeded(failedSocket: ws, originalError: error)
+                        return
+                    }
+                    throw error
+                }
+            }
+        }
+    }
+
+    func receive() async throws -> SpeechPacket {
+        while true {
+            try Task.checkCancellation()
+            let pendingRecovery = lock.withLock { closed ? nil : recoveryTask }
+            if let pendingRecovery {
+                _ = try await pendingRecovery.value
+            }
+            enum ReceiveTarget {
+                case closed
+                case retryWait
+                case ready(ws: URLSessionWebSocketTask, canRecover: Bool)
+            }
+            let target = lock.withLock { () -> ReceiveTarget in
+                if closed { return .closed }
+                if recoveryTask != nil { return .retryWait }
+                guard let ws = activeSocket else { return .closed }
+                return .ready(ws: ws, canRecover: promotedWarmAwaitingConfirm && !coldFallbackAttempted)
+            }
+            switch target {
+            case .closed:
+                throw DiveError("火山语音连接未打开。")
+            case .retryWait:
+                continue
+            case .ready(let ws, let canRecover):
+                do {
+                    let msg = try await ws.receive()
+                    let packet: SpeechPacket
+                    switch msg {
+                    case .data(let data):
+                        packet = try Self.unpack(data)
+                    case .string:
+                        throw DiveError("火山语音未返回二进制数据。")
+                    @unknown default:
+                        throw DiveError("无法处理语音响应。")
+                    }
+                    lock.withLock {
+                        if activeSocket === ws {
+                            promotedWarmAwaitingConfirm = false
+                            initialSentFrames.removeAll()
+                        }
+                    }
+                    return packet
+                } catch {
+                    let code = (ws.response as? HTTPURLResponse)?.statusCode ?? 0
+                    if code > 0 {
+                        lock.withLock { if activeSocket === ws { lastHTTPStatus = code } }
+                    }
+                    if canRecover,
+                       Self.isTransportDropEligibleForWarmRetry(error, status: code),
+                       !lock.withLock({ closed }) {
+                        _ = try await recoverPromotedWarmSocketIfNeeded(failedSocket: ws, originalError: error)
+                        continue
+                    }
+                    throw error
+                }
+            }
+        }
+    }
+
+    var status: Int {
+        lock.withLock {
+            if let code = (activeSocket?.response as? HTTPURLResponse)?.statusCode, code > 0 {
+                return code
+            }
+            if let code = (standby?.ws.response as? HTTPURLResponse)?.statusCode, code > 0 {
+                return code
+            }
+            return lastHTTPStatus
+        }
+    }
 }
 
 /// Down-mix/resample directly into a bounded in-memory mono PCM16 stream (default 16 kHz; supports 24 kHz for OpenAI Live).

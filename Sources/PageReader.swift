@@ -4,12 +4,600 @@ import CoreGraphics
 import Foundation
 import Vision
 
-// MARK: - Shared 2D Layout & Table Geometry Extractor
+// MARK: - Shared 2D Layout, TableCandidate & Cross-Scroll Table Stitcher
+
+struct TableCandidate: Sendable {
+    let rawRows: [[String]]
+    let colBins: [(minX: CGFloat, maxX: CGFloat)]
+    let unitBBox: CGRect
+    let scrollIdx: Int
+    let title: String
+    let stickyHeaders: [String]?
+    let stickyTopOffset: CGFloat
+    let pageRef: String
+    let pid: pid_t
+    let windowID: CGWindowID
+
+    init(
+        rawRows: [[String]],
+        colBins: [(minX: CGFloat, maxX: CGFloat)],
+        unitBBox: CGRect,
+        scrollIdx: Int,
+        title: String = "",
+        stickyHeaders: [String]? = nil,
+        stickyTopOffset: CGFloat = 0,
+        pageRef: String = "P0",
+        pid: pid_t = 0,
+        windowID: CGWindowID = 0
+    ) {
+        self.rawRows = rawRows
+        self.colBins = colBins
+        self.unitBBox = CGRect(
+            x: max(0.0, min(1.0, unitBBox.minX)),
+            y: max(0.0, min(1.0, unitBBox.minY)),
+            width: max(0.0, min(1.0, unitBBox.width)),
+            height: max(0.0, min(1.0, unitBBox.height))
+        )
+        self.scrollIdx = scrollIdx
+        self.title = title
+        self.stickyHeaders = stickyHeaders
+        self.stickyTopOffset = max(0.0, min(0.5, stickyTopOffset))
+        self.pageRef = pageRef
+        self.pid = pid
+        self.windowID = windowID
+    }
+}
+
+struct CrossScrollTableStitcher: Sendable {
+    private struct Workboard {
+        var lastScrollIdx: Int
+        var lastUnitBBox: CGRect
+        var colBins: [(minX: CGFloat, maxX: CGFloat)]
+        var title: String
+        var headers: [String]
+        var rows: [[String]]
+        var rowScrollIndices: [Int]
+        var conflicts: [String]
+        var anchor: EvidenceAnchor
+    }
+
+    static func stitch(
+        _ candidates: [TableCandidate],
+        pageRef: String = "P0",
+        tableIDStart: Int = 1,
+        maxTables: Int = SessionKnowledgeBase.maxTablesPerPage,
+        maxRowsPerTable: Int = SessionKnowledgeBase.maxRowsPerTable
+    ) -> [KBTable] {
+        guard !candidates.isEmpty, maxTables > 0, maxRowsPerTable > 0 else { return [] }
+        let ordered = candidates.sorted { lhs, rhs in
+            if lhs.scrollIdx != rhs.scrollIdx { return lhs.scrollIdx < rhs.scrollIdx }
+            if abs(lhs.unitBBox.minY - rhs.unitBBox.minY) > 0.01 { return lhs.unitBBox.minY < rhs.unitBBox.minY }
+            return lhs.unitBBox.minX < rhs.unitBBox.minX
+        }
+
+        var boards: [Workboard] = []
+        for cand in ordered {
+            guard !cand.rawRows.isEmpty else { continue }
+            let effPageRef = cand.pageRef == "P0" && pageRef != "P0" ? pageRef : cand.pageRef
+
+            if let match = findMatchingWorkboard(for: cand, in: boards) {
+                var board = boards[match.boardIdx]
+                let targetCols = max(board.headers.count, board.colBins.count)
+                let alignedRows = cand.rawRows.map { rawRow in
+                    alignRow(rawRow, mapping: match.mapping, targetCols: targetCols)
+                }
+                guard !alignedRows.isEmpty else { continue }
+
+                let alignedSticky = cand.stickyHeaders.map { normalizeRow($0, to: targetCols) }
+                let firstMatchesHeader = rowsMatchAsHeader(alignedRows[0], board.headers)
+                    || (alignedSticky.map { !$0.isEmpty && rowsMatchAsHeader(alignedRows[0], $0) } ?? false)
+                let bodyRows: [[String]] = firstMatchesHeader ? Array(alignedRows.dropFirst()) : alignedRows
+
+                if !bodyRows.isEmpty {
+                    let overlap = findSuffixOverlap(existing: board.rows, incoming: bodyRows)
+                    let remaining = Array(bodyRows.dropFirst(overlap))
+
+                    if !remaining.isEmpty {
+                        let newConflicts = detectNumericConflicts(
+                            existingRows: board.rows,
+                            incomingRows: remaining,
+                            fromScroll: board.lastScrollIdx,
+                            toScroll: cand.scrollIdx
+                        )
+                        for c in newConflicts where !board.conflicts.contains(c) {
+                            board.conflicts.append(c)
+                        }
+
+                        let room = max(0, maxRowsPerTable - board.rows.count)
+                        if room > 0 {
+                            let accepted = Array(remaining.prefix(room))
+                            board.rows.append(contentsOf: accepted)
+                            board.rowScrollIndices.append(contentsOf: Array(repeating: cand.scrollIdx, count: accepted.count))
+                        }
+                    }
+                }
+
+                board.lastScrollIdx = cand.scrollIdx
+                board.lastUnitBBox = cand.unitBBox
+                for (j, mappedI) in match.mapping.enumerated() {
+                    if let i = mappedI, j < cand.colBins.count, i < board.colBins.count {
+                        board.colBins[i] = cand.colBins[j]
+                    }
+                }
+                if board.title.isEmpty && !cand.title.isEmpty {
+                    board.title = cand.title
+                }
+                boards[match.boardIdx] = board
+                continue
+            }
+
+            // Do not materialize an unmerged <3-row continuation fragment unless sticky headers supply a header row.
+            let hasSticky = !(cand.stickyHeaders?.isEmpty ?? true)
+            if cand.rawRows.count < 3 && !hasSticky {
+                continue
+            }
+            guard boards.count < maxTables else { continue }
+
+            let headers: [String]
+            let bodyRows: [[String]]
+            if let sticky = cand.stickyHeaders, !sticky.isEmpty {
+                let colW = max(sticky.count, cand.rawRows.map(\.count).max() ?? 0)
+                let normSticky = normalizeRow(sticky, to: colW)
+                let normFirst = normalizeRow(cand.rawRows[0], to: colW)
+                if rowsMatchAsHeader(normFirst, normSticky) {
+                    headers = normSticky
+                    bodyRows = cand.rawRows.dropFirst().map { normalizeRow($0, to: colW) }
+                } else if cand.scrollIdx > 0 || cand.unitBBox.minY <= cand.stickyTopOffset + 0.08 {
+                    // On scroll 0, never replace rawRows[0] with stickyHeaders unless directly adjacent to stickyBand.
+                    headers = normSticky
+                    bodyRows = cand.rawRows.map { normalizeRow($0, to: colW) }
+                } else {
+                    let rowW = max(cand.colBins.count, cand.rawRows.map(\.count).max() ?? 0)
+                    headers = normalizeRow(cand.rawRows[0], to: rowW)
+                    bodyRows = cand.rawRows.dropFirst().map { normalizeRow($0, to: rowW) }
+                }
+            } else {
+                let colW = max(cand.colBins.count, cand.rawRows.map(\.count).max() ?? 0)
+                headers = normalizeRow(cand.rawRows[0], to: colW)
+                bodyRows = cand.rawRows.dropFirst().map { normalizeRow($0, to: colW) }
+            }
+            guard !bodyRows.isEmpty else { continue }
+
+            let cappedBody = Array(bodyRows.prefix(maxRowsPerTable))
+            let colW = max(headers.count, cappedBody.map(\.count).max() ?? 0)
+            let normHeaders = normalizeRow(headers, to: colW)
+            let normBody = cappedBody.map { normalizeRow($0, to: colW) }
+            let anchor = EvidenceAnchor(
+                pageRef: effPageRef,
+                pid: cand.pid,
+                windowID: cand.windowID,
+                scrollIdx: cand.scrollIdx,
+                heading: cand.title,
+                unitBBox: cand.unitBBox
+            )
+            boards.append(Workboard(
+                lastScrollIdx: cand.scrollIdx,
+                lastUnitBBox: cand.unitBBox,
+                colBins: cand.colBins,
+                title: cand.title,
+                headers: normHeaders,
+                rows: normBody,
+                rowScrollIndices: Array(repeating: cand.scrollIdx, count: normBody.count),
+                conflicts: [],
+                anchor: anchor
+            ))
+        }
+
+        var nextTID = max(1, tableIDStart)
+        var out: [KBTable] = []
+        for board in boards.prefix(maxTables) {
+            let tid = "T\(nextTID)"
+            nextTID += 1
+            let cleanTitle = SessionKnowledgeBase.sanitizeText(board.title, maxChars: 160)
+            let cleanHeaders = board.headers.map { SessionKnowledgeBase.sanitizeText($0, maxChars: 240) }
+            let colCount = max(cleanHeaders.count, board.rows.map(\.count).max() ?? 0)
+            let normHeaders = normalizeRow(cleanHeaders, to: colCount)
+            let cleanRows = board.rows.prefix(maxRowsPerTable).map { row in
+                normalizeRow(row.map { SessionKnowledgeBase.sanitizeText($0, maxChars: 480) }, to: colCount)
+            }
+            let cleanIndices = Array(board.rowScrollIndices.prefix(cleanRows.count))
+            let cleanConflicts = board.conflicts.map { SessionKnowledgeBase.sanitizeText($0, maxChars: 240) }.filter { !$0.isEmpty }
+            let cleanAnchor = EvidenceAnchor(
+                pageRef: pageRef == "P0" ? board.anchor.pageRef : pageRef,
+                pid: board.anchor.pid,
+                windowID: board.anchor.windowID,
+                scrollIdx: board.anchor.scrollIdx,
+                heading: cleanTitle,
+                unitBBox: board.anchor.unitBBox
+            )
+            out.append(KBTable(
+                id: tid,
+                pageRef: cleanAnchor.pageRef,
+                title: cleanTitle,
+                headers: normHeaders,
+                rows: cleanRows,
+                anchor: cleanAnchor,
+                rowScrollIndices: cleanIndices,
+                conflicts: cleanConflicts
+            ))
+        }
+        return out
+    }
+
+    static func columnsAlignMonotonically(
+        from binsB: [(minX: CGFloat, maxX: CGFloat)],
+        to binsA: [(minX: CGFloat, maxX: CGFloat)]
+    ) -> Bool {
+        guard abs(binsB.count - binsA.count) <= 1 else { return false }
+        let totalCols = max(binsB.count, binsA.count)
+        guard totalCols >= 2 else { return false }
+        let (_, matchedCount) = alignColumnsMonotonically(from: binsB, to: binsA)
+        return Double(matchedCount) / Double(totalCols) >= 0.75
+    }
+
+    private static func findMatchingWorkboard(
+        for cand: TableCandidate,
+        in boards: [Workboard]
+    ) -> (boardIdx: Int, mapping: [Int?])? {
+        for idx in boards.indices.reversed() {
+            let board = boards[idx]
+            guard cand.scrollIdx == board.lastScrollIdx + 1 else { continue }
+            let geometryAdjacent = board.lastUnitBBox.maxY >= 0.78 && cand.unitBBox.minY <= max(0.25, cand.stickyTopOffset + 0.10)
+            let titleA = normalizedTitle(board.title)
+            let titleB = normalizedTitle(cand.title)
+            let titleMatched = !titleA.isEmpty && titleA == titleB
+            guard geometryAdjacent || titleMatched else { continue }
+            guard abs(cand.colBins.count - board.colBins.count) <= 1 else { continue }
+            let totalCols = max(cand.colBins.count, board.colBins.count)
+            guard totalCols >= 2 else { continue }
+            let (mapping, matchedCount) = alignColumnsMonotonically(from: cand.colBins, to: board.colBins)
+            if Double(matchedCount) / Double(totalCols) >= 0.75 {
+                return (idx, mapping)
+            }
+        }
+        return nil
+    }
+
+    private static func alignColumnsMonotonically(
+        from binsB: [(minX: CGFloat, maxX: CGFloat)],
+        to binsA: [(minX: CGFloat, maxX: CGFloat)]
+    ) -> (mapping: [Int?], matchedCount: Int) {
+        let m = binsB.count
+        let n = binsA.count
+        guard m > 0, n > 0 else { return (Array(repeating: nil, count: m), 0) }
+
+        func compatible(_ j: Int, _ i: Int) -> CGFloat? {
+            let centerA = (binsA[i].minX + binsA[i].maxX) * 0.5
+            let centerB = (binsB[j].minX + binsB[j].maxX) * 0.5
+            let widthA = max(0.0, binsA[i].maxX - binsA[i].minX)
+            let tol = max(0.035, 0.5 * widthA)
+            let dist = abs(centerB - centerA)
+            return dist <= tol ? dist : nil
+        }
+
+        // DP over (j, i) maximizing matchedCount, breaking ties by minimal total center distance.
+        var dpCount = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        var dpDist = Array(repeating: Array(repeating: CGFloat(0), count: n + 1), count: m + 1)
+        var choice = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1) // 1: match, 2: skip j, 3: skip i
+
+        for j in stride(from: m - 1, through: 0, by: -1) {
+            for i in stride(from: n - 1, through: 0, by: -1) {
+                var bestCount = dpCount[j + 1][i]
+                var bestDist = dpDist[j + 1][i]
+                var bestAct = 2
+
+                if dpCount[j][i + 1] > bestCount || (dpCount[j][i + 1] == bestCount && dpDist[j][i + 1] < bestDist) {
+                    bestCount = dpCount[j][i + 1]
+                    bestDist = dpDist[j][i + 1]
+                    bestAct = 3
+                }
+                if let d = compatible(j, i) {
+                    let cCount = 1 + dpCount[j + 1][i + 1]
+                    let cDist = d + dpDist[j + 1][i + 1]
+                    if cCount > bestCount || (cCount == bestCount && cDist < bestDist) {
+                        bestCount = cCount
+                        bestDist = cDist
+                        bestAct = 1
+                    }
+                }
+                dpCount[j][i] = bestCount
+                dpDist[j][i] = bestDist
+                choice[j][i] = bestAct
+            }
+        }
+
+        var mapping = Array<Int?>(repeating: nil, count: m)
+        var j = 0
+        var i = 0
+        while j < m && i < n {
+            switch choice[j][i] {
+            case 1:
+                mapping[j] = i
+                j += 1
+                i += 1
+            case 2:
+                j += 1
+            default:
+                i += 1
+            }
+        }
+        return (mapping, dpCount[0][0])
+    }
+
+    private static func alignRow(_ row: [String], mapping: [Int?], targetCols: Int) -> [String] {
+        var out = Array(repeating: "", count: targetCols)
+        for (j, cell) in row.enumerated() {
+            let trimmed = cell.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let targetIdx: Int?
+            if j < mapping.count {
+                targetIdx = mapping[j]
+            } else if j < targetCols {
+                targetIdx = j
+            } else {
+                targetIdx = nil
+            }
+            if let idx = targetIdx, idx >= 0, idx < targetCols {
+                out[idx] = out[idx].isEmpty ? trimmed : (out[idx] + " " + trimmed)
+            }
+        }
+        return out
+    }
+
+    private static func normalizeRow(_ row: [String], to count: Int) -> [String] {
+        guard count > 0 else { return [] }
+        if row.count == count { return row }
+        if row.count > count { return Array(row.prefix(count)) }
+        return row + Array(repeating: "", count: count - row.count)
+    }
+
+    private static func normalizedTitle(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in ["(续)", "（续）", "(cont.)", "(continued)"] {
+            if s.hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
+
+    private static func rowsMatchAsHeader(_ r1: [String], _ r2: [String]) -> Bool {
+        let cols = max(r1.count, r2.count)
+        guard cols > 0 else { return false }
+        var compared = 0
+        var matched = 0
+        for c in 0..<cols {
+            let a = c < r1.count ? normalizeCell(r1[c]) : ""
+            let b = c < r2.count ? normalizeCell(r2[c]) : ""
+            if a.isEmpty && b.isEmpty { continue }
+            compared += 1
+            if a == b {
+                matched += 1
+                continue
+            }
+            if a.isEmpty || b.isEmpty { continue }
+            let da = extractDigits(a)
+            let db = extractDigits(b)
+            if (!da.isEmpty || !db.isEmpty) && da != db { continue }
+            if cellSimilarity(a, b) >= 0.85 {
+                matched += 1
+            }
+        }
+        return compared > 0 && Double(matched) / Double(compared) >= 0.75
+    }
+
+    private static func findSuffixOverlap(existing: [[String]], incoming: [[String]]) -> Int {
+        let n = existing.count
+        let m = incoming.count
+        let maxW = min(12, n, m)
+        guard maxW >= 1 else { return 0 }
+        for w in stride(from: maxW, through: 1, by: -1) {
+            if w == 1 {
+                if rowsExactMatch(existing[n - 1], incoming[0]) {
+                    return 1
+                }
+                continue
+            }
+            var allMatched = true
+            for offset in 0..<w {
+                if !rowsMatchForOverlap(existing[n - w + offset], incoming[offset]) {
+                    allMatched = false
+                    break
+                }
+            }
+            if allMatched { return w }
+        }
+        return 0
+    }
+
+    private static func rowsExactMatch(_ a: [String], _ b: [String]) -> Bool {
+        let cols = max(a.count, b.count)
+        guard cols > 0 else { return false }
+        for c in 0..<cols {
+            let ca = normalizeCell(c < a.count ? a[c] : "")
+            let cb = normalizeCell(c < b.count ? b[c] : "")
+            if ca != cb { return false }
+        }
+        return true
+    }
+
+    private static func rowsMatchForOverlap(_ a: [String], _ b: [String]) -> Bool {
+        let cols = max(a.count, b.count)
+        guard cols > 0 else { return false }
+
+        // Key column 0 check
+        let a0 = normalizeCell(a.first ?? "")
+        let b0 = normalizeCell(b.first ?? "")
+        if hasStructuredLiteralOrDigits(a0) || hasStructuredLiteralOrDigits(b0) {
+            if !structuredCellsEqual(a0, b0) { return false }
+        }
+        if cellSimilarity(a0, b0) < 0.90 { return false }
+
+        var simSum = 0.0
+        var activeCols = 0
+        for c in 0..<cols {
+            let ca = normalizeCell(c < a.count ? a[c] : "")
+            let cb = normalizeCell(c < b.count ? b[c] : "")
+            if ca.isEmpty && cb.isEmpty { continue }
+            activeCols += 1
+            if hasStructuredLiteralOrDigits(ca) || hasStructuredLiteralOrDigits(cb) {
+                guard structuredCellsEqual(ca, cb) else { return false }
+            }
+            simSum += cellSimilarity(ca, cb)
+        }
+        guard activeCols > 0 else { return false }
+        return (simSum / Double(activeCols)) >= 0.90
+    }
+
+    private static func detectNumericConflicts(
+        existingRows: [[String]],
+        incomingRows: [[String]],
+        fromScroll: Int,
+        toScroll: Int
+    ) -> [String] {
+        var conflicts: [String] = []
+        let recentExisting = existingRows.suffix(min(existingRows.count, 48))
+        for bRow in incomingRows {
+            let keyB = normalizeCell(bRow.first ?? "")
+            guard !keyB.isEmpty else { continue }
+            for aRow in recentExisting {
+                let keyA = normalizeCell(aRow.first ?? "")
+                guard keyA == keyB else { continue }
+
+                // Check non-numeric descriptor columns (1..<cols) match so multi-key grouped tables don't false-trigger.
+                let cols = max(aRow.count, bRow.count)
+                var descriptorMismatch = false
+                var firstConflictPair: (String, String)?
+                for c in 1..<cols {
+                    let ca = c < aRow.count ? aRow[c] : ""
+                    let cb = c < bRow.count ? bRow[c] : ""
+                    let na = normalizeCell(ca)
+                    let nb = normalizeCell(cb)
+                    let da = extractDigits(na)
+                    let db = extractDigits(nb)
+                    if !da.isEmpty || !db.isEmpty {
+                        // Numeric/structured column: if it also carries distinct alphabetic sub-key text (like Q1 vs Q2), check letters.
+                        let la = extractLettersAndCJK(na)
+                        let lb = extractLettersAndCJK(nb)
+                        if !la.isEmpty && !lb.isEmpty && la != lb {
+                            descriptorMismatch = true
+                            break
+                        }
+                        if numericSignature(na) != numericSignature(nb) {
+                            if firstConflictPair == nil {
+                                firstConflictPair = (ca, cb)
+                            }
+                        }
+                    } else if na != nb {
+                        descriptorMismatch = true
+                        break
+                    }
+                }
+                if !descriptorMismatch, let (valA, valB) = firstConflictPair {
+                    let keyRaw = (bRow.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let msg = "[CONFLICT scroll#\(fromScroll)->\(toScroll)] \(keyRaw): \(valA) vs \(valB)"
+                    if !conflicts.contains(msg) {
+                        conflicts.append(msg)
+                    }
+                }
+            }
+        }
+        return conflicts
+    }
+
+    private static func normalizeCell(_ s: String) -> String {
+        s.split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private static func extractDigits(_ s: String) -> String {
+        var out = ""
+        for u in s.unicodeScalars where u.value >= 48 && u.value <= 57 {
+            out.unicodeScalars.append(u)
+        }
+        return out
+    }
+
+    private static func extractLettersAndCJK(_ s: String) -> String {
+        var out = ""
+        for u in s.unicodeScalars where (u.value >= 97 && u.value <= 122) || u.value >= 0x4E00 {
+            out.unicodeScalars.append(u)
+        }
+        return out
+    }
+
+    private static func numericSignature(_ s: String) -> String {
+        let scalars = Array(s.unicodeScalars)
+        var out = ""
+        for i in scalars.indices {
+            let u = scalars[i]
+            if (u.value >= 48 && u.value <= 57) || u == "$" || u == "¥" || u == "€" || u == "£" || u == "%" {
+                out.unicodeScalars.append(u)
+            } else if u == "." || u == "-" {
+                let prevDigit = i > 0 && scalars[i - 1].value >= 48 && scalars[i - 1].value <= 57
+                let nextDigit = i + 1 < scalars.count && scalars[i + 1].value >= 48 && scalars[i + 1].value <= 57
+                if (u == "." && prevDigit && nextDigit) || (u == "-" && nextDigit) {
+                    out.unicodeScalars.append(u)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func hasStructuredLiteralOrDigits(_ s: String) -> Bool {
+        if s.unicodeScalars.contains(where: { $0.value >= 48 && $0.value <= 57 }) {
+            return true
+        }
+        if s.contains("http://") || s.contains("https://") || s.contains("www.") {
+            return true
+        }
+        return false
+    }
+
+    private static func structuredCellsEqual(_ a: String, _ b: String) -> Bool {
+        let compactA = a.filter { !$0.isWhitespace }
+        let compactB = b.filter { !$0.isWhitespace }
+        if compactA == compactB { return true }
+        return extractDigits(compactA) == extractDigits(compactB) && compactA == compactB
+    }
+
+    private static func cellSimilarity(_ a: String, _ b: String) -> Double {
+        if a == b { return 1.0 }
+        if a.isEmpty || b.isEmpty { return 0.0 }
+        let bgA = bigrams(a)
+        let bgB = bigrams(b)
+        if bgA.isEmpty || bgB.isEmpty { return 0.0 }
+        let inter = bgA.intersection(bgB).count
+        let union = bgA.count + bgB.count - inter
+        return union > 0 ? Double(inter) / Double(union) : 0.0
+    }
+
+    private static func bigrams(_ s: String) -> Set<String> {
+        let chars = Array(s)
+        guard chars.count >= 2 else { return s.isEmpty ? [] : [s] }
+        var out = Set<String>()
+        out.reserveCapacity(chars.count)
+        for i in 0..<(chars.count - 1) {
+            out.insert(String([chars[i], chars[i + 1]]))
+        }
+        return out
+    }
+}
 
 enum PageLayoutExtractor {
     struct Result: Sendable {
         let verbatimText: String
         let headings: [String]
+        let tables: [KBTable]
+        let anchors: [EvidenceAnchor]
+    }
+
+    struct CandidateResult: Sendable {
+        let verbatimText: String
+        let headings: [String]
+        let candidates: [TableCandidate]
         let tables: [KBTable]
         let anchors: [EvidenceAnchor]
     }
@@ -26,11 +614,43 @@ enum PageLayoutExtractor {
         scrollIdx: Int = 0,
         tableIDStart: Int = 1
     ) -> Result {
+        let extracted = extractWithCandidates(
+            from: lines,
+            pageRef: pageRef,
+            pid: pid,
+            windowID: windowID,
+            bounds: bounds,
+            scrollIdx: scrollIdx,
+            tableIDStart: tableIDStart,
+            stickyHeaders: nil,
+            allowTwoRowContinuation: false
+        )
+        return Result(
+            verbatimText: extracted.verbatimText,
+            headings: extracted.headings,
+            tables: extracted.tables,
+            anchors: extracted.anchors
+        )
+    }
+
+    static func extractWithCandidates(
+        from lines: [VisualSearch.Line],
+        pageRef: String,
+        pid: pid_t,
+        windowID: CGWindowID,
+        bounds: CGRect,
+        scrollIdx: Int = 0,
+        tableIDStart: Int = 1,
+        stickyHeaders: [String]? = nil,
+        stickyHeaderColBins: [(minX: CGFloat, maxX: CGFloat)]? = nil,
+        stickyTopOffset: CGFloat = 0,
+        allowTwoRowContinuation: Bool = false
+    ) -> CandidateResult {
         let usable = lines.filter {
             $0.confidence >= 0.3 && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         guard !usable.isEmpty else {
-            return Result(verbatimText: "", headings: [], tables: [], anchors: [])
+            return CandidateResult(verbatimText: "", headings: [], candidates: [], tables: [], anchors: [])
         }
         let safeW = max(1.0, bounds.width)
         let safeH = max(1.0, bounds.height)
@@ -106,8 +726,9 @@ enum PageLayoutExtractor {
             ))
         }
 
-        // 3. Detect 2D tables from contiguous runs of >= 3 multi-token rows with consistent X column bins.
+        // 3. Detect 2D table candidates from contiguous runs of multi-token rows with consistent X column bins.
         let binTolerance = max(18.0, safeW * 0.035)
+        var candidates: [TableCandidate] = []
         var tables: [KBTable] = []
         var nextTID = max(1, tableIDStart)
         var rowIdx = 0
@@ -129,12 +750,12 @@ enum PageLayoutExtractor {
                 rowIdx += 1
             }
             let run = Array(rows[runStart..<rowIdx])
-            guard run.count >= 3 else { continue }
+            let minRowsNeeded = (allowTwoRowContinuation && rowStartIsNearTop(run, bounds: bounds, safeH: safeH, stickyTopOffset: stickyTopOffset)) ? 2 : 3
+            guard run.count >= minRowsNeeded else { continue }
 
-            if let extracted = extractTableFromRun(
+            if let candidate = extractCandidateFromRun(
                 run: run,
                 binTolerance: binTolerance,
-                tableID: "T\(nextTID)",
                 pageRef: pageRef,
                 title: headingBeforeTable,
                 pid: pid,
@@ -142,20 +763,52 @@ enum PageLayoutExtractor {
                 bounds: bounds,
                 safeW: safeW,
                 safeH: safeH,
-                scrollIdx: scrollIdx
+                scrollIdx: scrollIdx,
+                stickyHeaders: stickyHeaders,
+                stickyHeaderColBins: stickyHeaderColBins,
+                stickyTopOffset: stickyTopOffset,
+                minMultiColRows: minRowsNeeded
             ) {
-                tables.append(extracted)
-                if let a = extracted.anchor { anchors.append(a) }
-                nextTID += 1
+                candidates.append(candidate)
+                if candidate.rawRows.count >= 3 {
+                    let headers = candidate.rawRows[0]
+                    let bodyRows = Array(candidate.rawRows.dropFirst())
+                    let anchor = EvidenceAnchor(
+                        pageRef: pageRef,
+                        pid: pid,
+                        windowID: windowID,
+                        scrollIdx: scrollIdx,
+                        heading: candidate.title,
+                        unitBBox: candidate.unitBBox
+                    )
+                    let tbl = KBTable(
+                        id: "T\(nextTID)",
+                        pageRef: pageRef,
+                        title: candidate.title,
+                        headers: headers,
+                        rows: bodyRows,
+                        anchor: anchor
+                    )
+                    tables.append(tbl)
+                    anchors.append(anchor)
+                    nextTID += 1
+                }
             }
         }
 
-        return Result(
+        return CandidateResult(
             verbatimText: textLines.joined(separator: "\n"),
             headings: headings,
+            candidates: candidates,
             tables: tables,
             anchors: anchors
         )
+    }
+
+    private static func rowStartIsNearTop(_ run: [[VisualSearch.Line]], bounds: CGRect, safeH: CGFloat, stickyTopOffset: CGFloat = 0) -> Bool {
+        guard let first = run.first?.first else { return false }
+        let unitMinY = (first.rect.minY - bounds.minY) / safeH
+        return unitMinY <= stickyTopOffset + 0.28
     }
 
     static func isHeadingLike(text: String, height: CGFloat, medianHeight: CGFloat) -> Bool {
@@ -166,10 +819,9 @@ enum PageLayoutExtractor {
         return true
     }
 
-    private static func extractTableFromRun(
+    private static func extractCandidateFromRun(
         run: [[VisualSearch.Line]],
         binTolerance: CGFloat,
-        tableID: String,
         pageRef: String,
         title: String,
         pid: pid_t,
@@ -177,8 +829,12 @@ enum PageLayoutExtractor {
         bounds: CGRect,
         safeW: CGFloat,
         safeH: CGFloat,
-        scrollIdx: Int
-    ) -> KBTable? {
+        scrollIdx: Int,
+        stickyHeaders: [String]?,
+        stickyHeaderColBins: [(minX: CGFloat, maxX: CGFloat)]?,
+        stickyTopOffset: CGFloat,
+        minMultiColRows: Int
+    ) -> TableCandidate? {
         // Build X column bins from cell left edges (`minX`).
         var bins: [CGFloat] = []
         let allStarts = run.flatMap { $0.map(\.rect.minX) }.sorted()
@@ -191,8 +847,10 @@ enum PageLayoutExtractor {
         }
         guard bins.count >= 2, bins.count <= 16 else { return nil }
 
-        // Assign cells to nearest bin; verify >= 3 rows occupy >= 2 distinct columns.
+        // Assign cells to nearest bin; verify >= minMultiColRows occupy >= 2 distinct columns.
         var matrix: [[String]] = []
+        var binMinX = Array(repeating: CGFloat.greatestFiniteMagnitude, count: bins.count)
+        var binMaxX = Array(repeating: -CGFloat.greatestFiniteMagnitude, count: bins.count)
         var multiColRows = 0
         var occupiedBins = Set<Int>()
         for row in run {
@@ -201,6 +859,8 @@ enum PageLayoutExtractor {
                 let nearest = bins.indices.min(by: { abs(bins[$0] - item.rect.minX) < abs(bins[$1] - item.rect.minX) }) ?? 0
                 let text = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
+                binMinX[nearest] = min(binMinX[nearest], item.rect.minX)
+                binMaxX[nearest] = max(binMaxX[nearest], item.rect.maxX)
                 if cells[nearest].isEmpty {
                     cells[nearest] = text
                 } else {
@@ -214,26 +874,48 @@ enum PageLayoutExtractor {
             }
             matrix.append(cells)
         }
-        guard multiColRows >= 3, occupiedBins.count >= 2 else { return nil }
+        guard multiColRows >= minMultiColRows, occupiedBins.count >= 2 else { return nil }
 
-        // Compact unused bins so output tables remain tight.
+        // Compact unused bins and compute normalized `[0...1]` column bounds BEFORE splitting header row.
         let keptCols = occupiedBins.sorted()
         let compacted = matrix.map { row in keptCols.map { row[$0] } }
-        let headers = compacted[0]
-        let bodyRows = Array(compacted.dropFirst())
-        guard !bodyRows.isEmpty else { return nil }
+        guard compacted.count >= minMultiColRows else { return nil }
+
+        let colBins: [(minX: CGFloat, maxX: CGFloat)] = keptCols.map { colIdx in
+            let loRaw = binMinX[colIdx].isFinite ? binMinX[colIdx] : bins[colIdx]
+            let hiRaw = binMaxX[colIdx].isFinite ? max(loRaw, binMaxX[colIdx]) : loRaw
+            let lo = max(0.0, min(1.0, (loRaw - bounds.minX) / safeW))
+            let hi = max(lo, min(1.0, (hiRaw - bounds.minX) / safeW))
+            return (minX: lo, maxX: hi)
+        }
 
         let allItems = run.flatMap { $0 }
         let bbox = allItems.dropFirst().reduce(allItems[0].rect) { $0.union($1.rect) }
-        let anchor = EvidenceAnchor(
+        let unitBBox = unitRect(bbox, in: bounds, safeW: safeW, safeH: safeH)
+        let alignedSticky: [String]?
+        if let stickyHeaders, !stickyHeaders.isEmpty {
+            if let stickyBins = stickyHeaderColBins, !stickyBins.isEmpty {
+                alignedSticky = CrossScrollTableStitcher.columnsAlignMonotonically(from: stickyBins, to: colBins)
+                    ? stickyHeaders
+                    : nil
+            } else {
+                alignedSticky = stickyHeaders
+            }
+        } else {
+            alignedSticky = nil
+        }
+        return TableCandidate(
+            rawRows: compacted,
+            colBins: colBins,
+            unitBBox: unitBBox,
+            scrollIdx: scrollIdx,
+            title: title,
+            stickyHeaders: alignedSticky,
+            stickyTopOffset: stickyTopOffset,
             pageRef: pageRef,
             pid: pid,
-            windowID: windowID,
-            scrollIdx: scrollIdx,
-            heading: title,
-            unitBBox: unitRect(bbox, in: bounds, safeW: safeW, safeH: safeH)
+            windowID: windowID
         )
-        return KBTable(id: tableID, pageRef: pageRef, title: title, headers: headers, rows: bodyRows, anchor: anchor)
     }
 
     private static func unitRect(_ rect: CGRect, in bounds: CGRect, safeW: CGFloat, safeH: CGFloat) -> CGRect {
@@ -293,11 +975,12 @@ final class PageHarvester: @unchecked Sendable {
         let bounds = frame.bounds
         guard bounds.width > 10, bounds.height > 10 else { return }
 
+        let detectedURL = Self.extractSanitizedURLFromAX(frame.ax)
         let pageRefHint = knowledgeBase.reservePageRefForSurface(
             appBundle: frame.bundle,
             windowID: frame.windowID,
             windowTitle: frame.ax.windowTitle,
-            urlSanitized: nil
+            urlSanitized: detectedURL
         )
         let extracted = PageLayoutExtractor.reconstruct(
             from: lines,
@@ -322,7 +1005,7 @@ final class PageHarvester: @unchecked Sendable {
             pid: frame.pid,
             windowID: frame.windowID,
             windowTitle: frame.ax.windowTitle,
-            urlSanitized: nil,
+            urlSanitized: detectedURL,
             tier: .passiveOCR,
             scrollScreens: 1,
             headings: extracted.headings,
@@ -332,6 +1015,17 @@ final class PageHarvester: @unchecked Sendable {
             anchors: extracted.anchors,
             capturedAt: frame.captured
         )
+    }
+
+    private static func extractSanitizedURLFromAX(_ ax: AXContext) -> String? {
+        for item in ax.items where !item.windowControl && item.role != "AXSecureTextField" {
+            let candidate = item.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.hasPrefix("http://") || candidate.hasPrefix("https://"),
+               let clean = SessionKnowledgeBase.sanitizeURL(candidate) {
+                return clean
+            }
+        }
+        return nil
     }
 
     /// Coalesces background ANE Vision OCR + light AX heading/URL grab (`<= 30ms`) on `.utility` queue.
@@ -668,6 +1362,13 @@ struct PageReader: @unchecked Sendable {
             return ReadResult(page: page, tierUsed: .ax, screensCaptured: 1, stoppedReason: "ax_sufficient", usedFallback: false)
         }
 
+        let resolvedPageRefHint = knowledgeBase.reservePageRefForSurface(
+            appBundle: frame.bundle,
+            windowID: frame.windowID,
+            windowTitle: axSnap.title.isEmpty ? frame.ax.windowTitle : axSnap.title,
+            urlSanitized: axURLSanitized
+        )
+
         // Tier 2: Public unauthenticated HTML + <table> extractor (~150-300ms)
         if let rawURL = axSnap.url, Self.isAllowedPublicURL(rawURL) {
             try Task.checkCancellation()
@@ -675,7 +1376,7 @@ struct PageReader: @unchecked Sendable {
                 url: rawURL,
                 tier1Title: axSnap.title.isEmpty ? frame.ax.windowTitle : axSnap.title,
                 tier1Headings: axSnap.headings,
-                pageRef: pageRefHint,
+                pageRef: resolvedPageRefHint,
                 pid: frame.pid,
                 windowID: frame.windowID
             ) {
@@ -688,7 +1389,7 @@ struct PageReader: @unchecked Sendable {
                     capturedAt: Date()
                 )
                 let anchor = EvidenceAnchor(
-                    pageRef: pageRefHint,
+                    pageRef: resolvedPageRefHint,
                     pid: frame.pid,
                     windowID: frame.windowID,
                     scrollIdx: 0,
@@ -715,14 +1416,14 @@ struct PageReader: @unchecked Sendable {
             }
         }
 
-        // Tier 3: Burst Scroll + Pipelined ANE Vision OCR (~1.3s for 8-10 screens)
+        // Tier 3: Burst Scroll + Pipelined ANE Vision OCR (~1.2-2.0s for 8-10 screens)
         let cappedScreens = min(max(1, maxScreens), 12)
         if let captureScreen, let scrollDown, mode == .fullPage {
             return try await readByScrollOCR(
                 frame: frame,
                 titleHint: axSnap.title.isEmpty ? frame.ax.windowTitle : axSnap.title,
                 urlSanitized: axURLSanitized,
-                pageRefHint: pageRefHint,
+                pageRefHint: resolvedPageRefHint,
                 maxScreens: cappedScreens,
                 scrollProgress: scrollProgress,
                 captureScreen: captureScreen,
@@ -734,7 +1435,7 @@ struct PageReader: @unchecked Sendable {
         let recognized = Self.recognizeCGImage(frame.picture.image, bounds: frame.bounds)
         let layout = PageLayoutExtractor.reconstruct(
             from: recognized,
-            pageRef: pageRefHint,
+            pageRef: resolvedPageRefHint,
             pid: frame.pid,
             windowID: frame.windowID,
             bounds: frame.bounds,
@@ -1371,7 +2072,8 @@ struct PageReader: @unchecked Sendable {
         maxScreens: Int = 8,
         scrollProgress: (@Sendable (Int, Int, Int, Int) -> Void)? = nil,
         captureScreen: @Sendable () async throws -> (CGImage, [UInt8], CGRect),
-        scrollDown: @Sendable (Int32) async throws -> Void
+        scrollDown: @Sendable (Int32) async throws -> Void,
+        nudgeFallback: (@Sendable (_ allowPageDown: Bool) async throws -> Void)? = nil
     ) async throws -> ReadResult {
         guard !Self.isBlocked(frame: frame) else {
             throw DiveError("当前窗口处于隐私或受保护输入状态，已阻止滚动读取。")
@@ -1383,143 +2085,516 @@ struct PageReader: @unchecked Sendable {
         struct ScreenOCRResult: Sendable {
             let scrollIdx: Int
             let bounds: CGRect
-            let layout: PageLayoutExtractor.Result
+            let lines: [VisualSearch.Line]
+            let layout: PageLayoutExtractor.CandidateResult
         }
 
-        final class InFlightTracker: @unchecked Sendable {
+        struct OCRJob: @unchecked Sendable {
+            let scrollIdx: Int
+            let image: CGImage
+            let bounds: CGRect
+            let tableHint: Int
+        }
+
+        /// Explicit non-dropping bounded OCR slot gate (`inFlight + queued <= 6`, `maxConcurrent = 3` workers on `tier3OCRQueue`).
+        final class NonDroppingOCRPool: @unchecked Sendable {
+            private let maxConcurrent = 3
+            private let maxTotalSlots = 6
             private let lock = NSLock()
-            var tasks: [Task<ScreenOCRResult, Error>] = []
-            func append(_ task: Task<ScreenOCRResult, Error>) {
-                lock.withLock { tasks.append(task) }
+            private var inFlight = 0
+            private var queued: [OCRJob] = []
+            private var completed: [ScreenOCRResult] = []
+            private var slotWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
+            private var drainWaiters: [(id: UUID, cont: CheckedContinuation<[ScreenOCRResult], Error>)] = []
+            private var cancelled = false
+            private var firstError: Error?
+
+            private let pageRef: String
+            private let pid: pid_t
+            private let windowID: CGWindowID
+            private let totalScreens: Int
+            private let frame: Observation
+            private let onProgress: (@Sendable (Int, Int, Int, Int) -> Void)?
+            private var runningTableCount = 0
+            private var runningRowCount = 0
+
+            init(
+                pageRef: String,
+                pid: pid_t,
+                windowID: CGWindowID,
+                totalScreens: Int,
+                frame: Observation,
+                onProgress: (@Sendable (Int, Int, Int, Int) -> Void)?
+            ) {
+                self.pageRef = pageRef
+                self.pid = pid
+                self.windowID = windowID
+                self.totalScreens = totalScreens
+                self.frame = frame
+                self.onProgress = onProgress
             }
-            func cancelAll() {
-                let copy = lock.withLock { tasks }
-                for t in copy { t.cancel() }
-            }
-            func popOldestIfAtCap(_ cap: Int) -> Task<ScreenOCRResult, Error>? {
-                lock.withLock {
-                    guard tasks.count >= cap else { return nil }
-                    return tasks.removeFirst()
+
+            func submit(_ job: OCRJob) async throws {
+                try await waitForAdmissionSlot()
+                let shouldDispatch: Bool = try lock.withLock {
+                    if cancelled { throw firstError ?? CancellationError() }
+                    if inFlight < maxConcurrent {
+                        inFlight += 1
+                        return true
+                    }
+                    queued.append(job)
+                    return false
+                }
+                if shouldDispatch {
+                    PageReader.tier3OCRQueue.async { [weak self] in
+                        self?.runWorker(initialJob: job)
+                    }
                 }
             }
-            func drainAll() -> [Task<ScreenOCRResult, Error>] {
-                lock.withLock {
-                    defer { tasks.removeAll() }
-                    return tasks
+
+            private func waitForAdmissionSlot() async throws {
+                while true {
+                    try Task.checkCancellation()
+                    let canEnter = try lock.withLock { () -> Bool in
+                        if cancelled || Task.isCancelled { throw firstError ?? CancellationError() }
+                        return (inFlight + queued.count) < maxTotalSlots
+                    }
+                    if canEnter { return }
+                    let waiterID = UUID()
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                            let immediate: Result<Void, Error>? = lock.withLock {
+                                if cancelled || Task.isCancelled {
+                                    return .failure(firstError ?? CancellationError())
+                                }
+                                if (inFlight + queued.count) < maxTotalSlots {
+                                    return .success(())
+                                }
+                                slotWaiters.append((waiterID, cont))
+                                return nil
+                            }
+                            if let immediate {
+                                cont.resume(with: immediate)
+                            }
+                        }
+                    } onCancel: { [weak self] in
+                        self?.cancelSlotWaiter(id: waiterID)
+                    }
                 }
+            }
+
+            private func cancelSlotWaiter(id: UUID) {
+                let cont = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                    guard let idx = slotWaiters.firstIndex(where: { $0.id == id }) else { return nil }
+                    return slotWaiters.remove(at: idx).cont
+                }
+                cont?.resume(throwing: CancellationError())
+            }
+
+            private func abortFromWorker(error: Error?) {
+                let (slots, drains, errToThrow): (
+                    [(id: UUID, cont: CheckedContinuation<Void, Error>)],
+                    [(id: UUID, cont: CheckedContinuation<[ScreenOCRResult], Error>)],
+                    Error
+                ) = lock.withLock {
+                    inFlight = max(0, inFlight - 1)
+                    if !cancelled {
+                        cancelled = true
+                        if firstError == nil { firstError = error }
+                    }
+                    queued.removeAll()
+                    completed.removeAll()
+                    let s = slotWaiters
+                    slotWaiters.removeAll()
+                    let d = drainWaiters
+                    drainWaiters.removeAll()
+                    return (s, d, firstError ?? CancellationError())
+                }
+                for item in slots { item.cont.resume(throwing: errToThrow) }
+                for item in drains { item.cont.resume(throwing: errToThrow) }
+            }
+
+            private func runWorker(initialJob: OCRJob) {
+                var currentJob: OCRJob? = initialJob
+                while let job = currentJob {
+                    let aborted = lock.withLock { cancelled }
+                    if aborted || PageReader.isBlocked(frame: frame) {
+                        abortFromWorker(error: aborted ? nil : DiveError("扫描过程中检测到隐私或安全输入状态，已立即清空并中止。"))
+                        break
+                    }
+                    let lines = PageReader.recognizeCGImage(job.image, bounds: job.bounds)
+                    let abortedAfter = lock.withLock { cancelled }
+                    if abortedAfter || PageReader.isBlocked(frame: frame) {
+                        abortFromWorker(error: abortedAfter ? nil : DiveError("扫描过程中检测到隐私或安全输入状态，已立即清空并中止。"))
+                        break
+                    }
+                    let layout = PageLayoutExtractor.extractWithCandidates(
+                        from: lines,
+                        pageRef: pageRef,
+                        pid: pid,
+                        windowID: windowID,
+                        bounds: job.bounds,
+                        scrollIdx: job.scrollIdx,
+                        tableIDStart: job.tableHint,
+                        stickyHeaders: nil,
+                        allowTwoRowContinuation: job.scrollIdx >= 1
+                    )
+                    let result = ScreenOCRResult(
+                        scrollIdx: job.scrollIdx,
+                        bounds: job.bounds,
+                        lines: lines,
+                        layout: layout
+                    )
+
+                    let (nextJob, waiterToWake, progressValues, drainsToComplete, sortedCompleted): (
+                        OCRJob?,
+                        CheckedContinuation<Void, Error>?,
+                        (Int, Int, Int, Int)?,
+                        [(id: UUID, cont: CheckedContinuation<[ScreenOCRResult], Error>)],
+                        [ScreenOCRResult]
+                    ) = lock.withLock {
+                        if cancelled {
+                            inFlight = max(0, inFlight - 1)
+                            let drains = (inFlight == 0 && queued.isEmpty) ? drainWaiters : []
+                            if !drains.isEmpty { drainWaiters.removeAll() }
+                            return (nil, nil, nil, drains, [])
+                        }
+                        completed.append(result)
+                        runningTableCount += layout.tables.count
+                        runningRowCount += layout.tables.reduce(0) { $0 + $1.rows.count }
+                        let prog = (job.scrollIdx + 1, totalScreens, runningTableCount, runningRowCount)
+                        if !queued.isEmpty {
+                            let next = queued.removeFirst()
+                            let wake = slotWaiters.isEmpty ? nil : slotWaiters.removeFirst().cont
+                            return (next, wake, prog, [], [])
+                        }
+                        inFlight = max(0, inFlight - 1)
+                        let wake = slotWaiters.isEmpty ? nil : slotWaiters.removeFirst().cont
+                        let drains = (inFlight == 0) ? drainWaiters : []
+                        var sortedResults: [ScreenOCRResult] = []
+                        if !drains.isEmpty {
+                            drainWaiters.removeAll()
+                            sortedResults = completed.sorted { $0.scrollIdx < $1.scrollIdx }
+                        }
+                        return (nil, wake, prog, drains, sortedResults)
+                    }
+
+                    if let prog = progressValues {
+                        onProgress?(prog.0, prog.1, prog.2, prog.3)
+                    }
+                    waiterToWake?.resume(returning: ())
+                    if !drainsToComplete.isEmpty {
+                        for d in drainsToComplete { d.cont.resume(returning: sortedCompleted) }
+                    }
+                    currentJob = nextJob
+                }
+            }
+
+            func hasIdenticalChunkStreak() -> Bool {
+                lock.withLock {
+                    guard completed.count >= 2 else { return false }
+                    let sorted = completed.sorted { $0.scrollIdx < $1.scrollIdx }
+                    var streak = 0
+                    var prevText = ""
+                    for item in sorted {
+                        let text = item.layout.verbatimText
+                        if !text.isEmpty && text == prevText {
+                            streak += 1
+                            if streak >= 2 { return true }
+                        } else {
+                            streak = 0
+                            prevText = text
+                        }
+                    }
+                    return false
+                }
+            }
+
+            func drainAll() async throws -> [ScreenOCRResult] {
+                try Task.checkCancellation()
+                let drainID = UUID()
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[ScreenOCRResult], Error>) in
+                        enum Immediate {
+                            case done([ScreenOCRResult])
+                            case fail(Error)
+                        }
+                        let immediate: Immediate? = lock.withLock {
+                            if cancelled {
+                                return .fail(firstError ?? CancellationError())
+                            }
+                            if inFlight == 0 && queued.isEmpty {
+                                return .done(completed.sorted { $0.scrollIdx < $1.scrollIdx })
+                            }
+                            drainWaiters.append((drainID, cont))
+                            return nil
+                        }
+                        switch immediate {
+                        case .done(let results):
+                            cont.resume(returning: results)
+                        case .fail(let err):
+                            cont.resume(throwing: err)
+                        case nil:
+                            break
+                        }
+                    }
+                } onCancel: { [weak self] in
+                    self?.cancelAll(error: CancellationError())
+                }
+            }
+
+            func cancelAll(error: Error? = nil) {
+                let (slots, drains, errToThrow): (
+                    [(id: UUID, cont: CheckedContinuation<Void, Error>)],
+                    [(id: UUID, cont: CheckedContinuation<[ScreenOCRResult], Error>)],
+                    Error
+                ) = lock.withLock {
+                    if !cancelled {
+                        cancelled = true
+                        if firstError == nil { firstError = error }
+                    }
+                    queued.removeAll()
+                    completed.removeAll()
+                    let s = slotWaiters
+                    slotWaiters.removeAll()
+                    let d = drainWaiters
+                    drainWaiters.removeAll()
+                    return (s, d, firstError ?? CancellationError())
+                }
+                for item in slots { item.cont.resume(throwing: errToThrow) }
+                for item in drains { item.cont.resume(throwing: errToThrow) }
             }
         }
 
-        let tracker = InFlightTracker()
-        defer { tracker.cancelAll() }
+        let pool = NonDroppingOCRPool(
+            pageRef: pageRefHint,
+            pid: pid,
+            windowID: windowID,
+            totalScreens: cappedScreens,
+            frame: frame,
+            onProgress: scrollProgress
+        )
+        defer { pool.cancelAll() }
 
-        var completed: [ScreenOCRResult] = []
-        var prevLuma: [UInt8]?
-        var identicalChunkStreak = 0
-        var lastChunkText = ""
-        var runningTableCount = 0
-        var runningRowCount = 0
+        var recentLumas: [(scrollIdx: Int, luma: [UInt8])] = []
         var screensCaptured = 0
         var stoppedReason = "max_screens"
+        var lastScrollNs: UInt64 = 0
+        var stickyRatio: CGFloat = 0
+        var didTryScreen1Nudge = false
         let baseTableID = knowledgeBase.nextTableIDHint()
 
-        func recordCompleted(_ result: ScreenOCRResult) {
-            completed.append(result)
-            runningTableCount += result.layout.tables.count
-            runningRowCount += result.layout.tables.reduce(0) { $0 + $1.rows.count }
-            scrollProgress?(result.scrollIdx + 1, cappedScreens, runningTableCount, runningRowCount)
-            if !result.layout.verbatimText.isEmpty && result.layout.verbatimText == lastChunkText {
-                identicalChunkStreak += 1
-            } else {
-                identicalChunkStreak = 0
-                lastChunkText = result.layout.verbatimText
+        func ensurePrivacyOrAbort() throws {
+            try Task.checkCancellation()
+            if Self.isBlocked(frame: frame) || IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+                let err = DiveError("当前窗口处于隐私或受保护输入状态，已立即中止滚动读取。")
+                pool.cancelAll(error: err)
+                throw err
             }
         }
 
         for idx in 0..<cappedScreens {
-            try Task.checkCancellation()
-            let (cgImage, luma, bounds) = try await captureScreen()
-            if let prev = prevLuma, prev.count == luma.count, !luma.isEmpty {
-                let delta = Core.change(prev, luma)
+            try ensurePrivacyOrAbort()
+            if lastScrollNs > 0 {
+                while DispatchTime.now().uptimeNanoseconds < lastScrollNs {
+                    try await Task.sleep(for: .milliseconds(2))
+                    try ensurePrivacyOrAbort()
+                }
+            }
+
+            var (cgImage, luma, bounds) = try await captureScreen()
+            var capturedNs = DispatchTime.now().uptimeNanoseconds
+            try ensurePrivacyOrAbort()
+
+            if idx > 0, let prev = recentLumas.last {
+                var delta = (prev.luma.count == luma.count && !luma.isEmpty) ? Core.change(prev.luma, luma) : 1.0
+                if idx == 1 && delta < 0.008 && !didTryScreen1Nudge {
+                    didTryScreen1Nudge = true
+                    try ensurePrivacyOrAbort()
+                    let allowPageDown = !TextInputGate.isEditableFocus(in: frame) && !Self.isBlocked(frame: frame)
+                    var nudgedByAX = false
+                    if pid > 0 && LiveDispatchGate.mayCommit {
+                        nudgedByAX = AXInspector().scrollPage(pid: pid, at: bounds.center, dx: 0, dy: -1)
+                    }
+                    if !nudgedByAX {
+                        if let nudgeFallback {
+                            try await nudgeFallback(allowPageDown)
+                        } else {
+                            let nudgePixels = Int32(-max(240, Int((bounds.height * 0.85).rounded())))
+                            try await scrollDown(nudgePixels)
+                        }
+                    }
+                    lastScrollNs = DispatchTime.now().uptimeNanoseconds
+                    try await Task.sleep(for: .milliseconds(60))
+                    try ensurePrivacyOrAbort()
+                    (cgImage, luma, bounds) = try await captureScreen()
+                    capturedNs = DispatchTime.now().uptimeNanoseconds
+                    try ensurePrivacyOrAbort()
+                    delta = (prev.luma.count == luma.count && !luma.isEmpty) ? Core.change(prev.luma, luma) : 1.0
+                }
                 if delta < 0.008 {
                     stoppedReason = "luma_settled"
                     break
                 }
-            }
-            prevLuma = luma
-            screensCaptured += 1
-
-            // Keep maxConcurrent = 2 OCR tasks pipelined alongside scrolling.
-            if let oldest = tracker.popOldestIfAtCap(2) {
-                let res = try await oldest.value
-                recordCompleted(res)
-                if identicalChunkStreak >= 2 {
-                    stoppedReason = "identical_chunks"
-                    break
+                // Guard against bottom rubber-band bounce (screen k matching screen k-2 or earlier).
+                if idx >= 2, !luma.isEmpty {
+                    let bounced = recentLumas.dropLast().contains { earlier in
+                        earlier.luma.count == luma.count && Core.change(earlier.luma, luma) < 0.008
+                    }
+                    if bounced {
+                        stoppedReason = "rubber_band_bounce"
+                        break
+                    }
+                }
+                // Detect persistent top stickyBand across scroll 0 -> 1 (<= 0.28 * height, disabled < 360pt).
+                if idx == 1, let first = recentLumas.first {
+                    stickyRatio = Self.detectStickyBandRatio(luma0: first.luma, luma1: luma, bounds: bounds)
                 }
             }
 
-            let capturedBounds = bounds
-            let tableHint = baseTableID + idx * 4
-            let ocrTask = Task<ScreenOCRResult, Error> {
-                try Task.checkCancellation()
-                let lines = await Self.recognizeCGImageAsync(cgImage, bounds: capturedBounds)
-                try Task.checkCancellation()
-                let layout = PageLayoutExtractor.reconstruct(
-                    from: lines,
-                    pageRef: pageRefHint,
-                    pid: pid,
-                    windowID: windowID,
-                    bounds: capturedBounds,
-                    scrollIdx: idx,
-                    tableIDStart: tableHint
-                )
-                return ScreenOCRResult(scrollIdx: idx, bounds: capturedBounds, layout: layout)
+            if !luma.isEmpty {
+                recentLumas.append((idx, luma))
+                if recentLumas.count > 4 { recentLumas.removeFirst() }
             }
-            tracker.append(ocrTask)
+            screensCaptured += 1
+
+            let job = OCRJob(
+                scrollIdx: idx,
+                image: cgImage,
+                bounds: bounds,
+                tableHint: baseTableID + idx * 4
+            )
+            try await pool.submit(job)
+
+            if pool.hasIdenticalChunkStreak() {
+                stoppedReason = "identical_chunks"
+                break
+            }
 
             if idx + 1 < cappedScreens {
-                let scrollPixels = Int32(-max(120, Int((bounds.height * 0.78).rounded())))
+                while DispatchTime.now().uptimeNanoseconds < max(lastScrollNs, capturedNs) {
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                try ensurePrivacyOrAbort()
+                let stickyH = stickyRatio > 0 ? bounds.height * stickyRatio : 0
+                let rawStep = stickyH > 0
+                    ? 0.72 * max(120.0, bounds.height - stickyH)
+                    : 0.78 * bounds.height
+                let scrollPixels = Int32(-max(120, Int(rawStep.rounded())))
                 try await scrollDown(scrollPixels)
-                try await Task.sleep(for: .milliseconds(65))
+                lastScrollNs = DispatchTime.now().uptimeNanoseconds
+                try await Task.sleep(for: .milliseconds(60))
             }
         }
 
-        for pending in tracker.drainAll() {
-            let res = try await pending.value
-            recordCompleted(res)
-        }
+        let completed = try await pool.drainAll()
+        try ensurePrivacyOrAbort()
 
-        completed.sort { $0.scrollIdx < $1.scrollIdx }
+        // Extract sticky table header (with normalized X-bins) from stickyBand (scroll 0 or 1) and strip stickyBand from continuation screens.
+        let detectedSticky = stickyRatio > 0
+            ? Self.extractStickyHeaders(from: completed.prefix(2).map { ($0.lines, $0.bounds) }, stickyRatio: stickyRatio)
+            : nil
 
         var stitchedText = ""
         var headings: [String] = []
-        var tables: [KBTable] = []
+        var allCandidates: [TableCandidate] = []
         var chunks: [ScrollChunk] = []
         var anchors: [EvidenceAnchor] = []
+        var previousChunksText: [String] = []
         let now = Date()
 
         for res in completed {
-            let chunkText = res.layout.verbatimText
+            let effectiveLayout: PageLayoutExtractor.CandidateResult
+            if stickyRatio > 0 && res.scrollIdx >= 1 {
+                let safeH = max(1.0, res.bounds.height)
+                let nonStickyLines = res.lines.filter { line in
+                    let unitMidY = (line.rect.midY - res.bounds.minY) / safeH
+                    return unitMidY > stickyRatio + 0.005
+                }
+                effectiveLayout = PageLayoutExtractor.extractWithCandidates(
+                    from: nonStickyLines,
+                    pageRef: pageRefHint,
+                    pid: pid,
+                    windowID: windowID,
+                    bounds: res.bounds,
+                    scrollIdx: res.scrollIdx,
+                    tableIDStart: baseTableID + res.scrollIdx * 4,
+                    stickyHeaders: detectedSticky?.headers,
+                    stickyHeaderColBins: detectedSticky?.colBins,
+                    stickyTopOffset: stickyRatio,
+                    allowTwoRowContinuation: true
+                )
+            } else if stickyRatio > 0 && res.scrollIdx == 0, let detectedSticky {
+                let updatedCandidates = res.layout.candidates.map { cand in
+                    let aligned = CrossScrollTableStitcher.columnsAlignMonotonically(
+                        from: detectedSticky.colBins,
+                        to: cand.colBins
+                    )
+                    return TableCandidate(
+                        rawRows: cand.rawRows,
+                        colBins: cand.colBins,
+                        unitBBox: cand.unitBBox,
+                        scrollIdx: cand.scrollIdx,
+                        title: cand.title,
+                        stickyHeaders: aligned ? (cand.stickyHeaders ?? detectedSticky.headers) : cand.stickyHeaders,
+                        stickyTopOffset: cand.stickyTopOffset,
+                        pageRef: cand.pageRef,
+                        pid: cand.pid,
+                        windowID: cand.windowID
+                    )
+                }
+                effectiveLayout = PageLayoutExtractor.CandidateResult(
+                    verbatimText: res.layout.verbatimText,
+                    headings: res.layout.headings,
+                    candidates: updatedCandidates,
+                    tables: res.layout.tables,
+                    anchors: res.layout.anchors
+                )
+            } else {
+                effectiveLayout = res.layout
+            }
+
+            let chunkText = effectiveLayout.verbatimText
+            // Post-OCR rubber-band bounce duplicate check against k-2 / earlier screens
+            if res.scrollIdx >= 2, !chunkText.isEmpty,
+               previousChunksText.dropLast().contains(chunkText) {
+                if stoppedReason == "max_screens" {
+                    stoppedReason = "rubber_band_bounce"
+                }
+                continue
+            }
+            if !chunkText.isEmpty {
+                previousChunksText.append(chunkText)
+            }
+
             stitchedText = SessionKnowledgeBase.deduplicateOverlap(existing: stitchedText, incoming: chunkText)
-            for h in res.layout.headings where !headings.contains(h) {
+            for h in effectiveLayout.headings where !headings.contains(h) {
                 headings.append(h)
             }
-            for tbl in res.layout.tables {
-                let dup = tables.contains { $0.headers == tbl.headers && $0.rows == tbl.rows }
-                if !dup { tables.append(tbl) }
-            }
-            anchors.append(contentsOf: res.layout.anchors)
-            if !chunkText.isEmpty {
+            allCandidates.append(contentsOf: effectiveLayout.candidates)
+            anchors.append(contentsOf: effectiveLayout.anchors)
+            let cleanChunkText = SessionKnowledgeBase.sanitizeText(chunkText)
+            if !cleanChunkText.isEmpty {
                 chunks.append(ScrollChunk(
                     scrollIdx: res.scrollIdx,
-                    heading: res.layout.headings.first ?? headings.last ?? "",
-                    unitBBox: res.layout.anchors.first?.unitBBox ?? CGRect(x: 0, y: 0, width: 1, height: 1),
-                    text: chunkText,
+                    heading: effectiveLayout.headings.first ?? headings.last ?? "",
+                    unitBBox: effectiveLayout.anchors.first?.unitBBox ?? CGRect(x: 0, y: 0, width: 1, height: 1),
+                    text: cleanChunkText,
                     capturedAt: now
                 ))
             }
         }
+
+        // Stitch cross-scroll tables geometrically (0ms) and re-run security sanitization across stitched page text.
+        let stitchedTables = CrossScrollTableStitcher.stitch(
+            allCandidates,
+            pageRef: pageRefHint,
+            tableIDStart: baseTableID
+        )
+        let sanitizedStitchedText = SessionKnowledgeBase.sanitizeText(
+            stitchedText,
+            maxChars: SessionKnowledgeBase.defaultMaxCharsPerPage
+        )
 
         let page = knowledgeBase.storePage(
             appBundle: frame.bundle,
@@ -1531,8 +2606,8 @@ struct PageReader: @unchecked Sendable {
             tier: .scrollOCR,
             scrollScreens: max(1, screensCaptured),
             headings: headings,
-            verbatimText: stitchedText,
-            tables: tables,
+            verbatimText: sanitizedStitchedText,
+            tables: stitchedTables,
             scrollChunks: chunks,
             anchors: anchors,
             replaceExistingForActiveRead: true,
@@ -1545,6 +2620,111 @@ struct PageReader: @unchecked Sendable {
             stoppedReason: stoppedReason,
             usedFallback: true
         )
+    }
+
+    private static func detectStickyBandRatio(
+        luma0: [UInt8],
+        luma1: [UInt8],
+        bounds: CGRect
+    ) -> CGFloat {
+        guard bounds.height >= 360 else { return 0 }
+        let w = Picture.sampleWidth
+        let h = Picture.sampleHeight
+        guard luma0.count == w * h, luma1.count == w * h else { return 0 }
+        let maxRows = Int((0.28 * Double(h)).rounded(.down))
+        let xStart = min(4, w / 4)
+        let xEnd = max(xStart + 1, w - 8)
+        let sampleCols = xEnd - xStart
+        var invariantRows = 0
+        var minLuma: UInt8 = 255
+        var maxLuma: UInt8 = 0
+
+        for y in 0..<maxRows {
+            let rowBase = y * w
+            var sameCount = 0
+            var rowMin: UInt8 = 255
+            var rowMax: UInt8 = 0
+            for x in xStart..<xEnd {
+                let a = luma0[rowBase + x]
+                let b = luma1[rowBase + x]
+                if a < rowMin { rowMin = a }
+                if a > rowMax { rowMax = a }
+                if abs(Int(a) - Int(b)) <= 12 { sameCount += 1 }
+            }
+            if Double(sameCount) / Double(sampleCols) >= 0.96 {
+                invariantRows += 1
+                if rowMin < minLuma { minLuma = rowMin }
+                if rowMax > maxLuma { maxLuma = rowMax }
+            } else {
+                break
+            }
+        }
+        // Ignore pure uniform solid top padding with no text/chrome contrast.
+        guard Int(maxLuma) - Int(minLuma) > 15 else { return 0 }
+        let ratio = CGFloat(invariantRows) / CGFloat(h)
+        guard ratio >= 0.03 else { return 0 }
+        return min(0.28, ratio)
+    }
+
+    private static func extractStickyHeaders(
+        from screens: [(lines: [VisualSearch.Line], bounds: CGRect)],
+        stickyRatio: CGFloat
+    ) -> (headers: [String], colBins: [(minX: CGFloat, maxX: CGFloat)])? {
+        for screen in screens {
+            let safeW = max(1.0, screen.bounds.width)
+            let safeH = max(1.0, screen.bounds.height)
+            let binTolerance = max(18.0, safeW * 0.035)
+            let stickyLines = screen.lines.filter { line in
+                line.confidence >= 0.3
+                    && !line.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && ((line.rect.midY - screen.bounds.minY) / safeH) <= stickyRatio + 0.015
+            }
+            guard stickyLines.count >= 2 else { continue }
+            let heights = stickyLines.map { max(1.0, $0.rect.height) }.sorted()
+            let rowTol = max(3.0, heights[heights.count / 2] * 0.45)
+            let sorted = stickyLines.sorted {
+                if abs($0.rect.midY - $1.rect.midY) > rowTol { return $0.rect.midY < $1.rect.midY }
+                return $0.rect.minX < $1.rect.minX
+            }
+            var rows: [[VisualSearch.Line]] = []
+            var mids: [CGFloat] = []
+            for item in sorted {
+                if let last = mids.last, abs(item.rect.midY - last) <= rowTol {
+                    rows[rows.count - 1].append(item)
+                    let c = CGFloat(rows[rows.count - 1].count)
+                    mids[mids.count - 1] = (last * (c - 1) + item.rect.midY) / c
+                } else {
+                    rows.append([item])
+                    mids.append(item.rect.midY)
+                }
+            }
+            for row in rows.reversed() {
+                let items = row.sorted { $0.rect.minX < $1.rect.minX }
+                var headers: [String] = []
+                var colBins: [(minX: CGFloat, maxX: CGFloat)] = []
+                var binAnchorX: [CGFloat] = []
+                for item in items {
+                    let text = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    let lo = max(0.0, min(1.0, (item.rect.minX - screen.bounds.minX) / safeW))
+                    let hi = max(lo, min(1.0, (item.rect.maxX - screen.bounds.minX) / safeW))
+                    if let lastAnchor = binAnchorX.last, abs(item.rect.minX - lastAnchor) <= binTolerance {
+                        let lastIdx = headers.count - 1
+                        headers[lastIdx] += " " + text
+                        colBins[lastIdx] = (minX: min(colBins[lastIdx].minX, lo), maxX: max(colBins[lastIdx].maxX, hi))
+                        binAnchorX[lastIdx] = (lastAnchor + item.rect.minX) * 0.5
+                    } else {
+                        headers.append(text)
+                        colBins.append((minX: lo, maxX: hi))
+                        binAnchorX.append(item.rect.minX)
+                    }
+                }
+                if headers.count >= 2 {
+                    return (headers: headers, colBins: colBins)
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Vision OCR Helpers
@@ -1576,14 +2756,6 @@ struct PageReader: @unchecked Sendable {
                 height: bounds.height * box.height
             )
             return VisualSearch.Line(value: top.string, rect: rect, confidence: top.confidence)
-        }
-    }
-
-    private static func recognizeCGImageAsync(_ image: CGImage, bounds: CGRect) async -> [VisualSearch.Line] {
-        await withCheckedContinuation { continuation in
-            tier3OCRQueue.async {
-                continuation.resume(returning: recognizeCGImage(image, bounds: bounds))
-            }
         }
     }
 

@@ -578,6 +578,10 @@ final class Session: ObservableObject {
     private lazy var pageReader = PageReader(knowledgeBase: knowledgeBase)
     private let pasteboardBulkPaster = PasteboardBulkPaster.shared
     private var draftedTables: [String: KBTable] = [:]
+    private var draftedTableOrder: [String] = []
+    private var nextDraftTableSeq: Int = 1
+    private static let maxDraftTablesPerDraft = 16
+    private static let maxDraftedTableKeys = 32
     private var lastLiveMemoryEpoch: UInt64 = 0
     var lastRoutedContinuationMode: TaskContinuationMode = .newTopicPivot
     var pendingRouteUtterance: String? = nil
@@ -1480,10 +1484,22 @@ final class Session: ObservableObject {
     private func wipeVolatileKnowledgeAndCaptureRing(cancelPasteRestore: Bool = false) {
         knowledgeBase.clearAll()
         draftedTables.removeAll()
+        draftedTableOrder.removeAll()
+        nextDraftTableSeq = 1
         pageHarvester.cancelAll()
         desktop.purgeCaptureRing()
         if cancelPasteRestore {
             pasteboardBulkPaster.cancelPendingRestore()
+        }
+    }
+
+    private func registerDraftedTable(key: String, table: KBTable) {
+        draftedTables[key] = table
+        draftedTableOrder.removeAll { $0 == key }
+        draftedTableOrder.append(key)
+        while draftedTableOrder.count > Self.maxDraftedTableKeys {
+            let oldest = draftedTableOrder.removeFirst()
+            draftedTables.removeValue(forKey: oldest)
         }
     }
 
@@ -1621,6 +1637,84 @@ final class Session: ObservableObject {
     private func invalidateResponsesWebSocket(reason: ResponsesWebSocketClient.InvalidationReason) {
         let planner = client
         Task { await planner.invalidateResponsesWebSocket(reason: reason) }
+    }
+
+    struct PreDispatchAXProbeSnapshot: Sendable {
+        let pid: pid_t
+        let windowID: CGWindowID
+        let frameCapturedAt: Date
+        let topologySeq: UInt64
+        let focusSeq: UInt64
+        let probedAtNs: UInt64
+        let point: CGPoint?
+        let focusRole: String
+        let focusFrame: CGRect?
+        let focusSecure: Bool
+        let focusTitle: String?
+        let focusReadable: Bool
+        let hit: AXItem?
+
+        var focusTuple: (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
+            (focusRole, focusFrame, focusSecure, focusTitle, focusReadable)
+        }
+    }
+
+    nonisolated static let preDispatchAXProbeMaxAgeNs: UInt64 = 60_000_000
+    nonisolated static let preDispatchAXProbeOpaqueContainerRoles: Set<String> = [
+        "AXWebArea", "AXGroup", "AXScrollArea"
+    ]
+
+    nonisolated static func canReusePreDispatchAXProbe(
+        _ snapshot: PreDispatchAXProbeSnapshot?,
+        pid: pid_t,
+        framePID: pid_t,
+        windowID: CGWindowID,
+        frameCapturedAt: Date,
+        point: CGPoint?,
+        currentTopologySeq: UInt64,
+        currentFocusSeq: UInt64,
+        nowNs: UInt64,
+        softPausePostPlanWaitedMs: Int,
+        secureEventInput: Bool = IsSecureEventInputEnabled()
+    ) -> Bool {
+        guard let snap = snapshot,
+              softPausePostPlanWaitedMs == 0,
+              !secureEventInput,
+              !snap.focusSecure,
+              snap.focusReadable,
+              !snap.focusRole.isEmpty,
+              !preDispatchAXProbeOpaqueContainerRoles.contains(snap.focusRole),
+              snap.pid == pid,
+              snap.pid == framePID,
+              snap.windowID == windowID,
+              snap.frameCapturedAt == frameCapturedAt,
+              snap.topologySeq == currentTopologySeq,
+              snap.focusSeq == currentFocusSeq,
+              nowNs >= snap.probedAtNs,
+              (nowNs - snap.probedAtNs) < preDispatchAXProbeMaxAgeNs else {
+            return false
+        }
+        switch (snap.point, point) {
+        case (nil, nil):
+            return true
+        case let (p1?, p2?):
+            return hypot(p1.x - p2.x, p1.y - p2.y) <= 0.5
+        default:
+            return false
+        }
+    }
+
+    nonisolated static let spreadsheetNonEditableRibbonRoles: Set<String> = [
+        "AXButton", "AXTabButton", "AXToolbar", "AXMenuButton",
+        "AXPopUpButton", "AXRadioButton", "AXCheckBox"
+    ]
+
+    nonisolated static func shouldBlockSpreadsheetRibbonPasteTable(frame: Observation, point: CGPoint?) -> Bool {
+        guard point == nil,
+              ActionBatch.SurfaceProfile.detect(for: frame) == .spreadsheetGrid else {
+            return false
+        }
+        return spreadsheetNonEditableRibbonRoles.contains(frame.ax.focusedRole)
     }
 
     /// True ONLY for strictly read-only multi-annotation batches `[annotate/clear_annotations{1..6}, done?]`.
@@ -15367,8 +15461,15 @@ extension Session {
                 continue
             }
             if a.kind == .recallMemory {
-                guard !frame.ax.secure && !IsSecureEventInputEnabled() else {
-                    throw DiveError("当前焦点处于密码或安全输入状态，已暂停记忆读取。")
+                guard !frame.ax.secure && !IsSecureEventInputEnabled() && !isEphemeralSurface(frame) else {
+                    throw DiveError("当前焦点处于密码、隐私或安全输入状态，已暂停记忆读取。")
+                }
+                if !practiceMode {
+                    let focusProt = await desktop.inspector.focusProtectionAsync(pid: frame.pid)
+                    try guardCurrent(id)
+                    guard focusProt == .clear else {
+                        throw DiveError("当前焦点处于密码或安全输入状态，已暂停记忆读取。")
+                    }
                 }
                 let recallStart = Timeline.Anchor()
                 try fence.consume(for: stepKey, action: a)
@@ -15411,8 +15512,15 @@ extension Session {
                 continue
             }
             if a.kind == .draftFromMemory {
-                guard !frame.ax.secure && !IsSecureEventInputEnabled() else {
-                    throw DiveError("当前焦点处于密码或安全输入状态，已暂停记忆读取。")
+                guard !frame.ax.secure && !IsSecureEventInputEnabled() && !isEphemeralSurface(frame) else {
+                    throw DiveError("当前焦点处于密码、隐私或安全输入状态，已暂停记忆读取。")
+                }
+                if !practiceMode {
+                    let focusProt = await desktop.inspector.focusProtectionAsync(pid: frame.pid)
+                    try guardCurrent(id)
+                    guard focusProt == .clear else {
+                        throw DiveError("当前焦点处于密码或安全输入状态，已暂停记忆读取。")
+                    }
                 }
                 let draftStart = Timeline.Anchor()
                 try fence.consume(for: stepKey, action: a)
@@ -15425,9 +15533,18 @@ extension Session {
                     history.append("draft_from_memory 未执行：记忆库中没有匹配的页面原文（page_refs=\(reqRefs.joined(separator: ","))）。请先调用 read_page 采集页面后再撰稿。")
                     continue
                 }
-                let draftInstruction = (a.instruction?.trimmed.isEmpty == false)
-                    ? a.instruction!.trimmed
-                    : effectivePlanningGoal(for: actionGoal)
+                let draftInstruction: String = {
+                    if let inst = a.instruction?.trimmed, !inst.isEmpty {
+                        if let q = a.query?.trimmed, !q.isEmpty, !inst.contains(q) {
+                            return "\(inst)（检索重点：\(q)）"
+                        }
+                        return inst
+                    }
+                    if let q = a.query?.trimmed, !q.isEmpty {
+                        return q
+                    }
+                    return effectivePlanningGoal(for: actionGoal)
+                }()
                 let outputFmt = (a.outputFormat?.trimmed.isEmpty == false)
                     ? a.outputFormat!.trimmed.lowercased()
                     : "markdown"
@@ -15451,15 +15568,52 @@ extension Session {
                         outputFormat: outputFmt,
                         content: drafted.content
                     )
+                    let nextTDStart = nextDraftTableSeq
+                    let parsedTables = Array(DirectorBrainClient.parseDraftTables(
+                        from: saved.content,
+                        startIndex: nextTDStart,
+                        outputFormat: outputFmt,
+                        sourcePageRef: targetPages.first?.pageRef ?? saved.id
+                    ).prefix(Self.maxDraftTablesPerDraft))
+                    let extractedTables: [KBTable]
+                    if !parsedTables.isEmpty {
+                        extractedTables = parsedTables
+                    } else if let fallbackTable = drafted.extractedTable {
+                        extractedTables = [KBTable(
+                            id: "TD\(nextTDStart)",
+                            pageRef: fallbackTable.pageRef,
+                            title: fallbackTable.title,
+                            headers: fallbackTable.headers,
+                            rows: fallbackTable.rows,
+                            anchor: fallbackTable.anchor,
+                            rowScrollIndices: fallbackTable.rowScrollIndices,
+                            conflicts: fallbackTable.conflicts
+                        )]
+                    } else {
+                        extractedTables = []
+                    }
                     var tableRefNote = ""
-                    var extractedTableRef: String? = nil
-                    if let extractedTable = drafted.extractedTable {
-                        let nextTDNum = draftedTables.keys.filter { $0.hasPrefix("TD") }.count + 1
-                        let tdRef = "TD\(nextTDNum)"
-                        draftedTables[saved.id] = extractedTable
-                        draftedTables[tdRef] = extractedTable
-                        extractedTableRef = tdRef
-                        tableRefNote = "，table_ref=\(tdRef)（共 \(extractedTable.rows.count) 行）"
+                    var extractedTableRefs: [String] = []
+                    if !extractedTables.isEmpty {
+                        nextDraftTableSeq += extractedTables.count
+                        registerDraftedTable(key: saved.id, table: extractedTables[0])
+                        for tbl in extractedTables {
+                            let tdRef = tbl.id
+                            registerDraftedTable(key: tdRef, table: tbl)
+                            extractedTableRefs.append(tdRef)
+                        }
+                        if extractedTables.count == 1 {
+                            let only = extractedTables[0]
+                            tableRefNote = "，table_ref=\(only.id)（共 \(only.rows.count) 行）"
+                        } else {
+                            let totalRows = extractedTables.reduce(0) { $0 + $1.rows.count }
+                            let refsCSV = extractedTableRefs.joined(separator: ",")
+                            let perTableDesc = extractedTables.map { tbl in
+                                let titlePart = tbl.title.isEmpty || tbl.title == "草稿提取表" ? "" : "「\(String(tbl.title.prefix(16)))」"
+                                return "\(tbl.id)\(titlePart)(\(tbl.rows.count)行)"
+                            }.joined(separator: "、")
+                            tableRefNote = "，table_refs=\(refsCSV)（共 \(extractedTables.count) 表 / \(totalRows) 行：\(perTableDesc)）"
+                        }
                     }
                     fence.finish(for: stepKey)
                     commitPendingKV(stepTag: "step-\(step)")
@@ -15473,15 +15627,21 @@ extension Session {
                             "draft_ref": saved.id,
                             "chars": String(saved.content.count),
                             "format": outputFmt,
-                            "has_table": String(drafted.extractedTable != nil)
+                            "has_table": String(!extractedTables.isEmpty),
+                            "table_count": String(extractedTables.count),
+                            "table_refs": extractedTableRefs.joined(separator: ",")
                         ]
                     )
                     log("整理草稿 \(saved.id)", detail: "\(saved.content.count)字 · \(outputFmt)", icon: "doc.text", ms: draftStart.ms)
                     let previewText = String(saved.content.prefix(300))
                     let previewEllipsis = saved.content.count > 300 ? "…" : ""
                     let pasteHint: String
-                    if let tdRef = extractedTableRef {
+                    if extractedTableRefs.count == 1, let tdRef = extractedTableRefs.first {
                         pasteHint = "请使用 paste_table(table_ref=\"\(tdRef)\") 粘贴表格，或 paste_text(draft_ref=\"\(saved.id)\") 粘贴正文。"
+                    } else if extractedTableRefs.count > 1 {
+                        let refsCSV = extractedTableRefs.joined(separator: ",")
+                        let firstRef = extractedTableRefs[0]
+                        pasteHint = "已提取多张表格（table_refs=\(refsCSV)），可依次使用 paste_table(table_ref=\"\(firstRef)\") 等粘贴每张表格，或 paste_text(draft_ref=\"\(saved.id)\") 粘贴完整正文。"
                     } else {
                         pasteHint = "请使用 paste_text(draft_ref=\"\(saved.id)\") 一次性高速粘贴到目标编辑区。"
                     }
@@ -15656,19 +15816,6 @@ extension Session {
             if let rec = stepThoughtBox.metadata.verifiedRecipient, !rec.isEmpty {
                 latestRecipientCue = rec
             }
-            let hydratingNow = isElectronHydrating(frame)
-            let focusProtectionClearNow = practiceMode ? true : (desktop.inspector.focusProtection(pid: frame.pid) == .clear)
-            let surfaceTierBeforeAction = TextInputGate.classify(
-                frame,
-                focusProtectionClear: focusProtectionClearNow,
-                electronHydrating: hydratingNow
-            )
-            let highRiskOpaqueNow = TextInputGate.isHighRiskOpaqueEnvironment(
-                bundle: frame.bundle,
-                windowTitle: frame.ax.windowTitle,
-                goal: authorizationSource
-            )
-            let modelHintBounds = Self.resolvedModelEditorBounds(from: stepThoughtBox.metadata, in: frame)
             if a.kind == .pasteText {
                 if !resolvePastePayload(&a) {
                     clearPointerMarker()
@@ -15692,6 +15839,93 @@ extension Session {
                 history.append("[BLOCKED · 未执行] 当前焦点（\(frame.ax.focusedRole)）为列表或大纲容器，未执行 clear_first=true 的粘贴。请先 click 具体输入框或在粘贴动作中提供编辑区坐标。")
                 continue
             }
+            if a.kind == .pasteTable, !practiceMode,
+               Self.shouldBlockSpreadsheetRibbonPasteTable(frame: frame, point: point) {
+                clearPointerMarker()
+                measure(
+                    "input.skipped",
+                    .init(),
+                    "拦截电子表格工具栏/功能区(\(frame.ax.focusedRole))上的盲 paste_table",
+                    frame: frame,
+                    details: ["focused_role": frame.ax.focusedRole, "surface_profile": "spreadsheetGrid"]
+                )
+                history.append("[BLOCKED · 未执行] 当前焦点位于电子表格工具栏/功能区控件（\(frame.ax.focusedRole)），而非可编辑单元格，已拦截盲粘贴。请先 click 目标起始单元格（如 A1），或在 paste_table 中传入目标单元格坐标 x、y 后再粘贴。")
+                continue
+            }
+            let hydratingNow = isElectronHydrating(frame)
+            var preDispatchProbe: PreDispatchAXProbeSnapshot? = nil
+            var preProbedHit: AXItem? = nil
+            var hasPreProbedHit = false
+            let focusProtectionClearNow: Bool
+            if practiceMode {
+                focusProtectionClearNow = true
+            } else if a.kind == .text {
+                focusProtectionClearNow = await desktop.inspector.focusProtectionAsync(pid: frame.pid) == .clear
+                try guardCurrent(id)
+            } else {
+                let probeStartNs = DispatchTime.now().uptimeNanoseconds
+                let probeSeq = LiveSurfaceMonitor.shared.sequenceSnapshot()
+                let preFocus: (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool)
+                if let pt = point {
+                    let probeFrame = frame
+                    let probePID = probeFrame.pid
+                    let probeDesktop = self.desktop
+                    async let focusTask = probeDesktop.focusCheck(pid: probePID)
+                    async let hitTask = probeDesktop.hit(pt, in: probeFrame)
+                    let (fetchedFocus, fetchedHit) = await (focusTask, hitTask)
+                    try guardCurrent(id)
+                    preFocus = fetchedFocus
+                    preProbedHit = fetchedHit
+                    hasPreProbedHit = true
+                } else {
+                    preFocus = await desktop.focusCheck(pid: frame.pid)
+                    try guardCurrent(id)
+                }
+                if preFocus.secure || IsSecureEventInputEnabled() {
+                    focusProtectionClearNow = false
+                } else if preFocus.readable && !preFocus.role.isEmpty {
+                    focusProtectionClearNow = true
+                } else {
+                    focusProtectionClearNow = await desktop.inspector.focusProtectionAsync(pid: frame.pid) == .clear
+                    try guardCurrent(id)
+                }
+                let postProbeSeq = LiveSurfaceMonitor.shared.sequenceSnapshot()
+                if focusProtectionClearNow,
+                   preFocus.readable,
+                   !preFocus.secure,
+                   !preFocus.role.isEmpty,
+                   !Self.preDispatchAXProbeOpaqueContainerRoles.contains(preFocus.role),
+                   !IsSecureEventInputEnabled(),
+                   postProbeSeq.windowTopologySeq == probeSeq.windowTopologySeq,
+                   postProbeSeq.focusSeq == probeSeq.focusSeq {
+                    preDispatchProbe = PreDispatchAXProbeSnapshot(
+                        pid: frame.pid,
+                        windowID: frame.windowID,
+                        frameCapturedAt: frame.captured,
+                        topologySeq: probeSeq.windowTopologySeq,
+                        focusSeq: probeSeq.focusSeq,
+                        probedAtNs: probeStartNs,
+                        point: point,
+                        focusRole: preFocus.role,
+                        focusFrame: preFocus.frame,
+                        focusSecure: preFocus.secure,
+                        focusTitle: preFocus.title,
+                        focusReadable: preFocus.readable,
+                        hit: preProbedHit
+                    )
+                }
+            }
+            let surfaceTierBeforeAction = TextInputGate.classify(
+                frame,
+                focusProtectionClear: focusProtectionClearNow,
+                electronHydrating: hydratingNow
+            )
+            let highRiskOpaqueNow = TextInputGate.isHighRiskOpaqueEnvironment(
+                bundle: frame.bundle,
+                windowTitle: frame.ax.windowTitle,
+                goal: authorizationSource
+            )
+            let modelHintBounds = Self.resolvedModelEditorBounds(from: stepThoughtBox.metadata, in: frame)
             var textGateDecision: TextInputGate.Decision? = nil
             var textGateConfirmedByUser = false
             if a.kind == .text, !practiceMode {
@@ -15762,12 +15996,14 @@ extension Session {
                                     numericOnly: false
                                 )
                             }
+                            let postAutoFocusProtectionClear = await desktop.inspector.focusProtectionAsync(pid: frame.pid) == .clear
+                            try guardCurrent(id)
                             decision = TextInputGate.evaluate(
                                 text: a.text ?? "",
                                 in: frame,
                                 license: textInputLicense,
                                 strictMode: strictForRun,
-                                focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                                focusProtectionClear: postAutoFocusProtectionClear,
                                 electronHydrating: isElectronHydrating(frame),
                                 goal: authorizationSource
                             )
@@ -15897,12 +16133,14 @@ extension Session {
                             consecutiveR2ZeroEvidenceClicks = 0
                             saveIncrementalOpaqueContext(frame: frame, editorBand: blinkHit.clampedEditorBand, hasVerifiedFocus: true)
                             measure("opaque.caret.blink", probeStart, "局部 Nyquist 光标闪烁探测命中，签发一次性输入许可", frame: frame, target: blinkHit.pointGlobal, route: "caret.blink")
+                            let postCaretFocusProtectionClear = await desktop.inspector.focusProtectionAsync(pid: frame.pid) == .clear
+                            try guardCurrent(id)
                             decision = TextInputGate.evaluate(
                                 text: a.text ?? "",
                                 in: frame,
                                 license: textInputLicense,
                                 strictMode: strictForRun,
-                                focusProtectionClear: desktop.inspector.focusProtection(pid: frame.pid) == .clear,
+                                focusProtectionClear: postCaretFocusProtectionClear,
                                 electronHydrating: isElectronHydrating(frame),
                                 goal: authorizationSource
                             )
@@ -15974,8 +16212,9 @@ extension Session {
             }
             var hit:AXItem?
             if let point {
-                if practiceMode {hit=practice.hit(point,in:frame)}
-                else {hit=await desktop.hit(point,in:frame)}
+                if practiceMode { hit = practice.hit(point, in: frame) }
+                else if hasPreProbedHit { hit = preProbedHit }
+                else { hit = await desktop.hit(point, in: frame) }
             }
             try guardCurrent(id)
             let item = frame.ax.items.first(where:{$0.id==a.id}) ?? hit
@@ -17042,8 +17281,44 @@ extension Session {
                 if !review && !strictForRun && !correctedClick && softPausePostPlanWaitedMs <= 450 {
                     let preMark=Timeline.Anchor()
                     if (try? DesktopCapture.ensure(frame,point:point)) != nil {
-                        let focus=await desktop.focusCheck(pid:pid)
-                        try guardCurrent(id)
+                        let preflightNowNs = DispatchTime.now().uptimeNanoseconds
+                        let preflightSeq = LiveSurfaceMonitor.shared.sequenceSnapshot()
+                        let reusedPreProbe = Self.canReusePreDispatchAXProbe(
+                            preDispatchProbe,
+                            pid: pid,
+                            framePID: frame.pid,
+                            windowID: frame.windowID,
+                            frameCapturedAt: frame.captured,
+                            point: point,
+                            currentTopologySeq: preflightSeq.windowTopologySeq,
+                            currentFocusSeq: preflightSeq.focusSeq,
+                            nowNs: preflightNowNs,
+                            softPausePostPlanWaitedMs: softPausePostPlanWaitedMs
+                        )
+                        let focus: (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool)
+                        let prefetchedNewHit: AXItem?
+                        let hasPrefetchedNewHit: Bool
+                        if reusedPreProbe, let snap = preDispatchProbe {
+                            focus = snap.focusTuple
+                            prefetchedNewHit = snap.hit
+                            hasPrefetchedNewHit = (point != nil)
+                        } else if let point {
+                            let preflightPID = pid
+                            let preflightFrame = frame
+                            let preflightDesktop = self.desktop
+                            async let focusTask = preflightDesktop.focusCheck(pid: preflightPID)
+                            async let hitTask = preflightDesktop.hit(point, in: preflightFrame)
+                            let (liveFocus, liveHit) = await (focusTask, hitTask)
+                            try guardCurrent(id)
+                            focus = liveFocus
+                            prefetchedNewHit = liveHit
+                            hasPrefetchedNewHit = true
+                        } else {
+                            focus = await desktop.focusCheck(pid: pid)
+                            try guardCurrent(id)
+                            prefetchedNewHit = nil
+                            hasPrefetchedNewHit = false
+                        }
                         let focusOK = focus.readable && !focus.secure && (focus.title == nil || focus.title == frame.ax.windowTitle)
                         let textFocusOK:Bool
                         if a.kind == .key || a.kind == .text {
@@ -17060,8 +17335,13 @@ extension Session {
                         }
                         if focusOK && textFocusOK {
                             if let point {
-                                let newHit=await desktop.hit(point,in:frame)
-                                try guardCurrent(id)
+                                let newHit: AXItem?
+                                if hasPrefetchedNewHit {
+                                    newHit = prefetchedNewHit
+                                } else {
+                                    newHit = await desktop.hit(point, in: frame)
+                                    try guardCurrent(id)
+                                }
                                 if AXItem.sameHit(hit,newHit),
                                    (a.id == nil || frame.ax.items.contains(where:{$0.id == a.id})) {
                                     if hit?.canPress != true, newHit?.canPress == true {
@@ -17593,6 +17873,7 @@ extension Session {
                     textInputLicense = nil
                 }
             }
+            var actionDispatchNs: UInt64 = 0
             if a.kind == .wait {
                 let waitOutcome = try await performWaitStep(
                     action: a,
@@ -17723,14 +18004,17 @@ extension Session {
                                         fence.finish(for: stepKey)
                                         throw TargetMoved.beforeDispatch
                                     }
-                                    let settledFocus = await desktop.focusCheck(pid: frame.pid)
+                                    let settledFrame = frame
+                                    let settledPID = settledFrame.pid
+                                    let settledDesktop = self.desktop
+                                    async let settledFocusTask = settledDesktop.focusCheck(pid: settledPID)
+                                    async let settledHitTask = settledDesktop.hit(pt, in: settledFrame)
+                                    let (settledFocus, settledHit) = await (settledFocusTask, settledHitTask)
                                     try guardCurrent(id)
                                     if settledFocus.secure || (settledFocus.title != nil && settledFocus.title != frame.ax.windowTitle) {
                                         fence.finish(for: stepKey)
                                         throw TargetMoved.beforeDispatch
                                     }
-                                    let settledHit = await desktop.hit(pt, in: frame)
-                                    try guardCurrent(id)
                                     if settledHit?.isProtectedInput == true {
                                         fence.finish(for: stepKey)
                                         throw DiveError("目标是受保护的输入区域，未派发操作。")
@@ -18004,6 +18288,7 @@ extension Session {
                     }
                     if a.effect {
                         desktop.markActionCompleted()
+                        actionDispatchNs = DispatchTime.now().uptimeNanoseconds
                         if !practiceMode {
                             if [.click, .clickElement].contains(a.kind), let pt = point {
                                 lastClickAnchor = (point: pt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds, at: ContinuousClock.now)
@@ -18417,6 +18702,16 @@ extension Session {
             }
             let beforeOCR = practiceMode ? nil : visibleTextCache.snapshot(for: previous, isEphemeral: beforeEphemeral)
             let beforeContentTextDigest = beforeOCR?.contentTextDigest
+            let lightPostProbe: (@Sendable (_ notBeforeNs: UInt64) async -> DesktopCapture.LightPostActionProbe?)?
+            if practiceMode || beforeEphemeral || lastRunTouchedEphemeralSurface || previous.ax.secure || previous.limitedSharing || actionDispatchNs == 0 {
+                lightPostProbe = nil
+            } else {
+                let probeDesktop = self.desktop
+                let probeBefore = previous
+                lightPostProbe = { notBeforeNs in
+                    await probeDesktop.probeLightPostAction(matching: probeBefore, notBeforeNs: notBeforeNs)
+                }
+            }
             var postFeedback = try await ActionFeedback.collect(
                 before: previous,
                 action: a,
@@ -18426,7 +18721,9 @@ extension Session {
                 hit: hit,
                 editorBand: activeOpaqueEditorBand,
                 beforeContentTextDigest: beforeContentTextDigest,
-                afterContentTextDigest: nil
+                afterContentTextDigest: nil,
+                probeLight: lightPostProbe,
+                actionDispatchNs: actionDispatchNs
             ) { [weak self] in
                 guard let self else { throw CancellationError() }
                 return try await self.observe(pid, id: id)

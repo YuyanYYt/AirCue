@@ -966,16 +966,17 @@ struct DesktopCapture: Sendable {
         targetSize: (width: Int, height: Int),
         notBeforeNs: UInt64 = 0,
         minResolutionFraction: CGFloat = 0.9
-    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64)? {
+    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64, bounds: CGRect)? {
         guard SpeedProfile.current == .ultraFast,
               frameRing.isRunning,
               Self.isCaptureRingSurfaceSafe(),
               displayBounds.width > 0, displayBounds.height > 0,
-              let pulled = frameRing.pullLatest(
+              let pulled = frameRing.pullLatestWithBounds(
                   displayID: displayID,
                   notBeforeNs: notBeforeNs,
                   maxAgeNs: 180_000_000
               ),
+              pulled.bounds.close(to: displayBounds, tolerance: 1.0),
               WindowFrames.hasContent(luma320x200: pulled.luma320x200),
               pulled.image.width > 0, pulled.image.height > 0 else {
             return nil
@@ -1409,8 +1410,8 @@ struct DesktopCapture: Sendable {
 
     // AX reads can wait for the foreground app. Keep them off the UI actor
     // so the display link and emergency stop keep working during preflight.
-    func focusCheck(pid:pid_t) async -> (role:String, frame:CGRect?, secure:Bool, title:String?, readable:Bool) {
-        inspector.focusInfo(pid:pid)
+    func focusCheck(pid: pid_t) async -> (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool) {
+        await inspector.focusInfoAsync(pid: pid)
     }
     /// Runs `AXInspector.isDisabledControl` off `@MainActor` so pre-click settle checks never stall the UI actor.
     func isDisabledControlAsync(pid: pid_t, at point: CGPoint) async -> Bool {
@@ -1461,16 +1462,14 @@ struct DesktopCapture: Sendable {
             appName = "桌面"
         }
 
-        if effectivePID > 0, inspector.focusProtection(pid: effectivePID) == .protected {
-            throw WindowTransition.focusUnavailable
-        }
-
         // While our menu owns focus, the app underneath is inactive. Its AX
         // focused window can be nil or a different window of the same app.
         let ownMenu = frontApp?.processIdentifier == getpid() && requestedPID > 0
         let frontWin: Window?
         if ownMenu {
-            guard effectivePID == requestedPID, inspector.focusProtection(pid:0) == .clear,
+            guard effectivePID == requestedPID else { throw WindowTransition.focusUnavailable }
+            let ownMenuFocusClear = await inspector.focusProtectionAsync(pid: 0) == .clear
+            guard ownMenuFocusClear,
                   let app = NSRunningApplication(processIdentifier:effectivePID),
                   app.activationPolicy == .regular, !app.isHidden,
                   let top = Self.topWindow(in:Self.windows(), owner:nil, excluding:getpid()),
@@ -1498,13 +1497,32 @@ struct DesktopCapture: Sendable {
                 async let context: AXContext = effectivePID > 0
                     ? snapshot(pid: effectivePID, bounds: fastWinBounds)
                     : AXContext(windowTitle: "桌面", windowFrame: fastDisplayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
-                let picture = try Picture(hot.image, quality: quality)
+                let finalCG = hot.image
+                let isDesktop = true
+                let canReuseLuma = isDesktop
+                    && !ownMenu
+                    && fastDisplayBounds.close(to: hot.bounds, tolerance: 1.0)
+                    && finalCG === hot.image
+                    && hot.luma320x200.count == Picture.sampleWidth * Picture.sampleHeight
+                let picture = try Picture(
+                    finalCG,
+                    quality: quality,
+                    precomputedSample: canReuseLuma ? hot.luma320x200 : nil
+                )
                 try Task.checkCancellation()
                 let ax = await context
                 guard !AudioInputGuard.shared.isScreenLocked,
                       !ax.secure,
-                      !IsSecureEventInputEnabled(),
-                      (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
+                      !IsSecureEventInputEnabled() else {
+                    throw DiveError("检测到安全输入，已停止。")
+                }
+                let canSkipPostFocusProtection = ax.axReadable
+                    && ax.axFocusQueryClean
+                    && !ax.focusedRole.isEmpty
+                    && !ax.secure
+                    && !IsSecureEventInputEnabled()
+                if effectivePID > 0 && !canSkipPostFocusProtection,
+                   await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
                     throw DiveError("检测到安全输入，已停止。")
                 }
                 let frame = Observation(
@@ -1518,7 +1536,7 @@ struct DesktopCapture: Sendable {
                     captured: Date(),
                     captureRoute: "SC.ring",
                     limitedSharing: false,
-                    isDesktop: true,
+                    isDesktop: isDesktop,
                     isIsolatedUnderlay: false,
                     windowBounds: fastWinBounds,
                     capturedTicks: hot.capturedNs
@@ -1553,7 +1571,7 @@ struct DesktopCapture: Sendable {
                   target.isOnScreen, target.owningApplication?.processID == effectivePID,
                   target.frame.close(to:frontWin.bounds,tolerance:1) else { throw WindowTransition.notShared }
             underlayTarget = target
-            let axFrontTitle = inspector.focusInfo(pid: effectivePID).title?.trimmed ?? ""
+            let axFrontTitle = await inspector.focusInfoAsync(pid: effectivePID).title?.trimmed ?? ""
             let targetTitle = (target.title ?? "").trimmed
             if !axFrontTitle.isEmpty {
                 ownMenuFrontTitle = axFrontTitle
@@ -1587,6 +1605,7 @@ struct DesktopCapture: Sendable {
         var cg: CGImage
         var route: String
         var limited: Bool
+        var hotForLuma: (image: CGImage, luma320x200: [UInt8], bounds: CGRect)? = nil
         if ownMenu, !preDisplaySafe, let underlayTarget {
             usedIsolatedWindow = true
             let winSize = Self.dimensions(winBounds, limit: limit)
@@ -1613,6 +1632,7 @@ struct DesktopCapture: Sendable {
             route = "SC.ring"
             limited = false
             captureTicks = hot.capturedNs
+            hotForLuma = (image: hot.image, luma320x200: hot.luma320x200, bounds: hot.bounds)
         } else {
             (cg, route, limited) = try await WindowFrames.captureDesktop(
                 display: display,
@@ -1635,9 +1655,19 @@ struct DesktopCapture: Sendable {
         let ax = await context
         guard !AudioInputGuard.shared.isScreenLocked,
               !ax.secure,
-              !IsSecureEventInputEnabled(),
-              !ownMenu || inspector.focusProtection(pid: 0) == .clear,
-              (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
+              !IsSecureEventInputEnabled() else {
+            throw DiveError("检测到安全输入，已停止。")
+        }
+        if ownMenu, await inspector.focusProtectionAsync(pid: 0) != .clear {
+            throw DiveError("检测到安全输入，已停止。")
+        }
+        let canSkipPostFocusProtection = ax.axReadable
+            && ax.axFocusQueryClean
+            && !ax.focusedRole.isEmpty
+            && !ax.secure
+            && !IsSecureEventInputEnabled()
+        if effectivePID > 0 && !canSkipPostFocusProtection,
+           await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
             throw DiveError("检测到安全输入，已停止。")
         }
         if ownMenu, preDisplaySafe, let underlayTarget {
@@ -1668,27 +1698,40 @@ struct DesktopCapture: Sendable {
                 }
                 try Task.checkCancellation()
                 guard !AudioInputGuard.shared.isScreenLocked,
-                      !IsSecureEventInputEnabled(),
-                      inspector.focusProtection(pid: 0) == .clear,
-                      (effectivePID == 0 || inspector.focusProtection(pid: effectivePID) != .protected) else {
+                      !IsSecureEventInputEnabled() else {
+                    throw DiveError("检测到安全输入，已停止。")
+                }
+                if await inspector.focusProtectionAsync(pid: 0) != .clear {
+                    throw DiveError("检测到安全输入，已停止。")
+                }
+                if effectivePID > 0, await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
                     throw DiveError("检测到安全输入，已停止。")
                 }
             }
         }
+        let finalBounds = usedIsolatedWindow ? winBounds : displayBounds
+        let isDesktop = !usedIsolatedWindow
+        let canReuseLuma = hotForLuma.map { hot in
+            isDesktop
+                && !ownMenu
+                && finalBounds.close(to: hot.bounds, tolerance: 1.0)
+                && cg === hot.image
+                && hot.luma320x200.count == Picture.sampleWidth * Picture.sampleHeight
+        } ?? false
         let frame = Observation(
             pid: effectivePID,
             bundle: bundle,
             name: appName,
             windowID: frontWin?.id ?? 0,
-            bounds: usedIsolatedWindow ? winBounds : displayBounds,
+            bounds: finalBounds,
             ax: ax,
-            picture: try Picture(cg, quality: quality),
+            picture: try Picture(cg, quality: quality, precomputedSample: canReuseLuma ? hotForLuma?.luma320x200 : nil),
             captured: Date(),
             captureRoute: ownMenu
                 ? (usedIsolatedWindow ? "SC.underlay.window" : route.replacingOccurrences(of: "SC.desktop", with: "SC.underlay"))
                 : route,
             limitedSharing: limited,
-            isDesktop: !usedIsolatedWindow,
+            isDesktop: isDesktop,
             isIsolatedUnderlay: ownMenu,
             windowBounds: winBounds,
             capturedTicks: captureTicks
@@ -2634,57 +2677,73 @@ struct DesktopCapture: Sendable {
         guard let preSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID) else {
             throw WindowTransition.focusUnavailable
         }
-        let (available, ownApps) = try await fetchShareableContent(
-            onScreenWindowsOnly: false,
-            retryOnEmptyDisplays: false
-        )
-        guard !available.displays.isEmpty else {
-            throw DiveError("未找到可采集的显示器。")
-        }
         let targetWinBounds = (!windowBounds.isNull && !windowBounds.isEmpty && windowBounds.width >= 32 && windowBounds.height >= 32)
             ? windowBounds
             : preSurface.window.bounds
         let refPoint = targetWinBounds.center
-        guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
-            ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
-            ?? available.displays.first else {
-            throw DiveError("未找到可采集的显示器。")
-        }
-        let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
         let clampedLimit = max(640, limit)
-        let size = Self.dimensions(display.frame, limit: clampedLimit)
+        let fastDisplayID = Self.displayID(containing: refPoint) ?? CGMainDisplayID()
+        let fastDisplayBounds = CGDisplayBounds(fastDisplayID)
         let fullCG: CGImage
         let hotDisplayLuma: [UInt8]?
-        if let hot = pullHotRingFrame(
-            displayID: display.displayID,
-            displayBounds: display.frame,
-            targetSize: size,
-            notBeforeNs: notBeforeNs
-        ) {
+        let captureDisplayBounds: CGRect
+        if !fastDisplayBounds.isNull, !fastDisplayBounds.isEmpty,
+           let hot = pullHotRingFrame(
+               displayID: fastDisplayID,
+               displayBounds: fastDisplayBounds,
+               targetSize: Self.dimensions(fastDisplayBounds, limit: clampedLimit),
+               notBeforeNs: notBeforeNs
+           ) {
             fullCG = hot.image
             hotDisplayLuma = hot.luma320x200
+            captureDisplayBounds = hot.bounds
         } else {
-            let (shot, _, limited) = try await WindowFrames.captureDesktop(
-                display: display,
-                available: available,
-                excludedWindows: excluded,
-                onlyWindow: nil,
-                ownApps: ownApps,
-                size: size
+            let (available, ownApps) = try await fetchShareableContent(
+                onScreenWindowsOnly: false,
+                retryOnEmptyDisplays: false
+            )
+            guard !available.displays.isEmpty else {
+                throw DiveError("未找到可采集的显示器。")
+            }
+            guard let display = available.displays.first(where: { $0.frame.contains(refPoint) })
+                ?? available.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? available.displays.first else {
+                throw DiveError("未找到可采集的显示器。")
+            }
+            let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
+            let size = Self.dimensions(display.frame, limit: clampedLimit)
+            captureDisplayBounds = display.frame
+            if let hot = pullHotRingFrame(
+                displayID: display.displayID,
+                displayBounds: display.frame,
+                targetSize: size,
+                notBeforeNs: notBeforeNs
             ) {
-                try Task.checkCancellation()
-                guard CGPreflightScreenCaptureAccess(),
-                      AXIsProcessTrusted(),
-                      !IsSecureEventInputEnabled(),
-                      !AudioInputGuard.shared.isScreenLocked else {
-                    throw WindowTransition.changing
+                fullCG = hot.image
+                hotDisplayLuma = hot.luma320x200
+            } else {
+                let (shot, _, limited) = try await WindowFrames.captureDesktop(
+                    display: display,
+                    available: available,
+                    excludedWindows: excluded,
+                    onlyWindow: nil,
+                    ownApps: ownApps,
+                    size: size
+                ) {
+                    try Task.checkCancellation()
+                    guard CGPreflightScreenCaptureAccess(),
+                          AXIsProcessTrusted(),
+                          !IsSecureEventInputEnabled(),
+                          !AudioInputGuard.shared.isScreenLocked else {
+                        throw WindowTransition.changing
+                    }
                 }
+                guard !limited else {
+                    throw WindowTransition.notShared
+                }
+                fullCG = shot
+                hotDisplayLuma = nil
             }
-            guard !limited else {
-                throw WindowTransition.notShared
-            }
-            fullCG = shot
-            hotDisplayLuma = nil
         }
         try Task.checkCancellation()
         guard let postSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
@@ -2693,25 +2752,28 @@ struct DesktopCapture: Sendable {
               postSurface.bundle == preSurface.bundle else {
             throw WindowTransition.changing
         }
+        let expectedSampleCount = Picture.sampleWidth * Picture.sampleHeight
         let finalCG: CGImage
         let finalBounds: CGRect
         let luma: [UInt8]
         if let cropped = Self.cropWindow(
             from: fullCG,
-            displayBounds: display.frame,
+            displayBounds: captureDisplayBounds,
             windowBounds: targetWinBounds
         ) {
             finalCG = cropped.image
             finalBounds = cropped.bounds
-            if let hotDisplayLuma, cropped.bounds.close(to: display.frame, tolerance: 1.0) {
+            if let hotDisplayLuma,
+               hotDisplayLuma.count == expectedSampleCount,
+               cropped.bounds.close(to: captureDisplayBounds, tolerance: 1.0) {
                 luma = hotDisplayLuma
             } else {
                 luma = try Picture.luma(finalCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
             }
         } else {
             finalCG = fullCG
-            finalBounds = display.frame
-            if let hotDisplayLuma {
+            finalBounds = captureDisplayBounds
+            if let hotDisplayLuma, hotDisplayLuma.count == expectedSampleCount {
                 luma = hotDisplayLuma
             } else {
                 luma = try Picture.luma(finalCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
@@ -2910,11 +2972,113 @@ struct DesktopCapture: Sendable {
         )
     }
 
-    private func snapshot(pid:pid_t,bounds:CGRect) async -> AXContext { inspector.snapshot(pid:pid,bounds:bounds) }
-    func hit(_ point:CGPoint,in frame:Observation) async -> AXItem? {
+    struct LightPostActionProbe: Sendable {
+        let luma: [UInt8]
+        let capturedNs: UInt64
+        let focusRole: String
+        let focusFrame: CGRect?
+        let focusSecure: Bool
+    }
+
+    /// Lightweight ring-frame + `axFastProbeQueue` focus probe for intermediate
+    /// `ActionFeedback.collect` settling polls (zero full AX BFS).
+    /// Returns `nil` for window-scoped captures, unreadable/overlay focus, or title/privacy shifts
+    /// so callers safely fall back to full `observe()`.
+    func probeLightPostAction(
+        matching before: Observation,
+        notBeforeNs: UInt64
+    ) async -> LightPostActionProbe? {
+        guard SpeedProfile.current == .ultraFast,
+              frameRing.isRunning,
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked,
+              !before.ax.secure,
+              !before.limitedSharing,
+              before.isDesktop,
+              before.pid > 0,
+              before.pid != getpid(),
+              !AppTarget.blocked(before.bundle),
+              !EpisodicFrameArchive.isProtectedVaultBundle(before.bundle),
+              !PrivacySurfacePolicy.isEphemeralOnly(frame: before),
+              Self.isCaptureRingSurfaceSafe(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == before.pid,
+              !before.bounds.isNull, !before.bounds.isEmpty,
+              before.bounds.midX.isFinite, before.bounds.midY.isFinite else {
+            return nil
+        }
+
+        let targetDisplayID = Self.displayID(containing: before.bounds.center) ?? CGMainDisplayID()
+        guard let pulled = frameRing.pullLatestWithBounds(
+            displayID: targetDisplayID,
+            notBeforeNs: notBeforeNs,
+            maxAgeNs: 180_000_000
+        ) else {
+            return nil
+        }
+        let expectedSampleCount = Picture.sampleWidth * Picture.sampleHeight
+        guard pulled.capturedNs >= notBeforeNs,
+              before.bounds.close(to: pulled.bounds, tolerance: 1.0),
+              pulled.luma320x200.count == expectedSampleCount,
+              before.picture.sample.count == expectedSampleCount,
+              WindowFrames.hasContent(luma320x200: pulled.luma320x200),
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked,
+              Self.isCaptureRingSurfaceSafe(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == before.pid else {
+            return nil
+        }
+
+        let focus = await inspector.focusInfoAsync(pid: before.pid)
+        guard !Task.isCancelled,
+              !IsSecureEventInputEnabled(),
+              !AudioInputGuard.shared.isScreenLocked,
+              Self.isCaptureRingSurfaceSafe(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == before.pid else {
+            return nil
+        }
+        if focus.secure {
+            return LightPostActionProbe(
+                luma: [],
+                capturedNs: pulled.capturedNs,
+                focusRole: focus.role,
+                focusFrame: focus.frame,
+                focusSecure: true
+            )
+        }
+        guard focus.readable,
+              !focus.role.isEmpty,
+              !["AXWebArea", "AXGroup", "AXScrollArea"].contains(focus.role) else {
+            return nil
+        }
+        let liveTitle = focus.title?.trimmed ?? ""
+        guard liveTitle == before.ax.windowTitle.trimmed else {
+            return nil
+        }
+        guard !PrivacySurfacePolicy.isEphemeralOnly(
+            bundle: before.bundle,
+            windowTitle: liveTitle,
+            axSecure: focus.secure,
+            focusedRole: focus.role,
+            checkLiveSecureInput: true
+        ) else {
+            return nil
+        }
+        return LightPostActionProbe(
+            luma: pulled.luma320x200,
+            capturedNs: pulled.capturedNs,
+            focusRole: focus.role,
+            focusFrame: focus.frame,
+            focusSecure: false
+        )
+    }
+
+    private func snapshot(pid: pid_t, bounds: CGRect) async -> AXContext {
+        await inspector.snapshotAsync(pid: pid, bounds: bounds)
+    }
+    func hit(_ point: CGPoint, in frame: Observation) async -> AXItem? {
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
         guard targetPID > 0 else { return nil }
-        return inspector.hitTest(pid:targetPID,point:point)
+        return await inspector.hitTestAsync(pid: targetPID, point: point)
     }
 
     /// Pure read-only AX tree warm-up at `point` off `@MainActor`.
@@ -2928,16 +3092,7 @@ struct DesktopCapture: Sendable {
               frame.bounds.contains(point) else { return }
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
         guard targetPID > 0, targetPID != getpid() else { return }
-        let inspector = self.inspector
-        let probe = Task.detached(priority: .utility) {
-            guard !Task.isCancelled else { return }
-            _ = inspector.hitTest(pid: targetPID, point: point, allowSystemWideFallback: false)
-        }
-        await withTaskCancellationHandler {
-            await probe.value
-        } onCancel: {
-            probe.cancel()
-        }
+        _ = await inspector.hitTestAsync(pid: targetPID, point: point, allowSystemWideFallback: false)
     }
 }
 
