@@ -861,7 +861,7 @@ struct DesktopCapture: Sendable {
     private static func isCaptureRingSurfaceSafe() -> Bool {
         guard CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return false
         }
@@ -871,8 +871,9 @@ struct DesktopCapture: Sendable {
             }
             let bundle = frontApp.bundleIdentifier ?? ""
             if AppTarget.blocked(bundle)
-                || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
-                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle) {
+                || (TurboPrivacyPolicy.isPrivacyEnforced
+                    && (EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                        || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle))) {
                 return false
             }
         }
@@ -1221,10 +1222,11 @@ struct DesktopCapture: Sendable {
         try Task.checkCancellation()
         guard AXIsProcessTrusted(),CGPreflightScreenCaptureAccess() else { throw DiveError("请在「权限」开启屏幕录制和辅助功能。") }
         if frame.isIsolatedUnderlay {
-            guard !IsSecureEventInputEnabled() else { throw DiveError("安全输入已开启，无法继续。") }
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { throw DiveError("安全输入已开启，无法继续。") }
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
             guard front == getpid() || front == frame.pid,
-                  let top = topWindow(in:windows(), owner:nil, excluding:getpid()), top.shared,
+                  let top = topWindow(in:windows(), owner:nil, excluding:getpid()),
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || top.shared),
                   top.pid == frame.pid, top.window.id == frame.windowID,
                   top.window.bounds.close(to:frame.effectiveWindowBounds, tolerance:0.5)
             else { throw DiveError("开麦时的目标窗口已改变，已停止使用原画面。") }
@@ -1248,7 +1250,7 @@ struct DesktopCapture: Sendable {
             return
         }
         if frame.isDesktop {
-            guard !IsSecureEventInputEnabled() else { throw DiveError("安全输入已开启，无法继续。") }
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { throw DiveError("安全输入已开启，无法继续。") }
             if let point {
                 guard frame.bounds.contains(point) else { throw DiveError("目标位置已超出当前桌面范围。") }
                 try verifyDesktopTargetOwnership(frame, point: point)
@@ -1439,45 +1441,70 @@ struct DesktopCapture: Sendable {
     private func captureDesktop(requestedPID:pid_t,limit:Int,quality:Double,notBeforeNs:UInt64=0) async throws -> Observation {
         try Task.checkCancellation()
         guard CGPreflightScreenCaptureAccess(),AXIsProcessTrusted() else { throw DiveError("需要屏幕录制与辅助功能权限。") }
-        guard !IsSecureEventInputEnabled(), !AudioInputGuard.shared.isScreenLocked else { throw WindowTransition.focusUnavailable }
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !AudioInputGuard.shared.isScreenLocked else { throw WindowTransition.focusUnavailable }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
-        let effectivePID: pid_t
-        let bundle: String
-        let appName: String
+        var resolvedPID: pid_t
+        var resolvedBundle: String
+        var resolvedAppName: String
         if let frontApp, frontApp.processIdentifier != getpid(), !AppTarget.blocked(frontApp.bundleIdentifier ?? "") {
-            effectivePID = frontApp.processIdentifier
-            bundle = frontApp.bundleIdentifier ?? ""
-            appName = frontApp.localizedName ?? (bundle.isEmpty ? "桌面" : bundle)
+            resolvedPID = frontApp.processIdentifier
+            resolvedBundle = frontApp.bundleIdentifier ?? ""
+            resolvedAppName = frontApp.localizedName ?? (resolvedBundle.isEmpty ? "桌面" : resolvedBundle)
         } else if requestedPID > 0, requestedPID != getpid(),
                   let reqApp = NSRunningApplication(processIdentifier: requestedPID),
                   !reqApp.isTerminated,
                   !AppTarget.blocked(reqApp.bundleIdentifier ?? "") {
-            effectivePID = requestedPID
-            bundle = reqApp.bundleIdentifier ?? ""
-            appName = reqApp.localizedName ?? (bundle.isEmpty ? "桌面" : bundle)
+            resolvedPID = requestedPID
+            resolvedBundle = reqApp.bundleIdentifier ?? ""
+            resolvedAppName = reqApp.localizedName ?? (resolvedBundle.isEmpty ? "桌面" : resolvedBundle)
         } else {
-            effectivePID = 0
-            bundle = ""
-            appName = "桌面"
+            resolvedPID = 0
+            resolvedBundle = ""
+            resolvedAppName = "桌面"
         }
 
         // While our menu owns focus, the app underneath is inactive. Its AX
         // focused window can be nil or a different window of the same app.
-        let ownMenu = frontApp?.processIdentifier == getpid() && requestedPID > 0
+        var resolvedOwnMenu = frontApp?.processIdentifier == getpid() && requestedPID > 0
         let frontWin: Window?
-        if ownMenu {
-            guard effectivePID == requestedPID else { throw WindowTransition.focusUnavailable }
-            let ownMenuFocusClear = await inspector.focusProtectionAsync(pid: 0) == .clear
-            guard ownMenuFocusClear,
-                  let app = NSRunningApplication(processIdentifier:effectivePID),
-                  app.activationPolicy == .regular, !app.isHidden,
-                  let top = Self.topWindow(in:Self.windows(), owner:nil, excluding:getpid()),
-                  top.pid == effectivePID, top.shared else { throw WindowTransition.focusUnavailable }
-            frontWin = top.window
+        if resolvedOwnMenu {
+            let requestedApp = NSRunningApplication(processIdentifier: requestedPID)
+            let requestedBlocked = requestedPID == getpid()
+                || (requestedApp.map { AppTarget.blocked($0.bundleIdentifier ?? "") } ?? false)
+            guard !requestedBlocked else { throw WindowTransition.focusUnavailable }
+            let ownMenuFocusClear: Bool
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                ownMenuFocusClear = await inspector.focusProtectionAsync(pid: 0) == .clear
+            } else {
+                ownMenuFocusClear = true
+            }
+            guard ownMenuFocusClear else { throw WindowTransition.focusUnavailable }
+            if let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: getpid()) {
+                guard resolvedPID == requestedPID,
+                      let app = NSRunningApplication(processIdentifier: resolvedPID),
+                      app.activationPolicy == .regular, !app.isHidden,
+                      top.pid == resolvedPID,
+                      (!TurboPrivacyPolicy.isPrivacyEnforced || top.shared) else {
+                    throw WindowTransition.focusUnavailable
+                }
+                frontWin = top.window
+            } else {
+                // Genuinely empty desktop (zero visible normal non-AirCue windows):
+                // fall back cleanly to empty-desktop SC.desktop excluding ownApps.
+                resolvedOwnMenu = false
+                resolvedPID = 0
+                resolvedBundle = ""
+                resolvedAppName = "桌面"
+                frontWin = nil
+            }
         } else {
-            frontWin = effectivePID > 0 ? Self.window(for:effectivePID) : nil
+            frontWin = resolvedPID > 0 ? Self.window(for: resolvedPID) : nil
         }
+        let ownMenu = resolvedOwnMenu
+        let effectivePID = resolvedPID
+        let bundle = resolvedBundle
+        let appName = resolvedAppName
         if ownMenu {
             shareableCache.invalidate()
         }
@@ -1511,19 +1538,23 @@ struct DesktopCapture: Sendable {
                 )
                 try Task.checkCancellation()
                 let ax = await context
-                guard !AudioInputGuard.shared.isScreenLocked,
-                      !ax.secure,
-                      !IsSecureEventInputEnabled() else {
+                guard !AudioInputGuard.shared.isScreenLocked else {
                     throw DiveError("检测到安全输入，已停止。")
                 }
-                let canSkipPostFocusProtection = ax.axReadable
-                    && ax.axFocusQueryClean
-                    && !ax.focusedRole.isEmpty
-                    && !ax.secure
-                    && !IsSecureEventInputEnabled()
-                if effectivePID > 0 && !canSkipPostFocusProtection,
-                   await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
-                    throw DiveError("检测到安全输入，已停止。")
+                if TurboPrivacyPolicy.isPrivacyEnforced {
+                    guard !ax.secure,
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
+                        throw DiveError("检测到安全输入，已停止。")
+                    }
+                    let canSkipPostFocusProtection = ax.axReadable
+                        && ax.axFocusQueryClean
+                        && !ax.focusedRole.isEmpty
+                        && !ax.secure
+                        && !TurboPrivacyPolicy.isLiveSecureInputBlocked()
+                    if effectivePID > 0 && !canSkipPostFocusProtection,
+                       await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
+                        throw DiveError("检测到安全输入，已停止。")
+                    }
                 }
                 let frame = Observation(
                     pid: effectivePID,
@@ -1543,7 +1574,7 @@ struct DesktopCapture: Sendable {
                 )
                 try Self.ensure(frame)
                 if replyBackdrop != nil,
-                   !frame.ax.secure,
+                   (!TurboPrivacyPolicy.isPrivacyEnforced || !frame.ax.secure),
                    !AudioInputGuard.shared.isScreenLocked,
                    isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: fastDisplayBounds) {
                     replyBackdrop?.offer(frame.picture.sample, width: Picture.sampleWidth, height: Picture.sampleHeight,
@@ -1571,12 +1602,14 @@ struct DesktopCapture: Sendable {
                   target.isOnScreen, target.owningApplication?.processID == effectivePID,
                   target.frame.close(to:frontWin.bounds,tolerance:1) else { throw WindowTransition.notShared }
             underlayTarget = target
-            let axFrontTitle = await inspector.focusInfoAsync(pid: effectivePID).title?.trimmed ?? ""
-            let targetTitle = (target.title ?? "").trimmed
-            if !axFrontTitle.isEmpty {
-                ownMenuFrontTitle = axFrontTitle
-            } else if !targetTitle.isEmpty {
-                ownMenuFrontTitle = targetTitle
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                let axFrontTitle = await inspector.focusInfoAsync(pid: effectivePID).title?.trimmed ?? ""
+                let targetTitle = (target.title ?? "").trimmed
+                if !axFrontTitle.isEmpty {
+                    ownMenuFrontTitle = axFrontTitle
+                } else if !targetTitle.isEmpty {
+                    ownMenuFrontTitle = targetTitle
+                }
             }
         } else {
             underlayTarget = nil
@@ -1584,13 +1617,18 @@ struct DesktopCapture: Sendable {
         let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
         let preDisplaySafe: Bool
         if ownMenu {
-            preDisplaySafe = ownApps.contains(where: { $0.processID == ownPID })
-                && VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
-                    ownPID: ownPID,
-                    displayBounds: displayBounds,
-                    excludingNotificationBundles: false,
-                    frontmostWindowContext: (pid: effectivePID, title: ownMenuFrontTitle)
-                )
+            let ownExcluded = ownApps.contains(where: { $0.processID == ownPID })
+            if TurboPrivacyPolicy.isRuntimeUnrestricted {
+                preDisplaySafe = ownExcluded
+            } else {
+                preDisplaySafe = ownExcluded
+                    && VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                        ownPID: ownPID,
+                        displayBounds: displayBounds,
+                        excludingNotificationBundles: false,
+                        frontmostWindowContext: (pid: effectivePID, title: ownMenuFrontTitle)
+                    )
+            }
         } else {
             preDisplaySafe = false
         }
@@ -1617,7 +1655,7 @@ struct DesktopCapture: Sendable {
                 try Task.checkCancellation()
                 guard CGPreflightScreenCaptureAccess(),
                       AXIsProcessTrusted(),
-                      !IsSecureEventInputEnabled(),
+                      !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       !AudioInputGuard.shared.isScreenLocked else {
                     throw WindowTransition.changing
                 }
@@ -1645,7 +1683,7 @@ struct DesktopCapture: Sendable {
                 try Task.checkCancellation()
                 guard CGPreflightScreenCaptureAccess(),
                       AXIsProcessTrusted(),
-                      !IsSecureEventInputEnabled(),
+                      !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       !AudioInputGuard.shared.isScreenLocked else {
                     throw WindowTransition.changing
                 }
@@ -1653,59 +1691,63 @@ struct DesktopCapture: Sendable {
         }
         try Task.checkCancellation()
         let ax = await context
-        guard !AudioInputGuard.shared.isScreenLocked,
-              !ax.secure,
-              !IsSecureEventInputEnabled() else {
+        guard !AudioInputGuard.shared.isScreenLocked else {
             throw DiveError("检测到安全输入，已停止。")
         }
-        if ownMenu, await inspector.focusProtectionAsync(pid: 0) != .clear {
-            throw DiveError("检测到安全输入，已停止。")
-        }
-        let canSkipPostFocusProtection = ax.axReadable
-            && ax.axFocusQueryClean
-            && !ax.focusedRole.isEmpty
-            && !ax.secure
-            && !IsSecureEventInputEnabled()
-        if effectivePID > 0 && !canSkipPostFocusProtection,
-           await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
-            throw DiveError("检测到安全输入，已停止。")
-        }
-        if ownMenu, preDisplaySafe, let underlayTarget {
-            let resolvedTitle = ax.windowTitle.trimmed.isEmpty ? ownMenuFrontTitle : ax.windowTitle
-            let postDisplaySafe = !ax.secure
-                && VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
-                    ownPID: ownPID,
-                    displayBounds: displayBounds,
-                    excludingNotificationBundles: false,
-                    frontmostWindowContext: (pid: effectivePID, title: resolvedTitle)
-                )
-            if !postDisplaySafe {
-                usedIsolatedWindow = true
-                captureTicks = DispatchTime.now().uptimeNanoseconds
-                let winSize = Self.dimensions(winBounds, limit: limit)
-                (cg, route, limited) = try await WindowFrames.capture(
-                    window: underlayTarget,
-                    available: available,
-                    size: winSize
-                ) {
-                    try Task.checkCancellation()
-                    guard CGPreflightScreenCaptureAccess(),
-                          AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
-                          !AudioInputGuard.shared.isScreenLocked else {
-                        throw WindowTransition.changing
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !ax.secure,
+                  !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
+                throw DiveError("检测到安全输入，已停止。")
+            }
+            if ownMenu, await inspector.focusProtectionAsync(pid: 0) != .clear {
+                throw DiveError("检测到安全输入，已停止。")
+            }
+            let canSkipPostFocusProtection = ax.axReadable
+                && ax.axFocusQueryClean
+                && !ax.focusedRole.isEmpty
+                && !ax.secure
+                && !TurboPrivacyPolicy.isLiveSecureInputBlocked()
+            if effectivePID > 0 && !canSkipPostFocusProtection,
+               await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
+                throw DiveError("检测到安全输入，已停止。")
+            }
+            if ownMenu, preDisplaySafe, let underlayTarget {
+                let resolvedTitle = ax.windowTitle.trimmed.isEmpty ? ownMenuFrontTitle : ax.windowTitle
+                let postDisplaySafe = !ax.secure
+                    && VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                        ownPID: ownPID,
+                        displayBounds: displayBounds,
+                        excludingNotificationBundles: false,
+                        frontmostWindowContext: (pid: effectivePID, title: resolvedTitle)
+                    )
+                if !postDisplaySafe {
+                    usedIsolatedWindow = true
+                    captureTicks = DispatchTime.now().uptimeNanoseconds
+                    let winSize = Self.dimensions(winBounds, limit: limit)
+                    (cg, route, limited) = try await WindowFrames.capture(
+                        window: underlayTarget,
+                        available: available,
+                        size: winSize
+                    ) {
+                        try Task.checkCancellation()
+                        guard CGPreflightScreenCaptureAccess(),
+                              AXIsProcessTrusted(),
+                              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+                              !AudioInputGuard.shared.isScreenLocked else {
+                            throw WindowTransition.changing
+                        }
                     }
-                }
-                try Task.checkCancellation()
-                guard !AudioInputGuard.shared.isScreenLocked,
-                      !IsSecureEventInputEnabled() else {
-                    throw DiveError("检测到安全输入，已停止。")
-                }
-                if await inspector.focusProtectionAsync(pid: 0) != .clear {
-                    throw DiveError("检测到安全输入，已停止。")
-                }
-                if effectivePID > 0, await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
-                    throw DiveError("检测到安全输入，已停止。")
+                    try Task.checkCancellation()
+                    guard !AudioInputGuard.shared.isScreenLocked,
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
+                        throw DiveError("检测到安全输入，已停止。")
+                    }
+                    if await inspector.focusProtectionAsync(pid: 0) != .clear {
+                        throw DiveError("检测到安全输入，已停止。")
+                    }
+                    if effectivePID > 0, await inspector.focusProtectionAsync(pid: effectivePID) == .protected {
+                        throw DiveError("检测到安全输入，已停止。")
+                    }
                 }
             }
         }
@@ -1730,15 +1772,17 @@ struct DesktopCapture: Sendable {
             captureRoute: ownMenu
                 ? (usedIsolatedWindow ? "SC.underlay.window" : route.replacingOccurrences(of: "SC.desktop", with: "SC.underlay"))
                 : route,
-            limitedSharing: limited,
+            limitedSharing: TurboPrivacyPolicy.isRuntimeUnrestricted ? false : limited,
             isDesktop: isDesktop,
             isIsolatedUnderlay: ownMenu,
             windowBounds: winBounds,
             capturedTicks: captureTicks
         )
         try Self.ensure(frame)
-        if replyBackdrop != nil, !limited, !ownMenu, ownApps.contains(where: { $0.processID == ownPID }),
-           !frame.ax.secure,
+        if replyBackdrop != nil,
+           (TurboPrivacyPolicy.isRuntimeUnrestricted || !limited),
+           !ownMenu, ownApps.contains(where: { $0.processID == ownPID }),
+           (!TurboPrivacyPolicy.isPrivacyEnforced || !frame.ax.secure),
            !AudioInputGuard.shared.isScreenLocked,
            isBackdropSurfaceSafe(ownPID: ownPID, displayBounds: displayBounds) {
             replyBackdrop?.offer(frame.picture.sample, width: Picture.sampleWidth, height: Picture.sampleHeight,
@@ -1752,7 +1796,7 @@ struct DesktopCapture: Sendable {
     ) -> (pid: pid_t, window: Window, bundle: String, title: String)? {
         guard CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return nil
         }
@@ -1770,9 +1814,9 @@ struct DesktopCapture: Sendable {
             guard requestedPID == 0 || fPID == requestedPID else { return nil }
             guard let frontWin = Self.window(for: fPID),
                   frontWin.id != 0,
-                  !frontWin.reportedUnshared,
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || !frontWin.reportedUnshared),
                   let top = Self.topWindow(in: rows, owner: nil, excluding: ownPID),
-                  top.shared,
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || top.shared),
                   top.pid == fPID,
                   top.window.id == frontWin.id else {
                 return nil
@@ -1784,15 +1828,15 @@ struct DesktopCapture: Sendable {
         } else {
             // Own process is frontmost (or no front app): only allow explicit requestedPID whose top window is shared.
             guard requestedPID > 0, requestedPID != ownPID,
-                  inspector.focusProtection(pid: 0) == .clear,
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || inspector.focusProtection(pid: 0) == .clear),
                   let reqApp = NSRunningApplication(processIdentifier: requestedPID),
                   reqApp.activationPolicy == .regular,
                   !reqApp.isHidden,
                   let top = Self.topWindow(in: rows, owner: nil, excluding: ownPID),
-                  top.shared,
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || top.shared),
                   top.pid == requestedPID,
                   top.window.id != 0,
-                  !top.window.reportedUnshared else {
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || !top.window.reportedUnshared) else {
                 return nil
             }
             effectivePID = requestedPID
@@ -1803,15 +1847,17 @@ struct DesktopCapture: Sendable {
 
         guard !bundle.isEmpty,
               !AppTarget.blocked(bundle),
-              !EpisodicFrameArchive.isProtectedVaultBundle(bundle) else {
+              (!TurboPrivacyPolicy.isPrivacyEnforced || !EpisodicFrameArchive.isProtectedVaultBundle(bundle)) else {
             return nil
         }
         // Fail-closed protection check (must be `.clear`, never `.unavailable` or `.protected`) + window-root AXProtectedContent.
         let focus = inspector.focusInfo(pid: effectivePID)
-        guard inspector.focusProtection(pid: effectivePID) == .clear,
-              inspector.focusProtection(pid: 0) != .protected,
-              !focus.secure else {
-            return nil
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard inspector.focusProtection(pid: effectivePID) == .clear,
+                  inspector.focusProtection(pid: 0) != .protected,
+                  !focus.secure else {
+                return nil
+            }
         }
         let cgWindowTitle = (rows.first(where: { ($0[kCGWindowNumber as String] as? CGWindowID) == targetWin.id })?[kCGWindowName as String] as? String ?? "").trimmed
         let axWindowTitle = focus.title?.trimmed ?? ""
@@ -1819,25 +1865,27 @@ struct DesktopCapture: Sendable {
         // Enforce all 6 layers of PrivacySurfacePolicy (Incognito/Private windows, 2FA/OTP/password titles,
         // system auth daemons, password vaults, secure text fields, live Secure Event Input) so background/planning
         // probes never capture ephemeral-only privacy surfaces.
-        guard !PrivacySurfacePolicy.isEphemeralOnly(
-                  bundle: bundle,
-                  windowTitle: resolvedTitle,
-                  axSecure: focus.secure,
-                  focusedRole: focus.role,
-                  limitedSharing: false,
-                  focusProtected: false,
-                  checkLiveSecureInput: true
-              ),
-              cgWindowTitle.isEmpty || cgWindowTitle == resolvedTitle || !PrivacySurfacePolicy.isEphemeralOnly(
-                  bundle: bundle,
-                  windowTitle: cgWindowTitle,
-                  axSecure: focus.secure,
-                  focusedRole: focus.role,
-                  limitedSharing: false,
-                  focusProtected: false,
-                  checkLiveSecureInput: true
-              ) else {
-            return nil
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(
+                      bundle: bundle,
+                      windowTitle: resolvedTitle,
+                      axSecure: focus.secure,
+                      focusedRole: focus.role,
+                      limitedSharing: false,
+                      focusProtected: false,
+                      checkLiveSecureInput: true
+                  ),
+                  cgWindowTitle.isEmpty || cgWindowTitle == resolvedTitle || !PrivacySurfacePolicy.isEphemeralOnly(
+                      bundle: bundle,
+                      windowTitle: cgWindowTitle,
+                      axSecure: focus.secure,
+                      focusedRole: focus.role,
+                      limitedSharing: false,
+                      focusProtected: false,
+                      checkLiveSecureInput: true
+                  ) else {
+                return nil
+            }
         }
         return (effectivePID, targetWin, bundle, resolvedTitle)
     }
@@ -1846,7 +1894,8 @@ struct DesktopCapture: Sendable {
     /// bind to the top non-AirCue window, subject to the normal probe checks.
     static func circleWindow() -> (pid: pid_t, window: Window)? {
         guard let top = topWindow(in: windows(), owner: nil, excluding: getpid()),
-              top.shared, top.pid > 0, let front = NSWorkspace.shared.frontmostApplication,
+              (!TurboPrivacyPolicy.isPrivacyEnforced || top.shared),
+              top.pid > 0, let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier == top.pid || front.processIdentifier == getpid() else { return nil }
         return (top.pid, top.window)
     }
@@ -1855,7 +1904,7 @@ struct DesktopCapture: Sendable {
         try Task.checkCancellation()
         guard CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             throw DiveError("当前窗口不再可用。")
         }
@@ -1870,15 +1919,17 @@ struct DesktopCapture: Sendable {
         let ax: AXContext
         if !ownIsFront {
             let capturedAX = await snapshot(pid: pid, bounds: window.bounds)
-            let zeroAXEligible = !capturedAX.axReadable || !capturedAX.axFocusQueryClean
-            if zeroAXEligible {
-                guard !capturedAX.secure,
-                      inspector.focusProtection(pid: pid) == .clear else {
-                    throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
-                }
-            } else {
-                guard !capturedAX.secure else {
-                    throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                let zeroAXEligible = !capturedAX.axReadable || !capturedAX.axFocusQueryClean
+                if zeroAXEligible {
+                    guard !capturedAX.secure,
+                          inspector.focusProtection(pid: pid) == .clear else {
+                        throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+                    }
+                } else {
+                    guard !capturedAX.secure else {
+                        throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+                    }
                 }
             }
             let effectiveTitle = capturedAX.windowTitle.trimmed.isEmpty ? preSurface.title : capturedAX.windowTitle
@@ -1906,23 +1957,27 @@ struct DesktopCapture: Sendable {
             )
         } else {
             let focus = inspector.focusInfo(pid: pid)
-            guard !focus.secure else {
-                throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !focus.secure else {
+                    throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+                }
             }
             ax = AXContext(windowTitle: preSurface.title, windowFrame: window.bounds, items: [],
                            focusedRole: focus.role, secure: false, focusedFrame: focus.frame)
         }
         let resolvedTitle = ax.windowTitle.isEmpty ? preSurface.title : ax.windowTitle
-        guard !PrivacySurfacePolicy.isEphemeralOnly(
-                  bundle: preSurface.bundle,
-                  windowTitle: resolvedTitle,
-                  axSecure: ax.secure,
-                  focusedRole: ax.focusedRole,
-                  limitedSharing: false,
-                  focusProtected: false,
-                  checkLiveSecureInput: true
-              ) else {
-            throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(
+                      bundle: preSurface.bundle,
+                      windowTitle: resolvedTitle,
+                      axSecure: ax.secure,
+                      focusedRole: ax.focusedRole,
+                      limitedSharing: false,
+                      focusProtected: false,
+                      checkLiveSecureInput: true
+                  ) else {
+                throw DiveError("检测到安全输入或隐私内容，已停止圈选。")
+            }
         }
 
         let settings = Self.visualSettings(prefs)
@@ -1935,7 +1990,9 @@ struct DesktopCapture: Sendable {
             throw DiveError("当前窗口不再可用。")
         }
         let displaySafe: Bool
-        if let hardGuards = checkBackdropHardGuards(ownPID: ownPID) {
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            displaySafe = !AudioInputGuard.shared.isScreenLocked
+        } else if let hardGuards = checkBackdropHardGuards(ownPID: ownPID) {
             displaySafe = VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
                 ownPID: ownPID,
                 displayBounds: display.frame,
@@ -1980,12 +2037,12 @@ struct DesktopCapture: Sendable {
                     try Task.checkCancellation()
                     guard CGPreflightScreenCaptureAccess(),
                           AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           !AudioInputGuard.shared.isScreenLocked else {
                         throw WindowTransition.changing
                     }
                 }
-            ), !limited else {
+            ), (!TurboPrivacyPolicy.isPrivacyEnforced || !limited) else {
                 throw DiveError("当前窗口不再可用。")
             }
             cg = captured
@@ -2003,12 +2060,12 @@ struct DesktopCapture: Sendable {
                     try Task.checkCancellation()
                     guard CGPreflightScreenCaptureAccess(),
                           AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           !AudioInputGuard.shared.isScreenLocked else {
                         throw WindowTransition.changing
                     }
                 }
-            ), !limited else {
+            ), (!TurboPrivacyPolicy.isPrivacyEnforced || !limited) else {
                 throw DiveError("当前窗口不再可用。")
             }
             cg = captured
@@ -2016,7 +2073,7 @@ struct DesktopCapture: Sendable {
 
         // Post-capture TOCTOU verification: reject if window/focus/privacy changed mid-capture.
         guard !Task.isCancelled,
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked,
               let postSurface = validateProbeSurface(requestedPID: pid, ownPID: ownPID),
               postSurface.pid == pid, postSurface.window.id == window.id, postSurface.bundle == preSurface.bundle,
@@ -2108,12 +2165,12 @@ struct DesktopCapture: Sendable {
                     try Task.checkCancellation()
                     guard CGPreflightScreenCaptureAccess(),
                           AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           !AudioInputGuard.shared.isScreenLocked else {
                         throw WindowTransition.changing
                     }
                 }
-            ), !limited else {
+            ), (!TurboPrivacyPolicy.isPrivacyEnforced || !limited) else {
                 return false
             }
             guard !Task.isCancelled,
@@ -2155,12 +2212,12 @@ struct DesktopCapture: Sendable {
             }
             let ownApps = available.applications.filter { $0.processID == ownPID }
             guard ownApps.contains(where: { $0.processID == ownPID }),
-                  VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
+                  (!TurboPrivacyPolicy.isPrivacyEnforced || VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
                       ownPID: ownPID,
                       displayBounds: display.frame,
                       excludingNotificationBundles: false,
                       frontmostWindowContext: (pid: frame.pid, title: preSurface.title)
-                  ) else {
+                  )) else {
                 return false
             }
             let excluded = available.windows.filter { $0.owningApplication?.processID == ownPID }
@@ -2175,12 +2232,12 @@ struct DesktopCapture: Sendable {
                     try Task.checkCancellation()
                     guard CGPreflightScreenCaptureAccess(),
                           AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           !AudioInputGuard.shared.isScreenLocked else {
                         throw WindowTransition.changing
                     }
                 }
-            ), !limited else {
+            ), (!TurboPrivacyPolicy.isPrivacyEnforced || !limited) else {
                 return false
             }
             guard !Task.isCancelled,
@@ -2218,9 +2275,12 @@ struct DesktopCapture: Sendable {
         guard !Task.isCancelled,
               CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return nil
+        }
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            return BackdropHardGuardOutcome(frontmostContext: nil)
         }
         guard inspector.focusProtection(pid: 0) == .clear else {
             return nil
@@ -2246,6 +2306,7 @@ struct DesktopCapture: Sendable {
 
     private func isBackdropSurfaceSafe(ownPID: pid_t, displayBounds: CGRect) -> Bool {
         guard let hardGuards = checkBackdropHardGuards(ownPID: ownPID) else { return false }
+        guard TurboPrivacyPolicy.isPrivacyEnforced else { return true }
         return VisibleWindowPrivacySweep.evaluateBackdropContrast(
             ownPID: ownPID,
             displayBounds: displayBounds,
@@ -2265,7 +2326,7 @@ struct DesktopCapture: Sendable {
               screenRect.maxX.isFinite, screenRect.maxY.isFinite,
               CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return
         }
@@ -2284,12 +2345,14 @@ struct DesktopCapture: Sendable {
         }
         guard let preGuards = checkBackdropHardGuards(ownPID: ownPID) else { return }
 
-        let verdict = VisibleWindowPrivacySweep.evaluateBackdropContrast(
-            ownPID: ownPID,
-            displayBounds: display.frame,
-            sampleRect: screenRect,
-            frontmostWindowContext: preGuards.frontmostContext
-        )
+        let verdict: BackdropSafetyVerdict = TurboPrivacyPolicy.isRuntimeUnrestricted
+            ? .displaySafe
+            : VisibleWindowPrivacySweep.evaluateBackdropContrast(
+                ownPID: ownPID,
+                displayBounds: display.frame,
+                sampleRect: screenRect,
+                frontmostWindowContext: preGuards.frontmostContext
+            )
         let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
 
         switch verdict {
@@ -2313,12 +2376,13 @@ struct DesktopCapture: Sendable {
             let captureTicks = DispatchTime.now().uptimeNanoseconds
             guard !Task.isCancelled,
                   let postGuards = checkBackdropHardGuards(ownPID: ownPID),
-                  VisibleWindowPrivacySweep.evaluateBackdropContrast(
-                      ownPID: ownPID,
-                      displayBounds: display.frame,
-                      sampleRect: screenRect,
-                      frontmostWindowContext: postGuards.frontmostContext
-                  ) == .displaySafe,
+                  (!TurboPrivacyPolicy.isPrivacyEnforced
+                      || VisibleWindowPrivacySweep.evaluateBackdropContrast(
+                          ownPID: ownPID,
+                          displayBounds: display.frame,
+                          sampleRect: screenRect,
+                          frontmostWindowContext: postGuards.frontmostContext
+                      ) == .displaySafe),
                   let luma = try? Picture.luma(cg, width: Picture.sampleWidth, height: Picture.sampleHeight) else {
                 return
             }
@@ -2449,12 +2513,12 @@ struct DesktopCapture: Sendable {
                     try Task.checkCancellation()
                     guard CGPreflightScreenCaptureAccess(),
                           AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           !AudioInputGuard.shared.isScreenLocked else {
                         throw WindowTransition.changing
                     }
                 }
-            ), !limited else { return nil }
+            ), (!TurboPrivacyPolicy.isPrivacyEnforced || !limited) else { return nil }
             cg = shot
             guard let computed = try? Picture.luma(cg, width: 320, height: 200) else { return nil }
             luma = computed
@@ -2534,7 +2598,7 @@ struct DesktopCapture: Sendable {
         guard !Task.isCancelled,
               CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return nil
         }
@@ -2555,31 +2619,33 @@ struct DesktopCapture: Sendable {
             }
             if let app = NSRunningApplication(processIdentifier: pid) {
                 let bundle = app.bundleIdentifier ?? ""
-                if !bundle.isEmpty && (AppTarget.blocked(bundle) || EpisodicFrameArchive.isProtectedVaultBundle(bundle)) {
+                if !bundle.isEmpty && (AppTarget.blocked(bundle) || (TurboPrivacyPolicy.isPrivacyEnforced && EpisodicFrameArchive.isProtectedVaultBundle(bundle))) {
                     return nil
                 }
             }
-            guard inspector.focusProtection(pid: pid) == .clear,
-                  inspector.focusProtection(pid: 0) != .protected,
-                  !inspector.focusInfo(pid: pid).secure else {
-                return nil
-            }
-            if windowID != 0, Window(id: windowID, bounds: windowBounds).reportedUnshared {
-                return nil
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard inspector.focusProtection(pid: pid) == .clear,
+                      inspector.focusProtection(pid: 0) != .protected,
+                      !inspector.focusInfo(pid: pid).secure else {
+                    return nil
+                }
+                if windowID != 0, Window(id: windowID, bounds: windowBounds).reportedUnshared {
+                    return nil
+                }
             }
             if ownMenu {
                 // Mirror captureDesktop: while AirCue's menu/overlay owns focus, verify the
                 // underlay window is still the topmost shared non-AirCue window before isolating it.
-                guard inspector.focusProtection(pid: 0) == .clear,
+                guard (!TurboPrivacyPolicy.isPrivacyEnforced || inspector.focusProtection(pid: 0) == .clear),
                       let app = NSRunningApplication(processIdentifier: pid),
                       app.activationPolicy == .regular, !app.isHidden,
                       let top = Self.topWindow(in: Self.windows(), owner: nil, excluding: ownPID),
-                      top.pid == pid, top.shared,
+                      top.pid == pid, (!TurboPrivacyPolicy.isPrivacyEnforced || top.shared),
                       (windowID == 0 || top.window.id == windowID) else {
                     return nil
                 }
             }
-        } else {
+        } else if TurboPrivacyPolicy.isPrivacyEnforced {
             guard inspector.focusProtection(pid: 0) != .protected else { return nil }
         }
 
@@ -2629,7 +2695,7 @@ struct DesktopCapture: Sendable {
                 try Task.checkCancellation()
                 guard CGPreflightScreenCaptureAccess(),
                       AXIsProcessTrusted(),
-                      !IsSecureEventInputEnabled(),
+                      !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       !AudioInputGuard.shared.isScreenLocked else {
                     throw WindowTransition.changing
                 }
@@ -2640,7 +2706,7 @@ struct DesktopCapture: Sendable {
 
         // Post-capture TOCTOU security check
         guard !Task.isCancelled,
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return nil
         }
@@ -2649,9 +2715,11 @@ struct DesktopCapture: Sendable {
                frontPID != pid && frontPID != ownPID {
                 return nil
             }
-            guard inspector.focusProtection(pid: pid) == .clear,
-                  inspector.focusProtection(pid: 0) != .protected else {
-                return nil
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard inspector.focusProtection(pid: pid) == .clear,
+                      inspector.focusProtection(pid: 0) != .protected else {
+                    return nil
+                }
             }
         }
         return NativeROICapture(image: cg, roiGlobal: alignedGlobal, backingScale: scale)
@@ -2670,7 +2738,7 @@ struct DesktopCapture: Sendable {
         guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
             throw DiveError("需要屏幕录制与辅助功能权限。")
         }
-        guard !IsSecureEventInputEnabled(), !AudioInputGuard.shared.isScreenLocked else {
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !AudioInputGuard.shared.isScreenLocked else {
             throw WindowTransition.focusUnavailable
         }
         let ownPID = getpid()
@@ -2733,12 +2801,12 @@ struct DesktopCapture: Sendable {
                     try Task.checkCancellation()
                     guard CGPreflightScreenCaptureAccess(),
                           AXIsProcessTrusted(),
-                          !IsSecureEventInputEnabled(),
+                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           !AudioInputGuard.shared.isScreenLocked else {
                         throw WindowTransition.changing
                     }
                 }
-                guard !limited else {
+                guard !TurboPrivacyPolicy.isPrivacyEnforced || !limited else {
                     throw WindowTransition.notShared
                 }
                 fullCG = shot
@@ -2794,11 +2862,12 @@ struct DesktopCapture: Sendable {
         matching previous: Observation,
         notBeforeNs: UInt64
     ) -> EarlyPostActionCapture? {
-        guard !IsSecureEventInputEnabled(),
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked,
-              !previous.ax.secure,
-              !previous.limitedSharing,
-              !PrivacySurfacePolicy.isEphemeralOnly(frame: previous),
+              (!TurboPrivacyPolicy.isPrivacyEnforced
+                  || (!previous.ax.secure
+                      && !previous.limitedSharing
+                      && !PrivacySurfacePolicy.isEphemeralOnly(frame: previous))),
               previous.pid > 0,
               previous.pid != getpid(),
               Self.isCaptureRingSurfaceSafe(),
@@ -2936,24 +3005,28 @@ struct DesktopCapture: Sendable {
         }
 
         // Post-pull privacy / TOCTOU checks using lightweight focus metadata only (no full AX crawl).
-        let focus = inspector.focusInfo(pid: previous.pid)
-        let liveTitle = focus.title?.trimmed ?? ""
-        let effectiveTitle = liveTitle.isEmpty ? previous.ax.windowTitle : liveTitle
         guard Self.isCaptureRingSurfaceSafe(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.pid,
-              inspector.focusProtection(pid: previous.pid) == .clear,
-              inspector.focusProtection(pid: 0) != .protected,
-              !focus.secure,
-              !PrivacySurfacePolicy.isEphemeralOnly(
-                  bundle: previous.bundle,
-                  windowTitle: effectiveTitle,
-                  axSecure: focus.secure,
-                  focusedRole: focus.role,
-                  checkLiveSecureInput: true
-              ),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return nil
+        }
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            let focus = inspector.focusInfo(pid: previous.pid)
+            let liveTitle = focus.title?.trimmed ?? ""
+            let effectiveTitle = liveTitle.isEmpty ? previous.ax.windowTitle : liveTitle
+            guard inspector.focusProtection(pid: previous.pid) == .clear,
+                  inspector.focusProtection(pid: 0) != .protected,
+                  !focus.secure,
+                  !PrivacySurfacePolicy.isEphemeralOnly(
+                      bundle: previous.bundle,
+                      windowTitle: effectiveTitle,
+                      axSecure: focus.secure,
+                      focusedRole: focus.role,
+                      checkLiveSecureInput: true
+                  ) else {
+                return nil
+            }
         }
 
         let obs = Observation(
@@ -2997,16 +3070,17 @@ struct DesktopCapture: Sendable {
     ) async -> LightPostActionProbe? {
         guard SpeedProfile.current == .ultraFast,
               frameRing.isRunning,
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked,
-              !before.ax.secure,
-              !before.limitedSharing,
               before.isDesktop,
               before.pid > 0,
               before.pid != getpid(),
               !AppTarget.blocked(before.bundle),
-              !EpisodicFrameArchive.isProtectedVaultBundle(before.bundle),
-              !PrivacySurfacePolicy.isEphemeralOnly(frame: before),
+              (!TurboPrivacyPolicy.isPrivacyEnforced
+                  || (!before.ax.secure
+                      && !before.limitedSharing
+                      && !EpisodicFrameArchive.isProtectedVaultBundle(before.bundle)
+                      && !PrivacySurfacePolicy.isEphemeralOnly(frame: before))),
               Self.isCaptureRingSurfaceSafe(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == before.pid,
               !before.bounds.isNull, !before.bounds.isEmpty,
@@ -3028,7 +3102,7 @@ struct DesktopCapture: Sendable {
               pulled.luma320x200.count == expectedSampleCount,
               before.picture.sample.count == expectedSampleCount,
               WindowFrames.hasContent(luma320x200: pulled.luma320x200),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked,
               Self.isCaptureRingSurfaceSafe(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == before.pid else {
@@ -3037,13 +3111,13 @@ struct DesktopCapture: Sendable {
 
         let focus = await inspector.focusInfoAsync(pid: before.pid)
         guard !Task.isCancelled,
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked,
               Self.isCaptureRingSurfaceSafe(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == before.pid else {
             return nil
         }
-        if focus.secure {
+        if TurboPrivacyPolicy.isPrivacyEnforced && focus.secure {
             return LightPostActionProbe(
                 luma: [],
                 capturedNs: pulled.capturedNs,
@@ -3061,14 +3135,16 @@ struct DesktopCapture: Sendable {
         guard liveTitle == before.ax.windowTitle.trimmed else {
             return nil
         }
-        guard !PrivacySurfacePolicy.isEphemeralOnly(
-            bundle: before.bundle,
-            windowTitle: liveTitle,
-            axSecure: focus.secure,
-            focusedRole: focus.role,
-            checkLiveSecureInput: true
-        ) else {
-            return nil
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(
+                bundle: before.bundle,
+                windowTitle: liveTitle,
+                axSecure: focus.secure,
+                focusedRole: focus.role,
+                checkLiveSecureInput: true
+            ) else {
+                return nil
+            }
         }
         return LightPostActionProbe(
             luma: pulled.luma320x200,
@@ -3093,8 +3169,7 @@ struct DesktopCapture: Sendable {
     /// cache mutation so live pre-click TOCTOU security checks remain unaffected.
     func prewarmHit(_ point: CGPoint, in frame: Observation) async {
         guard !Task.isCancelled,
-              !frame.ax.secure,
-              !frame.limitedSharing,
+              (!TurboPrivacyPolicy.isPrivacyEnforced || (!frame.ax.secure && !frame.limitedSharing)),
               point.x.isFinite, point.y.isFinite,
               frame.bounds.contains(point) else { return }
         let targetPID = frame.pid > 0 ? frame.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)

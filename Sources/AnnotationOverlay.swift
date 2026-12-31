@@ -141,14 +141,29 @@ private enum OverlayPalette {
     static let obsidianPill = Color(red: 20.0 / 255.0, green: 22.0 / 255.0, blue: 26.0 / 255.0)
     static let semanticGray = Color(red: 142.0 / 255.0, green: 142.0 / 255.0, blue: 147.0 / 255.0)
 
+    private static func normalizedHex(_ raw: String) -> String? {
+        guard raw.hasPrefix("#") else { return nil }
+        let hex = raw.dropFirst().lowercased()
+        guard hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        if hex.count == 3 {
+            var expanded = "#"
+            expanded.reserveCapacity(7)
+            for ch in hex {
+                expanded.append(ch)
+                expanded.append(ch)
+            }
+            return expanded
+        }
+        if hex.count == 6 || hex.count == 8 {
+            return "#" + hex
+        }
+        return nil
+    }
+
     static func canonicalColorName(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("#") {
-            let hex = trimmed.dropFirst()
-            if (hex.count == 6 || hex.count == 8), UInt64(hex, radix: 16) != nil {
-                return "#" + hex.lowercased()
-            }
-            return nil
+            return normalizedHex(trimmed)
         }
         let lower = trimmed.lowercased()
         switch lower {
@@ -191,9 +206,8 @@ private enum OverlayPalette {
         case "gray", "grey":
             return semanticGray
         default:
-            if lower.hasPrefix("#"), (lower.count == 7 || lower.count == 9),
-               let val = UInt64(lower.dropFirst(), radix: 16) {
-                if lower.count == 7 {
+            if let hex = normalizedHex(lower), let val = UInt64(hex.dropFirst(), radix: 16) {
+                if hex.count == 7 {
                     let r = Double((val >> 16) & 0xFF) / 255.0
                     let g = Double((val >> 8) & 0xFF) / 255.0
                     let b = Double(val & 0xFF) / 255.0
@@ -215,10 +229,9 @@ private enum OverlayPalette {
         if lower == "black" {
             return Color.white.opacity(0.86)
         }
-        if lower.hasPrefix("#"), (lower.count == 7 || lower.count == 9),
-           let val = UInt64(lower.dropFirst(), radix: 16) {
+        if let hex = normalizedHex(lower), let val = UInt64(hex.dropFirst(), radix: 16) {
             let r, g, b, a: Double
-            if lower.count == 7 {
+            if hex.count == 7 {
                 r = Double((val >> 16) & 0xFF) / 255.0
                 g = Double((val >> 8) & 0xFF) / 255.0
                 b = Double(val & 0xFF) / 255.0

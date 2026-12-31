@@ -238,9 +238,16 @@ enum ScreenLocator {
     ) async throws -> (marks: [AnnotationItem], summary: String?) {
         try Task.checkCancellation()
         let prefs = provider.preferences
-        guard supports(prefs), !frame.ax.secure, !frame.limitedSharing,
-              !IsSecureEventInputEnabled(), !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else { throw missed }
+        guard supports(prefs),
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || (!frame.ax.secure && !frame.limitedSharing)),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+              !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else { throw missed }
         try frame.requireVisualContent()
+        guard frame.picture.image.width > 10,
+              frame.picture.image.height > 8,
+              (!frame.limitedSharing || frame.hasStructure) else {
+            throw missed
+        }
 
         async let recognition = VisualSearch.annotationLines(in: frame)
 
@@ -257,7 +264,7 @@ enum ScreenLocator {
                 jsonObject: true
             )
             try Task.checkCancellation()
-            guard !IsSecureEventInputEnabled() else { throw missed }
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { throw missed }
             guard let (obj, _) = extractObjectAndData(raw) else { throw missed }
             let ephemeral = PrivacySurfacePolicy.isEphemeralOnly(frame: frame)
             let safeLabel = ephemeral ? "" : (scrubText(obj["label"] as? String, maxLength: 60) ?? "")
@@ -270,7 +277,7 @@ enum ScreenLocator {
                 let quotes = try decodeQuotes(spans)
                 let lines = await recognition
                 try Task.checkCancellation()
-                guard !IsSecureEventInputEnabled() else { throw missed }
+                guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { throw missed }
                 if let lines,
                    let textMarks = try? marks(.text(quotes), lines: lines, in: frame.bounds, request: text),
                    !textMarks.isEmpty {
@@ -316,7 +323,7 @@ enum ScreenLocator {
         let goal = "只定位，不操作，只返回一处 annotate、shape=circle。文字用 label 逐字复制答案原文；纯图标或区域用空 label 或简短区域名。看不到时请追问。用户原话：" + text
         let action = try await guide.plan(provider: guideProvider, goal: goal, frame: frame, history: [], apps: [])
         try Task.checkCancellation()
-        guard !IsSecureEventInputEnabled() else { throw missed }
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { throw missed }
         guard action.kind == .annotate, let item = action.annotationItem(in: frame.bounds) else { throw missed }
         let ephemeral = PrivacySurfacePolicy.isEphemeralOnly(frame: frame)
         let safeSummary = ephemeral ? nil : scrubText(action.summary, maxLength: 240)
@@ -357,9 +364,16 @@ enum ScreenLocator {
                        planner: any ActionPlanner) async throws -> [AnnotationItem] {
         try Task.checkCancellation()
         let prefs = provider.preferences
-        guard prefs.guideMode, supports(prefs), !frame.ax.secure, !frame.limitedSharing,
-              !IsSecureEventInputEnabled(), !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else { throw missed }
+        guard prefs.guideMode, supports(prefs),
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || (!frame.ax.secure && !frame.limitedSharing)),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+              !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else { throw missed }
         try frame.requireVisualContent()
+        guard frame.picture.image.width > 10,
+              frame.picture.image.height > 8,
+              (!frame.limitedSharing || frame.hasStructure) else {
+            throw missed
+        }
         async let recognition = VisualSearch.annotationLines(in: frame)
         let selection = try await select(text, in: frame, provider: provider, planner: planner)
         try Task.checkCancellation()

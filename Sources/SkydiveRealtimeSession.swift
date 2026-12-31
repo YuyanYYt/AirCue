@@ -591,18 +591,21 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
     }
 
     static func isBundlePrivacyAllowed(_ bundle: String) -> Bool {
-        !AppTarget.blocked(bundle)
-            && !EpisodicFrameArchive.isProtectedVaultBundle(bundle)
-            && !PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+        guard !AppTarget.blocked(bundle) else { return false }
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            return !EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                && !PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+        }
+        return true
     }
 
     /// Main-thread privacy resolution for the active surface.
     /// When AirCue itself is frontmost (e.g., VoiceOrb clicked in `MenuPopoverView`), fails closed on
-    /// focused `NSSecureTextField` inputs and otherwise inspects the topmost visible non-self layer-0 window.
+    /// focused `NSSecureTextField` inputs (when privacy is enforced) and otherwise inspects the topmost visible non-self layer-0 window.
     private static func resolveFrontmostPrivacy(_ frontApp: NSRunningApplication?) -> (bundle: String, allowed: Bool) {
         guard let frontApp else { return ("", false) }
         if frontApp.processIdentifier == getpid() {
-            if let responder = NSApp.keyWindow?.firstResponder {
+            if TurboPrivacyPolicy.isPrivacyEnforced, let responder = NSApp.keyWindow?.firstResponder {
                 if responder is NSSecureTextField {
                     return (frontApp.bundleIdentifier ?? "", false)
                 }
@@ -972,7 +975,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
     }
 
     /// Wait-free, lock-free, allocation-free post-AEC sample ingestion (safe on real-time / `.userInteractive` drain threads).
-    /// Checks only 64-bit atomics here; full `IsSecureEventInputEnabled()` verification runs on the `.utility` consumer queue.
+    /// Checks only 64-bit atomics here; full `TurboPrivacyPolicy.isLiveSecureInputBlocked()` verification runs on the `.utility` consumer queue.
     func feed(_ samples: UnsafeBufferPointer<Float>, sampleRate: Double) {
         guard speechTapAtomicAdd64Barrier(0, tapEnabledFlagPtr) != 0,
               let base = samples.baseAddress, samples.count > 0,
@@ -1031,7 +1034,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
     private func checkPrivacySafeNoAppKitCall() -> Bool {
         guard speechTapAtomicAdd64Barrier(0, screenLockedFlagPtr) == 0 else { return false }
         guard !AudioInputGuard.shared.isScreenLocked else { return false }
-        guard !IsSecureEventInputEnabled() else { return false }
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { return false }
         guard speechTapAtomicAdd64Barrier(0, pausedOrMutedFlagPtr) == 0 else { return false }
         guard speechTapAtomicAdd64Barrier(0, frontmostAllowedFlagPtr) != 0 else { return false }
         return true
@@ -1092,7 +1095,7 @@ private final class PostAECPartialSpeechTap: @unchecked Sendable {
               speechTapAtomicAdd64Barrier(0, privacySafeFlagPtr) != 0,
               speechTapAtomicAdd64Barrier(0, screenLockedFlagPtr) == 0,
               !AudioInputGuard.shared.isScreenLocked,
-              !IsSecureEventInputEnabled() else {
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
             return false
         }
         return isCompanionTapPrivacySafe()
@@ -2165,7 +2168,16 @@ final class SkydiveRealtimeCoordinator {
     private var activeRequestedTransport: RealtimeVoiceTransport = .auto
     private var activePrefs: Preferences?
     private var activeCatalog: AppCatalog?
-    private var transportEpoch: UInt64 = 0
+    private let transportEpochLock = NSLock()
+    private nonisolated(unsafe) var transportEpochStorage: UInt64 = 0
+    nonisolated var transportEpoch: UInt64 {
+        transportEpochLock.withLock { transportEpochStorage }
+    }
+    private func bumpTransportEpoch() {
+        transportEpochLock.withLock {
+            transportEpochStorage &+= 1
+        }
+    }
     private var isConnecting = false
     private var fallbackTask: Task<Void, Never>?
     private var fallbackAttemptedForSession = false
@@ -2689,7 +2701,7 @@ final class SkydiveRealtimeCoordinator {
     /// Synchronously mark session disconnected and cancel local work so Escape hotkey & UI update immediately (fixes P0-4).
     func cancelSynchronously() {
         generation = UUID()
-        transportEpoch &+= 1
+        bumpTransportEpoch()
         rolloverGeneration &+= 1
         rolloverTask?.cancel()
         rolloverTask = nil
@@ -2904,7 +2916,7 @@ final class SkydiveRealtimeCoordinator {
         fallbackAttemptedForSession = false
         fallbackInProgress = false
         suppressWSFallbackForFatalError = false
-        transportEpoch &+= 1
+        bumpTransportEpoch()
         lastOpenAIActivityAt = Date()
         openAIWatchLeaseStartedAt = nil
         openAIIdleZeroHzNotified = false
@@ -2999,7 +3011,7 @@ final class SkydiveRealtimeCoordinator {
                    !AudioInputGuard.shared.isScreenLocked,
                    Self.shouldFallbackToRealtimeWS(error: error, endpoint: endpoint, overrideURL: overrideURL, dialect: dialect) {
                     fallbackAttemptedForSession = true
-                    transportEpoch &+= 1
+                    bumpTransportEpoch()
                     if dialect == .openaiLiveV1 {
                         visualWatchCoordinator.revoke(reason: .manual)
                         setWatchLeaseActive(false)
@@ -3075,7 +3087,7 @@ final class SkydiveRealtimeCoordinator {
 
         livePeer.onPrivacyMaskChanged = { [weak self, weak livePeer] masked in
             guard let self, let livePeer, self.peer === livePeer, self.activeDialect == .openaiLiveV1 else { return }
-            if masked {
+            if masked && TurboPrivacyPolicy.isPrivacyEnforced {
                 self.visualWatchCoordinator.revoke(reason: .ephemeralSurface)
                 self.onOpenAILiveStatus?("实时协同 · 隐私已遮罩")
                 self.onBanner?("实时协同 · 隐私已遮罩")
@@ -3178,7 +3190,7 @@ final class SkydiveRealtimeCoordinator {
         fallbackAttemptedForSession = false
         fallbackInProgress = false
         suppressWSFallbackForFatalError = false
-        transportEpoch &+= 1
+        bumpTransportEpoch()
         route = .liveTools
         wireOpenAILiveRouter()
         self.peer = livePeer
@@ -3278,7 +3290,7 @@ final class SkydiveRealtimeCoordinator {
         self.fallbackInProgress = true
         self.isConnecting = true
 
-        self.transportEpoch &+= 1
+        self.bumpTransportEpoch()
         let fallbackEpoch = self.transportEpoch
         defer {
             self.fallbackInProgress = false
@@ -4634,11 +4646,14 @@ final class SkydiveRealtimeCoordinator {
                 guard self.steeringRevision == revision else { return }
 
                 // Resolve system-wide focused overlay (e.g., Spotlight over Terminal/Finder Desktop)
-                // without ever relaxing AXSecureTextField, SecurityAgent/CoreAuthUI, vault apps, or hung AX failsafes.
+                // preserving AX trust checks while honoring `TurboPrivacyPolicy` for privacy/vault restrictions.
+                let privacyEnforced = TurboPrivacyPolicy.isPrivacyEnforced
                 let sysProtection = axInspector.focusProtection(pid: 0)
                 let appProtection = axInspector.focusProtection(pid: frontPID)
-                var focusProtectionClear = AXIsProcessTrusted() && sysProtection == .clear && (frontPID == 0 || appProtection == .clear)
-                var sysSecure = (sysProtection == .protected)
+                var focusProtectionClear = AXIsProcessTrusted()
+                    && (sysProtection == .clear || (!privacyEnforced && sysProtection != .unavailable))
+                    && (frontPID == 0 || appProtection == .clear || (!privacyEnforced && appProtection != .unavailable))
+                var sysSecure = privacyEnforced && (sysProtection == .protected)
                 var sysPID: pid_t = 0
                 var sysRole = ""
                 var effectivePID = frontPID
@@ -4659,27 +4674,36 @@ final class SkydiveRealtimeCoordinator {
                         }
                         var rawSubrole: CFTypeRef?
                         let sysSubrole = (AXUIElementCopyAttributeValue(sysElem, kAXSubroleAttribute as CFString, &rawSubrole) == .success) ? (rawSubrole as? String ?? "") : ""
-                        if sysRole == "AXSecureTextField" || sysSubrole == (kAXSecureTextFieldSubrole as String) {
+                        if privacyEnforced && (sysRole == "AXSecureTextField" || sysSubrole == (kAXSecureTextFieldSubrole as String)) {
                             sysSecure = true
                             focusProtectionClear = false
                         }
-                        if sysPID > 0, sysPID != frontPID {
+                        if sysPID > 0, sysPID != frontPID, sysPID != getpid() {
                             let sysApp = NSRunningApplication(processIdentifier: sysPID)
                             let sysBundle = sysApp?.bundleIdentifier ?? ""
                             let sysName = sysApp?.localizedName ?? sysBundle
-                            if sysBundle.isEmpty
-                                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(sysBundle)
-                                || EpisodicFrameArchive.isProtectedVaultBundle(sysBundle) {
-                                sysSecure = true
+                            if sysBundle.isEmpty {
+                                sysSecure = privacyEnforced
+                                focusProtectionClear = false
+                            } else if AppTarget.blocked(sysBundle) {
+                                // Exclude AirCue's own HUD/popover and blocked bundles from cross-PID AX focus hijacking.
+                            } else if privacyEnforced && (
+                                    PrivacySurfacePolicy.isProtectedSystemAuthBundle(sysBundle)
+                                    || EpisodicFrameArchive.isProtectedVaultBundle(sysBundle)
+                                ) {
+                                sysSecure = privacyEnforced
                                 focusProtectionClear = false
                             } else if roleStatus != .success || sysRole.isEmpty {
                                 focusProtectionClear = false
-                            } else if !sysSecure && AXIsProcessTrusted() && sysProtection == .clear && !IsSecureEventInputEnabled() {
+                            } else if !sysSecure
+                                && AXIsProcessTrusted()
+                                && (sysProtection == .clear || (!privacyEnforced && sysProtection != .unavailable))
+                                && !TurboPrivacyPolicy.isLiveSecureInputBlocked() {
                                 effectivePID = sysPID
                                 effectiveBundle = sysBundle
                                 effectiveName = sysName
                                 focusProtectionClear = true
-                                if TextInputGate.isHighRiskOpaqueEnvironment(bundle: effectiveBundle, windowTitle: effectiveName) {
+                                if privacyEnforced && TextInputGate.isHighRiskOpaqueEnvironment(bundle: effectiveBundle, windowTitle: effectiveName) {
                                     // Clear underlying app's editable focusedRole so high-risk cross-PID overlays
                                     // hit TextInputGate Step 3 (.confirmRequired) instead of inheriting an underlying AXTextField.
                                     effectiveAX = AXContext(
@@ -4706,7 +4730,8 @@ final class SkydiveRealtimeCoordinator {
                     if effectivePID == frontPID,
                        frontBundle.lowercased() == "com.apple.finder",
                        frontWin == nil,
-                       !ax.secure, !sysSecure, focusProtectionClear, !IsSecureEventInputEnabled() {
+                       (!privacyEnforced || !ax.secure), !sysSecure, focusProtectionClear,
+                       !TurboPrivacyPolicy.isLiveSecureInputBlocked() {
                         effectiveAX = AXContext(
                             windowTitle: "桌面",
                             windowFrame: winBounds,
@@ -4747,7 +4772,7 @@ final class SkydiveRealtimeCoordinator {
                         gateDecision = .deny(.noVerifiedTextTarget)
                     }
                     if case .deny(let denyReason) = gateDecision {
-                        if denyReason == .secureInput || denyReason == .axUnavailable {
+                        if (privacyEnforced && denyReason == .secureInput) || denyReason == .axUnavailable {
                             self.onTrace?("输入拦截", "TextInputGate: \(denyReason.rawValue)", "hand.raised", start.ms)
                             outputJSON = #"{"ok":false,"error":"Action blocked by TextInputGate: \#(Self.escapeJSON(denyReason.rawValue))"}"#
                             break
@@ -4784,13 +4809,20 @@ final class SkydiveRealtimeCoordinator {
                 let targetPt = action.point?.global(in: displayBounds)
                 let hitItem = targetPt.flatMap { axInspector.hitTest(pid: frontPID, point: $0) }
 
-                let isSecureSurface = effectiveAX.secure || sysSecure || IsSecureEventInputEnabled() || (hitItem?.isProtectedInput == true)
-                let isProtectedBundle = PrivacySurfacePolicy.isProtectedSystemAuthBundle(effectiveBundle)
+                let isSecureSurface = privacyEnforced && (
+                    effectiveAX.secure
+                    || sysSecure
+                    || TurboPrivacyPolicy.isLiveSecureInputBlocked()
+                    || (hitItem?.isProtectedInput == true)
+                )
+                let isProtectedBundle = privacyEnforced && (
+                    PrivacySurfacePolicy.isProtectedSystemAuthBundle(effectiveBundle)
                     || EpisodicFrameArchive.isProtectedVaultBundle(effectiveBundle)
                     || (!frontBundle.isEmpty && (
                         PrivacySurfacePolicy.isProtectedSystemAuthBundle(frontBundle)
                         || EpisodicFrameArchive.isProtectedVaultBundle(frontBundle)
                     ))
+                )
                 if isProtectedBundle {
                     self.onTrace?("安全拦截", "受保护的认证或密码库应用禁止直接操作", "hand.raised", start.ms)
                     outputJSON = #"{"ok":false,"error":"Action blocked: protected authentication or vault application"}"#
@@ -4807,7 +4839,8 @@ final class SkydiveRealtimeCoordinator {
                     strict: prefs.strict,
                     expected_app: true,
                     explicit_text: true,
-                    unverified_terminal: false
+                    unverified_terminal: false,
+                    turbo_unrestricted: TurboPrivacyPolicy.isRuntimeUnrestricted
                 ))
                 if review.decision == .block {
                     self.onTrace?("安全拦截", review.reason, "hand.raised", start.ms)

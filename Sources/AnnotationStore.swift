@@ -142,9 +142,20 @@ final class AnnotationStore {
         if let mapped = canonicalColorAliases[lower] {
             return mapped
         }
-        if lower.hasPrefix("#"), (lower.count == 7 || lower.count == 9),
-           lower.dropFirst().allSatisfy({ $0.isHexDigit }) {
-            return lower
+        if lower.hasPrefix("#") {
+            let hex = lower.dropFirst()
+            if hex.count == 3, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                var expanded = "#"
+                expanded.reserveCapacity(7)
+                for ch in hex {
+                    expanded.append(ch)
+                    expanded.append(ch)
+                }
+                return expanded
+            }
+            if (hex.count == 6 || hex.count == 8), hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+                return lower
+            }
         }
         let stripped = lower
             .replacingOccurrences(of: "的", with: "")

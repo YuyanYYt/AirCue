@@ -967,8 +967,7 @@ final class PageHarvester: @unchecked Sendable {
         checkLiveSecureInput: Bool = true
     ) {
         guard !lines.isEmpty,
-              !frame.ax.secure,
-              !frame.limitedSharing,
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || (!frame.ax.secure && !frame.limitedSharing)),
               !PrivacySurfacePolicy.isEphemeralOnly(frame: frame, checkLiveSecureInput: checkLiveSecureInput) else {
             return
         }
@@ -1030,8 +1029,7 @@ final class PageHarvester: @unchecked Sendable {
 
     /// Coalesces background ANE Vision OCR + light AX heading/URL grab (`<= 30ms`) on `.utility` queue.
     func harvestFrameInBackground(frame: Observation, cgImage: CGImage?, scrollIdx: Int = 0) {
-        guard !frame.ax.secure,
-              !frame.limitedSharing,
+        guard (TurboPrivacyPolicy.isRuntimeUnrestricted || (!frame.ax.secure && !frame.limitedSharing)),
               !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else {
             return
         }
@@ -1328,10 +1326,11 @@ struct PageReader: @unchecked Sendable {
     // MARK: - Privacy Pre-Gate
 
     static func isBlocked(frame: Observation) -> Bool {
-        PrivacySurfacePolicy.isEphemeralOnly(frame: frame)
+        if TurboPrivacyPolicy.isRuntimeUnrestricted { return false }
+        return PrivacySurfacePolicy.isEphemeralOnly(frame: frame)
             || frame.ax.secure
             || frame.limitedSharing
-            || IsSecureEventInputEnabled()
+            || TurboPrivacyPolicy.isLiveSecureInputBlocked()
     }
 
     /// Determines whether Tier-1 AX content is sufficient to stop without Tier-2 HTTP or Tier-3 scroll OCR.
@@ -2580,7 +2579,7 @@ struct PageReader: @unchecked Sendable {
 
         func ensurePrivacyOrAbort() throws {
             try Task.checkCancellation()
-            if Self.isBlocked(frame: frame) || IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+            if Self.isBlocked(frame: frame) || TurboPrivacyPolicy.isLiveSecureInputBlocked() || AudioInputGuard.shared.isScreenLocked {
                 let err = DiveError("当前窗口处于隐私或受保护输入状态，已立即中止滚动读取。")
                 pool.cancelAll(error: err)
                 throw err

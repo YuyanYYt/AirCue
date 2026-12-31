@@ -187,12 +187,15 @@ enum TextInputGate {
         _ frame: Observation,
         focusProtectionClear: Bool = true,
         electronHydrating: Bool = false,
-        secureEventInput: Bool = IsSecureEventInputEnabled()
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked()
     ) -> AXSurfaceCapability {
-        if secureEventInput || frame.ax.secure ||
+        let privacyBlocked = TurboPrivacyPolicy.isPrivacyEnforced && (
+            secureEventInput || frame.ax.secure ||
             frame.ax.focusedRole == kAXSecureTextFieldSubrole ||
             isFocusedProtected(in: frame) ||
-            !focusProtectionClear ||
+            !focusProtectionClear
+        )
+        if privacyBlocked ||
             isAXUnavailable(in: frame) ||
             !frame.ax.axReadable ||
             frame.ax.windowFrame == nil {
@@ -229,6 +232,7 @@ enum TextInputGate {
         windowTitle: String,
         goal: String = ""
     ) -> Bool {
+        if TurboPrivacyPolicy.isRuntimeUnrestricted { return false }
         let b = bundle.trimmed.lowercased()
         if !b.isEmpty {
             if highRiskOpaqueBundlePrefixes.contains(where: { b == $0 || b.hasPrefix($0 + ".") }) {
@@ -281,13 +285,16 @@ enum TextInputGate {
     /// - an `AXCell` whose `kAXValueAttribute` is positively settable (`focusedIsEditable == true`)
     ///   and NOT a sidebar mailbox/folder cell.
     /// Non-text AppKit controls (AXCheckBox, AXSwitch, AXSlider, AXRadioButton, etc.) always return false.
-    static func isEditableFocus(in frame: Observation, secureEventInput: Bool = IsSecureEventInputEnabled()) -> Bool {
-        guard !secureEventInput, !frame.ax.secure,
-              frame.ax.focusedRole != kAXSecureTextFieldSubrole else { return false }
-        if isFocusedProtected(in: frame) { return false }
+    static func isEditableFocus(in frame: Observation, secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked()) -> Bool {
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !secureEventInput, !frame.ax.secure,
+                  frame.ax.focusedRole != kAXSecureTextFieldSubrole else { return false }
+            if isFocusedProtected(in: frame) { return false }
+        }
         let role = frame.ax.focusedRole
         if nonEditableContainerRoles.contains(role) { return false }
-        if standardEditableRoles.contains(role) {
+        if standardEditableRoles.contains(role)
+            || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole) {
             if frame.ax.focusedIsEditable != false { return true }
             return role == "AXTextArea" && frame.ax.focusedEditableAncestor
         }
@@ -315,7 +322,7 @@ enum TextInputGate {
     static func hasPositiveNumericKeypad(in frame: Observation) -> Bool {
         guard frame.ax.windowFrame != nil,
               !frame.ax.items.isEmpty,
-              !frame.ax.secure,
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure),
               frame.ax.focusedRole != "AXWebArea",
               !nonEditableContainerRoles.contains(frame.ax.focusedRole),
               frame.ax.focusedRole != "AXCell" else {
@@ -367,18 +374,20 @@ enum TextInputGate {
         text: String,
         in frame: Observation,
         license: TextInputLicense?,
-        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked(),
         strictMode: Bool = false,
         focusProtectionClear: Bool = true,
         electronHydrating: Bool = false,
         goal: String = ""
     ) -> Decision {
         // 1. Security / Secure / Window Missing / AX Unavailable
-        if secureEventInput || frame.ax.secure ||
+        if TurboPrivacyPolicy.isPrivacyEnforced && (
+            secureEventInput || frame.ax.secure ||
             frame.ax.focusedRole == "AXSecureTextField" ||
             frame.ax.focusedRole == kAXSecureTextFieldSubrole ||
             isFocusedProtected(in: frame) ||
-            !focusProtectionClear {
+            !focusProtectionClear
+        ) {
             return .deny(.secureInput)
         }
         if isAXUnavailable(in: frame) || !frame.ax.axReadable || frame.ax.windowFrame == nil {
@@ -398,7 +407,7 @@ enum TextInputGate {
             electronHydrating: electronHydrating,
             secureEventInput: secureEventInput
         )
-        let highRiskOpaque = isHighRiskOpaqueEnvironment(
+        let highRiskOpaque = TurboPrivacyPolicy.isPrivacyEnforced && isHighRiskOpaqueEnvironment(
             bundle: frame.bundle,
             windowTitle: frame.ax.windowTitle,
             goal: goal
@@ -454,12 +463,14 @@ enum TextInputGate {
         feedback: ActionFeedback,
         hit: AXItem?,
         priorDecision: Decision? = nil,
-        secureEventInput: Bool = IsSecureEventInputEnabled()
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked()
     ) -> TextInputLicense? {
-        guard !secureEventInput, !frame.ax.secure,
-              frame.ax.focusedRole != kAXSecureTextFieldSubrole,
-              !isFocusedProtected(in: frame),
-              frame.ax.axReadable,
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !secureEventInput, !frame.ax.secure,
+                  frame.ax.focusedRole != kAXSecureTextFieldSubrole,
+                  !isFocusedProtected(in: frame) else { return nil }
+        }
+        guard frame.ax.axReadable,
               frame.ax.windowFrame != nil else { return nil }
         if action.kind == .activate || action.kind == .close {
             return isEditableFocus(in: frame, secureEventInput: secureEventInput)

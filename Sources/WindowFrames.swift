@@ -436,7 +436,7 @@ enum WindowFrames {
             original=(error as NSError).code
         }
         try validate()
-        if DesktopCapture.Window(id:window.windowID,bounds:window.frame).reportedUnshared {
+        if TurboPrivacyPolicy.isPrivacyEnforced && DesktopCapture.Window(id:window.windowID,bounds:window.frame).reportedUnshared {
             // Keep only native control geometry in this path. A constant empty
             // local image cannot be used for planning, OCR or uploaded.
             guard let context=CGContext(data:nil,width:2,height:2,bitsPerComponent:8,bytesPerRow:0,
@@ -725,7 +725,7 @@ final class FrameSlot: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Se
             return (hit, "SC.slot", false)
         }
 
-        if DesktopCapture.Window(id: window.windowID, bounds: window.frame).reportedUnshared {
+        if TurboPrivacyPolicy.isPrivacyEnforced && DesktopCapture.Window(id: window.windowID, bounds: window.frame).reportedUnshared {
             invalidate()
             return try await WindowFrames.capture(window: window, available: available, size: size, validate: validate)
         }
@@ -871,7 +871,7 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
     private static func defaultPrivacyFloorPasses() -> Bool {
         guard CGPreflightScreenCaptureAccess(),
               AXIsProcessTrusted(),
-              !IsSecureEventInputEnabled(),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked else {
             return false
         }
@@ -880,8 +880,9 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
             let bundle = front.bundleIdentifier ?? ""
             if pid != getpid(),
                (AppTarget.blocked(bundle)
-                || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
-                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)) {
+                || (TurboPrivacyPolicy.isPrivacyEnforced
+                    && (EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                        || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)))) {
                 return false
             }
         }
@@ -891,7 +892,9 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
     private func checkPrivacyFloor(displayBounds: CGRect?) -> Bool {
         guard !lock.withLock({ isScreensaverActive }) else { return false }
         guard privacyFloorProvider() else { return false }
-        if !usesCustomPrivacyFloor, let bounds = displayBounds, !bounds.isNull, !bounds.isEmpty {
+        if TurboPrivacyPolicy.isPrivacyEnforced,
+           !usesCustomPrivacyFloor,
+           let bounds = displayBounds, !bounds.isNull, !bounds.isEmpty {
             guard VisibleWindowPrivacySweep.isContinuousVideoDisplaySafe(
                 ownPID: getpid(),
                 displayBounds: bounds,
@@ -951,7 +954,7 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
             queue: nil
         ) { [weak self] note in
             guard let self else { return }
-            if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+            if TurboPrivacyPolicy.isLiveSecureInputBlocked() || AudioInputGuard.shared.isScreenLocked {
                 self.stop()
                 return
             }
@@ -959,8 +962,9 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
                app.processIdentifier != getpid() {
                 let bundle = app.bundleIdentifier ?? ""
                 if AppTarget.blocked(bundle)
-                    || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
-                    || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle) {
+                    || (TurboPrivacyPolicy.isPrivacyEnforced
+                        && (EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                            || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle))) {
                     self.stop()
                 }
             }

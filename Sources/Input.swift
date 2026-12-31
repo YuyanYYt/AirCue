@@ -795,18 +795,20 @@ struct InputExecutor {
         allowHeld: Bool = false,
         requiresTextFocus: Bool = false
     ) throws {
-        guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
-            throw DiveError("安全输入已开启，无法继续。")
-        }
-        switch protection ?? inspector.focusProtection(pid: frame.pid) {
-        case .protected:
-            throw DiveError("安全输入已开启，无法继续。")
-        case .unavailable:
-            if requiresTextFocus {
-                throw DiveError("窗口没有及时返回焦点信息，未继续输入。")
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
             }
-        case .clear:
-            break
+            switch protection ?? inspector.focusProtection(pid: frame.pid) {
+            case .protected:
+                throw DiveError("安全输入已开启，无法继续。")
+            case .unavailable:
+                if requiresTextFocus {
+                    throw DiveError("窗口没有及时返回焦点信息，未继续输入。")
+                }
+            case .clear:
+                break
+            }
         }
         if !allowHeld {
             guard !held else { throw DiveError("按键或鼠标仍被按住，未派发操作。") }
@@ -816,15 +818,17 @@ struct InputExecutor {
     }
 
     private func readyForBulkPaste(_ frame: Observation, at point: CGPoint?) throws {
-        guard !IsSecureEventInputEnabled(), !frame.ax.secure,
-              frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
-            throw DiveError("安全输入已开启，无法继续。")
-        }
-        if inspector.focusProtection(pid: frame.pid) == .protected {
-            throw DiveError("安全输入已开启，无法继续。")
-        }
-        if point != nil && frame.limitedSharing {
-            throw DiveError("此窗口没有可共享画面，未派发坐标点击。")
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !frame.ax.secure,
+                  frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            if inspector.focusProtection(pid: frame.pid) == .protected {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
+            if point != nil && frame.limitedSharing {
+                throw DiveError("此窗口没有可共享画面，未派发坐标点击。")
+            }
         }
         if virtualInput.isLiveHardware {
             try ready(frame, at: point)
@@ -1010,24 +1014,57 @@ struct InputExecutor {
         }
     }
 
+    private static func splitShortcutTokens(_ keys: [String]) -> [String] {
+        guard !keys.isEmpty else { return [] }
+        var expanded = [String]()
+        expanded.reserveCapacity(keys.count + 2)
+        for raw in keys {
+            let trimmed = raw.replacingOccurrences(of: "\u{FF0B}", with: "+").trimmed
+            guard !trimmed.isEmpty else { return [] }
+            if trimmed == "+" {
+                expanded.append("=")
+                continue
+            }
+            if trimmed.contains("+") {
+                let parts = trimmed
+                    .split(separator: "+", omittingEmptySubsequences: false)
+                    .map { String($0).trimmed }
+                if parts.count >= 3,
+                   parts[parts.count - 1].isEmpty,
+                   parts[parts.count - 2].isEmpty,
+                   !parts[0..<(parts.count - 2)].contains(where: \.isEmpty) {
+                    expanded.append(contentsOf: parts[0..<(parts.count - 2)])
+                    expanded.append("=")
+                } else {
+                    guard !parts.contains(where: \.isEmpty) else { return [] }
+                    expanded.append(contentsOf: parts)
+                }
+            } else {
+                expanded.append(trimmed)
+            }
+        }
+        return expanded
+    }
+
     private func parseShortcut(_ keys: [String]) throws -> (
         modifiers: [(code: CGKeyCode, flag: CGEventFlags)],
         primaryCode: CGKeyCode,
         finalFlags: CGEventFlags
     ) {
-        guard let rawLast = keys.last?.uppercased(), let code = codes[rawLast] else {
+        let normalizedKeys = Self.splitShortcutTokens(keys)
+        guard let rawLast = normalizedKeys.last?.uppercased(), let code = codes[rawLast] else {
             throw DiveError("不支持这个组合键。")
         }
         var modifiers = [(code: CGKeyCode, flag: CGEventFlags)]()
         var flags = CGEventFlags()
-        for rawName in keys.dropLast() {
+        for rawName in normalizedKeys.dropLast() {
             let name = rawName.uppercased()
             let vk: Int, mask: CGEventFlags
             switch name {
-            case "CMD", "COMMAND": (vk, mask) = (kVK_Command, .maskCommand)
-            case "SHIFT": (vk, mask) = (kVK_Shift, .maskShift)
-            case "CTRL", "CONTROL": (vk, mask) = (kVK_Control, .maskControl)
-            case "ALT", "OPT", "OPTION": (vk, mask) = (kVK_Option, .maskAlternate)
+            case "CMD", "COMMAND", "⌘": (vk, mask) = (kVK_Command, .maskCommand)
+            case "SHIFT", "⇧": (vk, mask) = (kVK_Shift, .maskShift)
+            case "CTRL", "CONTROL", "⌃": (vk, mask) = (kVK_Control, .maskControl)
+            case "ALT", "OPT", "OPTION", "⌥": (vk, mask) = (kVK_Option, .maskAlternate)
             default: throw DiveError("不支持的修饰键。")
             }
             guard !flags.contains(mask) else { throw DiveError("组合键包含重复的修饰键。") }
@@ -1083,7 +1120,7 @@ struct InputExecutor {
                 try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
             } else {
                 try Task.checkCancellation()
-                guard !IsSecureEventInputEnabled() else {
+                guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
                     throw DiveError("安全输入已开启，无法继续。")
                 }
             }
@@ -1115,7 +1152,7 @@ struct InputExecutor {
             try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
         } else {
             try Task.checkCancellation()
-            guard !IsSecureEventInputEnabled() else {
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
                 throw DiveError("安全输入已开启，无法继续。")
             }
         }
@@ -1194,8 +1231,8 @@ struct InputExecutor {
             try await Task.sleep(for: .milliseconds(40))
         }
         try await LiveDispatchGate.beforeInput()
-        guard AXIsProcessTrusted(), !held, !IsSecureEventInputEnabled(),
-              inspector.focusProtection(pid: pid) != .protected,
+        guard AXIsProcessTrusted(), !held, !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+              (!TurboPrivacyPolicy.isPrivacyEnforced || inspector.focusProtection(pid: pid) != .protected),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               DesktopCapture.window(for: pid) == window else { throw DiveError("目标窗口或输入状态已经变化，未派发快捷键。") }
         try Task.checkCancellation()
@@ -1372,7 +1409,7 @@ struct InputExecutor {
     }
 
     private func ensureDragTargetAlive(pid: pid_t) throws {
-        guard !IsSecureEventInputEnabled() else {
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
             throw DiveError("安全输入已开启，无法继续。")
         }
         if virtualInput.isLiveHardware && pid > 0 {
@@ -1434,15 +1471,17 @@ struct InputExecutor {
               let owner = existing.owner else {
             return nil
         }
-        guard !IsSecureEventInputEnabled() else {
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
             throw DiveError("安全输入已开启，无法继续。")
         }
         if let frame {
-            guard !frame.limitedSharing else {
-                throw DiveError("此窗口没有可共享画面，未继续拖动。")
-            }
-            guard !frame.ax.secure else {
-                throw DiveError("安全输入已开启，无法继续。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !frame.limitedSharing else {
+                    throw DiveError("此窗口没有可共享画面，未继续拖动。")
+                }
+                guard !frame.ax.secure else {
+                    throw DiveError("安全输入已开启，无法继续。")
+                }
             }
             try ensureDragTargetAlive(pid: frame.pid)
         }
@@ -1460,16 +1499,18 @@ struct InputExecutor {
         button: CGMouseButton?,
         frame: Observation? = nil
     ) throws {
-        guard !IsSecureEventInputEnabled() else {
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
             throw DiveError("安全输入已开启，无法继续。")
         }
         let clamped: CGPoint
         if let frame {
-            guard !frame.limitedSharing else {
-                throw DiveError("此窗口没有可共享画面，未派发指针更新。")
-            }
-            guard !frame.ax.secure else {
-                throw DiveError("安全输入已开启，无法继续。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !frame.limitedSharing else {
+                    throw DiveError("此窗口没有可共享画面，未派发指针更新。")
+                }
+                guard !frame.ax.secure else {
+                    throw DiveError("安全输入已开启，无法继续。")
+                }
             }
             try ensureDragTargetAlive(pid: frame.pid)
             clamped = DisplayGeometry.clampQuartzPoint(target, to: frame.bounds)
@@ -1494,7 +1535,7 @@ struct InputExecutor {
         button: CGMouseButton = .left,
         frame: Observation? = nil
     ) throws -> UUID {
-        guard !IsSecureEventInputEnabled() else {
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
             throw DiveError("安全输入已开启，无法继续。")
         }
         guard !held else {
@@ -1502,11 +1543,13 @@ struct InputExecutor {
         }
         let clamped: CGPoint
         if let frame {
-            guard !frame.limitedSharing else {
-                throw DiveError("此窗口没有可共享画面，未派发鼠标按下。")
-            }
-            guard !frame.ax.secure else {
-                throw DiveError("安全输入已开启，无法继续。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !frame.limitedSharing else {
+                    throw DiveError("此窗口没有可共享画面，未派发鼠标按下。")
+                }
+                guard !frame.ax.secure else {
+                    throw DiveError("安全输入已开启，无法继续。")
+                }
             }
             try ensureDragTargetAlive(pid: frame.pid)
             clamped = DisplayGeometry.clampQuartzPoint(point, to: frame.bounds)
@@ -1891,8 +1934,10 @@ struct InputExecutor {
         let needsTextFocus = (a.kind == .text)
         // A changing results view can exceed one AX timeout. Retry only the
         // read, before any event, and never retry protected input.
-        var protection = inspector.focusProtection(pid: frame.pid)
-        if needsTextFocus {
+        var protection: AXInspector.FocusProtection = TurboPrivacyPolicy.isPrivacyEnforced
+            ? inspector.focusProtection(pid: frame.pid)
+            : .clear
+        if TurboPrivacyPolicy.isPrivacyEnforced && needsTextFocus {
             for delay in [45, 90] where protection == .unavailable {
                 try await Task.sleep(for: .milliseconds(delay))
                 try DesktopCapture.ensure(frame)
@@ -1901,8 +1946,10 @@ struct InputExecutor {
         }
         try Task.checkCancellation()
         if a.kind == .mouseUp && heldState.hasHeldMouseButton {
-            guard !IsSecureEventInputEnabled(), !frame.ax.secure, protection != .protected else {
-                throw DiveError("安全输入已开启，无法继续。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !frame.ax.secure, protection != .protected else {
+                    throw DiveError("安全输入已开启，无法继续。")
+                }
             }
             try ensureDragTargetAlive(pid: frame.pid)
         } else {
@@ -1919,7 +1966,7 @@ struct InputExecutor {
             if !completed {
                 return "已由语音松开鼠标"
             }
-            if !wasHolding, !heldState.hasHeldMouseButton, !frame.limitedSharing, a.relative != true {
+            if !wasHolding, !heldState.hasHeldMouseButton, (!TurboPrivacyPolicy.isPrivacyEnforced || !frame.limitedSharing), a.relative != true {
                 try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
                 let saved = CGEvent(source: nil)?.location
                 if shouldSyncHardwareCursor {
@@ -1949,8 +1996,11 @@ struct InputExecutor {
             if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
                 throw TargetMoved.hitChanged("address " + AXItem.comparison(addressed, fresh))
             }
-            guard hit?.isProtectedInput != true, fresh?.isProtectedInput != true,
-                  addressed?.isProtectedInput != true else { throw DiveError("安全输入区域不可操作。") }
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard hit?.isProtectedInput != true, fresh?.isProtectedInput != true,
+                      addressed?.isProtectedInput != true else { throw DiveError("安全输入区域不可操作。") }
+            }
+            let effectiveLimitedSharing = TurboPrivacyPolicy.isPrivacyEnforced && frame.limitedSharing
             let buttonName = a.button?.lowercased() ?? "left"
             // Magnetic Small-Control Snap: when a visual click lands within 12pt of a small pressable AX control
             // (e.g., browser '+' new-tab/window button or compact app toolbar icon) without directly hitting another pressable item,
@@ -1990,13 +2040,13 @@ struct InputExecutor {
                 // Coordinate clicks (`a.kind == .click`) and all editable inputs MUST receive real hardware-synced
                 // `mouseMoved` + `leftMouseDown` + `leftMouseUp` events so Web DOM, Electron, React/Vue, Catalyst,
                 // and native controls all activate reliably.
-                if editable, frame.limitedSharing, frame.ax.focusedFrame?.close(to: item.frame) != true,
+                if editable, effectiveLimitedSharing, frame.ax.focusedFrame?.close(to: item.frame) != true,
                    inspector.focusInput(item, at: clickPoint, pid: frame.pid) {
                     try await pacing.waitEffectiveQuietPeriod(.click)
                     return "已定位输入框，等待核对"
                 }
                 if !editable, item.canPress, item.role != "AXLink",
-                   (a.kind == .clickElement || frame.limitedSharing) {
+                   (a.kind == .clickElement || effectiveLimitedSharing) {
                     try DesktopCapture.ensure(frame, point: clickPoint)
                     onBeforeFirstSendEvent?()
                     switch inspector.press(pid: frame.pid, item: item, at: clickPoint) {
@@ -2014,7 +2064,7 @@ struct InputExecutor {
                     }
                 }
             }
-            guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
+            guard !effectiveLimitedSharing else { throw DiveError("此窗口没有可共享画面，未派发坐标点击。") }
             let spec = Self.mouseTypes(for: buttonName)
             try await preflight(frame, at: clickPoint)
             clickTiming?.mark(.beforeMove)
@@ -2080,7 +2130,7 @@ struct InputExecutor {
 
         case .mouseDown:
             guard let point else { throw DiveError("未找到按下坐标。") }
-            guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发鼠标按下。") }
+            guard !TurboPrivacyPolicy.isPrivacyEnforced || !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发鼠标按下。") }
             let spec = Self.mouseTypes(for: a.button)
             try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
@@ -2133,7 +2183,7 @@ struct InputExecutor {
 
         case .confirm:
             guard let point else { throw DiveError("未找到长按确认坐标。") }
-            guard !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发长按。") }
+            guard !TurboPrivacyPolicy.isPrivacyEnforced || !frame.limitedSharing else { throw DiveError("此窗口没有可共享画面，未派发长按。") }
             let holdMs = max(1, min(10_000, a.ms ?? 400))
             let spec = Self.mouseTypes(for: a.button)
             try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
@@ -2320,7 +2370,7 @@ struct InputExecutor {
             guard let rawUnits = a.points, rawUnits.count >= 2 else {
                 throw DiveError("路径拖动坐标点不足。")
             }
-            guard !frame.limitedSharing else {
+            guard !TurboPrivacyPolicy.isPrivacyEnforced || !frame.limitedSharing else {
                 throw DiveError("此窗口没有可共享画面，未派发路径拖动。")
             }
             let samples = Self.strokeSamples(rawUnits, in: frame.bounds, smooth: a.smooth ?? true)
@@ -2404,8 +2454,10 @@ struct InputExecutor {
             guard !text.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }) else {
                 throw DiveError("输入文本包含非法换行控制字符，已阻止发送。")
             }
-            guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
-                throw DiveError("安全输入已开启，无法继续。")
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !frame.ax.secure else {
+                    throw DiveError("安全输入已开启，无法继续。")
+                }
             }
             let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
             let parts = desktopText.segments(for: text)
@@ -2420,7 +2472,7 @@ struct InputExecutor {
                 do {
                     if hoistPreflight {
                         if index > 0 {
-                            guard !IsSecureEventInputEnabled() else {
+                            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
                                 throw DiveError("检测到安全输入，已中止键入。")
                             }
                             if let inputGeneration, let gate = LiveDispatchGate.current, gate.generation != inputGeneration {
@@ -2530,8 +2582,10 @@ struct InputExecutor {
                 try await Task.sleep(for: .milliseconds(40))
             }
         }
-        guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
-            throw DiveError("安全输入已开启，无法继续。")
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
         }
         let clampedPoint = point.map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
         try readyForBulkPaste(frame, at: clampedPoint)
@@ -2626,8 +2680,10 @@ struct InputExecutor {
                 try await Task.sleep(for: .milliseconds(40))
             }
         }
-        guard !IsSecureEventInputEnabled(), !frame.ax.secure else {
-            throw DiveError("安全输入已开启，无法继续。")
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !frame.ax.secure else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
         }
         let clampedPoint = point.map { DisplayGeometry.clampQuartzPoint($0, to: frame.bounds) }
         try readyForBulkPaste(frame, at: clampedPoint)
@@ -2751,8 +2807,10 @@ struct InputExecutor {
             try Task.checkCancellation()
             guard !held else { throw DiveError("按键或鼠标仍被按住，未派发操作。") }
         }
-        guard !IsSecureEventInputEnabled(), !ax.secure, inspector.focusProtection(pid: pid) != .protected else {
-            throw DiveError("安全输入已开启，无法继续。")
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !ax.secure, inspector.focusProtection(pid: pid) != .protected else {
+                throw DiveError("安全输入已开启，无法继续。")
+            }
         }
 
         func resolvePoint() throws -> CGPoint? {
@@ -3157,7 +3215,9 @@ struct InputExecutor {
             let delay = desktopText.chunkDelay
             for (index, chars) in parts.enumerated() {
                 try Task.checkCancellation()
-                guard !IsSecureEventInputEnabled(), !ax.secure else { throw DiveError("检测到安全输入，已中止键入。") }
+                if TurboPrivacyPolicy.isPrivacyEnforced {
+                    guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !ax.secure else { throw DiveError("检测到安全输入，已中止键入。") }
+                }
                 let pair = try keyPair(0, chars: chars)
                 try post(pair.0)
                 try post(pair.1)

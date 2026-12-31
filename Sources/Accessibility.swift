@@ -24,8 +24,11 @@ struct AXItem: Identifiable, Equatable, Sendable {
     }
     var isEditableInput: Bool {
         ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(role)
+            || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole)
     }
-    var isProtectedInput: Bool { role == kAXSecureTextFieldSubrole }
+    var isProtectedInput: Bool {
+        TurboPrivacyPolicy.isPrivacyEnforced && role == kAXSecureTextFieldSubrole
+    }
 
     /// Preserve the distinction between missing AX metadata and a protected
     /// hit. Never expose the field's actual bounds, label or AX reference.
@@ -387,6 +390,14 @@ final class AXInspector: Sendable {
         "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"
     ]
 
+    private static func isControlRole(_ role: String) -> Bool {
+        controls.contains(role) || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole)
+    }
+
+    private static func isInputRole(_ role: String) -> Bool {
+        inputRoles.contains(role) || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole)
+    }
+
     private struct Node {
         let role: String
         let subrole: String
@@ -426,7 +437,7 @@ final class AXInspector: Sendable {
     func snapshotAsync(pid: pid_t, bounds: CGRect) async -> AXContext {
         await Self.runOffloaded(
             on: Self.axSnapshotQueue,
-            cancelledValue: { Self.empty(secure: IsSecureEventInputEnabled()) },
+            cancelledValue: { Self.empty(secure: TurboPrivacyPolicy.isLiveSecureInputBlocked()) },
             work: { isCancelled in
                 self.snapshotImpl(pid: pid, bounds: bounds, isCancelled: isCancelled)
             }
@@ -434,7 +445,7 @@ final class AXInspector: Sendable {
     }
 
     private func snapshotImpl(pid: pid_t, bounds: CGRect, isCancelled: () -> Bool) -> AXContext {
-        if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() { return Self.empty(secure: true) }
         guard !isCancelled(), canRead(pid), Self.valid(bounds) else { return Self.empty() }
         let deadline = DispatchTime.now() + .milliseconds(160)
         let app = AXUIElementCreateApplication(pid)
@@ -451,12 +462,12 @@ final class AXInspector: Sendable {
             var owner: pid_t = 0
             if AXUIElementGetPid(rawElem, &owner) == .success, owner == pid {
                 let node = readNode(rawElem)
-                if node?.secure == true { return Self.empty(secure: true) }
+                if TurboPrivacyPolicy.isPrivacyEnforced, node?.secure == true { return Self.empty(secure: true) }
                 focusElem = rawElem
                 focus = node
                 axFocusQueryClean = (node != nil)
             } else {
-                if readNode(rawElem)?.secure == true { return Self.empty(secure: true) }
+                if TurboPrivacyPolicy.isPrivacyEnforced, readNode(rawElem)?.secure == true { return Self.empty(secure: true) }
                 axFocusQueryClean = false
             }
         } else if let focusErr = Self.axErrorValue(rawFocus) {
@@ -489,7 +500,7 @@ final class AXInspector: Sendable {
                 let childElem = inner as! AXUIElement
                 guard seenFocus.insert(childElem).inserted else { break }
                 let childNode = readNode(childElem)
-                if childNode?.secure == true { return Self.empty(secure: true) }
+                if TurboPrivacyPolicy.isPrivacyEnforced, childNode?.secure == true { return Self.empty(secure: true) }
                 var childOwner: pid_t = 0
                 guard AXUIElementGetPid(childElem, &childOwner) == .success, childOwner == pid else {
                     axFocusQueryClean = false
@@ -513,7 +524,7 @@ final class AXInspector: Sendable {
         }
 
         guard let window = element(state[1], pid: pid), let root = readNode(window),
-              !root.hidden, !root.secure, let windowFrame = root.frame,
+              !root.hidden, (TurboPrivacyPolicy.isRuntimeUnrestricted || !root.secure), let windowFrame = root.frame,
               windowFrame.intersects(bounds) else { return Self.empty() }
         let visible = windowFrame.intersection(bounds)
         let precomputedWindows = Self.frontOccludingWindows(intersecting: visible)
@@ -537,7 +548,7 @@ final class AXInspector: Sendable {
                 if depth > 0 { traversalIncomplete = true }
                 continue
             }
-            guard !node.secure, !node.hidden else { continue }
+            guard (TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure), !node.hidden else { continue }
             if depth > 0, Self.nonShellRoles.contains(node.role) {
                 hasNonShellAXNode = true
             }
@@ -568,20 +579,20 @@ final class AXInspector: Sendable {
                !node.label.isEmpty, let frame = node.frame, visible.contains(frame) {
                 readouts.append(AXReadout(role: node.role, frame: frame, text: node.label))
             }
-            if node.enabled, Self.controls.contains(node.role), let frame = node.frame,
+            if node.enabled, Self.isControlRole(node.role), let frame = node.frame,
                visible.contains(frame), DispatchTime.now() < deadline,
                let hit = topmost(at: Self.center(frame), pid: pid, allowSystemWideFallback: false, precomputedWindows: precomputedWindows),
                isTarget(current, hit: hit, pid: pid, until: deadline) {
                 let item = makeItem(id: result.count + 1, node: node, frame: frame,
                                     element: current, window: window)
-                if !item.label.isEmpty || item.canPress || Self.inputRoles.contains(item.role) {
+                if !item.label.isEmpty || item.canPress || Self.isInputRole(item.role) {
                     if !item.windowControl {
                         hasNonShellAXNode = true
                     }
                     result.append(item)
                 }
             }
-            if Self.inputRoles.contains(node.role) { continue }
+            if Self.isInputRole(node.role) { continue }
             if depth >= 14 || queue.count >= 320 || DispatchTime.now() >= deadline {
                 traversalIncomplete = true
                 continue
@@ -594,20 +605,21 @@ final class AXInspector: Sendable {
         if next < queue.count || next >= 200 || result.count >= 48 || queue.count >= 320 || DispatchTime.now() >= deadline {
             traversalIncomplete = true
         }
-        if IsSecureEventInputEnabled() { return Self.empty(secure: true) }
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() { return Self.empty(secure: true) }
         guard !isCancelled(), let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {
             return Self.empty()
         }
         let focusFrame = focus?.frame.flatMap { visible.contains($0) ? $0 : nil }
         let focusEmpty: Bool? = {
-            guard let focusElem, let focus, !focus.secure, Self.inputRoles.contains(focus.role) else { return nil }
+            guard let focusElem, let focus, (TurboPrivacyPolicy.isRuntimeUnrestricted || !focus.secure), Self.isInputRole(focus.role) else { return nil }
             var raw: CFTypeRef?
             if AXUIElementCopyAttributeValue(focusElem, kAXNumberOfCharactersAttribute as CFString, &raw) == .success,
                let count = (raw as? NSNumber)?.intValue {
                 return count == 0
             }
-            // Never copy kAXValueAttribute on AXTextArea (Terminal/iTerm2/large editors may hold huge scrollbacks).
-            guard focus.role != "AXTextArea" else { return nil }
+            // Never copy kAXValueAttribute on AXTextArea (Terminal/iTerm2/large editors may hold huge scrollbacks)
+            // or AXSecureTextField (never pull password values into process memory).
+            guard focus.role != "AXTextArea", focus.role != kAXSecureTextFieldSubrole else { return nil }
             // Chromium/Electron/WebKit single-line inputs often omit AXNumberOfCharacters; check emptiness only on stack without retaining text.
             var val: CFTypeRef?
             if AXUIElementCopyAttributeValue(focusElem, kAXValueAttribute as CFString, &val) == .success,
@@ -617,7 +629,7 @@ final class AXInspector: Sendable {
             return nil
         }()
         let focusEditable: Bool? = {
-            guard let focusElem, let focus, !focus.secure else { return nil }
+            guard let focusElem, let focus, (TurboPrivacyPolicy.isRuntimeUnrestricted || !focus.secure) else { return nil }
             // Container / ambiguous roles cannot be judged non-editable from kAXValueAttribute alone;
             // return nil (not false) so R2/R3 container clicks and contenteditable editors stay eligible.
             let containerRoles: Set<String> = [
@@ -627,19 +639,24 @@ final class AXInspector: Sendable {
             // Only query kAXValueAttribute settability on text-capable roles & AXCell.
             // Never query non-text AppKit controls (AXCheckBox, AXSwitch, AXRadioButton, AXSlider,
             // AXButton, AXDisclosureTriangle, AXScrollBar) whose boolean/numeric AXValue is also settable.
+            let isSecureField = TurboPrivacyPolicy.isRuntimeUnrestricted
+                && (focus.role == kAXSecureTextFieldSubrole || focus.subrole == kAXSecureTextFieldSubrole)
             let textOrCellRoles: Set<String> = [
                 "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
                 "AXDateField", "AXTimeField", "AXCell"
             ]
-            guard textOrCellRoles.contains(focus.role) else { return false }
+            guard textOrCellRoles.contains(focus.role) || isSecureField else { return false }
             var settable = DarwinBoolean(false)
             guard AXUIElementIsAttributeSettable(focusElem, kAXValueAttribute as CFString, &settable) == .success else {
+                return nil
+            }
+            if isSecureField && !settable.boolValue {
                 return nil
             }
             return settable.boolValue
         }()
         var focusedEditableAncestor = false
-        if let focusElem, let focus, !focus.secure, focusEditable != true {
+        if let focusElem, let focus, (TurboPrivacyPolicy.isRuntimeUnrestricted || !focus.secure), focusEditable != true {
             let allowEditableAncestorQuery: Bool
             if focus.role == "AXTextField" && focusEditable == false {
                 // Explicitly read-only AXTextField: never promote via AXEditableAncestor.
@@ -654,7 +671,7 @@ final class AXInspector: Sendable {
                    let editableAnc, CFGetTypeID(editableAnc) == AXUIElementGetTypeID() {
                     let ancElem = editableAnc as! AXUIElement
                     if let ancNode = readNode(ancElem) {
-                        if ancNode.secure { return Self.empty(secure: true) }
+                        if TurboPrivacyPolicy.isPrivacyEnforced, ancNode.secure { return Self.empty(secure: true) }
                         var ancOwner: pid_t = 0
                         if AXUIElementGetPid(ancElem, &ancOwner) == .success, ancOwner == pid, !ancNode.hidden {
                             focusedEditableAncestor = true
@@ -697,7 +714,7 @@ final class AXInspector: Sendable {
             on: Self.axFastProbeQueue,
             cancelledValue: { .resolved(nil) },
             work: { isCancelled in
-                guard !isCancelled(), self.canRead(pid), !IsSecureEventInputEnabled(),
+                guard !isCancelled(), self.canRead(pid), !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       let window = self.focusedWindow(pid: pid) else {
                     return .resolved(nil)
                 }
@@ -724,9 +741,9 @@ final class AXInspector: Sendable {
         case .resolved(let item):
             return item
         case .needsSystemWideFallback:
-            guard allowSystemWideFallback, !Task.isCancelled, !IsSecureEventInputEnabled() else { return nil }
+            guard allowSystemWideFallback, !Task.isCancelled, !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { return nil }
             let fallbackBox: AXElementBox? = await MainActor.run {
-                guard !Task.isCancelled, !IsSecureEventInputEnabled(),
+                guard !Task.isCancelled, !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       let elem = self.querySystemWideElement(at: point, pid: pid) else {
                     return nil
                 }
@@ -737,7 +754,7 @@ final class AXInspector: Sendable {
                 on: Self.axFastProbeQueue,
                 cancelledValue: { nil },
                 work: { isCancelled in
-                    guard !isCancelled(), self.canRead(pid), !IsSecureEventInputEnabled(),
+                    guard !isCancelled(), self.canRead(pid), !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           let window = self.focusedWindow(pid: pid) else {
                         return nil
                     }
@@ -762,7 +779,7 @@ final class AXInspector: Sendable {
         allowSystemWideFallback: Bool,
         isCancelled: () -> Bool
     ) -> AXItem? {
-        guard !isCancelled(), canRead(pid), !IsSecureEventInputEnabled(),
+        guard !isCancelled(), canRead(pid), !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               let window = focusedWindow(pid: pid) else { return nil }
         var protected = false
         let target = control(
@@ -798,7 +815,7 @@ final class AXInspector: Sendable {
     }
 
     private func isDisabledControlImpl(pid: pid_t, at point: CGPoint, isCancelled: () -> Bool) -> Bool {
-        guard !isCancelled(), canRead(pid), !IsSecureEventInputEnabled(),
+        guard !isCancelled(), canRead(pid), !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               pid != getpid(),
               point.x.isFinite, point.y.isFinite,
               let window = focusedWindow(pid: pid),
@@ -811,8 +828,10 @@ final class AXInspector: Sendable {
             ]), let role = v[0] as? String else { return false }
             let subrole = v[1] as? String ?? ""
             if v[3] as? Bool == true ||
-                role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
-                v[4] as? Bool == true {
+                (TurboPrivacyPolicy.isPrivacyEnforced && (
+                    role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
+                    v[4] as? Bool == true
+                )) {
                 return false
             }
             if Self.disabledActionableRoles.contains(role) {
@@ -841,7 +860,7 @@ final class AXInspector: Sendable {
         }
 
         static func cancelled() -> FocusInfoResult {
-            let s = IsSecureEventInputEnabled()
+            let s = TurboPrivacyPolicy.isLiveSecureInputBlocked()
             return FocusInfoResult(
                 role: s ? "AXSecureTextField" : "",
                 frame: nil,
@@ -867,7 +886,7 @@ final class AXInspector: Sendable {
     }
 
     private func focusInfoImpl(pid: pid_t, isCancelled: () -> Bool) -> FocusInfoResult {
-        if IsSecureEventInputEnabled() {
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() {
             return FocusInfoResult(role: "AXSecureTextField", frame: nil, secure: true, title: nil, readable: true)
         }
         guard !isCancelled() else { return FocusInfoResult.cancelled() }
@@ -883,7 +902,9 @@ final class AXInspector: Sendable {
         let focus = element(state[2], pid: pid).flatMap(readNode)
         guard !isCancelled() else { return FocusInfoResult.cancelled() }
         let window = element(state[1], pid: pid).flatMap(readNode)
-        let secure = (focus?.secure == true) || (window?.secure == true) || IsSecureEventInputEnabled()
+        let secure = TurboPrivacyPolicy.isPrivacyEnforced && (
+            (focus?.secure == true) || (window?.secure == true) || TurboPrivacyPolicy.isLiveSecureInputBlocked()
+        )
         return FocusInfoResult(role: focus?.role ?? "", frame: focus?.frame, secure: secure, title: window?.label, readable: window != nil)
     }
 
@@ -903,22 +924,22 @@ final class AXInspector: Sendable {
         allowNoValue: Bool,
         isCancelled: () -> Bool = { false }
     ) -> FocusProtection {
-        if IsSecureEventInputEnabled() { return .protected }
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() { return .protected }
         guard !isCancelled() else { return .protected }
         guard AXIsProcessTrusted() else { return .unavailable }
         let sys = AXUIElementCreateSystemWide()
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &value)
         if allowNoValue && (status == .noValue || status == .attributeUnsupported || status == .notImplemented) {
-            return IsSecureEventInputEnabled() ? .protected : .clear
+            return TurboPrivacyPolicy.isLiveSecureInputBlocked() ? .protected : .clear
         }
         if status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
             guard !isCancelled() else { return .protected }
             let elem = value as! AXUIElement
             if let node = readNode(elem) {
-                return (node.secure || IsSecureEventInputEnabled()) ? .protected : .clear
+                return (node.secure || TurboPrivacyPolicy.isLiveSecureInputBlocked()) ? .protected : .clear
             }
-            return IsSecureEventInputEnabled() ? .protected : .clear
+            return TurboPrivacyPolicy.isLiveSecureInputBlocked() ? .protected : .clear
         }
         return .unavailable
     }
@@ -926,8 +947,11 @@ final class AXInspector: Sendable {
         focusProtectionImpl(pid: pid, isCancelled: { false })
     }
     private func focusProtectionImpl(pid: pid_t, isCancelled: () -> Bool) -> FocusProtection {
-        if IsSecureEventInputEnabled() {return .protected}
         guard !isCancelled() else { return .protected }
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            return (pid == 0 ? AXIsProcessTrusted() : canRead(pid)) ? .clear : .unavailable
+        }
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() {return .protected}
         if pid == 0 { return systemWideFocusProtection(allowNoValue: true, isCancelled: isCancelled) }
         guard canRead(pid) else {return .unavailable}
         let app = AXUIElementCreateApplication(pid)
@@ -951,7 +975,7 @@ final class AXInspector: Sendable {
         }
         guard !isCancelled() else { return .protected }
         if let focus = element(value, pid: pid), let node = readNode(focus) {
-            return node.secure || IsSecureEventInputEnabled() ? .protected:.clear
+            return node.secure || TurboPrivacyPolicy.isLiveSecureInputBlocked() ? .protected:.clear
         }
         // Embedded Electron/WebKit child helper processes may own the focused node;
         // still inspect its role/subrole directly so password fields are always blocked.
@@ -959,7 +983,7 @@ final class AXInspector: Sendable {
             guard !isCancelled() else { return .protected }
             let childFocus = value as! AXUIElement
             if let node = readNode(childFocus) {
-                return node.secure || IsSecureEventInputEnabled() ? .protected:.clear
+                return node.secure || TurboPrivacyPolicy.isLiveSecureInputBlocked() ? .protected:.clear
             }
         }
         return .unavailable
@@ -1005,7 +1029,7 @@ final class AXInspector: Sendable {
         let deadline = DispatchTime.now() + .milliseconds(80)
         for _ in 0..<8 {
             guard DispatchTime.now() < deadline, !Task.isCancelled, !CFEqual(current, window),
-                  let node = readNode(current), !node.hidden, !node.secure else { return false }
+                  let node = readNode(current), !node.hidden, (TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure) else { return false }
             var namesRef: CFArray?
             if AXUIElementCopyActionNames(current, &namesRef) == .success,
                let available = namesRef as? [String] {
@@ -1050,7 +1074,7 @@ final class AXInspector: Sendable {
     /// Request the live accessibility tree from this foreground process only.
     /// Unsupported attributes are ignored by the receiving application.
     func requestControlTree(pid:pid_t) async -> Bool {
-        guard canRead(pid),!IsSecureEventInputEnabled(),focusedWindow(pid:pid) != nil else {return false}
+        guard canRead(pid),!TurboPrivacyPolicy.isLiveSecureInputBlocked(),focusedWindow(pid:pid) != nil else {return false}
         let app=AXUIElementCreateApplication(pid)
         var changed=false
         for name in ["AXManualAccessibility","AXEnhancedUserInterface"] {
@@ -1354,12 +1378,12 @@ final class AXInspector: Sendable {
             guard DispatchTime.now() < deadline, !isCancelled(),
                   !CFEqual(current, window), let node = readNode(current),
                   !node.hidden else { return nil }
-            if node.secure {
+            if TurboPrivacyPolicy.isPrivacyEnforced, node.secure {
                 onProtected?()
                 return nil
             }
             guard node.enabled else { return nil }
-            if Self.controls.contains(node.role), let frame = node.frame, frame.contains(point) {
+            if Self.isControlRole(node.role), let frame = node.frame, frame.contains(point) {
                 var owner: CFTypeRef?
                 if AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &owner) == .success,
                    let owner, !CFEqual(owner, window) {
@@ -1417,8 +1441,10 @@ final class AXInspector: Sendable {
         ]), let role = v[0] as? String, role.count < 64 else { return nil }
         let subrole = v[1] as? String ?? ""
         let texts = [v[4], v[5], v[6]].compactMap { $0 as? String }.filter { !$0.isEmpty }
-        let protected = role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
+        let protected = TurboPrivacyPolicy.isPrivacyEnforced && (
+            role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
             v[9] as? Bool == true || (Self.inputRoles.contains(role) && texts.contains(where: Self.sensitive))
+        )
         let label = protected ? "" : (subrole=="AXSearchField" ? "搜索 "+Self.clean(texts.first ?? "") : Self.clean(texts.first ?? ""))
         return Node(role: role, subrole: subrole, frame: Self.frame(v[2], v[3]),
                     label: label, secure: protected, hidden: v[8] as? Bool == true,
@@ -1475,7 +1501,8 @@ final class AXInspector: Sendable {
 
     private static func clean(_ text: String) -> String {
         let head = String(text.prefix(160))
-        guard !head.isEmpty, !sensitive(head),
+        guard !head.isEmpty,
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || !sensitive(head)),
               !Self.containsFilteredPattern(head) else { return "" }
         return String(head.components(separatedBy: .controlCharacters.union(.whitespacesAndNewlines))
             .filter { !$0.isEmpty }.joined(separator: " ").prefix(52))
@@ -1492,7 +1519,7 @@ extension AXInspector {
     }
 
     private func walk(_ pid:pid_t, bounds:CGRect, budget:Int, stopWhen:(AXUIElement,Node,AXUIElement)->Bool) {
-        guard canRead(pid),!IsSecureEventInputEnabled(),let window=focusedWindow(pid:pid) else {return}
+        guard canRead(pid),!TurboPrivacyPolicy.isLiveSecureInputBlocked(),let window=focusedWindow(pid:pid) else {return}
         let deadline=DispatchTime.now() + .milliseconds(budget)
         var seen=Set<AXUIElement>()
         var queue=[(window,0)]
@@ -1500,7 +1527,7 @@ extension AXInspector {
         while i<queue.count, i<380, DispatchTime.now()<deadline,!Task.isCancelled {
             let (e,depth)=queue[i]
             i+=1
-            guard seen.insert(e).inserted,let n=readNode(e),!n.hidden,!n.secure else {continue}
+            guard seen.insert(e).inserted,let n=readNode(e),!n.hidden,(TurboPrivacyPolicy.isRuntimeUnrestricted || !n.secure) else {continue}
             if stopWhen(e,n,window) {return}
             if depth>14 || Self.inputRoles.contains(n.role) || queue.count>=520 {continue}
             let more=children(e,pid:pid,limit:min(46,520-queue.count),until:deadline)
@@ -1527,7 +1554,7 @@ extension AXInspector {
     func transportControl(in frame:Observation) async -> AXItem? {transport(in:frame)?.0}
     func pressTransport(_ expected:AXItem,in frame:Observation) throws -> PressResult {
         guard let (item,e,w)=transport(in:frame),item.corresponds(to:expected),
-              let node=readNode(e),node.enabled,!node.hidden,!node.secure,node.label==expected.label,
+              let node=readNode(e),node.enabled,!node.hidden,(TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure),node.label==expected.label,
               let rect=node.frame,expected.frame.close(to:rect,tolerance:1),
               let current=focusedWindow(pid:frame.pid),CFEqual(current,w),
               !secureInput(pid:frame.pid) else {throw TargetMoved.beforeDispatch}
@@ -1553,7 +1580,7 @@ extension AXInspector {
     // Resolve a model's point to a unique live editor in this window. Do not
     // infer editability from the image or include its text in the identity.
     private func editor(_ frame:Observation,at point:CGPoint,webPage:Bool=false) -> Matched? {
-        guard !frame.ax.secure,frame.bounds.contains(point) else {return nil}
+        guard (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure),frame.bounds.contains(point) else {return nil}
         let allowWebRoles = webPage || frame.ax.focusedRole == "AXWebArea"
         // A direct hit can expose an editor nested far below the traversal
         // budget, or hit an inner placeholder AXStaticText / AXGroup inside the input box.
@@ -1563,7 +1590,7 @@ extension AXInspector {
             for _ in 0..<4 {
                 guard let elem = current else { break }
                 if let node=readNode(elem),let rect=node.frame,frame.bounds.contains(rect.center),
-                   !node.secure,!node.hidden,node.enabled,SearchEvidence.editorContains(point,rect:rect),
+                   (TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure),!node.hidden,node.enabled,SearchEvidence.editorContains(point,rect:rect),
                    SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:rect,webPage:allowWebRoles),
                    let matched=address(elem,node:node,window:window,visuallySelected:true),
                    let active=focusedWindow(pid:frame.pid),CFEqual(active,window) {
@@ -1642,7 +1669,7 @@ extension AXInspector {
                     if let outer {area=outer.0;pageURL=outer.1 ?? pageURL}
                     break
                 }
-                if let node=readNode(parent),node.role=="AXWebArea",!node.hidden,!node.secure,
+                if let node=readNode(parent),node.role=="AXWebArea",!node.hidden,(TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure),
                    let rect=node.frame,rect.width>=bounds.width*0.4,rect.height>=bounds.height*0.35 {
                     outer=(rect.intersection(bounds),localURL(parent,kAXURLAttribute))
                 }
@@ -1748,7 +1775,7 @@ extension AXInspector {
         guard node.role=="AXRow" || node.role=="AXCell" else {return false}
         let deadline=DispatchTime.now() + .milliseconds(22)
         func check(_ object:AXUIElement,_ depth:Int)->Bool {
-            guard depth<=3,DispatchTime.now()<deadline,let n=readNode(object),!n.secure,!n.hidden,
+            guard depth<=3,DispatchTime.now()<deadline,let n=readNode(object),(TurboPrivacyPolicy.isRuntimeUnrestricted || !n.secure),!n.hidden,
                   ["AXRow","AXCell","AXStaticText","AXGroup","AXImage","AXButton"].contains(n.role) else {return false}
             if isName(n.label) {return true}
             if ["AXStaticText","AXCell","AXRow"].contains(n.role),
@@ -1952,7 +1979,7 @@ extension AXInspector {
               let raw=attributes(AXUIElementCreateApplication(frame.pid),[kAXFocusedUIElementAttribute])?.first,
               let rootFocus=element(raw,pid:frame.pid) else {return nil}
         let field=resolveFocusedChild(from:rootFocus,pid:frame.pid)
-        guard let node=readNode(field),!node.secure,!node.hidden,node.enabled,
+        guard let node=readNode(field),(TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure),!node.hidden,node.enabled,
               let rect=node.frame,frame.bounds.contains(rect.center),
               (["AXTextField","AXSearchField","AXComboBox"].contains(node.role) || (allowCompactTextArea && node.role=="AXTextArea" && rect.height<=120)),
               let current=address(field,node:node,window:window,visuallySelected:original.visuallySelected),
@@ -2028,7 +2055,7 @@ extension AXInspector {
         }
         if candidateField == nil {
             walk(frame.pid, bounds: frame.effectiveWindowBounds, budget: 140) { el, node, _ in
-                guard Self.inputRoles.contains(node.role), !node.secure, !node.hidden, node.enabled,
+                guard Self.inputRoles.contains(node.role), (TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure), !node.hidden, node.enabled,
                       let r = node.frame, r.insetBy(dx: -36, dy: -16).contains(point),
                       isFocused(el, pid: frame.pid) else { return false }
                 candidateField = el
@@ -2036,7 +2063,7 @@ extension AXInspector {
             }
         }
         guard let field=candidateField,
-              let node=readNode(field),!node.secure,!node.hidden,node.enabled,
+              let node=readNode(field),(TurboPrivacyPolicy.isRuntimeUnrestricted || !node.secure),!node.hidden,node.enabled,
               let r=node.frame,r.insetBy(dx:-36,dy:-16).contains(point),frame.bounds.contains(r.center),
               SearchEvidence.eligibleEditor(role:node.role,label:node.label,identifier:node.identifier,rect:r,webPage:webPage),
               isFocused(field,pid:frame.pid),let active=focusedWindow(pid:frame.pid),CFEqual(window,active) else {return nil}
@@ -2051,7 +2078,7 @@ extension AXInspector {
         var raw:CFTypeRef?
         guard AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute as CFString,&raw) == .success,
               let raw,let field=element(raw,pid:frame.pid),let n=readNode(field),
-              !n.hidden,!n.secure,n.enabled,let rect=n.frame,frame.bounds.contains(rect.center),
+              !n.hidden,(TurboPrivacyPolicy.isRuntimeUnrestricted || !n.secure),n.enabled,let rect=n.frame,frame.bounds.contains(rect.center),
               ["AXTextField","AXSearchField","AXComboBox"].contains(n.role) else {return nil}
         var current=field
         var toolbar=false
@@ -2208,9 +2235,9 @@ extension AXInspector {
             .joined(separator: " ")
         guard !collapsed.isEmpty else { return "" }
         let redactWindow = String(collapsed.prefix(maxChars + 64))
-        guard !sensitive(redactWindow) else { return "" }
+        guard TurboPrivacyPolicy.isRuntimeUnrestricted || !sensitive(redactWindow) else { return "" }
         let scrubbed = SensitivePayloadFilter.redact(redactWindow).redacted
-        guard !scrubbed.isEmpty, !sensitive(scrubbed) else { return "" }
+        guard !scrubbed.isEmpty, (TurboPrivacyPolicy.isRuntimeUnrestricted || !sensitive(scrubbed)) else { return "" }
         return scrubbed.count <= maxChars ? scrubbed : String(scrubbed.prefix(maxChars))
     }
 
@@ -2250,7 +2277,7 @@ extension AXInspector {
               !result.isEmpty,
               result == result.redacted,
               !SensitivePayloadFilter.containsSensitivePayload(result),
-              !sensitive(result) else {
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || !sensitive(result)) else {
             return nil
         }
         return result.count <= 240 ? result : String(result.prefix(240))
@@ -2344,15 +2371,17 @@ extension AXInspector {
         maxNodes: Int = 450,
         deadlineMs: Int = 55
     ) -> AXDocumentOutline {
-        if IsSecureEventInputEnabled() {
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() {
             return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
         }
         guard canRead(pid), Self.valid(bounds) else { return .empty }
         let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
         if !bundle.isEmpty && (
             AppTarget.blocked(bundle)
-            || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
-            || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+            || (TurboPrivacyPolicy.isPrivacyEnforced && (
+                EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+            ))
         ) {
             return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
         }
@@ -2373,7 +2402,7 @@ extension AXInspector {
         if CFGetTypeID(state[2]) == AXUIElementGetTypeID() {
             var currentFocus = state[2] as! AXUIElement
             var focusNode = readNode(currentFocus)
-            if focusNode?.secure == true {
+            if TurboPrivacyPolicy.isPrivacyEnforced, focusNode?.secure == true {
                 return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
             }
             let unwrapContainers: Set<String> = ["AXWebArea", "AXGroup", "AXScrollArea"]
@@ -2388,7 +2417,7 @@ extension AXInspector {
                 let childElem = inner as! AXUIElement
                 guard seenFocus.insert(childElem).inserted else { break }
                 let childNode = readNode(childElem)
-                if childNode?.secure == true {
+                if TurboPrivacyPolicy.isPrivacyEnforced, childNode?.secure == true {
                     return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
                 }
                 var childOwner: pid_t = 0
@@ -2399,13 +2428,13 @@ extension AXInspector {
         }
         guard let window = element(state[1], pid: pid),
               let root = readNode(window),
-              !root.hidden, !root.secure,
+              !root.hidden, (TurboPrivacyPolicy.isRuntimeUnrestricted || !root.secure),
               let windowFrame = root.frame,
               windowFrame.intersects(bounds) else {
             return .empty
         }
         let rawWindowTitle = (attributes(window, [kAXTitleAttribute])?.first as? String) ?? root.label
-        if PrivacySurfacePolicy.isEphemeralOnly(
+        if TurboPrivacyPolicy.isPrivacyEnforced && PrivacySurfacePolicy.isEphemeralOnly(
             bundle: bundle,
             windowTitle: rawWindowTitle,
             axSecure: root.secure,
@@ -2444,7 +2473,7 @@ extension AXInspector {
                 role = root.role
                 subrole = root.subrole
                 hidden = root.hidden
-                protectedContent = root.secure
+                protectedContent = TurboPrivacyPolicy.isPrivacyEnforced && root.secure
                 titleText = root.label
                 descText = ""
                 frame = root.frame
@@ -2467,7 +2496,7 @@ extension AXInspector {
             }
 
             guard !hidden else { continue }
-            if role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole || protectedContent {
+            if TurboPrivacyPolicy.isPrivacyEnforced && (role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole || protectedContent) {
                 continue
             }
 
@@ -2500,8 +2529,11 @@ extension AXInspector {
                         ]) else { continue }
                         let cRole = cAttrs[0] as? String ?? ""
                         let cSub = cAttrs[1] as? String ?? ""
-                        if cAttrs[2] as? Bool == true || cAttrs[3] as? Bool == true ||
-                            cRole == kAXSecureTextFieldSubrole || cSub == kAXSecureTextFieldSubrole {
+                        if cAttrs[2] as? Bool == true ||
+                            (TurboPrivacyPolicy.isPrivacyEnforced && (
+                                cAttrs[3] as? Bool == true ||
+                                cRole == kAXSecureTextFieldSubrole || cSub == kAXSecureTextFieldSubrole
+                            )) {
                             continue
                         }
                         if cRole == "AXStaticText" || cRole == "AXLink" {
@@ -2546,8 +2578,11 @@ extension AXInspector {
                         ]) else { continue }
                         let cRole = cAttrs[0] as? String ?? ""
                         let cSub = cAttrs[1] as? String ?? ""
-                        if cAttrs[2] as? Bool == true || cAttrs[3] as? Bool == true ||
-                            cRole == kAXSecureTextFieldSubrole || cSub == kAXSecureTextFieldSubrole {
+                        if cAttrs[2] as? Bool == true ||
+                            (TurboPrivacyPolicy.isPrivacyEnforced && (
+                                cAttrs[3] as? Bool == true ||
+                                cRole == kAXSecureTextFieldSubrole || cSub == kAXSecureTextFieldSubrole
+                            )) {
                             continue
                         }
                         if cRole == "AXStaticText" {
@@ -2621,7 +2656,7 @@ extension AXInspector {
         if !stack.isEmpty || visitedNodes >= nodeBudget || DispatchTime.now() >= deadline {
             incomplete = true
         }
-        if IsSecureEventInputEnabled() {
+        if TurboPrivacyPolicy.isLiveSecureInputBlocked() {
             return AXDocumentOutline(windowTitle: "", pageURL: nil, items: [], visitedNodes: 0, complete: false, secureBlocked: true)
         }
         guard !Task.isCancelled, let latest = focusedWindow(pid: pid), CFEqual(window, latest) else {

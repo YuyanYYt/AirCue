@@ -50,8 +50,8 @@ import Carbon
 
         func matches(_ frame: Observation) -> Bool {
             current && surface.matches(frame) && frame.bundle == source.bundle &&
-                !frame.limitedSharing &&
-                !frame.ax.secure && frame.hasStructure && (0...0.7).contains(-frame.captured.timeIntervalSinceNow)
+                (!TurboPrivacyPolicy.isPrivacyEnforced || (!frame.limitedSharing && !frame.ax.secure)) &&
+                frame.hasStructure && (0...0.7).contains(-frame.captured.timeIntervalSinceNow)
         }
 
         // A title can acquire a badge or progress text while the very same
@@ -75,7 +75,9 @@ import Carbon
         func operationRejection(_ action: Action, in frame: Observation) -> String? {
             guard .now < expires else { return "evidence_expired" }
             guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { return "frame_expired" }
-            guard !source.ax.secure, !source.limitedSharing else { return "protected_control" }
+            if TurboPrivacyPolicy.isPrivacyEnforced {
+                guard !source.ax.secure, !source.limitedSharing else { return "protected_control" }
+            }
             guard LiveOperation.kinds.contains(action.kind), matches(frame) else { return "window_or_frame_changed" }
             let coordinateFree: [Kind] = [.key, .text, .activate, .close]
             if action.kind != .drag && !coordinateFree.contains(action.kind) {
@@ -90,15 +92,17 @@ import Carbon
                 guard action.point != nil, action.to != nil else { return "outside_window" }
             }
             if action.kind == .text || action.kind == .key {
-                guard source.ax.focusedRole != kAXSecureTextFieldSubrole,
-                      frame.ax.focusedRole != kAXSecureTextFieldSubrole else { return "protected_control" }
-                if let focusFrame = frame.ax.focusedFrame,
-                   frame.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(focusFrame) }) {
-                    return "protected_control"
-                }
-                if let srcFocus = source.ax.focusedFrame,
-                   source.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(srcFocus) }) {
-                    return "protected_control"
+                if TurboPrivacyPolicy.isPrivacyEnforced {
+                    guard source.ax.focusedRole != kAXSecureTextFieldSubrole,
+                          frame.ax.focusedRole != kAXSecureTextFieldSubrole else { return "protected_control" }
+                    if let focusFrame = frame.ax.focusedFrame,
+                       frame.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(focusFrame) }) {
+                        return "protected_control"
+                    }
+                    if let srcFocus = source.ax.focusedFrame,
+                       source.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(srcFocus) }) {
+                        return "protected_control"
+                    }
                 }
                 guard source.ax.focusedRole == frame.ax.focusedRole else { return "focus_changed" }
                 switch (source.ax.focusedFrame, frame.ax.focusedFrame) {
@@ -122,7 +126,7 @@ import Carbon
                       safeWindow.contains(point),
                       owner?.receivesPoint(surface, point) == true else { return "outside_window" }
                 if frame.ax.items.contains(where: {
-                    ($0.windowControl || $0.isProtectedInput) && $0.frame.contains(point)
+                    ($0.windowControl || (TurboPrivacyPolicy.isPrivacyEnforced && $0.isProtectedInput)) && $0.frame.contains(point)
                 }) { return "protected_control" }
                 if action.kind == .drag {
                     func dragPatchStable(_ prior: Observation) -> Bool {
@@ -223,6 +227,9 @@ import Carbon
     private var previous: (surface: Surface, sample: [UInt8])?
     private var previousWarm: (surface: Surface, sample: [UInt8], width: Int, height: Int, warmedAt: ContinuousClock.Instant, state: WarmStamp)?
     private var lastFrameSubmittedAt: ContinuousClock.Instant?
+    private var lastNoWindowMetricAt: ContinuousClock.Instant?
+    private var consecutiveNoWindowCount: Int = 0
+    private var lastFailureIssue: SurfaceIssue?
     private var cached: (surface: Surface, frame: Observation, until: ContinuousClock.Instant, windowTopologySeq: UInt64, focusSeq: UInt64)?
     private var expiry: Task<Void, Never>?
 
@@ -231,6 +238,7 @@ import Carbon
         self.init(capture: { pid, limit, quality in
             try await sharedDesktop.observe(pid: pid, limit: limit, quality: quality)
         }, resolve: Self.frontSurface, focusClear: { pid in
+            guard TurboPrivacyPolicy.isPrivacyEnforced else { return true }
             guard sharedDesktop.inspector.focusProtection(pid: pid) == .clear else { return false }
             // The underlying app cannot tell us if the actual focused field
             // in our own panel is secure. Check both before publishing.
@@ -283,14 +291,15 @@ import Carbon
             center: wsCenter,
             token: wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
                 let shouldReset: Bool
-                if IsSecureEventInputEnabled() || AudioInputGuard.shared.isScreenLocked {
+                if TurboPrivacyPolicy.isLiveSecureInputBlocked() || AudioInputGuard.shared.isScreenLocked {
                     shouldReset = true
                 } else if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                           app.processIdentifier != getpid() {
                     let bundle = app.bundleIdentifier ?? ""
                     shouldReset = AppTarget.blocked(bundle)
-                        || EpisodicFrameArchive.isProtectedVaultBundle(bundle)
-                        || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+                        || (TurboPrivacyPolicy.isPrivacyEnforced
+                            && (EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)))
                 } else {
                     shouldReset = false
                 }
@@ -323,6 +332,11 @@ import Carbon
     func currentSurface() -> Surface? {
         guard settings != nil else { return nil }
         return try? resolve().get()
+    }
+
+    func currentSurfaceResult() -> Result<Surface, SurfaceIssue> {
+        guard settings != nil else { return .failure(.unavailable) }
+        return resolve()
     }
 
     // A cancelled read may finish after the next one starts. Never unhide
@@ -363,6 +377,9 @@ import Carbon
         directClicksEnabled = true
         speechOpen = false
         deltaRetry = nil
+        lastNoWindowMetricAt = nil
+        consecutiveNoWindowCount = 0
+        lastFailureIssue = nil
         reset()
     }
 
@@ -395,8 +412,46 @@ import Carbon
         let anchor = Timeline.Anchor()
         let surface: Surface
         switch resolve() {
-        case .success(let selected): surface = selected
+        case .success(let selected):
+            lastNoWindowMetricAt = nil
+            consecutiveNoWindowCount = 0
+            lastFailureIssue = nil
+            surface = selected
         case .failure(let issue):
+            if issue == .noWindow {
+                let needsReset = consecutiveNoWindowCount == 0
+                    || worker != nil
+                    || pending != nil
+                    || evidence != nil
+                    || cached != nil
+                    || previous != nil
+                    || previousWarm != nil
+                    || openingSurface != nil
+                    || deltaRetry != nil
+                if needsReset {
+                    reset()
+                }
+                let now = ContinuousClock.now
+                let shouldEmit: Bool
+                if consecutiveNoWindowCount == 0 || lastFailureIssue != .noWindow {
+                    shouldEmit = true
+                } else if let lastAt = lastNoWindowMetricAt {
+                    let elapsed = lastAt.duration(to: now)
+                    shouldEmit = reason == .speechEnd ? (elapsed >= .milliseconds(500)) : (elapsed >= .seconds(5))
+                } else {
+                    shouldEmit = true
+                }
+                consecutiveNoWindowCount = min(consecutiveNoWindowCount + 1, Int.max - 1)
+                lastFailureIssue = .noWindow
+                if shouldEmit {
+                    lastNoWindowMetricAt = now
+                    onMetric?("live.frame", anchor, "\(reason.rawValue) · \(issue.rawValue)")
+                }
+                return
+            }
+            lastNoWindowMetricAt = nil
+            consecutiveNoWindowCount = 0
+            lastFailureIssue = issue
             reset()
             onMetric?("live.frame", anchor, "\(reason.rawValue) · \(issue.rawValue)")
             return
@@ -434,6 +489,9 @@ import Carbon
     }
 
     private func enqueue(_ reason: Reason, surface: Surface, anchor: Timeline.Anchor) {
+        consecutiveNoWindowCount = 0
+        lastFailureIssue = nil
+        lastNoWindowMetricAt = nil
         revision &+= 1
         if reason != .speechEnd { discardEvidence() }
         if previousWarm?.surface != surface { previousWarm = nil }
@@ -475,7 +533,7 @@ import Carbon
             let cachedReuseEntry: (frame: Observation, windowTopologySeq: UInt64, focusSeq: UInt64)? = {
                 guard !directClicksEnabled,
                       event.reason == .speech,
-                      !IsSecureEventInputEnabled(),
+                      !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       !AudioInputGuard.shared.isScreenLocked,
                       let entry = cached,
                       entry.surface == event.surface,
@@ -490,9 +548,10 @@ import Carbon
                     return nil
                 }
                 let frame = entry.frame
-                guard !frame.ax.secure,
-                      !frame.limitedSharing,
-                      !PrivacySurfacePolicy.isEphemeralOnly(frame: frame),
+                guard (!TurboPrivacyPolicy.isPrivacyEnforced
+                        || (!frame.ax.secure
+                            && !frame.limitedSharing
+                            && !PrivacySurfacePolicy.isEphemeralOnly(frame: frame))),
                       frame.hasStructure else {
                     return nil
                 }
@@ -512,15 +571,20 @@ import Carbon
                 return (frame, entry.windowTopologySeq, entry.focusSeq)
             }()
             if let reused = cachedReuseEntry {
-                let focusIsClear = await focusClear(event.surface.pid)
+                let focusIsClear: Bool
+                if TurboPrivacyPolicy.isPrivacyEnforced {
+                    focusIsClear = await focusClear(event.surface.pid)
+                } else {
+                    focusIsClear = true
+                }
                 guard !Task.isCancelled else { return }
                 guard requestRevision == revision else { continue }
                 guard focusIsClear,
                       currentSurface() == event.surface,
                       anchor.ms <= 700,
-                      !IsSecureEventInputEnabled(),
+                      !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                       !AudioInputGuard.shared.isScreenLocked,
-                      !PrivacySurfacePolicy.isEphemeralOnly(frame: reused.frame) else {
+                      (!TurboPrivacyPolicy.isPrivacyEnforced || !PrivacySurfacePolicy.isEphemeralOnly(frame: reused.frame)) else {
                     discardEvidence()
                     previous = nil
                     previousWarm = nil
@@ -739,7 +803,8 @@ import Carbon
     func peekFreshFrame(for pid: pid_t, maxAge: TimeInterval = LiveSceneSampler.hotPrefetchTTL) -> Observation? {
         guard let cached else { return nil }
         guard (pid == 0 || pid == cached.surface.pid), currentSurface() == cached.surface, .now < cached.until,
-              !cached.frame.ax.secure, !IsSecureEventInputEnabled(),
+              (!TurboPrivacyPolicy.isPrivacyEnforced || !cached.frame.ax.secure),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               (0...maxAge).contains(-cached.frame.captured.timeIntervalSinceNow) else { return nil }
         return cached.frame
     }
@@ -752,7 +817,8 @@ import Carbon
     func takeFreshFrame(for pid: pid_t, maxAge: TimeInterval = 0.3) -> Observation? {
         guard let cached else { return nil }
         guard (pid == 0 || pid == cached.surface.pid), currentSurface() == cached.surface, .now < cached.until,
-              !cached.frame.ax.secure, !IsSecureEventInputEnabled(),
+              (!TurboPrivacyPolicy.isPrivacyEnforced || !cached.frame.ax.secure),
+              !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               (0...maxAge).contains(-cached.frame.captured.timeIntervalSinceNow) else {
             discardCache()
             return nil
@@ -800,7 +866,9 @@ import Carbon
             }
             if pid == ownPID { continue }
             if behindMenu {
-                guard shareableApp(pid), (row[kCGWindowSharingState as String] as? Int) != 0
+                let sharingOK = !TurboPrivacyPolicy.isPrivacyEnforced
+                    || (row[kCGWindowSharingState as String] as? Int) != 0
+                guard shareableApp(pid), sharingOK
                 else { return .failure(.protectedUnderlay) }
             } else if pid != frontPID { continue }
             guard let screen = display(window.bounds.center), screen.contains(window.bounds.center)
@@ -814,9 +882,10 @@ import Carbon
     // secure field even if the system has not raised secure event input yet.
     private static func frontSurface() -> Result<Surface, SurfaceIssue> {
         guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else { return .failure(.permission) }
-        guard !IsSecureEventInputEnabled() else { return .failure(.secure) }
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { return .failure(.secure) }
         guard let app = NSWorkspace.shared.frontmostApplication else { return .failure(.unavailable) }
-        if app.processIdentifier == getpid(), let responder = NSApp?.keyWindow?.firstResponder,
+        if TurboPrivacyPolicy.isPrivacyEnforced,
+           app.processIdentifier == getpid(), let responder = NSApp?.keyWindow?.firstResponder,
            responder is NSSecureTextField || (responder as? NSTextView)?.delegate is NSSecureTextField {
             return .failure(.secure)
         }
@@ -839,17 +908,19 @@ import Carbon
         let frame = try await capture(surface.pid, limit, quality)
         try Task.checkCancellation()
         guard surface.matches(frame) else { throw SurfaceIssue.moved }
-        guard !frame.ax.secure else {
-            VisualSearch.clearCache(reason: "ephemeral_surface")
-            throw SurfaceIssue.secure
-        }
-        guard !frame.limitedSharing else {
-            VisualSearch.clearCache(reason: "limited_sharing")
-            throw SurfaceIssue.limited
-        }
-        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else {
-            VisualSearch.clearCache(reason: "ephemeral_surface")
-            throw SurfaceIssue.secure
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !frame.ax.secure else {
+                VisualSearch.clearCache(reason: "ephemeral_surface")
+                throw SurfaceIssue.secure
+            }
+            guard !frame.limitedSharing else {
+                VisualSearch.clearCache(reason: "limited_sharing")
+                throw SurfaceIssue.limited
+            }
+            guard !PrivacySurfacePolicy.isEphemeralOnly(frame: frame) else {
+                VisualSearch.clearCache(reason: "ephemeral_surface")
+                throw SurfaceIssue.secure
+            }
         }
         guard frame.hasStructure else { throw SurfaceIssue.blank }
         guard (0...0.7).contains(-frame.captured.timeIntervalSinceNow) else { throw SurfaceIssue.expired }
@@ -865,9 +936,11 @@ import Carbon
         } else {
             preview = image
         }
-        guard await focusClear(surface.pid) else {
-            VisualSearch.clearCache(reason: "focus_not_clear")
-            throw SurfaceIssue.focus
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard await focusClear(surface.pid) else {
+                VisualSearch.clearCache(reason: "focus_not_clear")
+                throw SurfaceIssue.focus
+            }
         }
         try Task.checkCancellation()
         return (frame, preview)

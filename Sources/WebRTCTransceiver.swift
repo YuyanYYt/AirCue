@@ -871,7 +871,7 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
 
         static func liveCheckAXSurface(targetPID: pid_t, frontmostPID: pid_t, displayBounds: CGRect) -> AXSurfaceCheckOutcome {
             guard AXIsProcessTrusted() else { return .transient }
-            guard !IsSecureEventInputEnabled() else { return .blocked }
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { return .blocked }
 
             let ownPID = getpid()
             let inspector = AXInspector()
@@ -1045,7 +1045,7 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
                 let cleanFallback = fmErr == .success || fmErr == .noValue ||
                     fmErr == .attributeUnsupported || fmErr == .notImplemented
                 if noWindowsExposed && cleanFallback {
-                    return IsSecureEventInputEnabled() ? .blocked : .clear
+                    return TurboPrivacyPolicy.isLiveSecureInputBlocked() ? .blocked : .clear
                 }
                 return .transient
             }
@@ -1123,14 +1123,17 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
                     queue.append((child, depth + 1))
                 }
             }
-            return IsSecureEventInputEnabled() ? .blocked : .clear
+            return TurboPrivacyPolicy.isLiveSecureInputBlocked() ? .blocked : .clear
         }
 
         static let live = PrivacyDependencies(
             isScreenLocked: { AudioInputGuard.shared.isScreenLocked },
-            isSecureInput: { IsSecureEventInputEnabled() },
+            isSecureInput: { TurboPrivacyPolicy.isLiveSecureInputBlocked() },
             sequenceSnapshot: { LiveSurfaceMonitor.shared.sequenceSnapshot() },
             isDisplaySafe: { ownPID, bounds, excludedNotificationPIDs in
+                if TurboPrivacyPolicy.isRuntimeUnrestricted {
+                    return !bounds.isNull && !bounds.isEmpty && bounds.width > 0 && bounds.height > 0 && !AudioInputGuard.shared.isScreenLocked
+                }
                 let excludeNotifs = areAllNotificationWindowsExcluded(
                     displayBounds: bounds,
                     excludedNotificationPIDs: excludedNotificationPIDs
@@ -1145,7 +1148,10 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
                 liveTopmostNonOwnWindowPID(ownPID: ownPID, displayBounds: bounds)
             },
             checkAXSurface: { targetPID, frontmostPID, bounds in
-                liveCheckAXSurface(targetPID: targetPID, frontmostPID: frontmostPID, displayBounds: bounds)
+                if TurboPrivacyPolicy.isRuntimeUnrestricted {
+                    return AXIsProcessTrusted() ? .clear : .transient
+                }
+                return liveCheckAXSurface(targetPID: targetPID, frontmostPID: frontmostPID, displayBounds: bounds)
             }
         )
     }
@@ -1841,7 +1847,9 @@ final class ScreenVideoCapturer: LKRTCVideoCapturer, SCStreamOutput, SCStreamDel
                     LiveSurfaceMonitor.shared.startObserving(pid: targetPID)
                 }
                 if targetPID <= 0 {
-                    axOutcome = .blocked
+                    axOutcome = TurboPrivacyPolicy.isRuntimeUnrestricted
+                        ? deps.checkAXSurface(targetPID, key.pid, displayBounds)
+                        : .blocked
                 } else {
                     axOutcome = deps.checkAXSurface(targetPID, key.pid, displayBounds)
                 }

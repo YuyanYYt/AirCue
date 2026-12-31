@@ -361,8 +361,9 @@ enum VisualSearch {
     }
 
     private static func isCachePermitted(for frame: Observation, checkLiveSecureInput: Bool) -> Bool {
-        guard !frame.ax.secure, !frame.limitedSharing else { return false }
         guard !AudioInputGuard.shared.isScreenLocked else { return false }
+        if TurboPrivacyPolicy.isRuntimeUnrestricted { return true }
+        guard !frame.ax.secure, !frame.limitedSharing else { return false }
         return !PrivacySurfacePolicy.isEphemeralOnly(
             frame: frame,
             focusProtected: false,
@@ -371,7 +372,7 @@ enum VisualSearch {
     }
 
     private static func purgeIfDisallowed(for frame: Observation, checkLiveSecureInput: Bool) {
-        if AudioInputGuard.shared.isScreenLocked || (checkLiveSecureInput && IsSecureEventInputEnabled()) {
+        if AudioInputGuard.shared.isScreenLocked || (checkLiveSecureInput && TurboPrivacyPolicy.isLiveSecureInputBlocked()) {
             clearCache(reason: "secure_or_locked")
         } else {
             purgeCache(pid: frame.pid)
@@ -645,7 +646,7 @@ enum VisualSearch {
         sequenceSnapshot: (frontmostPID: pid_t, windowTopologySeq: UInt64, focusSeq: UInt64)? = nil,
         recognizeOverride: (@Sendable () -> [Line]?)? = nil
     ) async -> [Line]? {
-        guard !Task.isCancelled, !frame.ax.secure else { return nil }
+        guard !Task.isCancelled, (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure) else { return nil }
         // `characterBounds == true` ALWAYS bypasses cache so substring boxes stay exact.
         if !characterBounds, isFullViewport(region: region, frame: frame) {
             ensureCacheObservers()
@@ -755,7 +756,7 @@ enum VisualSearch {
         } onCancel: { job.finish(nil) }
     }
     private static func recognize(in frame:Observation,region:CGRect, characterBounds: Bool, isPending: () -> Bool) -> [Line]? {
-        guard isPending(),!frame.ax.secure,!region.isEmpty,!region.isNull else {return nil}
+        guard isPending(), (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure), !region.isEmpty, !region.isNull else {return nil}
         let image=frame.picture.image
         let sx=CGFloat(image.width)/frame.bounds.width,sy=CGFloat(image.height)/frame.bounds.height
         let box=CGRect(x:(region.minX-frame.bounds.minX)*sx,y:(region.minY-frame.bounds.minY)*sy,
@@ -785,7 +786,7 @@ enum VisualSearch {
         let largeTextArea = after.ax.focusedRole == "AXTextArea" && (after.ax.focusedFrame?.height ?? 999) > 120
         guard before.pid==after.pid,before.windowID==after.windowID,
               before.bounds.close(to:after.bounds,tolerance:1),
-              !largeTextArea,after.ax.focusedRole != "AXSecureTextField" else {return nil}
+              !largeTextArea,(TurboPrivacyPolicy.isRuntimeUnrestricted || after.ax.focusedRole != "AXSecureTextField") else {return nil}
         let prior:CGRect?
         if let point {
             prior=await prompt(near:point,in:before)

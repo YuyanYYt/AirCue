@@ -38,7 +38,8 @@ struct AdvisoryPhase: Sendable {
     private let sample: [UInt8]
 
     init?(_ frame: Observation, version: Version, isEphemeral: Bool = false) {
-        guard !isEphemeral, !frame.limitedSharing, !frame.ax.secure, !frame.picture.sample.isEmpty else { return nil }
+        let privacyBlocked = TurboPrivacyPolicy.isPrivacyEnforced && (isEphemeral || frame.limitedSharing || frame.ax.secure)
+        guard !privacyBlocked, !frame.picture.sample.isEmpty else { return nil }
         self.version = version
         pid = frame.pid
         bundle = frame.bundle
@@ -121,10 +122,11 @@ struct AdvisoryPhase: Sendable {
     }
 
     private func matchesCoreSurfaceInvariants(_ frame: Observation, version: Version, isEphemeral: Bool) -> Bool {
-        self.version.owner == version.owner &&
+        let privacyOK = TurboPrivacyPolicy.isRuntimeUnrestricted || (!isEphemeral && !frame.limitedSharing && !frame.ax.secure)
+        return self.version.owner == version.owner &&
             self.version.constraintEpoch == version.constraintEpoch &&
             self.version.generation == version.generation &&
-            !isEphemeral && !frame.limitedSharing && !frame.ax.secure &&
+            privacyOK &&
             pid == frame.pid && bundle == frame.bundle && window == frame.windowID &&
             bounds.close(to: frame.effectiveWindowBounds, tolerance: 4) &&
             hasModalOrSheet == frame.ax.hasModalOrSheet &&

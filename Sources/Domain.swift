@@ -12,6 +12,11 @@ struct DiveError: LocalizedError, Equatable {
 }
 struct ModelFormatError:LocalizedError {
     let description:String
+    let details:[String:String]
+    init(description:String,details:[String:String]=[:]) {
+        self.description=description
+        self.details=details
+    }
     var errorDescription:String? {description}
 }
 enum TargetMoved:LocalizedError {
@@ -857,9 +862,11 @@ struct LocalReview: Encodable {
     let expected_app: Bool
     let explicit_text: Bool
     let unverified_terminal: Bool
+    let turbo_unrestricted: Bool
 
     init(action: Action, bundle: String, role: String, label: String, secure: Bool, strict: Bool,
-         expected_app: Bool, explicit_text: Bool, unverified_terminal: Bool = false) {
+         expected_app: Bool, explicit_text: Bool, unverified_terminal: Bool = false,
+         turbo_unrestricted: Bool = false) {
         self.action = action
         self.bundle = bundle
         self.role = role
@@ -869,6 +876,7 @@ struct LocalReview: Encodable {
         self.expected_app = expected_app
         self.explicit_text = explicit_text
         self.unverified_terminal = unverified_terminal
+        self.turbo_unrestricted = turbo_unrestricted
     }
 }
 
@@ -1250,8 +1258,13 @@ struct Observation: Sendable {
     var effectiveWindowBounds:CGRect { windowBounds ?? ax.windowFrame ?? bounds }
     var hasStructure:Bool {WindowFrames.hasContent(picture.sample)}
     var contentControls:Int {ax.items.filter{!$0.windowControl}.count}
+    var effectiveLimitedSharing: Bool {
+        guard limitedSharing else { return false }
+        if TurboPrivacyPolicy.isPrivacyEnforced { return true }
+        return !hasStructure || picture.image.width < 16 || picture.image.height < 16
+    }
     func requireVisualContent() throws {
-        guard !limitedSharing else {
+        if effectiveLimitedSharing {
             throw DiveError("当前桌面未提供可共享的画面，只能使用本机控件和快捷键。未上传。")
         }
         guard hasStructure || contentControls>0 else {
@@ -1275,19 +1288,21 @@ struct Observation: Sendable {
                     capturedTicks:capturedTicks)
     }
     func sameWindow(_ next:Self)->Bool {
+        let allowSecure = !TurboPrivacyPolicy.isPrivacyEnforced || (!ax.secure && !next.ax.secure)
         if isDesktop && next.isDesktop {
-            return !ax.secure && !next.ax.secure &&
+            return allowSecure &&
                 bounds.close(to:next.bounds,tolerance:1.0) &&
                 picture.image.width==next.picture.image.width && picture.image.height==next.picture.image.height
         }
-        return !ax.secure && !next.ax.secure && pid==next.pid && bundle==next.bundle &&
+        return allowSecure && pid==next.pid && bundle==next.bundle &&
             windowID==next.windowID && bounds.close(to:next.bounds,tolerance:0.5) &&
             picture.image.width==next.picture.image.width && picture.image.height==next.picture.image.height
     }
     /// A coordinate on a visible card can remain stable when the nested
     /// web area is briefly absent from the accessibility tree.
     func stableLinkPoint(_ point:CGPoint,comparedTo next:Self)->Bool {
-        guard !limitedSharing,!next.limitedSharing,sameWindow(next),
+        guard !effectiveLimitedSharing, !next.effectiveLimitedSharing,
+              sameWindow(next),
               ax.windowTitle==next.ax.windowTitle,bounds.contains(point),
               !ClickRequest.navigationArea(point,bounds:bounds) else {return false}
         let old=picture.patch(point,in:bounds),new=next.picture.patch(point,in:next.bounds)
@@ -1298,7 +1313,8 @@ struct Observation: Sendable {
     /// (including top-of-page search bars and app header toolbars) when its AX node
     /// lazily hydrates or refines on hover.
     func stableControlPoint(_ point:CGPoint,comparedTo next:Self)->Bool {
-        guard !limitedSharing,!next.limitedSharing,sameWindow(next),
+        guard !effectiveLimitedSharing, !next.effectiveLimitedSharing,
+              sameWindow(next),
               (isDesktop ? pid==next.pid : ax.windowTitle==next.ax.windowTitle),
               bounds.contains(point) else {return false}
         let old=picture.patch(point,in:bounds),new=next.picture.patch(point,in:next.bounds)
@@ -1325,7 +1341,7 @@ struct Observation: Sendable {
     /// changing video outside a target must not veto an otherwise stable tap.
     enum Mismatch:String {case window, title, focus, element, patch, destination, review}
     func mismatch(_ next:Self,for action:Action,afterReview:Bool)->Mismatch? {
-        guard sameWindow(next),limitedSharing==next.limitedSharing else {return .window}
+        guard sameWindow(next), effectiveLimitedSharing==next.effectiveLimitedSharing else {return .window}
         if !isDesktop {
             guard ax.windowTitle==next.ax.windowTitle else {return .title}
         } else if action.kind == .key || action.kind == .text || action.id != nil {
@@ -1342,7 +1358,7 @@ struct Observation: Sendable {
             // moving drag preview cannot strand the held button, while still enforcing window,
             // title, sharing, secure-input, and afterReview checks.
             if action.x != nil || action.y != nil {
-                guard !next.limitedSharing, !next.ax.secure else { return .window }
+                guard !next.effectiveLimitedSharing, (!TurboPrivacyPolicy.isPrivacyEnforced || !next.ax.secure) else { return .window }
                 if isDesktop {
                     guard pid == next.pid else { return .window }
                 }
@@ -1450,7 +1466,7 @@ struct Observation: Sendable {
             let isOpaqueShellRole = ax.focusedRole.isEmpty ||
                 ["AXWindow", "AXGroup", "AXUnknown", "AXApplication"].contains(ax.focusedRole)
             if isOpaqueShellRole {
-                let isCleanOpaqueCanvas = !ax.secure && !ax.focusedEditableAncestor &&
+                let isCleanOpaqueCanvas = (!TurboPrivacyPolicy.isPrivacyEnforced || !ax.secure) && !ax.focusedEditableAncestor &&
                     ax.axReadable && ax.axTraversalComplete && ax.axFocusQueryClean &&
                     contentControls == 0 && !ax.hasNonShellAXNode &&
                     ax.scrollAreas.isEmpty && ax.textRegions.isEmpty && ax.readouts.isEmpty
@@ -2523,7 +2539,7 @@ struct ProgressGuard {
                 old.ax.focusedRole != next.ax.focusedRole || old.ax.focusedFrame != next.ax.focusedFrame ||
                 old.ax.windowTitle != next.ax.windowTitle
             structuralChanged = changed
-            if !changed,old.limitedSharing || next.limitedSharing {
+            if !changed, old.effectiveLimitedSharing || next.effectiveLimitedSharing {
                 changed=old.ax.items.map(\.label) != next.ax.items.map(\.label)
                 structuralChanged = changed
             } else if !changed,let target=try? action.target(in:old), [.click,.clickElement,.scroll].contains(action.kind) {

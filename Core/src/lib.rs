@@ -316,6 +316,16 @@ fn contains_any(s: &str, words: &[&str]) -> bool {
 pub(crate) fn parse_color(tok: &str) -> Option<String> {
     let trimmed = tok.trim();
     if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for b in hex.bytes() {
+                let c = (b as char).to_ascii_lowercase();
+                out.push(c);
+                out.push(c);
+            }
+            return Some(out);
+        }
         if (hex.len() == 6 || hex.len() == 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(format!("#{}", hex.to_ascii_lowercase()));
         }
@@ -442,7 +452,44 @@ pub(crate) fn secret(s: &str) -> bool {
         ],
     )
 }
-pub(crate) fn normalize_keys(keys: &mut [String]) -> bool {
+fn split_chord_token(raw: &str, out: &mut Vec<String>) {
+    if raw == " " {
+        out.push(" ".into());
+        return;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    if trimmed == "+" {
+        out.push("+".into());
+        return;
+    }
+    if let Some(prefix) = trimmed.strip_suffix("++") {
+        for part in prefix.split('+').take(4) {
+            out.push(part.to_string());
+        }
+        out.push("+".into());
+        return;
+    }
+    for part in trimmed.split('+').take(4) {
+        out.push(part.to_string());
+    }
+}
+
+pub(crate) fn normalize_keys(keys: &mut Vec<String>) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    let mut expanded = Vec::with_capacity(keys.len().min(3));
+    for tok in keys.iter() {
+        split_chord_token(tok, &mut expanded);
+        if expanded.len() > 3 {
+            return false;
+        }
+    }
+    *keys = expanded;
     if keys.is_empty() || keys.len() > 3 {
         return false;
     }
@@ -469,7 +516,7 @@ pub(crate) fn normalize_keys(keys: &mut [String]) -> bool {
             "COMMA" => ",".into(),
             "PERIOD" | "DOT" => ".".into(),
             "SLASH" => "/".into(),
-            "PLUS" | "EQUAL" | "EQUALS" => "=".into(),
+            "+" | "PLUS" | "EQUAL" | "EQUALS" => "=".into(),
             "MINUS" | "HYPHEN" => "-".into(),
             "LEFTBRACKET" => "[".into(),
             "RIGHTBRACKET" => "]".into(),
@@ -850,12 +897,24 @@ impl Action {
             }
             Text { text } => clean(text, 4096) && !secret(text),
             Search { text, scope, site } => {
-                clean(text, 200)
-                    && !secret(text)
-                    && matches!(scope.as_deref(), None | Some("app" | "page" | "web" | "navigate"))
-                    && site.as_ref().is_none_or(|name| {
-                        scope.as_deref() == Some("page") && clean(name, 100) && !secret(name)
-                    })
+                if !clean(text, 200) || secret(text) {
+                    return Err("动作参数不符合本机限制（search 的 text 不能为空、不能超过 200 字且不能包含敏感凭据或控制字符）。");
+                }
+                if !matches!(
+                    scope.as_deref(),
+                    None | Some("app" | "page" | "web" | "navigate")
+                ) {
+                    return Err("动作参数不符合本机限制（search 的 scope 仅支持 app/page/web/navigate）。");
+                }
+                if let Some(name) = site.as_ref() {
+                    if scope.as_deref() != Some("page") {
+                        return Err("动作参数不符合本机限制（search 指定 site 时 scope 必须为 page）。");
+                    }
+                    if !clean(name, 100) || secret(name) {
+                        return Err("动作参数不符合本机限制（search 的 site 不能为空、不能超过 100 字且不能包含敏感凭据或控制字符）。");
+                    }
+                }
+                true
             }
             Activate { app } => {
                 clean(app, 90)
@@ -897,21 +956,41 @@ impl Action {
                         *s = String::new();
                     }
                 }
+                if !matches!(
+                    completion.as_deref(),
+                    None | Some("verified" | "progress" | "replan" | "unverified" | "ambient_ignored")
+                ) {
+                    return Err("动作参数不符合本机限制（done 的 completion 仅支持 verified/progress/replan/unverified/ambient_ignored）。");
+                }
                 let is_ambient = completion.as_deref() == Some("ambient_ignored");
                 let summary_ok = if is_ambient {
                     summary.trim().is_empty() || (clean(summary, 500) && !secret(summary))
                 } else {
                     clean(summary, 4096) && !secret(summary)
                 };
-                summary_ok
-                    && matches!(
-                        completion.as_deref(),
-                        None | Some("verified" | "progress" | "replan" | "unverified" | "ambient_ignored")
-                    )
-                    && [evidence.as_deref(), remaining.as_deref()].into_iter().flatten()
-                        .all(|s| s.is_empty() || (clean(s, 600) && !secret(s)))
+                if !summary_ok {
+                    return Err("动作参数不符合本机限制（done 的 summary 不能为空、不能包含换行或敏感凭据，且不能超过长度限制）。");
+                }
+                if evidence
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && (!clean(s, 600) || secret(s)))
+                {
+                    return Err("动作参数不符合本机限制（done 的 evidence 不能超过 600 字且不能包含敏感凭据或控制字符）。");
+                }
+                if remaining
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && (!clean(s, 600) || secret(s)))
+                {
+                    return Err("动作参数不符合本机限制（done 的 remaining 不能超过 600 字且不能包含敏感凭据或控制字符）。");
+                }
+                true
             }
-            Ask { question, .. } => clean(question, 500) && !secret(question),
+            Ask { question, .. } => {
+                if !clean(question, 500) || secret(question) {
+                    return Err("动作参数不符合本机限制（ask 的 question 不能为空、不能超过 500 字且不能包含敏感凭据或控制字符）。");
+                }
+                true
+            }
             Annotate {
                 x,
                 y,
@@ -932,28 +1011,28 @@ impl Action {
                 }
                 if let Some(c) = color {
                     let Some(norm) = parse_color(c) else {
-                        return Err("动作参数不符合本机限制，请换一种操作方式。");
+                        return Err("动作参数不符合本机限制（annotate 的 color 无效，仅支持标准颜色名或 #RGB/#RRGGBB/#RRGGBBAA）。");
                     };
                     *c = norm;
                 }
                 if let Some(mid) = mark_id.as_mut() {
                     let trimmed = mid.trim().to_owned();
                     if !clean(&trimmed, 32) || secret(&trimmed) {
-                        return Err("动作参数不符合本机限制，请换一种操作方式。");
+                        return Err("动作参数不符合本机限制（annotate 的 mark_id 不能为空、不能超过 32 字且不能包含敏感凭据或控制字符）。");
                     }
                     *mid = trimmed;
                 }
                 if let Some(st) = stay.as_mut() {
                     let trimmed = st.trim().to_ascii_lowercase();
                     if !matches!(trimmed.as_str(), "short" | "long" | "awaiting") {
-                        return Err("动作参数不符合本机限制，请换一种操作方式。");
+                        return Err("动作参数不符合本机限制（annotate 的 stay 仅支持 short/long/awaiting）。");
                     }
                     *st = trimmed;
                 }
                 match (from.as_ref(), to.as_ref()) {
                     (Some(fp), Some(tp)) => {
                         if !fp.valid() || !tp.valid() {
-                            return Err("动作参数不符合本机限制，请换一种操作方式。");
+                            return Err("动作参数不符合本机限制（annotate 的 from/to 坐标必须在 0..1000 范围内）。");
                         }
                         match (*x, *y) {
                             (None, None) => {
@@ -961,34 +1040,43 @@ impl Action {
                                 *y = Some(tp.y);
                             }
                             (Some(xv), Some(yv)) if xv <= 1000 && yv <= 1000 => {}
-                            _ => return Err("动作参数不符合本机限制，请换一种操作方式。"),
+                            _ => return Err("动作参数不符合本机限制（annotate 的 x/y 坐标必须在 0..1000 范围内且必须成对提供）。"),
                         }
                     }
                     (None, None) => match (*x, *y) {
                         (Some(xv), Some(yv)) if xv <= 1000 && yv <= 1000 => {}
-                        _ => return Err("动作参数不符合本机限制，请换一种操作方式。"),
+                        _ => return Err("动作参数不符合本机限制（annotate 必须提供 0..1000 范围内的 x/y 或成对的 from/to 坐标）。"),
                     },
-                    _ => return Err("动作参数不符合本机限制，请换一种操作方式。"),
+                    _ => return Err("动作参数不符合本机限制（annotate 的 from 与 to 必须成对提供）。"),
                 }
-                *w <= 1000
-                    && *h <= 1000
-                    && matches!(
-                        shape.as_str(),
-                        "box"
-                            | "rectangle"
-                            | "circle"
-                            | "underline"
-                            | "arc"
-                            | "line"
-                            | "polyline"
-                            | "arrow"
-                            | "text1"
-                            | "label"
-                    )
-                    && (label.is_empty() || (clean(label, 120) && !secret(label)))
-                    && summary
-                        .as_deref()
-                        .map_or(true, |s| s.trim().is_empty() || (clean(s, 600) && !secret(s)))
+                if *w > 1000 || *h > 1000 {
+                    return Err("动作参数不符合本机限制（annotate 的尺寸 w/h 必须在 0..1000 范围内）。");
+                }
+                if !matches!(
+                    shape.as_str(),
+                    "box"
+                        | "rectangle"
+                        | "circle"
+                        | "underline"
+                        | "arc"
+                        | "line"
+                        | "polyline"
+                        | "arrow"
+                        | "text1"
+                        | "label"
+                ) {
+                    return Err("动作参数不符合本机限制（annotate 的 shape 仅支持 box/circle/underline/arc/line/polyline/arrow/text1/label）。");
+                }
+                if !label.is_empty() && (!clean(label, 120) || secret(label)) {
+                    return Err("动作参数不符合本机限制（annotate 的 label 不能超过 120 字且不能包含敏感凭据或控制字符）。");
+                }
+                if !summary
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty() || (clean(s, 600) && !secret(s)))
+                {
+                    return Err("动作参数不符合本机限制（annotate 的 summary 不能超过 600 字且不能包含敏感凭据或控制字符）。");
+                }
+                true
             }
             ClearAnnotations { mark_id } => {
                 if let Some(mid) = mark_id.as_mut() {
@@ -1237,6 +1325,8 @@ struct LocalReview {
     _explicit_text: bool,
     #[serde(default)]
     unverified_terminal: bool,
+    #[serde(default)]
+    turbo_unrestricted: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -1887,7 +1977,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
     use Decision::*;
     // Content and the names of apps/controls never decide whether to allow or
     // downgrade risk. Strict is an optional local setting, never model-supplied.
-    if c.secure || c._role == "AXSecureTextField" {
+    if !c.turbo_unrestricted && (c.secure || c._role == "AXSecureTextField") {
         return (Block, "系统安全输入不可用。", RiskLevel::High);
     }
     if matches!(
@@ -1928,7 +2018,7 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
         return (Allow, "受控本地命令执行", RiskLevel::Medium);
     }
     let bundle = c._bundle.trim().to_ascii_lowercase();
-    if is_credential_vault_bundle(&bundle) {
+    if !c.turbo_unrestricted && is_credential_vault_bundle(&bundle) {
         match c.action {
             Text { .. }
             | PasteText { .. }
@@ -1960,45 +2050,47 @@ fn review(c: &LocalReview) -> (Decision, &'static str, RiskLevel) {
             _ => {}
         }
     }
-    let vault_app_name = match &c.action {
-        Activate { app } => Some((app.as_str(), false)),
-        Close { app: Some(app), .. } => Some((app.as_str(), true)),
-        _ => None,
-    };
-    if let Some((app, is_close)) = vault_app_name {
-        let lower_app = app.trim().to_lowercase();
-        if contains_any(
-            &lower_app,
-            &[
-                "keychain",
-                "钥匙串",
-                "1password",
-                "onepassword",
-                "passwords",
-                "bitwarden",
-                "dashlane",
-                "lastpass",
-                "keepassxc",
-                "keepass",
-                "enpass",
-                "nordpass",
-                "protonpass",
-                "proton pass",
-            ],
-        ) {
-            return if is_close {
-                (
-                    Block,
-                    "已拦截对凭据与密码管理工具的自动关闭操作。",
-                    RiskLevel::High,
-                )
-            } else {
-                (
-                    Confirm,
-                    "即将切换到安全或凭据管理应用，请确认。",
-                    RiskLevel::High,
-                )
-            };
+    if !c.turbo_unrestricted {
+        let vault_app_name = match &c.action {
+            Activate { app } => Some((app.as_str(), false)),
+            Close { app: Some(app), .. } => Some((app.as_str(), true)),
+            _ => None,
+        };
+        if let Some((app, is_close)) = vault_app_name {
+            let lower_app = app.trim().to_lowercase();
+            if contains_any(
+                &lower_app,
+                &[
+                    "keychain",
+                    "钥匙串",
+                    "1password",
+                    "onepassword",
+                    "passwords",
+                    "bitwarden",
+                    "dashlane",
+                    "lastpass",
+                    "keepassxc",
+                    "keepass",
+                    "enpass",
+                    "nordpass",
+                    "protonpass",
+                    "proton pass",
+                ],
+            ) {
+                return if is_close {
+                    (
+                        Block,
+                        "已拦截对凭据与密码管理工具的自动关闭操作。",
+                        RiskLevel::High,
+                    )
+                } else {
+                    (
+                        Confirm,
+                        "即将切换到安全或凭据管理应用，请确认。",
+                        RiskLevel::High,
+                    )
+                };
+            }
         }
     }
     if is_terminal_bundle(&bundle) {
@@ -2206,6 +2298,8 @@ struct CompatibleCall {
     tsv: Option<String>,
     #[serde(default)]
     include_headers: Option<serde_json::Value>,
+    #[serde(default)]
+    site_status: Option<serde_json::Value>,
 }
 
 fn parse_compatible_bool(value: &serde_json::Value) -> Option<bool> {
@@ -2302,8 +2396,314 @@ pub(crate) fn sanitize_json_commas(bytes: &[u8]) -> Option<Vec<u8>> {
     if changed { Some(out) } else { None }
 }
 
+fn format_diag(reason: impl std::fmt::Display) -> String {
+    format!("动作格式不明确（{reason}），需要重新定位。")
+}
+
+fn sanitize_ascii_ident(s: &str, max_len: usize) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || max_len == 0 || trimmed.len() > 64 || secret(trimmed) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut digit_count = 0usize;
+    for &b in bytes {
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return None;
+        }
+        if b.is_ascii_digit() {
+            digit_count += 1;
+            if digit_count > 2 {
+                return None;
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if [
+        "passw",
+        "pass",
+        "secret",
+        "token",
+        "bearer",
+        "cookie",
+        "credential",
+        "apikey",
+        "api_key",
+        "private_key",
+        "sk_",
+        "pk_",
+        "aiza",
+        "akia",
+        "asia",
+        "hf_",
+        "glpat-",
+        "xai-",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return None;
+    }
+    let truncated = &trimmed[..trimmed.len().min(max_len)];
+    if secret(truncated) {
+        return None;
+    }
+    Some(truncated.to_ascii_lowercase())
+}
+
+fn extract_backtick_field(err_msg: &str, max_len: usize) -> Option<String> {
+    let start = err_msg.find('`')?;
+    let rest = &err_msg[start + 1..];
+    let end = rest
+        .find("`, expected ")
+        .or_else(|| rest.find("` at line "))
+        .or_else(|| rest.find('`'))?;
+    sanitize_ascii_ident(&rest[..end], max_len)
+}
+
+fn is_supported_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "click"
+            | "click_element"
+            | "move"
+            | "confirm"
+            | "release"
+            | "mouse_down"
+            | "mouse_up"
+            | "drag"
+            | "follow"
+            | "stroke"
+            | "scroll"
+            | "inspect"
+            | "key"
+            | "text"
+            | "search"
+            | "activate"
+            | "close"
+            | "wait"
+            | "shell"
+            | "done"
+            | "ask"
+            | "annotate"
+            | "clear_annotations"
+            | "read_page"
+            | "recall_memory"
+            | "draft_from_memory"
+            | "paste_text"
+            | "paste_table"
+    )
+}
+
+fn diagnose_compatible_decode_error(bytes: &[u8], err: &serde_json::Error) -> String {
+    let val = match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(v) => v,
+        Err(_) => return format_diag("JSON 语法无效或内容不完整"),
+    };
+    let Some(map) = val.as_object() else {
+        return format_diag("动作载荷根节点必须是 JSON 对象");
+    };
+    let msg = err.to_string();
+    if msg.starts_with("unknown field ") {
+        if let Some(field) = extract_backtick_field(&msg, 32) {
+            return format_diag(format!("存在不支持的字段 {field}"));
+        }
+        return format_diag("存在不支持的字段");
+    }
+    if msg.starts_with("duplicate field ") {
+        if let Some(field) = extract_backtick_field(&msg, 32) {
+            return format_diag(format!("存在重复字段 {field}"));
+        }
+        return format_diag("存在重复字段");
+    }
+    if msg.starts_with("missing field ") {
+        if let Some(field) = extract_backtick_field(&msg, 32) {
+            return format_diag(format!("缺少必填字段 {field}"));
+        }
+        return format_diag("缺少必填字段");
+    }
+    let kind_val = map
+        .get("kind")
+        .or_else(|| map.get("action"))
+        .or_else(|| map.get("type"));
+    match kind_val {
+        None => return format_diag("缺少必填字段 kind"),
+        Some(v) if !v.is_string() => return format_diag("字段 kind 必须是字符串"),
+        _ => {}
+    }
+    for k in [
+        "shape",
+        "label",
+        "mark_id",
+        "stay",
+        "button",
+        "command",
+        "cmd",
+        "cwd",
+        "text",
+        "scope",
+        "site",
+        "app",
+        "close_target",
+        "summary",
+        "completion",
+        "evidence",
+        "remaining",
+        "question",
+        "reason",
+        "thought",
+        "explanation",
+        "description",
+        "note",
+        "intent",
+        "intent_tag",
+        "target",
+        "memo",
+        "say",
+        "mode",
+        "goal",
+        "query",
+        "page_ref",
+        "table_ref",
+        "draft_ref",
+        "section",
+        "instruction",
+        "output_format",
+        "tsv",
+    ] {
+        if let Some(v) = map.get(k) {
+            if !v.is_null() && !v.is_string() {
+                return format_diag(format!("字段 {k} 必须是字符串"));
+            }
+        }
+    }
+    if let Some(v) = map.get("decision_required") {
+        if !v.is_null() && !v.is_boolean() {
+            return format_diag("字段 decision_required 必须是布尔值");
+        }
+    }
+    for k in ["source_task_ids", "page_refs"] {
+        if let Some(v) = map.get(k) {
+            if !v.is_null()
+                && !v
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(|item| item.is_string()))
+            {
+                return format_diag(format!("字段 {k} 必须是字符串数组"));
+            }
+        }
+    }
+    if let Some(v) = map.get("mark_box") {
+        if !v.is_null() && !v.is_array() {
+            return format_diag("字段 mark_box 必须是数组");
+        }
+    }
+    if let Some(v) = map.get("rows") {
+        if !v.is_null()
+            && !v
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(|row| row.is_array()))
+        {
+            return format_diag("字段 rows 必须是二维数组");
+        }
+    }
+    format_diag("字段值类型或格式无效")
+}
+
+fn precomputed_missing_field_hint(kind: &str, obj: &serde_json::Value) -> Option<&'static str> {
+    let has = |k: &str| obj.get(k).is_some_and(|v| !v.is_null());
+    match kind {
+        "click" | "move" | "mouse_down" | "mouse_up" | "follow" | "inspect" => {
+            if !has("x") || !has("y") {
+                return Some("缺少必填参数 x/y");
+            }
+        }
+        "confirm" => {
+            if !has("x") || !has("y") {
+                return Some("缺少必填参数 x/y");
+            }
+            if !has("ms") {
+                return Some("缺少必填参数 ms");
+            }
+        }
+        "click_element" if !has("id") => return Some("缺少必填参数 id"),
+        "drag" if !has("from") || !has("to") => return Some("缺少必填参数 from/to"),
+        "stroke" if !has("points") => return Some("缺少必填参数 points"),
+        "scroll" => {
+            if !has("x") || !has("y") {
+                return Some("缺少必填参数 x/y");
+            }
+            if !has("dx") && !has("dy") {
+                return Some("缺少必填参数 dx/dy");
+            }
+        }
+        "key" if !has("keys") => return Some("缺少必填参数 keys"),
+        "text" if !has("text") => return Some("缺少必填参数 text"),
+        "search" if !has("text") => return Some("缺少必填参数 text"),
+        "activate" if !has("app") => return Some("缺少必填参数 app"),
+        "close" if !has("close_target") => return Some("缺少必填参数 close_target"),
+        "shell" if !has("command") => return Some("缺少必填参数 command"),
+        "ask" if !has("question") => return Some("缺少必填参数 question"),
+        "draft_from_memory" if !has("instruction") => return Some("缺少必填参数 instruction"),
+        _ => {}
+    }
+    None
+}
+
+fn diagnose_missing_action_field(
+    kind: &str,
+    missing_hint: Option<&'static str>,
+    err: &serde_json::Error,
+) -> String {
+    if let Some(hint) = missing_hint {
+        return format_diag(format!("{kind} {hint}"));
+    }
+    let msg = err.to_string();
+    if msg.starts_with("unknown field ") {
+        if let Some(field) = extract_backtick_field(&msg, 32) {
+            return format_diag(format!("{kind} 不支持参数 {field}"));
+        }
+        return format_diag(format!("{kind} 包含不支持的参数"));
+    }
+    if msg.starts_with("missing field ") {
+        if let Some(field) = extract_backtick_field(&msg, 32) {
+            return format_diag(format!("{kind} 缺少必填参数 {field}"));
+        }
+        return format_diag(format!("{kind} 缺少必填参数"));
+    }
+    if msg.contains("invalid value: integer") || msg.contains("out of range") {
+        return format_diag(format!("{kind} 的数值参数超出允许范围"));
+    }
+    if msg.contains("invalid type") {
+        return format_diag(format!("{kind} 的参数类型不匹配"));
+    }
+    format_diag(format!("{kind} 参数结构不完整"))
+}
+
+#[allow(dead_code)]
 fn compatible(bytes: &[u8]) -> Option<Action> {
-    let c = serde_json::from_slice::<CompatibleCall>(bytes).ok()?;
+    compatible_diagnosed(bytes).ok()
+}
+
+fn compatible_diagnosed(bytes: &[u8]) -> Result<Action, String> {
+    let c = serde_json::from_slice::<CompatibleCall>(bytes)
+        .map_err(|e| diagnose_compatible_decode_error(bytes, &e))?;
+    if let Some(ss) = c.site_status {
+        match ss {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(s)
+                if matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "matched" | "different" | "uncertain"
+                ) => {}
+            _ => {
+                return Err(format_diag("site_status 仅支持 matched/different/uncertain"));
+            }
+        }
+    }
     let has_annotate_payload = c.x.is_some()
         || c.y.is_some()
         || c.w.is_some()
@@ -2359,6 +2759,9 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         || c.tsv.is_some()
         || c.include_headers.is_some();
     let raw_kind = c.kind.trim().to_ascii_lowercase();
+    if raw_kind.is_empty() {
+        return Err(format_diag("缺少或空 kind 字段"));
+    }
     let (kind, implied_button, implied_count): (String, Option<&'static str>, Option<i32>) = match raw_kind.as_str() {
         "type_text" | "input_text" | "type" => ("text".into(), None, None),
         "press" | "press_key" | "hotkey" => ("key".into(), None, None),
@@ -2372,7 +2775,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "clear_annotations" | "clear_annotate" | "clear" => ("clear_annotations".into(), None, None),
         "click" if c.id.is_some() && c.x.is_none() && c.y.is_none() => ("click_element".into(), None, None),
         "click_point" | "tap" | "left_click" => ("click".into(), None, None),
-        "mouse_move" | "move_mouse" => ("move".into(), None, None),
+        "mouse_move" | "move_mouse" | "hover" => ("move".into(), None, None),
         "mousedown" => ("mouse_down".into(), None, None),
         "mouseup" => ("mouse_up".into(), None, None),
         "double_click" => ("click".into(), None, Some(2)),
@@ -2390,28 +2793,36 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         "paste_grid" | "paste_rows" => ("paste_table".into(), None, None),
         value => (value.to_owned(), None, None),
     };
+    if !is_supported_kind(&kind) {
+        if let Some(safe_kind) = sanitize_ascii_ident(&c.kind, 24) {
+            return Err(format_diag(format!("不支持的动作类型 {safe_kind}")));
+        }
+        return Err(format_diag("不支持的动作类型"));
+    }
     let mut obj = json!({"kind": kind});
     let mut completion = c.completion;
     if matches!(raw_kind.as_str(), "progress" | "replan") {
         if completion.as_ref().is_some_and(|v| v != &raw_kind) {
-            return None;
+            return Err(format_diag("completion 与动作类型冲突"));
         }
         completion = Some(raw_kind.clone());
     } else if matches!(raw_kind.as_str(), "noop" | "no_op" | "ignore" | "ambient_ignored") {
         if completion.as_ref().is_some_and(|v| v != "ambient_ignored") {
-            return None;
+            return Err(format_diag("completion 与动作类型冲突"));
         }
         completion = Some("ambient_ignored".into());
     }
     for (name, value) in [("completion", completion), ("evidence", c.evidence), ("remaining", c.remaining)] {
         if let Some(value) = value.filter(|s| !s.trim().is_empty()) {
-            if kind != "done" { return None; }
+            if kind != "done" {
+                return Err(format_diag(format!("{name} 仅适用于 done 动作")));
+            }
             obj[name] = json!(value);
         }
     }
     if let Some(decision_required) = c.decision_required {
         if kind != "ask" {
-            return None;
+            return Err(format_diag("decision_required 仅适用于 ask 动作"));
         }
         obj["decision_required"] = json!(decision_required);
     }
@@ -2421,17 +2832,29 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
     if let Some(cnt) = implied_count {
         obj["count"] = json!(cnt);
     }
+    let had_x = c.x.is_some();
+    let had_y = c.y.is_some();
     let has_explicit_xywh = c.x.is_some() || c.y.is_some() || c.w.is_some() || c.h.is_some();
     if let Some(mb) = c.mark_box {
-        if kind != "annotate" || has_explicit_xywh || mb.len() != 4 {
-            return None;
+        if kind != "annotate" {
+            return Err(format_diag("mark_box 仅适用于 annotate 动作"));
         }
-        let x1 = parse_compatible_int(&mb[0])?;
-        let y1 = parse_compatible_int(&mb[1])?;
-        let x2 = parse_compatible_int(&mb[2])?;
-        let y2 = parse_compatible_int(&mb[3])?;
+        if has_explicit_xywh {
+            return Err(format_diag("mark_box 不能与 x/y/w/h 同时使用"));
+        }
+        if mb.len() != 4 {
+            return Err(format_diag("mark_box 必须包含 4 个坐标值 [x1,y1,x2,y2]"));
+        }
+        let x1 = parse_compatible_int(&mb[0])
+            .ok_or_else(|| format_diag("mark_box 坐标必须是 0..1000 内的整数"))?;
+        let y1 = parse_compatible_int(&mb[1])
+            .ok_or_else(|| format_diag("mark_box 坐标必须是 0..1000 内的整数"))?;
+        let x2 = parse_compatible_int(&mb[2])
+            .ok_or_else(|| format_diag("mark_box 坐标必须是 0..1000 内的整数"))?;
+        let y2 = parse_compatible_int(&mb[3])
+            .ok_or_else(|| format_diag("mark_box 坐标必须是 0..1000 内的整数"))?;
         if x1 < 0 || x2 > 1000 || x1 >= x2 || y1 < 0 || y2 > 1000 || y1 >= y2 {
-            return None;
+            return Err(format_diag("mark_box 坐标范围或顺序无效（需满足 0<=x1<x2<=1000 且 0<=y1<y2<=1000）"));
         }
         obj["x"] = json!(x1);
         obj["y"] = json!(y1);
@@ -2451,17 +2874,8 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         ("dy", c.dy),
     ] {
         if let Some(value) = v {
-            let number = match &value {
-                serde_json::Value::String(n) => n.trim().parse::<i32>().ok()?,
-                serde_json::Value::Number(n) => {
-                    let f = n.as_f64()?;
-                    if f.fract() != 0.0 || f.abs() > i32::MAX as f64 {
-                        return None;
-                    }
-                    f as i32
-                }
-                _ => return None,
-            };
+            let number = parse_compatible_int(&value)
+                .ok_or_else(|| format_diag(format!("参数 {key} 必须是有效整数")))?;
             if key == "count" && number == 1 && implied_count.is_none() {
                 continue;
             }
@@ -2477,12 +2891,11 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         }
     }
     if let Some(rel) = c.relative {
-        let b = match &rel {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::String(s) if s.eq_ignore_ascii_case("true") => true,
-            serde_json::Value::String(s) if s.eq_ignore_ascii_case("false") => false,
-            _ => return None,
-        };
+        let b = parse_compatible_bool(&rel)
+            .ok_or_else(|| format_diag("参数 relative 必须是布尔值"))?;
+        if kind != "move" {
+            return Err(format_diag("relative 仅适用于 move 动作"));
+        }
         obj["relative"] = json!(b);
         if b && kind == "move" {
             if obj.get("x").is_none() {
@@ -2494,32 +2907,48 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         }
     }
     if let Some(spd) = c.speed {
+        if kind != "move" {
+            return Err(format_diag("speed 仅适用于 move 动作"));
+        }
         let f = match &spd {
-            serde_json::Value::Number(n) => n.as_f64()?,
-            serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
-            _ => return None,
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .ok_or_else(|| format_diag("参数 speed 必须是有效数字"))?,
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format_diag("参数 speed 必须是有效数字"))?,
+            _ => return Err(format_diag("参数 speed 必须是有效数字")),
         };
         if !f.is_finite() {
-            return None;
+            return Err(format_diag("参数 speed 必须是有限数字"));
         }
         obj["speed"] = json!(f);
     }
     if let Some(keys) = c.keys {
+        if kind != "key" {
+            return Err(format_diag("keys 仅适用于 key 动作"));
+        }
         obj["keys"] = if let Some(s) = keys.as_str() {
-            json!(s.split('+').collect::<Vec<_>>())
+            let mut split = Vec::new();
+            split_chord_token(s, &mut split);
+            json!(split)
         } else {
             keys
         };
     }
     if matches!(kind.as_str(), "drag" | "annotate") {
         if c.point.is_some() {
-            return None;
+            return Err(format_diag(format!("{kind} 不支持 point 参数，请使用 from/to 或 x/y")));
         }
         if let Some(fv) = &c.from {
-            obj["from"] = json!(parse_compatible_point(fv)?);
+            let fp = parse_compatible_point(fv)
+                .ok_or_else(|| format_diag("from 坐标格式无效（需要 {x,y} 或 [x,y]）"))?;
+            obj["from"] = json!(fp);
         }
         if let Some(tv) = &c.to {
-            let tp = parse_compatible_point(tv)?;
+            let tp = parse_compatible_point(tv)
+                .ok_or_else(|| format_diag("to 坐标格式无效（需要 {x,y} 或 [x,y]）"))?;
             obj["to"] = json!(tp);
             if kind == "annotate" && obj.get("x").is_none() && obj.get("y").is_none() {
                 obj["x"] = json!(tp.x);
@@ -2544,10 +2973,11 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             .flatten()
             .collect();
         if provided.len() > 1 {
-            return None;
+            return Err(format_diag("from/to/point 坐标参数只能提供一个"));
         }
         if let Some(pt_val) = provided.first() {
-            let p = parse_compatible_point(pt_val)?;
+            let p = parse_compatible_point(pt_val)
+                .ok_or_else(|| format_diag("坐标 point 格式无效（需要 {x,y} 或 [x,y]）"))?;
             let conflict_x = obj
                 .get("x")
                 .and_then(|v| v.as_i64())
@@ -2557,55 +2987,61 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                 .and_then(|v| v.as_i64())
                 .is_some_and(|y| y != p.y as i64);
             if conflict_x || conflict_y {
-                return None;
+                return Err(format_diag("x/y 与 point 坐标值冲突"));
             }
             obj["x"] = json!(p.x);
             obj["y"] = json!(p.y);
         }
     } else if c.from.is_some() || c.to.is_some() || c.point.is_some() {
-        return None;
+        return Err(format_diag(format!("{kind} 不支持坐标参数 from/to/point")));
+    }
+    if kind == "scroll" {
+        if !had_x && !had_y && obj.get("x").is_none() && obj.get("y").is_none() {
+            obj["x"] = json!(500);
+            obj["y"] = json!(500);
+        } else if obj.get("x").is_none() || obj.get("y").is_none() {
+            return Err(format_diag("scroll 坐标 x 与 y 必须同时提供或同时省略"));
+        }
     }
     if let Some(pts_val) = c.points {
         if kind != "stroke" {
-            return None;
+            return Err(format_diag("points 仅适用于 stroke 动作"));
         }
-        let arr = pts_val.as_array()?;
+        let arr = pts_val
+            .as_array()
+            .ok_or_else(|| format_diag("stroke 的 points 必须是坐标数组"))?;
         let mut parsed_pts = Vec::with_capacity(arr.len());
         for item in arr {
-            parsed_pts.push(parse_compatible_point(item)?);
+            let pt = parse_compatible_point(item)
+                .ok_or_else(|| format_diag("stroke 的 points 坐标项格式无效"))?;
+            parsed_pts.push(pt);
         }
         obj["points"] = json!(parsed_pts);
     }
     if let Some(sm_val) = c.smooth {
         if kind != "stroke" {
-            return None;
+            return Err(format_diag("smooth 仅适用于 stroke 动作"));
         }
-        let b = match &sm_val {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::String(s) if s.eq_ignore_ascii_case("true") => true,
-            serde_json::Value::String(s) if s.eq_ignore_ascii_case("false") => false,
-            _ => return None,
-        };
+        let b = parse_compatible_bool(&sm_val)
+            .ok_or_else(|| format_diag("smooth 必须是布尔值"))?;
         obj["smooth"] = json!(b);
     }
     if let Some(hold_val) = c.hold_end_ms {
         if kind != "stroke" {
-            return None;
+            return Err(format_diag("hold_end_ms 仅适用于 stroke 动作"));
         }
-        let n = parse_compatible_int(&hold_val)?;
-        let hold_u16 = u16::try_from(n).ok()?;
+        let n = parse_compatible_int(&hold_val)
+            .ok_or_else(|| format_diag("hold_end_ms 必须是非负整数"))?;
+        let hold_u16 = u16::try_from(n)
+            .map_err(|_| format_diag("hold_end_ms 必须是非负整数"))?;
         obj["hold_end_ms"] = json!(hold_u16);
     }
     if let Some(hold_val) = c.hold {
         if kind != "follow" {
-            return None;
+            return Err(format_diag("hold 仅适用于 follow 动作"));
         }
-        let b = match &hold_val {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::String(s) if s.eq_ignore_ascii_case("true") => true,
-            serde_json::Value::String(s) if s.eq_ignore_ascii_case("false") => false,
-            _ => return None,
-        };
+        let b = parse_compatible_bool(&hold_val)
+            .ok_or_else(|| format_diag("hold 必须是布尔值"))?;
         obj["hold"] = json!(b);
     } else if raw_kind == "follow_hold" {
         obj["hold"] = json!(true);
@@ -2614,44 +3050,50 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
     }
     if let Some(hold_ms_val) = c.hold_ms {
         if kind != "key" {
-            return None;
+            return Err(format_diag("hold_ms 仅适用于 key 动作"));
         }
-        let n = parse_compatible_int(&hold_ms_val)?;
-        let ms_u32 = u32::try_from(n).ok()?;
+        let n = parse_compatible_int(&hold_ms_val)
+            .ok_or_else(|| format_diag("hold_ms 必须是非负整数"))?;
+        let ms_u32 = u32::try_from(n)
+            .map_err(|_| format_diag("hold_ms 必须是非负整数"))?;
         obj["hold_ms"] = json!(ms_u32);
     }
     if let Some(cmd) = c.command {
         if kind != "shell" {
-            return None;
+            return Err(format_diag("command 仅适用于 shell 动作"));
         }
         obj["command"] = json!(cmd);
     }
     if c.timeout_s.is_some() && c.timeout_ms.is_some() {
-        return None;
+        return Err(format_diag("timeout_s 与 timeout_ms 不能同时使用"));
     }
     if let Some(tv) = c.timeout_s {
         if kind != "shell" {
-            return None;
+            return Err(format_diag("timeout_s 仅适用于 shell 动作"));
         }
-        let n = parse_compatible_int(&tv)?;
-        let secs = u16::try_from(n).ok()?;
+        let n = parse_compatible_int(&tv)
+            .ok_or_else(|| format_diag("timeout_s 必须是非负整数"))?;
+        let secs = u16::try_from(n)
+            .map_err(|_| format_diag("timeout_s 必须是非负整数"))?;
         obj["timeout_s"] = json!(secs);
     }
     if let Some(mv) = c.timeout_ms {
         if kind != "shell" {
-            return None;
+            return Err(format_diag("timeout_ms 仅适用于 shell 动作"));
         }
-        let n = parse_compatible_int(&mv)?;
+        let n = parse_compatible_int(&mv)
+            .ok_or_else(|| format_diag("timeout_ms 必须是正整数"))?;
         if n <= 0 {
-            return None;
+            return Err(format_diag("timeout_ms 必须是正整数"));
         }
         let secs_i64 = ((n as i64) + 999) / 1000;
-        let secs = u16::try_from(secs_i64).ok()?;
+        let secs = u16::try_from(secs_i64)
+            .map_err(|_| format_diag("timeout_ms 数值超出范围"))?;
         obj["timeout_s"] = json!(secs);
     }
     if let Some(dir) = c.cwd {
         if kind != "shell" {
-            return None;
+            return Err(format_diag("cwd 仅适用于 shell 动作"));
         }
         obj["cwd"] = json!(dir);
     }
@@ -2682,7 +3124,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             obj["close_target"] = json!(t);
         }
     } else if c.close_target.is_some() {
-        return None;
+        return Err(format_diag("close_target 仅适用于 close 动作"));
     }
     let _ = (
         &c.reason,
@@ -2715,10 +3157,12 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             match color_val {
                 serde_json::Value::Null => {}
                 serde_json::Value::String(s) => {
-                    let norm = parse_color(&s)?;
+                    let norm = parse_color(&s).ok_or_else(|| {
+                        format_diag("annotate 的 color 格式无效（支持标准颜色名或 #RGB/#RRGGBB/#RRGGBBAA）")
+                    })?;
                     obj["color"] = json!(norm);
                 }
-                _ => return None,
+                _ => return Err(format_diag("annotate 的 color 必须是颜色字符串")),
             }
         }
         if let Some(mid) = c.mark_id {
@@ -2729,14 +3173,14 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
         }
     } else if kind == "clear_annotations" {
         if c.stay.is_some() || c.color.is_some() {
-            return None;
+            return Err(format_diag("clear_annotations 不支持 stay 或 color 参数"));
         }
         if let Some(mid) = c.mark_id {
             obj["mark_id"] = json!(mid);
         }
     } else if kind == "follow" {
         if c.mark_id.is_some() || c.stay.is_some() || c.color.is_some() {
-            return None;
+            return Err(format_diag("follow 不支持 mark_id/stay/color 参数"));
         }
         if let Some(label) = c.label {
             let l = label.trim();
@@ -2745,116 +3189,138 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
             }
         }
     } else if c.mark_id.is_some() || c.stay.is_some() || c.color.is_some() {
-        return None;
+        return Err(format_diag("mark_id/stay/color 仅适用于 annotate 动作"));
     }
     if let Some(scope) = c.scope.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         if kind != "search" {
-            return None;
+            return Err(format_diag("scope 仅适用于 search 动作"));
         }
         obj["scope"] = json!(scope);
     }
     if let Some(site) = c.site.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         if kind != "search" {
-            return None;
+            return Err(format_diag("site 仅适用于 search 动作"));
         }
         obj["site"] = json!(site);
     }
     if let Some(mode) = c.mode.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         if kind != "read_page" {
-            return None;
+            return Err(format_diag("mode 仅适用于 read_page 动作"));
         }
         obj["mode"] = json!(mode);
     }
     if let Some(ms_val) = c.max_screens {
         if kind != "read_page" {
-            return None;
+            return Err(format_diag("max_screens 仅适用于 read_page 动作"));
         }
-        let n = u8::try_from(parse_compatible_int(&ms_val)?).ok()?;
+        let n = parse_compatible_int(&ms_val)
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format_diag("max_screens 必须是 0..255 内的整数"))?;
         obj["max_screens"] = json!(n);
     }
     if let Some(et_val) = c.extract_tables {
         if kind != "read_page" {
-            return None;
+            return Err(format_diag("extract_tables 仅适用于 read_page 动作"));
         }
-        obj["extract_tables"] = json!(parse_compatible_bool(&et_val)?);
+        let b = parse_compatible_bool(&et_val)
+            .ok_or_else(|| format_diag("extract_tables 必须是布尔值"))?;
+        obj["extract_tables"] = json!(b);
     }
     if let Some(goal) = c.goal.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         if kind != "read_page" {
-            return None;
+            return Err(format_diag("goal 仅适用于 read_page 动作"));
         }
         obj["goal"] = json!(goal);
     }
+    let mut search_text_handled = false;
     if let Some(q) = c.query.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        if kind != "recall_memory" {
-            return None;
+        if kind == "recall_memory" {
+            obj["query"] = json!(q);
+        } else if kind == "search" {
+            let existing_text = c.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(t) = existing_text {
+                if t != q {
+                    return Err(format_diag("search 同时提供了不一致的 text 与 query"));
+                }
+            } else {
+                obj["text"] = json!(q);
+                search_text_handled = true;
+            }
+        } else {
+            return Err(format_diag("query 仅适用于 recall_memory 或 search 动作"));
         }
-        obj["query"] = json!(q);
     }
     if let Some(pr) = c.page_ref.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         if kind != "recall_memory" {
-            return None;
+            return Err(format_diag("page_ref 仅适用于 recall_memory 动作"));
         }
         obj["page_ref"] = json!(pr);
     }
     if let Some(tr) = c.table_ref.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         if kind != "recall_memory" && kind != "paste_table" {
-            return None;
+            return Err(format_diag("table_ref 仅适用于 recall_memory 或 paste_table 动作"));
         }
         obj["table_ref"] = json!(tr);
     }
     if let Some(dr) = c.draft_ref.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         if kind != "recall_memory" && kind != "paste_text" {
-            return None;
+            return Err(format_diag("draft_ref 仅适用于 recall_memory 或 paste_text 动作"));
         }
         obj["draft_ref"] = json!(dr);
     }
     if let Some(sec) = c.section.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         if kind != "recall_memory" {
-            return None;
+            return Err(format_diag("section 仅适用于 recall_memory 动作"));
         }
         obj["section"] = json!(sec);
     }
     if let Some(lim_val) = c.limit {
         if kind != "recall_memory" {
-            return None;
+            return Err(format_diag("limit 仅适用于 recall_memory 动作"));
         }
-        let n = u8::try_from(parse_compatible_int(&lim_val)?).ok()?;
+        let n = parse_compatible_int(&lim_val)
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format_diag("limit 必须是 0..255 内的整数"))?;
         obj["limit"] = json!(n);
     }
     if let Some(instr) = c.instruction.filter(|s| !s.trim().is_empty()) {
         if kind != "draft_from_memory" {
-            return None;
+            return Err(format_diag("instruction 仅适用于 draft_from_memory 动作"));
         }
         obj["instruction"] = json!(instr);
     }
     if let Some(prs) = c.page_refs {
         if kind != "draft_from_memory" {
-            return None;
+            return Err(format_diag("page_refs 仅适用于 draft_from_memory 动作"));
         }
         obj["page_refs"] = json!(prs);
     }
     if let Some(fmt) = c.output_format.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         if kind != "draft_from_memory" {
-            return None;
+            return Err(format_diag("output_format 仅适用于 draft_from_memory 动作"));
         }
         obj["output_format"] = json!(fmt);
     }
     if let Some(mt_val) = c.max_tokens {
         if kind != "draft_from_memory" {
-            return None;
+            return Err(format_diag("max_tokens 仅适用于 draft_from_memory 动作"));
         }
-        let n = u16::try_from(parse_compatible_int(&mt_val)?).ok()?;
+        let n = parse_compatible_int(&mt_val)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or_else(|| format_diag("max_tokens 必须是非负整数"))?;
         obj["max_tokens"] = json!(n);
     }
     if let Some(cf_val) = c.clear_first {
         if kind != "paste_text" {
-            return None;
+            return Err(format_diag("clear_first 仅适用于 paste_text 动作"));
         }
-        obj["clear_first"] = json!(parse_compatible_bool(&cf_val)?);
+        let b = parse_compatible_bool(&cf_val)
+            .ok_or_else(|| format_diag("clear_first 必须是布尔值"))?;
+        obj["clear_first"] = json!(b);
     }
     if let Some(raw_rows) = c.rows {
         if kind != "paste_table" {
-            return None;
+            return Err(format_diag("rows 仅适用于 paste_table 动作"));
         }
         let mut coerced_rows = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
@@ -2865,7 +3331,7 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
                     serde_json::Value::Number(v) => v.to_string(),
                     serde_json::Value::Bool(v) => v.to_string(),
                     serde_json::Value::Null => String::new(),
-                    _ => return None,
+                    _ => return Err(format_diag("paste_table 的 rows 单元格仅支持字符串/数字/布尔/null")),
                 };
                 coerced_row.push(s);
             }
@@ -2875,44 +3341,60 @@ fn compatible(bytes: &[u8]) -> Option<Action> {
     }
     if let Some(tsv) = c.tsv.filter(|s| !s.trim().is_empty()) {
         if kind != "paste_table" {
-            return None;
+            return Err(format_diag("tsv 仅适用于 paste_table 动作"));
         }
         obj["tsv"] = json!(tsv);
     }
     if let Some(ih_val) = c.include_headers {
         if kind != "paste_table" {
-            return None;
+            return Err(format_diag("include_headers 仅适用于 paste_table 动作"));
         }
-        obj["include_headers"] = json!(parse_compatible_bool(&ih_val)?);
+        let b = parse_compatible_bool(&ih_val)
+            .ok_or_else(|| format_diag("include_headers 必须是布尔值"))?;
+        obj["include_headers"] = json!(b);
     }
     for (name, value) in [
-        ("summary", c.summary),
         ("question", c.question),
+        ("summary", c.summary),
         ("text", c.text),
         ("app", c.app),
     ] {
         if let Some(s) = value.filter(|s| !s.trim().is_empty()) {
-            if name == "summary" && kind != "done" && kind != "annotate" {
+            if name == "summary" && !matches!(kind.as_str(), "done" | "annotate" | "ask") {
                 continue;
             }
             if name == "question" && kind != "ask" {
                 continue;
             }
+            if name == "text" && search_text_handled {
+                continue;
+            }
             let key = match (kind.as_str(), name) {
-                ("ask", "text") => "question",
+                ("ask", "text") | ("ask", "summary") => "question",
                 ("done", "text") => "summary",
                 _ => name,
             };
-            if obj.get(key).is_some() {
+            if let Some(existing) = obj.get(key) {
+                if name == "summary" && kind == "ask" {
+                    if existing.as_str().map(str::trim) != Some(s.trim()) {
+                        return Err(format_diag("ask 同时提供了不一致的 question 与 summary"));
+                    }
+                    continue;
+                }
                 if name == "text" && (kind == "done" || kind == "ask") {
                     continue;
                 }
-                return None;
+                return Err(format_diag(format!("参数 {key} 存在重复赋值")));
             }
-            obj[key] = json!(s)
+            obj[key] = json!(s);
         }
     }
-    serde_json::from_value::<Action>(obj).ok()
+    if kind == "scroll" && obj.get("dx").is_none() && obj.get("dy").is_none() {
+        return Err(format_diag("scroll 缺少必填参数 dx/dy"));
+    }
+    let missing_hint = precomputed_missing_field_hint(&kind, &obj);
+    serde_json::from_value::<Action>(obj)
+        .map_err(|e| diagnose_missing_action_field(&kind, missing_hint, &e))
 }
 
 pub(crate) fn validated(bytes: &[u8]) -> serde_json::Value {
@@ -2921,9 +3403,9 @@ pub(crate) fn validated(bytes: &[u8]) -> serde_json::Value {
     let comma_repaired = cleaned.is_some();
     let (mut a, repaired) = match serde_json::from_slice::<Action>(effective) {
         Ok(a) => (a, comma_repaired),
-        Err(_) => match compatible(effective) {
-            Some(a) => (a, true),
-            None => return json!({"error":"动作格式不明确，需要重新定位。","invalid":true}),
+        Err(_) => match compatible_diagnosed(effective) {
+            Ok(a) => (a, true),
+            Err(err) => return json!({"error": err, "invalid": true}),
         },
     };
     match a.validate() {
@@ -3676,6 +4158,7 @@ mod tests {
             _expected_app: false,
             _explicit_text: true,
             unverified_terminal: false,
+            turbo_unrestricted: false,
         }
     }
     #[test]
@@ -5879,5 +6362,338 @@ clearAnnotations
         assert_eq!(dsl_rp_max["commands"][0]["action"]["goal"], "提取表格");
         let dsl_rp_over = tokenizer::parse_dsl("read_page full max_screens=21 提取表格".as_bytes());
         assert!(dsl_rp_over.get("error").is_some(), "max_screens=21 must fail");
+    }
+
+    #[test]
+    fn diagnostics_and_compatible_diagnosed_contract() {
+        assert!(compatible(br#"{"kind":"click","x":10,"y":20}"#).is_some());
+        assert!(compatible(br#"{"kind":"bad_action"}"#).is_none());
+
+        let assert_diag = |raw: &str, expected_substr: &str| {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_none(), "expected rejection for {raw}: {v}");
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(
+                err.starts_with("动作格式不明确（") && err.ends_with("），需要重新定位。"),
+                "unexpected format prefix/suffix for {raw}: {err}"
+            );
+            assert!(
+                err.contains(expected_substr),
+                "expected '{expected_substr}' in diagnostic for {raw}: {err}"
+            );
+        };
+
+        assert_diag("{not json", "JSON 语法无效");
+        assert_diag("[1, 2, 3]", "JSON 对象");
+        assert_diag(r#"{"x":10,"y":20}"#, "缺少必填字段 kind");
+        assert_diag(r#"{"kind":123,"x":10,"y":20}"#, "kind 必须是字符串");
+        assert_diag(r#"{"kind":"click","x":10,"y":20,"bogus_xyz":1}"#, "bogus_xyz");
+        assert_diag(r#"{"kind":"tap_widget_very_long_name_overflow"}"#, "tap_widget_very_long_nam");
+        assert_diag(r#"{"kind":"click","x":10,"y":20,"mark_box":[10,20,30,40]}"#, "mark_box");
+        assert_diag(r#"{"kind":"click","point":[10]}"#, "point");
+        assert_diag(r##"{"kind":"annotate","mark_box":[10,20,30,40],"color":"#12345"}"##, "color");
+        assert!(
+            compatible_diagnosed(br##"{"kind":"annotate","x":10,"y":20,"color":"#12345"}"##)
+                .unwrap_err()
+                .starts_with("动作格式不明确（annotate 的 color")
+        );
+        assert_diag(r#"{"kind":"search","text":"rust","site_status":"bad"}"#, "site_status");
+        assert_diag(r#"{"kind":"click","x":10,"y":20,"speed":500}"#, "speed 仅适用于 move 动作");
+        assert_diag(r#"{"kind":"search"}"#, "search 缺少必填参数 text");
+        assert_diag(r#"{"kind":"ask"}"#, "ask 缺少必填参数 question");
+        assert_diag(r#"{"kind":"activate"}"#, "activate 缺少必填参数 app");
+        assert_diag(r#"{"kind":"close"}"#, "close 缺少必填参数 close_target");
+        assert_diag(r#"{"kind":"key"}"#, "key 缺少必填参数 keys");
+        assert_diag(r#"{"kind":"text"}"#, "text 缺少必填参数 text");
+        assert_diag(r#"{"kind":"drag"}"#, "drag 缺少必填参数 from/to");
+        assert_diag(r#"{"kind":"scroll"}"#, "scroll 缺少必填参数 dx/dy");
+        assert_diag(r#"{"kind":"shell"}"#, "shell 缺少必填参数 command");
+        assert_diag(r#"{"kind":"draft_from_memory"}"#, "draft_from_memory 缺少必填参数 instruction");
+
+        // Secret & PII redaction in diagnostic errors: must never echo secret values, PII prose, or secret field names
+        let secret_val = "sk-proj-supersecret987654";
+        for leaky in [
+            format!(r#"{{"kind":"click","x":1,"y":2,"{secret_val}":1}}"#),
+            format!(r#"{{"kind":"{secret_val}"}}"#),
+            format!(r#"{{"kind":"search","text":"{secret_val}","query":"other"}}"#),
+            format!(r#"{{"kind":"ask","question":"{secret_val}","summary":"other"}}"#),
+        ] {
+            let v = validated(leaky.as_bytes());
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(err.starts_with("动作格式不明确（"), "missing prefix: {err}");
+            assert!(!err.contains(secret_val), "secret leaked in error: {err}");
+        }
+        for (payload, forbidden_substr) in [
+            (
+                r#"{"kind":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123"}"#,
+                "eyJ",
+            ),
+            (r#"{"kind":"sk-!proj-12345678"}"#, "sk-"),
+            (r#"{"kind":"sk -proj-12345678"}"#, "proj"),
+            (r#"{"kind":"AIzaSyDummyKey12345"}"#, "AIza"),
+            (r#"{"kind":"AKIAIOSFODNN7EXAMPLE"}"#, "AKIA"),
+            (r#"{"kind":"password=Hunter2!"}"#, "Hunter2"),
+            (r#"{"kind":"Confidential Merger Plan"}"#, "Confidential"),
+            (r#"{"kind":"click","x":1,"y":2,"sk-proj`12345678":1}"#, "sk-proj"),
+            (r#"{"kind":"click","x":1,"y":2,"bogus`secret_key":1}"#, "bogus"),
+        ] {
+            let v = validated(payload.as_bytes());
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(err.starts_with("动作格式不明确（"), "missing prefix for {payload}: {err}");
+            assert!(
+                !err.to_ascii_lowercase().contains(&forbidden_substr.to_ascii_lowercase()),
+                "sensitive token '{forbidden_substr}' leaked in error for {payload}: {err}"
+            );
+        }
+
+        // Action::validate() field-specific errors on Search, Ask, Done, Annotate
+        for (raw, expected) in [
+            (r#"{"kind":"search","text":""}"#, "search 的 text"),
+            (r#"{"kind":"search","text":"ok","scope":"invalid"}"#, "search 的 scope"),
+            (r#"{"kind":"search","text":"ok","scope":"web","site":"docs.rs"}"#, "scope 必须为 page"),
+            (r#"{"kind":"search","text":"ok","scope":"page","site":""}"#, "search 的 site"),
+            (r#"{"kind":"ask","question":""}"#, "ask 的 question"),
+            (r#"{"kind":"done","summary":""}"#, "done 的 summary"),
+            (r#"{"kind":"done","summary":"ok","completion":"bogus"}"#, "done 的 completion"),
+            (r#"{"kind":"done","summary":"ok","evidence":"sk-proj-secret12345"}"#, "done 的 evidence"),
+            (r#"{"kind":"done","summary":"ok","remaining":"sk-proj-secret12345"}"#, "done 的 remaining"),
+            (r#"{"kind":"annotate","x":10,"y":20,"color":"magenta"}"#, "annotate 的 color"),
+            (r#"{"kind":"annotate","x":10,"y":20,"mark_id":""}"#, "annotate 的 mark_id"),
+            (r#"{"kind":"annotate","x":10,"y":20,"stay":"forever"}"#, "annotate 的 stay"),
+            (r#"{"kind":"annotate","x":10}"#, "annotate 必须提供"),
+            (r#"{"kind":"annotate","from":{"x":10,"y":20}}"#, "from 与 to 必须成对"),
+            (r#"{"kind":"annotate","x":10,"y":20,"w":1001}"#, "annotate 的尺寸 w/h"),
+            (r#"{"kind":"annotate","x":10,"y":20,"shape":"triangle"}"#, "annotate 的 shape"),
+            (r#"{"kind":"annotate","x":10,"y":20,"label":"sk-proj-secret12345"}"#, "annotate 的 label"),
+            (r#"{"kind":"annotate","x":10,"y":20,"summary":"sk-proj-secret12345"}"#, "annotate 的 summary"),
+        ] {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_none(), "expected rejection for {raw}");
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(
+                err.starts_with("动作参数不符合本机限制（"),
+                "expected field-specific constraint prefix for {raw}: {err}"
+            );
+            assert!(
+                err.contains(expected),
+                "expected '{expected}' in error for {raw}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn compatible_fixes_search_ask_scroll_hover_color_and_site_status() {
+        // 1. search query->text + equality + conflict
+        let sq = validated(br#"{"kind":"search","query":"  AirCue  "}"#);
+        assert_eq!(sq["action"]["kind"], "search");
+        assert_eq!(sq["action"]["text"], "AirCue");
+
+        let sq_empty_text = validated(br#"{"kind":"search","text":"","query":"invoice"}"#);
+        assert_eq!(sq_empty_text["action"]["text"], "invoice");
+
+        let sq_same = validated(br#"{"kind":"search","text":"invoice","query":" invoice "}"#);
+        assert_eq!(sq_same["action"]["text"], "invoice");
+
+        let sq_conflict = validated(br#"{"kind":"search","text":"invoice","query":"receipt"}"#);
+        assert!(sq_conflict.get("action").is_none());
+        assert!(sq_conflict["error"].as_str().unwrap_or("").contains("冲突") || sq_conflict["error"].as_str().unwrap_or("").contains("不一致"));
+
+        // 2. ask summary->question + text fallback + equality + conflict
+        let aq = validated(br#"{"kind":"ask","summary":"Choose destination?"}"#);
+        assert_eq!(aq["action"]["kind"], "ask");
+        assert_eq!(aq["action"]["question"], "Choose destination?");
+
+        let aq_empty_q = validated(br#"{"kind":"ask","question":"  ","summary":"Confirm?"}"#);
+        assert_eq!(aq_empty_q["action"]["question"], "Confirm?");
+
+        let aq_text = validated(br#"{"kind":"ask","text":"Proceed now?"}"#);
+        assert_eq!(aq_text["action"]["question"], "Proceed now?");
+
+        let aq_same = validated(br#"{"kind":"ask","question":"Proceed?","summary":" Proceed? "}"#);
+        assert_eq!(aq_same["action"]["question"], "Proceed?");
+
+        let aq_conflict = validated(br#"{"kind":"ask","question":"A?","summary":"B?"}"#);
+        assert!(aq_conflict.get("action").is_none());
+        assert!(aq_conflict["error"].as_str().unwrap_or("").contains("不一致"));
+
+        // 3. scroll omitted x,y -> (500,500), null x,y -> (500,500), half-specified or invalid x,y -> rejected
+        let sc_default = validated(br#"{"kind":"scroll","dy":-300}"#);
+        assert_eq!(sc_default["action"]["x"], 500);
+        assert_eq!(sc_default["action"]["y"], 500);
+        assert_eq!(sc_default["action"]["dy"], -300);
+
+        let sc_null = validated(br#"{"kind":"scroll","x":null,"y":null,"dx":120}"#);
+        assert_eq!(sc_null["action"]["x"], 500);
+        assert_eq!(sc_null["action"]["y"], 500);
+        assert_eq!(sc_null["action"]["dx"], 120);
+
+        for bad_scroll in [
+            r#"{"kind":"scroll","x":500,"dy":100}"#,
+            r#"{"kind":"scroll","y":500,"dy":100}"#,
+            r#"{"kind":"scroll","x":false,"y":500,"dy":100}"#,
+            r#"{"kind":"scroll","x":40.5,"y":500,"dy":100}"#,
+            r#"{"kind":"scroll","x":500,"y":false,"dy":100}"#,
+        ] {
+            let v = validated(bad_scroll.as_bytes());
+            assert!(v.get("action").is_none(), "scroll must reject {bad_scroll}: {v}");
+        }
+
+        // 4. hover -> move, speed only on move
+        let hv = validated(br#"{"kind":"hover","x":250,"y":350,"speed":800}"#);
+        assert_eq!(hv["action"]["kind"], "move");
+        assert_eq!(hv["action"]["x"], 250);
+        assert_eq!(hv["action"]["y"], 350);
+        assert_eq!(hv["action"]["speed"], 800.0);
+
+        let bad_spd = validated(br#"{"kind":"click","x":100,"y":200,"speed":800}"#);
+        assert_eq!(
+            bad_spd["error"].as_str(),
+            Some("动作格式不明确（speed 仅适用于 move 动作），需要重新定位。")
+        );
+
+        // 5. parse_color 3-digit hex expansion
+        assert_eq!(parse_color("#f80").as_deref(), Some("#ff8800"));
+        assert_eq!(parse_color(" #AbC ").as_deref(), Some("#aabbcc"));
+        assert_eq!(parse_color("#12345"), None);
+        let ann_hex = validated(br##"{"kind":"annotate","x":100,"y":200,"color":"#f80"}"##);
+        assert_eq!(ann_hex["action"]["color"], "#ff8800");
+
+        // 6. site_status handling (never leaks into Action)
+        for ss in ["matched", " DIFFERENT ", "uncertain"] {
+            let payload = json!({"kind": "search", "text": "AirCue", "site_status": ss}).to_string();
+            let v = validated(payload.as_bytes());
+            assert_eq!(v["action"]["kind"], "search", "site_status '{ss}' failed: {v}");
+            assert!(v["action"].get("site_status").is_none());
+        }
+        let ss_null = validated(br#"{"kind":"search","text":"AirCue","site_status":null}"#);
+        assert_eq!(ss_null["action"]["kind"], "search");
+        for bad_ss in [
+            r#"{"kind":"search","text":"AirCue","site_status":"maybe"}"#,
+            r#"{"kind":"search","text":"AirCue","site_status":""}"#,
+            r#"{"kind":"search","text":"AirCue","site_status":123}"#,
+        ] {
+            assert!(!valid(bad_ss), "invalid site_status must reject: {bad_ss}");
+        }
+    }
+
+    #[test]
+    fn key_chord_plus_splitting_and_security_invariants() {
+        for (raw, expected) in [
+            (r#"{"kind":"key","keys":["CMD+L"]}"#, vec!["CMD", "L"]),
+            (r#"{"kind":"key","keys":["CMD+SHIFT+T"]}"#, vec!["CMD", "SHIFT", "T"]),
+            (r#"{"kind":"key","keys":["CMD++"]}"#, vec!["CMD", "="]),
+            (r#"{"kind":"key","keys":["CMD+="]}"#, vec!["CMD", "="]),
+            (r#"{"kind":"key","key":"CMD++"}"#, vec!["CMD", "="]),
+            (r#"{"kind":"key","keys":["+"]}"#, vec!["="]),
+            (r#"{"kind":"key","keys":["CMD","+"]}"#, vec!["CMD", "="]),
+        ] {
+            let v = validated(raw.as_bytes());
+            assert!(v.get("action").is_some(), "should split & validate {raw}: {v}");
+            assert_eq!(v["action"]["kind"], "key");
+            assert_eq!(v["action"]["keys"], json!(expected), "mismatch for {raw}");
+        }
+
+        // CMD+W in single string splits before CMD+W -> Close(tab) coercion
+        for raw_w in [
+            r#"{"kind":"key","keys":["CMD+W"]}"#,
+            r#"{"kind":"key","keys":["⌘+w"]}"#,
+            r#"{"kind":"key","keys":["W+CMD"]}"#,
+        ] {
+            let v = validated(raw_w.as_bytes());
+            assert_eq!(v["action"]["kind"], "close", "expected close(tab) for {raw_w}: {v}");
+            assert_eq!(v["action"]["close_target"], "tab");
+        }
+
+        // Dangerous chords, >3 keys, and malformed trailing/leading '+' MUST stay blocked
+        for blocked in [
+            r#"{"kind":"key","keys":["CMD+Q"]}"#,
+            r#"{"kind":"key","keys":["CMD+ALT+ESC"]}"#,
+            r#"{"kind":"key","keys":["CMD+CTRL+Q"]}"#,
+            r#"{"kind":"key","keys":["CMD+SHIFT+Q"]}"#,
+            r#"{"kind":"key","keys":["CMD+SHIFT+W"]}"#,
+            r#"{"kind":"key","keys":["CMD+W"],"hold_ms":100}"#,
+            r#"{"kind":"key","keys":["CMD+SHIFT+A+B"]}"#,
+            r#"{"kind":"key","keys":["CMD+"]}"#,
+            r#"{"kind":"key","keys":["+L"]}"#,
+            r#"{"kind":"key","keys":["++"]}"#,
+        ] {
+            assert!(!valid(blocked), "chord must stay blocked: {blocked}");
+        }
+    }
+
+    #[test]
+    fn turbo_unrestricted_flag_review_isolation() {
+        // Default (turbo_unrestricted omitted / false): secure, AXSecureTextField, and vaults stay gated
+        let rev_default = reviewed(
+            br#"{"action":{"kind":"text","text":"hello"},"bundle":"com.1password.mac","role":"AXSecureTextField","label":"","secure":true,"strict":false}"#,
+        );
+        assert_eq!(rev_default["decision"], "block");
+
+        let mut sec_false = ctx(r#"{"kind":"text","text":"hello"}"#);
+        sec_false.secure = true;
+        assert_eq!(review(&sec_false).0, Decision::Block);
+
+        let mut vault_false = ctx(r#"{"kind":"click","x":10,"y":20}"#);
+        vault_false._bundle = "com.apple.Passwords".into();
+        assert_eq!(review(&vault_false).0, Decision::Block);
+
+        let mut vault_app_false = ctx(r#"{"kind":"activate","app":"1Password"}"#);
+        assert_eq!(review(&vault_app_false).0, Decision::Confirm);
+
+        let mut vault_close_false = ctx(r#"{"kind":"close","close_target":"app","app":"Passwords"}"#);
+        assert_eq!(review(&vault_close_false).0, Decision::Block);
+
+        // With turbo_unrestricted == true: secure, AXSecureTextField, and credential vaults are unrestricted
+        let rev_turbo = reviewed(
+            br#"{"action":{"kind":"text","text":"hello"},"bundle":"com.1password.mac","role":"AXSecureTextField","label":"","secure":true,"strict":false,"turbo_unrestricted":true}"#,
+        );
+        assert_eq!(rev_turbo["decision"], "allow");
+
+        sec_false.turbo_unrestricted = true;
+        assert_eq!(review(&sec_false).0, Decision::Allow);
+
+        vault_false.turbo_unrestricted = true;
+        assert_eq!(review(&vault_false).0, Decision::Allow);
+
+        vault_app_false.turbo_unrestricted = true;
+        assert_eq!(review(&vault_app_false).0, Decision::Allow);
+
+        vault_close_false.turbo_unrestricted = true;
+        assert_eq!(review(&vault_close_false).0, Decision::Allow);
+
+        // SECURITY INVARIANTS preserved even when turbo_unrestricted == true:
+        // 1) Catastrophic shell & .ssh/.aws
+        for cmd in ["rm -rf /", "cat ~/.ssh/id_rsa", "cat ~/.aws/credentials"] {
+            let mut sh = ctx(&json!({"kind": "shell", "command": cmd}).to_string());
+            sh.turbo_unrestricted = true;
+            assert_eq!(review(&sh).0, Decision::Block, "catastrophic shell must block in turbo: {cmd}");
+        }
+        // 2) Terminal dangerous commands
+        let mut term = ctx(r#"{"kind":"text","text":"rm -rf /tmp/foo"}"#);
+        term._bundle = "com.apple.Terminal".into();
+        term.turbo_unrestricted = true;
+        assert_eq!(review(&term).0, Decision::Confirm);
+        // 3) System Settings
+        let mut settings = ctx(r#"{"kind":"click","x":100,"y":100}"#);
+        settings._bundle = "com.apple.systemsettings".into();
+        settings.turbo_unrestricted = true;
+        assert_eq!(review(&settings).0, Decision::Confirm);
+        // 4) CMD+BACKSPACE outside text field
+        let mut del = ctx(r#"{"kind":"key","keys":["CMD","BACKSPACE"]}"#);
+        del._role = "AXGroup".into();
+        del.turbo_unrestricted = true;
+        assert_eq!(review(&del).0, Decision::Confirm);
+        // 5) Irreversible / payment UI labels stay Confirm even when turbo_unrestricted == true
+        let mut pay_turbo = ctx(r#"{"kind":"click","x":100,"y":200}"#);
+        pay_turbo._role = "AXButton".into();
+        pay_turbo._label = "确认支付".into();
+        pay_turbo.turbo_unrestricted = true;
+        assert_eq!(review(&pay_turbo).0, Decision::Confirm);
+        assert_eq!(review(&pay_turbo).2, RiskLevel::High);
+        // 6) secret() firewall in Action::validate() via reviewed()
+        let rev_secret = reviewed(
+            br#"{"action":{"kind":"text","text":"sk-proj-secret123456"},"bundle":"com.example.editor","role":"AXTextField","label":"","secure":false,"strict":false,"turbo_unrestricted":true}"#,
+        );
+        assert_eq!(rev_secret["decision"], "block");
     }
 }

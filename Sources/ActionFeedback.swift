@@ -226,6 +226,10 @@ struct ActionFeedback: Sendable {
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
     ]
 
+    private static func isEditableRole(_ role: String) -> Bool {
+        editableRoles.contains(role) || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole)
+    }
+
     private static let nonFieldContainerRoles: Set<String> = [
         "AXWindow", "AXGroup", "AXUnknown", "AXApplication", "AXWebArea"
     ]
@@ -241,7 +245,7 @@ struct ActionFeedback: Sendable {
     ]
 
     private static func isEditorEditingKey(_ action: Action, in frame: Observation) -> Bool {
-        guard editableRoles.contains(frame.ax.focusedRole),
+        guard isEditableRole(frame.ax.focusedRole),
               action.kind == .key, let keys = action.keys else { return false }
         return keys == ["BACKSPACE"] || keys == ["FORWARD_DELETE"] ||
             keys == ["CMD", "A"] || keys == ["CMD", "X"] || keys == ["CMD", "BACKSPACE"]
@@ -534,7 +538,7 @@ struct ActionFeedback: Sendable {
         let maxSamples = single ? 1 : 3
         let maxLightSample = (action.kind == .click || action.kind == .clickElement) ? 1 : (maxSamples - 1)
         let isClickOnAlreadyFocusedEditor = (action.kind == .click || action.kind == .clickElement)
-            && editableRoles.contains(before.ax.focusedRole)
+            && isEditableRole(before.ax.focusedRole)
             && region.matchesFocusedEditor(in: before)
         let unchangedLimit = ultraFast
             ? (isWebOrNav ? 260 : 240)
@@ -558,7 +562,7 @@ struct ActionFeedback: Sendable {
                !isClickOnAlreadyFocusedEditor,
                (prior == nil || prior?.evidence == .unchanged),
                !before.limitedSharing,
-               !before.ax.secure,
+               (TurboPrivacyPolicy.isRuntimeUnrestricted || !before.ax.secure),
                before.ax.axReadable,
                !before.picture.sample.isEmpty,
                (nowMS() - start) < unchangedLimit {
@@ -566,8 +570,8 @@ struct ActionFeedback: Sendable {
                 try Task.checkCancellation()
                 if let probe,
                    probe.capturedNs >= actionDispatchNs,
-                   !probe.focusSecure,
-                   !IsSecureEventInputEnabled(),
+                   (TurboPrivacyPolicy.isRuntimeUnrestricted || !probe.focusSecure),
+                   !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                    !AudioInputGuard.shared.isScreenLocked,
                    probe.luma.count == before.picture.sample.count,
                    Core.change(before.picture.sample, probe.luma) < 0.00012,
@@ -756,7 +760,7 @@ struct ActionFeedback: Sendable {
         // A web container can change its focus rectangle even when the click
         // landed on blank space. Only a matching editor proves focus on a tap.
         let tap = kind == .click || kind == .clickElement
-        let editor = tap && ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(after.ax.focusedRole)
+        let editor = tap && Self.isEditableRole(after.ax.focusedRole)
             && region.matchesFocusedEditor(in: after)
         if !tap || editor {
             if before.ax.focusedRole != after.ax.focusedRole { return result(.focus) }
@@ -814,9 +818,9 @@ struct ActionFeedback: Sendable {
     private static func stableOutput(before: Observation, prior: Observation, after: Observation,
                                      at point: CGPoint, hit: AXItem?, lumaCache: inout LumaGridCache) -> Bool {
         let window = before.effectiveWindowBounds.intersection(before.bounds)
-        guard !window.isEmpty, window.contains(point), !before.ax.secure else { return false }
+        guard !window.isEmpty, window.contains(point), (TurboPrivacyPolicy.isRuntimeUnrestricted || !before.ax.secure) else { return false }
         for frame in [before, prior, after] {
-            guard !frame.ax.secure, frame.pid == before.pid, frame.bundle == before.bundle,
+            guard (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure), frame.pid == before.pid, frame.bundle == before.bundle,
                   frame.windowID == before.windowID, frame.bounds.close(to: before.bounds, tolerance: 0.5),
                   !frame.isDesktop || frame.windowBounds != nil || frame.ax.windowFrame != nil,
                   frame.effectiveWindowBounds.close(to: before.effectiveWindowBounds, tolerance: 2)
@@ -1233,7 +1237,7 @@ struct ActionFeedback: Sendable {
                 let win = frame.effectiveWindowBounds.intersection(frame.bounds)
                 let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
                 self = .workspace(scope)
-            } else if action.kind == .key && !ActionFeedback.editableRoles.contains(frame.ax.focusedRole) {
+            } else if action.kind == .key && !ActionFeedback.isEditableRole(frame.ax.focusedRole) {
                 let win = frame.effectiveWindowBounds.intersection(frame.bounds)
                 let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
                 self = .workspace(scope)
@@ -1470,13 +1474,16 @@ enum PostActionSettleGate {
         checkLiveSecureInput: Bool = true
     ) -> PostActionSettleResult {
         // 1. Privacy / Secure Input Hard Abort
-        if (checkLiveSecureInput && AudioInputGuard.shared.isScreenLocked)
-            || early.ax.secure
-            || settled.ax.secure
-            || early.limitedSharing
-            || settled.limitedSharing
-            || PrivacySurfacePolicy.isEphemeralOnly(frame: early, checkLiveSecureInput: checkLiveSecureInput)
-            || PrivacySurfacePolicy.isEphemeralOnly(frame: settled, checkLiveSecureInput: checkLiveSecureInput) {
+        let privacyBlocked = (checkLiveSecureInput && AudioInputGuard.shared.isScreenLocked)
+            || (TurboPrivacyPolicy.isPrivacyEnforced && (
+                early.ax.secure
+                || settled.ax.secure
+                || early.limitedSharing
+                || settled.limitedSharing
+                || PrivacySurfacePolicy.isEphemeralOnly(frame: early, checkLiveSecureInput: checkLiveSecureInput)
+                || PrivacySurfacePolicy.isEphemeralOnly(frame: settled, checkLiveSecureInput: checkLiveSecureInput)
+            ))
+        if privacyBlocked {
             return PostActionSettleResult(
                 accepted: false,
                 reason: "privacy_or_secure",

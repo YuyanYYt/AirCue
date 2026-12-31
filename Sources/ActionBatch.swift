@@ -48,6 +48,9 @@ struct ActionBatch: Sendable {
     private static let singleLineEditableRoles: Set<String> = [
         "AXTextField", "AXSearchField", "AXComboBox"
     ]
+    private static func isSingleLineEditableRole(_ role: String) -> Bool {
+        singleLineEditableRoles.contains(role) || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole)
+    }
     private static let allowedFirstKeyChords: Set<String> = [
         "CMD+A", "TAB", "CMD+L", "CMD+F"
     ]
@@ -124,7 +127,7 @@ struct ActionBatch: Sendable {
         actions: [Action],
         in frame: Observation,
         gateGeneration: UInt64?,
-        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked(),
         surfaceProfile: SurfaceProfile = .standard
     ) {
         let effectiveSurface = Self.resolvedSurfaceProfile(surfaceProfile, for: frame)
@@ -145,7 +148,7 @@ struct ActionBatch: Sendable {
         ) else { return nil }
         if Self.normalizedChord(of: first) == "TAB" {
             if effectiveSurface != .spreadsheetGrid {
-                guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
+                guard Self.isSingleLineEditableRole(frame.ax.focusedRole),
                       let origin = frame.ax.focusedFrame else { return nil }
                 self.tabOriginFocusedFrame = origin
                 self.pendingPostTabCheck = true
@@ -169,7 +172,7 @@ struct ActionBatch: Sendable {
         first: Action,
         tail: [Action],
         in frame: Observation,
-        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked(),
         surfaceProfile: SurfaceProfile = .standard
     ) -> Bool {
         let effectiveSurface = resolvedSurfaceProfile(surfaceProfile, for: frame)
@@ -315,7 +318,7 @@ struct ActionBatch: Sendable {
         in frame: Observation,
         currentGateGeneration: UInt64?,
         license: TextInputLicense? = nil,
-        secureEventInput: Bool = IsSecureEventInputEnabled()
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked()
     ) -> Action? {
         guard !awaitingFeedback, !remaining.isEmpty else { return nil }
 
@@ -352,15 +355,17 @@ struct ActionBatch: Sendable {
         }
 
         // Circuit Breaker 3: Secure / password input protection (including Web/Electron protected items).
-        guard !frame.ax.secure, !secureEventInput,
-              frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
-            abortBatch()
-            return nil
-        }
-        if let focused = frame.ax.focusedFrame,
-           frame.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(focused) }) {
-            abortBatch()
-            return nil
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !frame.ax.secure, !secureEventInput,
+                  frame.ax.focusedRole != kAXSecureTextFieldSubrole else {
+                abortBatch()
+                return nil
+            }
+            if let focused = frame.ax.focusedFrame,
+               frame.ax.items.contains(where: { $0.isProtectedInput && $0.frame.intersects(focused) }) {
+                abortBatch()
+                return nil
+            }
         }
 
         // Peek BEFORE popping so a guard invalidation never loses `candidate` from `drainRemaining()`.
@@ -374,7 +379,7 @@ struct ActionBatch: Sendable {
         // windowID/pid/title/bounds/gate/secure locks.
         if hadPendingPostTabCheck && surfaceProfile != .spreadsheetGrid {
             guard lastFeedbackEvidence == .focus,
-                  Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
+                  Self.isSingleLineEditableRole(frame.ax.focusedRole),
                   let curr = frame.ax.focusedFrame,
                   let origin = tabOriginFocusedFrame,
                   windowBounds.insetBy(dx: -2, dy: -2).contains(curr),
@@ -412,7 +417,7 @@ struct ActionBatch: Sendable {
                             guard src == .editableFocus,
                                   lastFeedbackEvidence == .target,
                                   lastFeedbackChanged,
-                                  !frame.ax.secure,
+                                  (!TurboPrivacyPolicy.isPrivacyEnforced || !frame.ax.secure),
                                   let focusedFrame = frame.ax.focusedFrame,
                                   let lastAction = lastDispatchedAction,
                                   let clickPoint = (try? lastAction.target(in: frame))
@@ -442,7 +447,7 @@ struct ActionBatch: Sendable {
 
         // Pre-TAB Guard: TAB may only dispatch from a verified single-line editable field with known bounds on standard forms.
         if candidateChord == "TAB" && surfaceProfile != .spreadsheetGrid {
-            guard Self.singleLineEditableRoles.contains(frame.ax.focusedRole),
+            guard Self.isSingleLineEditableRole(frame.ax.focusedRole),
                   let origin = frame.ax.focusedFrame else {
                 abortBatch()
                 return nil

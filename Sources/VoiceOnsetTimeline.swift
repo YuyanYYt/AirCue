@@ -145,9 +145,11 @@ struct PendingVoiceWindow: Equatable, Sendable {
 /// 3. **Exact acoustic onset alignment**: supports both past-scene onset (`[-2, -1, ★0, +1, +2]`) and
 ///    live-frame reaction onset (`[-2, -1]` with live frame as `★0`), strictly bounded to the current
 ///    episode and same `(pid, windowID)`.
-/// 4. **Strict privacy guards**: never records or recalls frames during `IsSecureEventInputEnabled()`,
-///    screen lock, `ax.secure`, `limitedSharing`, blocked apps, or credential vault bundles; purges
-///    RAM immediately on screen lock, vault focus, or session teardown, and rejects cancelled/stale writes.
+/// 4. **Privacy guards**: always enforces screen lock and blocked/own apps (`AppTarget.blocked`),
+///    and when `TurboPrivacyPolicy.isPrivacyEnforced` is active also blocks/purges on live secure
+///    event input (`TurboPrivacyPolicy.isLiveSecureInputBlocked()`), `ax.secure`, `limitedSharing`,
+///    and credential vault bundles; purges RAM immediately on screen lock or session teardown,
+///    and rejects cancelled/stale writes.
 final class VoiceOnsetSceneTimeline: @unchecked Sendable {
     struct SceneSlice: Sendable {
         let id: UInt64
@@ -207,7 +209,7 @@ final class VoiceOnsetSceneTimeline: @unchecked Sendable {
         lookbackNs: UInt64 = defaultLookbackNs,
         postActionGraceNs: UInt64 = defaultPostActionGraceNs,
         isScreenLocked: @escaping @Sendable () -> Bool = { AudioInputGuard.shared.isScreenLocked },
-        isSecureInput: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() }
+        isSecureInput: @escaping @Sendable () -> Bool = { TurboPrivacyPolicy.isLiveSecureInputBlocked() }
     ) {
         self.maxScenes = max(4, maxScenes)
         self.sceneChangeThreshold = max(0.01, sceneChangeThreshold)
@@ -290,10 +292,13 @@ final class VoiceOnsetSceneTimeline: @unchecked Sendable {
         if isScreenLocked() {
             return (true, true)
         }
-        if EpisodicFrameArchive.isProtectedVaultBundle(bundle) {
+        if TurboPrivacyPolicy.isPrivacyEnforced && EpisodicFrameArchive.isProtectedVaultBundle(bundle) {
             return (true, true)
         }
-        if isSecure || limitedSharing || isSecureInput() || bundle.trimmed.isEmpty || AppTarget.blocked(bundle) {
+        if bundle.trimmed.isEmpty || AppTarget.blocked(bundle) {
+            return (true, false)
+        }
+        if TurboPrivacyPolicy.isPrivacyEnforced && (isSecure || limitedSharing || isSecureInput()) {
             return (true, false)
         }
         return (false, false)
@@ -396,7 +401,7 @@ final class VoiceOnsetSceneTimeline: @unchecked Sendable {
                 guard !isCancelled(),
                       generation == expectedGen,
                       !isScreenLocked(),
-                      !isSecureInput(),
+                      (!TurboPrivacyPolicy.isPrivacyEnforced || !isSecureInput()),
                       let idx = scenes.indices.last,
                       scenes[idx].id == sliceID,
                       scenes[idx].frameCount == 1,
@@ -527,11 +532,12 @@ final class VoiceOnsetSceneTimeline: @unchecked Sendable {
         }
         var shouldPurge = false
         let committed: Bool = lock.withLock {
-            if isScreenLocked() || EpisodicFrameArchive.isProtectedVaultBundle(bundle) {
+            if isScreenLocked() || (TurboPrivacyPolicy.isPrivacyEnforced && EpisodicFrameArchive.isProtectedVaultBundle(bundle)) {
                 shouldPurge = true
                 return false
             }
-            if isCancelled() || isSecure || limitedSharing || isSecureInput() || AppTarget.blocked(bundle) {
+            if isCancelled() || AppTarget.blocked(bundle)
+                || (TurboPrivacyPolicy.isPrivacyEnforced && (isSecure || limitedSharing || isSecureInput())) {
                 return false
             }
             if let expectedGeneration, generation != expectedGeneration {

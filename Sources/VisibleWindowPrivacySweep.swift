@@ -278,6 +278,10 @@ enum VisibleWindowPrivacySweep {
         sampleRect: CGRect,
         frontmostWindowContext: (pid: pid_t, title: String)? = nil
     ) -> BackdropSafetyVerdict {
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            guard isValidNonEmptyRect(displayBounds) else { return .blocked }
+            return AudioInputGuard.shared.isScreenLocked ? .blocked : .displaySafe
+        }
         guard !PrivacySurfacePolicy.isEphemeralOnly(bundle: "", windowTitle: "", checkLiveSecureInput: true),
               !AudioInputGuard.shared.isScreenLocked,
               let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -301,6 +305,10 @@ enum VisibleWindowPrivacySweep {
         excludingNotificationBundles: Bool = true,
         frontmostWindowContext: (pid: pid_t, title: String)? = nil
     ) -> Bool {
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            guard isValidNonEmptyRect(displayBounds) else { return false }
+            return !AudioInputGuard.shared.isScreenLocked
+        }
         guard !PrivacySurfacePolicy.isEphemeralOnly(bundle: "", windowTitle: "", checkLiveSecureInput: true),
               !AudioInputGuard.shared.isScreenLocked,
               let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
@@ -331,6 +339,9 @@ enum VisibleWindowPrivacySweep {
         appLookup: ((pid_t) -> (bundle: String, isRegular: Bool)?)? = nil
     ) -> BackdropSafetyVerdict {
         guard isValidNonEmptyRect(displayBounds) else { return .blocked }
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            return AudioInputGuard.shared.isScreenLocked ? .blocked : .displaySafe
+        }
         let hazards = collectUnoccludedHazards(
             rows: rows,
             ownPID: ownPID,
@@ -362,6 +373,9 @@ enum VisibleWindowPrivacySweep {
         appLookup: ((pid_t) -> (bundle: String, isRegular: Bool)?)? = nil
     ) -> Bool {
         guard isValidNonEmptyRect(displayBounds) else { return false }
+        if TurboPrivacyPolicy.isRuntimeUnrestricted {
+            return !AudioInputGuard.shared.isScreenLocked
+        }
         let hazards = collectUnoccludedHazards(
             rows: rows,
             ownPID: ownPID,

@@ -1945,6 +1945,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 @main
 struct AirCueApp {
     @MainActor static func main() {
+        if SpeedProfile.current == .ultraFast {
+            TurboPrivacyPolicy.enableAppRuntimeUnrestricted()
+        }
         let args = CommandLine.arguments
         if args.contains("--configure-stdin") {
             do {

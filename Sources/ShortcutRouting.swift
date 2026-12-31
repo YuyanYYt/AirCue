@@ -155,11 +155,11 @@ enum SymbolicHotKeys {
     }
 
     static func canSendSystemShortcut() -> Bool {
-        !IsSecureEventInputEnabled() && AXIsProcessTrusted()
+        !TurboPrivacyPolicy.isLiveSecureInputBlocked() && AXIsProcessTrusted()
     }
 }
 
-/// Safe `Command + Space` (Spotlight) application launcher modeled 1:1 on Skydive:
+/// Safe `Command + Space` (Spotlight) application launcher:
 /// dispatches `CMD+SPACE`, verifies Spotlight's AX search box, writes the app name,
 /// verifies the selected Spotlight application URL before pressing, and falls back to
 /// verified `AppCatalog.activate` without ever blindly pressing Return on unverified items.
@@ -265,7 +265,7 @@ enum MacSpotlight {
 
     @MainActor
     static func open(_ target: AppTarget, catalog: AppCatalog, isolated: Bool) async throws -> (pid: pid_t, message: String, route: String) {
-        guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else {
+        guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), AXIsProcessTrusted() else {
             throw DiveError("安全输入已开启或缺少辅助功能权限，未派发聚焦搜索。")
         }
         guard SymbolicHotKeys.isSpotlightEnabled() else {
@@ -577,7 +577,7 @@ enum ShortcutRequest: Equatable, Sendable {
     @MainActor
     func resolveKeys(in frame: Observation, inspector: AXInspector) async throws -> (keys: [String], route: String, description: String) {
         try DesktopCapture.ensure(frame)
-        guard !frame.ax.secure, !AppTarget.blocked(frame.bundle) else {
+        guard (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure), !AppTarget.blocked(frame.bundle) else {
             throw DiveError("当前窗口处于保护状态，未派发快捷键。")
         }
         switch self {

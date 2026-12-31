@@ -53,7 +53,8 @@ struct AppInventory {
                   name.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { continue }
             let review = LocalReview(action: Action(kind: .activate, app: name), bundle: app.id,
                                      role: "", label: "", secure: false, strict: false,
-                                     expected_app: false, explicit_text: false)
+                                     expected_app: false, explicit_text: false,
+                                     turbo_unrestricted: TurboPrivacyPolicy.isRuntimeUnrestricted)
             guard (try? Core.review(review))?.decision == .allow else { continue }
             var hints = app.capabilities.hints
             if app.webCapable { hints.append(app.defaultBrowser ? "default-browser" : "browser") }

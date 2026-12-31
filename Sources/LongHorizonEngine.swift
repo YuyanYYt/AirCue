@@ -744,6 +744,7 @@ final class EpisodicFrameArchive: @unchecked Sendable {
     }
 
     static func isProtectedVaultBundle(_ bundle: String) -> Bool {
+        guard TurboPrivacyPolicy.isPrivacyEnforced else { return false }
         let lower = bundle.trimmed.lowercased()
         guard !lower.isEmpty else { return false }
         return credentialVaultMarkers.contains { lower.contains($0) }
@@ -762,15 +763,17 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         turnIndex: Int = 0,
         threadID: UUID? = nil
     ) -> ArchivedFrame? {
-        guard !PrivacySurfacePolicy.isEphemeralOnly(
-            bundle: bundle,
-            windowTitle: windowTitle,
-            axSecure: false,
-            focusedRole: "",
-            limitedSharing: false,
-            focusProtected: false,
-            checkLiveSecureInput: false
-        ) else { return nil }
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(
+                bundle: bundle,
+                windowTitle: windowTitle,
+                axSecure: false,
+                focusedRole: "",
+                limitedSharing: false,
+                focusProtected: false,
+                checkLiveSecureInput: false
+            ) else { return nil }
+        }
         let incomingBytes = jpegData.count
         guard incomingBytes <= maxBytes else { return nil }
         return lock.withLock {
@@ -820,15 +823,17 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         turnIndex: Int = 0,
         threadID: UUID? = nil
     ) -> ArchivedFrame? {
-        guard !PrivacySurfacePolicy.isEphemeralOnly(
-            bundle: bundle,
-            windowTitle: windowTitle,
-            axSecure: false,
-            focusedRole: "",
-            limitedSharing: false,
-            focusProtected: false,
-            checkLiveSecureInput: true
-        ) else { return nil }
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(
+                bundle: bundle,
+                windowTitle: windowTitle,
+                axSecure: false,
+                focusedRole: "",
+                limitedSharing: false,
+                focusProtected: false,
+                checkLiveSecureInput: true
+            ) else { return nil }
+        }
         if let expectedGeneration, expectedGeneration != currentGeneration { return nil }
         guard let data = Self.compactJPEG(from: image) else { return nil }
         return append(
@@ -855,8 +860,10 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         turnIndex: Int = 0,
         threadID: UUID? = nil
     ) -> ArchivedFrame? {
-        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: observation) else {
-            return nil
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(frame: observation) else {
+                return nil
+            }
         }
         return append(
             step: step,
@@ -883,8 +890,10 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         turnIndex: Int = 0,
         threadID: UUID? = nil
     ) {
-        guard !PrivacySurfacePolicy.isEphemeralOnly(frame: observation) else {
-            return
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !PrivacySurfacePolicy.isEphemeralOnly(frame: observation) else {
+                return
+            }
         }
         let gen = expectedGeneration ?? currentGeneration
         let cg = observation.picture.image
@@ -892,7 +901,7 @@ final class EpisodicFrameArchive: @unchecked Sendable {
         let title = observation.ax.windowTitle
         let ts = observation.captured
         encodeQueue.async { [weak self] in
-            guard let self, self.currentGeneration == gen, !IsSecureEventInputEnabled() else { return }
+            guard let self, self.currentGeneration == gen, !TurboPrivacyPolicy.isLiveSecureInputBlocked() else { return }
             guard let data = Self.compactJPEG(from: cg) else { return }
             _ = self.append(
                 step: step,

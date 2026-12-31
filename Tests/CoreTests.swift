@@ -18,17 +18,22 @@ actor Stub:ActionPlanner {
         calls+=1
         switch calls {
         case 1:
-            var malformed=ReplyStream()
+            var malformed=ReplyStream(isToolMode: true)
             try malformed.add(Data(#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"click","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#.utf8))
             return try malformed.action()
         case 2:
-            try check(!provider.preferences.effectiveToolCalls,"fallback format")
-            return try Core.parse(#"{"kind":"click_element","id":1,"reason":"输入框"}"#)
+            try check(provider.preferences.effectiveToolCalls,"retry 1 keeps tool mode and KV")
+            var malformed2=ReplyStream(isToolMode: true)
+            try malformed2.add(Data(#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"click","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#.utf8))
+            return try malformed2.action()
         case 3:
-            try check(!provider.preferences.effectiveToolCalls,"retain successful format within task")
+            try check(!provider.preferences.effectiveToolCalls,"retry 2 local non-tool fallback")
+            return try Core.parse(#"{"kind":"click_element","id":1,"reason":"输入框"}"#)
+        case 4:
+            try check(provider.preferences.effectiveToolCalls,"next step retains baseProvider tool mode")
             return try Core.parse(#"{"kind":"text","text":"明天下午三点见"}"#)
-        case 4:return try Core.parse(#"{"kind":"click_element","id":"2","count":1}"#)
-        case 5:return try Core.parse(#"{"kind":"done","summary":"完成"}"#)
+        case 5:return try Core.parse(#"{"kind":"click_element","id":"2","count":1}"#)
+        case 6:return try Core.parse(#"{"kind":"done","summary":"完成"}"#)
         default:throw Failure.failed("replayed action")
         }
     }
@@ -83,6 +88,7 @@ actor Stub:ActionPlanner {
                 ("LiveWave15BerserkTests", true, { try await LiveWave15BerserkTests.run(base: base) }),
                 ("LiveWave16CP4Tests", true, { try await LiveWave16CP4Tests.run() }),
                 ("LiveWave17CP5Tests", true, { try await LiveWave17CP5Tests.run() }),
+                ("LiveWave18CP51HotfixTests", true, { try await LiveWave18CP51HotfixTests.run() }),
                 ("ActionFeedbackTests", true, { try await ActionFeedbackTests.run() }),
                 ("AppRoutingTests", true, { try AppRoutingTests.run() }),
                 ("SpeechCommandsTests", true, { try SpeechCommandsTests.run() }),
@@ -138,6 +144,7 @@ actor Stub:ActionPlanner {
             try await LiveWave15BerserkTests.run(base: base)
             try await LiveWave16CP4Tests.run()
             try await LiveWave17CP5Tests.run()
+            try await LiveWave18CP51HotfixTests.run()
             try WebScopeTests.run()
             return
         }
@@ -786,7 +793,7 @@ actor Stub:ActionPlanner {
             try await Task.sleep(for:.milliseconds(10))
         }
         let calls=await stub.calls
-        try check(s.phase == .finished(.completed) && calls==5,"complete workflow")
+        try check(s.phase == .finished(.completed) && calls==6,"complete workflow")
         s.timeline.flush()
         let raw=try String(contentsOf:s.timeline.url!,encoding:.utf8)
         let rows=try raw.split(separator:"\n").map {try JSONSerialization.jsonObject(with:Data($0.utf8)) as! [String:Any]}
@@ -832,6 +839,7 @@ actor Stub:ActionPlanner {
         try await LiveWave15BerserkTests.run(base: base)
         try await LiveWave16CP4Tests.run()
         try await LiveWave17CP5Tests.run()
+        try await LiveWave18CP51HotfixTests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")
@@ -1139,11 +1147,11 @@ private extension CoreTests {
             SpeechPacket(text: text, parts: [], last: false, sentenceID: beginTime, sentenceEnded: final, sentenceIDIsTimestamp: true)
         }
         var driftCursor = TranscriptCursor()
-        _ = driftCursor.update(tsPacket("打开备忘录", 1000))
-        try check(driftCursor.update(tsPacket("打开备忘录，输入一", 1300)).isEmpty, "drift <= 350ms keeps same sentence")
-        try check(driftCursor.update(tsPacket("打开备忘录，输入一", 1300, final: true)) == ["打开备忘录，输入一"], "finalize drifted sentence")
-        try check(driftCursor.update(tsPacket("旧句子", 1200, final: true)).isEmpty, "backward timestamp rejected")
-        try check(driftCursor.update(tsPacket("新句子", 1700, final: true)) == ["新句子"], "drift > 350ms admits new sentence")
+        _ = driftCursor.update(tsPacket("打开备忘录", 1000), speedProfile: .standard)
+        try check(driftCursor.update(tsPacket("打开备忘录，输入一", 1300), speedProfile: .standard).isEmpty, "drift <= 350ms keeps same sentence")
+        try check(driftCursor.update(tsPacket("打开备忘录，输入一", 1300, final: true), speedProfile: .standard) == ["打开备忘录，输入一"], "finalize drifted sentence")
+        try check(driftCursor.update(tsPacket("旧句子", 1200, final: true), speedProfile: .standard).isEmpty, "backward timestamp rejected")
+        try check(driftCursor.update(tsPacket("新句子", 1700, final: true), speedProfile: .standard) == ["新句子"], "drift > 350ms admits new sentence")
 
         // 2. TranscriptCursor second-pass anchor matching (inserted/removed chars before committed suffix)
         var anchorCursor = TranscriptCursor()

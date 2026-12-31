@@ -1480,7 +1480,7 @@ final class SpeechExecutionLedger: @unchecked Sendable {
     /// realtime interrupt bus, live surface monitor fastCheck, and ticket expiry.
     ///
     /// Lock order: Tier 2 (`SpeechExecutionLedger.lock`) -> Tier 3 leaf locks one at a time.
-    /// External OS queries (`IsSecureEventInputEnabled`, `AudioInputGuard.shared.isScreenLocked`)
+    /// External OS queries (`TurboPrivacyPolicy.isLiveSecureInputBlocked()`, `AudioInputGuard.shared.isScreenLocked`)
     /// are evaluated BEFORE acquiring `SpeechExecutionLedger.lock`.
     func atomicCommit(
         ticket: PreflightTicket,
@@ -1490,10 +1490,11 @@ final class SpeechExecutionLedger: @unchecked Sendable {
         surfaceMonitor: LiveSurfaceMonitor = .shared,
         expectedVoiceEpoch: UInt64? = nil,
         expectedTakeoverEpoch: UInt64? = nil,
-        secureEventInput: Bool = IsSecureEventInputEnabled(),
+        secureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked(),
         screenLocked: Bool = AudioInputGuard.shared.isScreenLocked
     ) -> Bool {
         let taskCancelledPre = Task.isCancelled
+        let privacyEnforced = TurboPrivacyPolicy.isPrivacyEnforced
 
         lock.lock()
         defer { lock.unlock() }
@@ -1525,7 +1526,7 @@ final class SpeechExecutionLedger: @unchecked Sendable {
         guard !taskCancelledPre && !Task.isCancelled else {
             return reject("cancelled", currentState: rec.state)
         }
-        guard !secureEventInput else {
+        guard !(privacyEnforced && secureEventInput) else {
             return reject("secure_input", currentState: rec.state)
         }
         guard !screenLocked else {
@@ -1837,6 +1838,7 @@ struct EpochClaim: Equatable, Sendable {
     var step1Dispatched: Bool
     var boundDelegationID: String?
     var dispatchedSummary: String? = nil
+    var sessionScope: String? = nil
 
     init(
         epoch: Int,
@@ -1844,7 +1846,8 @@ struct EpochClaim: Equatable, Sendable {
         committedText: String,
         step1Dispatched: Bool = false,
         boundDelegationID: String? = nil,
-        dispatchedSummary: String? = nil
+        dispatchedSummary: String? = nil,
+        sessionScope: String? = nil
     ) {
         self.epoch = epoch
         self.taskID = taskID
@@ -1852,6 +1855,7 @@ struct EpochClaim: Equatable, Sendable {
         self.step1Dispatched = step1Dispatched
         self.boundDelegationID = Self.normalizedNonEmpty(boundDelegationID)
         self.dispatchedSummary = Self.normalizedNonEmpty(dispatchedSummary)
+        self.sessionScope = Self.normalizedNonEmpty(sessionScope)
     }
 
     fileprivate static func normalizedNonEmpty(_ raw: String?) -> String? {
@@ -1862,7 +1866,7 @@ struct EpochClaim: Equatable, Sendable {
 
 struct StreamingSlotCursor: Equatable, Sendable {
     let planID: UUID
-    let epoch: Int
+    var epoch: Int
     var nextSlot: Int
     var aborted: Bool
 
@@ -1899,6 +1903,9 @@ final class EpochClaimLedger: @unchecked Sendable {
     let maxStreamingPlans: Int
 
     private let lock = NSLock()
+    private var activeSessionScope: String? = nil
+    private var retiredSessionScopes: Set<String> = []
+    private var retiredSessionScopeOrder: [String] = []
     private var retiredEpochFloor: Int = 0
     private var claims: [Int: EpochClaim] = [:]
     private var claimOrder: [Int] = []
@@ -1925,6 +1932,49 @@ final class EpochClaimLedger: @unchecked Sendable {
         lock.withLock { retiredEpochFloor }
     }
 
+    private func recordRetiredSessionScopeLocked(_ scope: String) {
+        guard retiredSessionScopes.insert(scope).inserted else { return }
+        retiredSessionScopeOrder.append(scope)
+        while retiredSessionScopeOrder.count > maxClaims {
+            let evicted = retiredSessionScopeOrder.removeFirst()
+            retiredSessionScopes.remove(evicted)
+        }
+    }
+
+    private func removeRetiredSessionScopeLocked(_ scope: String) {
+        if retiredSessionScopes.remove(scope) != nil {
+            retiredSessionScopeOrder.removeAll { $0 == scope }
+        }
+    }
+
+    private func resetEpochClaimsLocked(newScope: String?) {
+        if let old = activeSessionScope, old != newScope {
+            recordRetiredSessionScopeLocked(old)
+        }
+        retiredEpochFloor = 0
+        claims.removeAll(keepingCapacity: false)
+        claimOrder.removeAll(keepingCapacity: false)
+        delegationToEpoch.removeAll(keepingCapacity: false)
+        abortedEpochs.removeAll(keepingCapacity: false)
+        abortedEpochOrder.removeAll(keepingCapacity: false)
+        for id in streamingOrder {
+            streamingCursors[id]?.epoch = 0
+        }
+        activeSessionScope = newScope
+    }
+
+    /// Resets turn-epoch claims and aborted-epoch fences for a new voice session or reconnect scope,
+    /// while strictly preserving `streamingCursors` and `streamingOrder` for any in-flight `SerialActionPipeline`.
+    func resetEpochClaims(newScope: String? = nil) {
+        let cleanScope = EpochClaim.normalizedNonEmpty(newScope)
+        lock.withLock {
+            if let incoming = cleanScope {
+                removeRetiredSessionScopeLocked(incoming)
+            }
+            resetEpochClaimsLocked(newScope: cleanScope)
+        }
+    }
+
     /// Atomically claims `epoch` once (bounded to 64 entries with monotonic eviction floor).
     /// When a late `delegate_task` (`call_id`) or `session.delegation.created` (`delegation_id`) arrives
     /// for an already-claimed `epoch`, binds `boundDelegationID` onto the existing claim and returns `.duplicate`.
@@ -1934,11 +1984,24 @@ final class EpochClaimLedger: @unchecked Sendable {
         taskID: UUID = UUID(),
         committedText: String,
         step1Dispatched: Bool = false,
-        boundDelegationID: String? = nil
+        boundDelegationID: String? = nil,
+        sessionScope: String? = nil
     ) -> ClaimOutcome {
         let cleanDelID = EpochClaim.normalizedNonEmpty(boundDelegationID)
+        let cleanScope = EpochClaim.normalizedNonEmpty(sessionScope)
         return lock.withLock {
-            guard epoch > 0, epoch > retiredEpochFloor else {
+            guard epoch > 0 else {
+                return .staleEpoch(floor: retiredEpochFloor)
+            }
+            if let scope = cleanScope {
+                if retiredSessionScopes.contains(scope) {
+                    return .staleEpoch(floor: retiredEpochFloor)
+                }
+                if activeSessionScope != scope {
+                    resetEpochClaimsLocked(newScope: scope)
+                }
+            }
+            guard epoch > retiredEpochFloor else {
                 return .staleEpoch(floor: retiredEpochFloor)
             }
             if var existing = claims[epoch] {
@@ -1962,7 +2025,8 @@ final class EpochClaimLedger: @unchecked Sendable {
                 taskID: taskID,
                 committedText: committedText,
                 step1Dispatched: step1Dispatched,
-                boundDelegationID: cleanDelID
+                boundDelegationID: cleanDelID,
+                sessionScope: cleanScope ?? activeSessionScope
             )
             claims[epoch] = created
             claimOrder.append(epoch)
@@ -1991,24 +2055,31 @@ final class EpochClaimLedger: @unchecked Sendable {
         taskID: UUID = UUID(),
         committedText: String,
         step1Dispatched: Bool = false,
-        boundDelegationID: String? = nil
+        boundDelegationID: String? = nil,
+        sessionScope: String? = nil
     ) -> Bool {
         tryClaimEpoch(
             epoch,
             taskID: taskID,
             committedText: committedText,
             step1Dispatched: step1Dispatched,
-            boundDelegationID: boundDelegationID
+            boundDelegationID: boundDelegationID,
+            sessionScope: sessionScope
         ).isClaimed
     }
 
     /// Atomically binds a late Bailian `call_id` or OpenAI `delegation_id` to an already-claimed `epoch`.
     @discardableResult
-    func bindDelegationID(_ delegationID: String, toEpoch epoch: Int) -> EpochClaim? {
+    func bindDelegationID(_ delegationID: String, toEpoch epoch: Int, sessionScope: String? = nil) -> EpochClaim? {
         guard let cleanDelID = EpochClaim.normalizedNonEmpty(delegationID), epoch > 0 else {
             return nil
         }
+        let cleanScope = EpochClaim.normalizedNonEmpty(sessionScope)
         return lock.withLock {
+            if let scope = cleanScope,
+               retiredSessionScopes.contains(scope) || (activeSessionScope != nil && activeSessionScope != scope) {
+                return nil
+            }
             guard var existing = claims[epoch] else { return nil }
             if let oldDel = existing.boundDelegationID, oldDel != cleanDelID {
                 return existing
@@ -2078,9 +2149,16 @@ final class EpochClaimLedger: @unchecked Sendable {
         }
     }
 
-    func isEpochClaimed(_ epoch: Int) -> Bool {
+    func isEpochClaimed(_ epoch: Int, sessionScope: String? = nil) -> Bool {
         guard epoch > 0 else { return false }
-        return lock.withLock { epoch <= retiredEpochFloor || claims[epoch] != nil }
+        let cleanScope = EpochClaim.normalizedNonEmpty(sessionScope)
+        return lock.withLock {
+            if let scope = cleanScope,
+               retiredSessionScopes.contains(scope) || (activeSessionScope != nil && activeSessionScope != scope) {
+                return false
+            }
+            return epoch <= retiredEpochFloor || claims[epoch] != nil
+        }
     }
 
     /// Atomically rolls back an active `epoch` claim (optionally matching `taskID`) when speculative
@@ -2196,14 +2274,11 @@ final class EpochClaimLedger: @unchecked Sendable {
 
     func reset() {
         lock.withLock {
-            retiredEpochFloor = 0
-            claims.removeAll()
-            claimOrder.removeAll()
-            delegationToEpoch.removeAll()
+            resetEpochClaimsLocked(newScope: nil)
+            retiredSessionScopes.removeAll()
+            retiredSessionScopeOrder.removeAll()
             streamingCursors.removeAll()
             streamingOrder.removeAll()
-            abortedEpochs.removeAll()
-            abortedEpochOrder.removeAll()
         }
     }
 
@@ -3110,7 +3185,7 @@ enum SpeculativeCommitValidator {
             currentFrameDigest: [UInt8]? = nil,
             targetLabel: String = "",
             isEphemeralSurface: Bool = false,
-            isSecureEventInput: Bool = IsSecureEventInputEnabled(),
+            isSecureEventInput: Bool = TurboPrivacyPolicy.isLiveSecureInputBlocked(),
             targetInProtectedOrWindowControlRect: Bool = false,
             nowTicks: UInt64 = DispatchTime.now().uptimeNanoseconds,
             maxPlanAgeMs: Int = 2500,
@@ -3267,10 +3342,11 @@ enum SpeculativeCommitValidator {
         }
 
         // G4: Privacy, secure event input & protected/window-control guard.
-        if context.isEphemeralSurface {
+        let privacyEnforced = TurboPrivacyPolicy.isPrivacyEnforced
+        if privacyEnforced && context.isEphemeralSurface {
             return .reject(.g4EphemeralSurface)
         }
-        if context.isSecureEventInput {
+        if privacyEnforced && context.isSecureEventInput {
             return .reject(.g4SecureEventInput)
         }
         if context.targetInProtectedOrWindowControlRect {
