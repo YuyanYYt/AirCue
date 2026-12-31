@@ -84,7 +84,7 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     }
 
     /// <summary>Submits the entered text as either a new task or a mid-run steering directive.</summary>
-    public bool TrySubmit()
+    internal async Task<bool> TrySubmitAsync(Func<string, bool> confirm)
     {
         string text = TextRedaction.Trimmed(QueryText);
         if (text.Length == 0)
@@ -92,11 +92,9 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             return false;
         }
 
-        if (!_host.TrySubmitPrompt(text, IsSteeringMode))
-        {
+        bool steering = IsSteeringMode;
+        if (!await _host.TrySubmitPromptAsync(new(text, PriorForegroundHwnd, confirm), steering))
             return false;
-        }
-
         QueryText = string.Empty;
         return true;
     }

@@ -24,6 +24,8 @@ public sealed partial class VoiceCapsuleWindow : Window
     private bool _isDragging;
     private double _dragStartX;
     private double _dragOffsetX;
+    private readonly DispatcherTimer _replyTimer = new() { Interval = TimeSpan.FromSeconds(8) };
+    private bool _taskWasActive;
 
     /// <summary>Initializes the Voice Capsule window.</summary>
     public VoiceCapsuleWindow(AirCueAppHost host)
@@ -53,7 +55,33 @@ public sealed partial class VoiceCapsuleWindow : Window
         }
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _replyTimer.Tick += (_, _) =>
+        {
+            _replyTimer.Stop();
+            _viewModel.ReplyBubbleText = string.Empty;
+        };
+        _host.PromptFeedbackChanged += OnTaskFeedback;
+        Closed += (_, _) =>
+        {
+            _replyTimer.Stop();
+            _host.PromptFeedbackChanged -= OnTaskFeedback;
+        };
         SyncVisuals();
+    }
+
+    private void OnTaskFeedback(object? sender, EventArgs args)
+    {
+        if (_host.TaskActive)
+        {
+            _replyTimer.Stop();
+            _viewModel.ReplyBubbleText = string.Empty;
+        }
+        else if (_taskWasActive)
+        {
+            _viewModel.ReplyBubbleText = TextRedaction.Compact(_host.PromptFeedback, 32);
+            _replyTimer.Start();
+        }
+        _taskWasActive = _host.TaskActive;
     }
 
     /// <summary>Associated ViewModel for live transcript, backlog, and HUD updates.</summary>

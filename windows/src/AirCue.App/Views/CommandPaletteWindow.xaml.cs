@@ -117,8 +117,9 @@ public sealed partial class CommandPaletteWindow : Window
         QueryTextBox.PlaceholderText = _viewModel.PlaceholderText;
     }
 
-    private void OnQueryKeyDown(object sender, KeyRoutedEventArgs e)
+    private async void OnQueryKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (QueryTextBox.IsReadOnly) return;
         if (e.Key == VirtualKey.Escape)
         {
             e.Handled = true;
@@ -130,21 +131,25 @@ public sealed partial class CommandPaletteWindow : Window
         {
             e.Handled = true;
             _viewModel.QueryText = QueryTextBox.Text;
-            if (_viewModel.TrySubmit())
+            QueryTextBox.IsReadOnly = true;
+            try
             {
-                nint hwnd = WindowAffinityGuard.GetHwnd(this);
-                nint priorHwnd = _viewModel.ConsumePriorHwndForCancel();
-                QueryTextBox.Text = string.Empty;
-                _ = WindowAffinityGuard.SetWindowVisible(hwnd, false, activate: false);
-                if (priorHwnd != nint.Zero)
+                if (await _viewModel.TrySubmitAsync(
+                    message => WindowAffinityGuard.ConfirmTask(WindowAffinityGuard.GetHwnd(this), message)))
                 {
-                    _ = WindowAffinityGuard.RestoreForegroundWindow(priorHwnd);
+                    _viewModel.ConsumePriorHwndForCancel();
+                    QueryTextBox.Text = string.Empty;
+                    _ = WindowAffinityGuard.SetWindowVisible(WindowAffinityGuard.GetHwnd(this), false, activate: false);
+                }
+                else if (!string.IsNullOrWhiteSpace(QueryTextBox.Text))
+                {
+                    SubmitHintText.Text = _host.PromptFeedback;
+                    ToolTipService.SetToolTip(SubmitHintText, _host.PromptFeedback);
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(QueryTextBox.Text))
+            finally
             {
-                SubmitHintText.Text = _host.PromptFeedback;
-                ToolTipService.SetToolTip(SubmitHintText, _host.PromptFeedback);
+                QueryTextBox.IsReadOnly = false;
             }
         }
     }

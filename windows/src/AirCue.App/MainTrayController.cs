@@ -3,6 +3,7 @@ using AirCue.App.Interop;
 using AirCue.App.Services;
 using AirCue.App.Views;
 using AirCue.Core.Domain;
+using AirCue.Core.Engine;
 using AirCue.Core.Interfaces;
 
 namespace AirCue.App;
@@ -49,6 +50,7 @@ public sealed partial class MainTrayController : IDisposable
     private const uint MenuOpenSettings = 107;
     private const uint MenuOpenDoctor = 108;
     private const uint MenuExit = 109;
+    private const uint MenuStopTask = 110;
 
     private readonly AirCueAppHost _host;
     private readonly WndProcDelegate _wndProc;
@@ -63,6 +65,9 @@ public sealed partial class MainTrayController : IDisposable
     private VoiceCapsuleWindow? _voiceCapsule;
     private CommandPaletteWindow? _commandPalette;
     private RiskConfirmDialog? _riskDialog;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher =
+        Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+    private TaskCompletionSource<bool>? _pendingApproval;
     private AirCue.Platform.Windows.Overlay.Direct2DOverlayHost? _overlayHost;
     private FloatingNotesWindow? _notesWindow;
     private SettingsWindow? _settingsWindow;
@@ -169,6 +174,42 @@ public sealed partial class MainTrayController : IDisposable
         _riskDialog.Present(request);
     }
 
+    internal async Task<bool> RequestApprovalAsync(ReviewCard card, CancellationToken ct)
+    {
+        if (card.HardBlocked || ct.IsCancellationRequested) return false;
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            if (_disposed || ct.IsCancellationRequested || _pendingApproval is not null)
+            {
+                pending.TrySetResult(false);
+                return;
+            }
+            _pendingApproval = pending;
+            try
+            {
+                var review = new ReviewResult { Decision = ReviewDecision.Confirm, Risk = card.Risk, Reason = card.Reason };
+                _host.RequestRiskConfirmation(new RiskConfirmRequest(card.Action, review, card.AppTitle, card.Detail, card.Point));
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                _pendingApproval = null;
+                pending.TrySetResult(false);
+            }
+        })) return false;
+
+        try { return await pending.Task.WaitAsync(ct).ConfigureAwait(false); }
+        finally
+        {
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (_pendingApproval != pending) return;
+                _pendingApproval = null;
+                _riskDialog?.Close();
+            });
+        }
+    }
+
     private void OnRiskDialogDecisionMade(object? sender, bool approved)
     {
         _ = sender;
@@ -187,6 +228,8 @@ public sealed partial class MainTrayController : IDisposable
             _host.SetUiState(AssistantUiState.Paused);
         }
 
+        _pendingApproval?.TrySetResult(approved);
+        _pendingApproval = null;
         RiskDecisionMade?.Invoke(this, approved);
     }
 
@@ -247,6 +290,7 @@ public sealed partial class MainTrayController : IDisposable
         {
             uint guideFlags = MfString | (_host.CurrentPreferences.GuideMode ? MfChecked : 0u);
             _ = AppendMenuW(menu, MfString, MenuOpenQuickPanel, "打开快捷面板");
+            if (_host.TaskActive) _ = AppendMenuW(menu, MfString, MenuStopTask, "停止当前任务");
             _ = AppendMenuW(menu, MfString, MenuToggleVoice, _host.UiState == AssistantUiState.Listening ? "停止聆听" : "开始语音聆听");
             _ = AppendMenuW(menu, MfString, MenuCommandPalette, "呼出指令条\tCtrl+Alt+Space");
             _ = AppendMenuW(menu, MfSeparator, 0, string.Empty);
@@ -281,6 +325,9 @@ public sealed partial class MainTrayController : IDisposable
         {
             case MenuOpenQuickPanel:
                 ToggleQuickPanel();
+                break;
+            case MenuStopTask:
+                _host.RequestStop();
                 break;
             case MenuToggleVoice:
                 _host.RequestVoiceToggle();
@@ -457,6 +504,8 @@ public sealed partial class MainTrayController : IDisposable
             return;
         }
         _disposed = true;
+        _pendingApproval?.TrySetResult(false);
+        _pendingApproval = null;
 
         if (_hotkeyRegistered && _messageHwnd != nint.Zero)
         {

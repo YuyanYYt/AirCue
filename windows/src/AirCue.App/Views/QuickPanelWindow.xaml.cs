@@ -26,7 +26,7 @@ public sealed partial class QuickPanelWindow : Window
     private readonly QuickPanelViewModel _viewModel;
     private bool _isVisible;
     private bool _syncingSelection;
-    private string _submitFeedback = string.Empty;
+    private nint _priorForeground;
 
     /// <summary>Initializes the Quick Panel window.</summary>
     public QuickPanelWindow(AirCueAppHost host, MainTrayController trayController)
@@ -57,6 +57,8 @@ public sealed partial class QuickPanelWindow : Window
         }
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _host.PromptFeedbackChanged += OnPromptFeedbackChanged;
+        Closed += (_, _) => _host.PromptFeedbackChanged -= OnPromptFeedbackChanged;
         SyncAllControls();
     }
 
@@ -71,6 +73,7 @@ public sealed partial class QuickPanelWindow : Window
             return;
         }
 
+        _priorForeground = WindowAffinityGuard.CaptureForegroundWindow(hwnd);
         double scale = WindowAffinityGuard.GetDpiScale(hwnd);
         int widthPx = (int)Math.Round(PanelWidthDip * scale);
         int heightPx = (int)Math.Round(PanelHeightDip * scale);
@@ -133,34 +136,53 @@ public sealed partial class QuickPanelWindow : Window
                 ? "正在聆听（减弱动画模式）"
                 : "点击麦克风开始说话，或下方输入指令";
         }
-
-        if (_submitFeedback.Length > 0)
-        {
-            OrbCaptionText.Text = _submitFeedback;
-        }
+        SendButton.Content = _host.TaskActive ? "停止" : "发送";
+        if (!_viewModel.IsListening && _host.PromptFeedback.Length > 0)
+            OrbCaptionText.Text = _host.PromptFeedback;
+        ToolTipService.SetToolTip(OrbCaptionText, OrbCaptionText.Text);
     }
 
     private void OnMicOrbClick(object sender, RoutedEventArgs e) => _viewModel.ToggleVoiceCommand.Execute(null);
 
-    private void OnQuickInputKeyDown(object sender, KeyRoutedEventArgs e)
+    private void OnPromptFeedbackChanged(object? sender, EventArgs e) => SyncAllControls();
+
+    private async void OnQuickInputKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
-            SubmitInput();
+            if (!_host.TaskActive) await SubmitInputAsync();
         }
     }
 
-    private void OnSendClick(object sender, RoutedEventArgs e) => SubmitInput();
-
-    private void SubmitInput()
+    private async void OnSendClick(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(QuickInputBox.Text)) return;
-        _viewModel.QuickInput = QuickInputBox.Text;
-        bool delivered = _viewModel.TrySubmit();
-        _submitFeedback = delivered ? string.Empty : _host.PromptFeedback;
-        if (delivered) QuickInputBox.Text = _viewModel.QuickInput;
-        SyncAllControls();
+        if (_host.TaskActive)
+        {
+            _host.RequestStop();
+            return;
+        }
+        await SubmitInputAsync();
+    }
+
+    private async Task SubmitInputAsync()
+    {
+        if (QuickInputBox.IsReadOnly || string.IsNullOrWhiteSpace(QuickInputBox.Text)) return;
+        QuickInputBox.IsReadOnly = true;
+        try
+        {
+            _viewModel.QuickInput = QuickInputBox.Text;
+            if (await _viewModel.TrySubmitAsync(_priorForeground,
+                message => WindowAffinityGuard.ConfirmTask(WindowAffinityGuard.GetHwnd(this), message)))
+            {
+                QuickInputBox.Text = string.Empty;
+                if (_isVisible) ToggleAtBottomRight();
+            }
+        }
+        finally
+        {
+            QuickInputBox.IsReadOnly = false;
+        }
     }
 
     private void OnPresetSelectionChanged(object sender, SelectionChangedEventArgs e)
