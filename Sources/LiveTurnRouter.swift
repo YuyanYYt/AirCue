@@ -173,16 +173,26 @@ enum LiveEarlyClauseGate {
             self.epoch = epoch
         }
     }
+    private struct UnassignedQuarantine {
+        let itemID: String?
+        let created: ContinuousClock.Instant
+        var expires: ContinuousClock.Instant
+    }
+    private struct RetiredEarlyEntry {
+        let retiredAt: ContinuousClock.Instant
+        var expires: ContinuousClock.Instant
+        var responseQuarantined: Bool = false
+    }
     private var turn: Turn?
     private(set) var epoch = 0
     // A late response.created carries no VAD item identifier. If an older
     // request was retired before receiving one, quarantine overlaps only within
     // a short window so a silently cancelled response never poisons a turn seconds later.
-    private var unassignedExpiries = [(created: ContinuousClock.Instant, expires: ContinuousClock.Instant)]()
+    private var unassignedExpiries = [UnassignedQuarantine]()
     // Bounded map of item_ids retired early on `transcription.completed` BEFORE their
     // matching `speech_stopped` arrived (TTL 1500ms, cap 16). If a late `speech_stopped`
     // later triggers an unwanted server response, quarantine its `response.created` cleanly.
-    private var retiredBeforeSpeechStopped = [String: ContinuousClock.Instant]()
+    private var retiredBeforeSpeechStopped = [String: RetiredEarlyEntry]()
     private var seen = [String]()
     private var watermark = MonotonicTurnWatermark(capacity: 64)
     private var responseBudget = 950
@@ -199,22 +209,24 @@ enum LiveEarlyClauseGate {
         watermark.isRetired(turnEpoch: turnEpoch)
     }
 
-    private func pruneUnassigned() {
-        let now = ContinuousClock.now
+    private func pruneUnassigned(now: ContinuousClock.Instant = ContinuousClock.now) {
         unassignedExpiries.removeAll { $0.expires <= now }
     }
 
     private func pruneRetiredBeforeSpeechStopped(now: ContinuousClock.Instant) {
-        retiredBeforeSpeechStopped = retiredBeforeSpeechStopped.filter { $0.value > now }
+        retiredBeforeSpeechStopped = retiredBeforeSpeechStopped.filter { $0.value.expires > now }
     }
 
     private func recordRetiredBeforeSpeechStopped(_ itemID: String) {
         guard !itemID.isEmpty else { return }
         let now = ContinuousClock.now
         pruneRetiredBeforeSpeechStopped(now: now)
-        retiredBeforeSpeechStopped[itemID] = now + .milliseconds(1500)
+        retiredBeforeSpeechStopped[itemID] = RetiredEarlyEntry(
+            retiredAt: now,
+            expires: now + .milliseconds(1500)
+        )
         if retiredBeforeSpeechStopped.count > 16,
-           let oldestKey = retiredBeforeSpeechStopped.min(by: { $0.value < $1.value })?.key {
+           let oldestKey = retiredBeforeSpeechStopped.min(by: { $0.value.expires < $1.value.expires })?.key {
             retiredBeforeSpeechStopped.removeValue(forKey: oldestKey)
         }
     }
@@ -288,9 +300,13 @@ enum LiveEarlyClauseGate {
         guard turn === active else { return }
         let cancel = sent && active.end != nil && active.result == nil
         if quarantine && cancel && active.responseID == nil && active.parent == nil {
-            pruneUnassigned()
             let now = ContinuousClock.now
-            unassignedExpiries.append((created: now, expires: now + .milliseconds(450)))
+            pruneUnassigned(now: now)
+            unassignedExpiries.append(UnassignedQuarantine(
+                itemID: active.id,
+                created: now,
+                expires: now + .milliseconds(1200)
+            ))
         }
         end(active)
         active.reply?.resume(returning: nil)
@@ -341,15 +357,36 @@ enum LiveEarlyClauseGate {
         if type == "response.created",
            let id = (event["response"] as? [String:Any])?["id"] as? String,
            !id.isEmpty, !seen.contains(id) {
-            pruneUnassigned()
-            if !unassignedExpiries.isEmpty {
-                unassignedExpiries.removeFirst()
-                remember(id)
-                // If speech B also ended within the overlap window without a response yet, quarantine it.
-                if let active = turn, active.end != nil, active.responseID == nil, active.parent == nil {
-                    active.invalidStream = true
-                    active.responseID = id
+            let now = ContinuousClock.now
+            pruneUnassigned(now: now)
+            if let active = turn, active.end != nil {
+                while let q = unassignedExpiries.first,
+                      active.id != q.itemID && now > q.created + .milliseconds(450) {
+                    unassignedExpiries.removeFirst()
                 }
+                if active.responseID == nil, !unassignedExpiries.isEmpty {
+                    let matched = unassignedExpiries.removeFirst()
+                    if let matchedItemID = matched.itemID,
+                       var early = retiredBeforeSpeechStopped[matchedItemID] {
+                        early.responseQuarantined = true
+                        retiredBeforeSpeechStopped[matchedItemID] = early
+                    }
+                    remember(id)
+                    if active.parent == nil {
+                        active.invalidStream = true
+                        active.responseID = id
+                    }
+                    return
+                }
+            } else if !unassignedExpiries.isEmpty {
+                let matched = unassignedExpiries.removeFirst()
+                if let matchedItemID = matched.itemID,
+                   var early = retiredBeforeSpeechStopped[matchedItemID] {
+                    early.responseQuarantined = true
+                    retiredBeforeSpeechStopped[matchedItemID] = early
+                }
+                remember(id)
+                onCancelResponse?()
                 return
             }
         }
@@ -357,10 +394,20 @@ enum LiveEarlyClauseGate {
            let itemID, !itemID.isEmpty {
             let now = ContinuousClock.now
             pruneRetiredBeforeSpeechStopped(now: now)
-            if retiredBeforeSpeechStopped.removeValue(forKey: itemID) != nil {
-                pruneUnassigned()
-                unassignedExpiries.append((created: now, expires: now + .milliseconds(450)))
-                onCancelResponse?()
+            if let early = retiredBeforeSpeechStopped.removeValue(forKey: itemID) {
+                pruneUnassigned(now: now)
+                if !early.responseQuarantined {
+                    if let idx = unassignedExpiries.firstIndex(where: { $0.itemID == itemID }) {
+                        unassignedExpiries[idx].expires = max(unassignedExpiries[idx].expires, now + .milliseconds(1200))
+                    } else {
+                        unassignedExpiries.append(UnassignedQuarantine(
+                            itemID: itemID,
+                            created: early.retiredAt,
+                            expires: now + .milliseconds(1200)
+                        ))
+                    }
+                    onCancelResponse?()
+                }
                 return
             }
         }
@@ -567,7 +614,7 @@ enum LiveEarlyClauseGate {
                         let seq = watermark.allocateSequence()
                         _ = watermark.advanceAppliedSequence(seq, itemID: active.id)
                         if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
-                        retire(active, sent: true, quarantine: hadSpeechStopped)
+                        retire(active, sent: true, quarantine: true)
                         onMetric?("live.fast_transcript", elapsed, "转写完成直通视觉规划")
                         onUnifiedOutcome?(LiveLocalPreRouter.unifiedOutcome(
                             for: fastReq,

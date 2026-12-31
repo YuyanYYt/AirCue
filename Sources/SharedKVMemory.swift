@@ -947,18 +947,30 @@ struct CycleDetectorCarryover: Equatable, Sendable {
         let hasOutputEffect: Bool
         let hasExplicitV2Signals: Bool
         var textPayload: String? = nil
+        var isNavigationChromePrep: Bool = false
     }
 
     var strokeRun: StrokeRun?
     var entries: [EntrySnapshot] = []
     var prepOscillationCount: Int = 0
     var distinctPrepStreak: Int = 0
+    var sameStripPrepStreak: Int = 0
+    var stripPrepPointsNorm: [CGPoint] = []
     var visitedPrepClusters: [PrepCluster] = []
     var lastPrepClusterPoint: CGPoint? = nil
 
     var isEmpty: Bool {
         strokeRun == nil && entries.isEmpty && prepOscillationCount == 0 && distinctPrepStreak == 0 &&
+        sameStripPrepStreak == 0 && stripPrepPointsNorm.isEmpty &&
         visitedPrepClusters.isEmpty && lastPrepClusterPoint == nil
+    }
+
+    /// Zeros distinct/strip prep streaks across a question turn while preserving
+    /// `prepOscillationCount` and cycle history `entries`.
+    mutating func resetPrepStreakForQuestionTurn() {
+        distinctPrepStreak = 0
+        sameStripPrepStreak = 0
+        stripPrepPointsNorm.removeAll()
     }
 }
 
@@ -970,6 +982,7 @@ struct FastBurstCycleDetector: Sendable {
         let windowKey: String
         let point: CGPoint
         var visualSample: [UInt8]
+        var isGlobal: Bool = true
     }
 
     private struct Entry: Sendable {
@@ -1001,6 +1014,7 @@ struct FastBurstCycleDetector: Sendable {
         let hasOutputEffect: Bool
         let hasExplicitV2Signals: Bool
         let textPayload: String?
+        let isNavigationChromePrep: Bool
 
         var isScrollOrMemoryRead: Bool {
             sig.hasPrefix("scroll@") || sig == "scroll"
@@ -1019,9 +1033,12 @@ struct FastBurstCycleDetector: Sendable {
     private var consecutiveProductiveCount: Int = 0
     private(set) var prepOscillationCount: Int = 0
     private(set) var distinctPrepStreak: Int = 0
+    private(set) var sameStripPrepStreak: Int = 0
     private(set) var didRevisitPrepClusterThisStep: Bool = false
     private(set) var lastRevisitedPoint: CGPoint? = nil
     private var lastPrepClusterPoint: CGPoint? = nil
+    private var lastPrepClusterIsGlobal: Bool = true
+    private var stripPrepPointsNorm: [CGPoint] = []
     private var lastObservedWindowIdentity: String? = nil
     private var visitedPrepClusters: [VisitedPrepCluster] = []
 
@@ -1043,9 +1060,12 @@ struct FastBurstCycleDetector: Sendable {
         consecutiveProductiveCount = 0
         prepOscillationCount = 0
         distinctPrepStreak = 0
+        sameStripPrepStreak = 0
         didRevisitPrepClusterThisStep = false
         lastRevisitedPoint = nil
         lastPrepClusterPoint = nil
+        lastPrepClusterIsGlobal = true
+        stripPrepPointsNorm.removeAll()
         lastObservedWindowIdentity = nil
         visitedPrepClusters.removeAll()
     }
@@ -1059,6 +1079,14 @@ struct FastBurstCycleDetector: Sendable {
         consecutiveProductiveSig = nil
         consecutiveProductiveWindowKey = ""
         consecutiveProductiveCount = 0
+    }
+
+    /// Resets `distinctPrepStreak` and `sameStripPrepStreak` ONLY after a non-search form
+    /// text commit without wiping `prepOscillationCount` or cycle ring `entries`.
+    mutating func noteNonSearchFormTextCommit() {
+        distinctPrepStreak = 0
+        sameStripPrepStreak = 0
+        stripPrepPointsNorm.removeAll()
     }
 
     func exportCarryover() -> CycleDetectorCarryover {
@@ -1083,16 +1111,19 @@ struct FastBurstCycleDetector: Sendable {
                     hasWindowTitleEffect: $0.hasWindowTitleEffect,
                     hasOutputEffect: $0.hasOutputEffect,
                     hasExplicitV2Signals: $0.hasExplicitV2Signals,
-                    textPayload: $0.textPayload
+                    textPayload: $0.textPayload,
+                    isNavigationChromePrep: $0.isNavigationChromePrep
                 )
             },
             prepOscillationCount: prepOscillationCount,
             distinctPrepStreak: distinctPrepStreak,
+            sameStripPrepStreak: sameStripPrepStreak,
+            stripPrepPointsNorm: stripPrepPointsNorm,
             visitedPrepClusters: visitedPrepClusters.map {
                 CycleDetectorCarryover.PrepCluster(
                     windowIdentity: $0.windowKey,
                     point: $0.point,
-                    isGlobal: true
+                    isGlobal: $0.isGlobal
                 )
             },
             lastPrepClusterPoint: lastPrepClusterPoint
@@ -1122,16 +1153,28 @@ struct FastBurstCycleDetector: Sendable {
                 hasWindowTitleEffect: $0.hasWindowTitleEffect,
                 hasOutputEffect: $0.hasOutputEffect,
                 hasExplicitV2Signals: $0.hasExplicitV2Signals,
-                textPayload: $0.textPayload
+                textPayload: $0.textPayload,
+                isNavigationChromePrep: $0.isNavigationChromePrep
             )
         }
         prepOscillationCount = carryover.prepOscillationCount
         distinctPrepStreak = carryover.distinctPrepStreak
+        sameStripPrepStreak = carryover.sameStripPrepStreak
+        if carryover.sameStripPrepStreak > 0 {
+            if !carryover.stripPrepPointsNorm.isEmpty {
+                stripPrepPointsNorm = carryover.stripPrepPointsNorm
+            } else {
+                stripPrepPointsNorm = Array(carryover.entries.suffix(carryover.sameStripPrepStreak).compactMap(\.pointNorm))
+            }
+        } else {
+            stripPrepPointsNorm = []
+        }
         didRevisitPrepClusterThisStep = false
         lastRevisitedPoint = nil
         lastPrepClusterPoint = carryover.lastPrepClusterPoint
+        lastPrepClusterIsGlobal = carryover.visitedPrepClusters.last?.isGlobal ?? true
         visitedPrepClusters = carryover.visitedPrepClusters.map {
-            VisitedPrepCluster(windowKey: $0.windowIdentity, point: $0.point, visualSample: [])
+            VisitedPrepCluster(windowKey: $0.windowIdentity, point: $0.point, visualSample: [], isGlobal: $0.isGlobal)
         }
         lastObservedWindowIdentity = entries.last.map { Self.windowIdentity(from: $0.windowKey) }
             ?? visitedPrepClusters.last?.windowKey
@@ -1139,6 +1182,44 @@ struct FastBurstCycleDetector: Sendable {
         consecutiveProductiveSig = nil
         consecutiveProductiveWindowKey = ""
         consecutiveProductiveCount = 0
+    }
+
+    /// Returns unique visited prep cluster points in the current window so `Session` can lock
+    /// tab-bar/strip points via `ProgressGuard.lockOscillatingCycle(points:in:)` on stall.
+    func recentPrepClusterPoints(in bounds: CGRect? = nil) -> [CGPoint] {
+        guard !visitedPrepClusters.isEmpty else { return [] }
+        let currentSurfaceID = lastObservedWindowIdentity.map { Self.windowSurfaceIdentity(from: $0) }
+        var unique: [(point: CGPoint, isGlobal: Bool)] = []
+        for cluster in visitedPrepClusters {
+            if let currentSurfaceID,
+               Self.windowSurfaceIdentity(from: cluster.windowKey) != currentSurfaceID {
+                continue
+            }
+            guard cluster.point.x.isFinite, cluster.point.y.isFinite else { continue }
+            let candidate: (CGPoint, Bool) = {
+                if cluster.isGlobal {
+                    return (cluster.point, true)
+                }
+                if let bounds, bounds.width > 0, bounds.height > 0 {
+                    return (
+                        CGPoint(
+                            x: bounds.minX + cluster.point.x * bounds.width,
+                            y: bounds.minY + cluster.point.y * bounds.height
+                        ),
+                        true
+                    )
+                }
+                return (cluster.point, false)
+            }()
+            let threshold: CGFloat = candidate.1 ? 15.0 : 0.015
+            let exists = unique.contains {
+                $0.isGlobal == candidate.1 && hypot($0.point.x - candidate.0.x, $0.point.y - candidate.0.y) < threshold
+            }
+            if !exists {
+                unique.append(candidate)
+            }
+        }
+        return unique.map(\.point)
     }
 
     /// Returns deduplicated non-empty normalized `.text` payloads from the recent cycle window
@@ -1217,10 +1298,34 @@ struct FastBurstCycleDetector: Sendable {
 
     private static func windowIdentity(from windowKey: String) -> String {
         let parts = windowKey.split(separator: "|", omittingEmptySubsequences: false)
+        if parts.count >= 5 {
+            return parts[0..<(parts.count - 2)].joined(separator: "|")
+        }
         if parts.count >= 3 {
             return "\(parts[0])|\(parts[1])|\(parts[2])"
         }
         return windowKey
+    }
+
+    private static func windowSurfaceIdentity(from windowKey: String) -> String {
+        let parts = windowKey.split(separator: "|", omittingEmptySubsequences: false)
+        if parts.count >= 2 {
+            return "\(parts[0])|\(parts[1])"
+        }
+        return windowKey
+    }
+
+    private static func withinStripBand(_ points: [CGPoint]) -> Bool {
+        guard let first = points.first else { return false }
+        var minX = first.x, maxX = first.x
+        var minY = first.y, maxY = first.y
+        for pt in points.dropFirst() {
+            if pt.x < minX { minX = pt.x }
+            if pt.x > maxX { maxX = pt.x }
+            if pt.y < minY { minY = pt.y }
+            if pt.y > maxY { maxY = pt.y }
+        }
+        return (maxY - minY) <= 0.10 + 1e-9 || (maxX - minX) <= 0.10 + 1e-9
     }
 
     private static func isEditorLocalAction(
@@ -1259,7 +1364,9 @@ struct FastBurstCycleDetector: Sendable {
         pointNorm: CGPoint? = nil,
         evidence: ActionFeedback.Evidence? = nil,
         strokeObservation: StrokeObservation? = nil,
-        strokeBounds: CGRect? = nil
+        strokeBounds: CGRect? = nil,
+        isNavigationChromePrep: Bool = false,
+        isChecklistOrRowForwardClick: Bool = false
     ) -> Int {
         didRevisitPrepClusterThisStep = false
         lastRevisitedPoint = nil
@@ -1273,9 +1380,12 @@ struct FastBurstCycleDetector: Sendable {
             updateStrokeRun(isHighRisk || visualSample == nil ? nil : strokeObservation, key: windowKey)
         }
         let currentWindowID = Self.windowIdentity(from: windowKey)
+        let currentSurfaceID = Self.windowSurfaceIdentity(from: windowKey)
         // Carbon Security Invariant: scrub retained visual samples whenever the window or title changes
         // (preserving samples across same-window focus moves between toolbar controls).
         let prevWindowID = entries.last.map { Self.windowIdentity(from: $0.windowKey) } ?? lastObservedWindowIdentity
+        let prevSurfaceID = entries.last.map { Self.windowSurfaceIdentity(from: $0.windowKey) }
+            ?? lastObservedWindowIdentity.map { Self.windowSurfaceIdentity(from: $0) }
         if let prevWindowID, prevWindowID != currentWindowID {
             for i in entries.indices {
                 entries[i].visualSample = nil
@@ -1283,7 +1393,11 @@ struct FastBurstCycleDetector: Sendable {
             for i in visitedPrepClusters.indices {
                 visitedPrepClusters[i].visualSample.removeAll(keepingCapacity: false)
             }
-            lastPrepClusterPoint = nil
+            if prevSurfaceID != currentSurfaceID {
+                lastPrepClusterPoint = nil
+                sameStripPrepStreak = 0
+                stripPrepPointsNorm.removeAll()
+            }
         }
         lastObservedWindowIdentity = currentWindowID
         let retainedSample: [UInt8]? = {
@@ -1294,6 +1408,12 @@ struct FastBurstCycleDetector: Sendable {
         let effectiveNonTrivialAX = hasNonTrivialAX || workAXSet.count >= 3
         let resolvedPointNorm: CGPoint? = pointNorm ?? action.point.map {
             CGPoint(x: Double($0.x) / 1000.0, y: Double($0.y) / 1000.0)
+        } ?? point.flatMap { pt in
+            guard let b = strokeBounds, b.width > 0, b.height > 0, pt.x.isFinite, pt.y.isFinite else { return nil }
+            return CGPoint(
+                x: min(1.0, max(0.0, (pt.x - b.minX) / b.width)),
+                y: min(1.0, max(0.0, (pt.y - b.minY) / b.height))
+            )
         }
         let isEditorLocal = Self.isEditorLocalAction(action, evidence: evidence)
         let isCanvasStrokeOrDrag = (action.kind == .stroke || action.kind == .drag) && resolvedTier == .substantive
@@ -1307,21 +1427,64 @@ struct FastBurstCycleDetector: Sendable {
             return clean.isEmpty ? nil : clean
         }()
 
-        // Dual Prep-Streak Tracking (resets ONLY on genuine `.substantive` progress).
-        if resolvedTier == .substantive {
+        // Dual Prep-Streak Tracking (resets ONLY on genuine non-editor, non-chrome `.substantive` progress).
+        if resolvedTier == .substantive && !isEditorLocal && !isNavigationChromePrep {
             prepOscillationCount = 0
             distinctPrepStreak = 0
+            sameStripPrepStreak = 0
+            stripPrepPointsNorm.removeAll()
             visitedPrepClusters.removeAll()
             lastPrepClusterPoint = nil
-        } else if action.kind == .click || action.kind == .clickElement {
-            distinctPrepStreak += 1
-            if resolvedTier == .controlOnly, let pt = point, pt.x.isFinite, pt.y.isFinite {
-                let isSameClusterConsecutively = lastPrepClusterPoint.map {
-                    hypot(pt.x - $0.x, pt.y - $0.y) <= 24.0
+        } else if (resolvedTier != .substantive || isNavigationChromePrep),
+                  (action.kind == .click || action.kind == .clickElement) {
+            let suppressStreakForForwardChecklist = isChecklistOrRowForwardClick &&
+                !isNavigationChromePrep &&
+                prepOscillationCount == 0
+            if !suppressStreakForForwardChecklist {
+                distinctPrepStreak += 1
+                if let norm = resolvedPointNorm, norm.x.isFinite, norm.y.isFinite {
+                    let candidate = stripPrepPointsNorm + [norm]
+                    if Self.withinStripBand(candidate) {
+                        stripPrepPointsNorm = candidate
+                        if stripPrepPointsNorm.count > 32,
+                           let minXPt = stripPrepPointsNorm.min(by: { $0.x < $1.x }),
+                           let maxXPt = stripPrepPointsNorm.max(by: { $0.x < $1.x }),
+                           let minYPt = stripPrepPointsNorm.min(by: { $0.y < $1.y }),
+                           let maxYPt = stripPrepPointsNorm.max(by: { $0.y < $1.y }) {
+                            stripPrepPointsNorm = [minXPt, maxXPt, minYPt, maxYPt]
+                        }
+                        sameStripPrepStreak += 1
+                    } else {
+                        stripPrepPointsNorm = [norm]
+                        sameStripPrepStreak = 1
+                    }
+                } else {
+                    stripPrepPointsNorm.removeAll()
+                    sameStripPrepStreak = 0
+                }
+            }
+            let clusterCandidate: (point: CGPoint, isGlobal: Bool)? = {
+                if let pt = point, pt.x.isFinite, pt.y.isFinite {
+                    return (pt, true)
+                }
+                if let norm = resolvedPointNorm, norm.x.isFinite, norm.y.isFinite {
+                    return (norm, false)
+                }
+                return nil
+            }()
+            if resolvedTier == .controlOnly || isNavigationChromePrep,
+               let cluster = clusterCandidate {
+                let pt = cluster.point
+                let isGlobal = cluster.isGlobal
+                let clusterThreshold: CGFloat = isGlobal ? 24.0 : 0.024
+                let isSameClusterConsecutively = lastPrepClusterPoint.map { last in
+                    lastPrepClusterIsGlobal == isGlobal &&
+                    hypot(pt.x - last.x, pt.y - last.y) <= clusterThreshold
                 } ?? false
                 let matchedIdx = visitedPrepClusters.firstIndex { existing in
-                    existing.windowKey == currentWindowID &&
-                    hypot(existing.point.x - pt.x, existing.point.y - pt.y) <= 24.0
+                    existing.isGlobal == isGlobal &&
+                    Self.windowSurfaceIdentity(from: existing.windowKey) == currentSurfaceID &&
+                    hypot(existing.point.x - pt.x, existing.point.y - pt.y) <= clusterThreshold
                 }
                 if isSameClusterConsecutively {
                     // Period-1 same-cluster repeat belongs exclusively to `productiveNonHighRiskCeiling = 12`:
@@ -1332,7 +1495,8 @@ struct FastBurstCycleDetector: Sendable {
                         visitedPrepClusters.append(VisitedPrepCluster(
                             windowKey: currentWindowID,
                             point: pt,
-                            visualSample: retainedSample ?? []
+                            visualSample: retainedSample ?? [],
+                            isGlobal: isGlobal
                         ))
                         if visitedPrepClusters.count > 24 {
                             visitedPrepClusters.removeFirst(visitedPrepClusters.count - 24)
@@ -1342,6 +1506,10 @@ struct FastBurstCycleDetector: Sendable {
                     // Returned to previously visited cluster A after visiting a distinct cluster B.
                     let priorSample = visitedPrepClusters[idx].visualSample
                     let visualDidNotAdvance: Bool = {
+                        if isNavigationChromePrep &&
+                           (priorSample.isEmpty || retainedSample == nil || retainedSample?.isEmpty == true || retainedSample!.count != priorSample.count) {
+                            return true
+                        }
                         guard let sample = retainedSample, !sample.isEmpty,
                               !priorSample.isEmpty, sample.count == priorSample.count else {
                             return false
@@ -1370,13 +1538,15 @@ struct FastBurstCycleDetector: Sendable {
                     visitedPrepClusters.append(VisitedPrepCluster(
                         windowKey: currentWindowID,
                         point: pt,
-                        visualSample: retainedSample ?? []
+                        visualSample: retainedSample ?? [],
+                        isGlobal: isGlobal
                     ))
                     if visitedPrepClusters.count > 24 {
                         visitedPrepClusters.removeFirst(visitedPrepClusters.count - 24)
                     }
                 }
                 lastPrepClusterPoint = pt
+                lastPrepClusterIsGlobal = isGlobal
             }
         }
 
@@ -1416,7 +1586,8 @@ struct FastBurstCycleDetector: Sendable {
             hasWindowTitleEffect: hasWindowTitleEffect,
             hasOutputEffect: hasOutputEffect,
             hasExplicitV2Signals: hasExplicitV2Signals,
-            textPayload: normalizedTextPayload
+            textPayload: normalizedTextPayload,
+            isNavigationChromePrep: isNavigationChromePrep
         ))
         if entries.count > maxHistory {
             entries.removeFirst(entries.count - maxHistory)
@@ -1503,9 +1674,9 @@ struct FastBurstCycleDetector: Sendable {
                 continue
             }
 
-            // Check whether any non-editor substantive workspace effect occurred in this cycle.
+            // Check whether any non-editor, non-chrome substantive workspace effect occurred in this cycle.
             let hasNonEditorSubstantive = recentSlice.contains {
-                $0.progressTier == .substantive && !$0.isEditorLocalMutation
+                $0.progressTier == .substantive && !$0.isEditorLocalMutation && !$0.isNavigationChromePrep
             }
 
             let bothHaveValidOCR = eCur.contentTextDigest != nil && ePrev.contentTextDigest != nil
@@ -1558,16 +1729,27 @@ struct FastBurstCycleDetector: Sendable {
                 }
             }
 
-            // Condition 3: Non-trivial workspace invariance (endpoints not substantive, or editor-local).
+            // Condition 3: Non-trivial workspace invariance (endpoints not substantive, or editor-local / nav-chrome).
             let endpointsEligibleForInvariance =
-                (eCur.progressTier != .substantive || eCur.isEditorLocalMutation) &&
-                (ePrev.progressTier != .substantive || ePrev.isEditorLocalMutation)
+                (eCur.progressTier != .substantive || eCur.isEditorLocalMutation || eCur.isNavigationChromePrep) &&
+                (ePrev.progressTier != .substantive || ePrev.isEditorLocalMutation || ePrev.isNavigationChromePrep)
             if endpointsEligibleForInvariance && !hasNonEditorSubstantive {
                 let axInvariant = eCur.hasNonTrivialAX && ePrev.hasNonTrivialAX &&
                     ActionFeedback.jaccard(eCur.workAXSet, ePrev.workAXSet) >= 0.85
                 if axInvariant || ocrEqual {
                     return period
                 }
+            }
+
+            // Condition 4: Repeated navigation-chrome clicks reverting to the same window identity
+            // with scrubbed/missing visual samples and without AX disproving reversion.
+            let axDisprovesReversion = eCur.hasNonTrivialAX && ePrev.hasNonTrivialAX &&
+                ActionFeedback.jaccard(eCur.workAXSet, ePrev.workAXSet) < 0.70
+            if eCur.isNavigationChromePrep && ePrev.isNavigationChromePrep &&
+               (eCur.visualSample == nil || ePrev.visualSample == nil) &&
+               !axDisprovesReversion &&
+               sameWindowIdentity && !hasNonEditorSubstantive {
+                return period
             }
 
             // Backward-compatible state-reversion / no-progress check for callers supplying windowKey+axDigest only.
@@ -1579,7 +1761,7 @@ struct FastBurstCycleDetector: Sendable {
                 return period
             }
             if (!eCur.hasExplicitV2Signals && !ePrev.hasExplicitV2Signals) ||
-               (eCur.visualSample == nil && !eCur.hasNonTrivialAX && !bothHaveValidOCR) {
+               (!hasNonEditorSubstantive && (eCur.visualSample == nil || ePrev.visualSample == nil) && !eCur.hasNonTrivialAX && !bothHaveValidOCR) {
                 if axDigestReverted || !hasStateContext {
                     return period
                 }

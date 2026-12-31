@@ -2210,6 +2210,13 @@ final class SkydiveRealtimeCoordinator {
     /// Unified single event sink & host-context provider shared across ALL Live protocol adapters.
     var onUnifiedEvent: ((UnifiedLiveCoordinatorEvent) -> Void)?
     var contextProvider: LiveCoordinatorContextProvider?
+    private struct PendingFastTaskStatus {
+        let jobID: UUID
+        let epoch: Int
+        let event: [String: Any]
+    }
+    private var pendingFastTaskStatusPayload: PendingFastTaskStatus?
+    var hasPendingFastTaskStatusForTesting: Bool { pendingFastTaskStatusPayload != nil }
     private var lastLiveRouterOutcomeMeta: (requestID: UUID, sequence: UInt64, provenance: IntentProvenance, timedOutFallback: Bool)?
     var awaitingLiveDecision: Bool {
         if activeDialect == .openaiLiveV1 {
@@ -2464,7 +2471,11 @@ final class SkydiveRealtimeCoordinator {
     private var turnSlots = [String: TurnSlot]()
     private var turnOrder = [String]()
     private var currentTurnKey: String?
+    private static let assistantSurfacePrefilterCues: [String] = [
+        "你", "自己", "自我介绍", "为什么", "为何", "为啥", "怎么", "咋"
+    ]
     private var responseInFlight = false
+    private var activeLiveResponseIDs = Set<String>()
     private var serverResponseActive = false
     private var turnSteps = 0
     private var liveUserTranscript = ""
@@ -2653,9 +2664,12 @@ final class SkydiveRealtimeCoordinator {
                   self.isConnected, self.peer === livePeer,
                   SpeedProfile.current == .ultraFast else { return }
             let epoch = self.currentLiveEpoch
-            guard epoch > self.lastServerMidSpeechEpoch else { return }
             let clean = text.trimmed
             guard !clean.isEmpty else { return }
+            let isLocalStop = SpeechBargeIn.isStop(clean, partial: true)
+                || SpeechBargeIn.splitStop(clean, partial: true) != nil
+                || (self.effectiveHasPendingReviewCard() && LiveLocalPreRouter.isReviewCardCancelPhrase(clean, final: false))
+            guard epoch > self.lastServerMidSpeechEpoch || (epoch == self.lastServerMidSpeechEpoch && isLocalStop) else { return }
             self.onMidSpeechPartial?(epoch, clean)
         }
         guard attached else {
@@ -2732,12 +2746,14 @@ final class SkydiveRealtimeCoordinator {
         openAILiveRouter = nil
         awaitingReceipt.removeAll()
         pendingFollowUp = nil
+        pendingFastTaskStatusPayload = nil
         unifiedBailianSequence = 0
         lastLiveRouterOutcomeMeta = nil
         onRoute?(nil)
         emitUnified(.routeChanged(nil))
         onOpenAILiveStatus?(nil)
         responseInFlight = false
+        activeLiveResponseIDs.removeAll()
         activeAssistantSubtitle = ""
         cursorPosition = nil
         updateVideoTransmission(false)
@@ -2931,7 +2947,9 @@ final class SkydiveRealtimeCoordinator {
         steeringRevision = 0
         utteranceSeq = 0
         responseInFlight = false
+        activeLiveResponseIDs.removeAll()
         serverResponseActive = false
+        pendingFastTaskStatusPayload = nil
         turnSteps = 0
         clearTurnSlots()
 
@@ -3132,7 +3150,9 @@ final class SkydiveRealtimeCoordinator {
                 try? await Task.sleep(for: .milliseconds(80))
                 guard let self, let livePeer, self.peer === livePeer else { break }
                 if self.responseInFlight && livePeer.isInboundStalled(maxIdleSeconds: 30) {
+                    self.activeLiveResponseIDs.removeAll()
                     self.responseInFlight = false
+                    self.flushPendingFastTaskStatusIfIdle()
                 }
                 if self.activeDialect == .openaiLiveV1 {
                     let now = Date()
@@ -3215,7 +3235,13 @@ final class SkydiveRealtimeCoordinator {
                 if Task.isCancelled || self.peer !== livePeer { break }
                 if self.activeDialect != .openaiLiveV1, self.route?.live == true {
                     let handledError = self.liveReceipts.receive(event, turn: self.liveRouter.epoch)
-                    if (event["type"] as? String) == "error", handledError { continue }
+                    if (event["type"] as? String) == "error", handledError {
+                        if self.activeLiveResponseIDs.isEmpty {
+                            self.responseInFlight = false
+                            self.flushJobSummariesIfIdle()
+                        }
+                        continue
+                    }
                     self.routerEventCont?.yield(event)
                     continue
                 }
@@ -3540,7 +3566,9 @@ final class SkydiveRealtimeCoordinator {
                 try? await Task.sleep(for: .milliseconds(80))
                 guard let self, let freshWS, self.wsPeer === freshWS else { break }
                 if self.responseInFlight && freshWS.isInboundStalled(maxIdleSeconds: 30) {
+                    self.activeLiveResponseIDs.removeAll()
                     self.responseInFlight = false
+                    self.flushPendingFastTaskStatusIfIdle()
                 }
                 if self.activeDialect == .openaiLiveV1 {
                     let now = Date()
@@ -3612,7 +3640,13 @@ final class SkydiveRealtimeCoordinator {
                 if Task.isCancelled || self.wsPeer !== freshWS { break }
                 if self.activeDialect != .openaiLiveV1, self.route?.live == true {
                     let handledError = self.liveReceipts.receive(event, turn: self.liveRouter.epoch)
-                    if (event["type"] as? String) == "error", handledError { continue }
+                    if (event["type"] as? String) == "error", handledError {
+                        if self.activeLiveResponseIDs.isEmpty {
+                            self.responseInFlight = false
+                            self.flushJobSummariesIfIdle()
+                        }
+                        continue
+                    }
                     self.routerEventCont?.yield(event)
                     continue
                 }
@@ -3665,6 +3699,8 @@ final class SkydiveRealtimeCoordinator {
             serverResponseActive = false
         }
         responseInFlight = false
+        activeLiveResponseIDs.removeAll()
+        pendingFastTaskStatusPayload = nil
         if !isVoiceResident {
             cursorPosition = nil
             onUnhighlight?()
@@ -3681,7 +3717,23 @@ final class SkydiveRealtimeCoordinator {
 
     private func wireLiveRouter() {
         liveRouter.reset()
+        pendingFastTaskStatusPayload = nil
         liveRouter.fastDirectOnTranscript = (SpeedProfile.current == .ultraFast)
+        liveRouter.shouldUseFastDirectHandoff = { [weak self] utterance, _ in
+            guard let self else { return true }
+            if self.effectiveIsHostTaskBusy() { return false }
+            if self.effectiveHasPendingReviewCard() { return false }
+            if Self.assistantSurfacePrefilterCues.contains(where: utterance.contains),
+               AssistantSurface.request(utterance) != nil {
+                return false
+            }
+            if (utterance.contains("色") || ReplyControl.assistantNouns.contains(where: utterance.contains)),
+               self.liveRouter.hasVisibleReply?() != nil,
+               ReplyControl.isReference(utterance) || ReplyControl.needsClarification(utterance) {
+                return false
+            }
+            return true
+        }
         unifiedBailianSequence = 0
         lastLiveRouterOutcomeMeta = nil
         liveRouter.hasPendingReviewCard = { [weak self] in
@@ -3759,6 +3811,7 @@ final class SkydiveRealtimeCoordinator {
         }
         liveRouter.onStop = { [weak self] in
             guard let self else { return }
+            self.pendingFastTaskStatusPayload = nil
             self.emitUnified(.hardStop(phrase: "", epoch: self.liveRouter.epoch))
             self.onLiveStop?()
         }
@@ -4082,6 +4135,7 @@ final class SkydiveRealtimeCoordinator {
     }
 
     func supersedeLiveTurn() {
+        pendingFastTaskStatusPayload = nil
         if activeDialect == .openaiLiveV1 {
             openAILiveRouter?.cancelAll()
         } else {
@@ -4205,6 +4259,75 @@ final class SkydiveRealtimeCoordinator {
         return baseConfig ?? lastSessionConfig
     }
 
+    static func buildFastTaskStartedEvent(
+        jobID: UUID,
+        epoch: Int,
+        goal: String,
+        appName: String,
+        ephemeral: Bool
+    ) -> [String: Any]? {
+        guard !ephemeral else { return nil }
+        let safeGoal = String(goal.redactedPayloadForLog.singleLine.prefix(100))
+        let safeApp = String(appName.redactedPayloadForLog.singleLine.prefix(80))
+        let payload: [String: Any] = [
+            "type": "job_status",
+            "job_id": jobID.uuidString,
+            "epoch": epoch,
+            "status": "running",
+            "goal": safeGoal,
+            "app": safeApp
+        ]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            return nil
+        }
+        let encoded = String(decoding: bytes, as: UTF8.self)
+        return [
+            "type": "conversation.item.create",
+            "item": [
+                "type": "message",
+                "role": "assistant",
+                "content": [["type": "text", "text": encoded]]
+            ]
+        ]
+    }
+
+    @MainActor
+    func announceFastTaskStarted(jobID: UUID, epoch: Int, goal: String, appName: String, ephemeral: Bool) {
+        guard activeDialect == .legacyRealtime else { return }
+        guard !ephemeral, hasActiveTransport, isConnected, route?.live == true else {
+            pendingFastTaskStatusPayload = nil
+            return
+        }
+        guard let event = Self.buildFastTaskStartedEvent(
+            jobID: jobID,
+            epoch: epoch,
+            goal: goal,
+            appName: appName,
+            ephemeral: ephemeral
+        ) else { return }
+        pendingFastTaskStatusPayload = PendingFastTaskStatus(jobID: jobID, epoch: epoch, event: event)
+        flushPendingFastTaskStatusIfIdle()
+    }
+
+    private func flushPendingFastTaskStatusIfIdle() {
+        guard let pending = pendingFastTaskStatusPayload else { return }
+        guard activeDialect == .legacyRealtime,
+              hasActiveTransport,
+              isConnected,
+              route?.live == true,
+              !capturePaused,
+              !liveRouter.isSpeechOpen,
+              !liveRouter.waiting,
+              !responseInFlight,
+              pendingFollowUp == nil else {
+            return
+        }
+        pendingFastTaskStatusPayload = nil
+        var wireEvent = pending.event
+        wireEvent["event_id"] = "event_" + UUID().uuidString
+        try? sendTransportEvent(wireEvent)
+    }
+
     private func flushJobSummariesIfIdle() {
         guard hasActiveTransport, isConnected, route?.live == true, !capturePaused else { return }
         let idle = !liveRouter.waiting && pendingFollowUp == nil &&
@@ -4216,11 +4339,16 @@ final class SkydiveRealtimeCoordinator {
             responseInFlight: responseInFlight,
             via: sendTransportEvent
         )
+        flushPendingFastTaskStatusIfIdle()
     }
 
     func complete(_ request: LiveRequest, state: RunState, outcome: String, steps: Int,
                   effects: Int? = nil, inAppEffects: Int? = nil, memoryDelta: String? = nil,
                   sendDispatchedCount: Int? = nil) {
+        if let pending = pendingFastTaskStatusPayload,
+           pending.jobID == request.id || pending.epoch <= request.epoch {
+            pendingFastTaskStatusPayload = nil
+        }
         guard hasActiveTransport, isConnected, route?.live == true else { return }
         defer { flushJobSummariesIfIdle() }
         guard let latest = awaitingReceipt[request.id] else {
@@ -4439,9 +4567,29 @@ final class SkydiveRealtimeCoordinator {
         if route?.live == true {
             let handledError = receiptAlreadyProcessed ? false : liveReceipts.receive(event, turn: liveRouter.epoch)
             if type != "error" {
+                switch type {
+                case "response.created":
+                    if let respID = (event["response"] as? [String: Any])?["id"] as? String, !respID.isEmpty {
+                        activeLiveResponseIDs.insert(respID)
+                    }
+                    responseInFlight = true
+                case "response.done", "response.failed", "response.cancelled", "response.canceled":
+                    if let respID = (event["response"] as? [String: Any])?["id"] as? String, !respID.isEmpty {
+                        activeLiveResponseIDs.remove(respID)
+                    } else {
+                        activeLiveResponseIDs.removeAll()
+                    }
+                    responseInFlight = !activeLiveResponseIDs.isEmpty
+                default:
+                    break
+                }
                 liveRouter.ingest(event)
                 flushJobSummariesIfIdle()
                 return
+            }
+            if activeLiveResponseIDs.isEmpty {
+                responseInFlight = false
+                flushJobSummariesIfIdle()
             }
             if handledError {
                 return
@@ -4480,8 +4628,10 @@ final class SkydiveRealtimeCoordinator {
             let lower = msg.lowercased()
             if lower.contains("cancel") || lower.contains("no active response") {
                 serverResponseActive = false
+                if activeLiveResponseIDs.isEmpty { responseInFlight = false }
                 return
             }
+            activeLiveResponseIDs.removeAll()
             responseInFlight = false
             onModelSubtitle?(String(msg.redacted.compact.prefix(120)))
 

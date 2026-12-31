@@ -147,6 +147,25 @@ enum PhoneticMatcher {
     private static let labelDelimiters = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "，,。！？!?；;：:、()[]（）【】“”\"'《》<>·•—-|/\\"))
 
+    private static let blockerOptionQuotePairs: [(open: Character, close: Character)] = [
+        ("「", "」"), ("『", "』"), ("“", "”"), ("\"", "\"")
+    ]
+
+    private static let blockerOptionConnectors: [String] = [
+        "或者", "还是", "以及", "比如", "例如", "譬如", "等等"
+    ]
+
+    private static let blockerQuestionLeadPrefixes: [String] = [
+        "请问您要", "请问你要", "请问是要", "请问需要", "请问想要", "请问选择",
+        "请问是", "请问要", "请问想", "请问用", "请问选", "请问",
+        "您想要", "你想要", "是否要", "是否", "想要", "选择",
+        "发给", "发送给", "请选", "请用", "改用", "换成"
+    ]
+
+    private static let blockerChoiceLeadSingleChars: Set<Character> = [
+        "选", "是", "要", "用", "给"
+    ]
+
     /// Detects explicit literal-search or radical/glyph override phrasing so One-Shot `search`
     /// soft guards yield immediately when the user intentionally wants a literal lookup.
     static func isExplicitSearchOrGlyphOverride(_ utterance: String) -> Bool {
@@ -239,6 +258,204 @@ enum PhoneticMatcher {
             }
         }
         return spans
+    }
+
+    /// Extracts distinct 2...16-char CJK/alphanumeric option spans from a `.question` blocker
+    /// in `<0.15ms` (zero domain keywords) so phonetic matching can disambiguate short ASR replies
+    /// against AirCue's immediately preceding question options.
+    static func extractBlockerOptionCandidates(from blockerText: String) -> [VisibleCandidateInput] {
+        let clippedPrefix = String(blockerText.drop(while: \.isWhitespace).prefix(200)).trimmed
+        let clipped = normalizeDigits(clippedPrefix)
+        guard !clipped.isEmpty else { return [] }
+
+        var seen = Set<String>()
+        var candidates = [VisibleCandidateInput]()
+        candidates.reserveCapacity(16)
+
+        func emit(_ raw: String) {
+            guard candidates.count < 16 else { return }
+            let token = raw.trimmed
+            guard (2...16).contains(token.count) else { return }
+            guard !isPureNumericDateOrSymbol(token) else { return }
+            let key = token.lowercased()
+            guard seen.insert(key).inserted else { return }
+            candidates.append(VisibleCandidateInput(label: token, source: .ocr, unitRect: nil))
+        }
+
+        for segment in splitQuotedBlockerSegments(clipped) {
+            guard candidates.count < 16 else { break }
+            if segment.isQuoted {
+                let inner = segment.text.trimmed
+                let scanned = scanBlockerOptionTokens(in: inner)
+                if scanned.count == 1, scanned[0] == inner, (2...16).contains(inner.count) {
+                    emit(inner)
+                    continue
+                }
+            }
+            for rawToken in scanBlockerOptionTokens(in: segment.text) {
+                let split = splitBlockerConnectors(rawToken)
+                for piece in split.pieces {
+                    let cleaned = cleanBlockerOptionBoundary(piece, allowChoiceLeadStrip: split.hadConnector)
+                    emit(cleaned)
+                    if candidates.count >= 16 { break }
+                }
+                if candidates.count >= 16 { break }
+            }
+        }
+        return candidates
+    }
+
+    private static func splitQuotedBlockerSegments(_ text: String) -> [(text: String, isQuoted: Bool)] {
+        var out = [(text: String, isQuoted: Bool)]()
+        var unquotedStart = text.startIndex
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if let pair = blockerOptionQuotePairs.first(where: { $0.open == ch }) {
+                let afterOpen = text.index(after: idx)
+                var scan = afterOpen
+                var matchedClose: String.Index?
+                while scan < text.endIndex {
+                    let cur = text[scan]
+                    if cur == "\n" || cur == "\r" { break }
+                    if cur == pair.close {
+                        matchedClose = scan
+                        break
+                    }
+                    scan = text.index(after: scan)
+                }
+                if let closeIdx = matchedClose {
+                    if unquotedStart < idx {
+                        out.append((String(text[unquotedStart..<idx]), false))
+                    }
+                    if afterOpen < closeIdx {
+                        out.append((String(text[afterOpen..<closeIdx]), true))
+                    }
+                    idx = text.index(after: closeIdx)
+                    unquotedStart = idx
+                    continue
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        if unquotedStart < text.endIndex {
+            out.append((String(text[unquotedStart..<text.endIndex]), false))
+        }
+        return out
+    }
+
+    private static func scanBlockerOptionTokens(in text: String) -> [String] {
+        let chars = Array(text)
+        var tokens = [String]()
+        var buffer = String()
+
+        func isASCIIAlnum(_ c: Character) -> Bool {
+            c.isASCII && (c.isLetter || c.isNumber)
+        }
+
+        func isAllowedScalar(_ scalar: UnicodeScalar) -> Bool {
+            isHanScalar(scalar)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)
+        }
+
+        func flush() {
+            if !buffer.isEmpty {
+                tokens.append(buffer)
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+
+        for idx in chars.indices {
+            let ch = chars[idx]
+            if ch == "." {
+                let prev: Character? = idx > 0 ? chars[idx - 1] : nil
+                let next: Character? = idx + 1 < chars.count ? chars[idx + 1] : nil
+                if let prev, let next, isASCIIAlnum(prev), isASCIIAlnum(next) {
+                    let isNumericListHeader = buffer.count <= 2
+                        && !buffer.isEmpty
+                        && buffer.allSatisfy { $0.isASCII && $0.isNumber }
+                        && next.isASCII && next.isUppercase
+                    if !isNumericListHeader {
+                        buffer.append(ch)
+                        continue
+                    }
+                }
+                flush()
+                continue
+            }
+            if ch.unicodeScalars.allSatisfy(isAllowedScalar) {
+                buffer.append(ch)
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return tokens
+    }
+
+    private static func splitBlockerConnectors(_ token: String) -> (pieces: [String], hadConnector: Bool) {
+        var pieces = [String]()
+        var segmentStart = token.startIndex
+        var cursor = token.startIndex
+        var hadConnector = false
+
+        while cursor < token.endIndex {
+            var matched: String?
+            for conn in blockerOptionConnectors where token[cursor...].hasPrefix(conn) {
+                if matched == nil || conn.count > matched!.count {
+                    matched = conn
+                }
+            }
+            if let conn = matched {
+                if segmentStart < cursor {
+                    pieces.append(String(token[segmentStart..<cursor]))
+                }
+                cursor = token.index(cursor, offsetBy: conn.count)
+                segmentStart = cursor
+                hadConnector = true
+            } else {
+                cursor = token.index(after: cursor)
+            }
+        }
+        if segmentStart < token.endIndex {
+            pieces.append(String(token[segmentStart..<token.endIndex]))
+        }
+        return (pieces, hadConnector)
+    }
+
+    private static func cleanBlockerOptionBoundary(_ raw: String, allowChoiceLeadStrip: Bool) -> String {
+        var current = raw
+        var allowSingleChoiceLead = allowChoiceLeadStrip
+        var changed = true
+        while changed && current.count >= 2 {
+            changed = false
+            for lead in blockerQuestionLeadPrefixes {
+                if current == lead {
+                    return ""
+                }
+                if current.hasPrefix(lead) && current.count - lead.count >= 2 {
+                    current = String(current.dropFirst(lead.count))
+                    allowSingleChoiceLead = true
+                    changed = true
+                    break
+                }
+            }
+            if changed { continue }
+            if allowSingleChoiceLead, let first = current.first,
+               blockerChoiceLeadSingleChars.contains(first), current.count >= 3 {
+                current = String(current.dropFirst())
+                changed = true
+            }
+        }
+        if current.hasPrefix("如") && current.count >= 3 {
+            current = String(current.dropFirst())
+        }
+        if current.hasSuffix("等") && current.count >= 3 {
+            current = String(current.dropLast())
+        }
+        return current
     }
 
     /// Compares a single query span against a single visible label (including substring windows inside

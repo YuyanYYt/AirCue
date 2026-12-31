@@ -327,6 +327,72 @@ struct PendingHomophoneConfirm: Equatable, Sendable {
     let canonicalLabel: String
 }
 
+/// Captures AirCue's immediately preceding `.question` blocker and the user's voice answer
+/// across the answering turn so Step 1 sees the exact question + candidate context.
+struct AnsweredBlockerContext: Equatable, Sendable {
+    nonisolated static let maxQuestionChars = 160
+    nonisolated static let maxAnswerChars = 80
+    nonisolated static let freshnessTTL: TimeInterval = 180
+
+    let question: String
+    let answer: String
+    let answeredAt: Date
+
+    init(question: String, answer: String, answeredAt: Date = Date()) {
+        self.question = Self.sanitize(question, maxChars: Self.maxQuestionChars)
+        self.answer = Self.sanitize(answer, maxChars: Self.maxAnswerChars)
+        self.answeredAt = answeredAt
+    }
+
+    func isFresh(at now: Date) -> Bool {
+        let age = now.timeIntervalSince(answeredAt)
+        return age >= -5 && age <= Self.freshnessTTL
+    }
+
+    func promptLine(maxQuestionChars: Int = maxQuestionChars, maxAnswerChars: Int = maxAnswerChars) -> String {
+        let q = String(question.prefix(max(0, maxQuestionChars)))
+        let a = String(answer.prefix(max(0, maxAnswerChars)))
+        return "已答待补充提问（仅供参考，非新授权）：问「\(q)」→ 语音回复「\(a)」（可能有同音误差）"
+    }
+
+    func fittedPromptLine(
+        maxTotalChars: Int,
+        preferredQuestionChars: Int = 88,
+        preferredAnswerChars: Int = 40
+    ) -> String? {
+        guard maxTotalChars > 0 else { return nil }
+        let full = promptLine(maxQuestionChars: preferredQuestionChars, maxAnswerChars: preferredAnswerChars)
+        if full.count <= maxTotalChars {
+            return full
+        }
+        let overhead = promptLine(maxQuestionChars: 0, maxAnswerChars: 0).count
+        let contentBudget = maxTotalChars - overhead
+        guard contentBudget >= 8 else { return nil }
+        let answerCap = min(answer.count, preferredAnswerChars)
+        let questionCap = min(question.count, preferredQuestionChars)
+        var aChars = min(answerCap, max(4, contentBudget / 3))
+        let qChars = min(questionCap, max(1, contentBudget - aChars))
+        let leftover = contentBudget - qChars - aChars
+        if leftover > 0 && aChars < answerCap {
+            aChars = min(answerCap, aChars + leftover)
+        }
+        let fitted = promptLine(maxQuestionChars: qChars, maxAnswerChars: aChars)
+        return fitted.count <= maxTotalChars ? fitted : nil
+    }
+
+    private static func sanitize(_ raw: String, maxChars: Int) -> String {
+        let scrubbed = SensitivePayloadFilter.redact(raw)
+            .redactedForLog
+            .singleLine
+            .replacingOccurrences(of: "「", with: "")
+            .replacingOccurrences(of: "」", with: "")
+            .replacingOccurrences(of: "｜", with: " ")
+            .singleLine
+            .trimmed
+        return String(scrubbed.prefix(maxChars))
+    }
+}
+
 /// Hosted directly on `@MainActor` inside `TaskThread` and updated in-place across `voice.steer`
 /// so execution progress, cycle history, dead-ends, and in-flight `LiveAdvisory` survive continuations
 /// without cancellation races.
@@ -366,6 +432,8 @@ final class TaskExecutionCarryover {
     var distinctPrepStreak: Int = 0
     var deadEndCoords: [(pid: pid_t, windowID: CGWindowID, point: CGPoint)] = []
     var deadEndQueries: [String] = []
+    var deadEndQueryCounts: [String: Int] = [:]
+    private var deadEndQueryOrder: [String] = []
     var deadEnds: [DeadEndRecord] = []
     var strategicPlan: String = ""
     var suppressNextCrosshair: Bool = false
@@ -421,14 +489,43 @@ final class TaskExecutionCarryover {
         }
     }
 
-    func recordDeadEndQuery(_ query: String) {
+    @discardableResult
+    func recordDeadEndQuery(_ query: String, windowKey: String = "") -> Int {
         let clean = String(query.redacted.compact.trimmed.prefix(64))
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty else { return 0 }
         deadEndQueries.removeAll { $0.localizedCaseInsensitiveCompare(clean) == .orderedSame }
         deadEndQueries.append(clean)
         if deadEndQueries.count > 12 {
             deadEndQueries.removeFirst(deadEndQueries.count - 12)
         }
+        let key = "\(windowKey.trimmed)|\(clean.lowercased())"
+        let nextCount = (deadEndQueryCounts[key] ?? 0) + 1
+        deadEndQueryCounts[key] = nextCount
+        deadEndQueryOrder.removeAll { $0 == key }
+        deadEndQueryOrder.append(key)
+        while deadEndQueryCounts.count > 24 {
+            if let oldest = deadEndQueryOrder.first {
+                deadEndQueryOrder.removeFirst()
+                deadEndQueryCounts.removeValue(forKey: oldest)
+            } else if let fallback = deadEndQueryCounts.keys.first {
+                deadEndQueryCounts.removeValue(forKey: fallback)
+            } else {
+                break
+            }
+        }
+        return nextCount
+    }
+
+    func deadEndQueryCount(for query: String, windowKey: String = "") -> Int {
+        let clean = String(query.redacted.compact.trimmed.prefix(64))
+        guard !clean.isEmpty else { return 0 }
+        let key = "\(windowKey.trimmed)|\(clean.lowercased())"
+        return deadEndQueryCounts[key] ?? 0
+    }
+
+    func resetPrepStreakForQuestionTurn() {
+        distinctPrepStreak = 0
+        cycleCarryover?.resetPrepStreakForQuestionTurn()
     }
 
     func appendCycleSnapshot(_ snapshot: CycleSnapshot) {
@@ -445,6 +542,8 @@ final class TaskExecutionCarryover {
         distinctPrepStreak = 0
         deadEndCoords.removeAll()
         deadEndQueries.removeAll()
+        deadEndQueryCounts.removeAll()
+        deadEndQueryOrder.removeAll()
         deadEnds.removeAll()
         suppressNextCrosshair = false
         cycleSnapshots.removeAll()
@@ -460,6 +559,8 @@ final class TaskExecutionCarryover {
         distinctPrepStreak = 0
         deadEndCoords.removeAll()
         deadEndQueries.removeAll()
+        deadEndQueryCounts.removeAll()
+        deadEndQueryOrder.removeAll()
         deadEnds.removeAll()
         strategicPlan = ""
         suppressNextCrosshair = false
@@ -500,6 +601,7 @@ final class TaskThread {
     /// Strictly user-authored constraints (cap 6).
     private(set) var constraints: [TaskConstraint]
     var pendingIntent: PendingTaskIntent?
+    var lastAnsweredBlocker: AnsweredBlockerContext? = nil
     // Evidence for a bare style follow-up stays in memory and is tied to
     // this objective. A size/colour noun in a search or a file is not an edit.
     enum Style {
@@ -546,6 +648,7 @@ final class TaskThread {
         status: Status = .active,
         constraints: [TaskConstraint] = [],
         pendingIntent: PendingTaskIntent? = nil,
+        lastAnsweredBlocker: AnsweredBlockerContext? = nil,
         sourceTaskIDs: [UUID] = [],
         executionCarryover: TaskExecutionCarryover? = nil,
         lastTouchedAt: Date = Date()
@@ -558,6 +661,7 @@ final class TaskThread {
         self.status = status
         self.constraints = Array(constraints.suffix(Self.maxConstraints))
         self.pendingIntent = pendingIntent
+        self.lastAnsweredBlocker = lastAnsweredBlocker
         self.sourceTaskIDs = sourceTaskIDs
         self.executionCarryover = executionCarryover ?? TaskExecutionCarryover()
         self.lastTouchedAt = lastTouchedAt
@@ -2032,6 +2136,7 @@ final class ConversationWorkingMemory {
         frontAppBundle: String = "",
         frontAppName: String = "",
         preclassifiedMode: TaskContinuationMode? = nil,
+        isEphemeral: Bool = false,
         now: Date = Date()
     ) -> TaskContinuationMode {
         if isExpired(now: now) {
@@ -2082,8 +2187,22 @@ final class ConversationWorkingMemory {
         case .confirmContinue:
             if let thread = activeThread {
                 if thread.status == .awaitingBlocker || thread.status == .paused {
+                    if !isEphemeral,
+                       let prevBlocker = thread.pendingIntent?.blocker?.trimmed,
+                       !prevBlocker.isEmpty {
+                        let ctx = AnsweredBlockerContext(
+                            question: prevBlocker,
+                            answer: cleanUtterance,
+                            answeredAt: now
+                        )
+                        thread.lastAnsweredBlocker = (!ctx.question.isEmpty && !ctx.answer.isEmpty) ? ctx : nil
+                    } else {
+                        thread.lastAnsweredBlocker = nil
+                    }
                     thread.status = .active
                     thread.pendingIntent?.blocker = nil
+                } else {
+                    thread.lastAnsweredBlocker = nil
                 }
                 thread.lastTouchedAt = now
                 // Note: intentionally do NOT bump `constraintEpoch` so in-flight `LiveAdvisory` stays valid!
@@ -2094,8 +2213,22 @@ final class ConversationWorkingMemory {
         case .refineConstraint, .correctionFeedback:
             if let thread = activeThread {
                 if thread.status == .completed || thread.status == .paused || thread.status == .awaitingBlocker {
+                    if !isEphemeral,
+                       let prevBlocker = thread.pendingIntent?.blocker?.trimmed,
+                       !prevBlocker.isEmpty {
+                        let ctx = AnsweredBlockerContext(
+                            question: prevBlocker,
+                            answer: cleanUtterance,
+                            answeredAt: now
+                        )
+                        thread.lastAnsweredBlocker = (!ctx.question.isEmpty && !ctx.answer.isEmpty) ? ctx : nil
+                    } else {
+                        thread.lastAnsweredBlocker = nil
+                    }
                     thread.status = .active
                     thread.pendingIntent?.blocker = nil
+                } else {
+                    thread.lastAnsweredBlocker = nil
                 }
                 thread.addConstraint(cleanUtterance, at: now)
                 // Channel redirect (e.g. "用 QQ 发") updates locked appChannel while preserving recipient & payload.
@@ -2172,6 +2305,7 @@ final class ConversationWorkingMemory {
 
         case .newTopicPivot:
             // Archive old thread & cancel its advisory while PRESERVING `verifiedDialogFacts`!
+            activeThread?.lastAnsweredBlocker = nil
             archiveActiveThread(markAbandonedIfUnfinished: true)
             if !SpeechCommands.isUnfinishedClause(cleanUtterance)
                 && !TaskThreadRouter.isNonTaskAssistantBubbleControl(cleanUtterance, thread: nil, now: now)
@@ -2201,6 +2335,7 @@ final class ConversationWorkingMemory {
             thread.executionCarryover.cancelAdvisory()
             thread.status = .abandoned
             thread.pendingIntent = nil
+            thread.lastAnsweredBlocker = nil
         }
         macroObjective = ""
         macroPinnedWithZeroInAppEffects = false
@@ -2371,6 +2506,7 @@ final class ConversationWorkingMemory {
         if isExpired(now: now) {
             startNewSession(id: sessionID)
         }
+        activeThread?.lastAnsweredBlocker = nil
         let cleanGoal = String(rawGoal.redactedForLog.compact.prefix(140)).trimmed
         let cleanRaw = rawUtterance.map { String($0.redactedForLog.compact.prefix(140)).trimmed } ?? ""
         guard !cleanGoal.isEmpty else { return }
@@ -2634,6 +2770,10 @@ final class ConversationWorkingMemory {
             if let thread = activeThread, thread.status != .abandoned, let pending = thread.pendingIntent, !pending.isEmpty {
                 anchorParts.append("待办意图：\(pending.compactSummary)")
             }
+            if let thread = activeThread, thread.status != .abandoned,
+               let answered = thread.lastAnsweredBlocker, answered.isFresh(at: now) {
+                anchorParts.append(answered.promptLine(maxQuestionChars: 120, maxAnswerChars: 64))
+            }
             if !keyEntities.isEmpty {
                 anchorParts.append("涉及对象：\(keyEntities.joined(separator: "、"))")
             }
@@ -2745,12 +2885,23 @@ final class ConversationWorkingMemory {
         guard resolvedMaxChars > 24 else { return nil }
 
         var headerParts = [String]()
+        var answeredPart: String? = nil
+        var activeAnswered: AnsweredBlockerContext? = nil
         if !expired {
             if let thread = activeThread {
+                if thread.status != .abandoned,
+                   let answered = thread.lastAnsweredBlocker,
+                   answered.isFresh(at: now) {
+                    activeAnswered = answered
+                    answeredPart = answered.promptLine(maxQuestionChars: 88, maxAnswerChars: 40)
+                }
                 if thread.status != .abandoned, !thread.mainObjective.isEmpty {
                     var head = "主线[\(thread.status.rawValue)]：\(String(thread.mainObjective.prefix(64)))"
                     if !thread.appName.isEmpty { head += "(\(thread.appName))" }
                     headerParts.append(head)
+                    if let answeredPart {
+                        headerParts.append(answeredPart)
+                    }
                     if let intent = thread.pendingIntent, !intent.isEmpty {
                         headerParts.append("意图：\(intent.compactSummary)")
                     }
@@ -2764,6 +2915,8 @@ final class ConversationWorkingMemory {
                         let joinedDead = (dead + deadQ).joined(separator: "、")
                         headerParts.append("避开死胡同：\(String(joinedDead.prefix(64)))")
                     }
+                } else if let answeredPart {
+                    headerParts.append(answeredPart)
                 }
             } else if !macroObjective.isEmpty {
                 headerParts.append("主线：\(String(macroObjective.prefix(64)))")
@@ -2787,6 +2940,16 @@ final class ConversationWorkingMemory {
                 let candidate = packedHeader.isEmpty ? part : (packedHeader.joined(separator: "｜") + "｜" + part)
                 if candidate.count <= maxHeaderChars {
                     packedHeader.append(part)
+                } else if let answeredPart, part == answeredPart, let activeAnswered {
+                    let used = packedHeader.joined(separator: "｜").count
+                    let rem = maxHeaderChars - used - (packedHeader.isEmpty ? 0 : 1)
+                    if let fitted = activeAnswered.fittedPromptLine(
+                        maxTotalChars: rem,
+                        preferredQuestionChars: 88,
+                        preferredAnswerChars: 40
+                    ) {
+                        packedHeader.append(fitted)
+                    }
                 } else if packedHeader.isEmpty && maxHeaderChars > 12 {
                     packedHeader.append(String(part.prefix(maxHeaderChars - 1)) + "…")
                 }
@@ -2963,6 +3126,7 @@ final class ConversationWorkingMemory {
     private func archiveActiveThread(markAbandonedIfUnfinished: Bool) {
         guard let old = activeThread else { return }
         old.executionCarryover.cancelAdvisory()
+        old.lastAnsweredBlocker = nil
         if markAbandonedIfUnfinished && old.isUnfinished {
             old.status = .abandoned
         }
@@ -3186,6 +3350,9 @@ final class ConversationWorkingMemory {
             if let thread = activeThread, thread.status != .abandoned {
                 thread.mainObjective = macroObjective
                 thread.status = nextThreadStatus
+                if nextThreadStatus == .completed || nextThreadStatus == .awaitingBlocker || nextThreadStatus == .paused {
+                    thread.lastAnsweredBlocker = nil
+                }
                 thread.lastTouchedAt = now
             }
         } else {
@@ -3204,19 +3371,25 @@ final class ConversationWorkingMemory {
                 }
                 thread.status = nextThreadStatus
                 thread.lastTouchedAt = now
-                if nextThreadStatus == .awaitingBlocker, !outcome.isEmpty {
-                    if thread.pendingIntent == nil {
-                        thread.pendingIntent = PendingTaskIntent(
-                            appChannel: appName.isEmpty ? nil : appName,
-                            appChannelBundle: appBundle.isEmpty ? nil : appBundle,
-                            blocker: outcome,
-                            createdAt: now
-                        )
-                    } else {
-                        thread.pendingIntent?.blocker = outcome
+                if nextThreadStatus == .awaitingBlocker {
+                    thread.lastAnsweredBlocker = nil
+                    if !outcome.isEmpty {
+                        if thread.pendingIntent == nil {
+                            thread.pendingIntent = PendingTaskIntent(
+                                appChannel: appName.isEmpty ? nil : appName,
+                                appChannelBundle: appBundle.isEmpty ? nil : appBundle,
+                                blocker: outcome,
+                                createdAt: now
+                            )
+                        } else {
+                            thread.pendingIntent?.blocker = outcome
+                        }
                     }
                 } else if nextThreadStatus == .completed {
                     thread.pendingIntent?.blocker = nil
+                    thread.lastAnsweredBlocker = nil
+                } else if nextThreadStatus == .paused {
+                    thread.lastAnsweredBlocker = nil
                 }
             }
         }
@@ -3263,6 +3436,9 @@ final class ConversationWorkingMemory {
             if !appBundle.isEmpty { thread.appBundle = appBundle }
             if !appName.isEmpty { thread.appName = appName }
             thread.status = status
+            if status == .completed || status == .awaitingBlocker || status == .paused {
+                thread.lastAnsweredBlocker = nil
+            }
             if let intent, !intent.isEmpty {
                 if var existing = thread.pendingIntent {
                     if existing.targetSpoken == nil { existing.targetSpoken = intent.targetSpoken }

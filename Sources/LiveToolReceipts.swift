@@ -341,12 +341,28 @@ import Foundation
                code.utf8.allSatisfy({ (97...122).contains($0) || (65...90).contains($0) || [95,46,45].contains($0) }) {
                 fields["code"] = code
             }
+            if entry == nil && reason == "cancel" && Self.isResponseCancelNoop(message, code: error["code"] as? String) {
+                report?("live.cancel.noop", .init(), "服务端当前无进行中响应，取消已空转忽略", fields)
+                return true
+            }
             report?(entry == nil ? "live.error" : "live.receipt.rejected", entry?.sent ?? .init(),
                     entry == nil ? "实时服务返回错误" : "服务端拒绝了工具回执", fields)
             let matchesConsumed = entry != nil || (eventID == nil && consumed.contains(where: mentions))
             return (reason == "unknown_function_id" || reason == "cancel") && matchesConsumed
         default: return false
         }
+    }
+
+    private static func isResponseCancelNoop(_ message: String, code: String?) -> Bool {
+        let lowerCode = (code ?? "").trimmed.lowercased()
+        if lowerCode == "response_cancel_not_active" { return true }
+        return [
+            "no active response",
+            "cancellation failed",
+            "nothing to cancel",
+            "response.cancel",
+            "response_cancel"
+        ].contains(where: message.contains)
     }
 
     private static func reason(_ message: String, code: String?) -> String {

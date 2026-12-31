@@ -418,8 +418,7 @@ struct LiveTaskState: Sendable {
         if let prev = current, prev.phase.resumable,
            request.decision.kind != .resume, request.decision.kind != .steer,
            request.decision.relation != .correct {
-            let isContinuingAwaitingSame = request.decision.relation == .followUp
-                && request.resumeFrom?.id == prev.id
+            let isContinuingAwaitingSame = request.resumeFrom?.id == prev.id
                 && prev.phase != .paused
             if !isContinuingAwaitingSame,
                prev.phase == .paused || prev.phase == .awaitingUser || suspended == nil || suspended?.phase == .blocked {
@@ -443,7 +442,7 @@ struct LiveTaskState: Sendable {
             inheritedHandoff = nil
         } else if request.decision.kind == .resume {
             inheritedHandoff = request.resumeFrom?.handoffState
-        } else if request.decision.relation == .followUp {
+        } else if request.decision.relation == .followUp || request.resumeFrom?.phase == .awaitingUser {
             inheritedHandoff = request.resumeFrom?.handoffState?.forFollowUpInheritance()
         } else {
             inheritedHandoff = nil
@@ -655,9 +654,18 @@ struct LiveTaskState: Sendable {
         return current?.status ?? "当前没有运行中的任务。"
     }
 
-    func continuing(_ request: LiveRequest, now: Date = Date()) -> LiveRequest {
-        guard request.decision.relation == .followUp,
-              let current, !current.expired(at: now), current.phase != .cancelled else { return request }
+    func continuing(_ request: LiveRequest, now: Date = Date(), attachAwaitingUser: Bool = false) -> LiveRequest {
+        guard let current, !current.expired(at: now), current.phase != .cancelled else { return request }
+        let attachFollowUp = request.decision.relation == .followUp
+        let isActionable = (request.decision.kind == .delegate
+            || request.decision.kind == .perform
+            || request.decision.kind == .steer)
+            && !request.decision.controlsReply
+        let attachAwaiting = attachAwaitingUser
+            && isActionable
+            && current.phase == .awaitingUser
+            && request.decision.relation != .takeover
+        guard attachFollowUp || attachAwaiting else { return request }
         var next = request
         next.resumeFrom = current
         return next

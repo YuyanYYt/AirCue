@@ -7,13 +7,17 @@ enum SpeechBargeIn {
     private static let edges=CharacterSet(charactersIn:"，,。.!?！？；; \t\n")
     private static let clauseDelimiters=CharacterSet(charactersIn:"，,。.!?！？；;\n")
     private static let live:Set<String>=[
-        "停下","停一下","停止","停止操作","先停","先停一下","先停下",
+        "停下","停一下","停下来","停止","停止操作","先停","先停一下","先停下",
+        "快停","快停下","快停一下","停停停","别别别",
         "帮我停下","帮我停一下","请停一下","请停下","帮我取消","请取消","麻烦停一下","麻烦停下",
         "别动","别点","别点了","别发","别发了",
+        "别滑了","别翻了","别划了","别滚了","别看了","别找了","别读了",
+        "不要滑了","别往下滑了","别往上滑了","先别滑","先别翻页","先别划","先别滚",
+        "停滑","停止滚动","停止翻页","停止浏览",
         "别做了","先别动","先别点","不要了","不用了","算了","取消操作","取消任务","取消上一条",
         "等一下","先等一下","stop","cancel"
     ]
-    private static let finalOnly:Set<String>=["停","取消","等等","先别"]
+    private static let finalOnly:Set<String>=["停","取消","等等","先别","我来","我自己来","让我来","我来吧"]
     private static let releaseCourtesyPrefixes:[String]=[
         "好的","好了","可以","现在","帮我","麻烦","okay","please","now","ok","好","请","先"
     ]

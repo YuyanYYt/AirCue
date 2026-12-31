@@ -564,6 +564,85 @@ final class Session: ObservableObject {
     private var annotationVisualExtras: [UUID: (stay: String?, fromPoint: CGPoint?, toPoint: CGPoint?, textRange: Bool, contextRect: CGRect?)] = [:]
     private var lastUnifiedSpeechBeganEpoch: Int = -1
     private var lastUnifiedTurnSettledEpoch: Int = -1
+    private var lastLocalPartialStopEpoch: Int = -1
+    private var webrtcSoftPauseCeilingTask: Task<Void, Never>?
+    struct ActiveRunStallSnapshot: Equatable, Sendable {
+        var distinctPrepStreak: Int = 0
+        var sameStripPrepStreak: Int = 0
+        var prepOscillationCount: Int = 0
+        var ineffective: Int = 0
+        var isScrollingOrBrowsing: Bool = false
+
+        var isStalledOrLooping: Bool {
+            distinctPrepStreak >= 7 || sameStripPrepStreak >= 6 || prepOscillationCount >= 1 || ineffective >= 2
+        }
+        static let idle = ActiveRunStallSnapshot()
+    }
+    private(set) var activeRunStallSnapshot = ActiveRunStallSnapshot.idle
+    private struct RunAntiLoopState {
+        var currentWindowKey: String = ""
+        var cycleBreakCountSinceLastWorkspaceAdvance: Int = 0
+        var prepWarningBurstsInWindow: Int = 0
+        var cumulativePrepClicksInWindow: Int = 0
+        var forwardAXGraceUsed: Bool = false
+        var lastTypedQuery: (windowKey: String, query: String, point: CGPoint?, isSearchField: Bool)? = nil
+        var recentTextHistoryInWindow: Set<String> = []
+        var hadClearOrReturnRecently: Bool = false
+        var lastTextClickPoint: CGPoint? = nil
+        var lastFieldFocusAnchor: CGPoint? = nil
+        var tabMovedFocusSinceLastText: Bool = false
+        var localDeadEndQueryCounts: [String: Int] = [:]
+        var localDeadEndQueries: [String] = []
+        var warnedDeadQueries: Set<String> = []
+
+        mutating func resetForWindowSwitch(_ newWindowKey: String) {
+            guard currentWindowKey != newWindowKey else { return }
+            currentWindowKey = newWindowKey
+            cycleBreakCountSinceLastWorkspaceAdvance = 0
+            prepWarningBurstsInWindow = 0
+            cumulativePrepClicksInWindow = 0
+            forwardAXGraceUsed = false
+            lastTypedQuery = nil
+            recentTextHistoryInWindow.removeAll()
+            hadClearOrReturnRecently = false
+            lastTextClickPoint = nil
+            lastFieldFocusAnchor = nil
+            tabMovedFocusSinceLastText = false
+        }
+
+        mutating func resetOnRealWorkspaceAdvance() {
+            cycleBreakCountSinceLastWorkspaceAdvance = 0
+            prepWarningBurstsInWindow = 0
+            cumulativePrepClicksInWindow = 0
+            forwardAXGraceUsed = false
+            lastTypedQuery = nil
+            hadClearOrReturnRecently = false
+            lastFieldFocusAnchor = nil
+            tabMovedFocusSinceLastText = false
+        }
+
+        @discardableResult
+        mutating func recordLocalDeadEndQuery(_ query: String, windowKey: String) -> Int {
+            let clean = String(query.redacted.compact.trimmed.prefix(64))
+            guard !clean.isEmpty else { return 0 }
+            localDeadEndQueries.removeAll { $0.localizedCaseInsensitiveCompare(clean) == .orderedSame }
+            localDeadEndQueries.append(clean)
+            if localDeadEndQueries.count > 12 {
+                localDeadEndQueries.removeFirst(localDeadEndQueries.count - 12)
+            }
+            let key = "\(windowKey.trimmed)|\(clean.lowercased())"
+            let next = (localDeadEndQueryCounts[key] ?? 0) + 1
+            localDeadEndQueryCounts[key] = next
+            return next
+        }
+
+        func localDeadEndQueryCount(for query: String, windowKey: String) -> Int {
+            let clean = String(query.redacted.compact.trimmed.prefix(64))
+            guard !clean.isEmpty else { return 0 }
+            let key = "\(windowKey.trimmed)|\(clean.lowercased())"
+            return localDeadEndQueryCounts[key] ?? 0
+        }
+    }
     var isVoiceResident: Bool { listening }
     let voice=VoiceInput()
     let webrtc=SkydiveRealtimeCoordinator()
@@ -682,6 +761,7 @@ final class Session: ObservableObject {
         epochClaimLedger.resetEpochClaims(newScope: newScope)
         queuedLiveRequestsByEpoch.removeAll()
         lastObservedTransportEpoch = webrtc.transportEpoch
+        lastLocalPartialStopEpoch = -1
     }
 
     private func resetLiveEpochClaims() {
@@ -862,6 +942,9 @@ final class Session: ObservableObject {
         let kvGen: UInt64
         let promptProfile: PromptProfile
         let earlyWindowSeq: UInt64
+        let historyCountAtFire: Int
+        let priorAction: Action
+        let priorActionPoint: CGPoint?
     }
     private struct PostActionSpecOutcome {
         let earlyCapture: DesktopCapture.EarlyPostActionCapture
@@ -2149,13 +2232,453 @@ final class Session: ObservableObject {
         return isEphemeralSurface(frame) || lastRunTouchedEphemeralSurface
     }
 
+    nonisolated static func hasExplicitSequentialQueueLead(_ text: String) -> Bool {
+        let clean = text.trimmed
+        guard !clean.isEmpty else { return false }
+        let edgeChars = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "，,。！？!?、；;：:"))
+        var core = clean.trimmingCharacters(in: edgeChars)
+        let courtesyFillers = ["好的", "好", "嗯", "那", "行"]
+        for _ in 0..<2 {
+            var stripped = false
+            for filler in courtesyFillers {
+                if core.hasPrefix(filler) && core.count > filler.count {
+                    let next = String(core.dropFirst(filler.count)).trimmingCharacters(in: edgeChars)
+                    if !next.isEmpty {
+                        core = next
+                        stripped = true
+                        break
+                    }
+                }
+            }
+            if !stripped { break }
+        }
+        guard !core.isEmpty else { return false }
+        if SpeechSteering.isConditionalFollowUp(clean) || SpeechSteering.isConditionalFollowUp(core) {
+            return true
+        }
+        let hardSequentialLeads = [
+            "然后", "接着", "接下来", "顺便", "等一下再", "稍等再",
+            "完了之后", "完了以后", "完了再", "弄完后", "弄完之后",
+            "做完后", "做完之后", "之后再", "以后再"
+        ]
+        if hardSequentialLeads.contains(where: { core.hasPrefix($0) }) {
+            return true
+        }
+        let softTemporalLeads = ["待会", "等会", "等会儿", "一会儿", "稍后"]
+        if softTemporalLeads.contains(where: { core.hasPrefix($0) }) {
+            let urgentStopOrForbidCues = [
+                "别点", "别发", "别删", "别关", "先别", "不要点", "不要发", "停"
+            ]
+            return !urgentStopOrForbidCues.contains(where: { core.contains($0) })
+        }
+        return false
+    }
+
+    nonisolated static func isEditorLocalAction(
+        _ action: Action,
+        evidence: ActionFeedback.Evidence?
+    ) -> Bool {
+        if action.kind == .stroke || action.kind == .drag { return false }
+        if let ev = evidence, [.window, .title, .output].contains(ev) { return false }
+        if action.kind == .text { return true }
+        if action.kind == .key {
+            if evidence == .editor { return true }
+            let norm = (action.keys ?? []).map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }.sorted()
+            if norm == ["BACKSPACE"] || norm == ["DELETE"] || norm == ["FORWARD_DELETE"] ||
+               norm == ["A", "CMD"] || norm == ["CMD", "X"] || norm == ["BACKSPACE", "CMD"] ||
+               norm == ["RETURN"] || norm == ["ENTER"] {
+                return evidence == nil || evidence == .editor || evidence == .screen || evidence == .target
+            }
+        }
+        return false
+    }
+
+    nonisolated static func isClearEditorKey(_ action: Action) -> Bool {
+        guard action.kind == .key else { return false }
+        let norm = (action.keys ?? []).map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }.sorted()
+        return norm == ["A", "CMD"] || norm == ["BACKSPACE"] || norm == ["DELETE"] ||
+            norm == ["FORWARD_DELETE"] || norm == ["BACKSPACE", "CMD"] || norm == ["CMD", "X"]
+    }
+
+    nonisolated static func isNavigationChromePrepClick(
+        action: Action,
+        point: CGPoint?,
+        hitRole: String,
+        in frame: Observation,
+        evidence: ActionFeedback.Evidence?
+    ) -> Bool {
+        guard [.click, .clickElement].contains(action.kind) else { return false }
+        if let ev = evidence {
+            let allowed: Set<ActionFeedback.Evidence> = [
+                .title, .content, .controls, .screen, .target, .focus, .focusReady, .unchanged
+            ]
+            guard allowed.contains(ev) else { return false }
+        }
+        if ["AXTab", "AXTabButton", "AXTabGroup"].contains(hitRole) {
+            return true
+        }
+        guard let pt = point, pt.x.isFinite, pt.y.isFinite else { return false }
+        let wb = frame.effectiveWindowBounds
+        guard !wb.isNull, !wb.isEmpty, wb.height > 0, wb.contains(pt) else { return false }
+        return (pt.y - wb.minY) <= min(115.0, wb.height * 0.16)
+    }
+
+    nonisolated static func windowSurfaceKey(of frame: Observation) -> String {
+        "\(frame.pid)|\(frame.windowID)"
+    }
+
+    nonisolated static func appendDeadEndQueriesToDeadZone(_ deadZone: String?, queries: [String]) -> String? {
+        let cleanQueries = queries.map(\.trimmed).filter { !$0.isEmpty }
+        guard !cleanQueries.isEmpty else { return deadZone }
+        let queryLine = "【已验证无果的检索词（禁止原样重搜或清空重写）】\(cleanQueries.suffix(6).joined(separator: "、"))"
+        guard let deadZone, !deadZone.trimmed.isEmpty else { return queryLine }
+        return deadZone + "\n" + queryLine
+    }
+
+    private func deadEndQueryCountForRun(
+        for query: String,
+        windowKey: String,
+        isConversationalQA: Bool,
+        antiLoop: RunAntiLoopState
+    ) -> Int {
+        let threadCount = isConversationalQA
+            ? 0
+            : (workingMemory.activeThread?.executionCarryover.deadEndQueryCount(for: query, windowKey: windowKey) ?? 0)
+        return max(threadCount, antiLoop.localDeadEndQueryCount(for: query, windowKey: windowKey))
+    }
+
+    private func allDeadEndQueriesForRun(
+        isConversationalQA: Bool,
+        antiLoop: RunAntiLoopState
+    ) -> [String] {
+        var combined: [String] = []
+        if !isConversationalQA, let queries = workingMemory.activeThread?.executionCarryover.deadEndQueries {
+            combined.append(contentsOf: queries)
+        }
+        for q in antiLoop.localDeadEndQueries where !combined.contains(where: { $0.localizedCaseInsensitiveCompare(q) == .orderedSame }) {
+            combined.append(q)
+        }
+        return combined
+    }
+
+    private func recordDeadEndQueryForRun(
+        _ query: String,
+        windowKey: String,
+        isConversationalQA: Bool,
+        antiLoop: inout RunAntiLoopState,
+        history: inout [String]
+    ) {
+        let clean = String(query.redacted.compact.trimmed.prefix(64))
+        guard !clean.isEmpty else { return }
+        let threadCount = isConversationalQA
+            ? 0
+            : (workingMemory.activeThread?.executionCarryover.recordDeadEndQuery(clean, windowKey: windowKey) ?? 0)
+        let localCount = antiLoop.recordLocalDeadEndQuery(clean, windowKey: windowKey)
+        let effectiveCount = max(threadCount, localCount)
+        if effectiveCount == 2 {
+            let warnKey = "\(windowKey)|\(clean.lowercased())"
+            if antiLoop.warnedDeadQueries.insert(warnKey).inserted {
+                history.append("【检索死胡同警告】当前窗口已重复搜索「\(clean)」2 次无果，禁止第 3 次原样重搜或清空重写；请直接从当前页面操作或 ask。")
+            }
+        }
+    }
+
+    private func evaluatePostActionAntiLoop(
+        action: Action,
+        previous: Observation,
+        frame: Observation,
+        feedback: ActionFeedback,
+        changed: Bool,
+        role: String,
+        cycleLen: Int,
+        prepOscLoopTriggered: Bool,
+        isConditionalWait: Bool,
+        isEditorLocal: Bool,
+        isNavigationChromePrep: Bool,
+        isConversationalQA: Bool,
+        lastClickAnchor: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect, at: ContinuousClock.Instant)?,
+        actionPoint: CGPoint? = nil,
+        verifyStart: Timeline.Anchor,
+        policy: inout ProgressGuard,
+        cycleDetector: inout FastBurstCycleDetector,
+        antiLoop: inout RunAntiLoopState,
+        history: inout [String]
+    ) -> String? {
+        let surfaceKey = Self.windowSurfaceKey(of: frame)
+        if previous.pid != frame.pid || previous.windowID != frame.windowID {
+            antiLoop.resetForWindowSwitch(surfaceKey)
+        } else if antiLoop.currentWindowKey.isEmpty {
+            antiLoop.currentWindowKey = surfaceKey
+        }
+
+        // Track field-focus transitions (clicks & TAB/SHIFT+TAB) and distinct non-search form text commits
+        // vs search-box clear/overwrite loops.
+        if [.click, .clickElement].contains(action.kind) {
+            let clickPt: CGPoint? = actionPoint
+                ?? lastClickAnchor.flatMap { ($0.pid == previous.pid && $0.windowID == previous.windowID) ? $0.point : nil }
+                ?? (try? action.target(in: previous))
+            if let pt = clickPt {
+                antiLoop.lastFieldFocusAnchor = pt
+                antiLoop.tabMovedFocusSinceLastText = false
+                if changed, let prevPt = antiLoop.lastTextClickPoint, hypot(pt.x - prevPt.x, pt.y - prevPt.y) > 36.0 {
+                    antiLoop.hadClearOrReturnRecently = false
+                }
+            }
+        } else if action.kind == .key,
+                  let keys = action.keys,
+                  keys.contains(where: { $0.trimmed.uppercased() == "TAB" }),
+                  keys.allSatisfy({ let u = $0.trimmed.uppercased(); return u == "TAB" || u == "SHIFT" }) {
+            antiLoop.hadClearOrReturnRecently = false
+            if let f = frame.ax.focusedFrame, !f.isEmpty {
+                antiLoop.lastFieldFocusAnchor = CGPoint(x: f.midX, y: f.midY)
+                antiLoop.tabMovedFocusSinceLastText = false
+            } else if changed {
+                antiLoop.tabMovedFocusSinceLastText = true
+            }
+        }
+
+        if action.kind == .text {
+            let typedRaw = (action.text ?? "").trimmed
+            let typedClean = typedRaw.lowercased()
+            let isSearchFocused = ["AXSearchField", "AXComboBox"].contains(previous.ax.focusedRole)
+                || ["AXSearchField", "AXComboBox"].contains(role)
+            let isPreviouslyTyped = !typedClean.isEmpty && antiLoop.recentTextHistoryInWindow.contains(typedClean)
+            let matchingAnchorPt = lastClickAnchor.flatMap {
+                ($0.pid == previous.pid && $0.windowID == previous.windowID) ? $0.point : nil
+            }
+            let fieldPtForText: CGPoint? = matchingAnchorPt
+                ?? antiLoop.lastFieldFocusAnchor
+                ?? previous.ax.focusedFrame.flatMap { $0.isEmpty ? nil : CGPoint(x: $0.midX, y: $0.midY) }
+            let movedFarFromLastText: Bool = {
+                if antiLoop.tabMovedFocusSinceLastText { return true }
+                guard let prevPt = antiLoop.lastTextClickPoint else { return true }
+                guard let curPt = fieldPtForText else { return false }
+                return hypot(curPt.x - prevPt.x, curPt.y - prevPt.y) > 36.0
+            }()
+            antiLoop.tabMovedFocusSinceLastText = false
+            let isDistinctNonSearchFormCommit = changed
+                && !isSearchFocused
+                && !antiLoop.hadClearOrReturnRecently
+                && !typedClean.isEmpty
+                && !isPreviouslyTyped
+                && movedFarFromLastText
+            if isDistinctNonSearchFormCommit {
+                cycleDetector.noteNonSearchFormTextCommit()
+                antiLoop.hadClearOrReturnRecently = false
+            } else if let prevTyped = antiLoop.lastTypedQuery,
+                      prevTyped.windowKey == surfaceKey,
+                      !prevTyped.query.trimmed.isEmpty,
+                      (isSearchFocused
+                       || prevTyped.isSearchField
+                       || !movedFarFromLastText
+                       || (!typedClean.isEmpty && typedClean == prevTyped.query.trimmed.lowercased())) {
+                recordDeadEndQueryForRun(
+                    prevTyped.query,
+                    windowKey: surfaceKey,
+                    isConversationalQA: isConversationalQA,
+                    antiLoop: &antiLoop,
+                    history: &history
+                )
+            }
+            if !typedClean.isEmpty {
+                antiLoop.recentTextHistoryInWindow.insert(typedClean)
+                antiLoop.lastTypedQuery = (surfaceKey, typedRaw, fieldPtForText, isSearchFocused)
+            }
+            if let cp = fieldPtForText {
+                antiLoop.lastTextClickPoint = cp
+            }
+        } else if Self.isClearEditorKey(action) {
+            antiLoop.hadClearOrReturnRecently = true
+            if let prevTyped = antiLoop.lastTypedQuery,
+               prevTyped.windowKey == surfaceKey,
+               !prevTyped.query.trimmed.isEmpty {
+                recordDeadEndQueryForRun(
+                    prevTyped.query,
+                    windowKey: surfaceKey,
+                    isConversationalQA: isConversationalQA,
+                    antiLoop: &antiLoop,
+                    history: &history
+                )
+                antiLoop.lastTypedQuery = nil
+            }
+        } else if action.kind == .key,
+                  action.keys?.contains(where: { $0.uppercased() == "RETURN" || $0.uppercased() == "ENTER" }) == true {
+            antiLoop.hadClearOrReturnRecently = true
+        }
+
+        // Only genuine non-editor, non-chrome substantive progress resets anti-loop counters.
+        let isRealWorkspaceAdvance = changed && feedback.progressTier == .substantive && !isEditorLocal && !isNavigationChromePrep
+        if isRealWorkspaceAdvance {
+            antiLoop.resetOnRealWorkspaceAdvance()
+        } else if !isConditionalWait,
+                  [.click, .clickElement].contains(action.kind),
+                  (feedback.progressTier != .substantive || isNavigationChromePrep) {
+            antiLoop.cumulativePrepClicksInWindow += 1
+        }
+
+        // Grant at most 1 forward-AX-turnover grace for legitimate nested menus.
+        if !isConditionalWait && !practiceMode && !antiLoop.forwardAXGraceUsed,
+           feedback.progressTier == .controlOnly,
+           [.click, .clickElement].contains(action.kind),
+           changed,
+           cycleDetector.prepOscillationCount == 0,
+           !cycleDetector.didRevisitPrepClusterThisStep {
+            let hasNonTrivialAX = previous.ax.nonWindowControlCount >= 3 && frame.ax.nonWindowControlCount >= 3
+            if hasNonTrivialAX {
+                let jaccard = ActionFeedback.jaccard(
+                    ActionFeedback.workAXSet(from: previous.ax),
+                    ActionFeedback.workAXSet(from: frame.ax)
+                )
+                if jaccard < 0.70 {
+                    antiLoop.forwardAXGraceUsed = true
+                }
+            }
+        }
+
+        var warnedBurstThisStep = false
+        if prepOscLoopTriggered && !practiceMode {
+            antiLoop.cycleBreakCountSinceLastWorkspaceAdvance += 1
+            warnedBurstThisStep = true
+        }
+
+        if !isConditionalWait && !practiceMode {
+            if cycleDetector.distinctPrepStreak == 9 || cycleDetector.sameStripPrepStreak == 8 {
+                let clusterPts = cycleDetector.recentPrepClusterPoints(in: frame.bounds)
+                if !clusterPts.isEmpty {
+                    policy.lockOscillatingCycle(points: clusterPts, in: frame)
+                }
+                cancelPostActionSpeculativeTurn()
+                history.append("【连续准备操作停滞锁止】已在当前窗口连续点击工具栏/标签页等准备控件（streak=\(cycleDetector.distinctPrepStreak)，同条带=\(cycleDetector.sameStripPrepStreak)）但未推进核心目标，已锁定近期反复点击区域；请改用快捷键（如 close / CMD+W 或 ESC）、直接操作正文区域，或调用 ask 向用户确认。")
+                measure("cycle.prep_strip_lock", verifyStart, "连续准备点击停滞锁止（streak=\(cycleDetector.distinctPrepStreak), strip=\(cycleDetector.sameStripPrepStreak)）", frame: frame)
+                warnedBurstThisStep = true
+            } else if !prepOscLoopTriggered &&
+                      cycleDetector.distinctPrepStreak >= 7 &&
+                      (cycleDetector.distinctPrepStreak == 7 || cycleDetector.distinctPrepStreak % 3 == 0) {
+                history.append("已连续多步调整界面选项但正文/画布尚未产生目标变化：若工具已就绪请开始绘制/输入正文；若受阻请 ask；严禁未经核实触发发送、删除或支付。")
+                measure("cycle.distinct_prep_hint", verifyStart, "连续 \(cycleDetector.distinctPrepStreak) 步独立准备控件零产出，注入中性诊断提示", frame: frame)
+                warnedBurstThisStep = true
+            }
+        }
+        if warnedBurstThisStep {
+            antiLoop.prepWarningBurstsInWindow += 1
+        }
+
+        activeRunStallSnapshot.distinctPrepStreak = cycleDetector.distinctPrepStreak
+        activeRunStallSnapshot.sameStripPrepStreak = cycleDetector.sameStripPrepStreak
+        activeRunStallSnapshot.prepOscillationCount = cycleDetector.prepOscillationCount
+        activeRunStallSnapshot.ineffective = policy.ineffective
+
+        if SpeedProfile.current == .ultraFast && !practiceMode && !isConditionalWait {
+            let distinctLimit = 12 + (antiLoop.forwardAXGraceUsed ? 2 : 0)
+            let hasCorroborator = cycleDetector.prepOscillationCount >= 1
+                || policy.blockedRepeatCount >= 1
+                || policy.ineffective >= 2
+                || cycleDetector.sameStripPrepStreak >= 8
+            let trigger1 = antiLoop.cycleBreakCountSinceLastWorkspaceAdvance >= 2
+            let trigger2 = (cycleDetector.distinctPrepStreak >= 10 && hasCorroborator)
+                || cycleDetector.distinctPrepStreak >= distinctLimit
+            let trigger3 = antiLoop.prepWarningBurstsInWindow >= 2 && antiLoop.cumulativePrepClicksInWindow >= 13
+            if trigger1 || trigger2 || trigger3 {
+                cancelPostActionSpeculativeTurn()
+                measure(
+                    "cycle.hard_circuit_breaker",
+                    verifyStart,
+                    "极速模式防死循环熔断触发（breaks=\(antiLoop.cycleBreakCountSinceLastWorkspaceAdvance), streak=\(cycleDetector.distinctPrepStreak), strip=\(cycleDetector.sameStripPrepStreak), osc=\(cycleDetector.prepOscillationCount), bursts=\(antiLoop.prepWarningBurstsInWindow), cum=\(antiLoop.cumulativePrepClicksInWindow)）",
+                    frame: frame
+                )
+                return "在当前窗口已连续多步重复操作但未推进目标，已自动暂停以避免死循环；请直接告诉我下一步要怎么做，或说明准确的页面位置。"
+            }
+        }
+        return nil
+    }
+
+    private func releaseSpeechOwnedGatePauseIfNeeded(priorPause: SpeechPause?, softOnly: Bool = false) {
+        guard pending == nil,
+              let pause = priorPause,
+              let gate = pause.gate,
+              gate === liveDispatchGate else { return }
+        let resumed = softOnly
+            ? gate.resumeSoftPause(ifMatching: pause.ticket)
+            : gate.resume(ifMatching: pause.ticket)
+        if resumed {
+            if acousticPause?.gate === gate && acousticPause?.ticket == pause.ticket {
+                acousticPause = nil
+            }
+            if pendingHTTPPause?.gate === gate && pendingHTTPPause?.ticket == pause.ticket {
+                pendingHTTPPause = nil
+            }
+            softFreeze.clearFreezeOnCommand()
+        }
+    }
+
+    private func cancelWebRTCSoftPauseCeiling() {
+        webrtcSoftPauseCeilingTask?.cancel()
+        webrtcSoftPauseCeilingTask = nil
+    }
+
+    private func armWebRTCSoftPauseCeiling(
+        gate: LiveDispatchGate,
+        ticket: LiveDispatchGate.PauseTicket,
+        delayMs: Int = 4800
+    ) {
+        cancelWebRTCSoftPauseCeiling()
+        webrtcSoftPauseCeilingTask = Task { @MainActor [weak self, weak gate] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, let gate else { return }
+            self.webrtcSoftPauseCeilingTask = nil
+            guard self.busy, gate === self.liveDispatchGate else { return }
+            if gate.resumeSoftPause(ifMatching: ticket) {
+                if self.acousticPause?.gate === gate && self.acousticPause?.ticket == ticket {
+                    self.acousticPause = nil
+                }
+                self.softFreeze.clearFreezeOnCommand()
+                self.voiceEvent("live.gate.soft_ceiling", "WebRTC 软暂停超过 \(delayMs)ms 安全上限，自动释放恢复执行")
+            }
+        }
+    }
+
+    private func refreshWebRTCSoftPauseCeilingIfActive() {
+        guard webrtcSoftPauseCeilingTask != nil,
+              let pause = acousticPause,
+              pause.ticket.kind == .soft,
+              let gate = pause.gate,
+              gate === liveDispatchGate,
+              gate.isSoftPaused else { return }
+        armWebRTCSoftPauseCeiling(gate: gate, ticket: pause.ticket)
+    }
+
+    private func executeLocalPartialHardStop(phrase: String, epoch: Int) {
+        _ = RealtimeInterruptBus.shared.signalVoiceInterrupt()
+        cancelWebRTCSoftPauseCeiling()
+        epochClaimLedger.abortAllStreamingPlans()
+        activeAdoptedSpeculativePlan?.cancel()
+        activeAdoptedSpeculativePlan = nil
+        speculativeBuffer.discardAll()
+        cancelPostActionSpeculativeTurn()
+        resetMidSpeechPreExecution()
+        lastSpeechOnset = nil
+        cancelEarlyLaunch()
+        earlyDispatchedLiveTurn = nil
+        webrtc.visualWatchCoordinator.revoke(reason: .stop)
+        if let card = pending {
+            respond(false, card: card.id)
+            showBanner("已通过语音取消本次确认。")
+            voiceEvent("review.voice_cancel", "实时部分转写取消确认卡：\(phrase.redacted.compact)")
+        }
+        liveDispatchGate?.cancel()
+        interruptSpeech(replacing: false, partial: true)
+        voiceEvent("live.stop.partial_local", "本地 <120ms 部分转写硬停 (epoch=\(epoch))：\(phrase.redacted.compact)")
+    }
+
     private func surfacePhoneticMatches(
         for frame: Observation,
         goal: String,
-        isEphemeral: Bool? = nil
-    ) -> (matches: [PhoneticMatch], candidates: [VisibleCandidateInput], snapshot: VisibleTextSnapshot?) {
+        isEphemeral: Bool? = nil,
+        includeBlockerOptions: Bool = false
+    ) -> (matches: [PhoneticMatch], candidates: [VisibleCandidateInput], snapshot: VisibleTextSnapshot?, blockerMatchLabels: Set<String>) {
         let eph = isEphemeral ?? isEphemeralSurface(frame)
-        guard !practiceMode, !eph else { return ([], [], nil) }
+        guard !practiceMode, !eph else { return ([], [], nil, []) }
         let warmSnap = visibleTextCache.snapshot(for: frame, isEphemeral: eph)
         var candidates = VisibleTextSnapshot.mergedCandidates(frame: frame, snapshot: warmSnap)
         for chunk in frame.ax.windowTitle.split(whereSeparator: { " -—|·•/\\()[]（）【】".contains($0) }) {
@@ -2164,8 +2687,21 @@ final class Session: ObservableObject {
                 candidates.append(VisibleCandidateInput(label: cleanTitle, source: .ax, unitRect: nil))
             }
         }
-        let matches = PhoneticMatcher.match(goal: goal, candidates: candidates, maxResults: 5)
-        return (matches, candidates, warmSnap)
+        var matchPool = candidates
+        var blockerLabelSet = Set<String>()
+        if includeBlockerOptions,
+           let blocker = workingMemory.activeThread?.pendingIntent?.blocker ?? workingMemory.activeThread?.lastAnsweredBlocker?.question,
+           !blocker.trimmed.isEmpty {
+            let existingLower = Set(candidates.map { $0.label.lowercased() })
+            let blockerCandidates = PhoneticMatcher.extractBlockerOptionCandidates(from: blocker)
+            for bc in blockerCandidates where !existingLower.contains(bc.label.lowercased()) {
+                matchPool.append(bc)
+                blockerLabelSet.insert(bc.label)
+            }
+        }
+        let matches = PhoneticMatcher.match(goal: goal, candidates: matchPool, maxResults: 5)
+        let matchedBlockerLabels = Set(matches.map(\.label).filter { blockerLabelSet.contains($0) })
+        return (matches, candidates, warmSnap, matchedBlockerLabels)
     }
 
     private func cancelBackgroundOCRPrewarm() {
@@ -3053,7 +3589,12 @@ final class Session: ObservableObject {
         webrtc.contextProvider = LiveCoordinatorContextProvider(
             isHostTaskBusy: { [weak self] in
                 guard let self else { return false }
-                return self.busy || self.pending != nil
+                return self.busy
+                    || self.pending != nil
+                    || self.liveJob != nil
+                    || !self.liveQueue.isEmpty
+                    || self.liveQueue.hasPaused
+                    || self.liveState.current?.phase == .paused
             },
             hasPendingReviewCard: { [weak self] in
                 self?.pending != nil
@@ -3216,7 +3757,7 @@ final class Session: ObservableObject {
             if hasActiveHeld {
                 _ = self.softFreeze.handleSpeechActivity(
                     active: true,
-                    ticks: DispatchTime.now().uptimeNanoseconds,
+                    ticks: speechNow,
                     busy: self.busy,
                     hasHeldInput: true,
                     protectsDictation: self.speechCommands.protectsDictation
@@ -3226,6 +3767,30 @@ final class Session: ObservableObject {
                 if self.pauseGateCancellingNoiseCheck(soft: false) != nil {
                     self.discardActiveBatch(reason: "检测到新语音")
                     self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
+                }
+            } else if self.busy {
+                _ = self.softFreeze.handleSpeechActivity(
+                    active: true,
+                    ticks: speechNow,
+                    busy: true,
+                    hasHeldInput: false,
+                    protectsDictation: self.speechCommands.protectsDictation
+                )
+                if !self.softFreeze.degradedToPartialOnly {
+                    let isSoft = (self.pending == nil && !self.strictForRun)
+                    if let ticket = self.pauseGateCancellingNoiseCheck(soft: isSoft) {
+                        if !isSoft {
+                            self.discardActiveBatch(reason: "检测到新语音")
+                            self.voiceEvent("live.gate.pause", "检测到新语音，立即冻结待派发操作")
+                        } else {
+                            if let gate = self.liveDispatchGate {
+                                self.armWebRTCSoftPauseCeiling(gate: gate, ticket: ticket)
+                            }
+                            self.voiceEvent("live.gate.soft_pause", "极速模式忙时语音起音，软暂停待派发操作（保留批处理与世代）")
+                        }
+                    }
+                } else {
+                    self.voiceEvent("live.gate.soft_pause_degraded", "已降级为部分转写触发暂停，跳过纯起音软暂停")
                 }
             } else {
                 self.voiceEvent("live.speech_began.non_pausing", "极速模式语音起音不冻结当前执行，等待显式指令或硬停")
@@ -3244,7 +3809,11 @@ final class Session: ObservableObject {
 
         case .speechEnded:
             guard self.listening else { return }
+            self.cancelWebRTCSoftPauseCeiling()
             let hasActiveHeld = self.heldInput.hasHeldInput || self.webrtc.hasHeldMouseButton || self.visualFollowController.isActive
+            // Carbon P0: Do NOT arm the 380ms noiseRecoveryDelayMs timer on WebRTC `.speechEnded`
+            // when `webrtc.awaitingLiveDecision == true`; instead keep a bounded 2800ms safety ceiling
+            // while `.turnSettled`/`.intentResolved`/`.ignore`/`.status` owns primary release.
             _ = self.softFreeze.handleSpeechActivity(
                 active: false,
                 ticks: DispatchTime.now().uptimeNanoseconds,
@@ -3252,6 +3821,17 @@ final class Session: ObservableObject {
                 hasHeldInput: hasActiveHeld,
                 protectsDictation: self.speechCommands.protectsDictation
             )
+            if self.busy, let gate = self.liveDispatchGate, gate.isSoftPaused {
+                if self.webrtc.awaitingLiveDecision {
+                    if let pause = self.acousticPause,
+                       pause.gate === gate,
+                       pause.ticket.kind == .soft {
+                        self.armWebRTCSoftPauseCeiling(gate: gate, ticket: pause.ticket, delayMs: 2800)
+                    }
+                } else {
+                    self.releaseSpeechOwnedGatePauseIfNeeded(priorPause: self.acousticPause, softOnly: true)
+                }
+            }
             self.liveSampler.suppressSpeechCapture = self.busy
             self.liveSampler.request(.speechEnd)
 
@@ -3268,8 +3848,38 @@ final class Session: ObservableObject {
                     self.pendingSpeechFlushTask?.cancel()
                 }
             }
+            if !text.trimmed.isEmpty {
+                self.refreshWebRTCSoftPauseCeilingIfActive()
+                let hasActiveHeld = self.heldInput.hasHeldInput || self.webrtc.hasHeldMouseButton || self.visualFollowController.isActive
+                if self.busy && !hasActiveHeld &&
+                   self.softFreeze.handlePartialText(text, busy: true, hasHeldInput: false, protectsDictation: self.speechCommands.protectsDictation) {
+                    let isSoft = (self.pending == nil && !self.strictForRun)
+                    if let ticket = self.pauseGateCancellingNoiseCheck(soft: isSoft) {
+                        if !isSoft {
+                            self.discardActiveBatch(reason: "检测到新语音")
+                        } else if let gate = self.liveDispatchGate {
+                            self.armWebRTCSoftPauseCeiling(gate: gate, ticket: ticket)
+                        }
+                    }
+                }
+            }
 
         case .earlyPartial(let epoch, let partial):
+            if !partial.trimmed.isEmpty {
+                self.refreshWebRTCSoftPauseCeilingIfActive()
+                let hasActiveHeld = self.heldInput.hasHeldInput || self.webrtc.hasHeldMouseButton || self.visualFollowController.isActive
+                if self.busy && !hasActiveHeld &&
+                   self.softFreeze.handlePartialText(partial, busy: true, hasHeldInput: false, protectsDictation: self.speechCommands.protectsDictation) {
+                    let isSoft = (self.pending == nil && !self.strictForRun)
+                    if let ticket = self.pauseGateCancellingNoiseCheck(soft: isSoft) {
+                        if !isSoft {
+                            self.discardActiveBatch(reason: "检测到新语音")
+                        } else if let gate = self.liveDispatchGate {
+                            self.armWebRTCSoftPauseCeiling(gate: gate, ticket: ticket)
+                        }
+                    }
+                }
+            }
             self.handleLiveEarlyPartial(epoch: epoch, partial: partial)
 
         case .earlyClause(let epoch, let clause, let anchor):
@@ -3281,8 +3891,13 @@ final class Session: ObservableObject {
             self.liveSampler.request(.speech)
             self.voiceEvent("live.prefetch", "500ms 只读抓图预热 · epoch=\(epoch)")
 
-        case .hardStop(let phrase, _):
+        case .hardStop(let phrase, let epoch):
             guard self.listening else { return }
+            self.cancelWebRTCSoftPauseCeiling()
+            if epoch > 0 && epoch == self.lastLocalPartialStopEpoch && !self.busy && self.liveJob == nil && self.pending == nil {
+                return
+            }
+            if epoch > 0 { self.lastLocalPartialStopEpoch = epoch }
             self.epochClaimLedger.abortAllStreamingPlans()
             self.activeAdoptedSpeculativePlan?.cancel()
             self.activeAdoptedSpeculativePlan = nil
@@ -3332,6 +3947,7 @@ final class Session: ObservableObject {
             self.voiceEvent("live.surface", "实时本地对话面 · epoch=\(epoch)")
 
         case .softPauseReleased(let epoch):
+            self.cancelWebRTCSoftPauseCeiling()
             self.softFreeze.clearFreezeOnCommand()
             if self.liveDispatchGate?.isSoftPaused == true {
                 self.liveDispatchGate?.resumeSoftPause()
@@ -3344,10 +3960,14 @@ final class Session: ObservableObject {
         case .turnSettled(let epoch):
             if epoch > 0 { self.lastUnifiedTurnSettledEpoch = epoch }
             guard self.listening else { return }
+            self.cancelWebRTCSoftPauseCeiling()
             if !self.webrtc.awaitingLiveDecision {
                 self.replyAtSpeechStart = nil
                 self.softFreeze.clearFreezeOnCommand()
-                if self.liveDispatchGate?.isPaused == true {
+                if self.liveDispatchGate?.isSoftPaused == true {
+                    self.liveDispatchGate?.resumeSoftPause()
+                    self.voiceEvent("live.gate.resume_soft", "语音轮次结束且无打断，释放软暂停继续执行")
+                } else if self.liveDispatchGate?.isPaused == true {
                     self.liveDispatchGate?.resume()
                     self.voiceEvent("live.gate.resume", "语音轮次结束且无打断，核对画面后恢复执行")
                 }
@@ -3386,6 +4006,7 @@ final class Session: ObservableObject {
             }
 
         case .intentResolved(let outcome):
+            self.cancelWebRTCSoftPauseCeiling()
             if let liveReq = outcome.liveRequest {
                 self.handleLiveRequest(liveReq, requireActiveRoute: true)
                 return
@@ -3394,6 +4015,13 @@ final class Session: ObservableObject {
             case .ignore:
                 self.cancelEarlyDispatchForEpoch(outcome.epoch)
                 self.softFreeze.recordAmbientIgnored(busy: self.busy)
+                if !self.webrtc.awaitingLiveDecision {
+                    if self.liveDispatchGate?.isSoftPaused == true {
+                        self.liveDispatchGate?.resumeSoftPause()
+                    } else if self.liveDispatchGate?.isPaused == true {
+                        self.liveDispatchGate?.resume()
+                    }
+                }
                 self.voiceEvent(
                     "live.ignored",
                     "实时通道忽略(\(outcome.reason ?? "ignored"), epoch=\(outcome.epoch))：\(outcome.utterance.redacted.compact)"
@@ -3428,6 +4056,14 @@ final class Session: ObservableObject {
                         isQuestion: false,
                         isEphemeral: ephemeralSurface
                     )
+                }
+                if !self.webrtc.awaitingLiveDecision {
+                    self.softFreeze.clearFreezeOnCommand()
+                    if self.liveDispatchGate?.isSoftPaused == true {
+                        self.liveDispatchGate?.resumeSoftPause()
+                    } else if self.liveDispatchGate?.isPaused == true {
+                        self.liveDispatchGate?.resume()
+                    }
                 }
                 self.voiceEvent("live.chat_only", "实时通道静默对话回复 · epoch=\(outcome.epoch)")
 
@@ -3611,9 +4247,15 @@ final class Session: ObservableObject {
         // additive continuation ("然后看到399就暂停") or status check ("你在找什么"), resume immediately
         // instead of freezing execution for 5+ seconds until speech_stopped.
         if busy, pending == nil, !strictForRun, liveDispatchGate?.isPaused == true,
+           !activeRunStallSnapshot.isStalledOrLooping,
            LiveEarlyClauseGate.isAdditiveOrStatusPartial(partial) {
+            cancelWebRTCSoftPauseCeiling()
             softFreeze.clearFreezeOnCommand()
-            liveDispatchGate?.resume()
+            if liveDispatchGate?.isSoftPaused == true {
+                liveDispatchGate?.resumeSoftPause()
+            } else {
+                liveDispatchGate?.resume()
+            }
             voiceEvent("live.gate.resume_additive", "识别为追加或询问语流，低风险任务继续推进")
         }
         guard !busy, liveJob == nil, liveQueue.isEmpty,
@@ -4476,7 +5118,24 @@ final class Session: ObservableObject {
             if incoming.decision.kind != .ignore { resetReplyDirection() }
         }
         liveState.expireIfIdle()
-        var request = liveState.continuing(incoming)
+        let shouldAttachAwaiting: Bool = {
+            guard !busy,
+                  liveState.current?.phase == .awaitingUser,
+                  incoming.decision.kind == .delegate,
+                  incoming.decision.relation == nil else {
+                return false
+            }
+            let classified = TaskThreadRouter.classify(
+                utterance: incoming.utterance,
+                activeThread: workingMemory.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: realOSFrontApp()?.id ?? "",
+                currentMemoryEpoch: workingMemory.memoryEpoch
+            )
+            return classified == .confirmContinue || classified == .refineConstraint
+        }()
+        var request = liveState.continuing(incoming, attachAwaitingUser: shouldAttachAwaiting)
         let shouldDiscardOpaque = !request.decision.controlsReply && OpaqueTaskContext.shouldDiscard(
             for: request.utterance,
             previousGoal: activeGoal,
@@ -4510,10 +5169,16 @@ final class Session: ObservableObject {
                 busy: true,
                 apps: apps,
                 frontAppBundle: currentTarget?.id ?? "",
-                frontAppName: currentApp
+                frontAppName: currentApp,
+                isEphemeral: isCurrentFrontSurfaceEphemeral()
             )
+            cancelWebRTCSoftPauseCeiling()
             softFreeze.clearFreezeOnCommand()
-            liveDispatchGate?.resume()
+            if liveDispatchGate?.isSoftPaused == true {
+                liveDispatchGate?.resumeSoftPause()
+            } else {
+                liveDispatchGate?.resume()
+            }
             lastSpeechOnset = nil
             webrtc.complete(request, state: .completed, outcome: "正在继续执行当前任务。", steps: 0, memoryDelta: consumeLiveMemoryDelta())
             recordLiveDialog(request, delivered: "正在继续执行当前任务。")
@@ -4642,9 +5307,58 @@ final class Session: ObservableObject {
                 voiceEvent("live.echo_refusal_promoted", "拦截实时通道重复发送拒答，转为视觉规划执行：\(utt.redacted.compact)")
             }
         }
+        // Mid-run busy `.answer` correction/stall fallback: never silently resume a broken loop,
+        // while keeping status/interrogative/chitchat/assistant-surface queries out of `.steer`.
+        let isStatusQueryText: (String) -> Bool = { text in
+            let markers = ["干嘛", "做什么", "怎么了", "卡住", "进度"]
+            return markers.contains(where: { text.contains($0) })
+        }
+        let isStatusOrInterrogativeText: (String) -> Bool = { text in
+            if text.contains("?") || text.contains("？") { return true }
+            let trimmedEnd = text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "，,。！!…")))
+            if ["吗", "呢", "么"].contains(where: { trimmedEnd.hasSuffix($0) }) { return true }
+            if isStatusQueryText(text) { return true }
+            if SpeechCommands.isConversationalSpeech(text) && !SpeechCommands.isInstruction(text, hasContext: true) {
+                return true
+            }
+            return false
+        }
+        if busy,
+           request.decision.kind == .answer,
+           !request.decision.controlsReply,
+           request.decision.topic != .status {
+            let utt = request.utterance.trimmed
+            let canPromoteStalledAnswer = activeRunStallSnapshot.isStalledOrLooping
+                && utt.count >= 4
+                && AssistantSurface.request(utt) == nil
+                && !TaskThreadRouter.isPureConversationalQA(utt, apps: apps)
+                && !isStatusOrInterrogativeText(utt)
+                && !LiveSpeechContinuity.isVisualVerificationQuestion(utt, apps: apps)
+            let shouldPromoteBusyAnswer = !utt.isEmpty && (
+                SpeechSteering.isCorrectionIntent(utt)
+                || BusyInterruptionRouter.isUrgentSteerIntent(utt)
+                || canPromoteStalledAnswer
+            )
+            if shouldPromoteBusyAnswer {
+                let taken = webrtc.takeOver(request, goal: utt)
+                request = LiveRequest(
+                    id: taken.id,
+                    epoch: taken.epoch,
+                    utterance: taken.utterance,
+                    decision: LiveDecision(kind: .steer, text: utt, relation: .correct),
+                    callID: taken.callID,
+                    anchor: taken.anchor,
+                    resumeFrom: taken.resumeFrom
+                )
+                promotedByEchoRefusalGuard = true
+                voiceEvent("live.busy_answer_promoted_steer", "运行中/停滞态回答改判为抢占纠偏：\(utt.redacted.compact)")
+            }
+        }
         switch request.decision.kind {
         case .pause: return
         case .ignore:
+            cancelWebRTCSoftPauseCeiling()
             cancelEarlyLaunch()
             if let early = earlyDispatchedLiveTurn, early.epoch == request.epoch {
                 earlyDispatchedLiveTurn = nil
@@ -4654,15 +5368,19 @@ final class Session: ObservableObject {
                 }
             }
             webrtc.complete(request, state: .completed, outcome: "已静默忽略", steps: 0)
+            softFreeze.recordAmbientIgnored(busy: busy)
             if !webrtc.awaitingLiveDecision {
-                softFreeze.clearFreezeOnCommand()
-                if liveDispatchGate?.isPaused == true {
+                if liveDispatchGate?.isSoftPaused == true {
+                    liveDispatchGate?.resumeSoftPause()
+                    voiceEvent("live.gate.resume_soft", "环境杂音或维持现状，释放软暂停恢复后台任务")
+                } else if liveDispatchGate?.isPaused == true {
                     liveDispatchGate?.resume()
                     voiceEvent("live.gate.resume", "环境杂音或维持现状，恢复后台任务")
                 }
             }
             return
         case .answer, .ask, .status:
+            cancelWebRTCSoftPauseCeiling()
             cancelEarlyLaunch()
             if let early = earlyDispatchedLiveTurn, early.epoch == request.epoch {
                 earlyDispatchedLiveTurn = nil
@@ -4679,9 +5397,17 @@ final class Session: ObservableObject {
                 return
             }
             var replyText = request.reply(in: liveState, queued: liveQueue.count)
-            let isStatusOverride = request.decision.kind == .status ||
-                (request.decision.kind == .answer && request.decision.topic == .status)
-            if isStatusOverride, liveState.current?.phase == .completed,
+            let isStatusOverride = request.decision.kind == .status
+                || (request.decision.kind == .answer && request.decision.topic == .status)
+                || (request.decision.kind == .answer
+                    && busy
+                    && activeRunStallSnapshot.isStalledOrLooping
+                    && isStatusQueryText(request.utterance.trimmed))
+            let isStalledStatusHold = isStatusOverride && busy && activeRunStallSnapshot.isStalledOrLooping
+            if isStalledStatusHold {
+                let surfaceLabel = currentApp.isEmpty ? "当前窗口" : currentApp
+                replyText = "当前任务在「\(surfaceLabel)」连续多步未推进（疑似停滞或循环），已先暂停等待你指示；请直接说明要改做什么，或说「继续」/「停」。"
+            } else if isStatusOverride, liveState.current?.phase == .completed,
                !replyText.isEmpty, replyText == lastCompletedStatusEcho {
                 let noInApp = liveState.current?.inAppEffectCount == 0 &&
                     liveState.current?.wasLaunchOnly != true &&
@@ -4697,7 +5423,7 @@ final class Session: ObservableObject {
             }
             result = replyText
             lastSpeechOnset = nil
-            let ask = request.decision.kind == .ask
+            let ask = request.decision.kind == .ask || isStalledStatusHold
             let appTarget = liveFrontApp()
             let appName = appTarget?.name ?? (currentApp.isEmpty ? "桌面" : currentApp)
             let appBundle = appTarget?.id ?? currentTarget?.id ?? ""
@@ -4775,14 +5501,27 @@ final class Session: ObservableObject {
                 }
                 refreshCloudSafeHotwords()
             }
-            if !webrtc.awaitingLiveDecision {
+            if isStalledStatusHold {
+                if let gate = liveDispatchGate {
+                    if gate.isSoftPaused {
+                        _ = gate.escalateSoftPauseToHardInvalidation()
+                    } else if !gate.isHardPaused {
+                        _ = gate.pause()
+                    }
+                }
+                voiceEvent("live.status.stalled_hold", "活跃任务处于停滞/循环态，汇报状态后保持冻结等待指示")
+            } else if !webrtc.awaitingLiveDecision {
                 softFreeze.clearFreezeOnCommand()
-                if liveDispatchGate?.isPaused == true {
+                if liveDispatchGate?.isSoftPaused == true {
+                    liveDispatchGate?.resumeSoftPause()
+                    voiceEvent("live.gate.resume_soft", "插话为纯问答，释放软暂停恢复后台任务")
+                } else if liveDispatchGate?.isPaused == true {
                     liveDispatchGate?.resume()
                     voiceEvent("live.gate.resume", "插话为纯问答，恢复后台任务")
                 }
             }
         case .cancel:
+            cancelWebRTCSoftPauseCeiling()
             cancelEarlyLaunch()
             lastSpeechOnset = nil
             resetLogicalSendTaskContext()
@@ -5012,8 +5751,44 @@ final class Session: ObservableObject {
                 queuedRequest = webrtc.takeOver(request, goal: goal)
                 receiptHandledByTakeOver = true
             } else if replaces && hasActiveWork {
+                cancelWebRTCSoftPauseCeiling()
                 liveDispatchGate?.cancel()
-                interruptSpeech(replacing: true)
+                interruptSpeech(replacing: true, note: "实时语音插话更新目标：\(request.utterance.redacted.compact)")
+                workingMemory.activeThread?.executionCarryover.resetAll()
+            } else if hasBusyWork && !replaces && request.decision.kind == .delegate && {
+                let utt = request.utterance.trimmed
+                guard !utt.isEmpty else { return false }
+                guard !Self.hasExplicitSequentialQueueLead(utt) else { return false }
+                if BusyInterruptionRouter.isUrgentSteerIntent(utt) {
+                    return true
+                }
+                if request.decision.needsIntentReview || activeRunStallSnapshot.isStalledOrLooping {
+                    return true
+                }
+                if request.decision.relation != .new {
+                    let mode = TaskThreadRouter.classify(
+                        utterance: utt,
+                        activeThread: workingMemory.activeThread,
+                        busy: true,
+                        apps: apps,
+                        frontAppBundle: realOSFrontApp()?.id ?? "",
+                        currentMemoryEpoch: workingMemory.memoryEpoch
+                    )
+                    if mode == .correctionFeedback || mode == .refineConstraint {
+                        return true
+                    }
+                }
+                if LiveSpeechContinuity.isVisualVerificationQuestion(utt, apps: apps) && activeRunStallSnapshot.isScrollingOrBrowsing {
+                    return true
+                }
+                return false
+            }() {
+                effectiveReplacing = true
+                cancelWebRTCSoftPauseCeiling()
+                liveDispatchGate?.cancel()
+                interruptSpeech(replacing: true, note: "实时语音插话更新目标：\(request.utterance.redacted.compact)")
+                workingMemory.activeThread?.executionCarryover.resetAll()
+                voiceEvent("live.mid_run_steer_promoted", "运行中实时委托改判为抢占纠偏：\(request.utterance.redacted.compact)")
             } else if replaces && !shouldDiscardOpaque && (hasActiveWork || liveState.current?.phase.resumable == true) {
                 preserveLogicalSendTaskOnNextRun = true
             } else if request.decision.kind == .delegate {
@@ -5400,6 +6175,11 @@ final class Session: ObservableObject {
             self.openAILiveStreamOwner = nil
             self.lastUnifiedSpeechBeganEpoch = -1
             self.lastUnifiedTurnSettledEpoch = -1
+            self.lastLocalPartialStopEpoch = -1
+            self.cancelWebRTCSoftPauseCeiling()
+            let priorPause = self.acousticPause ?? self.pendingHTTPPause
+            self.acousticPause = nil
+            self.pendingHTTPPause = nil
             self.cancelEarlyLaunch()
             self.speculativeBuffer.discardAll()
             self.cancelPostActionSpeculativeTurn()
@@ -5407,6 +6187,8 @@ final class Session: ObservableObject {
             self.webrtc.visualWatchCoordinator.revoke(reason: .endListening)
             if self.liveJob != nil || !self.liveQueue.isEmpty {
                 self.interruptSpeech(replacing: false)
+            } else if self.busy {
+                self.releaseSpeechOwnedGatePauseIfNeeded(priorPause: priorPause)
             }
             self.liveSampler.continuousWebRTCStreamActive = false
             self.liveSampler.stop()
@@ -5640,8 +6422,6 @@ final class Session: ObservableObject {
     private func handleMidSpeechPartial(epoch: Int, partial: String) {
         let clean = partial.trimmed
         guard listening, !clean.isEmpty, !practiceMode else { return }
-        guard SpeedProfile.current == .ultraFast else { return }
-        speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
         if TurboPrivacyPolicy.isLiveSecureInputBlocked() || AudioInputGuard.shared.isScreenLocked {
             speculativeBuffer.discardAll()
             cancelPostActionSpeculativeTurn()
@@ -5650,12 +6430,21 @@ final class Session: ObservableObject {
             VisualSearch.clearCache(reason: "secure_or_locked")
             return
         }
-        if SpeechBargeIn.isStop(clean, partial: true) || SpeechBargeIn.splitStop(clean, partial: true) != nil {
+        let isLocalStopPartial = SpeechBargeIn.isStop(clean, partial: true)
+            || SpeechBargeIn.splitStop(clean, partial: true) != nil
+            || (pending != nil && LiveLocalPreRouter.isReviewCardCancelPhrase(clean, final: false))
+        if isLocalStopPartial {
             speculativeBuffer.discardAll()
             cancelPostActionSpeculativeTurn()
             resetMidSpeechPreExecution()
+            if (busy || liveJob != nil || pending != nil), epoch != lastLocalPartialStopEpoch {
+                lastLocalPartialStopEpoch = epoch
+                executeLocalPartialHardStop(phrase: clean, epoch: epoch)
+            }
             return
         }
+        guard SpeedProfile.current == .ultraFast else { return }
+        speculativeBuffer.setMaxInFlightSlots(prefs.isBerserkMode ? 4 : 1)
         // L0 frame & KV/connection pre-warm (zero intent regex), throttled >=500ms per epoch.
         let nowInstant = ContinuousClock.now
         let shouldRequestSpeechFrame: Bool = {
@@ -7012,6 +7801,8 @@ final class Session: ObservableObject {
         pendingSoftYieldRefinedGoal = nil
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
+        lastLocalPartialStopEpoch = -1
+        cancelWebRTCSoftPauseCeiling()
         speculativeBuffer.discardAll()
         cancelPostActionSpeculativeTurn()
         epochClaimLedger.reset()
@@ -7079,6 +7870,8 @@ final class Session: ObservableObject {
         pendingSoftYieldRefinedGoal = nil
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
+        lastLocalPartialStopEpoch = -1
+        cancelWebRTCSoftPauseCeiling()
         speculativeBuffer.discardAll()
         cancelPostActionSpeculativeTurn()
         epochClaimLedger.reset()
@@ -7523,6 +8316,12 @@ final class Session: ObservableObject {
             voice.cancel()
             listening=false
             heard=""
+            if busy && pending == nil && backlog.isEmpty && parkedArbitrationTask == nil && !webrtc.awaitingLiveDecision {
+                let priorPause = acousticPause ?? pendingHTTPPause
+                acousticPause = nil
+                pendingHTTPPause = nil
+                releaseSpeechOwnedGatePauseIfNeeded(priorPause: priorPause)
+            }
             if !busy && !backlog.isEmpty {
                 advanceSpeech()
             }
@@ -8442,6 +9241,7 @@ final class Session: ObservableObject {
         pendingSoftYieldRefinedGoal = nil
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
+        cancelWebRTCSoftPauseCeiling()
         speculativeBuffer.discardAll()
         cancelPostActionSpeculativeTurn()
         epochClaimLedger.abortAllStreamingPlans()
@@ -8957,7 +9757,8 @@ final class Session: ObservableObject {
                 busy: true,
                 apps: apps,
                 frontAppBundle: currentTarget?.id ?? "",
-                frontAppName: currentApp
+                frontAppName: currentApp,
+                isEphemeral: isCurrentFrontSurfaceEphemeral()
             )
             lastVoiceInteractionAt = Date()
             softFreeze.clearFreezeOnCommand()
@@ -9488,6 +10289,7 @@ final class Session: ObservableObject {
         httpReplySlots.removeAll()
         recordingHTTP = nil
         openDeviceOnset = nil
+        let priorPause = acousticPause ?? pendingHTTPPause
         pendingHTTPPause = nil
         replyPrefix = nil
         unboundRTCOnset = nil
@@ -9513,6 +10315,8 @@ final class Session: ObservableObject {
         pendingSoftYieldRefinedGoal = nil
         lastUnifiedSpeechBeganEpoch = -1
         lastUnifiedTurnSettledEpoch = -1
+        lastLocalPartialStopEpoch = -1
+        cancelWebRTCSoftPauseCeiling()
         speculativeBuffer.discardAll()
         cancelPostActionSpeculativeTurn()
         activeAdoptedSpeculativePlan?.cancel()
@@ -9528,6 +10332,7 @@ final class Session: ObservableObject {
         softFreeze.resetSession()
         cancelQueuedLive()
         finishLive(.stopped, "已结束聆听")
+        releaseSpeechOwnedGatePauseIfNeeded(priorPause: priorPause)
         liveState.expireIfIdle()
         pendingSpeechFlushTask?.cancel()
         pendingSpeechFlushTask=nil
@@ -9880,12 +10685,13 @@ final class Session: ObservableObject {
                 apps: apps,
                 frontAppBundle: target?.id ?? osFront?.id ?? "",
                 frontAppName: target?.name ?? osFront?.name ?? "",
-                preclassifiedMode: preclassifiedMode
+                preclassifiedMode: preclassifiedMode,
+                isEphemeral: isCurrentFrontSurfaceEphemeral()
             )
             lastRoutedContinuationMode = routed
             if routed != .conversationalQA {
                 if let checkpointHandoff = liveJob?.resumeFrom?.handoffState {
-                    let baseHandoff = (liveJob?.decision.relation == .followUp)
+                    let baseHandoff = (liveJob?.decision.relation == .followUp || liveJob?.resumeFrom?.phase == .awaitingUser)
                         ? checkpointHandoff.forFollowUpInheritance()
                         : checkpointHandoff
                     activeLiveHandoffState = baseHandoff
@@ -9991,6 +10797,7 @@ final class Session: ObservableObject {
         activeRunSawPassiveMotion = false
         activeRunSawMediaPauseControl = false
         lastCompletedStatusEcho = ""
+        activeRunStallSnapshot = .idle
         if let request = liveJob {
             liveState.begin(
                 request,
@@ -9998,6 +10805,15 @@ final class Session: ObservableObject {
                 complex: isExplicitParallelStrategy(),
                 handoffState: activeLiveHandoffState
             )
+            if request.callID == nil {
+                webrtc.announceFastTaskStarted(
+                    jobID: request.id,
+                    epoch: request.epoch,
+                    goal: request.decision.text,
+                    appName: currentApp,
+                    ephemeral: isCurrentFrontSurfaceEphemeral()
+                )
+            }
         }
         capsuleIntentTag=""
         lastThought=""
@@ -10239,6 +11055,8 @@ final class Session: ObservableObject {
         shellController.cancel(attempt: finishedID ?? attempt)
         noiseCheckTask?.cancel()
         noiseCheckTask = nil
+        cancelWebRTCSoftPauseCeiling()
+        activeRunStallSnapshot = .idle
         let recoveredArbitrated = (state != .stopped && scheduleNext) ? pendingArbitratedUtterance : nil
         pendingArbitratedUtterance = nil
         activeParkedArbitrationID = nil
@@ -10268,6 +11086,9 @@ final class Session: ObservableObject {
         let preserveSuspendedThread = !practiceMode && lastRoutedContinuationMode == .conversationalQA
         if state == .completed && !preserveSuspendedThread {
             workingMemory.activeThread?.executionCarryover.cancelAdvisory()
+        } else if state == .question && !practiceMode && !preserveSuspendedThread {
+            workingMemory.activeThread?.executionCarryover.resetPrepStreakForQuestionTurn()
+            workingMemory.activeThread?.executionCarryover.cycleCarryover?.resetPrepStreakForQuestionTurn()
         }
         var endDetails: [String: String] = practiceMode ? [:] : ["result":String(message.redactedForLog.compact.prefix(300)), "state":state.rawValue]
         if !practiceMode && (runTokenUsage.inputTokens > 0 || runTokenUsage.outputTokens > 0 || runTokenUsage.cachedTokens > 0 || runTokenUsage.reasoningTokens > 0) {
@@ -10736,7 +11557,7 @@ extension Session {
             return base
         }
         // Checkpoint context is injected once via `liveJob.hint` (avoid triple-injecting stale summaries).
-        if liveJob?.resumeFrom == nil, !workingMemory.isExpired(), liveJob?.decision.relation != .new {
+        if liveJob?.resumeFrom == nil, !workingMemory.isExpired(), lastRoutedContinuationMode != .newTopicPivot {
             return workingMemory.effectiveGoalText(for: base)
         }
         return base
@@ -12609,6 +13430,8 @@ extension Session {
             (fixedStepCap ?? dynamicBudget.currentBudget) + conditionalWaitBudgetCredits
         }
         var cycleDetector = FastBurstCycleDetector()
+        var antiLoop = RunAntiLoopState(currentWindowKey: Self.windowSurfaceKey(of: frame))
+        activeRunStallSnapshot = .idle
         var strokeHintPending = false
         func invalidateStrokeSequence() {
             cycleDetector.invalidateStrokeSequence()
@@ -12731,6 +13554,10 @@ extension Session {
             }
         }
         func syncCarryoverInPlace() {
+            activeRunStallSnapshot.distinctPrepStreak = cycleDetector.distinctPrepStreak
+            activeRunStallSnapshot.sameStripPrepStreak = cycleDetector.sameStripPrepStreak
+            activeRunStallSnapshot.prepOscillationCount = cycleDetector.prepOscillationCount
+            activeRunStallSnapshot.ineffective = policy.ineffective
             guard !practiceMode, !isConversationalQA, let carryover = workingMemory.activeThread?.executionCarryover else { return }
             carryover.progressCarryover = policy.exportCarryover()
             carryover.cycleCarryover = cycleDetector.exportCarryover()
@@ -12764,7 +13591,14 @@ extension Session {
         // survives continuations (`voice.steer`) and is cancelled strictly on `.newTopicPivot`, `user_stop`, completion, or TTL.
         defer {
             stopPlanBuffer(disarm: true)
-            syncCarryoverInPlace()
+            if self.attempt == id {
+                syncCarryoverInPlace()
+                if case .finished(.question) = self.phase, !practiceMode, !isConversationalQA {
+                    workingMemory.activeThread?.executionCarryover.resetPrepStreakForQuestionTurn()
+                    workingMemory.activeThread?.executionCarryover.cycleCarryover?.resetPrepStreakForQuestionTurn()
+                }
+            }
+            activeRunStallSnapshot = .idle
             fallbackAdvisory?.cancel()
             fallbackAdvisory = nil
             activeResolutionOverride = nil
@@ -13585,6 +14419,7 @@ extension Session {
                 case allStreamedCompleted
                 case streamedReobserve
                 case drawingOnly
+                case finishedQuestion(String)
             }
             func runPlan(
                 _ prov: Provider,
@@ -13670,7 +14505,8 @@ extension Session {
                     let surface = surfacePhoneticMatches(
                         for: frame,
                         goal: authorizationSource,
-                        isEphemeral: isEphemeralPlanSurface
+                        isEphemeral: isEphemeralPlanSurface,
+                        includeBlockerOptions: true
                     )
                     let visibleTerms = surface.snapshot != nil
                         ? Array(surface.candidates.map(\.label).prefix(18))
@@ -13685,6 +14521,10 @@ extension Session {
                         )
                     ) {
                         obsParts.append(phoneticBlock)
+                    }
+                    if !surface.blockerMatchLabels.isEmpty {
+                        let opts = surface.blockerMatchLabels.sorted().joined(separator: "、")
+                        obsParts.append("【待答提问选项同音参考】上述同音候选包含上一轮待答提问选项（\(opts)），请结合当前界面下拉/选项核实后选择。")
                     }
                     if let manifestLine = ReplyManifestFormatter.observationLine(targets: turnStartTargets) {
                         obsParts.append(manifestLine)
@@ -13929,10 +14769,222 @@ extension Session {
                     var sawStandalone = false
                     var deferredSpeech: String? = nil
                 }
+                final class ClaimedStreamSlotBox {
+                    var action: Action? = nil
+                }
                 let replyUIBox = StandaloneReplyUIBox()
+                let claimedSlotBox = ClaimedStreamSlotBox()
                 let streamPlanID = UUID()
                 let streamEpoch = liveJob?.epoch ?? Int(truncatingIfNeeded: speechLedger.activeUtterance.utteranceID)
                 let streamBaseFrame = frame
+                let preStreamPolicy = policy
+                let streamPriorLiveTap = priorLiveTap
+                let streamGoalForCheck = activeGoal
+                let streamDeadQuerySurfaceKey = Self.windowSurfaceKey(of: streamBaseFrame)
+                let streamAntiLoopSnapshot = antiLoop
+                func reconcileStreamedEffectAction(
+                    _ effectAction: Action,
+                    outcome effectOutcome: SerialActionPipeline.SlotOutcome,
+                    previous previousStreamFrame: Observation,
+                    feedback streamFeedback: ActionFeedback,
+                    afterOCR: VisibleTextSnapshot?
+                ) -> (hardExitQuestion: String?, triggeredLoopBreak: Bool) {
+                    let verifyStart = Timeline.Anchor()
+                    let unchangedNote = streamFeedback.evidence == .unchanged
+                        ? "（暂未检测到界面变化，禁止在原地盲目重复点击）"
+                        : ""
+                    history.append("画面反馈：\(streamFeedback.summary)\(unchangedNote)")
+                    if let claimedAct = claimedSlotBox.action, claimedAct.effect {
+                        claimedSlotBox.action = nil
+                        try? policy.before(claimedAct, in: previousStreamFrame)
+                    } else if effectAction.effect {
+                        try? policy.before(effectAction, in: previousStreamFrame)
+                    }
+                    let streamIsEditorLocal = Self.isEditorLocalAction(effectAction, evidence: streamFeedback.evidence)
+                    let streamIsNavChrome = Self.isNavigationChromePrepClick(
+                        action: effectAction,
+                        point: effectOutcome.targetPoint,
+                        hitRole: effectOutcome.targetRole,
+                        in: previousStreamFrame,
+                        evidence: streamFeedback.evidence
+                    )
+                    var streamChanged = false
+                    var streamStagnationErr: Error? = nil
+                    do {
+                        streamChanged = try policy.accept(
+                            streamFeedback,
+                            before: previousStreamFrame,
+                            action: effectAction,
+                            riskLevel: effectOutcome.riskLevel,
+                            targetRole: effectOutcome.targetRole,
+                            targetLabel: effectOutcome.targetLabel,
+                            hitFrame: effectOutcome.hitFrame,
+                            isWindowControlHit: effectOutcome.isWindowControlHit,
+                            progressTier: streamFeedback.progressTier,
+                            isEditorLocalMutation: streamIsEditorLocal,
+                            isNavigationChromePrep: streamIsNavChrome
+                        )
+                    } catch {
+                        streamStagnationErr = error
+                    }
+                    if streamStagnationErr == nil,
+                       [.click, .clickElement].contains(effectAction.kind),
+                       let toggleWarning = policy.toggleRepeatWarningIfNeeded(
+                           for: effectAction,
+                           in: previousStreamFrame,
+                           goal: activeGoal,
+                           targetLabel: effectOutcome.targetLabel
+                       ) {
+                        cancelPostActionSpeculativeTurn()
+                        history.append(toggleWarning)
+                        measure("guard.toggle_repeat_warning", verifyStart, "同坐标第 2 次点击开关状态核对提醒", frame: frame, target: effectOutcome.targetPoint)
+                    }
+                    let streamAfterEph = isEphemeralSurface(frame)
+                    let streamCycleSecureBlocked = TurboPrivacyPolicy.isPrivacyEnforced && frame.ax.secure
+                    let streamCycleVisualSample: [UInt8]? = (frame.effectiveLimitedSharing || streamCycleSecureBlocked || streamAfterEph) ? nil : frame.picture.sample
+                    let streamClickNormPt: CGPoint? = effectOutcome.targetPoint.flatMap { pt in
+                        guard previousStreamFrame.bounds.width > 0, previousStreamFrame.bounds.height > 0 else { return nil }
+                        return CGPoint(
+                            x: min(1.0, max(0.0, (pt.x - previousStreamFrame.bounds.minX) / previousStreamFrame.bounds.width)),
+                            y: min(1.0, max(0.0, (pt.y - previousStreamFrame.bounds.minY) / previousStreamFrame.bounds.height))
+                        )
+                    }
+                    let streamIsChecklistOrRowForward = streamChanged && !streamIsNavChrome &&
+                        [.click, .clickElement].contains(effectAction.kind) &&
+                        ["AXCheckBox", "AXRadioButton", "AXRow", "AXCell", "AXOutlineRow"].contains(effectOutcome.targetRole)
+                    let streamCycleLen = cycleDetector.record(
+                        effectAction,
+                        progressed: streamChanged,
+                        windowKey: FastBurstCycleDetector.windowKey(of: frame),
+                        axDigest: FastBurstCycleDetector.axDigest(of: frame.ax),
+                        visualSample: streamCycleVisualSample,
+                        isHighRisk: false,
+                        progressTier: streamFeedback.progressTier,
+                        workAXSet: ActionFeedback.workAXSet(from: frame.ax),
+                        hasNonTrivialAX: frame.ax.nonWindowControlCount >= 3,
+                        contentTextDigest: afterOCR?.contentTextDigest,
+                        point: effectOutcome.targetPoint,
+                        pointNorm: streamClickNormPt,
+                        evidence: streamFeedback.evidence,
+                        strokeObservation: nil,
+                        strokeBounds: previousStreamFrame.bounds,
+                        isNavigationChromePrep: streamIsNavChrome,
+                        isChecklistOrRowForwardClick: streamIsChecklistOrRowForward
+                    )
+                    let streamIsRealAdvance = streamChanged && streamFeedback.progressTier == .substantive && !streamIsEditorLocal && !streamIsNavChrome
+                    if streamIsRealAdvance {
+                        verifiedProgressInBurst = true
+                        if streamCycleLen == 0 && !isConversationalQA {
+                            workingMemory.activeThread?.executionCarryover.clearProgressLocksOnSubstantiveAdvance()
+                        }
+                    }
+                    let streamRevisitedPrepOsc = cycleDetector.didRevisitPrepClusterThisStep && cycleDetector.prepOscillationCount >= 2
+                    let streamPrepOscLoopTriggered = streamCycleLen >= 2 || streamRevisitedPrepOsc
+                    if streamPrepOscLoopTriggered && !practiceMode {
+                        cancelPostActionSpeculativeTurn()
+                        let oscPeriod = max(streamCycleLen, 2)
+                        var oscPoints = cycleDetector.oscillatingPoints(period: oscPeriod, in: frame.bounds)
+                        if let revisitedPt = cycleDetector.lastRevisitedPoint,
+                           !oscPoints.contains(where: { hypot($0.x - revisitedPt.x, $0.y - revisitedPt.y) < 15.0 }) {
+                            oscPoints.append(revisitedPt)
+                        }
+                        if !oscPoints.isEmpty {
+                            policy.lockOscillatingCycle(points: oscPoints, in: frame)
+                        }
+                        let surfaceKey = Self.windowSurfaceKey(of: frame)
+                        if !isConversationalQA, let carryover = workingMemory.activeThread?.executionCarryover {
+                            carryover.suppressNextCrosshair = true
+                            for pt in oscPoints {
+                                carryover.recordDeadEnd(
+                                    windowKey: FastBurstCycleDetector.windowKey(of: frame),
+                                    signature: FastBurstCycleDetector.signature(of: effectAction),
+                                    reason: "prep_oscillation_cycle",
+                                    point: pt,
+                                    pid: frame.pid,
+                                    windowID: frame.windowID
+                                )
+                            }
+                        }
+                        if streamCycleLen >= 2 {
+                            let deadQueries = cycleDetector.recentTextPayloads(period: streamCycleLen)
+                            for query in deadQueries {
+                                recordDeadEndQueryForRun(
+                                    query,
+                                    windowKey: surfaceKey,
+                                    isConversationalQA: isConversationalQA,
+                                    antiLoop: &antiLoop,
+                                    history: &history
+                                )
+                            }
+                            if !deadQueries.isEmpty && !isConversationalQA {
+                                workingMemory.bumpMemoryEpoch()
+                            }
+                        }
+                        clearPointerMarker()
+                        cycleDetector.resetCycleRingKeepingPrepState()
+                        discardActiveBatch(reason: "检测到流式操作振荡循环", appendTo: &history)
+                        pendingStepActions.removeAll()
+                        if let deadZone = Self.appendDeadEndQueriesToDeadZone(
+                            policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace),
+                            queries: allDeadEndQueriesForRun(isConversationalQA: isConversationalQA, antiLoop: antiLoop)
+                        ) {
+                            history.append(deadZone)
+                        }
+                        history.append("【破环强制纠偏】检测到准备控件往返振荡循环，已锁定上述振荡坐标并屏蔽红十字，严禁再点击相同工具栏按钮；请直接进入正文/画布执行核心目标，或改用快捷键/ask。")
+                        measure("cycle.loop_break", verifyStart, "流式路径破环锁定振荡端点（period=\(oscPeriod), prepOsc=\(cycleDetector.prepOscillationCount)）", frame: frame)
+                    }
+                    let hardBreakerQuestion = evaluatePostActionAntiLoop(
+                        action: effectAction,
+                        previous: previousStreamFrame,
+                        frame: frame,
+                        feedback: streamFeedback,
+                        changed: streamChanged,
+                        role: effectOutcome.targetRole,
+                        cycleLen: streamCycleLen,
+                        prepOscLoopTriggered: streamPrepOscLoopTriggered,
+                        isConditionalWait: false,
+                        isEditorLocal: streamIsEditorLocal,
+                        isNavigationChromePrep: streamIsNavChrome,
+                        isConversationalQA: isConversationalQA,
+                        lastClickAnchor: lastClickAnchor,
+                        actionPoint: effectOutcome.targetPoint,
+                        verifyStart: verifyStart,
+                        policy: &policy,
+                        cycleDetector: &cycleDetector,
+                        antiLoop: &antiLoop,
+                        history: &history
+                    )
+                    if !streamChanged &&
+                       streamFeedback.evidence != .focusReady &&
+                       streamCycleLen == 0 &&
+                       cycleDetector.prepOscillationCount == 0 &&
+                       !streamPrepOscLoopTriggered &&
+                       (isConversationalQA || workingMemory.activeThread?.executionCarryover.suppressNextCrosshair != true),
+                       let markerPt = effectOutcome.targetPoint,
+                       [.click, .clickElement].contains(effectAction.kind) {
+                        lastPointerMarker = (point: markerPt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds)
+                        shouldAnnotateNextFrame = true
+                        lastPointerWasIneffective = true
+                        lastPointerWasBlocked = false
+                    } else {
+                        clearPointerMarker()
+                    }
+                    lastPostFeedbackEvidence = streamFeedback.evidence
+                    lastStepChanged = streamChanged
+                    activeRunStallSnapshot.isScrollingOrBrowsing = (effectAction.kind == .scroll)
+                    syncCarryoverInPlace()
+                    if let stagnationErr = streamStagnationErr {
+                        pendingKVCommit = nil
+                        return (stagnationErr.localizedDescription.redacted.compact, true)
+                    }
+                    if let hardBreakerQuestion {
+                        pendingKVCommit = nil
+                        return (hardBreakerQuestion, true)
+                    }
+                    let streamLoopOrStripLocked = streamPrepOscLoopTriggered
+                        || (!practiceMode && (cycleDetector.distinctPrepStreak == 9 || cycleDetector.sameStripPrepStreak == 8))
+                    return (nil, streamLoopOrStripLocked)
+                }
                 let streamPipeline = SerialActionPipeline(
                     planID: streamPlanID,
                     epoch: streamEpoch,
@@ -14055,12 +15107,37 @@ extension Session {
                     guard streamReview.decision != .block else {
                         return nil
                     }
+                    if execAction.kind == .text || execAction.kind == .search {
+                        let q = (execAction.text ?? execAction.query ?? "").trimmed
+                        if !q.isEmpty,
+                           self.deadEndQueryCountForRun(
+                               for: q,
+                               windowKey: streamDeadQuerySurfaceKey,
+                               isConversationalQA: isConversationalQA,
+                               antiLoop: streamAntiLoopSnapshot
+                           ) >= 2 {
+                            return nil
+                        }
+                    }
+                    guard !preStreamPolicy.uselessRepeat(execAction, in: streamBaseFrame, currentHit: item ?? hit),
+                          !preStreamPolicy.isBlockedPingPong(execAction, in: streamBaseFrame),
+                          !preStreamPolicy.wouldRejectInBefore(execAction, in: streamBaseFrame),
+                          !preStreamPolicy.wouldWarnToggleRepeat(
+                              for: execAction,
+                              in: streamBaseFrame,
+                              goal: streamGoalForCheck,
+                              targetLabel: streamLabel
+                          ),
+                          streamPriorLiveTap?.repeats(execAction, in: streamBaseFrame) != true else {
+                        return nil
+                    }
                     guard !self.epochClaimLedger.isStreamingPlanAborted(planID: streamPlanID),
                           LiveDispatchGate.mayCommit,
                           !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                           self.epochClaimLedger.claimStreamingSlot(planID: streamPlanID, slotIndex: slotIndex, epoch: streamEpoch) else {
                         return nil
                     }
+                    claimedSlotBox.action = execAction
                     let slotStart = Timeline.Anchor()
                     if let pt = targetPt, self.prefs.privatePointer,
                        [.click, .clickElement].contains(execAction.kind),
@@ -14116,7 +15193,12 @@ extension Session {
                         feedback: fb,
                         targetPoint: targetPt,
                         hadEffect: execAction.effect,
-                        recallReceipt: nil
+                        recallReceipt: nil,
+                        targetRole: streamRole,
+                        targetLabel: streamLabel,
+                        hitFrame: item?.frame ?? hit?.frame,
+                        riskLevel: streamReview.effectiveRisk,
+                        isWindowControlHit: item?.windowControl == true || hit?.windowControl == true
                     )
                 }
                 var streamPipelineDrained = false
@@ -14392,10 +15474,15 @@ extension Session {
                     let previousStreamFrame = frame
                     let outcomes = streamPipeline.outcomes
                     if outcomes.count < consumedBeforeError {
+                        if let claimedAct = claimedSlotBox.action, claimedAct.effect {
+                            claimedSlotBox.action = nil
+                            try? policy.before(claimedAct, in: previousStreamFrame)
+                        }
                         let failDiag = streamPipeline.lastFailureMessage ?? error.localizedDescription.redacted.compact
                         history.append("第\(step)步(流式 slot#0 执行异常且流中断)：\(failDiag)，已重新观察最新画面，切勿盲目重复执行。")
                     } else {
                         var effectAction: Action? = nil
+                        var lastEffectOutcome: SerialActionPipeline.SlotOutcome? = nil
                         for out in outcomes where out.slotIndex < consumedBeforeError {
                             let act = out.action
                             if let recallReceipt = out.recallReceipt {
@@ -14410,6 +15497,7 @@ extension Session {
                                 }
                                 if out.hadEffect {
                                     effectAction = act
+                                    lastEffectOutcome = out
                                     stale.dispatched(act)
                                     driftExemptions = 0
                                     rejected = 0
@@ -14417,19 +15505,38 @@ extension Session {
                                 history.append("第\(step)步(流式 slot#\(out.slotIndex)已生效，后续流中断)：\(previousStreamFrame.name) / \(act.evidence(in: previousStreamFrame, coordinateSpace: activeCoordSpace)) · \(out.feedback)。切勿重复执行该动作，请按当前最新画面继续。")
                             }
                         }
-                        if let effectAction, !practiceMode {
+                        if let effectAction, let lastEffectOutcome, !practiceMode {
+                            let beforeStreamOCR = visibleTextCache.snapshot(for: previousStreamFrame, isEphemeral: isEphemeralSurface(previousStreamFrame))
                             let refreshed = try await observe(pid, id: id)
                             try guardCurrent(id)
                             frame = refreshed
-                            if !isEphemeralSurface(frame) {
+                            let afterStreamEph = isEphemeralSurface(frame)
+                            if !afterStreamEph {
                                 _ = frame.picture.prewarmJPEG(priority: .userInitiated)
                             }
-                            let streamFeedback = ActionFeedback.compare(before: previousStreamFrame, after: frame, action: effectAction)
+                            let afterStreamOCR = visibleTextCache.distinctPostSnapshot(for: frame, excluding: beforeStreamOCR, isEphemeral: afterStreamEph)
+                            let streamFeedback = ActionFeedback.compare(
+                                before: previousStreamFrame,
+                                after: frame,
+                                action: effectAction,
+                                beforeContentTextDigest: beforeStreamOCR?.contentTextDigest,
+                                afterContentTextDigest: afterStreamOCR?.contentTextDigest
+                            )
                             recordStageEffect(effectAction, evidence: streamFeedback.evidence, inBundle: frame.bundle, previousBundle: previousStreamFrame.bundle)
                             lastRunEffects = completion.effects
                             lastRunInAppEffects = completion.inAppEffects
                             if let req = liveJob {
                                 liveState.dispatched(effectAction, observed: streamFeedback.summary, owner: req.id, step: step)
+                            }
+                            let reconciled = reconcileStreamedEffectAction(
+                                effectAction,
+                                outcome: lastEffectOutcome,
+                                previous: previousStreamFrame,
+                                feedback: streamFeedback,
+                                afterOCR: afterStreamOCR
+                            )
+                            if let stopQuestion = reconciled.hardExitQuestion {
+                                return .finishedQuestion(stopQuestion)
                             }
                             return .streamedReobserve
                         }
@@ -14553,6 +15660,10 @@ extension Session {
                 if consumedSlots > 0 {
                     if streamedOutcomes.count < consumedSlots {
                         // A claimed streaming slot threw before finishing: NEVER mask as `.allStreamedCompleted`!
+                        if let claimedAct = claimedSlotBox.action, claimedAct.effect {
+                            claimedSlotBox.action = nil
+                            try? policy.before(claimedAct, in: frame)
+                        }
                         pendingKVCommit = nil
                         let failDiag = streamPipeline.lastFailureMessage ?? "流式执行失败"
                         measure("stream.action.failed", .init(), "流式抢跑 slot 失败：\(failDiag)", frame: frame)
@@ -14570,6 +15681,7 @@ extension Session {
                     let previousStreamFrame = frame
                     var anyStreamEffect = false
                     var lastEffectAction: Action? = nil
+                    var lastEffectOutcome: SerialActionPipeline.SlotOutcome? = nil
                     for out in streamedOutcomes where out.slotIndex < consumedSlots {
                         let act = out.action
                         if let recallReceipt = out.recallReceipt {
@@ -14585,6 +15697,7 @@ extension Session {
                             if out.hadEffect {
                                 anyStreamEffect = true
                                 lastEffectAction = act
+                                lastEffectOutcome = out
                                 stale.dispatched(act)
                                 driftExemptions = 0
                                 rejected = 0
@@ -14592,7 +15705,9 @@ extension Session {
                             history.append("第\(step)步(流式 slot#\(out.slotIndex))：\(previousStreamFrame.name) / \(act.evidence(in: previousStreamFrame, coordinateSpace: activeCoordSpace)) · \(out.feedback)")
                         }
                     }
-                    if anyStreamEffect, let effectAction = lastEffectAction, !practiceMode {
+                    var streamTriggeredLoopBreak = false
+                    if anyStreamEffect, let effectAction = lastEffectAction, let lastEffectOutcome, !practiceMode {
+                        let beforeStreamOCR = visibleTextCache.snapshot(for: previousStreamFrame, isEphemeral: isEphemeralSurface(previousStreamFrame))
                         let refreshed = try await observe(pid, id: id)
                         try guardCurrent(id)
                         frame = refreshed
@@ -14600,7 +15715,14 @@ extension Session {
                         if !afterStreamEph {
                             _ = frame.picture.prewarmJPEG(priority: .userInitiated)
                         }
-                        let streamFeedback = ActionFeedback.compare(before: previousStreamFrame, after: frame, action: effectAction)
+                        let afterStreamOCR = visibleTextCache.distinctPostSnapshot(for: frame, excluding: beforeStreamOCR, isEphemeral: afterStreamEph)
+                        let streamFeedback = ActionFeedback.compare(
+                            before: previousStreamFrame,
+                            after: frame,
+                            action: effectAction,
+                            beforeContentTextDigest: beforeStreamOCR?.contentTextDigest,
+                            afterContentTextDigest: afterStreamOCR?.contentTextDigest
+                        )
                         recordStageEffect(effectAction, evidence: streamFeedback.evidence, inBundle: frame.bundle, previousBundle: previousStreamFrame.bundle)
                         lastRunEffects = completion.effects
                         lastRunInAppEffects = completion.inAppEffects
@@ -14617,8 +15739,23 @@ extension Session {
                             }
                             currentApp = frame.name
                         }
+                        let reconciled = reconcileStreamedEffectAction(
+                            effectAction,
+                            outcome: lastEffectOutcome,
+                            previous: previousStreamFrame,
+                            feedback: streamFeedback,
+                            afterOCR: afterStreamOCR
+                        )
+                        if let stopQuestion = reconciled.hardExitQuestion {
+                            return .finishedQuestion(stopQuestion)
+                        }
+                        streamTriggeredLoopBreak = reconciled.triggeredLoopBreak
                     }
                     let remainingActions = Array(actions.dropFirst(consumedSlots))
+                    if streamTriggeredLoopBreak {
+                        pendingKVCommit = nil
+                        return .streamedReobserve
+                    }
                     if streamedOutcomes.count == consumedSlots && remainingActions.isEmpty {
                         commitPendingKV(stepTag: "step-\(step)")
                         return .allStreamedCompleted
@@ -15071,7 +16208,13 @@ extension Session {
                         postActionSpecAnchor = nil
                         let runTag = recordingRun ?? id.uuidString
                         let fastSecureBlocked = TurboPrivacyPolicy.isPrivacyEnforced && frame.ax.secure
+                        let fastStateStale = history.count != specAnchor.historyCountAtFire
+                            || lastPostFeedbackEvidence == .focus
+                            || lastPostFeedbackEvidence == .focusReady
+                            || cycleDetector.prepOscillationCount > 0
+                            || policy.ineffective > 0
                         let fastEligible = speculativeActionHit == nil
+                            && !fastStateStale
                             && !practiceMode
                             && !guide
                             && !strictForRun
@@ -15110,7 +16253,7 @@ extension Session {
                                 app: frame.bundle,
                                 effect: "动作后预飞前置门禁未通过，无损回落",
                                 frame: frame,
-                                details: ["reason": "fast_reject"]
+                                details: ["reason": fastStateStale ? "focus_or_state_changed" : "fast_reject"]
                             )
                         } else {
                             let outcome: PostActionSpecOutcome? = await withTaskCancellationHandler {
@@ -15143,6 +16286,27 @@ extension Session {
                                     if !targetResolution.ok {
                                         missReason = "stale_element_id"
                                     } else {
+                                        let earlyFocusChanged = outcome.earlyCapture.observation.ax.focusedRole != frame.ax.focusedRole
+                                            || outcome.earlyCapture.observation.ax.focusedFrame != frame.ax.focusedFrame
+                                        let sameSpotImmediateDoubleClick: Bool = {
+                                            guard [.click, .clickElement].contains(firstSpecAction.kind),
+                                                  [.click, .clickElement].contains(specAnchor.priorAction.kind),
+                                                  let p1 = specAnchor.priorActionPoint,
+                                                  let p2 = targetResolution.point else {
+                                                return false
+                                            }
+                                            return hypot(p1.x - p2.x, p1.y - p2.y) < 20
+                                        }()
+                                        let repeatOrPingPongBlocked = policy.uselessRepeat(firstSpecAction, in: frame)
+                                            || policy.isBlockedPingPong(firstSpecAction, in: frame)
+                                        let focusOrStateChanged = history.count != specAnchor.historyCountAtFire
+                                            || earlyFocusChanged
+                                            || lastPostFeedbackEvidence == .focus
+                                            || lastPostFeedbackEvidence == .focusReady
+                                            || cycleDetector.prepOscillationCount > 0
+                                            || policy.ineffective > 0
+                                            || sameSpotImmediateDoubleClick
+                                            || repeatOrPingPongBlocked
                                         let verify = PostActionSettleGate.verify(
                                             early: outcome.earlyCapture.observation,
                                             settled: frame,
@@ -15154,7 +16318,8 @@ extension Session {
                                             checkLiveSecureInput: true
                                         )
                                         let postAwaitSecureBlocked = TurboPrivacyPolicy.isPrivacyEnforced && frame.ax.secure
-                                        let postAwaitOK = verify.accepted
+                                        let postAwaitOK = !focusOrStateChanged
+                                            && verify.accepted
                                             && attempt == id
                                             && LiveDispatchGate.current?.generation == specAnchor.gateGen
                                             && voiceReleaseEpoch == specAnchor.voiceReleaseEpoch
@@ -15249,7 +16414,9 @@ extension Session {
                                                 ]
                                             )
                                         } else {
-                                            if !verify.accepted {
+                                            if focusOrStateChanged {
+                                                missReason = "focus_or_state_changed"
+                                            } else if !verify.accepted {
                                                 missReason = verify.reason
                                             } else if sharedKV.currentGeneration != outcome.kvGen {
                                                 missReason = "kv_gen_changed"
@@ -15315,6 +16482,11 @@ extension Session {
                         measure("input.draw", modelStart, "已绘制屏幕标注 (\(streamingDrawings.count) 条)", frame: frame, route: "overlay")
                         history.append("已在画面绘制标注。若已完成演示请返回 done。")
                         continue
+                    case .finishedQuestion(let question):
+                        stopPlanBuffer(disarm: true)
+                        pendingKVCommit = nil
+                        finish(.question, question)
+                        return nil
                     }
                 }
                 }
@@ -16137,6 +17309,8 @@ extension Session {
                         return (isProt, false)
                     }
                 }
+                activeRunStallSnapshot.isScrollingOrBrowsing = true
+                defer { activeRunStallSnapshot.isScrollingOrBrowsing = false }
                 do {
                     let readRes = try await pageReader.readPage(
                         frame: startScanFrame,
@@ -16160,10 +17334,16 @@ extension Session {
                                 limit: 1568,
                                 notBeforeNs: notBeforeNs
                             )
+                            try await MainActor.run {
+                                try self.guardCurrent(id)
+                            }
                             return (snap.image, snap.luma, snap.bounds)
                         },
                         scrollDown: { [weak self] deltaY in
                             guard let self else { throw CancellationError() }
+                            if LiveDispatchGate.current?.isPaused == true {
+                                try await LiveDispatchGate.beforeInput(startScanFrame)
+                            }
                             let liveCheck = try await verifyLiveScrollSurfaceOffMainActor(false)
                             try await LiveDispatchGate.beforeInput(startScanFrame)
                             let exec = try await MainActor.run { () -> InputExecutor in
@@ -16183,11 +17363,15 @@ extension Session {
                             }
                             let centerUnit = UnitPoint(scanBounds.center, in: startScanFrame.bounds)
                             let scrollAct = Action(kind: .scroll, x: centerUnit.x, y: centerUnit.y, dx: 0, dy: Int(deltaY))
+                            try LiveDispatchGate.checkCommit()
                             _ = try await exec.perform(scrollAct, frame: startScanFrame, hit: nil)
                             scrollTimestampBox.store(DispatchTime.now().uptimeNanoseconds)
                         },
                         nudgeFallback: { [weak self] allowPageDown in
                             guard let self else { throw CancellationError() }
+                            if LiveDispatchGate.current?.isPaused == true {
+                                try await LiveDispatchGate.beforeInput(startScanFrame)
+                            }
                             let liveCheck = try await verifyLiveScrollSurfaceOffMainActor(allowPageDown)
                             let effectiveAllowPageDown = allowPageDown && liveCheck.allowPageDown
                             try await LiveDispatchGate.beforeInput(startScanFrame)
@@ -16208,11 +17392,13 @@ extension Session {
                             }
                             if effectiveAllowPageDown {
                                 let keyAct = Action(kind: .key, keys: ["PAGEDOWN"])
+                                try LiveDispatchGate.checkCommit()
                                 _ = try await exec.perform(keyAct, frame: startScanFrame, hit: nil)
                             } else {
                                 let centerUnit = UnitPoint(scanBounds.center, in: startScanFrame.bounds)
                                 let nudgePixels = -max(240, Int((scanBounds.height * 0.85).rounded()))
                                 let scrollAct = Action(kind: .scroll, x: centerUnit.x, y: centerUnit.y, dx: 0, dy: nudgePixels)
+                                try LiveDispatchGate.checkCommit()
                                 _ = try await exec.perform(scrollAct, frame: startScanFrame, hit: nil)
                             }
                             scrollTimestampBox.store(DispatchTime.now().uptimeNanoseconds)
@@ -17113,7 +18299,10 @@ extension Session {
                             "blocked_repeats_total": String(policy.blockedRepeatCount),
                             "ping_pong": isPingPong ? "true" : "false"
                         ])
-                if let deadZone = policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace) {
+                if let deadZone = Self.appendDeadEndQueriesToDeadZone(
+                    policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace),
+                    queries: allDeadEndQueriesForRun(isConversationalQA: isConversationalQA, antiLoop: antiLoop)
+                ) {
                     history.append(deadZone)
                 }
                 let pingPongTag = isPingPong ? "（检测到 A↔B 往返循环）" : ""
@@ -18400,6 +19589,32 @@ extension Session {
                 history.append("第\(step)步 [BLOCKED · 未执行] \(a.evidence(in: frame, coordinateSpace: activeCoordSpace)) 最近一次未见新增笔迹。请核对画面，补缺或确认完成。确需重描时填 intent=重描。")
                 continue
             }
+            if !practiceMode && (a.kind == .text || a.kind == .search) {
+                let candidateQuery = (a.text ?? a.query ?? "").trimmed
+                if !candidateQuery.isEmpty {
+                    let surfaceKey = Self.windowSurfaceKey(of: frame)
+                    let deadCount = deadEndQueryCountForRun(
+                        for: candidateQuery,
+                        windowKey: surfaceKey,
+                        isConversationalQA: isConversationalQA,
+                        antiLoop: antiLoop
+                    )
+                    if deadCount >= 3 {
+                        pendingKVCommit = nil
+                        discardActiveBatch(reason: "检索死胡同熔断", appendTo: &history)
+                        pendingStepActions.removeAll()
+                        measure("cycle.dead_query_cap", .init(), "同窗重复检索「\(candidateQuery.redacted.prefix(32))」达 \(deadCount) 次，触发硬熔断", frame: frame)
+                        finish(.question, "在当前窗口已尝试检索「\(candidateQuery)」3 次仍未找到目标或推进操作，已暂停避免死循环；请说明准确目标或下一步。")
+                        return nil
+                    } else if deadCount == 2 {
+                        let warnKey = "\(surfaceKey)|\(candidateQuery.lowercased())"
+                        if antiLoop.warnedDeadQueries.insert(warnKey).inserted {
+                            history.append("【检索死胡同警告】当前窗口已重复搜索「\(candidateQuery)」2 次无果，禁止第 3 次原样重搜或清空重写；请直接从当前页面操作或 ask。")
+                        }
+                    }
+                }
+            }
+            activeRunStallSnapshot.isScrollingOrBrowsing = (a.kind == .scroll || a.kind == .readPage)
             try fence.consume(for:stepKey,action:a)
             if a.kind == .wait { passiveExecution = id }
             defer { if a.kind == .wait, passiveExecution == id { passiveExecution = nil } }
@@ -18658,6 +19873,7 @@ extension Session {
             var dispatchStart=Timeline.Anchor()
             var clickTiming: ClickTiming?
             var feedback=""
+            var clickAnchorForAntiLoop = lastClickAnchor
             let strokeReceipt = a.kind == .stroke ? InputExecutor.StrokeReceipt() : nil
             // An interrupted drag, thrown error or early return must not leave an
             // earlier pair eligible. Clear the shared snapshot before mouseDown.
@@ -19147,8 +20363,10 @@ extension Session {
                         desktop.markActionCompleted()
                         actionDispatchNs = DispatchTime.now().uptimeNanoseconds
                         if !practiceMode {
+                            clickAnchorForAntiLoop = lastClickAnchor
                             if [.click, .clickElement].contains(a.kind), let pt = point {
                                 lastClickAnchor = (point: pt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds, at: ContinuousClock.now)
+                                clickAnchorForAntiLoop = lastClickAnchor
                             } else if a.kind != .wait {
                                 lastClickAnchor = nil
                             }
@@ -19409,6 +20627,10 @@ extension Session {
                !sending,
                !isItemDelete,
                a.kind != .pasteTable,
+               cycleDetector.distinctPrepStreak < 3,
+               cycleDetector.sameStripPrepStreak < 3,
+               cycleDetector.prepOscillationCount == 0,
+               policy.ineffective == 0,
                ActionBatch.SurfaceProfile.detect(for: previous) != .spreadsheetGrid,
                pendingStepActions.isEmpty,
                activeBatch == nil,
@@ -19441,7 +20663,14 @@ extension Session {
                     let syncedMemEpoch = kvSnap.syncedMemoryEpoch
                     let syncedSpEpoch = kvSnap.syncedScratchpadEpoch
                     let previousSnapshot = previous
-                    let stepHistory = history
+                    let provisionalDesc = a.desc(
+                        coordinateSpace: activeCoordSpace,
+                        imageSize: CGSize(
+                            width: previous.picture.image.width,
+                            height: previous.picture.image.height
+                        )
+                    )
+                    let stepHistory = history + ["第\(step)步(刚派发待核实)：\(provisionalDesc)"]
                     let stepGoal = effectiveGoalForPlan
                     let stepApps = offeredApps.plannerLines
                     let stepIndex = step
@@ -19456,7 +20685,10 @@ extension Session {
                         voiceReleaseEpoch: voiceRelEpoch,
                         kvGen: kvGen,
                         promptProfile: specSig.promptProfile,
-                        earlyWindowSeq: preSeq
+                        earlyWindowSeq: preSeq,
+                        historyCountAtFire: stepHistory.count,
+                        priorAction: a,
+                        priorActionPoint: point
                     )
                     postActionSpecTask = Task<PostActionSpecOutcome?, Never> { [weak self] in
                         try? await Task.sleep(for: .milliseconds(80))
@@ -19893,6 +21125,14 @@ extension Session {
             } else {
                 axTargetDisabled = false
             }
+            let isEditorLocal = Self.isEditorLocalAction(a, evidence: effectiveFeedback.evidence)
+            let isNavigationChromePrep = Self.isNavigationChromePrepClick(
+                action: a,
+                point: point,
+                hitRole: role,
+                in: previous,
+                evidence: effectiveFeedback.evidence
+            )
             do {
                 changed = try policy.accept(
                     effectiveFeedback,
@@ -19905,7 +21145,9 @@ extension Session {
                     isWindowControlHit: item?.windowControl == true || hit?.windowControl == true,
                     isConditionalWait: isConditionalWait,
                     axTargetDisabled: axTargetDisabled,
-                    progressTier: effectiveFeedback.progressTier
+                    progressTier: effectiveFeedback.progressTier,
+                    isEditorLocalMutation: isEditorLocal,
+                    isNavigationChromePrep: isNavigationChromePrep
                 )
             } catch {
                 hitStagnationError = error
@@ -19953,6 +21195,9 @@ extension Session {
                                                       evidence: effectiveFeedback.evidence, intent: stepTurnMeta.strokeIntent,
                                                       feedback: effectiveFeedback, dispatched: completed)
             }
+            let isChecklistOrRowForwardClick = changed && !isNavigationChromePrep &&
+                [.click, .clickElement].contains(a.kind) &&
+                ["AXCheckBox", "AXRadioButton", "AXRow", "AXCell", "AXOutlineRow"].contains(role)
             let cycleLen = isConditionalWait ? 0 : cycleDetector.record(
                 a,
                 progressed: changed,
@@ -19967,13 +21212,18 @@ extension Session {
                 point: point,
                 pointNorm: clickNormPtForCycle,
                 evidence: effectiveFeedback.evidence,
-                strokeObservation: strokeObservation, strokeBounds: previous.bounds
+                strokeObservation: strokeObservation, strokeBounds: previous.bounds,
+                isNavigationChromePrep: isNavigationChromePrep,
+                isChecklistOrRowForwardClick: isChecklistOrRowForwardClick
             )
             strokeInFlight = false
             let repeatHint = a.kind == .stroke && cycleDetector.shouldWarnAboutRepeatedStroke
             strokeHintPending = repeatHint && !changed
+            let isRealWorkspaceAdvance = changed && effectiveFeedback.progressTier == .substantive && !isEditorLocal && !isNavigationChromePrep
             if changed && effectiveFeedback.progressTier == .substantive {
-                verifiedProgressInBurst = true
+                if isRealWorkspaceAdvance {
+                    verifiedProgressInBurst = true
+                }
                 if activeOpenAILiveDeepThinkAttemptID == id {
                     activeOpenAILiveDeepThinkStep1Completed = true
                 }
@@ -19987,7 +21237,7 @@ extension Session {
                    let style = thread.requestedStyle {
                     thread.lastStyleTarget = (style, frame.pid, frame.windowID, Date())
                 }
-                if cycleLen == 0 && !isConversationalQA {
+                if isRealWorkspaceAdvance && cycleLen == 0 && !isConversationalQA {
                     workingMemory.activeThread?.executionCarryover.clearProgressLocksOnSubstantiveAdvance()
                 }
             }
@@ -20051,8 +21301,15 @@ extension Session {
                     }
                     if cycleLen >= 2 {
                         let deadQueries = cycleDetector.recentTextPayloads(period: cycleLen)
+                        let surfaceKey = Self.windowSurfaceKey(of: frame)
                         for query in deadQueries {
-                            carryover.recordDeadEndQuery(query)
+                            recordDeadEndQueryForRun(
+                                query,
+                                windowKey: surfaceKey,
+                                isConversationalQA: isConversationalQA,
+                                antiLoop: &antiLoop,
+                                history: &history
+                            )
                         }
                         if !deadQueries.isEmpty {
                             workingMemory.bumpMemoryEpoch()
@@ -20094,19 +21351,37 @@ extension Session {
                         appsLines: offeredApps.plannerLines,
                         stallSignature: "cycle_\(oscPeriod)_\(FastBurstCycleDetector.signature(of: a))"
                     )
-                    if let deadZone = policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace) {
+                    if let deadZone = Self.appendDeadEndQueriesToDeadZone(
+                        policy.deadZoneSummary(for: frame, coordinateSpace: activeCoordSpace),
+                        queries: allDeadEndQueriesForRun(isConversationalQA: isConversationalQA, antiLoop: antiLoop)
+                    ) {
                         history.append(deadZone)
                     }
                     history.append("【破环强制纠偏】检测到准备控件往返振荡循环，已锁定上述振荡坐标并屏蔽红十字，严禁再点击相同工具栏按钮；请直接进入正文/画布执行核心目标，或改用快捷键/ask。")
                     measure("cycle.loop_break", verifyStart, "破环锁定振荡端点并屏蔽红十字（period=\(oscPeriod), prepOsc=\(cycleDetector.prepOscillationCount)）", frame: frame)
                 }
-            } else if !isConditionalWait && !practiceMode &&
-                      cycleDetector.distinctPrepStreak >= 7 &&
-                      cycleDetector.prepOscillationCount == 0 &&
-                      (cycleDetector.distinctPrepStreak == 7 || cycleDetector.distinctPrepStreak % 3 == 0) {
-                history.append("已连续多步调整界面选项但正文/画布尚未产生目标变化：若工具已就绪请开始绘制/输入正文；若受阻请 ask；严禁未经核实触发发送、删除或支付。")
-                measure("cycle.distinct_prep_hint", verifyStart, "连续 \(cycleDetector.distinctPrepStreak) 步独立准备控件零产出，注入中性诊断提示", frame: frame)
             }
+            let hardCircuitBreakerQuestion = evaluatePostActionAntiLoop(
+                action: a,
+                previous: previous,
+                frame: frame,
+                feedback: effectiveFeedback,
+                changed: changed,
+                role: role,
+                cycleLen: cycleLen,
+                prepOscLoopTriggered: prepOscLoopTriggered,
+                isConditionalWait: isConditionalWait,
+                isEditorLocal: isEditorLocal,
+                isNavigationChromePrep: isNavigationChromePrep,
+                isConversationalQA: isConversationalQA,
+                lastClickAnchor: clickAnchorForAntiLoop,
+                actionPoint: point,
+                verifyStart: verifyStart,
+                policy: &policy,
+                cycleDetector: &cycleDetector,
+                antiLoop: &antiLoop,
+                history: &history
+            )
             // Keep red crosshair ONLY for single `!changed && cycleLen == 0 && prepOscillationCount == 0` misses!
             let allowCrosshair = !majorBoundary && !repeatHint
                 && !changed
@@ -20128,6 +21403,13 @@ extension Session {
                 }
             }
             syncCarryoverInPlace()
+            if let breakerQuestion = hardCircuitBreakerQuestion {
+                pendingKVCommit = nil
+                discardActiveBatch(reason: "极速模式防死循环熔断", appendTo: &history)
+                pendingStepActions.removeAll()
+                finish(.question, breakerQuestion)
+                return nil
+            }
             if let stagnationErr = hitStagnationError {
                 cancelPostActionSpeculativeTurn()
                 if !practiceMode && !guide && !isDualBrainStage && !singleClick && liveTap == nil && midTaskSoftRescues < 2,
@@ -21144,6 +22426,37 @@ final class SerialActionPipeline {
         let targetPoint: CGPoint?
         let hadEffect: Bool
         let recallReceipt: String?
+        let targetRole: String
+        let targetLabel: String
+        let hitFrame: CGRect?
+        let riskLevel: RiskLevel
+        let isWindowControlHit: Bool
+
+        init(
+            slotIndex: Int,
+            action: Action,
+            feedback: String,
+            targetPoint: CGPoint?,
+            hadEffect: Bool,
+            recallReceipt: String?,
+            targetRole: String = "",
+            targetLabel: String = "",
+            hitFrame: CGRect? = nil,
+            riskLevel: RiskLevel = .low,
+            isWindowControlHit: Bool = false
+        ) {
+            self.slotIndex = slotIndex
+            self.action = action
+            self.feedback = feedback
+            self.targetPoint = targetPoint
+            self.hadEffect = hadEffect
+            self.recallReceipt = recallReceipt
+            self.targetRole = targetRole
+            self.targetLabel = targetLabel
+            self.hitFrame = hitFrame
+            self.riskLevel = riskLevel
+            self.isWindowControlHit = isWindowControlHit
+        }
     }
 
     let planID: UUID

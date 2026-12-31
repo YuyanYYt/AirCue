@@ -2411,13 +2411,13 @@ struct PageReader: @unchecked Sendable {
                 var currentJob: OCRJob? = initialJob
                 while let job = currentJob {
                     let aborted = lock.withLock { cancelled }
-                    if aborted || PageReader.isBlocked(frame: frame) {
+                    if aborted || PageReader.isBlocked(frame: frame) || AudioInputGuard.shared.isScreenLocked {
                         abortFromWorker(error: aborted ? nil : DiveError("扫描过程中检测到隐私或安全输入状态，已立即清空并中止。"))
                         break
                     }
                     let lines = PageReader.recognizeCGImage(job.image, bounds: job.bounds)
                     let abortedAfter = lock.withLock { cancelled }
-                    if abortedAfter || PageReader.isBlocked(frame: frame) {
+                    if abortedAfter || PageReader.isBlocked(frame: frame) || AudioInputGuard.shared.isScreenLocked {
                         abortFromWorker(error: abortedAfter ? nil : DiveError("扫描过程中检测到隐私或安全输入状态，已立即清空并中止。"))
                         break
                     }
@@ -2536,6 +2536,36 @@ struct PageReader: @unchecked Sendable {
                 }
             }
 
+            func cancelQueuedAndSnapshotCompleted() throws -> [ScreenOCRResult] {
+                let (slots, drains, wasAlreadyCancelled, errToThrow, snapshot): (
+                    [(id: UUID, cont: CheckedContinuation<Void, Error>)],
+                    [(id: UUID, cont: CheckedContinuation<[ScreenOCRResult], Error>)],
+                    Bool,
+                    Error,
+                    [ScreenOCRResult]
+                ) = lock.withLock {
+                    let alreadyCancelled = cancelled
+                    if !cancelled {
+                        cancelled = true
+                        if firstError == nil { firstError = CancellationError() }
+                    }
+                    queued.removeAll()
+                    let snap = completed.sorted { $0.scrollIdx < $1.scrollIdx }
+                    completed.removeAll()
+                    let s = slotWaiters
+                    slotWaiters.removeAll()
+                    let d = drainWaiters
+                    drainWaiters.removeAll()
+                    return (s, d, alreadyCancelled, firstError ?? CancellationError(), snap)
+                }
+                for item in slots { item.cont.resume(throwing: errToThrow) }
+                for item in drains { item.cont.resume(throwing: errToThrow) }
+                if wasAlreadyCancelled {
+                    throw errToThrow
+                }
+                return snapshot
+            }
+
             func cancelAll(error: Error? = nil) {
                 let (slots, drains, errToThrow): (
                     [(id: UUID, cont: CheckedContinuation<Void, Error>)],
@@ -2577,8 +2607,18 @@ struct PageReader: @unchecked Sendable {
         var didTryScreen1Nudge = false
         let baseTableID = knowledgeBase.nextTableIDHint()
 
+        var effectiveDeadlineNs = captureDeadlineNs
+        var deadlineCreditUsedNs: UInt64 = 0
+        let maxDeadlineCreditNs: UInt64 = 2_500_000_000
+
         func ensurePrivacyOrAbort() throws {
-            try Task.checkCancellation()
+            if Task.isCancelled
+                || LiveDispatchGate.current?.isCancelled == true
+                || RealtimeInterruptBus.shared.pendingTakeoverEpoch != 0 {
+                let err = CancellationError()
+                pool.cancelAll(error: err)
+                throw err
+            }
             if Self.isBlocked(frame: frame) || TurboPrivacyPolicy.isLiveSecureInputBlocked() || AudioInputGuard.shared.isScreenLocked {
                 let err = DiveError("当前窗口处于隐私或受保护输入状态，已立即中止滚动读取。")
                 pool.cancelAll(error: err)
@@ -2586,16 +2626,91 @@ struct PageReader: @unchecked Sendable {
             }
         }
 
+        /// Zero-overhead fast path when `LiveDispatchGate.current?.isPaused != true`.
+        /// Returns `false` when a hard pause or generation invalidation requires stopping with `stoppedReason = "interrupted"`.
+        func awaitSoftPauseIfNeeded() async throws -> Bool {
+            try ensurePrivacyOrAbort()
+            guard let gate = LiveDispatchGate.current else { return true }
+            guard gate.isPaused else { return true }
+            if gate.isHardPaused {
+                return false
+            }
+            let waitStartNs = DispatchTime.now().uptimeNanoseconds
+            let resumed: Bool
+            do {
+                resumed = try await gate.waitWhileSoftPaused()
+            } catch {
+                pool.cancelAll(error: error)
+                throw error
+            }
+            guard resumed else {
+                return false
+            }
+            let waitEndNs = DispatchTime.now().uptimeNanoseconds
+            if waitEndNs > waitStartNs && deadlineCreditUsedNs < maxDeadlineCreditNs {
+                let waitedNs = waitEndNs - waitStartNs
+                let credit = min(waitedNs, maxDeadlineCreditNs - deadlineCreditUsedNs)
+                deadlineCreditUsedNs &+= credit
+                let (sum, overflow) = effectiveDeadlineNs.addingReportingOverflow(credit)
+                effectiveDeadlineNs = overflow ? .max : sum
+            }
+            try ensurePrivacyOrAbort()
+            if gate.isHardPaused {
+                return false
+            }
+            return true
+        }
+
+        /// Sleeps in <=12ms slices so hard aborts and hard pauses stop scrolling promptly.
+        /// Returns `false` when a hard pause requires stopping with `stoppedReason = "interrupted"`.
+        func interruptibleSleep(milliseconds totalMs: Int) async throws -> Bool {
+            let until = ContinuousClock.now + .milliseconds(totalMs)
+            while ContinuousClock.now < until {
+                try ensurePrivacyOrAbort()
+                if LiveDispatchGate.current?.isHardPaused == true {
+                    return false
+                }
+                let sliceEnd = min(until, ContinuousClock.now + .milliseconds(12))
+                do {
+                    try await Task.sleep(until: sliceEnd, clock: .continuous)
+                } catch {
+                    pool.cancelAll(error: error)
+                    throw error
+                }
+            }
+            try ensurePrivacyOrAbort()
+            if LiveDispatchGate.current?.isHardPaused == true {
+                return false
+            }
+            return true
+        }
+
         for idx in 0..<cappedScreens {
             try ensurePrivacyOrAbort()
-            if idx > 0 && DispatchTime.now().uptimeNanoseconds >= captureDeadlineNs {
-                stoppedReason = "deadline"
-                break
-            }
             if lastScrollNs > 0 {
                 while DispatchTime.now().uptimeNanoseconds < lastScrollNs {
-                    try await Task.sleep(for: .milliseconds(2))
+                    do {
+                        try await Task.sleep(for: .milliseconds(2))
+                    } catch {
+                        pool.cancelAll(error: error)
+                        throw error
+                    }
                     try ensurePrivacyOrAbort()
+                    if LiveDispatchGate.current?.isHardPaused == true {
+                        stoppedReason = "interrupted"
+                        break
+                    }
+                }
+                if stoppedReason == "interrupted" { break }
+            }
+            if idx > 0 {
+                if !(try await awaitSoftPauseIfNeeded()) {
+                    stoppedReason = "interrupted"
+                    break
+                }
+                if DispatchTime.now().uptimeNanoseconds >= effectiveDeadlineNs {
+                    stoppedReason = "deadline"
+                    break
                 }
             }
 
@@ -2607,9 +2722,10 @@ struct PageReader: @unchecked Sendable {
                 var delta = (prev.luma.count == luma.count && !luma.isEmpty) ? Core.change(prev.luma, luma) : 1.0
                 if idx == 1 && delta < 0.008 && !didTryScreen1Nudge {
                     didTryScreen1Nudge = true
-                    try ensurePrivacyOrAbort()
-                    try await LiveDispatchGate.beforeInput(frame)
-                    try ensurePrivacyOrAbort()
+                    if !(try await awaitSoftPauseIfNeeded()) {
+                        stoppedReason = "interrupted"
+                        break
+                    }
                     let allowPageDown = !TextInputGate.isEditableFocus(in: frame) && !Self.isBlocked(frame: frame)
                     var nudgedByAX = false
                     if pid > 0 && LiveDispatchGate.mayCommit {
@@ -2626,8 +2742,14 @@ struct PageReader: @unchecked Sendable {
                     let nudgeDoneNs = DispatchTime.now().uptimeNanoseconds
                     lastScrollNs = nudgeDoneNs
                     onScrollDispatched?(nudgeDoneNs)
-                    try await Task.sleep(for: .milliseconds(60))
-                    try ensurePrivacyOrAbort()
+                    if !(try await interruptibleSleep(milliseconds: 60)) {
+                        stoppedReason = "interrupted"
+                        break
+                    }
+                    if !(try await awaitSoftPauseIfNeeded()) {
+                        stoppedReason = "interrupted"
+                        break
+                    }
                     (cgImage, luma, bounds) = try await captureScreen()
                     capturedNs = DispatchTime.now().uptimeNanoseconds
                     try ensurePrivacyOrAbort()
@@ -2673,18 +2795,28 @@ struct PageReader: @unchecked Sendable {
             }
 
             if idx + 1 < cappedScreens {
-                if DispatchTime.now().uptimeNanoseconds >= captureDeadlineNs {
-                    stoppedReason = "deadline"
-                    break
+                while DispatchTime.now().uptimeNanoseconds < max(lastScrollNs, capturedNs) {
+                    do {
+                        try await Task.sleep(for: .milliseconds(2))
+                    } catch {
+                        pool.cancelAll(error: error)
+                        throw error
+                    }
+                    try ensurePrivacyOrAbort()
+                    if LiveDispatchGate.current?.isHardPaused == true {
+                        stoppedReason = "interrupted"
+                        break
+                    }
                 }
-                if LiveDispatchGate.current?.isHardPaused == true {
+                if stoppedReason == "interrupted" { break }
+                if !(try await awaitSoftPauseIfNeeded()) {
                     stoppedReason = "interrupted"
                     break
                 }
-                while DispatchTime.now().uptimeNanoseconds < max(lastScrollNs, capturedNs) {
-                    try await Task.sleep(for: .milliseconds(2))
+                if DispatchTime.now().uptimeNanoseconds >= effectiveDeadlineNs {
+                    stoppedReason = "deadline"
+                    break
                 }
-                try ensurePrivacyOrAbort()
                 let stickyH = stickyRatio > 0 ? bounds.height * stickyRatio : 0
                 let rawStep = stickyH > 0
                     ? 0.72 * max(120.0, bounds.height - stickyH)
@@ -2694,11 +2826,19 @@ struct PageReader: @unchecked Sendable {
                 let scrollDoneNs = DispatchTime.now().uptimeNanoseconds
                 lastScrollNs = scrollDoneNs
                 onScrollDispatched?(scrollDoneNs)
-                try await Task.sleep(for: .milliseconds(60))
+                if !(try await interruptibleSleep(milliseconds: 60)) {
+                    stoppedReason = "interrupted"
+                    break
+                }
             }
         }
 
-        let completed = try await pool.drainAll()
+        let completed: [ScreenOCRResult]
+        if stoppedReason == "interrupted" {
+            completed = try pool.cancelQueuedAndSnapshotCompleted()
+        } else {
+            completed = try await pool.drainAll()
+        }
         try ensurePrivacyOrAbort()
         if stoppedReason == "max_screens" && pool.hasIdenticalChunkStreak() {
             stoppedReason = "duplicate_end"
@@ -2833,7 +2973,7 @@ struct PageReader: @unchecked Sendable {
             tables: stitchedTables,
             scrollChunks: packed.chunks,
             anchors: anchors,
-            replaceExistingForActiveRead: true,
+            replaceExistingForActiveRead: !(stoppedReason == "interrupted" && completed.isEmpty),
             capturedAt: now
         )
         let isTruncated = packed.truncated

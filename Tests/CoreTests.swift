@@ -89,6 +89,7 @@ actor Stub:ActionPlanner {
                 ("LiveWave16CP4Tests", true, { try await LiveWave16CP4Tests.run() }),
                 ("LiveWave17CP5Tests", true, { try await LiveWave17CP5Tests.run() }),
                 ("LiveWave18CP51HotfixTests", true, { try await LiveWave18CP51HotfixTests.run() }),
+                ("LiveWave19CP52ControlTests", true, { try await LiveWave19CP52ControlTests.run() }),
                 ("ActionFeedbackTests", true, { try await ActionFeedbackTests.run() }),
                 ("AppRoutingTests", true, { try AppRoutingTests.run() }),
                 ("SpeechCommandsTests", true, { try SpeechCommandsTests.run() }),
@@ -145,6 +146,7 @@ actor Stub:ActionPlanner {
             try await LiveWave16CP4Tests.run()
             try await LiveWave17CP5Tests.run()
             try await LiveWave18CP51HotfixTests.run()
+            try await LiveWave19CP52ControlTests.run()
             try WebScopeTests.run()
             return
         }
@@ -840,6 +842,7 @@ actor Stub:ActionPlanner {
         try await LiveWave16CP4Tests.run()
         try await LiveWave17CP5Tests.run()
         try await LiveWave18CP51HotfixTests.run()
+        try await LiveWave19CP52ControlTests.run()
         try await ActionFeedbackTests.run()
         try await SkydiveParityTests.run(base:base,key:key)
         print("PASS ALL Stage 2 & Skydive Parity suites")

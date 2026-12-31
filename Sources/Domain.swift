@@ -1533,6 +1533,8 @@ struct ProgressCarryover: Equatable, Sendable {
         let window: CGWindowID
         let point: CGPoint
         let lockedAtRevision: Int?
+        var hitFrame: CGRect? = nil
+        var role: String = ""
     }
 
     var interactionStateRevision: Int = 0
@@ -1602,6 +1604,8 @@ struct ProgressGuard {
         /// `.substantive` step advances `interactionStateRevision > lockedAtRevision`.
         /// `nil` for permanent A<->B pair locks recorded by `recordBlockedRepeat`.
         var lockedAtRevision: Int? = nil
+        var hitFrame: CGRect? = nil
+        var role: String = ""
     }
     private struct CooldownSpotKey: Hashable, Sendable {
         let pid: pid_t
@@ -1869,6 +1873,31 @@ struct ProgressGuard {
         return phrases.contains(where: lower.contains)
     }
 
+    func wouldWarnToggleRepeat(
+        for action: Action,
+        in frame: Observation,
+        goal: String,
+        targetLabel: String = ""
+    ) -> Bool {
+        if Self.isRepeatableEditShortcut(action) { return false }
+        guard [.click, .clickElement].contains(action.kind),
+              let point = try? action.target(in: frame) else { return false }
+        if Self.isCalculatorApp(frame) || Self.goalRequestsExplicitMultiClick(goal) {
+            return false
+        }
+        let resolvedRole = Self.hitRole(for: action, in: frame)
+        let resolvedLabel = Self.hitLabel(for: action, in: frame, explicitLabel: targetLabel)
+        if Self.isRepeatableClickExclusion(role: resolvedRole, label: resolvedLabel) {
+            return false
+        }
+        return recentToggleClickSpots.contains {
+            $0.pid == frame.pid &&
+            $0.window == frame.windowID &&
+            $0.count == 1 &&
+            hypot($0.point.x - point.x, $0.point.y - point.y) <= 18
+        }
+    }
+
     mutating func toggleRepeatWarningIfNeeded(
         for action: Action,
         in frame: Observation,
@@ -1930,11 +1959,28 @@ struct ProgressGuard {
     private var exemptedCooldownSpots: [CooldownSpotKey: CGPoint] = [:]
     private var lastAdvanceWasNonClick = false
     private var lastBlockedPoint: (pid: pid_t, window: CGWindowID, point: CGPoint)?
+    private struct WindowBucketKey: Hashable, Sendable {
+        let pid: pid_t
+        let window: CGWindowID
+    }
+    private struct CompactFocusSnapshot: Equatable, Sendable {
+        let role: String
+        let frame: CGRect
+    }
+    private struct WindowFocusRing: Sendable {
+        var windowTitle: String
+        var entries: [CompactFocusSnapshot] = []
+    }
+    private static let maxCompactFocusPerWindow = 4
+    private static let maxCompactFocusWindows = 16
+
     private var stagnantClicks: [StagnantSpot] = []
     private var protectedStagnantClicks: [StagnantSpot] = []
     private var pingPongPairs: [PingPongPair] = []
     private var recentBlockedProposals: [BlockedProposalEntry] = []
     private var pingPongLockedPoints: [BlockedProposalEntry] = []
+    private var recentCompactFocusRings: [WindowBucketKey: WindowFocusRing] = [:]
+    private var recentCompactFocusWindowOrder: [WindowBucketKey] = []
 
     func hasExemptedCooldownSpot(at point: CGPoint, in frame: Observation) -> Bool {
         guard point.x.isFinite, point.y.isFinite else { return false }
@@ -1981,11 +2027,120 @@ struct ProgressGuard {
         exemptedCooldownSpots.removeAll()
     }
 
+    private static let compactControlRoles: Set<String> = [
+        "AXTextField", "AXSearchField", "AXComboBox", "AXButton", "AXTab", "AXTabButton"
+    ]
+
+    private static let wideInputControlRoles: Set<String> = [
+        "AXTextField", "AXSearchField", "AXComboBox"
+    ]
+
+    private static let tabControlRoles: Set<String> = [
+        "AXTab", "AXTabButton"
+    ]
+
+    private static func isCompactControlRect(_ rect: CGRect, role: String) -> Bool {
+        guard !rect.isEmpty,
+              rect.width > 0, rect.height > 0,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.origin.x.isFinite, rect.origin.y.isFinite else { return false }
+        if wideInputControlRoles.contains(role) {
+            return (rect.width <= 600 && rect.height <= 120) || (rect.width <= 1400 && rect.height <= 80)
+        }
+        if tabControlRoles.contains(role) {
+            return rect.width <= 380 && rect.height <= 72
+        }
+        return rect.width <= 480 && rect.height <= 72
+    }
+
+    private static func matchesCompactControlFrame(role: String, hitFrame: CGRect?, at point: CGPoint) -> Bool {
+        guard compactControlRoles.contains(role),
+              let rect = hitFrame,
+              isCompactControlRect(rect, role: role) else { return false }
+        return rect.contains(point)
+    }
+
+    private mutating func recordCompactFocusSnapshot(from frame: Observation) {
+        let key = WindowBucketKey(pid: frame.pid, window: frame.windowID)
+        let title = frame.ax.windowTitle
+        if var existing = recentCompactFocusRings[key], existing.windowTitle != title {
+            existing = WindowFocusRing(windowTitle: title, entries: [])
+            recentCompactFocusRings[key] = existing
+        }
+        guard Self.compactControlRoles.contains(frame.ax.focusedRole),
+              let fRect = frame.ax.focusedFrame,
+              Self.isCompactControlRect(fRect, role: frame.ax.focusedRole) else {
+            return
+        }
+        var ring = recentCompactFocusRings[key] ?? WindowFocusRing(windowTitle: title, entries: [])
+        if ring.windowTitle != title {
+            ring = WindowFocusRing(windowTitle: title, entries: [])
+        }
+        let snap = CompactFocusSnapshot(role: frame.ax.focusedRole, frame: fRect)
+        ring.entries.removeAll { $0 == snap }
+        ring.entries.append(snap)
+        if ring.entries.count > Self.maxCompactFocusPerWindow {
+            ring.entries.removeFirst(ring.entries.count - Self.maxCompactFocusPerWindow)
+        }
+        recentCompactFocusRings[key] = ring
+        recentCompactFocusWindowOrder.removeAll { $0 == key }
+        recentCompactFocusWindowOrder.append(key)
+        if recentCompactFocusWindowOrder.count > Self.maxCompactFocusWindows {
+            let evicted = recentCompactFocusWindowOrder.removeFirst()
+            recentCompactFocusRings.removeValue(forKey: evicted)
+        }
+    }
+
+    private func recentCompactFocusMatch(at pt: CGPoint, in frame: Observation) -> CompactFocusSnapshot? {
+        let key = WindowBucketKey(pid: frame.pid, window: frame.windowID)
+        guard let ring = recentCompactFocusRings[key],
+              ring.windowTitle == frame.ax.windowTitle,
+              !ring.entries.isEmpty else { return nil }
+        if let exact = ring.entries.reversed().first(where: { $0.frame.contains(pt) }) {
+            return exact
+        }
+        return ring.entries.reversed().first(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(pt) })
+    }
+
+    private func pointsShareRecordedCompactControl(_ a: CGPoint, _ b: CGPoint, in frame: Observation) -> Bool {
+        if stagnantClicks.contains(where: {
+            $0.pid == frame.pid && $0.window == frame.windowID &&
+            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: a) &&
+            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: b)
+        }) {
+            return true
+        }
+        if protectedStagnantClicks.contains(where: {
+            $0.pid == frame.pid && $0.window == frame.windowID &&
+            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: a) &&
+            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: b)
+        }) {
+            return true
+        }
+        return pingPongLockedPoints.contains(where: {
+            $0.pid == frame.pid && $0.window == frame.windowID &&
+            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: a) &&
+            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: b)
+        })
+    }
+
+    private static func matchesLockedEntry(_ entry: BlockedProposalEntry, at point: CGPoint, in frame: Observation) -> Bool {
+        guard entry.pid == frame.pid && entry.window == frame.windowID else { return false }
+        if hypot(entry.point.x - point.x, entry.point.y - point.y) < 15 { return true }
+        if matchesCompactControlFrame(role: entry.role, hitFrame: entry.hitFrame, at: point) {
+            return true
+        }
+        return false
+    }
+
     private static func matchesSpot(_ spot: StagnantSpot, at point: CGPoint, in frame: Observation) -> Bool {
         guard spot.pid == frame.pid && spot.window == frame.windowID else { return false }
         if hypot(spot.point.x - point.x, spot.point.y - point.y) < 15 { return true }
         if spot.isHighRiskOrToggle || spot.riskLevel == .high,
            let rect = spot.hitFrame, !rect.isEmpty, rect.contains(point) {
+            return true
+        }
+        if matchesCompactControlFrame(role: spot.role, hitFrame: spot.hitFrame, at: point) {
             return true
         }
         return false
@@ -2002,10 +2157,8 @@ struct ProgressGuard {
         guard [.click, .clickElement].contains(a.kind),
               let point = try? a.target(in: frame) else { return false }
         return pingPongLockedPoints.contains { entry in
-            entry.pid == frame.pid &&
-            entry.window == frame.windowID &&
             (entry.lockedAtRevision == nil || interactionStateRevision <= entry.lockedAtRevision!) &&
-            hypot(entry.point.x - point.x, entry.point.y - point.y) < 15
+            Self.matchesLockedEntry(entry, at: point, in: frame)
         }
     }
 
@@ -2018,21 +2171,44 @@ struct ProgressGuard {
             guard pt.x.isFinite, pt.y.isFinite else { continue }
             let hits = frame.ax.items.filter { $0.frame.contains(pt) && !$0.windowControl }
             let bestHit = hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
-            if let idx = stagnantClicks.firstIndex(where: {
-                $0.pid == frame.pid &&
-                $0.window == frame.windowID &&
-                hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15
-            }) {
+            let bestIsCompact = bestHit.map {
+                Self.compactControlRoles.contains($0.role) && Self.isCompactControlRect($0.frame, role: $0.role)
+            } ?? false
+            let focusedFallback: (role: String, frame: CGRect)? = {
+                if Self.compactControlRoles.contains(frame.ax.focusedRole),
+                   let fRect = frame.ax.focusedFrame,
+                   Self.isCompactControlRect(fRect, role: frame.ax.focusedRole),
+                   fRect.contains(pt) {
+                    return (frame.ax.focusedRole, fRect)
+                }
+                if let cached = recentCompactFocusMatch(at: pt, in: frame) {
+                    return (cached.role, cached.frame)
+                }
+                return nil
+            }()
+            let resolvedHitRole: String
+            let resolvedHitFrame: CGRect?
+            if let best = bestHit, bestIsCompact || focusedFallback == nil {
+                resolvedHitRole = best.role
+                resolvedHitFrame = best.frame
+            } else if let fb = focusedFallback {
+                resolvedHitRole = fb.role
+                resolvedHitFrame = fb.frame
+            } else {
+                resolvedHitRole = bestHit?.role ?? ""
+                resolvedHitFrame = bestHit?.frame
+            }
+            if let idx = stagnantClicks.firstIndex(where: { Self.matchesSpot($0, at: pt, in: frame) }) {
                 let prev = stagnantClicks[idx]
                 stagnantClicks[idx] = StagnantSpot(
                     pid: prev.pid,
                     window: prev.window,
                     point: prev.point,
                     unit: prev.unit,
-                    hitFrame: prev.hitFrame ?? bestHit?.frame,
+                    hitFrame: prev.hitFrame ?? resolvedHitFrame,
                     riskLevel: prev.riskLevel,
                     isHighRiskOrToggle: prev.isHighRiskOrToggle,
-                    role: prev.role.isEmpty ? (bestHit?.role ?? "") : prev.role,
+                    role: prev.role.isEmpty ? resolvedHitRole : prev.role,
                     label: prev.label.isEmpty ? (bestHit?.label ?? "") : prev.label,
                     recordedStateRevision: interactionStateRevision,
                     triggerPoint: prev.triggerPoint,
@@ -2045,10 +2221,10 @@ struct ProgressGuard {
                     window: frame.windowID,
                     point: pt,
                     unit: UnitPoint(pt, in: frame.bounds),
-                    hitFrame: bestHit?.frame,
+                    hitFrame: resolvedHitFrame,
                     riskLevel: .low,
                     isHighRiskOrToggle: false,
-                    role: bestHit?.role ?? "",
+                    role: resolvedHitRole,
                     label: bestHit?.label ?? "",
                     recordedStateRevision: interactionStateRevision,
                     triggerPoint: nil,
@@ -2064,20 +2240,24 @@ struct ProgressGuard {
                 }
             }
 
-            if let lockIdx = pingPongLockedPoints.firstIndex(where: {
-                $0.pid == frame.pid &&
-                $0.window == frame.windowID &&
-                hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15
-            }) {
+            if let lockIdx = pingPongLockedPoints.firstIndex(where: { Self.matchesLockedEntry($0, at: pt, in: frame) }) {
                 if pingPongLockedPoints[lockIdx].lockedAtRevision != nil {
                     pingPongLockedPoints[lockIdx].lockedAtRevision = interactionStateRevision
+                }
+                if pingPongLockedPoints[lockIdx].hitFrame == nil, let resolvedHitFrame {
+                    pingPongLockedPoints[lockIdx].hitFrame = resolvedHitFrame
+                }
+                if pingPongLockedPoints[lockIdx].role.isEmpty, !resolvedHitRole.isEmpty {
+                    pingPongLockedPoints[lockIdx].role = resolvedHitRole
                 }
             } else {
                 pingPongLockedPoints.append(BlockedProposalEntry(
                     pid: frame.pid,
                     window: frame.windowID,
                     point: pt,
-                    lockedAtRevision: interactionStateRevision
+                    lockedAtRevision: interactionStateRevision,
+                    hitFrame: resolvedHitFrame,
+                    role: resolvedHitRole
                 ))
             }
         }
@@ -2101,7 +2281,10 @@ struct ProgressGuard {
                 ProgressCarryover.Pair(pid: $0.pid, window: $0.window, triggerPoint: $0.triggerPoint, stagnantPoint: $0.stagnantPoint)
             },
             pingPongLockedPoints: pingPongLockedPoints.map {
-                ProgressCarryover.LockedPoint(pid: $0.pid, window: $0.window, point: $0.point, lockedAtRevision: $0.lockedAtRevision)
+                ProgressCarryover.LockedPoint(
+                    pid: $0.pid, window: $0.window, point: $0.point,
+                    lockedAtRevision: $0.lockedAtRevision, hitFrame: $0.hitFrame, role: $0.role
+                )
             }
         )
     }
@@ -2123,7 +2306,10 @@ struct ProgressGuard {
             PingPongPair(pid: $0.pid, window: $0.window, triggerPoint: $0.triggerPoint, stagnantPoint: $0.stagnantPoint)
         }
         pingPongLockedPoints = carryover.pingPongLockedPoints.map {
-            BlockedProposalEntry(pid: $0.pid, window: $0.window, point: $0.point, lockedAtRevision: $0.lockedAtRevision)
+            BlockedProposalEntry(
+                pid: $0.pid, window: $0.window, point: $0.point,
+                lockedAtRevision: $0.lockedAtRevision, hitFrame: $0.hitFrame, role: $0.role
+            )
         }
     }
 
@@ -2135,7 +2321,7 @@ struct ProgressGuard {
             return true
         }
         guard let spot = stagnantClicks.first(where: { Self.matchesSpot($0, at: point, in: frame) }) else {
-            return false
+            return isBlockedPingPong(a, in: frame)
         }
         let currentRole = currentHit?.role ?? spot.role
         let currentLabel = currentHit?.label ?? spot.label
@@ -2164,7 +2350,8 @@ struct ProgressGuard {
                     pair.pid == frame.pid &&
                     pair.window == frame.windowID &&
                     hypot(pair.triggerPoint.x - lastEff.point.x, pair.triggerPoint.y - lastEff.point.y) < 24 &&
-                    hypot(pair.stagnantPoint.x - point.x, pair.stagnantPoint.y - point.y) < 15
+                    (hypot(pair.stagnantPoint.x - point.x, pair.stagnantPoint.y - point.y) < 15 ||
+                     pointsShareRecordedCompactControl(pair.stagnantPoint, point, in: frame))
                 }
                 if repeatsPingPong {
                     return true
@@ -2180,7 +2367,9 @@ struct ProgressGuard {
         let pt = (try? a.target(in: frame)) ?? frame.bounds.center
         // Track consecutive repeats per-spot so obeying [BLOCKED] and moving to a different spot starts fresh.
         let sameAsLastBlocked = lastBlockedPoint.map {
-            $0.pid == frame.pid && $0.window == frame.windowID && hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15
+            $0.pid == frame.pid && $0.window == frame.windowID &&
+            (hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15 ||
+             pointsShareRecordedCompactControl($0.point, pt, in: frame))
         } ?? false
         consecutiveBlockedRepeats = sameAsLastBlocked ? (consecutiveBlockedRepeats + 1) : 1
         lastBlockedPoint = (pid: frame.pid, window: frame.windowID, point: pt)
@@ -2197,11 +2386,59 @@ struct ProgressGuard {
                 pair.pid == frame.pid &&
                 pair.window == frame.windowID &&
                 hypot(pair.triggerPoint.x - lastEff.point.x, pair.triggerPoint.y - lastEff.point.y) < 24 &&
-                hypot(pair.stagnantPoint.x - pt.x, pair.stagnantPoint.y - pt.y) < 15
+                (hypot(pair.stagnantPoint.x - pt.x, pair.stagnantPoint.y - pt.y) < 15 ||
+                 pointsShareRecordedCompactControl(pair.stagnantPoint, pt, in: frame))
             }
             if matchesPriorPair {
-                if !pingPongLockedPoints.contains(where: { $0.pid == frame.pid && $0.window == frame.windowID && hypot($0.point.x - pt.x, $0.point.y - pt.y) < 15 }) {
-                    pingPongLockedPoints.append(BlockedProposalEntry(pid: frame.pid, window: frame.windowID, point: pt))
+                let matchedSpot = stagnantClicks.first(where: { Self.matchesSpot($0, at: pt, in: frame) })
+                let hits = frame.ax.items.filter { $0.frame.contains(pt) && !$0.windowControl }
+                let bestHit = hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
+                let (lockHitRole, lockHitFrame): (String, CGRect?) = {
+                    if let hit = currentHit,
+                       Self.compactControlRoles.contains(hit.role),
+                       Self.isCompactControlRect(hit.frame, role: hit.role),
+                       hit.frame.contains(pt) {
+                        return (hit.role, hit.frame)
+                    }
+                    if let spot = matchedSpot,
+                       Self.compactControlRoles.contains(spot.role),
+                       let sRect = spot.hitFrame,
+                       Self.isCompactControlRect(sRect, role: spot.role),
+                       sRect.contains(pt) {
+                        return (spot.role, sRect)
+                    }
+                    if let best = bestHit,
+                       Self.compactControlRoles.contains(best.role),
+                       Self.isCompactControlRect(best.frame, role: best.role),
+                       best.frame.contains(pt) {
+                        return (best.role, best.frame)
+                    }
+                    if Self.compactControlRoles.contains(frame.ax.focusedRole),
+                       let fRect = frame.ax.focusedFrame,
+                       Self.isCompactControlRect(fRect, role: frame.ax.focusedRole),
+                       fRect.contains(pt) {
+                        return (frame.ax.focusedRole, fRect)
+                    }
+                    if let cached = recentCompactFocusMatch(at: pt, in: frame) {
+                        return (cached.role, cached.frame)
+                    }
+                    let fallbackFrame = currentHit?.frame ?? matchedSpot?.hitFrame ?? bestHit?.frame
+                    let fallbackRole: String = {
+                        if let r = currentHit?.role, !r.isEmpty { return r }
+                        if let r = matchedSpot?.role, !r.isEmpty { return r }
+                        if let r = bestHit?.role, !r.isEmpty { return r }
+                        return Self.hitRole(for: a, in: frame)
+                    }()
+                    return (fallbackRole, fallbackFrame)
+                }()
+                if !pingPongLockedPoints.contains(where: { Self.matchesLockedEntry($0, at: pt, in: frame) }) {
+                    pingPongLockedPoints.append(BlockedProposalEntry(
+                        pid: frame.pid,
+                        window: frame.windowID,
+                        point: pt,
+                        hitFrame: lockHitFrame,
+                        role: lockHitRole
+                    ))
                 }
                 if consecutiveBlockedRepeats >= maxConsecutiveLimit {
                     return .exhausted(actualClicks: clicksAtSpot, blockedRepeats: consecutiveBlockedRepeats)
@@ -2236,7 +2473,8 @@ struct ProgressGuard {
              pingPongLockedPoints.contains {
                  $0.pid == spot.pid && $0.window == spot.window &&
                  ($0.lockedAtRevision == nil || interactionStateRevision <= $0.lockedAtRevision!) &&
-                 hypot($0.point.x - spot.point.x, $0.point.y - spot.point.y) < 15
+                 (hypot($0.point.x - spot.point.x, $0.point.y - spot.point.y) < 15 ||
+                  Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: spot.point))
              })
         }
         let matches = protectedMatches + lowRiskMatches
@@ -2263,15 +2501,26 @@ struct ProgressGuard {
         targetLabel: String,
         hitFrame: CGRect?
     ) {
-        let resolvedRole = Self.hitRole(for: action, in: frame, explicitRole: targetRole)
+        let baseRole = Self.hitRole(for: action, in: frame, explicitRole: targetRole)
         let resolvedLabel = Self.hitLabel(for: action, in: frame, explicitLabel: targetLabel)
-        let resolvedFrame: CGRect? = hitFrame ?? {
+        let baseFrame: CGRect? = hitFrame ?? {
             if let id = action.id {
                 return frame.ax.items.first(where: { $0.id == id })?.frame
             }
             let hits = frame.ax.items.filter { $0.frame.contains(point) && !$0.windowControl }
             return hits.min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })?.frame
         }()
+        let focusedCompactFallback: (role: String, frame: CGRect)? = {
+            let genericRoles: Set<String> = ["", "AXGroup", "AXWebArea", "AXScrollArea", "AXUnknown"]
+            guard genericRoles.contains(baseRole),
+                  Self.compactControlRoles.contains(frame.ax.focusedRole),
+                  let fRect = frame.ax.focusedFrame,
+                  Self.isCompactControlRect(fRect, role: frame.ax.focusedRole),
+                  fRect.contains(point) else { return nil }
+            return (frame.ax.focusedRole, fRect)
+        }()
+        let resolvedRole = focusedCompactFallback?.role ?? baseRole
+        let resolvedFrame = focusedCompactFallback?.frame ?? baseFrame
         let highRiskOrToggle = riskLevel == .high ||
             Self.isDeleteOrSendingClick(action, in: frame, explicitLabel: resolvedLabel) ||
             Self.isToggleOrProtectedControl(role: resolvedRole, label: resolvedLabel)
@@ -2285,7 +2534,8 @@ struct ProgressGuard {
             let pairExists = pingPongPairs.contains {
                 $0.pid == frame.pid && $0.window == frame.windowID &&
                 hypot($0.triggerPoint.x - triggerPt.x, $0.triggerPoint.y - triggerPt.y) < 24 &&
-                hypot($0.stagnantPoint.x - point.x, $0.stagnantPoint.y - point.y) < 15
+                (hypot($0.stagnantPoint.x - point.x, $0.stagnantPoint.y - point.y) < 15 ||
+                 pointsShareRecordedCompactControl($0.stagnantPoint, point, in: frame))
             }
             if !pairExists {
                 pingPongPairs.append(PingPongPair(pid: frame.pid, window: frame.windowID, triggerPoint: triggerPt, stagnantPoint: point))
@@ -2317,11 +2567,7 @@ struct ProgressGuard {
             }
             return
         }
-        if let idx = stagnantClicks.firstIndex(where: {
-            $0.pid == frame.pid &&
-            $0.window == frame.windowID &&
-            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
-        }) {
+        if let idx = stagnantClicks.firstIndex(where: { Self.matchesSpot($0, at: point, in: frame) }) {
             let prev = stagnantClicks[idx]
             stagnantClicks[idx] = StagnantSpot(
                 pid: prev.pid,
@@ -2366,17 +2612,9 @@ struct ProgressGuard {
         }
     }
     private mutating func releaseStagnantClicks(near point: CGPoint, in frame: Observation) {
-        stagnantClicks.removeAll {
-            $0.pid == frame.pid &&
-            $0.window == frame.windowID &&
-            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
-        }
+        stagnantClicks.removeAll { Self.matchesSpot($0, at: point, in: frame) }
         protectedStagnantClicks.removeAll { Self.matchesSpot($0, at: point, in: frame) }
-        pingPongLockedPoints.removeAll {
-            $0.pid == frame.pid &&
-            $0.window == frame.windowID &&
-            hypot($0.point.x - point.x, $0.point.y - point.y) < 15
-        }
+        pingPongLockedPoints.removeAll { Self.matchesLockedEntry($0, at: point, in: frame) }
     }
     private mutating func recordSubstantiveStateAdvance(
         after action: Action,
@@ -2384,8 +2622,12 @@ struct ProgressGuard {
         point: CGPoint?,
         evidence: ActionFeedback.Evidence?,
         isWindowControlHit: Bool,
-        progressTier: ProgressTier = .substantive
+        progressTier: ProgressTier = .substantive,
+        targetRole: String = "",
+        isEditorLocalMutation: Bool = false,
+        isNavigationChromePrep: Bool = false
     ) {
+        if isNavigationChromePrep { return }
         // Only genuine `.substantive` progress may advance `interactionStateRevision`.
         // Passive background/loading, scroll, wait, control-only toggles, or window-chrome controls NEVER advance interactive context.
         guard progressTier == .substantive, action.effect, action.kind != .scroll else { return }
@@ -2402,14 +2644,18 @@ struct ProgressGuard {
             }()
             if hitToolbarHighlightOnly { return }
             let distinctFromStagnant = stagnantClicks.isEmpty || stagnantClicks.allSatisfy {
-                $0.pid != old.pid || $0.window != old.windowID || hypot($0.point.x - pt.x, $0.point.y - pt.y) >= 24
+                $0.pid != old.pid || $0.window != old.windowID ||
+                (hypot($0.point.x - pt.x, $0.point.y - pt.y) >= 24 &&
+                 !Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: pt))
             }
             if distinctFromStagnant {
                 // Always advance state revision for distinct effective target clicks; exact (A, B) ping-pong
                 // is checked per-pair inside `uselessRepeat` so P1 never poisons unrelated tools C.
                 lastEffectiveInteractionPoint = (pid: old.pid, window: old.windowID, point: pt)
                 lastAdvanceWasNonClick = false
-                interactionStateRevision += 1
+                if !(isEditorLocalMutation && !pingPongLockedPoints.isEmpty) {
+                    interactionStateRevision += 1
+                }
             }
         } else if [.text, .drag, .stroke, .follow, .key, .search, .activate, .shell].contains(action.kind) {
             // Exclude passive full-window `.screen` noise on non-editable `.key`/`.drag`/`.stroke`
@@ -2423,11 +2669,41 @@ struct ProgressGuard {
                     return
                 }
             }
+            // Keep `interactionStateRevision` frozen on editor-local clear/submit keys, search/combo `.text`,
+            // or caller-flagged editor-local mutations while cycle locks are active so search loops cannot self-unlock.
+            let isEditorClearOrSubmitKey: Bool = {
+                guard action.kind == .key else { return false }
+                let norm = (action.keys ?? [])
+                    .map { $0.trimmed.uppercased() }
+                    .filter { !$0.isEmpty }
+                    .sorted()
+                let matchesKey =
+                    norm == ["BACKSPACE"] || norm == ["DELETE"] || norm == ["FORWARD_DELETE"] ||
+                    norm == ["A", "CMD"] || norm == ["CMD", "X"] || norm == ["BACKSPACE", "CMD"] ||
+                    norm == ["RETURN"] || norm == ["ENTER"]
+                guard matchesKey else { return false }
+                guard let ev = evidence else { return true }
+                return [.editor, .screen, .target].contains(ev)
+            }()
+            let isSearchBoxText = action.kind == .text &&
+                (["AXSearchField", "AXComboBox"].contains(old.ax.focusedRole) ||
+                 ["AXSearchField", "AXComboBox"].contains(targetRole))
+            let isLockedTextMutation = !pingPongLockedPoints.isEmpty &&
+                action.kind == .text &&
+                (evidence.map { ![.window, .title, .output].contains($0) } ?? true)
+            if isEditorClearOrSubmitKey || isSearchBoxText || isLockedTextMutation ||
+                (isEditorLocalMutation && !pingPongLockedPoints.isEmpty) {
+                return
+            }
             // Clear stale click trigger point so an older click A does not falsely trigger A<->B ping-pong after typing/keys.
             lastEffectiveInteractionPoint = nil
             lastAdvanceWasNonClick = true
             interactionStateRevision += 1
         }
+    }
+    func wouldRejectInBefore(_ action: Action, in frame: Observation) -> Bool {
+        var probe = self
+        return (try? probe.before(action, in: frame)) == nil
     }
     mutating func before(
         _ action: Action,
@@ -2480,9 +2756,10 @@ struct ProgressGuard {
             consecutiveSameRun = 1
         }
         let repeatLimit = (action.kind == .scroll || Self.isRepeatableEditShortcut(action)) ? 10 : 4
+        let maxRun = (action.kind == .scroll) ? FastBurstCycleDetector.productiveScrollCeiling : Self.maxConsecutiveSameRun
         let targetLabel = Self.hitLabel(for: action, in: frame)
         let isItemDelete = DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: targetLabel)
-        if same >= repeatLimit || consecutiveSameRun > Self.maxConsecutiveSameRun ||
+        if same >= repeatLimit || consecutiveSameRun > maxRun ||
            (same >= 2 && (action.kind == .text || action.keys?.contains("RETURN") == true || isItemDelete)) {
             throw DiveError(isItemDelete ? "检测到重复删除操作，已停下，避免连续误删。" : "检测到重复操作，已停下，避免重复输入或发送。")
         }
@@ -2527,8 +2804,12 @@ struct ProgressGuard {
         isWindowControlHit: Bool = false,
         isConditionalWait: Bool = false,
         axTargetDisabled: Bool = false,
+        isEditorLocalMutation: Bool = false,
+        isNavigationChromePrep: Bool = false,
         now: ContinuousClock.Instant = .now
     ) throws -> Bool {
+        recordCompactFocusSnapshot(from: old)
+        recordCompactFocusSnapshot(from: next)
         var changed: Bool
         var structuralChanged = false
         if action.kind == .shell, let shellExitCode {
@@ -2574,8 +2855,19 @@ struct ProgressGuard {
                 if changed {
                     lastClickWasCooldownTransient = false
                     lastStepExemptedCooldown = false
-                    releaseStagnantClicks(near: point, in: old)
-                    recordSubstantiveStateAdvance(after: action, before: old, point: point, evidence: nil, isWindowControlHit: isWindowControlHit)
+                    if !isNavigationChromePrep {
+                        releaseStagnantClicks(near: point, in: old)
+                    }
+                    recordSubstantiveStateAdvance(
+                        after: action,
+                        before: old,
+                        point: point,
+                        evidence: nil,
+                        isWindowControlHit: isWindowControlHit,
+                        targetRole: targetRole,
+                        isEditorLocalMutation: isEditorLocalMutation,
+                        isNavigationChromePrep: isNavigationChromePrep
+                    )
                 } else {
                     let resolvedRole = Self.hitRole(for: action, in: old, explicitRole: targetRole)
                     let resolvedLabel = Self.hitLabel(for: action, in: old, explicitLabel: targetLabel)
@@ -2599,7 +2891,16 @@ struct ProgressGuard {
                 lastClickWasCooldownTransient = false
                 lastStepExemptedCooldown = false
                 if changed {
-                    recordSubstantiveStateAdvance(after: action, before: old, point: nil, evidence: nil, isWindowControlHit: false)
+                    recordSubstantiveStateAdvance(
+                        after: action,
+                        before: old,
+                        point: nil,
+                        evidence: nil,
+                        isWindowControlHit: false,
+                        targetRole: targetRole,
+                        isEditorLocalMutation: isEditorLocalMutation,
+                        isNavigationChromePrep: isNavigationChromePrep
+                    )
                 }
             }
             let resetSameForClick = [.click, .clickElement].contains(action.kind) &&
@@ -2657,8 +2958,12 @@ struct ProgressGuard {
         isConditionalWait: Bool = false,
         axTargetDisabled: Bool = false,
         progressTier: ProgressTier = .substantive,
+        isEditorLocalMutation: Bool = false,
+        isNavigationChromePrep: Bool = false,
         now: ContinuousClock.Instant = .now
     ) throws -> Bool {
+        recordCompactFocusSnapshot(from: old)
+        recordCompactFocusSnapshot(from: feedback.frame)
         let changed: Bool = (action.kind == .shell && shellExitCode != nil) ? (shellExitCode == 0) : feedback.changed
         if action.kind != .wait && changed {
             conditionalWaitBudget.reset()
@@ -2675,7 +2980,7 @@ struct ProgressGuard {
                 if changed {
                     lastClickWasCooldownTransient = false
                     lastStepExemptedCooldown = false
-                    if progressTier == .substantive {
+                    if progressTier == .substantive && !isNavigationChromePrep {
                         releaseStagnantClicks(near: point, in: old)
                         recordSubstantiveStateAdvance(
                             after: action,
@@ -2683,7 +2988,10 @@ struct ProgressGuard {
                             point: point,
                             evidence: feedback.evidence,
                             isWindowControlHit: isWindowControlHit,
-                            progressTier: progressTier
+                            progressTier: progressTier,
+                            targetRole: targetRole,
+                            isEditorLocalMutation: isEditorLocalMutation,
+                            isNavigationChromePrep: isNavigationChromePrep
                         )
                     }
                 } else {
@@ -2715,7 +3023,10 @@ struct ProgressGuard {
                         point: nil,
                         evidence: feedback.evidence,
                         isWindowControlHit: false,
-                        progressTier: progressTier
+                        progressTier: progressTier,
+                        targetRole: targetRole,
+                        isEditorLocalMutation: isEditorLocalMutation,
+                        isNavigationChromePrep: isNavigationChromePrep
                     )
                 }
             }
