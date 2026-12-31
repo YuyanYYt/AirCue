@@ -2601,8 +2601,13 @@ final class SkydiveRealtimeCoordinator {
     }
 
     private func sendTransportCancelBestEffort() {
-        peer?.sendCancelBestEffort()
-        wsPeer?.sendCancelBestEffort()
+        guard peer != nil || wsPeer != nil else { return }
+        let eventID = "cancel_\(UUID().uuidString.lowercased())"
+        if let peer { peer.sendCancelBestEffort(eventID: eventID) }
+        if let wsPeer { wsPeer.sendCancelBestEffort(eventID: eventID) }
+        if activeDialect != .openaiLiveV1 {
+            liveReceipts.noteCancelSent(eventID: eventID)
+        }
     }
 
     private func setTransportMicEnabled(_ enabled: Bool) {
@@ -3840,7 +3845,11 @@ final class SkydiveRealtimeCoordinator {
             }
             self.emitUnified(.intentResolved(outcome))
         }
-        liveRouter.onCancelResponse = { [weak self] in self?.sendTransportCancelBestEffort() }
+        liveRouter.onCancelResponse = { [weak self] in
+            guard let self else { return }
+            guard self.responseInFlight || !self.activeLiveResponseIDs.isEmpty || self.serverResponseActive else { return }
+            self.sendTransportCancelBestEffort()
+        }
         liveRouter.onMissingSpeech = { [weak self] in
             self?.onModelSubtitle?($0)
             self?.flushJobSummariesIfIdle()
@@ -4193,6 +4202,7 @@ final class SkydiveRealtimeCoordinator {
                                         current:liveRouter.epoch == request.epoch, via:sendTransportEvent)
             else { throw CancellationError() }
             try sendTransportEvent(["type":"response.create"])
+            self.responseInFlight = true
         }
         let stillSameTransport = expectedPeer != nil ? (self.peer === expectedPeer) : (self.wsPeer === expectedWSPeer)
         guard let next, stillSameTransport, liveRouter.isCurrent(next) else { return nil }
@@ -4474,7 +4484,7 @@ final class SkydiveRealtimeCoordinator {
             onUtteranceStart?(turn.anchor)
             liveUserTranscript = ""
             if serverResponseActive {
-                if let peer { peer.sendCancelBestEffort() } else { sendTransportCancelBestEffort() }
+                sendTransportCancelBestEffort()
                 serverResponseActive = false
             }
 
@@ -4610,7 +4620,7 @@ final class SkydiveRealtimeCoordinator {
             // so DashScope never blocks subsequent speech turns or mid-sentence streaming.
             serverResponseActive = true
             activeAssistantSubtitle = ""
-            if let peer { peer.sendCancelBestEffort() } else { sendTransportCancelBestEffort() }
+            sendTransportCancelBestEffort()
             serverResponseActive = false
 
         case "response.done":
@@ -4624,9 +4634,14 @@ final class SkydiveRealtimeCoordinator {
             break
 
         case "error":
-            let msg = (event["error"] as? [String: Any])?["message"] as? String ?? "实时通道异常"
-            let lower = msg.lowercased()
-            if lower.contains("cancel") || lower.contains("no active response") {
+            if route?.live != true && !receiptAlreadyProcessed && self.liveReceipts.receive(event, turn: self.liveRouter.epoch) {
+                serverResponseActive = false
+                if activeLiveResponseIDs.isEmpty { responseInFlight = false }
+                return
+            }
+            let error = event["error"] as? [String: Any]
+            let msg = error?["message"] as? String ?? "实时通道异常"
+            if LiveToolReceipts.isResponseCancelNoop(msg, code: error?["code"] as? String, type: error?["type"] as? String) {
                 serverResponseActive = false
                 if activeLiveResponseIDs.isEmpty { responseInFlight = false }
                 return

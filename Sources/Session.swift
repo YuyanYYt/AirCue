@@ -1307,8 +1307,54 @@ final class Session: ObservableObject {
         return Double(inter) / Double(max(1, union)) >= 0.65
     }
 
+    private nonisolated static func stripDefaultIgnorablesForScrub(_ s: String) -> String {
+        guard s.unicodeScalars.contains(where: \.properties.isDefaultIgnorableCodePoint) else {
+            return s
+        }
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(s.unicodeScalars.count)
+        for u in s.unicodeScalars where !u.properties.isDefaultIgnorableCodePoint {
+            out.append(u)
+        }
+        return String(out)
+    }
+
+    private nonisolated static func scrubJSONValue(_ value: Any) -> Any {
+        if let str = value as? String {
+            let normalized = stripDefaultIgnorablesForScrub(str)
+            return SensitivePayloadFilter.redact(normalized).redacted.redactedStructuredSecrets
+        }
+        if let dict = value as? [String: Any] {
+            var out = [String: Any](minimumCapacity: dict.count)
+            for (k, v) in dict {
+                out[k] = scrubJSONValue(v)
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            return arr.map { scrubJSONValue($0) }
+        }
+        return value
+    }
+
     nonisolated static func scrubKVReply(_ rawReply: String) -> String {
-        SensitivePayloadFilter.redact(rawReply)
+        guard !rawReply.isEmpty else { return rawReply }
+        let scanText = stripDefaultIgnorablesForScrub(rawReply)
+        // 0ms byte-identical fast path: preserve exact JSON key order for server KV prefix cache.
+        if !SensitivePayloadFilter.containsSensitivePayload(scanText) && !scanText.containsStructuredSecret {
+            return rawReply
+        }
+        if let data = rawReply.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data, options: []),
+           (parsed is [String: Any] || parsed is [Any]) {
+            let scrubbed = scrubJSONValue(parsed)
+            if JSONSerialization.isValidJSONObject(scrubbed),
+               let encoded = try? JSONSerialization.data(withJSONObject: scrubbed, options: [.sortedKeys]),
+               let text = String(data: encoded, encoding: .utf8) {
+                return text
+            }
+        }
+        return SensitivePayloadFilter.redact(scanText).redacted.redactedStructuredSecrets
     }
 
     nonisolated static func canRecoverPlainProseToDone(
@@ -10487,7 +10533,11 @@ final class Session: ObservableObject {
         let chosen: AppTarget?
         if isLive {
             let resolvedClose = closeTarget ?? (!prefs.strict ? resolveLiveCloseCommand(front: liveFront)?.target : nil)
-            let resumedTarget = (!isConversationalQA && (liveJob?.decision.kind == .resume || liveJob?.decision.relation == .followUp))
+            let canUseResumedTarget = liveJob?.decision.kind == .resume
+                || liveJob?.decision.relation == .followUp
+                || (liveJob?.resumeFrom?.phase == .awaitingUser
+                    && [.confirmContinue, .refineConstraint, .correctionFeedback].contains(previewRoute))
+            let resumedTarget = (!isConversationalQA && canUseResumedTarget)
                 ? liveJob?.resumeFrom?.targetBundle.flatMap { bid in apps.first(where: { $0.id == bid }) }
                 : nil
             let qaSafeFront = isConversationalQA ? osFront : liveFront
@@ -10924,9 +10974,39 @@ final class Session: ObservableObject {
                     try await self.loop(id:id,target:target,goal:goal,guideForRun:runGuide)
                 }
             } catch is CancellationError { if self.attempt==id {self.finish(.stopped,"任务已取消。",keepListening:self.listening)} }
+            catch let actErr as ActivationWindowMissingError {
+                if self.attempt == id {
+                    self.handleActivationWindowMissing(actErr)
+                }
+            }
             catch { if self.attempt==id {self.finish(.failed,error.localizedDescription.redacted)} }
         }
     }
+
+    func handleActivationWindowMissing(_ actErr: ActivationWindowMissingError, inAppEffectsOverride: Int? = nil) {
+        let effects = inAppEffectsOverride ?? lastRunInAppEffects
+        let message = actErr.localizedDescription.redacted
+        if effects == 0 {
+            currentTarget = actErr.target
+            currentApp = actErr.target.name
+            if let req = liveJob {
+                liveState.setTarget(actErr.target, owner: req.id)
+            }
+            finish(.question, message)
+        } else {
+            finish(.failed, message)
+        }
+    }
+
+    private func activateDestinationWithRollback(_ destination: AppTarget, step: Int) async throws -> pid_t {
+        do {
+            return try await catalog.activate(destination)
+        } catch let actErr as ActivationWindowMissingError {
+            if let req = liveJob { liveState.clearPending(owner: req.id, step: step) }
+            throw actErr
+        }
+    }
+
     private func guardCurrent(_ id:UUID) throws {
         try Task.checkCancellation()
         guard id==attempt else {throw CancellationError()}
@@ -11544,6 +11624,27 @@ extension Session {
                 route:prefs.privatePointer ? "overlay":"system")
     }
 
+    nonisolated static func isPureAwaitingConfirmation(_ raw: String) -> Bool {
+        let cleaned = SpokenPrefix.clean(raw.trimmed).trimmed
+        let norm = TranscriptCursor.normalized(cleaned).lowercased()
+        guard !norm.isEmpty else { return false }
+        let affirmatives: Set<String> = [
+            "好", "好的", "好吧", "行", "行吧", "可以", "可以的", "嗯", "嗯好", "嗯好的",
+            "是的", "是", "对", "对的", "没错", "确认", "确定",
+            "继续", "继续吧", "开始", "开始吧", "接着", "接着来", "执行", "执行吧",
+            "ok", "okay", "yes", "continue", "proceed"
+        ]
+        return affirmatives.contains(norm)
+    }
+
+    func canResumeExplicitLiveApp(isConversationalQA: Bool) -> Bool {
+        guard !isConversationalQA else { return false }
+        if liveJob?.decision.kind == .resume || liveJob?.decision.relation == .followUp {
+            return true
+        }
+        return liveJob?.resumeFrom?.phase == .awaitingUser && lastRoutedContinuationMode != .newTopicPivot
+    }
+
     func effectivePlanningGoal(for goal: String) -> String {
         var base = goal.trimmed
         if let decision = liveJob?.decision, !decision.needsIntentReview {
@@ -11556,6 +11657,25 @@ extension Session {
         if lastRoutedContinuationMode == .conversationalQA {
             return base
         }
+        if let prior = liveJob?.resumeFrom,
+           prior.phase == .awaitingUser,
+           lastRoutedContinuationMode == .confirmContinue {
+            let priorGoal = prior.goal.trimmed
+            if !priorGoal.isEmpty {
+                let rawReply = goal.trimmed
+                if rawReply.isEmpty
+                    || TaskThreadRouter.isEnvironmentBlockerResolution(base, apps: apps)
+                    || TaskThreadRouter.isEnvironmentBlockerResolution(rawReply, apps: apps)
+                    || Self.isPureAwaitingConfirmation(base)
+                    || Self.isPureAwaitingConfirmation(rawReply) {
+                    return priorGoal
+                }
+                if base == priorGoal || base.contains(priorGoal) {
+                    return base
+                }
+                return "\(priorGoal)（用户补充：\(base)）"
+            }
+        }
         // Checkpoint context is injected once via `liveJob.hint` (avoid triple-injecting stale summaries).
         if liveJob?.resumeFrom == nil, !workingMemory.isExpired(), lastRoutedContinuationMode != .newTopicPivot {
             return workingMemory.effectiveGoalText(for: base)
@@ -11564,10 +11684,20 @@ extension Session {
     }
 
     func effectiveAuthorizationSource(for goal: String) -> String {
-        if lastRoutedContinuationMode == .conversationalQA {
-            return liveOriginalUtterance ?? goal
+        let current = liveOriginalUtterance ?? goal
+        if lastRoutedContinuationMode == .conversationalQA || lastRoutedContinuationMode == .newTopicPivot {
+            return current
         }
-        return (liveJob?.decision.kind == .resume ? liveJob?.resumeFrom?.original : nil) ?? liveOriginalUtterance ?? goal
+        if let prior = liveJob?.resumeFrom, !prior.original.trimmed.isEmpty {
+            if liveJob?.decision.kind == .resume {
+                return prior.original
+            }
+            if prior.original == current {
+                return current
+            }
+            return String((prior.original + " ➝ " + current).suffix(1400))
+        }
+        return current
     }
 
     private func isExplicitParallelStrategy() -> Bool {
@@ -12732,8 +12862,7 @@ extension Session {
         let explicitLiveApp: AppTarget?
         if usesLiveDelegation, !isDualBrainStage, let explicit = liveExplicitApp(for: goal) {
             explicitLiveApp = explicit
-        } else if !isConversationalQA,
-                  (liveJob?.decision.kind == .resume || liveJob?.decision.relation == .followUp),
+        } else if canResumeExplicitLiveApp(isConversationalQA: isConversationalQA),
                   let checkpoint = liveJob?.resumeFrom,
                   let bundle = checkpoint.targetBundle {
             guard let saved = apps.first(where: { $0.id == bundle }), !AppTarget.blocked(bundle) else {
@@ -19975,7 +20104,7 @@ extension Session {
                 try DesktopCapture.ensure(frame)
                 phase = .opening
                 if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
-                pid=try await catalog.activate(destination)
+                pid = try await activateDestinationWithRollback(destination, step: step)
                 if pid > 0 { LiveSurfaceMonitor.shared.startObserving(pid: pid) }
                 clearRecentScrollMemory()
                 lastClickAnchor = nil

@@ -455,7 +455,18 @@ struct LiveTaskState: Sendable {
             return (prior.resumedFromTaskIDs + [prior.id]).filter { seen.insert($0).inserted }
         }()
         let canInheritResumableSearch = request.decision.kind == .resume && request.resumeFrom?.phase.resumable == true
-        current = Checkpoint(id: request.id, goal: request.executionGoal,
+        let resolvedGoal: String = {
+            if let prior = request.resumeFrom,
+               prior.phase == .awaitingUser,
+               request.decision.kind != .steer,
+               request.decision.relation != .correct,
+               request.decision.relation != .takeover,
+               !prior.goal.trimmed.isEmpty {
+                return prior.goal
+            }
+            return request.executionGoal
+        }()
+        current = Checkpoint(id: request.id, goal: resolvedGoal,
                              original: original,
                              receipts: request.resumeFrom?.receipts ?? [],
                              remaining: request.resumeFrom?.remaining ?? "",

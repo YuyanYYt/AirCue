@@ -123,6 +123,12 @@ final class OpenAILiveWSSocket: RealtimePlannerSocket, @unchecked Sendable {
         // OpenAI Live v1 does not use legacy `response.cancel`.
     }
 
+    @discardableResult
+    func sendCancelBestEffort(eventID: String) -> String {
+        // OpenAI Live v1 does not use legacy `response.cancel`.
+        eventID
+    }
+
     func receiveJSON(timeoutSec: Double = 22) async throws -> [String: Any] {
         try Task.checkCancellation()
         return try await withThrowingTaskGroup(of: [String: Any].self) { group in
@@ -820,12 +826,18 @@ final class DuplexOmniWSPeer: @unchecked Sendable {
         enqueueControl(object, generation: generation)
     }
 
-    func sendCancelBestEffort() {
-        let socket = lock.withLock { () -> (any RealtimePlannerSocket)? in
-            guard !closed, connected else { return nil }
-            return activeSocket
+    @discardableResult
+    func sendCancelBestEffort(eventID: String = "cancel_\(UUID().uuidString.lowercased())") -> String {
+        let trimmed = eventID.trimmed
+        let resolvedEventID = trimmed.isEmpty ? "cancel_\(UUID().uuidString.lowercased())" : trimmed
+        guard dialect != .openaiLiveV1 else { return resolvedEventID }
+        let generation = lock.withLock { () -> UInt64 in
+            guard !closed, connected, activeSocket != nil else { return 0 }
+            return socketGeneration
         }
-        socket?.sendCancelBestEffort()
+        guard generation != 0 else { return resolvedEventID }
+        enqueueControl(["type": "response.cancel", "event_id": resolvedEventID], generation: generation)
+        return resolvedEventID
     }
 
     /// Adaptive JPEG encoding guaranteed `<= 120 KB` raw (`<= 160 KB` wire) so frames never trip

@@ -254,6 +254,518 @@ extension String {
         return out
     }
 
+    private static func scanStructuredSecret(bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let n = bytes.count
+        guard n >= 2 else { return false }
+
+        @inline(__always)
+        func lowerASCII(_ b: UInt8) -> UInt8 {
+            (b >= 65 && b <= 90) ? (b &+ 32) : b
+        }
+        @inline(__always)
+        func isASCIIAlnum(_ b: UInt8) -> Bool {
+            (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        }
+        @inline(__always)
+        func isIdent(_ b: UInt8) -> Bool {
+            isASCIIAlnum(b) || b == 95 || b == 45
+        }
+        @inline(__always)
+        func isGitHubChar(_ b: UInt8) -> Bool {
+            isASCIIAlnum(b) || b == 95
+        }
+        @inline(__always)
+        func isSlackChar(_ b: UInt8) -> Bool {
+            isASCIIAlnum(b) || b == 45
+        }
+        @inline(__always)
+        func isTokenBody(_ b: UInt8) -> Bool {
+            isIdent(b) || b == 46
+        }
+        @inline(__always)
+        func isASCIIWhitespace(_ b: UInt8) -> Bool {
+            b == 32 || b == 9 || b == 10 || b == 13
+        }
+        @inline(__always)
+        func isValueStop(_ b: UInt8) -> Bool {
+            b == 34 || b == 39 || b == 92 || b == 44 || b == 125 || b == 38 || isASCIIWhitespace(b)
+        }
+        @inline(__always)
+        func isBoundaryBefore(_ idx: Int) -> Bool {
+            idx == 0 || !isIdent(bytes[idx - 1])
+        }
+        @inline(__always)
+        func matchCI(_ idx: Int, _ target: StaticString) -> Bool {
+            target.withUTF8Buffer { t in
+                guard idx + t.count <= n else { return false }
+                for k in 0..<t.count {
+                    if lowerASCII(bytes[idx + k]) != t[k] { return false }
+                }
+                return true
+            }
+        }
+        @inline(__always)
+        func matchExact(_ idx: Int, _ target: StaticString) -> Bool {
+            target.withUTF8Buffer { t in
+                guard idx + t.count <= n else { return false }
+                for k in 0..<t.count {
+                    if bytes[idx + k] != t[k] { return false }
+                }
+                return true
+            }
+        }
+
+        @inline(__always)
+        func matchesRule3CredentialKeyword(at idx: Int, _ kw: StaticString) -> Bool {
+            guard isBoundaryBefore(idx) else { return false }
+            let klen = kw.utf8CodeUnitCount
+            let isASCII = kw.withUTF8Buffer { ($0.first ?? 0) < 128 }
+            let matched = isASCII ? matchCI(idx, kw) : matchExact(idx, kw)
+            guard matched else { return false }
+            var j = idx + klen
+            if j < n && (bytes[j] == 34 || bytes[j] == 39) { j += 1 }
+            while j < n && (bytes[j] == 32 || bytes[j] == 9) { j += 1 }
+            guard j < n else { return false }
+            return bytes[j] == 58 || bytes[j] == 61 || matchExact(j, "：")
+        }
+
+        for i in 0..<n {
+            let b = bytes[i]
+            let lb = lowerASCII(b)
+            switch lb {
+            case 0xC2: // UTF-8 U+00AD (C2 AD)
+                if i + 1 < n && bytes[i + 1] == 0xAD { return true }
+            case 0xE2: // UTF-8 U+200B..200F (E2 80 8B..8F), U+202A..202E (E2 80 AA..AE), U+2060..206F (E2 81 A0..AF)
+                if i + 2 < n {
+                    let b1 = bytes[i + 1]
+                    let b2 = bytes[i + 2]
+                    if b1 == 0x80 && ((b2 >= 0x8B && b2 <= 0x8F) || (b2 >= 0xAA && b2 <= 0xAE)) { return true }
+                    if b1 == 0x81 && b2 >= 0xA0 && b2 <= 0xAF { return true }
+                }
+            case 0xEF: // UTF-8 U+FEFF BOM (EF BB BF)
+                if i + 2 < n && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF { return true }
+            case 92: // '\' -> JSON default-ignorable escapes \u200X / \u202X / \u206X / \ufeff / \u00ad
+                if i + 5 < n && lowerASCII(bytes[i + 1]) == 117 {
+                    if matchCI(i, "\\u200") || matchCI(i, "\\u202") || matchCI(i, "\\u206")
+                        || matchCI(i, "\\ufeff") || matchCI(i, "\\u00ad") {
+                        return true
+                    }
+                }
+            case 115: // 's' -> sk-, sk-ws-, sk-proj-
+                if matchCI(i, "sk-ws-") || matchCI(i, "sk-proj-") { return true }
+                if isBoundaryBefore(i) && matchCI(i, "sk-") {
+                    var j = i + 3
+                    while j < n && isTokenBody(bytes[j]) { j += 1 }
+                    if j - (i + 3) >= 8 { return true }
+                }
+            case 97: // 'a' -> ark- (word-bounded), api_key=, access_token=, AIza, AKIA, Rule-3 api* keywords
+                if (isBoundaryBefore(i) && matchCI(i, "ark-"))
+                    || matchCI(i, "api_key=") || matchCI(i, "access_token=") {
+                    return true
+                }
+                if matchesRule3CredentialKeyword(at: i, "access_token")
+                    || matchesRule3CredentialKeyword(at: i, "api_key")
+                    || matchesRule3CredentialKeyword(at: i, "api-key")
+                    || matchesRule3CredentialKeyword(at: i, "api key")
+                    || matchesRule3CredentialKeyword(at: i, "apikey") {
+                    return true
+                }
+                if isBoundaryBefore(i) {
+                    if matchExact(i, "AIza") {
+                        var j = i + 4
+                        while j < n && isIdent(bytes[j]) { j += 1 }
+                        if j - (i + 4) >= 8 { return true }
+                    } else if matchExact(i, "AKIA") {
+                        var j = i + 4
+                        while j < n && isASCIIAlnum(bytes[j]) { j += 1 }
+                        if j - (i + 4) >= 8 { return true }
+                    }
+                }
+            case 45: // '-' -> -----begin [optional ... ]private key (within 24 bytes after -----begin )
+                if matchCI(i, "-----begin ") {
+                    let searchEnd = Swift.min(n - 11, i + 11 + 24)
+                    if i + 11 <= searchEnd {
+                        for k in (i + 11)...searchEnd {
+                            let c = bytes[k]
+                            if c == 10 || c == 13 || c == 34 || c == 39 || c == 92 { break }
+                            if matchCI(k, "private key") { return true }
+                        }
+                    }
+                }
+            case 103: // 'g' -> ghp_, gh[pousr]_, github_pat_
+                if matchCI(i, "ghp_") { return true }
+                if isBoundaryBefore(i) {
+                    var pLen = 0
+                    if i + 4 <= n && b == 103 && bytes[i + 1] == 104 && bytes[i + 3] == 95 {
+                        let c = bytes[i + 2]
+                        if c == 112 || c == 111 || c == 117 || c == 115 || c == 114 { pLen = 4 }
+                    } else if matchExact(i, "github_pat_") {
+                        pLen = 11
+                    }
+                    if pLen > 0 {
+                        var j = i + pLen
+                        while j < n && isGitHubChar(bytes[j]) { j += 1 }
+                        if j - (i + pLen) >= 16 { return true }
+                    }
+                }
+            case 112: // 'p' -> password
+                if matchesRule3CredentialKeyword(at: i, "password") { return true }
+            case 116: // 't' -> token
+                if matchesRule3CredentialKeyword(at: i, "token") { return true }
+            case 114: // 'r' -> refresh_token=, Rule-3 refresh_token
+                if matchCI(i, "refresh_token=") || matchesRule3CredentialKeyword(at: i, "refresh_token") { return true }
+            case 105: // 'i' -> id_token=, Rule-3 id_token
+                if matchCI(i, "id_token=") || matchesRule3CredentialKeyword(at: i, "id_token") { return true }
+            case 99: // 'c' -> client_secret=, Rule-3 client_secret
+                if matchCI(i, "client_secret=") || matchesRule3CredentialKeyword(at: i, "client_secret") { return true }
+            case 0xE5: // '密' -> 密码
+                if matchesRule3CredentialKeyword(at: i, "密码") { return true }
+            case 0xE9: // '验' -> 验证码
+                if matchesRule3CredentialKeyword(at: i, "验证码") { return true }
+            case 101: // 'e' -> eyJ... JWT
+                if isBoundaryBefore(i) && matchExact(i, "eyJ") {
+                    var j = i + 3
+                    let seg1Start = j
+                    while j < n && isIdent(bytes[j]) { j += 1 }
+                    if j - seg1Start >= 10, j < n, bytes[j] == 46 {
+                        j += 1
+                        let seg2Start = j
+                        while j < n && isIdent(bytes[j]) { j += 1 }
+                        if j - seg2Start >= 10 { return true }
+                    }
+                }
+            case 120: // 'x' -> xox[abprs]-
+                if isBoundaryBefore(i) && i + 5 <= n
+                    && b == 120 && bytes[i + 1] == 111 && bytes[i + 2] == 120 && bytes[i + 4] == 45 {
+                    let c = bytes[i + 3]
+                    if c == 97 || c == 98 || c == 112 || c == 114 || c == 115 {
+                        var j = i + 5
+                        while j < n && isSlackChar(bytes[j]) { j += 1 }
+                        if j - (i + 5) >= 10 { return true }
+                    }
+                }
+            case 98: // 'b' -> bearer + ANY ASCII whitespace (' ', '\t', '\n', '\r')
+                if matchCI(i, "bearer") && i + 6 < n && isASCIIWhitespace(bytes[i + 6]) {
+                    return true
+                }
+            default:
+                break
+            }
+        }
+        return false
+    }
+
+    /// Zero-allocation-friendly check for structured secret tokens, default-ignorable evasion,
+    /// Rule-3 credential keys, and `Core/src/lib.rs:442-457` markers.
+    var containsStructuredSecret: Bool {
+        guard utf8.count >= 2 else { return false }
+        if let found = utf8.withContiguousStorageIfAvailable({ Self.scanStructuredSecret(bytes: $0) }) {
+            return found
+        }
+        let bytes = Array(utf8)
+        return bytes.withUnsafeBufferPointer { Self.scanStructuredSecret(bytes: $0) }
+    }
+
+    /// Quote-safe structured secret scrubber: applies Rules 1/1b/1c/1d/1e/2 plus literal
+    /// `Core/src/lib.rs:442-457` markers without Rule 3 consuming surrounding JSON quotes.
+    var redactedStructuredSecrets: String {
+        guard !isEmpty else { return self }
+        let scalars = Array(self.unicodeScalars)
+        let n = scalars.count
+        var out = ""
+        out.reserveCapacity(self.utf8.count)
+        var i = 0
+
+        func isASCIIAlnum(_ u: UnicodeScalar) -> Bool {
+            (u.value >= 97 && u.value <= 122) || (u.value >= 65 && u.value <= 90)
+                || (u.value >= 48 && u.value <= 57)
+        }
+        func isIdentChar(_ u: UnicodeScalar) -> Bool {
+            isASCIIAlnum(u) || u == "_" || u == "-"
+        }
+        func isGitHubTokenChar(_ u: UnicodeScalar) -> Bool {
+            isASCIIAlnum(u) || u == "_"
+        }
+        func isSlackTokenChar(_ u: UnicodeScalar) -> Bool {
+            isASCIIAlnum(u) || u == "-"
+        }
+        func isTokenBodyChar(_ u: UnicodeScalar) -> Bool {
+            isIdentChar(u) || u == "."
+        }
+        func isValueStop(_ u: UnicodeScalar) -> Bool {
+            u == "\"" || u == "'" || u == "\\" || u == "," || u == "}" || u == "&"
+                || CharacterSet.whitespacesAndNewlines.contains(u)
+        }
+        func isWordBoundaryBefore(_ idx: Int) -> Bool {
+            idx == 0 || !isIdentChar(scalars[idx - 1])
+        }
+        func matchASCIICaseInsensitive(_ idx: Int, _ target: [UnicodeScalar]) -> Bool {
+            guard idx + target.count <= n else { return false }
+            for k in 0..<target.count {
+                let a = scalars[idx + k].value
+                let b = target[k].value
+                let la = (a >= 65 && a <= 90) ? a + 32 : a
+                if la != b { return false }
+            }
+            return true
+        }
+        func matchExact(_ idx: Int, _ target: [UnicodeScalar]) -> Bool {
+            guard idx + target.count <= n else { return false }
+            for k in 0..<target.count {
+                if scalars[idx + k] != target[k] { return false }
+            }
+            return true
+        }
+
+        let skPrefix: [UnicodeScalar] = ["s", "k", "-"]
+        let arkPrefix: [UnicodeScalar] = ["a", "r", "k", "-"]
+        let eyJPrefix: [UnicodeScalar] = ["e", "y", "J"]
+        let aizaPrefix: [UnicodeScalar] = ["A", "I", "z", "a"]
+        let akiaPrefix: [UnicodeScalar] = ["A", "K", "I", "A"]
+        let githubPatPrefix: [UnicodeScalar] = Array("github_pat_".unicodeScalars)
+        let bearerPrefix: [UnicodeScalar] = ["b", "e", "a", "r", "e", "r"]
+
+        let skWsLiteral = Array("sk-ws-".unicodeScalars)
+        let skProjLiteral = Array("sk-proj-".unicodeScalars)
+        let ghpLiteral = Array("ghp_".unicodeScalars)
+        let pemBeginPrefix = Array("-----begin ".unicodeScalars)
+        let pemEndPrefix = Array("-----end ".unicodeScalars)
+        let pemPrivateKeyTag = Array("private key".unicodeScalars)
+        let queryKeyLiterals: [[UnicodeScalar]] = [
+            Array("api_key=".unicodeScalars),
+            Array("access_token=".unicodeScalars),
+            Array("refresh_token=".unicodeScalars),
+            Array("id_token=".unicodeScalars),
+            Array("client_secret=".unicodeScalars),
+        ]
+
+        while i < n {
+            // 1. sk-... / ark-... (>= 8 chars after prefix)
+            if isWordBoundaryBefore(i) && (matchASCIICaseInsensitive(i, skPrefix) || matchASCIICaseInsensitive(i, arkPrefix)) {
+                let prefixLen = matchASCIICaseInsensitive(i, skPrefix) ? 3 : 4
+                var j = i + prefixLen
+                while j < n && isTokenBodyChar(scalars[j]) { j += 1 }
+                if j - (i + prefixLen) >= 8 {
+                    out += "［已隐藏］"
+                    i = j
+                    continue
+                }
+            }
+
+            // 1b. Bare JWT: eyJ...
+            if isWordBoundaryBefore(i) && matchExact(i, eyJPrefix) {
+                var j = i + 3
+                let seg1Start = j
+                while j < n && isIdentChar(scalars[j]) { j += 1 }
+                if j - seg1Start >= 10, j < n, scalars[j] == "." {
+                    j += 1
+                    let seg2Start = j
+                    while j < n && isIdentChar(scalars[j]) { j += 1 }
+                    if j - seg2Start >= 10 {
+                        if j < n && scalars[j] == "." {
+                            j += 1
+                            while j < n && isIdentChar(scalars[j]) { j += 1 }
+                        }
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 1c. GitHub tokens: gh[pousr]_ / github_pat_
+            if isWordBoundaryBefore(i) {
+                var ghPrefixLen: Int?
+                if i + 4 <= n && scalars[i] == "g" && scalars[i + 1] == "h" && scalars[i + 3] == "_" {
+                    let c = scalars[i + 2]
+                    if c == "p" || c == "o" || c == "u" || c == "s" || c == "r" {
+                        ghPrefixLen = 4
+                    }
+                } else if matchExact(i, githubPatPrefix) {
+                    ghPrefixLen = githubPatPrefix.count
+                }
+                if let pLen = ghPrefixLen {
+                    var j = i + pLen
+                    while j < n && isGitHubTokenChar(scalars[j]) { j += 1 }
+                    if j - (i + pLen) >= 16 {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 1d. Slack tokens: xox[abprs]-
+            if isWordBoundaryBefore(i) && i + 5 <= n
+                && scalars[i] == "x" && scalars[i + 1] == "o" && scalars[i + 2] == "x" && scalars[i + 4] == "-" {
+                let c = scalars[i + 3]
+                if c == "a" || c == "b" || c == "p" || c == "r" || c == "s" {
+                    var j = i + 5
+                    while j < n && isSlackTokenChar(scalars[j]) { j += 1 }
+                    if j - (i + 5) >= 10 {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 1e. Google AIza... / AWS AKIA...
+            if isWordBoundaryBefore(i) {
+                if matchExact(i, aizaPrefix) {
+                    var j = i + 4
+                    while j < n && isIdentChar(scalars[j]) { j += 1 }
+                    if j - (i + 4) >= 8 {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                } else if matchExact(i, akiaPrefix) {
+                    var j = i + 4
+                    while j < n && isASCIIAlnum(scalars[j]) { j += 1 }
+                    if j - (i + 4) >= 8 {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 2. bearer <non-whitespace>
+            if isWordBoundaryBefore(i) && matchASCIICaseInsensitive(i, bearerPrefix) {
+                var j = i + bearerPrefix.count
+                if j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) {
+                    while j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                    let valStart = j
+                    while j < n && !isValueStop(scalars[j]) { j += 1 }
+                    if j > valStart {
+                        out += "［已隐藏］"
+                        i = j
+                        continue
+                    }
+                }
+            }
+
+            // 2b. Literal Core/src/lib.rs:442-457 markers (case-insensitive, quote-safe)
+            if matchASCIICaseInsensitive(i, skWsLiteral) {
+                var j = i + skWsLiteral.count
+                while j < n && isTokenBodyChar(scalars[j]) { j += 1 }
+                out += "［已隐藏］"
+                i = j
+                continue
+            }
+            if matchASCIICaseInsensitive(i, skProjLiteral) {
+                var j = i + skProjLiteral.count
+                while j < n && isTokenBodyChar(scalars[j]) { j += 1 }
+                out += "［已隐藏］"
+                i = j
+                continue
+            }
+            if matchASCIICaseInsensitive(i, arkPrefix) {
+                var j = i + arkPrefix.count
+                while j < n && isTokenBodyChar(scalars[j]) { j += 1 }
+                out += "［已隐藏］"
+                i = j
+                continue
+            }
+            if matchASCIICaseInsensitive(i, ghpLiteral) {
+                var j = i + ghpLiteral.count
+                while j < n && isGitHubTokenChar(scalars[j]) { j += 1 }
+                out += "［已隐藏］"
+                i = j
+                continue
+            }
+            if matchASCIICaseInsensitive(i, bearerPrefix)
+                && i + bearerPrefix.count < n
+                && (scalars[i + bearerPrefix.count] == " "
+                    || scalars[i + bearerPrefix.count] == "\t"
+                    || scalars[i + bearerPrefix.count] == "\n"
+                    || scalars[i + bearerPrefix.count] == "\r") {
+                var j = i + bearerPrefix.count + 1
+                while j < n && CharacterSet.whitespacesAndNewlines.contains(scalars[j]) { j += 1 }
+                while j < n && !isValueStop(scalars[j]) { j += 1 }
+                out += "［已隐藏］"
+                i = j
+                continue
+            }
+            if matchASCIICaseInsensitive(i, pemBeginPrefix) {
+                var foundBeginPK: Int?
+                let maxBegin = Swift.min(n - pemPrivateKeyTag.count, i + pemBeginPrefix.count + 24)
+                if i + pemBeginPrefix.count <= maxBegin {
+                    for k in (i + pemBeginPrefix.count)...maxBegin {
+                        let u = scalars[k]
+                        if u == "\n" || u == "\r" || u == "\"" || u == "'" || u == "\\" { break }
+                        if matchASCIICaseInsensitive(k, pemPrivateKeyTag) {
+                            foundBeginPK = k
+                            break
+                        }
+                    }
+                }
+                if let pkStart = foundBeginPK {
+                    var j = pkStart + pemPrivateKeyTag.count
+                    while j < n && scalars[j] == "-" { j += 1 }
+                    while j < n {
+                        let u = scalars[j]
+                        if u == "\"" || u == "'" || u == "," || u == "}" || u == "&" {
+                            break
+                        }
+                        if matchASCIICaseInsensitive(j, pemEndPrefix) {
+                            var foundEndPK: Int?
+                            let maxEnd = Swift.min(n - pemPrivateKeyTag.count, j + pemEndPrefix.count + 24)
+                            if j + pemEndPrefix.count <= maxEnd {
+                                for k in (j + pemEndPrefix.count)...maxEnd {
+                                    let eu = scalars[k]
+                                    if eu == "\n" || eu == "\r" || eu == "\"" || eu == "'" || eu == "\\" { break }
+                                    if matchASCIICaseInsensitive(k, pemPrivateKeyTag) {
+                                        foundEndPK = k
+                                        break
+                                    }
+                                }
+                            }
+                            if let endPK = foundEndPK {
+                                j = endPK + pemPrivateKeyTag.count
+                                while j < n && scalars[j] == "-" { j += 1 }
+                                break
+                            }
+                        }
+                        if u == "\\" {
+                            if j + 1 < n && (scalars[j + 1] == "n" || scalars[j + 1] == "r" || scalars[j + 1] == "t") {
+                                j += 2
+                                continue
+                            }
+                            break
+                        }
+                        if isASCIIAlnum(u) || u == "+" || u == "/" || u == "=" || u == "-"
+                            || u == " " || u == "\t" || u == "\n" || u == "\r" {
+                            j += 1
+                        } else {
+                            break
+                        }
+                    }
+                    out += "［已隐藏］"
+                    i = j
+                    continue
+                }
+            }
+            var matchedQueryLen: Int?
+            for lit in queryKeyLiterals where matchASCIICaseInsensitive(i, lit) {
+                matchedQueryLen = lit.count
+                break
+            }
+            if let qLen = matchedQueryLen {
+                var j = i + qLen
+                while j < n && !isValueStop(scalars[j]) { j += 1 }
+                out += "［已隐藏］"
+                i = j
+                continue
+            }
+
+            out.unicodeScalars.append(scalars[i])
+            i += 1
+        }
+        return out
+    }
+
     private static let spokenCredentialRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?:密码|口令|验证码|密钥|\b(?:passcode|passwd|password))(?:(?:\s*(?:就是|是|为|就|叫|改成|设成|换成|等于)(?:\s*[:：=]\s*|\s*)|\s+is(?:\s*[:：=]\s*|\s+)|\s*[:：=]\s*)|\s+)([A-Za-z0-9!@#$%^&*_.\-]{4,}|[零〇一二两三四五六七八九十幺]{4,})"#,
         options: [.caseInsensitive]

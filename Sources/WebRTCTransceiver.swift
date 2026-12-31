@@ -2472,10 +2472,16 @@ final class SkydiveWebRTCPeer: NSObject, LKRTCPeerConnectionDelegate, LKRTCDataC
         }
     }
 
-    func sendCancelBestEffort() {
-        guard dialect != .openaiLiveV1, dataChannel.readyState == .open else { return }
-        let data = Data(#"{"type":"response.cancel"}"#.utf8)
-        _ = dataChannel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+    @discardableResult
+    func sendCancelBestEffort(eventID: String = "cancel_\(UUID().uuidString.lowercased())") -> String {
+        let trimmed = eventID.trimmed
+        let resolvedEventID = trimmed.isEmpty ? "cancel_\(UUID().uuidString.lowercased())" : trimmed
+        guard dialect != .openaiLiveV1, dataChannel.readyState == .open else { return resolvedEventID }
+        let payload: [String: Any] = ["type": "response.cancel", "event_id": resolvedEventID]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) {
+            _ = dataChannel.sendData(LKRTCDataBuffer(data: data, isBinary: false))
+        }
+        return resolvedEventID
     }
 
     /// The data channel can overtake a new RTP image. Wait only for the

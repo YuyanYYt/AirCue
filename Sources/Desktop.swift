@@ -361,7 +361,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         if BrowserTask.requestedWebsite(raw) && !app.webCapable { return nil }
         // Verify the token right after the matched app alias (+ optional app-type suffix) is a valid boundary,
         // never a file/folder/UI object noun like "打开微信这个文件夹" or "打开优酷官网".
-        let forbiddenObjects = ["文件夹","文件","文档","图片","照片","表格","邮件","消息","聊天","群","好友","联系人","窗口","标签","网页","官网","网站","链接","的","发来"]
+        let forbiddenObjects = ["文件夹","文件","文档","图片","照片","表格","邮件","消息","聊天","群","好友","联系人","窗口","标签","网页","官网","网站","链接","的","发来","打不开"]
         let aliasLengths = app.cachedLowerAliases.compactMap { lower -> Int? in
             lower.count > 1 && rest.hasPrefix(lower) ? lower.count : nil
         }
@@ -382,7 +382,9 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                 if forbiddenObjects.contains(where: { after.hasPrefix($0) || checkAfter.hasPrefix($0) }) { return nil }
                 let validBoundaries = ["里面","里","中","上","然后","接着","接下来","并且","并","再","去","给","帮","把","将",
                                        "搜","搜索","查找","检索","查","找","看","想看","要看","我想看","我要看","我需要看",
-                                       "播放","点播","点","点击","点开","输入","新建","发","回","转","重","打开","关","退","按","滚"]
+                                       "播放","点播","点","点击","点开","输入","新建","发","回","转","重","打开","关","退","按","滚",
+                                       "打个","打一","办理","填写","提交","发起","申请",
+                                       "写","做","建","填","创","删","改","登"]
                 let startsWithPunct = after.first.map { "，,。；;！! ".contains($0) } ?? false
                 if !startsWithPunct && !validBoundaries.contains(where: { after.hasPrefix($0) }) {
                     return nil
@@ -697,72 +699,437 @@ final class AppCatalog {
         }
         throw DiveError("未找到唯一匹配的应用「\(name)」。请在控制台选择。")
     }
-    func activate(_ target:AppTarget) async throws -> pid_t {
+    private static func isCanonicalInstance(
+        _ app: NSRunningApplication,
+        of target: AppTarget,
+        targetResolvedURL: URL,
+        targetResolvedPath: String
+    ) -> Bool {
+        guard !app.isTerminated,
+              app.activationPolicy == .regular,
+              !AppTarget.blocked(target.id) else {
+            return false
+        }
+        if let bid = app.bundleIdentifier, bid != target.id {
+            return false
+        }
+        if let appURL = app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() {
+            return appURL == targetResolvedURL
+        }
+        if let execPath = app.executableURL?.standardizedFileURL.resolvingSymlinksInPath().path {
+            return execPath.hasPrefix(targetResolvedPath + "/Contents/")
+        }
+        return false
+    }
+
+    private static func isTargetOrEnclosedHelper(
+        _ app: NSRunningApplication,
+        of target: AppTarget,
+        targetResolvedURL: URL,
+        targetResolvedPath: String
+    ) -> Bool {
+        guard !AppTarget.blocked(target.id) else { return false }
+        if let bid = app.bundleIdentifier, AppTarget.blocked(bid) {
+            return false
+        }
+        guard let resolvedURL = (app.bundleURL ?? app.executableURL)?.standardizedFileURL.resolvingSymlinksInPath() else {
+            return false
+        }
+        return resolvedURL == targetResolvedURL || resolvedURL.path.hasPrefix(targetResolvedPath + "/Contents/")
+    }
+
+    private static func liveInstances(
+        for target: AppTarget,
+        in workspace: NSWorkspace,
+        targetResolvedURL: URL,
+        targetResolvedPath: String
+    ) -> [NSRunningApplication] {
+        let frontPID = workspace.frontmostApplication?.processIdentifier
+        var result = workspace.runningApplications.filter {
+            isCanonicalInstance(
+                $0,
+                of: target,
+                targetResolvedURL: targetResolvedURL,
+                targetResolvedPath: targetResolvedPath
+            )
+        }
+        if let frontPID, let idx = result.firstIndex(where: { $0.processIdentifier == frontPID }), idx > 0 {
+            let front = result.remove(at: idx)
+            result.insert(front, at: 0)
+        }
+        return result
+    }
+
+    private static func canCommitActivationSideEffect() -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard LiveDispatchGate.current != nil else { return true }
+        return LiveDispatchGate.mayCommit
+    }
+
+    private static func waitUntilActivationMayCommit(maxMs: Int = 600) async throws -> Bool {
+        try Task.checkCancellation()
+        try await LiveDispatchGate.beforeInput()
+        if canCommitActivationSideEffect() {
+            return true
+        }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(max(0, maxMs))
+        while clock.now < deadline {
+            try Task.checkCancellation()
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else { break }
+            try await Task.sleep(for: min(.milliseconds(15), remaining))
+            try Task.checkCancellation()
+            try await LiveDispatchGate.beforeInput()
+            if canCommitActivationSideEffect() {
+                return true
+            }
+        }
+        return canCommitActivationSideEffect()
+    }
+
+    func activate(_ target: AppTarget) async throws -> pid_t {
         try Task.checkCancellation()
         guard !AppTarget.blocked(target.id), all.contains(target),
-              Bundle(url:target.path)?.bundleIdentifier==target.id else { throw DiveError("该应用不在可操作列表内。") }
-        let workspace=NSWorkspace.shared
-        if let front=workspace.frontmostApplication,front.bundleIdentifier==target.id,
-           !front.isHidden, DesktopCapture.window(for:front.processIdentifier) != nil { return front.processIdentifier }
+              Bundle(url: target.path)?.bundleIdentifier == target.id else {
+            throw DiveError("该应用不在可操作列表内。")
+        }
+        let workspace = NSWorkspace.shared
+        let ownPID = getpid()
+        let targetResolvedURL = target.path.standardizedFileURL.resolvingSymlinksInPath()
+        let targetResolvedPath = targetResolvedURL.path
+        let focusAbortedError = DiveError("切换「\(target.name)」期间焦点已切到其他应用，已停止抢占焦点。")
+        if let front = workspace.frontmostApplication,
+           Self.isCanonicalInstance(
+               front,
+               of: target,
+               targetResolvedURL: targetResolvedURL,
+               targetResolvedPath: targetResolvedPath
+           ),
+           !front.isHidden,
+           DesktopCapture.window(for: front.processIdentifier) != nil {
+            return front.processIdentifier
+        }
+        var baselineFrontPID = workspace.frontmostApplication?.processIdentifier
+        if baselineFrontPID == nil || baselineFrontPID == ownPID {
+            baselineFrontPID = DesktopCapture.topNonSelfWindowPID(excluding: ownPID)
+        }
+        var sawTargetFrontmost = false
+        func checkManualThirdAppSwitch(_ front: NSRunningApplication?) throws {
+            guard let front else { return }
+            if Self.isTargetOrEnclosedHelper(
+                front,
+                of: target,
+                targetResolvedURL: targetResolvedURL,
+                targetResolvedPath: targetResolvedPath
+            ) {
+                sawTargetFrontmost = true
+                return
+            }
+            guard front.processIdentifier != ownPID else { return }
+            if baselineFrontPID == nil && !sawTargetFrontmost {
+                baselineFrontPID = front.processIdentifier
+                return
+            }
+            if front.processIdentifier != baselineFrontPID {
+                throw focusAbortedError
+            }
+        }
         // Activate an already-running regular instance directly first so single-instance
         // frameworks (e.g. Tauri, Electron, Flutter) do not spawn a transient second PID.
-        let running=workspace.runningApplications.filter {
-            $0.bundleIdentifier==target.id && !$0.isTerminated && $0.activationPolicy == .regular
-        }
+        let instances = Self.liveInstances(
+            for: target,
+            in: workspace,
+            targetResolvedURL: targetResolvedURL,
+            targetResolvedPath: targetResolvedPath
+        )
         let ultraFast = SpeedProfile.current == .ultraFast
-        if running.count==1,let existing=running.first {
-            let hasVisibleWindow = DesktopCapture.window(for: existing.processIdentifier) != nil
-            if hasVisibleWindow || existing.isHidden {
-                try await LiveDispatchGate.beforeInput()
-                existing.unhide()
-                _=existing.activate(options:[.activateAllWindows])
-                for _ in 0..<24 {
-                    try Task.checkCancellation()
-                    if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
-                       DesktopCapture.window(for:existing.processIdentifier) != nil {
-                        if ultraFast {
-                            return existing.processIdentifier
+        let existingHit = DesktopCapture.window(
+            forAny: instances.map(\.processIdentifier),
+            preferredPID: workspace.frontmostApplication?.processIdentifier
+        )
+        let existing = existingHit.flatMap { hit in
+            instances.first(where: { $0.processIdentifier == hit.pid })
+        } ?? instances.first(where: { $0.isHidden })
+        if let existing {
+            guard try await Self.waitUntilActivationMayCommit() else {
+                throw DiveError("当前操作已暂停或被接管，未继续切换「\(target.name)」。")
+            }
+            try checkManualThirdAppSwitch(workspace.frontmostApplication)
+            existing.unhide()
+            _ = existing.activate(options: [.activateAllWindows])
+            for _ in 0..<24 {
+                try Task.checkCancellation()
+                if let front = workspace.frontmostApplication {
+                    if Self.isCanonicalInstance(
+                        front,
+                        of: target,
+                        targetResolvedURL: targetResolvedURL,
+                        targetResolvedPath: targetResolvedPath
+                    ) {
+                        sawTargetFrontmost = true
+                        let live = Self.liveInstances(
+                            for: target,
+                            in: workspace,
+                            targetResolvedURL: targetResolvedURL,
+                            targetResolvedPath: targetResolvedPath
+                        )
+                        if let found = DesktopCapture.window(
+                            forAny: live.map(\.processIdentifier),
+                            preferredPID: front.processIdentifier
+                        ), found.pid == front.processIdentifier {
+                            if ultraFast {
+                                return found.pid
+                            }
+                            try await Task.sleep(for: .milliseconds(40))
+                            if let postFront = workspace.frontmostApplication,
+                               Self.isCanonicalInstance(
+                                   postFront,
+                                   of: target,
+                                   targetResolvedURL: targetResolvedURL,
+                                   targetResolvedPath: targetResolvedPath
+                               ) {
+                                let postLive = Self.liveInstances(
+                                    for: target,
+                                    in: workspace,
+                                    targetResolvedURL: targetResolvedURL,
+                                    targetResolvedPath: targetResolvedPath
+                                )
+                                if let postFound = DesktopCapture.window(
+                                    forAny: postLive.map(\.processIdentifier),
+                                    preferredPID: postFront.processIdentifier
+                                ), postFound.pid == postFront.processIdentifier {
+                                    return postFound.pid
+                                }
+                            }
                         }
-                        try await Task.sleep(for:.milliseconds(40))
-                        if workspace.frontmostApplication?.processIdentifier==existing.processIdentifier,
-                           DesktopCapture.window(for:existing.processIdentifier) != nil {
-                            return existing.processIdentifier
+                    } else {
+                        try checkManualThirdAppSwitch(front)
+                    }
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.addsToRecentItems = false
+        configuration.createsNewApplicationInstance = false
+        guard try await Self.waitUntilActivationMayCommit() else {
+            throw DiveError("当前操作已暂停或被接管，未继续切换「\(target.name)」。")
+        }
+        try checkManualThirdAppSwitch(workspace.frontmostApplication)
+        let launched = try await workspace.openApplication(at: target.path, configuration: configuration)
+        guard launched.bundleIdentifier == target.id else {
+            throw DiveError("启动的应用与所选应用不一致。")
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        var deadline = start + .seconds(10)
+        var extendedDeadline = false
+        let knownPIDs = Set(instances.map(\.processIdentifier))
+        var backgroundRaiseAttempts = 0
+        var lastBackgroundRaiseAt: ContinuousClock.Instant?
+        var unminimizedPIDs = Set<pid_t>()
+        var didSecondReopen = false
+        var didWebBlank = false
+
+        while clock.now < deadline {
+            try Task.checkCancellation()
+            let now = clock.now
+            let elapsed = start.duration(to: now)
+            let sleepMs: Int
+            if elapsed < .milliseconds(1500) {
+                sleepMs = 15
+            } else if elapsed < .milliseconds(4000) {
+                sleepMs = 30
+            } else {
+                sleepMs = 50
+            }
+
+            let live = Self.liveInstances(
+                for: target,
+                in: workspace,
+                targetResolvedURL: targetResolvedURL,
+                targetResolvedPath: targetResolvedPath
+            )
+            if !extendedDeadline,
+               live.contains(where: { !knownPIDs.contains($0.processIdentifier) || !$0.isFinishedLaunching }) {
+                extendedDeadline = true
+                deadline = start + .seconds(12)
+            }
+            let front = workspace.frontmostApplication
+            try checkManualThirdAppSwitch(front)
+            let found = DesktopCapture.window(
+                forAny: live.map(\.processIdentifier),
+                preferredPID: front?.processIdentifier
+            )
+            if let found {
+                if front?.processIdentifier == found.pid {
+                    if ultraFast {
+                        return found.pid
+                    }
+                    try await Task.sleep(for: .milliseconds(65))
+                    if workspace.frontmostApplication?.processIdentifier == found.pid,
+                       DesktopCapture.window(for: found.pid) != nil {
+                        return found.pid
+                    }
+                    continue
+                }
+                if backgroundRaiseAttempts < 2,
+                   lastBackgroundRaiseAt == nil || lastBackgroundRaiseAt!.duration(to: now) >= .milliseconds(350) {
+                    try Task.checkCancellation()
+                    try await LiveDispatchGate.beforeInput()
+                    guard Self.canCommitActivationSideEffect() else {
+                        guard clock.now < deadline else { break }
+                        try await Task.sleep(for: .milliseconds(sleepMs))
+                        continue
+                    }
+                    if let postFront = workspace.frontmostApplication {
+                        if postFront.processIdentifier == found.pid {
+                            continue
+                        }
+                        try checkManualThirdAppSwitch(postFront)
+                    }
+                    backgroundRaiseAttempts += 1
+                    lastBackgroundRaiseAt = clock.now
+                    if backgroundRaiseAttempts == 1 {
+                        if let targetApp = live.first(where: { $0.processIdentifier == found.pid }) {
+                            targetApp.unhide()
+                            _ = targetApp.activate(options: [.activateAllWindows])
+                        }
+                    } else {
+                        let pidToRaise = found.pid
+                        let raiseTask = Task.detached(priority: .userInitiated) {
+                            AXInspector().raiseAndFocusApp(pid: pidToRaise)
+                        }
+                        _ = await withTaskCancellationHandler {
+                            await raiseTask.value
+                        } onCancel: {
+                            raiseTask.cancel()
+                        }
+                        try Task.checkCancellation()
+                        if workspace.frontmostApplication?.processIdentifier != pidToRaise {
+                            try checkManualThirdAppSwitch(workspace.frontmostApplication)
+                            try await LiveDispatchGate.beforeInput()
+                            if Self.canCommitActivationSideEffect() {
+                                try checkManualThirdAppSwitch(workspace.frontmostApplication)
+                                _ = try? await workspace.openApplication(at: target.path, configuration: configuration)
+                            }
                         }
                     }
-                    try await Task.sleep(for:.milliseconds(5))
+                }
+            } else {
+                if elapsed >= .milliseconds(350),
+                   let unminPID = live.first(where: { $0.isFinishedLaunching && !unminimizedPIDs.contains($0.processIdentifier) })?.processIdentifier {
+                    try Task.checkCancellation()
+                    try await LiveDispatchGate.beforeInput()
+                    guard Self.canCommitActivationSideEffect() else {
+                        guard clock.now < deadline else { break }
+                        try await Task.sleep(for: .milliseconds(sleepMs))
+                        continue
+                    }
+                    try checkManualThirdAppSwitch(workspace.frontmostApplication)
+                    unminimizedPIDs.insert(unminPID)
+                    let unminTask = Task.detached(priority: .userInitiated) {
+                        AXInspector().unminimizeFirstWindowIfNeeded(pid: unminPID)
+                    }
+                    _ = await withTaskCancellationHandler {
+                        await unminTask.value
+                    } onCancel: {
+                        unminTask.cancel()
+                    }
+                }
+                if target.webCapable, !didWebBlank, elapsed >= .milliseconds(900),
+                   let f = workspace.frontmostApplication,
+                   Self.isCanonicalInstance(
+                       f,
+                       of: target,
+                       targetResolvedURL: targetResolvedURL,
+                       targetResolvedPath: targetResolvedPath
+                   ),
+                   let blank = URL(string: "about:blank") {
+                    try Task.checkCancellation()
+                    try await LiveDispatchGate.beforeInput()
+                    guard Self.canCommitActivationSideEffect() else {
+                        guard clock.now < deadline else { break }
+                        try await Task.sleep(for: .milliseconds(sleepMs))
+                        continue
+                    }
+                    try checkManualThirdAppSwitch(workspace.frontmostApplication)
+                    let latestLive = Self.liveInstances(
+                        for: target,
+                        in: workspace,
+                        targetResolvedURL: targetResolvedURL,
+                        targetResolvedPath: targetResolvedPath
+                    )
+                    if let postFront = workspace.frontmostApplication,
+                       Self.isCanonicalInstance(
+                           postFront,
+                           of: target,
+                           targetResolvedURL: targetResolvedURL,
+                           targetResolvedPath: targetResolvedPath
+                       ),
+                       DesktopCapture.window(
+                           forAny: latestLive.map(\.processIdentifier),
+                           preferredPID: postFront.processIdentifier
+                       ) == nil {
+                        didWebBlank = true
+                        _ = try? await workspace.open([blank], withApplicationAt: target.path, configuration: configuration)
+                    }
+                }
+                if !didSecondReopen, elapsed >= .milliseconds(1200),
+                   live.contains(where: { $0.isFinishedLaunching }) {
+                    try Task.checkCancellation()
+                    try await LiveDispatchGate.beforeInput()
+                    guard Self.canCommitActivationSideEffect() else {
+                        guard clock.now < deadline else { break }
+                        try await Task.sleep(for: .milliseconds(sleepMs))
+                        continue
+                    }
+                    try checkManualThirdAppSwitch(workspace.frontmostApplication)
+                    let latestLive = Self.liveInstances(
+                        for: target,
+                        in: workspace,
+                        targetResolvedURL: targetResolvedURL,
+                        targetResolvedPath: targetResolvedPath
+                    )
+                    if latestLive.contains(where: { $0.isFinishedLaunching }),
+                       DesktopCapture.window(
+                           forAny: latestLive.map(\.processIdentifier),
+                           preferredPID: workspace.frontmostApplication?.processIdentifier
+                       ) == nil {
+                        didSecondReopen = true
+                        _ = try? await workspace.openApplication(at: target.path, configuration: configuration)
+                    }
                 }
             }
+
+            guard clock.now < deadline else { break }
+            try await Task.sleep(for: .milliseconds(sleepMs))
         }
-        let configuration=NSWorkspace.OpenConfiguration()
-        configuration.activates=true
-        configuration.addsToRecentItems=false
-        try await LiveDispatchGate.beforeInput()
-        let launched=try await workspace.openApplication(at:target.path,configuration:configuration)
-        guard launched.bundleIdentifier==target.id else { throw DiveError("启动的应用与所选应用不一致。") }
-        let pollMs = ultraFast ? 15 : 30
-        let maxAttempts = ultraFast ? 330 : 165
-        let webBlankAttempt = ultraFast ? 60 : 30
-        for attempt in 0..<maxAttempts {
-            try Task.checkCancellation()
-            if attempt==webBlankAttempt,target.webCapable,workspace.frontmostApplication?.processIdentifier==launched.processIdentifier,
-               DesktopCapture.window(for:launched.processIdentifier)==nil,let blank=URL(string:"about:blank") {
-                try await LiveDispatchGate.beforeInput()
-                guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
-                      DesktopCapture.window(for:launched.processIdentifier) == nil else { continue }
-                _=try await workspace.open([blank],withApplicationAt:target.path,configuration:configuration)
-            }
-            if workspace.frontmostApplication?.processIdentifier == launched.processIdentifier,
-               DesktopCapture.window(for:launched.processIdentifier) != nil {
-                if ultraFast {
-                    return launched.processIdentifier
-                }
-                try await Task.sleep(for:.milliseconds(65))
-                guard workspace.frontmostApplication?.processIdentifier == launched.processIdentifier else { break }
-                return launched.processIdentifier
-            }
-            try await Task.sleep(for:.milliseconds(pollMs))
+
+        try Task.checkCancellation()
+        throw ActivationWindowMissingError(
+            target: target,
+            isRunningInBackground: !Self.liveInstances(
+                for: target,
+                in: workspace,
+                targetResolvedURL: targetResolvedURL,
+                targetResolvedPath: targetResolvedPath
+            ).isEmpty
+        )
+    }
+}
+
+struct ActivationWindowMissingError: LocalizedError, Equatable, Sendable {
+    let target: AppTarget
+    let isRunningInBackground: Bool
+
+    var errorDescription: String? {
+        if isRunningInBackground {
+            return "「\(target.name)」已在后台运行但当前没有可见窗口（可能已最小化、在其他桌面或收在菜单栏），请先切出或展开它的窗口后再说「打开了」或「继续」。"
         }
-        throw DiveError("没有找到「\(target.name)」的前台窗口，请先打开一个可见窗口再继续。")
+        return "没有找到「\(target.name)」的前台窗口，请先打开一个可见窗口再继续。"
     }
 }
 
@@ -1131,6 +1498,9 @@ struct DesktopCapture: Sendable {
         }
         return nil
     }
+    static func topNonSelfWindowPID(excluding selfPID: pid_t) -> pid_t? {
+        topWindow(in: windows(), owner: nil, excluding: selfPID)?.pid
+    }
     static func window(for pid:pid_t) -> Window? {
         var stack=[Window]()
         for info in windows() where info[kCGWindowOwnerPID as String] as? Int32 == pid {
@@ -1139,6 +1509,38 @@ struct DesktopCapture: Sendable {
         }
         guard stack.count>1 else {return stack.first}
         return selectWindow(stack,focused:AXInspector().focusedWindowBounds(pid:pid))
+    }
+    static func window(forAny pids: [pid_t], preferredPID: pid_t? = nil) -> (pid: pid_t, window: Window)? {
+        let pidSet = Set(pids.filter { $0 > 0 })
+        guard !pidSet.isEmpty else { return nil }
+        var stacks = [pid_t: [Window]]()
+        var orderedPIDs = [pid_t]()
+        for info in windows() {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  pidSet.contains(pid),
+                  let window = normalWindow(info) else { continue }
+            if stacks[pid] == nil {
+                orderedPIDs.append(pid)
+            }
+            stacks[pid, default: []].append(window)
+        }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        func pick(for pid: pid_t) -> (pid: pid_t, window: Window)? {
+            guard let stack = stacks[pid], !stack.isEmpty else { return nil }
+            guard stack.count > 1 else { return (pid, stack[0]) }
+            let focused = (frontPID == pid) ? AXInspector().focusedWindowBounds(pid: pid) : nil
+            guard let selected = selectWindow(stack, focused: focused) else { return nil }
+            return (pid, selected)
+        }
+        if let preferredPID, pidSet.contains(preferredPID), let hit = pick(for: preferredPID) {
+            return hit
+        }
+        for pid in orderedPIDs where pid != preferredPID {
+            if let hit = pick(for: pid) {
+                return hit
+            }
+        }
+        return nil
     }
     static func visible(_ id:CGWindowID,pid:pid_t) -> Bool {
         windows().contains {info in

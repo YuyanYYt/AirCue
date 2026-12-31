@@ -8,8 +8,35 @@ import Foundation
     var report: Report?
 
     static let maxDowngradedResults = 3
+    static let maxRecentCancelEventIDs = 8
+    static let cancelEventTTLSeconds: TimeInterval = 5
     private static let downgradableTerminalStatuses: Set<String> = [
         "completed", "failed", "blocked", "stopped", "question", "needs_user"
+    ]
+    private static let blockedSecretExactSegments: Set<String> = [
+        "sk", "ark", "ghp", "gho", "ghu", "ghs", "ghr", "github"
+    ]
+    private static let blockedIDFirstSegments: Set<String> = [
+        "call", "event", "resp", "req", "item", "cancel", "sess", "conv", "msg", "chatcmpl"
+    ]
+    private static let nonSuppressibleErrorMarkers = [
+        "subscription", "billing", "account", "payment", "quota", "auth",
+        "rate_limit", "rate limit", "too_many_requests", "too many requests",
+        "throttl", "limit_exceeded", "insufficient", "api_key", "api key", "apikey",
+        "invalid_token", "token_expired", "expired", "unauthorized", "forbidden",
+        "permission", "access_denied", "arrear", "balance", "credit",
+        "server_error", "internal_error",
+        "欠费", "余额", "配额", "限流", "频率", "鉴权", "未授权", "密钥", "令牌", "权限"
+    ]
+    private static let responseCancelNoopCodes: Set<String> = [
+        "response_cancel_not_active", "no_active_response", "cancel_failed"
+    ]
+    private static let responseCancelNoopPhrases = [
+        "no active response", "no in-progress response", "no response to cancel",
+        "nothing to cancel", "response is not active", "response not active",
+        "response already completed", "response already done",
+        "cancellation failed", "cancel failed", "failed to cancel", "cannot cancel",
+        "response.cancel", "response_cancel"
     ]
 
     private struct Pending {
@@ -37,6 +64,30 @@ import Foundation
     // Retain consumed IDs even after acknowledgement or delivery failure.
     // An acknowledgement arriving twice never reopens a function.
     private var consumed = Set<String>()
+    private var recentCancelEventIDs = [(id: String, at: Date)]()
+
+    func noteCancelSent(eventID: String, now: Date = Date()) {
+        let trimmed = eventID.trimmed
+        guard !trimmed.isEmpty else { return }
+        pruneExpiredCancelEventIDs(now: now)
+        recentCancelEventIDs.removeAll { $0.id == trimmed }
+        while recentCancelEventIDs.count >= Self.maxRecentCancelEventIDs {
+            recentCancelEventIDs.removeFirst()
+        }
+        recentCancelEventIDs.append((id: trimmed, at: now))
+    }
+
+    private func pruneExpiredCancelEventIDs(now: Date) {
+        recentCancelEventIDs.removeAll { now.timeIntervalSince($0.at) > Self.cancelEventTTLSeconds }
+    }
+
+    private func consumeTrackedCancelEventID(_ id: String?, now: Date) -> Bool {
+        pruneExpiredCancelEventIDs(now: now)
+        guard let trimmed = id?.trimmed, !trimmed.isEmpty, trimmed.hasPrefix("cancel_") else { return false }
+        guard let index = recentCancelEventIDs.firstIndex(where: { $0.id == trimmed }) else { return false }
+        recentCancelEventIDs.remove(at: index)
+        return true
+    }
 
     var pendingDowngradedCount: Int {
         jobs.reduce(0) { $0 + ($1.downgraded ? 1 : 0) }
@@ -71,6 +122,7 @@ import Foundation
         advertised.removeAll()
         arguments.removeAll()
         consumed.removeAll()
+        recentCancelEventIDs.removeAll()
         sequence = 0
     }
 
@@ -284,7 +336,7 @@ import Foundation
     }
 
     @discardableResult
-    func receive(_ event: Event, turn: Int) -> Bool {
+    func receive(_ event: Event, turn: Int, now: Date = Date()) -> Bool {
         guard let type = event["type"] as? String else { return false }
         switch type {
         case "response.function_call_arguments.done":
@@ -320,7 +372,13 @@ import Foundation
             let raw = error["message"] as? String ?? ""
             let message = raw.lowercased()
             let call = error["call_id"] as? String
-            let reason = Self.reason(message, code: error["code"] as? String)
+            let rawCode = error["code"] as? String
+            let rawErrorType = error["type"] as? String
+            let matchedTrackedCancelEventID = (call == nil) && (
+                consumeTrackedCancelEventID(eventID, now: now) ||
+                consumeTrackedCancelEventID(event["event_id"] as? String, now: now)
+            )
+            let reason = Self.reason(message, code: rawCode)
             let exact = pending.firstIndex { $0.event == eventID }
             // Some providers report only the ID inside a human-readable
             // message. Never let a prefix or a foreign event delete a job.
@@ -337,11 +395,17 @@ import Foundation
             fields["reason"] = reason
             fields["match"] = exact != nil ? "event" : entry != nil ? "call" : "none"
             fields["pending"] = String(pending.count)
-            if let code = error["code"] as? String, !code.isEmpty, code.count <= 60,
-               code.utf8.allSatisfy({ (97...122).contains($0) || (65...90).contains($0) || [95,46,45].contains($0) }) {
-                fields["code"] = code
+            if let sanitizedCode = Self.sanitizeErrorCode(rawCode) {
+                fields["code"] = sanitizedCode
             }
-            if entry == nil && reason == "cancel" && Self.isResponseCancelNoop(message, code: error["code"] as? String) {
+            let isNonSuppressible = Self.isNonSuppressibleError(message, code: rawCode, type: rawErrorType)
+            if entry == nil && !isNonSuppressible && (matchedTrackedCancelEventID || Self.isResponseCancelNoop(message, code: rawCode, type: rawErrorType)) {
+                if matchedTrackedCancelEventID {
+                    fields["match"] = "cancel_event"
+                    fields["reason"] = "cancel"
+                } else if fields["reason"] == "other" {
+                    fields["reason"] = "cancel"
+                }
                 report?("live.cancel.noop", .init(), "服务端当前无进行中响应，取消已空转忽略", fields)
                 return true
             }
@@ -353,16 +417,100 @@ import Foundation
         }
     }
 
-    private static func isResponseCancelNoop(_ message: String, code: String?) -> Bool {
+    private static func isASCIIHexByte(_ byte: UInt8) -> Bool {
+        (48...57).contains(byte) || (97...102).contains(byte) || (65...70).contains(byte)
+    }
+
+    private static func containsEmbeddedUUID(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count >= 36 else { return false }
+        for start in 0...(bytes.count - 36) {
+            guard bytes[start + 8] == 45, bytes[start + 13] == 45,
+                  bytes[start + 18] == 45, bytes[start + 23] == 45 else {
+                continue
+            }
+            var valid = true
+            for offset in 0..<36 where offset != 8 && offset != 13 && offset != 18 && offset != 23 {
+                if !isASCIIHexByte(bytes[start + offset]) {
+                    valid = false
+                    break
+                }
+            }
+            if valid { return true }
+        }
+        return false
+    }
+
+    private static func sanitizeErrorCode(_ rawCode: String?) -> String? {
+        guard let code = rawCode, !code.isEmpty, code.count <= 60 else { return nil }
+        let bytes = Array(code.utf8)
+        guard bytes.allSatisfy({
+            (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || [95, 46, 45].contains($0)
+        }) else {
+            return nil
+        }
+        guard code == code.redacted,
+              !SensitivePayloadFilter.containsSensitivePayload(code),
+              !code.containsStructuredSecret else {
+            return nil
+        }
+        guard UUID(uuidString: code) == nil, !containsEmbeddedUUID(bytes) else {
+            return nil
+        }
+        var totalDigits = 0
+        var hexRun = 0
+        for byte in bytes {
+            if (48...57).contains(byte) {
+                totalDigits += 1
+                if totalDigits > 6 { return nil }
+            }
+            if isASCIIHexByte(byte) {
+                hexRun += 1
+                if hexRun >= 12 { return nil }
+            } else {
+                hexRun = 0
+            }
+        }
+        let segments = code.split(whereSeparator: { $0 == "_" || $0 == "." || $0 == "-" })
+        if let first = segments.first, first.endIndex < code.endIndex {
+            let sep = code[first.endIndex]
+            if (sep == "_" || sep == "-") && blockedIDFirstSegments.contains(first.lowercased()) {
+                return nil
+            }
+        }
+        for segment in segments {
+            if segment.hasPrefix("eyJ") { return nil }
+            let lowerSeg = segment.lowercased()
+            if blockedSecretExactSegments.contains(lowerSeg) || lowerSeg.hasPrefix("xox") {
+                return nil
+            }
+            if segment.count >= 8 {
+                var hasLetter = false
+                var hasDigit = false
+                for b in segment.utf8 {
+                    if (97...122).contains(b) || (65...90).contains(b) { hasLetter = true }
+                    else if (48...57).contains(b) { hasDigit = true }
+                    if hasLetter && hasDigit { return nil }
+                }
+            }
+        }
+        return code
+    }
+
+    private static func isNonSuppressibleError(_ message: String, code: String? = nil, type: String? = nil) -> Bool {
         let lowerCode = (code ?? "").trimmed.lowercased()
-        if lowerCode == "response_cancel_not_active" { return true }
-        return [
-            "no active response",
-            "cancellation failed",
-            "nothing to cancel",
-            "response.cancel",
-            "response_cancel"
-        ].contains(where: message.contains)
+        let lowerType = (type ?? "").trimmed.lowercased()
+        let lowerMessage = message.lowercased()
+        return nonSuppressibleErrorMarkers.contains {
+            lowerCode.contains($0) || lowerType.contains($0) || lowerMessage.contains($0)
+        }
+    }
+
+    static func isResponseCancelNoop(_ message: String, code: String? = nil, type: String? = nil) -> Bool {
+        if isNonSuppressibleError(message, code: code, type: type) { return false }
+        let lowerCode = (code ?? "").trimmed.lowercased()
+        if responseCancelNoopCodes.contains(lowerCode) { return true }
+        let lowerMessage = message.lowercased()
+        return responseCancelNoopPhrases.contains(where: lowerMessage.contains)
     }
 
     private static func reason(_ message: String, code: String?) -> String {

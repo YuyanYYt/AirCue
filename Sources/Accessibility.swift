@@ -2672,4 +2672,115 @@ extension AXInspector {
             secureBlocked: false
         )
     }
+
+    /// Unminimizes the first minimized AX window belonging to `pid` and raises it.
+    /// Designed to run off `@MainActor` with a bounded per-app messaging timeout.
+    func unminimizeFirstWindowIfNeeded(pid: pid_t) -> Bool {
+        guard pid > 0, pid != getpid(), AXIsProcessTrusted(), !Task.isCancelled,
+              let runningApp = NSRunningApplication(processIdentifier: pid),
+              !runningApp.isTerminated else {
+            return false
+        }
+        if let bundle = runningApp.bundleIdentifier, !bundle.isEmpty, AppTarget.blocked(bundle) {
+            return false
+        }
+        _ = Self.timeout
+        let deadline = DispatchTime.now() + .milliseconds(350)
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.15)
+        defer { AXUIElementSetMessagingTimeout(axApp, 0) }
+
+        var rawWindows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+              let windowValues = rawWindows as? [AnyObject] else {
+            return false
+        }
+        for rawWindow in windowValues.prefix(64) {
+            if Task.isCancelled || DispatchTime.now() >= deadline { break }
+            guard let window = element(rawWindow, pid: pid) else { continue }
+            AXUIElementSetMessagingTimeout(window, 0.15)
+            defer { AXUIElementSetMessagingTimeout(window, 0) }
+
+            var minimizedRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
+                  minimizedRef as? Bool == true else {
+                continue
+            }
+            if AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Raises and focuses the target application via AX when cooperative activation leaves its window behind.
+    /// Designed to run off `@MainActor` with a bounded per-app messaging timeout.
+    func raiseAndFocusApp(pid: pid_t) -> Bool {
+        guard pid > 0, pid != getpid(), AXIsProcessTrusted(), !Task.isCancelled,
+              let runningApp = NSRunningApplication(processIdentifier: pid),
+              !runningApp.isTerminated else {
+            return false
+        }
+        if let bundle = runningApp.bundleIdentifier, !bundle.isEmpty, AppTarget.blocked(bundle) {
+            return false
+        }
+        _ = Self.timeout
+        let deadline = DispatchTime.now() + .milliseconds(350)
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.15)
+        defer { AXUIElementSetMessagingTimeout(axApp, 0) }
+
+        let frontmostSucceeded = AXUIElementSetAttributeValue(
+            axApp,
+            kAXFrontmostAttribute as CFString,
+            kCFBooleanTrue
+        ) == .success
+
+        var raiseSucceeded = false
+        var rawWindows: CFTypeRef?
+        if DispatchTime.now() < deadline,
+           AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+           let windowValues = rawWindows as? [AnyObject] {
+            var preferredWindow: AXUIElement?
+            var fallbackWindow: AXUIElement?
+            for rawWindow in windowValues.prefix(64) {
+                if Task.isCancelled || DispatchTime.now() >= deadline { break }
+                guard let window = element(rawWindow, pid: pid) else { continue }
+                AXUIElementSetMessagingTimeout(window, 0.15)
+                defer { AXUIElementSetMessagingTimeout(window, 0) }
+
+                let isMinimized: Bool
+                let subrole: String?
+                if let vals = attributes(window, [kAXMinimizedAttribute, kAXSubroleAttribute]) {
+                    isMinimized = vals[0] as? Bool == true
+                    subrole = vals[1] as? String
+                } else {
+                    var minRef: CFTypeRef?
+                    isMinimized = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minRef) == .success
+                        && (minRef as? Bool == true)
+                    var subRef: CFTypeRef?
+                    subrole = AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subRef) == .success
+                        ? (subRef as? String)
+                        : nil
+                }
+                guard !isMinimized else { continue }
+                if subrole == kAXStandardWindowSubrole {
+                    preferredWindow = window
+                    break
+                }
+                if fallbackWindow == nil {
+                    fallbackWindow = window
+                }
+            }
+            if let targetWindow = preferredWindow ?? fallbackWindow,
+               !Task.isCancelled,
+               DispatchTime.now() < deadline {
+                AXUIElementSetMessagingTimeout(targetWindow, 0.15)
+                defer { AXUIElementSetMessagingTimeout(targetWindow, 0) }
+                raiseSucceeded = AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString) == .success
+            }
+        }
+        return frontmostSucceeded || raiseSucceeded
+    }
 }

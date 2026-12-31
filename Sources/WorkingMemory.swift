@@ -1116,6 +1116,7 @@ struct SessionEntityLedger: Equatable, Sendable {
 enum TaskThreadRouter {
     nonisolated static let recentCompletedWindow: TimeInterval = 45
     nonisolated static let workspacePrepInheritanceWindow: TimeInterval = 20
+    nonisolated static let environmentBlockerFreshnessTTL: TimeInterval = 120
 
     private static let explicitPivotMarkers = [
         "换个任务", "换一件事", "另外帮我", "不弄这个了", "改做", "算了帮我",
@@ -1467,7 +1468,8 @@ enum TaskThreadRouter {
                 apps: apps,
                 frontAppBundle: frontAppBundle,
                 priorBundle: priorBundle,
-                answersStyleChoice: choice && thread.status == .awaitingBlocker
+                answersStyleChoice: choice && thread.status == .awaitingBlocker,
+                now: now
             ) {
                 return .confirmContinue
             }
@@ -1635,6 +1637,202 @@ enum TaskThreadRouter {
         return true
     }
 
+    private static let envBlockerNegationOrDelayCues = [
+        "没打开", "打不开", "没有打开", "没开", "开不了", "还没", "等会", "算了", "先别",
+        "没切", "切不过去", "没解锁", "没授权", "没登录", "没进去", "进不去", "拉不出来", "展不开",
+        "尚未", "暂未"
+    ]
+
+    private static let envBlockerBareAffirmatives: Set<String> = [
+        "好", "好的", "好吧", "行", "行吧", "可以", "可以的", "嗯", "嗯好", "嗯好的",
+        "是的", "对", "对的", "没错", "ok", "okay", "yes"
+    ]
+
+    private static let envBlockerDisallowedActionVerbs = [
+        "启动", "进入", "退出", "关闭", "关掉",
+        "点击", "点一下", "点开", "点这个", "点那个", "点它",
+        "搜索", "搜一下", "搜一搜", "帮我搜", "查找", "查一下", "检索",
+        "播放", "点播", "暂停", "输入", "写入", "填入", "写下",
+        "发送", "发给", "发消息", "发个", "发一", "回复给", "转发",
+        "删除", "删掉", "清空", "拖动", "拖到", "拖拽", "移动", "移到",
+        "挪动", "挪开", "挪到", "挪一下", "挪一点",
+        "放大", "缩小", "调大", "调小", "变大", "变小", "圈出", "标注",
+        "新建", "创建", "保存", "下载", "上传", "复制", "拷贝", "粘贴", "剪切",
+        "全选", "撤销", "重做", "截图", "刷新", "滚动",
+        "翻译", "总结", "算一下", "往上滑", "往下滑", "向上滑", "向下滑",
+        "下单", "付款", "支付", "转账", "右键", "双击", "按一下", "快捷键", "回车"
+    ]
+
+    private static let envBlockerStateCues = [
+        "我打开了", "已经打开", "已打开", "打开了",
+        "已经在后台", "在后台",
+        "切过去了", "切过来了", "切好了", "已经切过去", "已经切好", "切回来了",
+        "拉出来了", "拉好了", "已经拉出来",
+        "展开了", "已经展开",
+        "解锁了", "已经解锁",
+        "授权了", "已经授权", "已经允许了",
+        "登录了", "已经登录", "登好了", "我登好了", "进去了", "已经进去"
+    ]
+
+    private static let envBlockerOpenStatePrefixes = [
+        "已经", "已", "早就", "早", "现在", "一直", "本来就", "本来", "都", "还", "就", "我", "它",
+        "窗口", "后台", "界面", "页面", "应用", "软件", "程序", "系统"
+    ]
+
+    private static let envBlockerPastOpenTails = [
+        "在后台", "后台", "在", "自己", "你自己", "你可以", "你继续", "你看",
+        "可以", "继续", "啊", "呀", "啦", "吧", "哦", "的", "才", "就"
+    ]
+
+    private static let envBlockerCheckTailFollowups: Set<String> = [
+        "", "吧", "啊", "呀", "哦", "啦", "嘛", "继续", "继续吧", "再继续",
+        "就行", "行了", "好了", "就好了", "可以", "就可以", "就可以了"
+    ]
+
+    nonisolated static func isEnvironmentBlockerResolution(_ raw: String, apps: [AppTarget] = []) -> Bool {
+        let trimmed = raw.trimmed
+        guard !trimmed.isEmpty else { return false }
+        let cleaned = SpokenPrefix.clean(trimmed).trimmed
+        let norm = TranscriptCursor.normalized(cleaned)
+        guard !norm.isEmpty, norm.count <= 28 else { return false }
+
+        let strippedEnd = trimmed.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "，,。！!…~～")))
+        if trimmed.contains("?") || trimmed.contains("？")
+            || strippedEnd.hasSuffix("吗") || strippedEnd.hasSuffix("呢") || strippedEnd.hasSuffix("么") {
+            return false
+        }
+
+        if isNegatedOrQuestionConfirmation(trimmed)
+            || isPassiveAcknowledgment(trimmed)
+            || SpeechCommands.isPureExclamation(trimmed)
+            || SpeechCommands.isMicTestUtterance(trimmed)
+            || AssistantSurface.isCircle(trimmed)
+            || ReplyControl.isLikelyAssistantControl(trimmed)
+            || SpeechSteering.isCorrectionIntent(trimmed)
+            || isPureConversationalQA(trimmed, apps: apps) {
+            return false
+        }
+
+        if envBlockerNegationOrDelayCues.contains(where: { trimmed.contains($0) || cleaned.contains($0) || norm.contains($0) }) {
+            return false
+        }
+
+        let lowerNorm = norm.lowercased()
+        if envBlockerBareAffirmatives.contains(lowerNorm) {
+            return false
+        }
+
+        if AppTarget.explicitlyRequested(trimmed, apps: apps) != nil
+            || AppTarget.requestedStart(trimmed, apps: apps) != nil {
+            return false
+        }
+
+        for app in apps {
+            if app.mentioned(in: trimmed) { return false }
+            let primaryNames = [app.name, app.path.deletingPathExtension().lastPathComponent] + app.localNames
+            for alias in primaryNames {
+                let normAlias = TranscriptCursor.normalized(alias).lowercased()
+                if normAlias.count >= 2 && lowerNorm.contains(normAlias) {
+                    return false
+                }
+            }
+        }
+
+        if isSelfContainedNewDeliverable(trimmed)
+            || imperativeActionLeads.contains(where: { trimmed.contains($0) || cleaned.contains($0) }) {
+            return false
+        }
+
+        let clauses = cleaned.components(separatedBy: CharacterSet(charactersIn: "，,。；;!！\n"))
+        for rawClause in clauses {
+            let clause = rawClause.trimmed
+            guard !clause.isEmpty else { continue }
+            if isSelfContainedNewDeliverable(clause)
+                || imperativeActionLeads.contains(where: { clause.contains($0) })
+                || AppTarget.explicitlyRequested(clause, apps: apps) != nil
+                || AppTarget.requestedStart(clause, apps: apps) != nil {
+                return false
+            }
+        }
+        for lead in ["帮我", "给我", "替我"] {
+            if let range = cleaned.range(of: lead),
+               isSelfContainedNewDeliverable(String(cleaned[range.lowerBound...])) {
+                return false
+            }
+        }
+
+        if envBlockerDisallowedActionVerbs.contains(where: { trimmed.contains($0) || cleaned.contains($0) }) {
+            return false
+        }
+
+        for checkVerb in ["看一下", "看看", "看下", "查看"] {
+            var checkStart = cleaned.startIndex
+            while let checkRange = cleaned[checkStart...].range(of: checkVerb) {
+                let afterCheck = cleaned[checkRange.upperBound...]
+                let tailNorm = TranscriptCursor.normalized(String(afterCheck)).lowercased()
+                if !envBlockerCheckTailFollowups.contains(tailNorm) {
+                    return false
+                }
+                checkStart = checkRange.upperBound
+            }
+        }
+
+        // Distinguish past-tense "打开了" / "已经打开" (no object right after "打开") from imperative "打开 <App/Object>".
+        let boundaryChars: Set<Character> = Set("，,。；;！! \t\n")
+        let hasValidStateSuffix: (Substring) -> Bool = { sub in
+            if sub.isEmpty { return true }
+            if let first = sub.first, boundaryChars.contains(first) { return true }
+            return envBlockerPastOpenTails.contains(where: { sub.hasPrefix($0) })
+        }
+        var searchStart = cleaned.startIndex
+        while let openRange = cleaned[searchStart...].range(of: "打开") {
+            let before = cleaned[..<openRange.lowerBound]
+            let after = cleaned[openRange.upperBound...]
+            let hasPastPrefix = ["已经", "已", "早就", "早", "都"].contains(where: { before.hasSuffix($0) })
+            if after.hasPrefix("了") || after.hasPrefix("着") {
+                if !hasValidStateSuffix(after.dropFirst()) { return false }
+            } else if hasPastPrefix {
+                if !(after.hasPrefix("了") || after.hasPrefix("着") || hasValidStateSuffix(after)) { return false }
+            } else {
+                return false
+            }
+            searchStart = openRange.upperBound
+        }
+
+        // Validate every non-"打开" occurrence of "开了" / "开着" (including "后台开了" / "窗口开了")
+        // so object-taking uses like "我开了热点" / "开了个新页面" / "后台开了微信" fail closed.
+        var matchedOpenStateCue = false
+        for marker in ["开了", "开着"] {
+            var idx = cleaned.startIndex
+            while let r = cleaned[idx...].range(of: marker) {
+                let before = cleaned[..<r.lowerBound]
+                if marker == "开了" && before.hasSuffix("打") {
+                    idx = r.upperBound
+                    continue
+                }
+                let after = cleaned[r.upperBound...]
+                let validPrefix = before.isEmpty
+                    || before.last.map { boundaryChars.contains($0) } == true
+                    || envBlockerOpenStatePrefixes.contains(where: { before.hasSuffix($0) })
+                let validSuffix = hasValidStateSuffix(after)
+                    || (marker == "开着" && ["的", "了"].contains(where: { after.hasPrefix($0) }))
+                if !validSuffix {
+                    return false
+                }
+                if validPrefix {
+                    matchedOpenStateCue = true
+                }
+                idx = r.upperBound
+            }
+        }
+
+        if envBlockerStateCues.contains(where: { cleaned.contains($0) || norm.contains($0) }) {
+            return true
+        }
+        return matchedOpenStateCue
+    }
+
     @MainActor
     private static func isConfirmOrBlockerReply(
         _ raw: String,
@@ -1644,7 +1842,8 @@ enum TaskThreadRouter {
         apps: [AppTarget],
         frontAppBundle: String,
         priorBundle: String,
-        answersStyleChoice: Bool = false
+        answersStyleChoice: Bool = false,
+        now: Date = Date()
     ) -> Bool {
         if isNegatedOrQuestionConfirmation(raw)
             || isPassiveAcknowledgment(raw)
@@ -1654,8 +1853,16 @@ enum TaskThreadRouter {
             || (!answersStyleChoice && ReplyControl.isLikelyAssistantControl(raw)) {
             return false
         }
+        let crossApp = isCrossApp(front: frontAppBundle, prior: priorBundle)
         let lowerNorm = norm.lowercased()
+        let crossAppBareCasualAffirmatives: Set<String> = [
+            "好", "好的", "好吧", "行", "行吧", "可以", "可以的", "嗯", "嗯好", "嗯好的", "ok", "okay"
+        ]
         if confirmContinueExact.contains(lowerNorm) {
+            if crossApp && (thread.status == .paused || thread.status == .awaitingBlocker)
+                && crossAppBareCasualAffirmatives.contains(lowerNorm) {
+                return false
+            }
             return true
         }
         if imperativeActionLeads.contains(where: { raw.contains($0) || cleaned.contains($0) }) {
@@ -1667,6 +1874,10 @@ enum TaskThreadRouter {
             return true
         }
         guard thread.status == .awaitingBlocker else { return false }
+        if Self.isEnvironmentBlockerResolution(raw, apps: apps) {
+            return thread.pendingIntent?.blocker != nil
+                && now.timeIntervalSince(thread.lastTouchedAt) <= Self.environmentBlockerFreshnessTTL
+        }
         guard norm.count <= 24, !SpeechSteering.isCorrectionIntent(raw) else { return false }
         // Preserve explicit desktop size/tone style answers (e.g. "大一点", "放大一点", "调大一点")
         // before rejecting generic "调..." constraint-override prefixes.
@@ -1680,7 +1891,6 @@ enum TaskThreadRouter {
         if AppTarget.requestedStart(raw, apps: apps) != nil {
             return false
         }
-        let crossApp = isCrossApp(front: frontAppBundle, prior: priorBundle)
         if isSelfContainedNewDeliverable(raw) {
             return false
         }
