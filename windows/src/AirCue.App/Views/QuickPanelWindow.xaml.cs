@@ -26,6 +26,7 @@ public sealed partial class QuickPanelWindow : Window
     private readonly QuickPanelViewModel _viewModel;
     private bool _isVisible;
     private bool _syncingSelection;
+    private string _submitFeedback = string.Empty;
 
     /// <summary>Initializes the Quick Panel window.</summary>
     public QuickPanelWindow(AirCueAppHost host, MainTrayController trayController)
@@ -132,6 +133,11 @@ public sealed partial class QuickPanelWindow : Window
                 ? "正在聆听（减弱动画模式）"
                 : "点击麦克风开始说话，或下方输入指令";
         }
+
+        if (_submitFeedback.Length > 0)
+        {
+            OrbCaptionText.Text = _submitFeedback;
+        }
     }
 
     private void OnMicOrbClick(object sender, RoutedEventArgs e) => _viewModel.ToggleVoiceCommand.Execute(null);
@@ -140,18 +146,21 @@ public sealed partial class QuickPanelWindow : Window
     {
         if (e.Key == VirtualKey.Enter)
         {
-            _viewModel.QuickInput = QuickInputBox.Text;
-            _viewModel.SubmitCommand.Execute(null);
-            QuickInputBox.Text = string.Empty;
             e.Handled = true;
+            SubmitInput();
         }
     }
 
-    private void OnSendClick(object sender, RoutedEventArgs e)
+    private void OnSendClick(object sender, RoutedEventArgs e) => SubmitInput();
+
+    private void SubmitInput()
     {
+        if (string.IsNullOrWhiteSpace(QuickInputBox.Text)) return;
         _viewModel.QuickInput = QuickInputBox.Text;
-        _viewModel.SubmitCommand.Execute(null);
-        QuickInputBox.Text = string.Empty;
+        bool delivered = _viewModel.TrySubmit();
+        _submitFeedback = delivered ? string.Empty : _host.PromptFeedback;
+        if (delivered) QuickInputBox.Text = _viewModel.QuickInput;
+        SyncAllControls();
     }
 
     private void OnPresetSelectionChanged(object sender, SelectionChangedEventArgs e)

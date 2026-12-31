@@ -5,6 +5,7 @@ using AirCue.App.Services;
 using AirCue.App.ViewModels;
 using AirCue.Core.Interfaces;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Windows.System;
 
@@ -59,6 +60,8 @@ public sealed partial class CommandPaletteWindow : Window
     public void ShowCentered(nint priorForegroundHwnd)
     {
         _viewModel.PrepareShow(priorForegroundHwnd);
+        SubmitHintText.Text = "Enter ↵  |  Esc";
+        ToolTipService.SetToolTip(SubmitHintText, null);
         QueryTextBox.Text = string.Empty;
         SyncModeVisuals();
 
@@ -137,6 +140,11 @@ public sealed partial class CommandPaletteWindow : Window
                 {
                     _ = WindowAffinityGuard.RestoreForegroundWindow(priorHwnd);
                 }
+            }
+            else if (!string.IsNullOrWhiteSpace(QueryTextBox.Text))
+            {
+                SubmitHintText.Text = _host.PromptFeedback;
+                ToolTipService.SetToolTip(SubmitHintText, _host.PromptFeedback);
             }
         }
     }

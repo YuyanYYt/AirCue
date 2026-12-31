@@ -307,21 +307,37 @@ public sealed class AirCueAppHost
     public void CompleteOnboarding() => RequiresOnboarding = false;
 
     /// <summary>Routes a quick-panel or command-palette submission cleanly.</summary>
-    public void SubmitPrompt(string text, bool isSteering = false)
+    public void SubmitPrompt(string text, bool isSteering = false) => TrySubmitPrompt(text, isSteering);
+
+    internal string PromptFeedback { get; private set; } = string.Empty;
+
+    // Synchronous delivery only. A listener returning does not mean the task has completed.
+    internal bool TrySubmitPrompt(string text, bool isSteering)
     {
+        PromptFeedback = string.Empty;
         string trimmed = TextRedaction.Trimmed(text);
         if (trimmed.Length == 0)
         {
-            return;
+            return false;
         }
 
-        if (isSteering)
+        var handler = isSteering ? SteeringSubmitted : PromptSubmitted;
+        if (handler is null)
         {
-            SteeringSubmitted?.Invoke(this, trimmed);
+            PromptFeedback = "任务服务未就绪，输入已保留。";
+            return false;
         }
-        else
+
+        try
         {
-            PromptSubmitted?.Invoke(this, trimmed);
+            handler(this, trimmed);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Services.LogSink?.Write(LogLevel.Error, nameof(AirCueAppHost), $"Prompt delivery failed ({ex.GetType().Name}).");
+            PromptFeedback = "无法确认提交结果，输入已保留。";
+            return false;
         }
     }
 

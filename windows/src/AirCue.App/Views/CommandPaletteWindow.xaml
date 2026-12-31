@@ -48,7 +48,13 @@
                 KeyDown="OnQueryKeyDown" />
 
             <TextBlock
+                x:Name="SubmitHintText"
                 Grid.Column="2"
+                MaxWidth="186"
+                MaxLines="2"
+                TextWrapping="Wrap"
+                TextTrimming="CharacterEllipsis"
+                AutomationProperties.LiveSetting="Polite"
                 Text="Enter ↵  |  Esc"
                 FontSize="11"
                 Opacity="0.65"
