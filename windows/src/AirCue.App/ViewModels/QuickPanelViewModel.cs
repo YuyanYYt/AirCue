@@ -143,7 +143,7 @@ public sealed class QuickPanelViewModel : ViewModelBase
         _host = host;
 
         ToggleVoiceCommand = new RelayCommand(() => _host.RequestVoiceToggle());
-        SubmitCommand = new RelayCommand(SubmitQuickInput, () => TextRedaction.Trimmed(QuickInput).Length > 0);
+        SubmitCommand = new RelayCommand(() => TrySubmit(), () => TextRedaction.Trimmed(QuickInput).Length > 0);
         ToggleNotesCommand = new RelayCommand(() =>
         {
             NotesOpen = !NotesOpen;
@@ -179,15 +179,15 @@ public sealed class QuickPanelViewModel : ViewModelBase
         ScreenSharingDetected = _host.IsScreenSharingDetected;
     }
 
-    private void SubmitQuickInput()
+    internal bool TrySubmit()
     {
-        string text = TextRedaction.Trimmed(QuickInput);
-        if (text.Length == 0)
+        string text = QuickInput;
+        if (!_host.TrySubmitPrompt(text, isSteering: false))
         {
-            return;
+            return false;
         }
 
-        QuickInput = string.Empty;
-        _host.SubmitPrompt(text, isSteering: false);
+        if (QuickInput == text) QuickInput = string.Empty;
+        return true;
     }
 }

@@ -92,9 +92,12 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             return false;
         }
 
-        bool steering = IsSteeringMode;
+        if (!_host.TrySubmitPrompt(text, IsSteeringMode))
+        {
+            return false;
+        }
+
         QueryText = string.Empty;
-        _host.SubmitPrompt(text, isSteering: steering);
         return true;
     }
 
