@@ -136,6 +136,10 @@ enum LiveEarlyClauseGate {
     var onUnifiedOutcome: ((UnifiedLiveTurnOutcome) -> Void)?
 
     var hasPendingReviewCard: (() -> Bool)?
+    var hasActiveConfirmCapsule: (() -> Bool)?
+    var onConfirmCapsuleSpeechBegan: ((UInt64) -> Void)?
+    var onConfirmCapsuleSpeechUpdate: ((Bool, Bool) -> Void)?
+    var onConfirmCapsuleVoiceInput: ((_ utterance: String, _ isFinal: Bool, _ speechStartedTicks: UInt64, _ negationPoisoned: Bool) -> ConfirmCapsuleVoiceAction?)?
     var hasVisibleReply: (() -> Bool)?
     var hasRecentReply: (() -> Bool)?
     var hasPriorReplyStep: (() -> Bool)?
@@ -334,6 +338,10 @@ enum LiveEarlyClauseGate {
         }
         epoch += 1
         turn = Turn(id, epoch: epoch)
+        if hasActiveConfirmCapsule?() == true, let active = turn {
+            onConfirmCapsuleSpeechBegan?(active.start.ticks)
+            onConfirmCapsuleSpeechUpdate?(true, false)
+        }
         onSpeech?()
     }
 
@@ -419,6 +427,9 @@ enum LiveEarlyClauseGate {
         case "input_audio_buffer.speech_stopped":
             guard active.end == nil else { return }
             markSpeechEnded(active)
+            if hasActiveConfirmCapsule?() == true {
+                onConfirmCapsuleSpeechUpdate?(false, true)
+            }
             arm(active, ms: 1800)
         case "conversation.item.input_audio_transcription.text", "conversation.item.input_audio_transcription.delta":
             guard active.transcript == nil, !active.failed else { return }
@@ -433,6 +444,21 @@ enum LiveEarlyClauseGate {
                 return
             }
             onHeard?(active.partial.redacted)
+            // Isolated ConfirmCapsule partial handling: strictly separate from ReviewCard verbal-confirm blocking.
+            if !active.stopSent, hasActiveConfirmCapsule?() == true {
+                let cleanPartial = active.partial.trimmed
+                if !cleanPartial.isEmpty {
+                    onConfirmCapsuleSpeechUpdate?(true, true)
+                    if SpeechBargeIn.containsReleaseNegation(cleanPartial) {
+                        active.negationPoisoned = true
+                    }
+                    if onConfirmCapsuleVoiceInput?(cleanPartial, false, active.start.ticks, active.negationPoisoned) == .cancel {
+                        active.stopSent = true
+                        onCancelResponse?()
+                    }
+                }
+                return
+            }
             // Priority 0 (0ms): hard stop (including ReviewCard verbal cancel) & mouse release via shared pre-router.
             if !active.stopSent {
                 let pendingReview = hasPendingReviewCard?() ?? false
@@ -479,6 +505,9 @@ enum LiveEarlyClauseGate {
             active.hadNonEmptyTranscript = !text.isEmpty
             if type.hasSuffix(".failed") || text.isEmpty || text.count > 4000 || text != text.redacted {
                 active.failed = true
+                if hasActiveConfirmCapsule?() == true {
+                    onConfirmCapsuleSpeechUpdate?(false, false)
+                }
             } else {
                 onHeard?(text)
                 let hadSpeechStopped = (active.end != nil)
@@ -492,6 +521,31 @@ enum LiveEarlyClauseGate {
                     onSettled?()
                     return
                 }
+                var finalTextForRouting = text
+                if hasActiveConfirmCapsule?() == true,
+                   let capsuleAction = onConfirmCapsuleVoiceInput?(text, true, active.start.ticks, active.negationPoisoned) {
+                    switch capsuleAction {
+                    case .confirm, .cancel:
+                        let seq = watermark.allocateSequence()
+                        _ = watermark.commitApplied(sequence: seq, turnEpoch: active.epoch, delegationID: active.responseID, itemID: active.id)
+                        if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                        retire(active, quarantine: hadSpeechStopped)
+                        onCancelResponse?()
+                        onSettled?()
+                        return
+                    case .ignore:
+                        onConfirmCapsuleSpeechUpdate?(false, false)
+                        let seq = watermark.allocateSequence()
+                        _ = watermark.commitApplied(sequence: seq, turnEpoch: active.epoch, delegationID: active.responseID, itemID: active.id)
+                        if !hadSpeechStopped { recordRetiredBeforeSpeechStopped(active.id) }
+                        retire(active, quarantine: hadSpeechStopped)
+                        onCancelResponse?()
+                        onSettled?()
+                        return
+                    case .steer(let steerText):
+                        finalTextForRouting = steerText
+                    }
+                }
                 let pendingReview = hasPendingReviewCard?() ?? false
                 let hasLocalHooks = onLocalReplyControl != nil || hasVisibleReply != nil || onLocalAssistantSurface != nil
                 let useFastHandoff = SpeedProfile.current == .ultraFast
@@ -500,7 +554,7 @@ enum LiveEarlyClauseGate {
                     && active.parent == nil
                     && active.result == nil
                 let eval = LiveLocalPreRouter.evaluateFinal(
-                    text: text,
+                    text: finalTextForRouting,
                     releaseSent: active.releaseSent,
                     negationPoisoned: active.negationPoisoned,
                     hasPendingReviewCard: pendingReview,

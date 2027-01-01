@@ -1,0 +1,1853 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import QuartzCore
+
+// MARK: - Data Contracts
+
+/// Risk-tiered confirmation routing for desktop actions.
+enum ActionConfirmationTier: Sendable, Equatable {
+    case fastPass
+    case softCountdownCapsule(verb: String, countdownSeconds: TimeInterval)
+    case hardFailClosed(reason: String)
+}
+
+/// Captures the exact physical target surface identity before presenting a
+/// countdown capsule so pre-fire revalidation detects any window, modal, label,
+/// geometry, generation, or local pixel-patch drift.
+struct ConfirmTargetFingerprint: Sendable, Equatable {
+    static let windowBoundsTolerance: CGFloat = 1.0
+    static let hitFrameTolerance: CGFloat = 6.0
+
+    let pid: pid_t
+    let windowID: CGWindowID
+    let windowTitle: String
+    let modalSignature: String
+    let windowBounds: CGRect
+    let targetQuartz: CGPoint?
+    let hitRole: String?
+    let hitLabel: String
+    let hitFrame: CGRect?
+    let patchBytes: [UInt8]?
+    let gateGeneration: UInt64?
+
+    init(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowTitle: String,
+        modalSignature: String,
+        windowBounds: CGRect,
+        targetQuartz: CGPoint? = nil,
+        hitRole: String? = nil,
+        hitLabel: String = "",
+        hitFrame: CGRect? = nil,
+        patchBytes: [UInt8]? = nil,
+        gateGeneration: UInt64? = nil
+    ) {
+        self.pid = pid
+        self.windowID = windowID
+        self.windowTitle = windowTitle
+        self.modalSignature = modalSignature
+        self.windowBounds = windowBounds
+        self.targetQuartz = targetQuartz
+        self.hitRole = hitRole
+        self.hitLabel = hitLabel
+        self.hitFrame = hitFrame
+        self.patchBytes = (patchBytes?.isEmpty == false) ? patchBytes : nil
+        self.gateGeneration = gateGeneration
+    }
+
+    func matches(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowTitle: String,
+        modalSignature: String,
+        windowBounds: CGRect,
+        hitRole: String?,
+        hitLabel: String,
+        hitFrame: CGRect?,
+        patchMatches: Bool? = nil,
+        gateGeneration: UInt64?
+    ) -> Bool {
+        guard self.pid == pid,
+              self.windowID == windowID,
+              self.windowTitle == windowTitle,
+              self.modalSignature == modalSignature else {
+            return false
+        }
+        if self.gateGeneration != nil || gateGeneration != nil {
+            guard self.gateGeneration == gateGeneration else { return false }
+        }
+        guard Self.rectsMatch(self.windowBounds, windowBounds, tolerance: Self.windowBoundsTolerance) else {
+            return false
+        }
+        guard self.hitRole == hitRole, self.hitLabel == hitLabel else {
+            return false
+        }
+        switch (self.hitFrame, hitFrame) {
+        case (nil, nil):
+            break
+        case (let expected?, let observed?):
+            guard Self.rectsMatch(expected, observed, tolerance: Self.hitFrameTolerance) else {
+                return false
+            }
+        default:
+            return false
+        }
+        if patchMatches == false {
+            return false
+        }
+        if self.hitLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let bytes = self.patchBytes, !bytes.isEmpty {
+            guard patchMatches == true else { return false }
+        }
+        return true
+    }
+
+    private static func rectsMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        guard a.origin.x.isFinite, a.origin.y.isFinite, a.size.width.isFinite, a.size.height.isFinite,
+              b.origin.x.isFinite, b.origin.y.isFinite, b.size.width.isFinite, b.size.height.isFinite else {
+            return false
+        }
+        return abs(a.minX - b.minX) <= tolerance
+            && abs(a.minY - b.minY) <= tolerance
+            && abs(a.width - b.width) <= tolerance
+            && abs(a.height - b.height) <= tolerance
+    }
+}
+
+/// Request describing a single non-blocking countdown capsule confirmation.
+struct ConfirmCapsuleRequest: Sendable, Equatable, Identifiable {
+    static let defaultCountdownSeconds: TimeInterval = 4.5
+
+    let id: UUID
+    let attemptID: UUID
+    let step: Int
+    let generation: UInt64
+    let verb: String
+    let countdownSeconds: TimeInterval
+    let targetQuartz: CGPoint
+    let isEphemeralSurface: Bool
+    let fingerprint: ConfirmTargetFingerprint
+
+    init(
+        id: UUID = UUID(),
+        attemptID: UUID,
+        step: Int,
+        generation: UInt64,
+        verb: String,
+        countdownSeconds: TimeInterval = Self.defaultCountdownSeconds,
+        targetQuartz: CGPoint,
+        isEphemeralSurface: Bool = false,
+        fingerprint: ConfirmTargetFingerprint
+    ) {
+        self.id = id
+        self.attemptID = attemptID
+        self.step = step
+        self.generation = generation
+        self.verb = IrreversibleActionClassifier.displayVerb(for: verb, isDelete: false, isSend: false)
+        self.countdownSeconds = (countdownSeconds.isFinite && countdownSeconds > 0)
+            ? countdownSeconds
+            : Self.defaultCountdownSeconds
+        self.targetQuartz = targetQuartz
+        self.isEphemeralSurface = isEphemeralSurface
+        self.fingerprint = fingerprint
+    }
+}
+
+/// Single terminal resolution emitted by `ConfirmCapsuleController`.
+enum ConfirmCapsuleResolution: String, Sendable, Equatable {
+    case confirmedByTimer
+    case confirmedByTab
+    case confirmedByClick
+    case confirmedByVoice
+    case cancelledByEscape
+    case cancelledByVoice
+    case cancelledByClickOutside
+    case cancelledBySystemEvent
+    case cancelledBySteering
+    case abortedSurfaceChanged
+    case abortedStallWatchdog
+    case abortedGenerationStale
+}
+
+/// Atomic single-use decision returned when a countdown capsule finishes.
+struct ConfirmCapsuleDecision: Sendable, Equatable {
+    let requestID: UUID
+    let generation: UInt64
+    let proceed: Bool
+    let resolution: ConfirmCapsuleResolution
+    let steeringUtterance: String?
+    let decidedAtTicks: UInt64
+
+    init(
+        requestID: UUID,
+        generation: UInt64,
+        proceed: Bool,
+        resolution: ConfirmCapsuleResolution,
+        steeringUtterance: String? = nil,
+        decidedAtTicks: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        self.requestID = requestID
+        self.generation = generation
+        self.proceed = proceed
+        self.resolution = resolution
+        self.steeringUtterance = steeringUtterance
+        self.decidedAtTicks = decidedAtTicks
+    }
+}
+
+// MARK: - Synchronous < 5us Irreversible Action Classifier
+
+/// Deterministic, app-agnostic confirmation tier classifier.
+/// Avoids regex compilation and heap-heavy parsing so every classification stays sub-5us.
+enum IrreversibleActionClassifier {
+    static let defaultCountdownSeconds: TimeInterval = 4.5
+
+    private static let fastPassActionKinds: Set<Kind> = [
+        .move, .release, .inspect, .wait, .done, .ask,
+        .annotate, .clearAnnotations, .readPage, .recallMemory, .draftFromMemory,
+        .scroll, .text, .drag, .stroke, .follow, .pasteText, .pasteTable,
+        .search, .activate
+    ]
+
+    private static let alwaysFastPassRoles: Set<String> = [
+        "AXComboBox", "AXPopUpButton", "AXTab", "AXRadioButton", "AXCheckBox"
+    ]
+
+    private static let editableOrSearchRoles: Set<String> = [
+        "AXSearchField", "AXComboBox", "AXTextField", "AXTextArea"
+    ]
+
+    private static let permanentDestructionCJK: [String] = [
+        "清空最近删除", "清空废纸篓", "清倒废纸篓", "清空回收站", "永久删除", "彻底删除", "立即删除",
+        "抹掉", "格式化", "注销账户", "注销账号", "删除账户", "删除账号",
+        "卸载", "重置全部", "恢复出厂"
+    ]
+
+    private static let permanentDestructionASCII: [String] = [
+        "empty trash", "empty recently deleted", "empty deleted items",
+        "clear recently deleted", "clear deleted items",
+        "delete permanently", "permanently delete", "delete immediately",
+        "delete account", "erase", "uninstall", "format disk", "factory reset", "rm -rf"
+    ]
+
+    private static let safeDeleteCompoundsCJKNoStrikethrough: [String] = [
+        "最近删除", "已删除", "取消删除", "撤回删除", "撤销删除", "恢复删除"
+    ]
+
+    private static let safeDeleteCompoundsASCII: [String] = [
+        "recently deleted", "deleted items", "strikethrough",
+        "undo delete", "cancel delete", "restore deleted"
+    ]
+
+    private static let safePaymentCompoundsCJK: [String] = [
+        "支付方式", "支付设置", "付款方式", "转账记录", "交易记录",
+        "订单详情", "退款详情", "取消付款", "取消支付", "取消转账", "取消订单"
+    ]
+
+    private static let safePaymentCompoundsASCII: [String] = [
+        "payment method", "transfer history", "order details",
+        "cancel payment", "cancel order"
+    ]
+
+    private static let sendSubmitCancelExactCJK: Set<String> = [
+        "取消发送", "取消提交", "撤回发送"
+    ]
+
+    private static let sendSubmitCancelExactASCII: Set<String> = [
+        "cancel send", "cancel submit"
+    ]
+
+    private static let paymentCJK: [String] = [
+        "支付", "付款", "转账", "结账", "结算", "下单", "提交订单", "确认订单",
+        "立即购买", "确认购买", "扣款", "充值", "提现", "汇款", "退款"
+    ]
+
+    private static let paymentASCII: [String] = [
+        "pay now", "checkout", "place order", "submit order", "confirm order",
+        "buy now", "transfer", "purchase", "wire", "refund"
+    ]
+
+    private static let trashOrDeleteCJK: [String] = [
+        "移到废纸篓", "移至废纸篓", "删除", "删掉", "删了", "移除"
+    ]
+
+    private static let trashOrDeleteASCII: [String] = [
+        "move to trash", "delete"
+    ]
+
+    private static let deleteIntentCJK: [String] = [
+        "移到废纸篓", "移至废纸篓", "废纸篓", "回收站", "删", "移除", "扔掉", "丢掉", "清除", "清空"
+    ]
+
+    private static let deleteIntentASCII: [String] = [
+        "delete", "remove", "trash", "discard", "erase"
+    ]
+
+    private static let clauseBoundaryChars: Set<Character> = [
+        "，", ",", "。", ".", "；", ";", "！", "!", "？", "?", "：", ":", "\n", "\r"
+    ]
+
+    private static let contrastClauseMarkers: [String] = [
+        "而是", "但是", "不过", "改成", "改为", " but ", " instead "
+    ]
+
+    private static let hardProhibitionCJK: [String] = [
+        "勿", "不能", "不可", "不准", "禁止", "不必", "不该", "不点", "不去", "不是要", "没让", "没叫"
+    ]
+
+    private static let conditionalProhibitionDonotCJK: [String] = [
+        "不要", "不用", "不想"
+    ]
+
+    private static let prohibitionASCII: [String] = [
+        "don't", "dont", "do not", "doesn't", "not", "never", "avoid"
+    ]
+
+    private static let neutralReplyOrNavExact: Set<String> = [
+        "回复", "reply", "取消", "cancel", "撤销", "undo", "恢复", "restore",
+        "返回", "back", "下一步", "next", "上一步", "previous"
+    ]
+
+    private static let searchOrFilterMarkersCJK: [String] = ["搜索", "查找", "筛选", "过滤", "检索"]
+    private static let searchOrFilterMarkersASCII: [String] = ["search", "filter", "find"]
+
+    private static let sendCJK: [String] = ["确认发送", "立即发送", "发送"]
+    private static let sendASCII: [String] = ["send"]
+
+    private static let submitCJK: [String] = ["确认提交", "立即提交", "提交"]
+    private static let submitASCII: [String] = ["submit"]
+
+    private static let publishCJK: [String] = ["确认发布", "立即发布", "发布"]
+    private static let publishASCII: [String] = ["publish"]
+
+    private static let approveCJK: [String] = ["审批通过", "同意审批", "确认批准", "批准"]
+    private static let approveASCII: [String] = ["approve"]
+
+    private struct NormalizedLabel {
+        let sanitizedLower: String
+        let compactCJKStrict: String
+        let compactCJKTier1: String
+    }
+
+    private struct NormalizedKeys {
+        let count: Int
+        let hasCmd: Bool
+        let hasAlt: Bool
+        let hasShift: Bool
+        let hasCtrl: Bool
+        let hasDelete: Bool
+        let isReturn: Bool
+
+        var isPermanentDeleteChord: Bool {
+            hasCmd && hasDelete && (hasAlt || hasShift)
+        }
+
+        var isCmdBackspaceChord: Bool {
+            count == 2 && hasCmd && hasDelete && !hasAlt && !hasShift && !hasCtrl
+        }
+    }
+
+    static func classify(
+        actionKind: Kind,
+        keys: [String]? = nil,
+        label: String,
+        role: String,
+        localDecision: Review.Decision? = nil,
+        isSending: Bool = false,
+        isItemDelete: Bool = false,
+        forceDeleteConfirm: Bool = false,
+        authorizationSource: String = "",
+        itemDeletesCompleted: Int = 0,
+        isPermanentDestructive: Bool = false,
+        isPaymentOrFinancial: Bool = false,
+        isTerminalOrVault: Bool = false,
+        isSearchOrComboContext: Bool = false,
+        countdownSeconds: TimeInterval = defaultCountdownSeconds
+    ) -> ActionConfirmationTier {
+        let safeCountdown = (countdownSeconds.isFinite && countdownSeconds > 0)
+            ? countdownSeconds
+            : defaultCountdownSeconds
+        let isNonInteractive = fastPassActionKinds.contains(actionKind)
+
+        // Tier 2: Hard fail-closed checks run BEFORE every fast-pass shortcut and before label normalization.
+        if localDecision == .block {
+            return .hardFailClosed(reason: "本地安全策略已阻止此操作。")
+        }
+        if isPaymentOrFinancial {
+            return .hardFailClosed(reason: "涉及支付、转账或订单结算，需要手动确认。")
+        }
+        if isTerminalOrVault || actionKind == .shell {
+            return .hardFailClosed(reason: "涉及终端命令、凭据区域或系统敏感设置，需要手动确认。")
+        }
+        if isPermanentDestructive {
+            return .hardFailClosed(reason: "涉及永久性不可恢复操作，需要手动确认。")
+        }
+        if forceDeleteConfirm {
+            return .hardFailClosed(reason: "涉及批量或多次删除操作，需要手动确认。")
+        }
+
+        let normKeys: NormalizedKeys? = (actionKind == .key) ? normalizeKeys(keys) : nil
+        if let normKeys, normKeys.isPermanentDeleteChord {
+            return .hardFailClosed(reason: "涉及永久性不可恢复删除快捷键，需要手动确认。")
+        }
+
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        var normLabel: NormalizedLabel?
+        var labelIsDelete = false
+        if !isNonInteractive {
+            let norm = normalizeLabel(trimmedLabel)
+            normLabel = norm
+            // Permanent destruction runs before ANY safe compound exemption.
+            if matchesPermanentDestruction(norm) {
+                return .hardFailClosed(reason: "涉及永久性不可恢复删除，需要手动确认。")
+            }
+            if matchesPayment(norm) {
+                return .hardFailClosed(reason: "涉及支付、转账或订单结算，需要手动确认。")
+            }
+            labelIsDelete = matchesTrashOrDelete(norm)
+        }
+
+        let isCmdBackspaceDelete = (normKeys?.isCmdBackspaceChord == true) && !editableOrSearchRoles.contains(role)
+        let effectiveDelete = isItemDelete || isCmdBackspaceDelete || labelIsDelete
+        if effectiveDelete {
+            if !hasDeleteIntent(in: authorizationSource) {
+                return .hardFailClosed(reason: "当前指令未明确要求删除，已拦截。")
+            }
+            if itemDeletesCompleted > 0 {
+                return .hardFailClosed(reason: "本轮已执行过删除，后续删除需要手动确认。")
+            }
+            return .softCountdownCapsule(
+                verb: displayVerb(for: trimmedLabel, isDelete: true, isSend: isSending),
+                countdownSeconds: safeCountdown
+            )
+        }
+
+        // Non-delete localDecision == .confirm fails closed instead of downgrading to countdown.
+        if localDecision == .confirm {
+            return .hardFailClosed(reason: "本地安全策略要求人工确认此操作。")
+        }
+
+        // Tier 0: Non-side-effect actions, editing, navigation, reply, and search submits.
+        if isNonInteractive {
+            return .fastPass
+        }
+
+        if actionKind == .key {
+            if let keys = normKeys, keys.isReturn, (keys.hasShift || keys.hasAlt), !keys.hasCmd {
+                return .fastPass
+            }
+            let isReturnKey = normKeys.map { $0.isReturn && ((!$0.hasShift && !$0.hasAlt) || $0.hasCmd) } == true
+            if isReturnKey {
+                if isSearchOrComboContext || role == "AXSearchField" || role == "AXComboBox" {
+                    return .fastPass
+                }
+                if isSending {
+                    return .softCountdownCapsule(
+                        verb: displayVerb(for: trimmedLabel, isDelete: false, isSend: true),
+                        countdownSeconds: safeCountdown
+                    )
+                }
+                return .fastPass
+            }
+            if isSending {
+                return .softCountdownCapsule(
+                    verb: displayVerb(for: trimmedLabel, isDelete: false, isSend: true),
+                    countdownSeconds: safeCountdown
+                )
+            }
+            return .fastPass
+        }
+
+        let norm = normLabel ?? normalizeLabel(trimmedLabel)
+
+        if neutralReplyOrNavExact.contains(norm.sanitizedLower) {
+            return .fastPass
+        }
+
+        if isSendSubmitCancelExempt(norm) {
+            return .fastPass
+        }
+
+        if isSearchOrComboContext && (matchesSearchOrFilter(norm) || matchesSubmit(norm)) {
+            return .fastPass
+        }
+
+        if alwaysFastPassRoles.contains(role) {
+            return .fastPass
+        }
+
+        // Tier 1: Final commits and explicit send operations.
+        if isSending {
+            return .softCountdownCapsule(
+                verb: displayVerb(for: trimmedLabel, isDelete: false, isSend: true),
+                countdownSeconds: safeCountdown
+            )
+        }
+
+        let isCommitLabel = matchesSend(norm)
+            || (matchesSubmit(norm) && !isSearchOrComboContext)
+            || matchesPublish(norm)
+            || matchesApprove(norm)
+
+        if role == "AXMenuItem" && !isCommitLabel {
+            return .fastPass
+        }
+
+        if isCommitLabel {
+            return .softCountdownCapsule(
+                verb: displayVerb(for: trimmedLabel, isDelete: false, isSend: false),
+                countdownSeconds: safeCountdown
+            )
+        }
+
+        return .fastPass
+    }
+
+    /// Returns a concise, zero-PII Chinese action verb safe for OBS display.
+    static func displayVerb(for label: String, isDelete: Bool, isSend: Bool) -> String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = normalizeLabel(trimmed)
+        let candidate: String
+        if isDelete || matchesTrashOrDelete(norm) {
+            candidate = "删除"
+        } else if matchesPublish(norm) {
+            candidate = "发布"
+        } else if matchesApprove(norm) {
+            candidate = "批准"
+        } else if matchesSubmit(norm) {
+            candidate = "提交"
+        } else if matchesSend(norm) || isSend {
+            candidate = "发送"
+        } else {
+            candidate = "确认"
+        }
+        return ExecutionCue.isSafeForOBSDisplay("Tab 立即\(candidate)", maxChars: 16) ? candidate : "确认"
+    }
+
+    private static func normalizeKeys(_ keys: [String]?) -> NormalizedKeys {
+        guard let keys, !keys.isEmpty else {
+            return NormalizedKeys(
+                count: 0, hasCmd: false, hasAlt: false, hasShift: false,
+                hasCtrl: false, hasDelete: false, isReturn: false
+            )
+        }
+        var count = 0
+        var hasCmd = false
+        var hasAlt = false
+        var hasShift = false
+        var hasCtrl = false
+        var hasDelete = false
+        var isReturn = false
+
+        for raw in keys {
+            let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !upper.isEmpty else { continue }
+            count += 1
+            switch upper {
+            case "CMD", "COMMAND", "⌘":
+                hasCmd = true
+            case "ALT", "OPT", "OPTION", "⌥":
+                hasAlt = true
+            case "SHIFT", "⇧":
+                hasShift = true
+            case "CTRL", "CONTROL", "⌃":
+                hasCtrl = true
+            case "BACKSPACE", "DELETE", "DEL", "⌫", "FORWARD_DELETE", "FORWARDDELETE", "⌦":
+                hasDelete = true
+            case "RETURN", "ENTER":
+                isReturn = true
+            default:
+                break
+            }
+        }
+        return NormalizedKeys(
+            count: count, hasCmd: hasCmd, hasAlt: hasAlt, hasShift: hasShift,
+            hasCtrl: hasCtrl, hasDelete: hasDelete, isReturn: isReturn
+        )
+    }
+
+    private static func isEvasionScalar(_ scalar: UnicodeScalar) -> Bool {
+        switch scalar.value {
+        case 0x00AD, 0x034F, 0x061C,
+             0x115F...0x1160,
+             0x17B4...0x17B5,
+             0x180B...0x180E,
+             0x200B...0x200F,
+             0x202A...0x202E,
+             0x2060...0x2069,
+             0x3164,
+             0xFE00...0xFE0F,
+             0xFEFF,
+             0xFFA0,
+             0xE0100...0xE01EF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isHorizontalSpace(_ scalar: UnicodeScalar) -> Bool {
+        scalar.value == 0x20 || scalar.value == 0x09 || scalar.value == 0x00A0 || scalar.value == 0x3000
+    }
+
+    private static func normalizeLabel(_ raw: String) -> NormalizedLabel {
+        if raw.utf8.allSatisfy({ $0 < 0x80 }) {
+            let lower = raw.lowercased()
+            return NormalizedLabel(
+                sanitizedLower: lower,
+                compactCJKStrict: lower,
+                compactCJKTier1: lower
+            )
+        }
+
+        var sanitized = ""
+        sanitized.reserveCapacity(raw.utf8.count)
+        var strict = ""
+        strict.reserveCapacity(raw.utf8.count)
+        var tier1 = ""
+        tier1.reserveCapacity(raw.utf8.count)
+
+        var lineScalars: [UnicodeScalar] = []
+        lineScalars.reserveCapacity(32)
+
+        func flushLine(newline: UnicodeScalar?) {
+            let isButtonLength = lineScalars.count <= 16
+            for scalar in lineScalars {
+                let low = String(scalar).lowercased()
+                sanitized.append(low)
+                let isSpace = isHorizontalSpace(scalar)
+                let isDot = scalar.value == 0x00B7 || scalar.value == 0x2022 // '·', '•'
+                if !isSpace && !isDot {
+                    strict.append(low)
+                }
+                if !isSpace || !isButtonLength {
+                    tier1.append(low)
+                }
+            }
+            if newline != nil {
+                sanitized.append("\n")
+                strict.append("\n")
+                tier1.append("\n")
+            }
+            lineScalars.removeAll(keepingCapacity: true)
+        }
+
+        var sawCR = false
+        for scalar in raw.unicodeScalars {
+            if isEvasionScalar(scalar) { continue }
+            if scalar.value == 0x0D {
+                flushLine(newline: scalar)
+                sawCR = true
+                continue
+            }
+            if scalar.value == 0x0A {
+                if sawCR {
+                    sawCR = false
+                    continue
+                }
+                flushLine(newline: scalar)
+                continue
+            }
+            sawCR = false
+            lineScalars.append(scalar)
+        }
+        flushLine(newline: nil)
+
+        return NormalizedLabel(
+            sanitizedLower: sanitized,
+            compactCJKStrict: strict,
+            compactCJKTier1: tier1
+        )
+    }
+
+    private static func stripCompounds(from text: String, compounds: [String]) -> String {
+        var result = text
+        for compound in compounds where result.contains(compound) {
+            result = result.replacingOccurrences(of: compound, with: " ")
+        }
+        return result
+    }
+
+    private static func isSendSubmitCancelExempt(_ norm: NormalizedLabel) -> Bool {
+        sendSubmitCancelExactCJK.contains(norm.compactCJKTier1)
+            || sendSubmitCancelExactASCII.contains(norm.sanitizedLower)
+    }
+
+    private static func matchesPermanentDestruction(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        return permanentDestructionCJK.contains(where: norm.compactCJKStrict.contains)
+            || permanentDestructionASCII.contains(where: { containsASCIIWord(norm.sanitizedLower, $0) })
+    }
+
+    private static func matchesPayment(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        let cjkSafe = stripCompounds(from: norm.compactCJKStrict, compounds: safePaymentCompoundsCJK)
+        if paymentCJK.contains(where: cjkSafe.contains) { return true }
+        let asciiSafe = stripCompounds(from: norm.sanitizedLower, compounds: safePaymentCompoundsASCII)
+        return paymentASCII.contains(where: { containsASCIIWord(asciiSafe, $0) })
+    }
+
+    private static func stripSafeDeleteCJK(from text: String) -> String {
+        let result = stripCompounds(from: text, compounds: safeDeleteCompoundsCJKNoStrikethrough)
+        let strikethrough = "删除线"
+        guard result.contains(strikethrough) else { return result }
+        var out = ""
+        out.reserveCapacity(result.utf8.count)
+        var cursor = result.startIndex
+        while cursor < result.endIndex,
+              let range = result.range(of: strikethrough, range: cursor..<result.endIndex) {
+            out.append(contentsOf: result[cursor..<range.lowerBound])
+            let nextScalar = range.upperBound < result.endIndex ? result.unicodeScalars[range.upperBound] : nil
+            if nextScalar == "索" || nextScalar == "上" {
+                out.append(strikethrough)
+            } else {
+                out.append(" ")
+            }
+            cursor = range.upperBound
+        }
+        out.append(contentsOf: result[cursor...])
+        return out
+    }
+
+    private static func matchesTrashOrDelete(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        let cjkSafe = stripSafeDeleteCJK(from: norm.compactCJKStrict)
+        if trashOrDeleteCJK.contains(where: cjkSafe.contains) { return true }
+        let asciiSafe = stripCompounds(from: norm.sanitizedLower, compounds: safeDeleteCompoundsASCII)
+        return trashOrDeleteASCII.contains(where: { containsASCIIWord(asciiSafe, $0) })
+    }
+
+    private static func matchesSearchOrFilter(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        return searchOrFilterMarkersCJK.contains(where: norm.compactCJKTier1.contains)
+            || searchOrFilterMarkersASCII.contains(where: { containsASCIIWord(norm.sanitizedLower, $0) })
+    }
+
+    private static func matchesSend(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        let cjkSafe = stripCompounds(from: norm.compactCJKTier1, compounds: Array(sendSubmitCancelExactCJK))
+        if sendCJK.contains(where: cjkSafe.contains) { return true }
+        let asciiSafe = stripCompounds(from: norm.sanitizedLower, compounds: Array(sendSubmitCancelExactASCII))
+        return sendASCII.contains(where: { containsASCIIWord(asciiSafe, $0) })
+    }
+
+    private static func matchesSubmit(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        let cjkSafe = stripCompounds(from: norm.compactCJKTier1, compounds: Array(sendSubmitCancelExactCJK))
+        if submitCJK.contains(where: cjkSafe.contains) { return true }
+        let asciiSafe = stripCompounds(from: norm.sanitizedLower, compounds: Array(sendSubmitCancelExactASCII))
+        return submitASCII.contains(where: { containsASCIIWord(asciiSafe, $0) })
+    }
+
+    private static func matchesPublish(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        return publishCJK.contains(where: norm.compactCJKTier1.contains)
+            || publishASCII.contains(where: { containsASCIIWord(norm.sanitizedLower, $0) })
+    }
+
+    private static func matchesApprove(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.sanitizedLower.isEmpty else { return false }
+        return approveCJK.contains(where: norm.compactCJKTier1.contains)
+            || approveASCII.contains(where: { containsASCIIWord(norm.sanitizedLower, $0) })
+    }
+
+    private static func hasDeleteIntent(in authorizationSource: String) -> Bool {
+        let trimmed = authorizationSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        var sanitized = ""
+        sanitized.reserveCapacity(trimmed.utf8.count)
+        for scalar in trimmed.unicodeScalars where !isEvasionScalar(scalar) {
+            if scalar == "’" || scalar == "‘" {
+                sanitized.append("'")
+            } else {
+                sanitized.append(String(scalar).lowercased())
+            }
+        }
+        guard !sanitized.isEmpty else { return false }
+
+        var cleaned = stripSafeDeleteCJK(from: sanitized)
+        cleaned = stripCompounds(from: cleaned, compounds: safeDeleteCompoundsASCII)
+
+        for token in deleteIntentCJK {
+            var searchStart = cleaned.startIndex
+            while searchStart < cleaned.endIndex,
+                  let range = cleaned.range(of: token, range: searchStart..<cleaned.endIndex) {
+                if !isClauseNegated(cleaned, before: range.lowerBound) {
+                    return true
+                }
+                searchStart = range.upperBound
+            }
+        }
+        for token in deleteIntentASCII {
+            var searchStart = cleaned.startIndex
+            while searchStart < cleaned.endIndex,
+                  let range = findASCIIWord(cleaned, token, from: searchStart) {
+                if !isClauseNegated(cleaned, before: range.lowerBound) {
+                    return true
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return false
+    }
+
+    private static func isClauseNegated(_ text: String, before index: String.Index) -> Bool {
+        let prefix = text[..<index]
+        var clauseStart = prefix.startIndex
+
+        // Walk back to the nearest punctuation boundary (excluding '、').
+        var cursor = prefix.endIndex
+        while cursor > prefix.startIndex {
+            let prev = prefix.index(before: cursor)
+            if clauseBoundaryChars.contains(prefix[prev]) {
+                clauseStart = cursor
+                break
+            }
+            cursor = prev
+        }
+
+        // Advance past the latest contrast marker within this segment.
+        let segment = prefix[clauseStart...]
+        var effectiveStart = segment.startIndex
+        for marker in contrastClauseMarkers {
+            if let range = segment.range(of: marker, options: .backwards), range.upperBound > effectiveStart {
+                effectiveStart = range.upperBound
+            }
+        }
+
+        let clauseSlice = segment[effectiveStart...]
+        let hasCJK = clauseSlice.unicodeScalars.contains { $0.value > 0x2E7F }
+        let lookback = String(clauseSlice.suffix(hasCJK ? 24 : 48))
+
+        // Immediate bare "不" prefix right before the delete token ("不删", "不移除").
+        let trimmedRight = lookback.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+        if trimmedRight.hasSuffix("不") {
+            return true
+        }
+
+        // Unconditional mid-clause prohibitions.
+        if hardProhibitionCJK.contains(where: lookback.contains) {
+            return true
+        }
+
+        // "不要" / "不用" / "不想" prohibit deletion UNLESS immediately followed by "的" or "了".
+        for word in conditionalProhibitionDonotCJK {
+            var start = lookback.startIndex
+            while start < lookback.endIndex,
+                  let range = lookback.range(of: word, range: start..<lookback.endIndex) {
+                let nextChar = range.upperBound < lookback.endIndex ? lookback[range.upperBound] : nil
+                if nextChar != "的" && nextChar != "了" {
+                    return true
+                }
+                start = range.upperBound
+            }
+        }
+
+        // "别" prohibits deletion UNLESS immediately followed by "的".
+        var bieStart = lookback.startIndex
+        while bieStart < lookback.endIndex,
+              let range = lookback.range(of: "别", range: bieStart..<lookback.endIndex) {
+            let nextChar = range.upperBound < lookback.endIndex ? lookback[range.upperBound] : nil
+            if nextChar != "的" {
+                return true
+            }
+            bieStart = range.upperBound
+        }
+
+        // Whole-word ASCII prohibitions.
+        for word in prohibitionASCII {
+            if containsASCIIWord(lookback, word) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func containsASCIIWord(_ text: String, _ phrase: String) -> Bool {
+        findASCIIWord(text, phrase, from: text.startIndex) != nil
+    }
+
+    private static func findASCIIWord(_ text: String, _ phrase: String, from searchStart: String.Index) -> Range<String.Index>? {
+        var start = searchStart
+        while start < text.endIndex,
+              let range = text.range(of: phrase, range: start..<text.endIndex) {
+            let leftOK = range.lowerBound == text.startIndex || !isASCIIAlphaNumeric(text[text.index(before: range.lowerBound)])
+            let rightOK = range.upperBound == text.endIndex || !isASCIIAlphaNumeric(text[range.upperBound])
+            if leftOK && rightOK {
+                return range
+            }
+            start = range.upperBound
+        }
+        return nil
+    }
+
+    private static func isASCIIAlphaNumeric(_ ch: Character) -> Bool {
+        guard ch.isASCII, let v = ch.asciiValue else { return false }
+        return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+    }
+}
+
+// MARK: - Native Countdown Capsule View
+
+private final class ConfirmCapsulePanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class ConfirmCapsuleView: NSView {
+    static let geometryScale: CGFloat = 32.0 / 39.0
+    static let pillHeight: CGFloat = 32.0
+    static let pillLogicalHeight: CGFloat = 39.0
+    static let paddingLeft: CGFloat = 12.0
+    static let paddingRight: CGFloat = 12.0
+    static let paddingTop: CGFloat = 8.0
+    static let paddingBottom: CGFloat = 16.0
+
+    private static let fillColor = NSColor(
+        srgbRed: CGFloat(0x16) / 255.0,
+        green: CGFloat(0x16) / 255.0,
+        blue: CGFloat(0x18) / 255.0,
+        alpha: 1.0
+    )
+
+    private let storage = NSTextStorage()
+    private let layoutManager = NSLayoutManager()
+    private let textContainer = NSTextContainer(size: CGSize(width: 380, height: 100))
+
+    private var logicalWidth: CGFloat = 180
+    private var progress: CGFloat = 1.0
+    private var reveal: CGFloat = 1.0
+    private var isFrozenBySpeech: Bool = false
+    private var renderGeneration: UInt64 = 0
+    private var pressedGeneration: UInt64?
+
+    var onConfirmClick: (() -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    var pillRectInView: CGRect {
+        CGRect(
+            x: Self.paddingLeft,
+            y: Self.paddingTop,
+            width: ceil(logicalWidth * Self.geometryScale),
+            height: Self.pillHeight
+        )
+    }
+
+    var preferredPanelSize: CGSize {
+        let pillWidth = ceil(logicalWidth * Self.geometryScale)
+        return CGSize(
+            width: pillWidth + Self.paddingLeft + Self.paddingRight,
+            height: Self.pillHeight + Self.paddingTop + Self.paddingBottom
+        )
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        storage.addLayoutManager(layoutManager)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    @discardableResult
+    func configure(verb: String, generation: UInt64) -> CGSize {
+        let safeVerb = IrreversibleActionClassifier.displayVerb(for: verb, isDelete: false, isSend: false)
+        let title = "Tab 立即\(safeVerb)"
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = 29
+        storage.setAttributedString(
+            NSAttributedString(
+                string: title,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 19, weight: .medium),
+                    .foregroundColor: NSColor.white,
+                    .paragraphStyle: paragraph,
+                    .baselineOffset: 3.0
+                ]
+            )
+        )
+        layoutManager.ensureLayout(for: textContainer)
+        logicalWidth = max(120, ceil(layoutManager.usedRect(for: textContainer).maxX) + 56)
+        progress = 1.0
+        reveal = 0.0
+        isFrozenBySpeech = false
+        renderGeneration = generation
+        pressedGeneration = nil
+        let size = preferredPanelSize
+        frame = CGRect(origin: .zero, size: size)
+        needsDisplay = true
+        return size
+    }
+
+    func updateVisualState(progress: Double, reveal: Double, isFrozen: Bool) {
+        let clampedProgress = CGFloat(max(0.0, min(1.0, progress)))
+        let clampedReveal = CGFloat(max(0.0, min(1.0, reveal)))
+        guard self.progress != clampedProgress
+                || self.reveal != clampedReveal
+                || self.isFrozenBySpeech != isFrozen else {
+            return
+        }
+        self.progress = clampedProgress
+        self.reveal = clampedReveal
+        self.isFrozenBySpeech = isFrozen
+        needsDisplay = true
+    }
+
+    func containsCapsulePoint(_ viewPoint: CGPoint) -> Bool {
+        let rect = pillRectInView
+        return NSBezierPath(roundedRect: rect, xRadius: 16, yRadius: 16).contains(viewPoint)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard reveal >= 0.8, containsCapsulePoint(local) else { return nil }
+        return self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard event.clickCount == 1, reveal >= 0.8 else {
+            pressedGeneration = nil
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        pressedGeneration = containsCapsulePoint(local) ? renderGeneration : nil
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let captured = pressedGeneration
+        pressedGeneration = nil
+        guard let captured, captured == renderGeneration, reveal >= 0.8 else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        if containsCapsulePoint(local) {
+            onConfirmClick?()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard reveal > 0, let context = NSGraphicsContext.current?.cgContext else { return }
+        let scale = Self.geometryScale
+        let z = scale * (0.90 + reveal * 0.10)
+
+        context.saveGState()
+        context.translateBy(x: Self.paddingLeft, y: Self.paddingTop)
+        context.scaleBy(x: z, y: z)
+        context.setAlpha(reveal)
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+
+        let box = CGRect(x: 0, y: 0, width: logicalWidth, height: Self.pillLogicalHeight)
+        let path = CGPath(roundedRect: box, cornerWidth: 19.5, cornerHeight: 19.5, transform: nil)
+        context.setFillColor(Self.fillColor.cgColor)
+        for (dy, blur, alpha) in [(CGFloat(4.0), CGFloat(8.6), CGFloat(0.184)),
+                                  (CGFloat(1.25), CGFloat(2.5), CGFloat(0.36))] {
+            context.setShadow(
+                offset: CGSize(width: 0, height: -dy),
+                blur: blur,
+                color: NSColor.black.withAlphaComponent(alpha).cgColor
+            )
+            context.addPath(path)
+            context.fillPath()
+        }
+
+        context.setShadow(offset: .zero, blur: 0, color: nil)
+        context.setStrokeColor(NSColor.white.cgColor)
+        context.setLineWidth(1.25)
+        let innerBox = box.insetBy(dx: 0.625, dy: 0.625)
+        context.addPath(CGPath(roundedRect: innerBox, cornerWidth: 18.875, cornerHeight: 18.875, transform: nil))
+        context.strokePath()
+
+        // 20pt outer-diameter clockwise countdown ring centered at (19.5, 19.5) logical (16pt, 16pt).
+        let center = CGPoint(x: 19.5, y: 19.5)
+        context.setLineCap(.round)
+        context.setLineWidth(2.1 / scale)
+        let activeAlpha = min(CGFloat(1.0), progress / 0.015) * (isFrozenBySpeech ? 0.65 : 1.0)
+        let trackAlpha: CGFloat = isFrozenBySpeech ? 0.21 * 0.65 : 0.21
+        for (fraction, alpha) in [(CGFloat(1.0), trackAlpha), (progress, activeAlpha)] where fraction > 0 {
+            context.setStrokeColor(NSColor.white.withAlphaComponent(alpha).cgColor)
+            context.addArc(
+                center: center,
+                radius: 8.95 / scale,
+                startAngle: 1.5 * .pi - 2 * .pi * fraction,
+                endAngle: 1.5 * .pi,
+                clockwise: false
+            )
+            context.strokePath()
+        }
+
+        let glyphRange = layoutManager.glyphRange(for: textContainer)
+        layoutManager.drawGlyphs(forGlyphRange: glyphRange, at: CGPoint(x: 42, y: 5))
+
+        context.endTransparencyLayer()
+        context.restoreGState()
+    }
+}
+
+// MARK: - Pre-Allocated Non-Activating Controller
+
+@MainActor
+final class ConfirmCapsuleController {
+    static let revealDurationSeconds: TimeInterval = 0.13
+    static let stallWatchdogSeconds: TimeInterval = 1.25
+    static let noiseReleaseCeilingSeconds: TimeInterval = 1.8
+    static let activeSpeechCeilingSeconds: TimeInterval = 3.2
+    static let cumulativeSpeechBudgetSeconds: TimeInterval = 3.2
+    static let postUnfreezeGraceSeconds: TimeInterval = 1.0
+    static let hotkeyDeadlinePaddingSeconds: TimeInterval = 6.0
+
+    static func hotkeyDeadlineSeconds(for request: ConfirmCapsuleRequest) -> TimeInterval {
+        request.countdownSeconds + hotkeyDeadlinePaddingSeconds
+    }
+
+    private final class ActiveState {
+        let request: ConfirmCapsuleRequest
+        let generation: UInt64
+        let presentedTicks: UInt64
+        let startMediaTime: TimeInterval
+        var lastTickMediaTime: TimeInterval
+        var remainingSeconds: TimeInterval
+        let totalSeconds: TimeInterval
+        let reduceMotion: Bool
+        var isSpeechFrozen: Bool = false
+        var speechFreezeStartedMediaTime: TimeInterval = 0
+        var speechNoiseDeadlineMediaTime: TimeInterval = 0
+        var speechHardCeilingMediaTime: TimeInterval = 0
+        var cumulativeFreezeSeconds: TimeInterval = 0
+        var usedPostUnfreezeGrace: Bool = false
+        var speechActiveConfirmed: Bool = false
+        var lastSpeechBeganTicks: UInt64 = 0
+        let onBindHotkeys: ((Bool, @escaping () -> Void, @escaping () -> Void) -> Void)?
+        let onBindHotkeysWithDeadline: ((Bool, TimeInterval, @escaping () -> Void, @escaping () -> Void) -> Void)?
+        var continuation: CheckedContinuation<ConfirmCapsuleDecision, Never>?
+        var didUnbindHotkeys: Bool = false
+
+        init(
+            request: ConfirmCapsuleRequest,
+            generation: UInt64,
+            presentedTicks: UInt64,
+            nowMediaTime: TimeInterval,
+            reduceMotion: Bool,
+            onBindHotkeys: ((Bool, @escaping () -> Void, @escaping () -> Void) -> Void)?,
+            onBindHotkeysWithDeadline: ((Bool, TimeInterval, @escaping () -> Void, @escaping () -> Void) -> Void)?
+        ) {
+            self.request = request
+            self.generation = generation
+            self.presentedTicks = presentedTicks
+            self.startMediaTime = nowMediaTime
+            self.lastTickMediaTime = nowMediaTime
+            self.remainingSeconds = request.countdownSeconds
+            self.totalSeconds = request.countdownSeconds
+            self.reduceMotion = reduceMotion
+            self.onBindHotkeys = onBindHotkeys
+            self.onBindHotkeysWithDeadline = onBindHotkeysWithDeadline
+        }
+    }
+
+    private let panel: ConfirmCapsulePanel
+    private let capsuleView = ConfirmCapsuleView(frame: .zero)
+    private var activeState: ActiveState?
+    private var generationCounter: UInt64 = 0
+
+    private nonisolated(unsafe) var displayLink: CADisplayLink?
+    private nonisolated(unsafe) var watchdogTimer: Timer?
+    private nonisolated(unsafe) var globalEventMonitor: Any?
+    private nonisolated(unsafe) var localEventMonitor: Any?
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var distributedObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var appObservers: [NSObjectProtocol] = []
+
+    var windowNumber: Int { panel.windowNumber }
+    var isVisible: Bool { panel.isVisible }
+    var frame: CGRect { panel.frame }
+    var isActive: Bool { activeState != nil }
+    var activePresentedTicks: UInt64? { activeState?.presentedTicks }
+    var activeVerb: String? { activeState?.request.verb }
+    var activeGeneration: UInt64? { activeState?.generation }
+    var activeRequestID: UUID? { activeState?.request.id }
+    var isSpeechFrozen: Bool { activeState?.isSpeechFrozen ?? false }
+
+    init() {
+        let p = ConfirmCapsulePanel(
+            contentRect: CGRect(x: 0, y: 0, width: 200, height: 56),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isReleasedWhenClosed = false
+        p.hidesOnDeactivate = false
+        p.isFloatingPanel = true
+        p.hasShadow = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.animationBehavior = .none
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)) - 2)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.sharingType = .readOnly
+        p.appearance = NSAppearance(named: .darkAqua)
+        p.setAccessibilityElement(false)
+        p.contentView = capsuleView
+        self.panel = p
+
+        capsuleView.onConfirmClick = { [weak self] in
+            guard let self, let gen = self.activeState?.generation else { return }
+            self.resolveActive(expectedGeneration: gen, proceed: true, resolution: .confirmedByClick, steeringUtterance: nil)
+        }
+    }
+
+    deinit {
+        displayLink?.invalidate()
+        displayLink = nil
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+        if let monitor = globalEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalEventMonitor = nil
+        }
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { wsCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers { distCenter.removeObserver(observer) }
+        distributedObservers.removeAll()
+        let appCenter = NotificationCenter.default
+        for observer in appObservers { appCenter.removeObserver(observer) }
+        appObservers.removeAll()
+    }
+
+    /// Returns true if `screenPoint` (AppKit bottom-left screen coordinates) lies
+    /// within the currently visible capsule rounded rect.
+    func containsScreenPoint(_ screenPoint: NSPoint) -> Bool {
+        guard panel.isVisible, activeState != nil else { return false }
+        let windowPoint = panel.convertPoint(fromScreen: screenPoint)
+        let viewPoint = capsuleView.convert(windowPoint, from: nil)
+        return capsuleView.containsCapsulePoint(viewPoint)
+    }
+
+    /// Target-relative multi-screen placement that clamps inside
+    /// `screenVisibleFrame.insetBy(dx: 12, dy: 12)` while keeping the visible pill
+    /// clear of the `36×36` target halo (preferring `>= 72pt` clearance when room
+    /// permits) and clear of `hudFrame`.
+    static func layoutFrame(
+        panelSize: CGSize,
+        targetQuartz: CGPoint,
+        hudFrame: CGRect,
+        screenVisibleFrame: CGRect,
+        primaryDisplayHeight: CGFloat = DisplayGeometry.primaryDisplayHeight
+    ) -> CGRect {
+        let baseFrame: CGRect
+        if screenVisibleFrame.isNull || screenVisibleFrame.isInfinite {
+            baseFrame = CGRect(x: 0, y: 0, width: 1280, height: 800)
+        } else {
+            baseFrame = screenVisibleFrame.standardized
+        }
+        let safe = (baseFrame.width > 24 && baseFrame.height > 24)
+            ? baseFrame.insetBy(dx: 12, dy: 12)
+            : baseFrame
+        let panelW = min(max(0, panelSize.width), max(0, safe.width))
+        let panelH = min(max(0, panelSize.height), max(0, safe.height))
+        let pillW = max(0, panelW - ConfirmCapsuleView.paddingLeft - ConfirmCapsuleView.paddingRight)
+        let pillH = max(0, panelH - ConfirmCapsuleView.paddingTop - ConfirmCapsuleView.paddingBottom)
+
+        let targetAppKit = DisplayGeometry.quartzToCocoa(point: targetQuartz, primaryHeight: primaryDisplayHeight)
+        let targetHalo36 = CGRect(x: targetAppKit.x - 18, y: targetAppKit.y - 18, width: 36, height: 36)
+        let targetClear72 = CGRect(x: targetAppKit.x - 72, y: targetAppKit.y - 72, width: 144, height: 144)
+        let hudExpanded = (!hudFrame.isNull && !hudFrame.isEmpty) ? hudFrame.insetBy(dx: -8, dy: -8) : .null
+
+        func clampedPanel(pillOriginX: CGFloat, pillOriginY: CGFloat) -> CGRect {
+            let rawX = pillOriginX - ConfirmCapsuleView.paddingLeft
+            let rawY = pillOriginY - ConfirmCapsuleView.paddingBottom
+            let maxX = max(safe.minX, safe.maxX - panelW)
+            let maxY = max(safe.minY, safe.maxY - panelH)
+            return CGRect(
+                x: min(max(rawX.rounded(), safe.minX), maxX),
+                y: min(max(rawY.rounded(), safe.minY), maxY),
+                width: panelW,
+                height: panelH
+            )
+        }
+
+        func pillRect(for panelRect: CGRect) -> CGRect {
+            CGRect(
+                x: panelRect.minX + ConfirmCapsuleView.paddingLeft,
+                y: panelRect.minY + ConfirmCapsuleView.paddingBottom,
+                width: pillW,
+                height: pillH
+            )
+        }
+
+        func overlapArea(_ a: CGRect, _ b: CGRect) -> CGFloat {
+            guard !b.isNull, !b.isEmpty else { return 0 }
+            let cut = a.intersection(b)
+            return cut.isNull ? 0 : (cut.width * cut.height)
+        }
+
+        func distanceToTarget(_ pill: CGRect) -> CGFloat {
+            let dx = max(pill.minX - targetAppKit.x, 0, targetAppKit.x - pill.maxX)
+            let dy = max(pill.minY - targetAppKit.y, 0, targetAppKit.y - pill.maxY)
+            return hypot(dx, dy)
+        }
+
+        let candidatePillOrigins: [CGPoint] = [
+            // Generous 72pt clearance ring first (right, below, above, left, corners)
+            CGPoint(x: targetAppKit.x + 74, y: targetAppKit.y - pillH * 0.5),
+            CGPoint(x: targetAppKit.x - pillW * 0.5, y: targetAppKit.y - 74 - pillH),
+            CGPoint(x: targetAppKit.x - pillW * 0.5, y: targetAppKit.y + 74),
+            CGPoint(x: targetAppKit.x - 74 - pillW, y: targetAppKit.y - pillH * 0.5),
+            CGPoint(x: targetAppKit.x + 56, y: targetAppKit.y - 56 - pillH),
+            CGPoint(x: targetAppKit.x + 56, y: targetAppKit.y + 56),
+            CGPoint(x: targetAppKit.x - 56 - pillW, y: targetAppKit.y - 56 - pillH),
+            CGPoint(x: targetAppKit.x - 56 - pillW, y: targetAppKit.y + 56),
+            // Closer fallback outside the 36x36 halo
+            CGPoint(x: targetAppKit.x + 22, y: targetAppKit.y - 22 - pillH),
+            CGPoint(x: targetAppKit.x + 22, y: targetAppKit.y + 22),
+            CGPoint(x: targetAppKit.x - 22 - pillW, y: targetAppKit.y - 22 - pillH),
+            CGPoint(x: targetAppKit.x - 22 - pillW, y: targetAppKit.y + 22),
+            // Screen-edge fallbacks when target and HUD squeeze tightly
+            CGPoint(x: safe.midX - pillW * 0.5, y: safe.minY + 12 + ConfirmCapsuleView.paddingBottom),
+            CGPoint(x: safe.maxX - panelW + ConfirmCapsuleView.paddingLeft, y: safe.maxY - panelH + ConfirmCapsuleView.paddingBottom),
+            CGPoint(x: safe.minX + ConfirmCapsuleView.paddingLeft, y: safe.maxY - panelH + ConfirmCapsuleView.paddingBottom),
+            CGPoint(x: safe.maxX - panelW + ConfirmCapsuleView.paddingLeft, y: safe.minY + 12 + ConfirmCapsuleView.paddingBottom),
+            CGPoint(x: safe.minX + ConfirmCapsuleView.paddingLeft, y: safe.minY + 12 + ConfirmCapsuleView.paddingBottom)
+        ]
+
+        let candidates = candidatePillOrigins.map { clampedPanel(pillOriginX: $0.x, pillOriginY: $0.y) }
+
+        let ideal = candidates.filter { rect in
+            let pill = pillRect(for: rect)
+            return overlapArea(pill, targetClear72) == 0 && overlapArea(pill, hudExpanded) == 0
+        }
+        if let best = ideal.min(by: { distanceToTarget(pillRect(for: $0)) < distanceToTarget(pillRect(for: $1)) }) {
+            return best
+        }
+
+        let clearHaloAndHUD = candidates.filter { rect in
+            let pill = pillRect(for: rect)
+            return overlapArea(pill, targetHalo36) == 0 && overlapArea(pill, hudExpanded) == 0
+        }
+        if let best = clearHaloAndHUD.max(by: { distanceToTarget(pillRect(for: $0)) < distanceToTarget(pillRect(for: $1)) }) {
+            return best
+        }
+
+        let clearHalo = candidates.filter { overlapArea(pillRect(for: $0), targetHalo36) == 0 }
+        if let best = clearHalo.min(by: { overlapArea(pillRect(for: $0), hudExpanded) < overlapArea(pillRect(for: $1), hudExpanded) }) {
+            return best
+        }
+
+        return candidates.min { lhs, rhs in
+            let lh = overlapArea(pillRect(for: lhs), targetHalo36)
+            let rh = overlapArea(pillRect(for: rhs), targetHalo36)
+            if lh != rh { return lh < rh }
+            return overlapArea(pillRect(for: lhs), hudExpanded) < overlapArea(pillRect(for: rhs), hudExpanded)
+        } ?? clampedPanel(pillOriginX: safe.midX - pillW * 0.5, pillOriginY: safe.midY - pillH * 0.5)
+    }
+
+    // MARK: - Present & Atomic Single-Use Lifecycle
+
+    func present(
+        _ request: ConfirmCapsuleRequest,
+        hudFrame: CGRect,
+        onBindHotkeys: ((Bool, @escaping () -> Void, @escaping () -> Void) -> Void)? = nil,
+        onBindHotkeysWithDeadline: ((Bool, TimeInterval, @escaping () -> Void, @escaping () -> Void) -> Void)? = nil
+    ) async -> ConfirmCapsuleDecision {
+        // Fast-exit pre-cancelled tasks before touching any panel, observer, or hotkey state.
+        if Task.isCancelled {
+            return ConfirmCapsuleDecision(
+                requestID: request.id,
+                generation: request.generation,
+                proceed: false,
+                resolution: .abortedGenerationStale,
+                steeringUtterance: nil,
+                decidedAtTicks: DispatchTime.now().uptimeNanoseconds
+            )
+        }
+
+        // Supersede any existing capsule before starting a new request.
+        if let previous = activeState {
+            resolveActive(
+                expectedGeneration: previous.generation,
+                proceed: false,
+                resolution: .abortedGenerationStale,
+                steeringUtterance: nil
+            )
+        }
+
+        generationCounter &+= 1
+        let gen = generationCounter
+        let nowMedia = CACurrentMediaTime()
+        let presentedTicks = DispatchTime.now().uptimeNanoseconds
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        let state = ActiveState(
+            request: request,
+            generation: gen,
+            presentedTicks: presentedTicks,
+            nowMediaTime: nowMedia,
+            reduceMotion: reduceMotion,
+            onBindHotkeys: onBindHotkeys,
+            onBindHotkeysWithDeadline: onBindHotkeysWithDeadline
+        )
+        activeState = state
+
+        let size = capsuleView.configure(verb: request.verb, generation: gen)
+        let screenVisible = visibleFrame(forQuartzPoint: request.targetQuartz)
+        let panelFrame = Self.layoutFrame(
+            panelSize: size,
+            targetQuartz: request.targetQuartz,
+            hudFrame: hudFrame,
+            screenVisibleFrame: screenVisible
+        )
+        panel.sharingType = request.isEphemeralSurface ? .none : .readOnly
+        panel.setFrame(panelFrame, display: true)
+        capsuleView.updateVisualState(
+            progress: 1.0,
+            reveal: reduceMotion ? 1.0 : 0.0,
+            isFrozen: false
+        )
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<ConfirmCapsuleDecision, Never>) in
+                // Guard against immediate task cancellation before continuation installed.
+                guard let current = self.activeState, current.generation == gen else {
+                    continuation.resume(
+                        returning: ConfirmCapsuleDecision(
+                            requestID: request.id,
+                            generation: request.generation,
+                            proceed: false,
+                            resolution: .abortedGenerationStale
+                        )
+                    )
+                    return
+                }
+                current.continuation = continuation
+                self.installObservers(forGeneration: gen)
+                self.panel.orderFrontRegardless()
+                self.startFrameLoop(forGeneration: gen)
+                let onTab: () -> Void = { [weak self] in
+                    self?.resolveActive(
+                        expectedGeneration: gen,
+                        proceed: true,
+                        resolution: .confirmedByTab,
+                        steeringUtterance: nil
+                    )
+                }
+                let onEscape: () -> Void = { [weak self] in
+                    self?.resolveActive(
+                        expectedGeneration: gen,
+                        proceed: false,
+                        resolution: .cancelledByEscape,
+                        steeringUtterance: nil
+                    )
+                }
+                if let bindWithDeadline = current.onBindHotkeysWithDeadline {
+                    bindWithDeadline(true, Self.hotkeyDeadlineSeconds(for: request), onTab, onEscape)
+                } else {
+                    current.onBindHotkeys?(true, onTab, onEscape)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resolveActive(
+                    expectedGeneration: gen,
+                    proceed: false,
+                    resolution: .abortedGenerationStale,
+                    steeringUtterance: nil
+                )
+            }
+        }
+    }
+
+    // MARK: - Dual-Ceiling Speech Freeze State Machine
+
+    func notifySpeechBegan(atTicks: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        guard let state = activeState else { return }
+        state.lastSpeechBeganTicks = atTicks
+        let nowMedia = CACurrentMediaTime()
+        if !state.isSpeechFrozen {
+            let remainingBudget = Self.cumulativeSpeechBudgetSeconds - state.cumulativeFreezeSeconds
+            guard remainingBudget > 0 else { return }
+            state.isSpeechFrozen = true
+            state.speechFreezeStartedMediaTime = nowMedia
+            state.speechNoiseDeadlineMediaTime = nowMedia + min(Self.noiseReleaseCeilingSeconds, remainingBudget)
+            state.speechHardCeilingMediaTime = nowMedia + remainingBudget
+            state.speechActiveConfirmed = false
+            let progress = state.totalSeconds > 0 ? max(0.0, min(1.0, state.remainingSeconds / state.totalSeconds)) : 0.0
+            let reveal = currentReveal(for: state, nowMedia: nowMedia)
+            capsuleView.updateVisualState(progress: progress, reveal: reveal, isFrozen: true)
+        }
+    }
+
+    func notifySpeechActivityUpdate(isSpeechOpen: Bool, hasPartialOrAwaitingTranscript: Bool) {
+        guard let state = activeState, state.isSpeechFrozen else { return }
+        let nowMedia = CACurrentMediaTime()
+        if nowMedia >= state.speechHardCeilingMediaTime {
+            unfreezeSpeech(state: state, nowMedia: nowMedia)
+            return
+        }
+        if hasPartialOrAwaitingTranscript {
+            state.speechActiveConfirmed = true
+            let progress = state.totalSeconds > 0 ? max(0.0, min(1.0, state.remainingSeconds / state.totalSeconds)) : 0.0
+            let reveal = currentReveal(for: state, nowMedia: nowMedia)
+            capsuleView.updateVisualState(progress: progress, reveal: reveal, isFrozen: true)
+        } else if isSpeechOpen {
+            // Raw sustained VAD without partial/awaiting transcript stays on the 1.8s noise ceiling.
+            if nowMedia >= state.speechNoiseDeadlineMediaTime && !state.speechActiveConfirmed {
+                unfreezeSpeech(state: state, nowMedia: nowMedia)
+                return
+            }
+            let progress = state.totalSeconds > 0 ? max(0.0, min(1.0, state.remainingSeconds / state.totalSeconds)) : 0.0
+            let reveal = currentReveal(for: state, nowMedia: nowMedia)
+            capsuleView.updateVisualState(progress: progress, reveal: reveal, isFrozen: true)
+        } else {
+            unfreezeSpeech(state: state, nowMedia: nowMedia)
+        }
+    }
+
+    private func unfreezeSpeech(state: ActiveState, nowMedia: TimeInterval) {
+        let frozenDelta = max(0.0, nowMedia - state.speechFreezeStartedMediaTime)
+        state.cumulativeFreezeSeconds = min(
+            Self.cumulativeSpeechBudgetSeconds,
+            state.cumulativeFreezeSeconds + frozenDelta
+        )
+        state.isSpeechFrozen = false
+        state.speechActiveConfirmed = false
+        // Apply post-unfreeze grace floor at most once per capsule so repeated noise blips cannot stall forever.
+        if !state.usedPostUnfreezeGrace {
+            state.usedPostUnfreezeGrace = true
+            state.remainingSeconds = max(state.remainingSeconds, Self.postUnfreezeGraceSeconds)
+        }
+        state.lastTickMediaTime = nowMedia
+        let progress = state.totalSeconds > 0 ? max(0.0, min(1.0, state.remainingSeconds / state.totalSeconds)) : 0.0
+        let reveal = currentReveal(for: state, nowMedia: nowMedia)
+        capsuleView.updateVisualState(progress: progress, reveal: reveal, isFrozen: false)
+    }
+
+    // MARK: - Synchronous External Resolution Entrypoints
+
+    @discardableResult
+    func resolveFromVoice(decision: ConfirmCapsuleVoiceAction) -> Bool {
+        guard let gen = activeState?.generation else { return false }
+        switch decision {
+        case .confirm:
+            return resolveActive(expectedGeneration: gen, proceed: true, resolution: .confirmedByVoice, steeringUtterance: nil)
+        case .cancel:
+            return resolveActive(expectedGeneration: gen, proceed: false, resolution: .cancelledByVoice, steeringUtterance: nil)
+        case .steer(let utterance):
+            return resolveActive(expectedGeneration: gen, proceed: false, resolution: .cancelledBySteering, steeringUtterance: utterance)
+        case .ignore:
+            return false
+        }
+    }
+
+    @discardableResult
+    func cancelForSystemEvent() -> Bool {
+        guard let gen = activeState?.generation else { return false }
+        return resolveActive(expectedGeneration: gen, proceed: false, resolution: .cancelledBySystemEvent, steeringUtterance: nil)
+    }
+
+    @discardableResult
+    func cancelForSteering(_ utterance: String) -> Bool {
+        guard let gen = activeState?.generation else { return false }
+        return resolveActive(expectedGeneration: gen, proceed: false, resolution: .cancelledBySteering, steeringUtterance: utterance)
+    }
+
+    @discardableResult
+    func abortForSurfaceChanged() -> Bool {
+        guard let gen = activeState?.generation else { return false }
+        return resolveActive(expectedGeneration: gen, proceed: false, resolution: .abortedSurfaceChanged, steeringUtterance: nil)
+    }
+
+    @discardableResult
+    func abortForGenerationStale() -> Bool {
+        guard let gen = activeState?.generation else { return false }
+        return resolveActive(expectedGeneration: gen, proceed: false, resolution: .abortedGenerationStale, steeringUtterance: nil)
+    }
+
+    // MARK: - Atomic Resolution & 1-Frame Teardown
+
+    @discardableResult
+    private func resolveActive(
+        expectedGeneration: UInt64,
+        proceed: Bool,
+        resolution: ConfirmCapsuleResolution,
+        steeringUtterance: String?
+    ) -> Bool {
+        guard let state = activeState, state.generation == expectedGeneration else { return false }
+        activeState = nil
+        generationCounter &+= 1
+
+        if !state.didUnbindHotkeys {
+            state.didUnbindHotkeys = true
+            if let bindWithDeadline = state.onBindHotkeysWithDeadline {
+                bindWithDeadline(false, 0, {}, {})
+            } else {
+                state.onBindHotkeys?(false, {}, {})
+            }
+        }
+        stopFrameLoop()
+        removeObservers()
+        panel.orderOut(nil)
+
+        let decision = ConfirmCapsuleDecision(
+            requestID: state.request.id,
+            generation: state.request.generation,
+            proceed: proceed,
+            resolution: resolution,
+            steeringUtterance: steeringUtterance,
+            decidedAtTicks: DispatchTime.now().uptimeNanoseconds
+        )
+        let continuation = state.continuation
+        state.continuation = nil
+        continuation?.resume(returning: decision)
+        return true
+    }
+
+    // MARK: - Frame Loop & Stall Watchdog
+
+    private func startFrameLoop(forGeneration gen: UInt64) {
+        stopFrameLoop()
+        let link = capsuleView.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.advanceClock(expectedGeneration: gen, fromDisplayLink: false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        watchdogTimer = timer
+    }
+
+    private func stopFrameLoop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
+    }
+
+    @objc private func handleDisplayLink(_ sender: CADisplayLink) {
+        guard let gen = activeState?.generation else {
+            sender.invalidate()
+            return
+        }
+        advanceClock(expectedGeneration: gen, fromDisplayLink: true)
+    }
+
+    private func advanceClock(expectedGeneration: UInt64, fromDisplayLink: Bool) {
+        guard let state = activeState, state.generation == expectedGeneration else { return }
+        let nowMedia = CACurrentMediaTime()
+        let dt = nowMedia - state.lastTickMediaTime
+        if dt > Self.stallWatchdogSeconds {
+            resolveActive(
+                expectedGeneration: expectedGeneration,
+                proceed: false,
+                resolution: .abortedStallWatchdog,
+                steeringUtterance: nil
+            )
+            return
+        }
+        // Only display link drives sub-frame countdown smoothness unless fallback timer needs to catch up.
+        if !fromDisplayLink && dt < 0.08 {
+            return
+        }
+        state.lastTickMediaTime = nowMedia
+
+        if state.isSpeechFrozen {
+            let ceiling = state.speechActiveConfirmed ? state.speechHardCeilingMediaTime : state.speechNoiseDeadlineMediaTime
+            if nowMedia >= state.speechHardCeilingMediaTime || nowMedia >= ceiling {
+                unfreezeSpeech(state: state, nowMedia: nowMedia)
+            } else {
+                let progress = state.totalSeconds > 0 ? max(0.0, min(1.0, state.remainingSeconds / state.totalSeconds)) : 0.0
+                capsuleView.updateVisualState(
+                    progress: progress,
+                    reveal: currentReveal(for: state, nowMedia: nowMedia),
+                    isFrozen: true
+                )
+            }
+            return
+        }
+
+        state.remainingSeconds -= max(0.0, dt)
+        if state.remainingSeconds <= 0 {
+            resolveActive(
+                expectedGeneration: expectedGeneration,
+                proceed: true,
+                resolution: .confirmedByTimer,
+                steeringUtterance: nil
+            )
+            return
+        }
+
+        let progress = state.totalSeconds > 0 ? max(0.0, min(1.0, state.remainingSeconds / state.totalSeconds)) : 0.0
+        capsuleView.updateVisualState(
+            progress: progress,
+            reveal: currentReveal(for: state, nowMedia: nowMedia),
+            isFrozen: false
+        )
+    }
+
+    private func currentReveal(for state: ActiveState, nowMedia: TimeInterval) -> Double {
+        if state.reduceMotion { return 1.0 }
+        let u = max(0.0, min(1.0, (nowMedia - state.startMediaTime) / Self.revealDurationSeconds))
+        return 1.0 - pow(1.0 - u, 3.0)
+    }
+
+    // MARK: - Observers (Outside Click / Scroll / System Events)
+
+    private func installObservers(forGeneration gen: UInt64) {
+        removeObservers()
+
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            let isScroll = event.type == .scrollWheel
+            let scrollDelta = isScroll ? (abs(event.scrollingDeltaY) + abs(event.scrollingDeltaX)) : 0
+            let scrollThreshold: CGFloat = isScroll ? (event.hasPreciseScrollingDeltas ? 6.0 : 1.0) : 0
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if isScroll {
+                    guard scrollDelta >= scrollThreshold else { return }
+                }
+                self.resolveActive(
+                    expectedGeneration: gen,
+                    proceed: false,
+                    resolution: .cancelledByClickOutside,
+                    steeringUtterance: nil
+                )
+            }
+        }
+
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            let isScroll = event.type == .scrollWheel
+            let scrollDelta = isScroll ? (abs(event.scrollingDeltaY) + abs(event.scrollingDeltaX)) : 0
+            let scrollThreshold: CGFloat = isScroll ? (event.hasPreciseScrollingDeltas ? 6.0 : 1.0) : 0
+            let eventWindowNumber = event.windowNumber
+            let locationInWindow = event.locationInWindow
+            MainActor.assumeIsolated {
+                guard let self, self.activeState?.generation == gen else { return }
+                if isScroll {
+                    guard scrollDelta >= scrollThreshold else { return }
+                    self.resolveActive(
+                        expectedGeneration: gen,
+                        proceed: false,
+                        resolution: .cancelledByClickOutside,
+                        steeringUtterance: nil
+                    )
+                    return
+                }
+                if eventWindowNumber == self.panel.windowNumber {
+                    let viewPoint = self.capsuleView.convert(locationInWindow, from: nil)
+                    if self.capsuleView.containsCapsulePoint(viewPoint) {
+                        return
+                    }
+                }
+                self.resolveActive(
+                    expectedGeneration: gen,
+                    proceed: false,
+                    resolution: .cancelledByClickOutside,
+                    steeringUtterance: nil
+                )
+            }
+            return event
+        }
+
+        let cancelOnSystemEvent: @Sendable (Notification) -> Void = { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    _ = self?.resolveActive(
+                        expectedGeneration: gen,
+                        proceed: false,
+                        resolution: .cancelledBySystemEvent,
+                        steeringUtterance: nil
+                    )
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.resolveActive(
+                        expectedGeneration: gen,
+                        proceed: false,
+                        resolution: .cancelledBySystemEvent,
+                        steeringUtterance: nil
+                    )
+                }
+            }
+        }
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wsNames: [Notification.Name] = [
+            NSWorkspace.didActivateApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification
+        ]
+        workspaceObservers = wsNames.map {
+            wsCenter.addObserver(forName: $0, object: nil, queue: .main, using: cancelOnSystemEvent)
+        }
+
+        let distCenter = DistributedNotificationCenter.default()
+        distributedObservers = [
+            distCenter.addObserver(
+                forName: Notification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: .main,
+                using: cancelOnSystemEvent
+            ),
+            distCenter.addObserver(
+                forName: Notification.Name("com.apple.screensaver.didstart"),
+                object: nil,
+                queue: .main,
+                using: cancelOnSystemEvent
+            )
+        ]
+
+        appObservers = [
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main,
+                using: cancelOnSystemEvent
+            )
+        ]
+    }
+
+    private func removeObservers() {
+        if let monitor = globalEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalEventMonitor = nil
+        }
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers { wsCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
+
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers { distCenter.removeObserver(observer) }
+        distributedObservers.removeAll()
+
+        let appCenter = NotificationCenter.default
+        for observer in appObservers { appCenter.removeObserver(observer) }
+        appObservers.removeAll()
+    }
+
+    // MARK: - Display Resolution Helper
+
+    private func visibleFrame(forQuartzPoint point: CGPoint) -> CGRect {
+        if let display = DisplayGeometry.display(containingQuartzPoint: point) {
+            return display.visibleCocoaFrame
+        }
+        return NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+    }
+}

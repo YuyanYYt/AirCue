@@ -11,16 +11,18 @@ struct AXItem: Identifiable, Equatable, Sendable {
     let label: String
     let frame: CGRect
     let canPress: Bool
+    var isSecureTextField: Bool = false
     fileprivate(set) var windowControl=false
     // No live AX references cross a suspension point or survive the snapshot.
     fileprivate var identity: Int?
 
-    init(id: Int, role: String, label: String, frame: CGRect, canPress: Bool) {
+    init(id: Int, role: String, label: String, frame: CGRect, canPress: Bool, isSecureTextField: Bool = false) {
         self.id = id
         self.role = role
         self.label = label
         self.frame = frame
         self.canPress = canPress
+        self.isSecureTextField = isSecureTextField
     }
     var isEditableInput: Bool {
         ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"].contains(role)
@@ -34,7 +36,8 @@ struct AXItem: Identifiable, Equatable, Sendable {
     /// hit. Never expose the field's actual bounds, label or AX reference.
     static func protectedInput(at point: CGPoint) -> Self {
         AXItem(id:0, role:kAXSecureTextFieldSubrole, label:"",
-               frame:CGRect(x:point.x, y:point.y, width:1, height:1), canPress:false)
+               frame:CGRect(x:point.x, y:point.y, width:1, height:1), canPress:false,
+               isSecureTextField: true)
     }
     /// Web containers often rebuild the backing AX element on focus/hover.
     /// Never reuse that stale reference. This comparison is only for a fresh
@@ -239,6 +242,9 @@ struct AXContext: Sendable {
     var modalSignature: Int = 0
     /// Count of collected non-window-chrome controls (`!item.windowControl`).
     var nonWindowControlCount: Int = 0
+    /// Unconditional metadata flag indicating whether the focused element is a secure/password field
+    /// (`kAXSecureTextFieldSubrole` or `AXProtectedContent`), independent of `TurboPrivacyPolicy`.
+    var focusedIsSecureTextField: Bool = false
 
     init(
         windowTitle: String,
@@ -260,7 +266,8 @@ struct AXContext: Sendable {
         windowControlCount: Int = 0,
         hasModalOrSheet: Bool = false,
         modalSignature: Int = 0,
-        nonWindowControlCount: Int? = nil
+        nonWindowControlCount: Int? = nil,
+        focusedIsSecureTextField: Bool = false
     ) {
         self.windowTitle = windowTitle
         self.windowFrame = windowFrame
@@ -282,6 +289,7 @@ struct AXContext: Sendable {
         self.hasModalOrSheet = hasModalOrSheet
         self.modalSignature = modalSignature
         self.nonWindowControlCount = nonWindowControlCount ?? items.reduce(0) { $0 + ($1.windowControl ? 0 : 1) }
+        self.focusedIsSecureTextField = focusedIsSecureTextField
     }
 
     /// Detects genuine modal sheets/dialogs while explicitly excluding `AXPopover`
@@ -404,6 +412,7 @@ final class AXInspector: Sendable {
         let frame: CGRect?
         let label: String
         let secure: Bool
+        let isSecureTextField: Bool
         let hidden: Bool
         let enabled: Bool
         let identifier: String
@@ -412,7 +421,8 @@ final class AXInspector: Sendable {
     private static func empty(secure: Bool = false) -> AXContext {
         AXContext(windowTitle: "", windowFrame: nil, items: [],
                   focusedRole: secure ? "AXSecureTextField" : "", secure: secure, focusedFrame: nil,
-                  axReadable: false, axTraversalComplete: false, axFocusQueryClean: false)
+                  axReadable: false, axTraversalComplete: false, axFocusQueryClean: false,
+                  focusedIsSecureTextField: secure)
     }
 
     private static func axErrorValue(_ raw: AnyObject) -> AXError? {
@@ -693,7 +703,8 @@ final class AXInspector: Sendable {
                          windowControlCount: windowControlCount,
                          hasModalOrSheet: hasModalOrSheet,
                          modalSignature: modalSignature,
-                         nonWindowControlCount: nonWindowControlCount)
+                         nonWindowControlCount: nonWindowControlCount,
+                         focusedIsSecureTextField: focus?.isSecureTextField ?? false)
     }
 
     private enum AsyncHitPhase1: Sendable {
@@ -1421,7 +1432,14 @@ final class AXInspector: Sendable {
         var actions: CFArray?
         let canPress = AXUIElementCopyActionNames(element, &actions) == .success &&
             (actions as? [String])?.contains(kAXPressAction) == true
-        var item = AXItem(id: id, role: node.role, label: node.label, frame: frame, canPress: canPress)
+        var item = AXItem(
+            id: id,
+            role: node.role,
+            label: node.label,
+            frame: frame,
+            canPress: canPress,
+            isSecureTextField: node.isSecureTextField
+        )
         item.windowControl=["AXCloseButton","AXMinimizeButton","AXZoomButton","AXFullScreenButton"].contains(node.subrole)
         var hash = Hasher()
         hash.combine(CFHash(window))
@@ -1441,13 +1459,17 @@ final class AXInspector: Sendable {
         ]), let role = v[0] as? String, role.count < 64 else { return nil }
         let subrole = v[1] as? String ?? ""
         let texts = [v[4], v[5], v[6]].compactMap { $0 as? String }.filter { !$0.isEmpty }
+        let protectedContentAttr = v[9] as? Bool == true
+        let rawSecureTextField = role == kAXSecureTextFieldSubrole
+            || subrole == kAXSecureTextFieldSubrole
+            || protectedContentAttr
         let protected = TurboPrivacyPolicy.isPrivacyEnforced && (
-            role == kAXSecureTextFieldSubrole || subrole == kAXSecureTextFieldSubrole ||
-            v[9] as? Bool == true || (Self.inputRoles.contains(role) && texts.contains(where: Self.sensitive))
+            rawSecureTextField || (Self.inputRoles.contains(role) && texts.contains(where: Self.sensitive))
         )
         let label = protected ? "" : (subrole=="AXSearchField" ? "搜索 "+Self.clean(texts.first ?? "") : Self.clean(texts.first ?? ""))
         return Node(role: role, subrole: subrole, frame: Self.frame(v[2], v[3]),
-                    label: label, secure: protected, hidden: v[8] as? Bool == true,
+                    label: label, secure: protected, isSecureTextField: rawSecureTextField,
+                    hidden: v[8] as? Bool == true,
                     enabled: v[7] as? Bool != false, identifier: v[10] as? String ?? "")
     }
 

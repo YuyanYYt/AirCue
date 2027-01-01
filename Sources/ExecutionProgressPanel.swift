@@ -610,8 +610,9 @@ private final class ExecutionProgressPillView: NSView {
 /// Level sits strictly above `ScreenReply` (`.floating`) and strictly below
 /// `AnnotationOverlay` (`.screenSaver`) & pointer indicators.
 @MainActor final class ExecutionProgressPanelController {
-    private let panel: ExecutionProgressPanel
-    private let pillView = ExecutionProgressPillView(frame: .zero)
+    private let presentationEnabled: Bool
+    private var panel: ExecutionProgressPanel?
+    private var pillView: ExecutionProgressPillView?
     private nonisolated(unsafe) var registeredWindowNumber: Int?
     private var anchorRect: CGRect?
     private var pendingTask: Task<Void, Never>?
@@ -625,11 +626,18 @@ private final class ExecutionProgressPillView: NSView {
     private(set) var suspended: Bool = false
     private(set) var isEphemeralSurface: Bool = false
 
-    var isVisible: Bool { panel.isVisible }
-    var windowNumber: Int { panel.windowNumber }
-    var frame: CGRect { panel.frame }
+    var isVisible: Bool { panel?.isVisible ?? false }
+    var windowNumber: Int { panel?.windowNumber ?? 0 }
+    var frame: CGRect { panel?.frame ?? .zero }
 
-    init() {
+    init(presentationEnabled: Bool = false) {
+        self.presentationEnabled = presentationEnabled
+        guard presentationEnabled else {
+            self.panel = nil
+            self.pillView = nil
+            return
+        }
+        let view = ExecutionProgressPillView(frame: .zero)
         let p = ExecutionProgressPanel(
             contentRect: CGRect(x: 0, y: 0, width: 120, height: ExecutionProgressPillView.height),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -649,7 +657,8 @@ private final class ExecutionProgressPillView: NSView {
         p.sharingType = .readOnly
         p.appearance = NSAppearance(named: .darkAqua)
         p.setAccessibilityElement(false)
-        p.contentView = pillView
+        p.contentView = view
+        self.pillView = view
         self.panel = p
     }
 
@@ -725,7 +734,7 @@ private final class ExecutionProgressPillView: NSView {
 
     func updateAnchorRect(_ rect: CGRect?) {
         anchorRect = rect
-        guard panel.isVisible else { return }
+        guard presentationEnabled, let panel, panel.isVisible, let pillView else { return }
         reposition(size: pillView.frame.size)
     }
 
@@ -733,6 +742,7 @@ private final class ExecutionProgressPillView: NSView {
         if let anchorRect {
             self.anchorRect = anchorRect
         }
+        guard presentationEnabled else { return }
         guard !suspended else { return }
         let resolvedCue: ExecutionCue
         if !cue.isSafeForOBSDisplay {
@@ -816,10 +826,11 @@ private final class ExecutionProgressPillView: NSView {
         dismissTask = nil
         activeCue = nil
         lastDisplayedWidth = 0
-        panel.orderOut(nil)
+        panel?.orderOut(nil)
     }
 
     private func displayImmediately(_ cue: ExecutionCue) {
+        guard presentationEnabled, let panel, let pillView else { return }
         guard !suspended,
               !(isEphemeralSurface && (cue.kind == .modelSay || cue.kind == .advisorUnblock)) else {
             return
@@ -857,6 +868,7 @@ private final class ExecutionProgressPillView: NSView {
     }
 
     private func reposition(size: CGSize) {
+        guard let panel else { return }
         let visible = screenForAnchor()?.visibleFrame ?? NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
         let target = Self.layoutFrame(size: size, anchorRect: anchorRect, screenVisibleFrame: visible)
         panel.setFrame(target, display: true)

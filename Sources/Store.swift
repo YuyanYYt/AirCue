@@ -199,6 +199,12 @@ private final class HistoryDatabase: @unchecked Sendable {
         try run("INSERT INTO events(run,text,detail,icon,ms) VALUES(?,?,?,?,?)",
                 [id,trace.text.redactedForLog,trace.detail.redactedForLog,trace.symbol,String(trace.elapsed)])
     }
+    func checkpointWAL() {
+        guard !isReadOnly else { return }
+        var logFrames: Int32 = 0
+        var checkpointedFrames: Int32 = 0
+        _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_TRUNCATE, &logFrames, &checkpointedFrames)
+    }
 }
 
 /// Only task text, local notes, and short descriptions are stored. Neither
@@ -214,6 +220,9 @@ final class RunStore {
     deinit { flush() }
     // Synchronous operations also drain earlier events before reading or finishing.
     func flush() { queue.sync {} }
+    /// Synchronously drains queued writes and truncates the SQLite WAL file
+    /// before an out-of-process app update swap.
+    func checkpointWAL() { queue.sync { database.checkpointWAL() } }
     private func run(_ sql:String,_ args:[String]) throws {
         try queue.sync { try database.run(sql,args) }
     }

@@ -43,40 +43,42 @@ final class PointerArt: NSView {
             ring.stroke()
         }
 
-        // Rounded black Apple-style pointer silhouette anchored at Self.tip (16, 14)
-        let p = NSBezierPath()
-        p.move(to: NSPoint(x: 16.0, y: 14.0))
-        p.line(to: NSPoint(x: 31.2, y: 23.0))
-        p.curve(to: NSPoint(x: 30.9, y: 25.4),
-                controlPoint1: NSPoint(x: 32.1, y: 23.6),
-                controlPoint2: NSPoint(x: 32.0, y: 25.0))
-        p.line(to: NSPoint(x: 24.9, y: 27.5))
-        p.curve(to: NSPoint(x: 23.6, y: 29.0),
-                controlPoint1: NSPoint(x: 24.3, y: 27.7),
-                controlPoint2: NSPoint(x: 23.8, y: 28.3))
-        p.line(to: NSPoint(x: 21.3, y: 35.1))
-        p.curve(to: NSPoint(x: 18.8, y: 35.2),
-                controlPoint1: NSPoint(x: 20.9, y: 36.2),
-                controlPoint2: NSPoint(x: 19.3, y: 36.3))
-        p.line(to: NSPoint(x: 16.0, y: 15.2))
-        p.close()
-        p.lineJoinStyle = .round
-        p.lineCapStyle = .round
+        // Rounded black Apple-style bezier pointer silhouette whose outer white-stroke apex
+        // lands at Self.tip (16, 14) inside the 48×48 view.
+        guard let c = NSGraphicsContext.current?.cgContext else { return }
+        c.saveGState()
+        c.translateBy(x: 15.61, y: 13.43)
+        let p = CGMutablePath()
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        p.move(to: pt(1.35, 1.25))
+        p.addCurve(to: pt(4.6, 0.84), control1: pt(2.18, 0.45), control2: pt(3.2, 0.34))
+        p.addLine(to: pt(13.77, 4.52))
+        p.addCurve(to: pt(13.55, 9.93), control1: pt(16.72, 5.69), control2: pt(16.62, 9.02))
+        p.addLine(to: pt(11.67, 10.45))
+        p.addQuadCurve(to: pt(9.97, 12.26), control: pt(10.33, 10.84))
+        p.addLine(to: pt(9.46, 14.07))
+        p.addCurve(to: pt(4.16, 14.12), control1: pt(8.64, 16.92), control2: pt(5.04, 17.01))
+        p.addLine(to: pt(0.77, 4.39))
+        p.addCurve(to: pt(1.35, 1.25), control1: pt(0.29, 3), control2: pt(0.45, 2.05))
+        p.closeSubpath()
 
-        NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.36)
-        shadow.shadowOffset = NSSize(width: 0, height: -1.6)
-        shadow.shadowBlurRadius = 3.2
-        shadow.set()
+        c.setShadow(
+            offset: CGSize(width: 0, height: -1.2),
+            blur: 2.6,
+            color: NSColor.black.withAlphaComponent(0.45).cgColor
+        )
+        c.setLineWidth(2.3)
+        c.setLineJoin(.round)
+        c.setLineCap(.round)
+        c.setStrokeColor(NSColor.white.cgColor)
+        c.addPath(p)
+        c.strokePath()
 
-        NSColor.white.setStroke()
-        p.lineWidth = 2.4
-        p.stroke()
-        NSGraphicsContext.restoreGraphicsState()
-
-        NSColor(srgbRed: 0.094, green: 0.098, blue: 0.106, alpha: 1.0).setFill()
-        p.fill()
+        c.setShadow(offset: .zero, blur: 0, color: nil)
+        c.setFillColor(NSColor(srgbRed: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x14 / 255.0, alpha: 1.0).cgColor)
+        c.addPath(p)
+        c.fillPath()
+        c.restoreGState()
     }
 }
 
@@ -492,10 +494,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var displayCursor: DisplayLinkCursor?
     private var reserved: CGRect?
     private var priorApp: NSRunningApplication?
+    private static let floatingProgressPillEnabled = false
+    private static let abortedCleanlyCueTexts: Set<String> = [
+        ExecutionCue.abortedCleanly(alreadyClicked: false).text,
+        ExecutionCue.abortedCleanly(alreadyClicked: true).text
+    ]
+
     private let annotationOverlay = AnnotationOverlayController()
     private nonisolated(unsafe) var annotationScrollMonitor: Any?
     private let reply = ScreenReplies()
-    private let progressOverlay = ExecutionProgressPanelController()
+    private let progressOverlay = ExecutionProgressPanelController(presentationEnabled: Controller.floatingProgressPillEnabled)
+    private let confirmCapsule = ConfirmCapsuleController()
     private let circlePicker = ScreenCirclePicker()
     private var replyCancellable: AnyCancellable?
     private var interactionCancellable: AnyCancellable?
@@ -512,12 +521,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var screenObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
     private var workspaceSessionObservers: [NSObjectProtocol] = []
-    private var distributedLockObserver: NSObjectProtocol?
+    private var distributedSessionObservers: [NSObjectProtocol] = []
     private var bannerCancellable: AnyCancellable?
     private var dialogueCancellable: AnyCancellable?
     private var pendingCancellable: AnyCancellable?
     private var residentCancellable: AnyCancellable?
     private var phaseCancellable: AnyCancellable?
+    private var autoUpdateStateCancellable: AnyCancellable?
+    private var autoUpdateIdleCancellable: AnyCancellable?
     private var clampedPointerQuartz: CGPoint?
 
     /// External screen recording and screen sharing always see AirCue's UI (`sharingType = .readOnly`),
@@ -542,7 +553,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         popover.animates = true
         popover.delegate = self
         popover.contentSize = NSSize(width: 400, height: 504)
-        let popoverHost = NSHostingController(rootView: MenuPopoverView(state: state, modelConfigVM: modelConfig))
+        let popoverHost = NSHostingController(
+            rootView: MenuPopoverView(
+                state: state,
+                modelConfigVM: modelConfig,
+                onInstallUpdate: { [weak self] in _ = self?.installStagedUpdate() }
+            )
+        )
         popoverHost.sizingOptions = []
         popover.contentViewController = popoverHost
 
@@ -694,6 +711,50 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             CapsuleVisibilityController.shared.setReason(reason, active: active)
         }
         state.toggleComposer = { [weak self] in self?.toggle() }
+        state.onPresentConfirmCapsule = { [weak self] request in
+            guard let self else {
+                return ConfirmCapsuleDecision(
+                    requestID: request.id,
+                    generation: request.generation,
+                    proceed: false,
+                    resolution: .cancelledBySystemEvent
+                )
+            }
+            return await self.confirmCapsule.present(
+                request,
+                hudFrame: self.hud.isVisible ? self.hud.frame : .zero,
+                onBindHotkeysWithDeadline: { [weak self] enabled, deadline, onTab, onEscape in
+                    self?.state.keys.setConfirmCapsuleHotkeys(
+                        enabled: enabled,
+                        deadlineSeconds: deadline,
+                        onTab: onTab,
+                        onEscape: onEscape
+                    )
+                }
+            )
+        }
+        state.onConfirmCapsuleSpeechBegan = { [weak self] ticks in
+            self?.confirmCapsule.notifySpeechBegan(atTicks: ticks)
+        }
+        state.onConfirmCapsuleSpeechUpdate = { [weak self] open, partial in
+            self?.confirmCapsule.notifySpeechActivityUpdate(
+                isSpeechOpen: open,
+                hasPartialOrAwaitingTranscript: partial
+            )
+        }
+        state.onConfirmCapsuleVoiceDecision = { [weak self] action in
+            self?.confirmCapsule.resolveFromVoice(decision: action) ?? false
+        }
+        state.onConfirmCapsuleStateQuery = { [weak self] in
+            guard let c = self?.confirmCapsule else { return (false, nil, nil, nil) }
+            return (c.isActive, c.activePresentedTicks, c.activeVerb, c.activeGeneration)
+        }
+        state.onConfirmCapsuleCancelForSystem = { [weak self] in
+            _ = self?.confirmCapsule.cancelForSystemEvent()
+        }
+        state.onConfirmCapsulePointerNudgeAside = { [weak self] target in
+            self?.nudgePointerAside(from: target)
+        }
 
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -716,8 +777,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
 
         let sessionStopHandler: @Sendable (Notification) -> Void = { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.cancelUrgentOverlaysForSystemEvent()
+                }
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.cancelUrgentOverlaysForSystemEvent()
                 self.circlePicker.cancel()
                 self.progressOverlay.hide()
                 self.state.clearAnnotations()
@@ -754,12 +821,19 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 )
             )
         }
-        distributedLockObserver = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"),
-            object: nil,
-            queue: .main,
-            using: sessionStopHandler
-        )
+        for name in [
+            Notification.Name("com.apple.screenIsLocked"),
+            Notification.Name("com.apple.screensaver.didstart")
+        ] {
+            distributedSessionObservers.append(
+                DistributedNotificationCenter.default().addObserver(
+                    forName: name,
+                    object: nil,
+                    queue: .main,
+                    using: sessionStopHandler
+                )
+            )
+        }
 
         bannerCancellable = state.$hudBanner
             .dropFirst()
@@ -816,6 +890,38 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
         state.install()
         installMenus()
+
+        AutoUpdater.shared.scheduleBootHealthReceiptIfNeeded()
+        AutoUpdater.shared.isIdlePredicate = { [weak self] in
+            guard let self else { return false }
+            return !self.state.busy
+                && !self.state.listening
+                && !self.state.testing
+                && self.state.pending == nil
+                && !self.confirmCapsule.isVisible
+                && !self.confirmCapsule.isActive
+                && !self.circlePicker.active
+                && !(self.popover?.isShown ?? false)
+                && !(self.launcher?.isVisible ?? false)
+        }
+        AutoUpdater.shared.startBackgroundMonitoringIfEligible()
+        autoUpdateStateCancellable = AutoUpdater.shared.$state
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.maybeAutoDownloadUpdateIfIdle()
+            }
+        autoUpdateIdleCancellable = Publishers.Merge5(
+            state.$prefs.map(\.autoUpdateAutoInstall).removeDuplicates().map { _ in () },
+            state.$phase.map { _ in () },
+            state.$listening.map { _ in () },
+            state.$testing.map { _ in () },
+            state.$pending.map { _ in () }
+        )
+        .dropFirst()
+        .debounce(for: .milliseconds(120), scheduler: RunLoop.main)
+        .sink { [weak self] _ in
+            self?.maybeAutoDownloadUpdateIfIdle()
+        }
 
         if CommandLine.arguments.contains("--self-test") {
             Task { @MainActor [weak self] in
@@ -920,8 +1026,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
         state.onExecutionCue = { [weak self] cue, forceReplace in
             guard let self else { return }
-            let anchor = self.hud.isVisible ? self.hud.frame : nil
-            self.progressOverlay.show(cue, anchorRect: anchor, forceReplace: forceReplace)
+            if Self.floatingProgressPillEnabled {
+                let anchor = self.hud.isVisible ? self.hud.frame : nil
+                self.progressOverlay.show(cue, anchorRect: anchor, forceReplace: forceReplace)
+                return
+            }
+            guard self.isCriticalSafetyCue(cue),
+                  cue.isSafeForOBSDisplay,
+                  let cleanText = ExecutionCue.sanitized(
+                      cue.text,
+                      kind: cue.kind,
+                      isEphemeralSurface: self.progressOverlay.isEphemeralSurface,
+                      isStructuredTemplate: cue.isStructuredTemplate
+                  ) else {
+                return
+            }
+            let dismissMs = cue.autoDismissMs ?? 1600
+            self.state.showBanner(cleanText, durationMs: dismissMs)
         }
         state.onCancelPendingExecutionCue = { [weak self] kind in
             self?.progressOverlay.cancelPending(ifKind: kind)
@@ -1283,6 +1404,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.maybeAutoDownloadUpdateIfIdle()
+        }
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         guard (notification.object as? NSWindow) === launcher, launcher.isVisible else { return }
         closeLauncher(restoreFocus: false)
@@ -1337,6 +1464,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         if restoreFocus, wasVisible, let appToRestore, !appToRestore.isTerminated {
             appToRestore.activate(options: [])
         }
+        maybeAutoDownloadUpdateIfIdle()
     }
 
     private func applyCapsuleVisibility(hidden: Bool) {
@@ -1449,18 +1577,108 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         progressOverlay.updateAnchorRect(hud.frame)
     }
 
+    private func isCriticalSafetyCue(_ cue: ExecutionCue) -> Bool {
+        cue.kind == .mouseTakeover || Self.abortedCleanlyCueTexts.contains(cue.text)
+    }
+
+    private func cancelUrgentOverlaysForSystemEvent() {
+        _ = confirmCapsule.cancelForSystemEvent()
+        state.keys.setConfirmCapsuleHotkeys(enabled: false)
+        state.showBanner("")
+    }
+
+    private func maybeAutoDownloadUpdateIfIdle() {
+        guard state.prefs.autoUpdateAutoInstall,
+              case .available(let manifest) = AutoUpdater.shared.state,
+              AutoUpdater.shared.eligibility.isEnabled,
+              (AutoUpdater.shared.isIdlePredicate?() ?? false) else {
+            return
+        }
+        AutoUpdater.shared.downloadAndStage(manifest)
+    }
+
+    private func closedRectContains(_ rect: CGRect, point: CGPoint) -> Bool {
+        point.x >= rect.minX && point.x <= rect.maxX && point.y >= rect.minY && point.y <= rect.maxY
+    }
+
+    private func distanceSquared(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx = point.x < rect.minX ? rect.minX - point.x : (point.x > rect.maxX ? point.x - rect.maxX : 0)
+        let dy = point.y < rect.minY ? rect.minY - point.y : (point.y > rect.maxY ? point.y - rect.maxY : 0)
+        return dx * dx + dy * dy
+    }
+
+    private func screenForQuartzPoint(_ p: CGPoint) -> NSScreen? {
+        let appKitPt = DesktopCapture.appKitPoint(p)
+        if let exact = NSScreen.screens.first(where: { closedRectContains($0.frame, point: appKitPt) }) {
+            return exact
+        }
+        if let nearest = NSScreen.screens.min(by: {
+            distanceSquared(from: appKitPt, to: $0.frame) < distanceSquared(from: appKitPt, to: $1.frame)
+        }) {
+            return nearest
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func roundToBackingScale(_ value: CGFloat, scale: CGFloat) -> CGFloat {
+        let s = scale > 0 ? scale : 1.0
+        return (value * s).rounded() / s
+    }
+
+    private func nudgePointerAside(from targetQuartz: CGPoint) {
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let screen = screenForQuartzPoint(targetQuartz)
+        let screenFrame = screen?.frame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let quartzBounds = CGRect(
+            x: screenFrame.minX,
+            y: primaryHeight - screenFrame.maxY,
+            width: screenFrame.width,
+            height: screenFrame.height
+        ).insetBy(dx: 2, dy: 2)
+        let candidates: [(CGFloat, CGFloat)] = [(20, 20), (-20, 20), (20, -20), (-20, -20)]
+        var chosen = targetQuartz
+        for (dx, dy) in candidates {
+            let clamped = CGPoint(
+                x: min(max(targetQuartz.x + dx, quartzBounds.minX), quartzBounds.maxX),
+                y: min(max(targetQuartz.y + dy, quartzBounds.minY), quartzBounds.maxY)
+            )
+            if hypot(clamped.x - targetQuartz.x, clamped.y - targetQuartz.y) >= 12 {
+                chosen = clamped
+                break
+            }
+        }
+        guard hypot(chosen.x - targetQuartz.x, chosen.y - targetQuartz.y) >= 1 else { return }
+        let start = clampedPointerQuartz ?? targetQuartz
+        clampedPointerQuartz = chosen
+        state.setCursorPosition(chosen)
+        guard pointer.isVisible || state.isVoiceResident || state.prefs.showIndicator else { return }
+        displayCursor?.startAsyncGlide(
+            from: start,
+            to: chosen,
+            durationMs: 180,
+            reduceMotion: state.reduceMotion
+        ) { [weak self] pt in
+            guard let self else { return }
+            if self.pointer.isVisible || self.state.isVoiceResident || self.state.prefs.showIndicator {
+                self.mark(pt)
+            }
+        }
+    }
+
     private func mark(_ p: CGPoint) {
         avoid(p)
         let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
-        let appKitY = primaryHeight - p.y
+        let scale = screenForQuartzPoint(p)?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0
+        let tipX = roundToBackingScale(p.x, scale: scale)
+        let tipY = roundToBackingScale(primaryHeight - p.y, scale: scale)
         var r = NSRect(
-            x: p.x - PointerArt.tip.x,
-            y: appKitY - (48 - PointerArt.tip.y),
+            x: tipX - PointerArt.tip.x,
+            y: tipY - (48 - PointerArt.tip.y),
             width: 48,
             height: 48
         )
-        let screens = NSScreen.screens.map(\.visibleFrame)
-        if !screens.isEmpty, !screens.contains(where: { $0.contains(NSPoint(x: r.midX, y: r.midY)) }) {
+        let screens = NSScreen.screens.map(\.frame)
+        if !screens.isEmpty, !screens.contains(where: { closedRectContains($0, point: NSPoint(x: tipX, y: tipY)) }) {
             r.origin = OverlayPlacement.clampedOrigin(for: r.origin, size: r.size, screens: screens)
         }
         if pointer.isVisible {
@@ -1497,6 +1715,45 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         openMain()
     }
 
+    @objc private func checkForUpdatesAction() {
+        AutoUpdater.shared.checkForUpdatesManually()
+    }
+
+    @objc private func installStagedUpdateAction() {
+        _ = installStagedUpdate()
+    }
+
+    @discardableResult
+    private func installStagedUpdate() -> Bool {
+        AutoUpdater.shared.installStagedUpdateAndRelaunch(flushWAL: { [weak self] in
+            guard let self else { return }
+            if self.state.busy || self.state.listening {
+                self.state.stop("正在重启以完成更新…", show: false)
+            }
+            self.state.flushStorageForUpdate()
+        })
+    }
+
+    private func quickMenuUpdateItemDescriptor() -> (title: String, selector: Selector?)? {
+        guard AutoUpdater.shared.eligibility.isEnabled else { return nil }
+        switch AutoUpdater.shared.state {
+        case .disabled:
+            return nil
+        case .readyToInstall(let staged):
+            return ("重启更新至 v\(staged.candidateVersion)…", #selector(installStagedUpdateAction))
+        case .available(let manifest):
+            return ("发现新版本 v\(manifest.version)…", #selector(openMain))
+        case .checking:
+            return ("正在检查更新…", nil)
+        case .downloading(let version, let progress):
+            return ("正在下载 v\(version) (\(Int(max(0, min(1, progress)) * 100))%)…", nil)
+        case .verifying(let version):
+            return ("正在校验 v\(version)…", nil)
+        case .idle, .upToDate, .rolledBackNotice, .failed:
+            return ("检查更新…", #selector(checkForUpdatesAction))
+        }
+    }
+
     private func buildQuickMenu() -> NSMenu {
         let menu = NSMenu()
         func add(_ title: String, _ selector: Selector) {
@@ -1521,6 +1778,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             menu.addItem(withTitle: "切换方案", action: nil, keyEquivalent: "").submenu = profiles
         }
         add("权限引导", #selector(openPermissionGuide))
+        if let update = quickMenuUpdateItemDescriptor() {
+            if let selector = update.selector {
+                add(update.title, selector)
+            } else {
+                let item = NSMenuItem(title: update.title, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+            }
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 AirCue", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         return menu
@@ -1597,6 +1863,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
            let frame = popover.contentViewController?.view.window?.frame,
            frame.contains(point) { return true }
         if reviewPanel?.isVisible == true, reviewPanel.frame.contains(point) { return true }
+        if confirmCapsule.isVisible,
+           confirmCapsule.windowNumber > 0,
+           confirmCapsule.containsScreenPoint(point) { return true }
         if hud?.isVisible == true, hud.frame.contains(point) { return true }
         if launcher?.isVisible == true, launcher.frame.contains(point) { return true }
         return false
@@ -1610,6 +1879,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        _ = confirmCapsule.cancelForSystemEvent()
+        state.keys.setConfirmCapsuleHotkeys(enabled: false)
+        AutoUpdater.shared.markCleanQuit()
+        autoUpdateStateCancellable?.cancel()
+        autoUpdateIdleCancellable?.cancel()
         replyCancellable?.cancel()
         interactionCancellable?.cancel()
         prefsCancellable?.cancel()
@@ -1622,6 +1896,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         reply.hide()
         progressOverlay.hide()
         bannerCancellable?.cancel()
+        state.showBanner("")
         dialogueCancellable?.cancel()
         pendingCancellable?.cancel()
         residentCancellable?.cancel()
@@ -1637,7 +1912,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         if let workspaceSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(workspaceSpaceObserver) }
         for obs in workspaceSessionObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         workspaceSessionObservers.removeAll()
-        if let distributedLockObserver { DistributedNotificationCenter.default().removeObserver(distributedLockObserver) }
+        for obs in distributedSessionObservers { DistributedNotificationCenter.default().removeObserver(obs) }
+        distributedSessionObservers.removeAll()
         state.tearDown()
     }
 
@@ -1770,8 +2046,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             try checkTest(popover.contentSize == NSSize(width: 400, height: 504), "Expected compact 400x504 popover")
             state.permissions()
 
+            let updateTitles = quickMenuUpdateItemDescriptor().map { [$0.title] } ?? []
             let quickMenuTitles = buildQuickMenu().items.map(\.title).filter { !$0.isEmpty }
-            try checkTest(quickMenuTitles == ["开始/停止语音", "模型方案…"] + (state.prefs.otherProfiles.isEmpty ? [] : ["切换方案"]) + ["权限引导", "退出 AirCue"],
+            try checkTest(quickMenuTitles == ["开始/停止语音", "模型方案…"] + (state.prefs.otherProfiles.isEmpty ? [] : ["切换方案"]) + ["权限引导"] + updateTitles + ["退出 AirCue"],
                           "Unexpected quick menu items: \(quickMenuTitles)")
 
             openMain()
@@ -1945,6 +2222,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 @main
 struct AirCueApp {
     @MainActor static func main() {
+        if let helperExitCode = AutoUpdateHelper.runIfRequested() {
+            exit(helperExitCode)
+        }
         if SpeedProfile.current == .ultraFast {
             TurboPrivacyPolicy.enableAppRuntimeUnrestricted()
         }

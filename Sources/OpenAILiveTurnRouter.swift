@@ -243,6 +243,7 @@ final class OpenAILiveTurnRouter {
         var earlyClauseDispatched = false
         var committedAhead = false
         var prefetched = false
+        var confirmCapsuleCeilingArmed = false
         var pendingAddressed: Double?
         var pendingActionable: Double?
         var pendingMode: LiveExecutionMode?
@@ -301,6 +302,10 @@ final class OpenAILiveTurnRouter {
     var onUnifiedOutcome: ((UnifiedLiveTurnOutcome) -> Void)?
 
     var hasPendingReviewCard: (() -> Bool)?
+    var hasActiveConfirmCapsule: (() -> Bool)?
+    var onConfirmCapsuleSpeechBegan: ((UInt64) -> Void)?
+    var onConfirmCapsuleSpeechUpdate: ((Bool, Bool) -> Void)?
+    var onConfirmCapsuleVoiceInput: ((_ utterance: String, _ isFinal: Bool, _ speechStartedTicks: UInt64, _ negationPoisoned: Bool) -> ConfirmCapsuleVoiceAction?)?
     var hasRecentReply: (() -> Bool)?
     var hasPriorReplyStep: (() -> Bool)?
     var hasVisibleReply: (() -> Bool)?
@@ -446,6 +451,12 @@ final class OpenAILiveTurnRouter {
             if !wasStopped {
                 onSpeechEnded?(turn.epoch)
             }
+            if hasActiveConfirmCapsule?() == true {
+                let hasPartialText = !turn.inputTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                onConfirmCapsuleSpeechUpdate?(!hasPartialText, hasPartialText)
+                armTimeoutsIfNeeded(for: turn)
+                return
+            }
             if checkImmediateStopOrRelease(for: turn, final: false) == .resolved {
                 return
             }
@@ -545,6 +556,10 @@ final class OpenAILiveTurnRouter {
         let turn = TurnState(epoch: currentTurnEpoch, itemID: normalizedNonEmpty(itemID))
         activeTurn = turn
         onSpeechBegan?(turn.epoch, turn.anchor)
+        if hasActiveConfirmCapsule?() == true {
+            onConfirmCapsuleSpeechBegan?(turn.anchor.ticks)
+            onConfirmCapsuleSpeechUpdate?(true, false)
+        }
         if timing.prefetchDelayMs == 0 {
             onPrepareCapture?(turn.epoch)
         }
@@ -633,6 +648,30 @@ final class OpenAILiveTurnRouter {
             turn.inputTranscript += delta
             turn.inputSegments.append(TranscriptSegment(delta: delta, startMs: startMs, endMs: endMs))
             onHeard?(turn.inputTranscript.redacted)
+        }
+
+        // Isolated ConfirmCapsule partial/final gate (strictly separate from ReviewCard verbal-confirm blocking).
+        if hasActiveConfirmCapsule?() == true {
+            if isFinal {
+                if handleConfirmCapsuleFinalIfActive(for: turn) {
+                    return
+                }
+            } else {
+                let livePartial = turn.inputTranscript.trimmed
+                if !livePartial.isEmpty {
+                    onConfirmCapsuleSpeechUpdate?(true, true)
+                    if SpeechBargeIn.containsReleaseNegation(livePartial) {
+                        turn.negationPoisoned = true
+                    }
+                    if onConfirmCapsuleVoiceInput?(livePartial, false, turn.anchor.ticks, turn.negationPoisoned) == .cancel {
+                        guard claimResolution(for: turn, resolution: .ignored, keepBoundForTailSwallow: true) != nil else { return }
+                        onReleaseSoftPause?(turn.epoch)
+                        onTurnSettled?(turn.epoch)
+                        return
+                    }
+                }
+                return
+            }
         }
 
         // Priority 0 (0ms on every delta): hard stop & mouse release against full accumulated transcript.
@@ -766,6 +805,9 @@ final class OpenAILiveTurnRouter {
             }
             turn.inputTranscript = finalText
             onHeard?(finalText.redacted)
+        }
+        if handleConfirmCapsuleFinalIfActive(for: turn) {
+            return
         }
         if evaluateLocalPreRouting(for: turn, final: true) {
             return
@@ -1148,10 +1190,42 @@ final class OpenAILiveTurnRouter {
         LiveLocalPreRouter.noiseIgnoreReason(for: text, filterStandaloneFiller: true)
     }
 
+    /// Evaluates a completed transcript against an active ConfirmCapsule.
+    /// Returns `true` when the turn was consumed (`.confirm`, `.cancel`, `.ignore`),
+    /// or `false` when no capsule is active or `.steer(text)` should continue routing.
+    private func handleConfirmCapsuleFinalIfActive(for turn: TurnState) -> Bool {
+        guard turn.resolution == nil, turn.transcriptSettled, hasActiveConfirmCapsule?() == true else { return false }
+        let text = turn.inputTranscript.trimmed
+        guard !text.isEmpty else {
+            onConfirmCapsuleSpeechUpdate?(false, false)
+            return false
+        }
+        guard let action = onConfirmCapsuleVoiceInput?(text, true, turn.anchor.ticks, turn.negationPoisoned) else {
+            return false
+        }
+        switch action {
+        case .confirm, .cancel:
+            guard claimResolution(for: turn, resolution: .ignored, keepBoundForTailSwallow: false) != nil else { return true }
+            onReleaseSoftPause?(turn.epoch)
+            onTurnSettled?(turn.epoch)
+            return true
+        case .ignore:
+            onConfirmCapsuleSpeechUpdate?(false, false)
+            guard claimResolution(for: turn, resolution: .ignored, keepBoundForTailSwallow: false) != nil else { return true }
+            onReleaseSoftPause?(turn.epoch)
+            onTurnSettled?(turn.epoch)
+            return true
+        case .steer(let steerText):
+            turn.inputTranscript = steerText
+            return false
+        }
+    }
+
     private func tryCommitAheadIfEligible(for turn: TurnState, explicitVerdict: LiveTriggerVerdict?) {
         guard SpeedProfile.current == .ultraFast,
               turn.resolution == nil,
               !turn.committedAhead,
+              hasActiveConfirmCapsule?() != true,
               let commitAheadHandler = onCommitAhead else {
             return
         }
@@ -1180,6 +1254,10 @@ final class OpenAILiveTurnRouter {
 
     private func evaluateCombinedVerdict(for turn: TurnState, explicitVerdict: LiveTriggerVerdict?) {
         guard turn.resolution == nil, turn.transcriptSettled else { return }
+
+        if handleConfirmCapsuleFinalIfActive(for: turn) {
+            return
+        }
 
         // Enforce local-first priority even when remote verdict arrives before input_transcript.done.
         if evaluateLocalPreRouting(for: turn, final: true) {
@@ -1282,22 +1360,43 @@ final class OpenAILiveTurnRouter {
     private func armTimeoutsIfNeeded(for turn: TurnState) {
         guard activeTurn === turn, turn.resolution == nil else { return }
         let prefetchMs = timing.prefetchDelayMs
-        if prefetchMs <= 0, !turn.prefetched {
+        if prefetchMs <= 0, !turn.prefetched, hasActiveConfirmCapsule?() != true {
             let utterance = turn.inputTranscript.trimmed
             if !utterance.isEmpty, Self.noiseIgnoreReason(for: utterance) == nil {
                 turn.prefetched = true
                 onSilentLocalPrefetch?(turn.epoch)
             }
         }
+        // Refinement A: if the 1800ms capsule ceiling was armed while unsettled and the transcript
+        // has now settled & closed the capsule (e.g. `.steer`), re-arm normal fallbackMs immediately.
+        if turn.confirmCapsuleCeilingArmed && turn.transcriptSettled && hasActiveConfirmCapsule?() != true {
+            turn.confirmCapsuleCeilingArmed = false
+            turn.fallbackTask?.cancel()
+            let normalFallbackMs = max(1, max(prefetchMs, adaptiveFallbackDelayMs))
+            turn.fallbackTask = Task { [weak self, weak turn] in
+                try? await Task.sleep(for: .milliseconds(normalFallbackMs))
+                guard !Task.isCancelled, let self, let turn,
+                      self.activeTurn === turn, turn.resolution == nil else { return }
+                self.handleFallbackTimeout(for: turn)
+            }
+            return
+        }
         guard turn.armedAt == nil else { return }
         turn.armedAt = ContinuousClock.now
-        let fallbackMs = max(1, max(prefetchMs, adaptiveFallbackDelayMs))
+        let capsuleWaitingTranscript = hasActiveConfirmCapsule?() == true && !turn.transcriptSettled
+        if capsuleWaitingTranscript {
+            turn.confirmCapsuleCeilingArmed = true
+        }
+        let fallbackMs = capsuleWaitingTranscript
+            ? max(1800, max(prefetchMs, adaptiveFallbackDelayMs))
+            : max(1, max(prefetchMs, adaptiveFallbackDelayMs))
 
         if prefetchMs > 0 {
             turn.prefetchTask = Task { [weak self, weak turn] in
                 try? await Task.sleep(for: .milliseconds(prefetchMs))
                 guard !Task.isCancelled, let self, let turn,
-                      self.activeTurn === turn, turn.resolution == nil, !turn.prefetched else { return }
+                      self.activeTurn === turn, turn.resolution == nil, !turn.prefetched,
+                      self.hasActiveConfirmCapsule?() != true else { return }
                 let utterance = turn.inputTranscript.trimmed
                 guard !utterance.isEmpty,
                       Self.noiseIgnoreReason(for: utterance) == nil else { return }
@@ -1316,6 +1415,48 @@ final class OpenAILiveTurnRouter {
 
     private func handleFallbackTimeout(for turn: TurnState) {
         guard activeTurn === turn, turn.resolution == nil else { return }
+
+        if hasActiveConfirmCapsule?() == true && !turn.transcriptSettled {
+            // Refinement B: if the capsule appeared after a short timer armed, upgrade to the 1800ms ceiling once.
+            if !turn.confirmCapsuleCeilingArmed {
+                turn.confirmCapsuleCeilingArmed = true
+                let ceilingMs = max(1800, max(timing.prefetchDelayMs, adaptiveFallbackDelayMs))
+                turn.fallbackTask?.cancel()
+                turn.fallbackTask = Task { [weak self, weak turn] in
+                    try? await Task.sleep(for: .milliseconds(ceilingMs))
+                    guard !Task.isCancelled, let self, let turn,
+                          self.activeTurn === turn, turn.resolution == nil else { return }
+                    self.handleFallbackTimeout(for: turn)
+                }
+                return
+            }
+            let partialText = turn.inputTranscript.trimmed
+            if !partialText.isEmpty,
+               onConfirmCapsuleVoiceInput?(partialText, false, turn.anchor.ticks, turn.negationPoisoned) == .cancel {
+                guard claimResolution(for: turn, resolution: .ignored, keepBoundForTailSwallow: true) != nil else { return }
+                onReleaseSoftPause?(turn.epoch)
+                onTurnSettled?(turn.epoch)
+                return
+            }
+            onConfirmCapsuleSpeechUpdate?(false, false)
+            guard let seq = claimResolution(for: turn, resolution: .ignored) else { return }
+            onReleaseSoftPause?(turn.epoch)
+            onIgnored?(partialText, "confirm_capsule_missing_transcript_timeout", turn.epoch)
+            emitIgnoredOutcome(
+                for: turn,
+                sequence: seq,
+                utterance: partialText,
+                reason: "confirm_capsule_missing_transcript_timeout",
+                provenance: .timeoutFallback,
+                timedOutFallback: true
+            )
+            onTurnSettled?(turn.epoch)
+            return
+        }
+
+        if handleConfirmCapsuleFinalIfActive(for: turn) {
+            return
+        }
 
         // Run full local-first + ReviewCard + orphan bubble + filler/mic-test/exclamation/ambient guard BEFORE CAS fallback.
         if evaluateLocalPreRouting(for: turn, final: true) {

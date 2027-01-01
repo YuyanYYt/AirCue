@@ -616,40 +616,82 @@ final class HeldInputState: @unchecked Sendable {
 
 /// A single invocation owns this stopwatch. The caller reads it only after
 /// perform returns. No event contents, UI labels or additional log writes.
-final class ClickTiming {
-    enum Phase: String {
+final class ClickTiming: @unchecked Sendable {
+    enum Phase: String, Sendable {
         case wait, focus, hit, beforeMove, hover, beforeDown, pressed, settle
     }
+    private let lock = NSLock()
     private var previous: UInt64
     private var previousPhase: Phase?
     private var releaseWaitMS = 0
-    private(set) var milliseconds = [String:Double]()
-    private(set) var resolvedClickPoint: CGPoint?
-    private(set) var resolvedClickHit: AXItem?
+    private var _milliseconds = [String: Double]()
+    private var _resolvedClickPoint: CGPoint?
+    private var _resolvedClickHit: AXItem?
+    private var _usedStealthSubFrame = false
+    private var _stealthTimingMode: StealthClickTimingMode?
 
-    init(start: UInt64 = DispatchTime.now().uptimeNanoseconds) { previous = start }
+    var milliseconds: [String: Double] {
+        lock.withLock { _milliseconds }
+    }
+
+    var resolvedClickPoint: CGPoint? {
+        lock.withLock { _resolvedClickPoint }
+    }
+
+    var resolvedClickHit: AXItem? {
+        lock.withLock { _resolvedClickHit }
+    }
+
+    var usedStealthSubFrame: Bool {
+        lock.withLock { _usedStealthSubFrame }
+    }
+
+    var stealthTimingMode: StealthClickTimingMode? {
+        lock.withLock { _stealthTimingMode }
+    }
+
+    init(start: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        self.previous = start
+    }
 
     func recordResolvedTarget(point: CGPoint, hit: AXItem?) {
-        resolvedClickPoint = point
-        resolvedClickHit = hit
+        lock.withLock {
+            _resolvedClickPoint = point
+            _resolvedClickHit = hit
+        }
+    }
+
+    func recordStealthDelivery(mode: StealthClickTimingMode) {
+        lock.withLock {
+            _usedStealthSubFrame = (mode == .subFramePulse)
+            _stealthTimingMode = mode
+        }
+    }
+
+    func hasMarked(_ phase: Phase) -> Bool {
+        lock.withLock { _milliseconds[phase.rawValue] != nil }
     }
 
     func mark(_ phase: Phase, at now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
-        guard now >= previous else { return }
-        let elapsed = now - previous
-        milliseconds[phase.rawValue, default: 0] += Double(elapsed) / 1_000_000
-        // Only a posted mouse-up followed by a completed dwell earns time.
-        // AXPress, AXFocus and interrupted gestures never finish this pair.
-        releaseWaitMS = previousPhase == .pressed && phase == .settle ? Int(elapsed / 1_000_000) : 0
-        previous = now
-        previousPhase = phase
+        lock.withLock {
+            guard now >= previous else { return }
+            let elapsed = now - previous
+            _milliseconds[phase.rawValue, default: 0] += Double(elapsed) / 1_000_000
+            // Only a posted mouse-up followed by a completed dwell earns time.
+            // AXPress, AXFocus and interrupted gestures never finish this pair.
+            releaseWaitMS = previousPhase == .pressed && phase == .settle ? Int(elapsed / 1_000_000) : 0
+            previous = now
+            previousPhase = phase
+        }
     }
 
     func takeReleaseWaitMS(for action: Action) -> Int {
-        defer { releaseWaitMS = 0 }
-        guard action.kind == .click || action.kind == .clickElement,
-              (action.count ?? 1) == 1, (action.button ?? "left").lowercased() == "left" else { return 0 }
-        return releaseWaitMS
+        lock.withLock {
+            defer { releaseWaitMS = 0 }
+            guard action.kind == .click || action.kind == .clickElement,
+                  (action.count ?? 1) == 1, (action.button ?? "left").lowercased() == "left" else { return 0 }
+            return releaseWaitMS
+        }
     }
 }
 
@@ -687,11 +729,52 @@ struct PartialTextInterruptedError: LocalizedError, Equatable, Sendable {
 /// The only module allowed to emit events. Approval is handled by the
 /// coordinator before entry. No clipboard, shell commands or pasteboard access.
 struct InputExecutor {
+    private final class ClickTelemetryBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _usedStealthSubFrame = false
+        private var _timingMode: StealthClickTimingMode?
+
+        var lastClickUsedStealthSubFrame: Bool {
+            lock.withLock { _usedStealthSubFrame }
+        }
+
+        var lastClickTimingMode: StealthClickTimingMode? {
+            lock.withLock { _timingMode }
+        }
+
+        func reset() {
+            lock.withLock {
+                _usedStealthSubFrame = false
+                _timingMode = nil
+            }
+        }
+
+        func record(mode: StealthClickTimingMode) {
+            lock.withLock {
+                _usedStealthSubFrame = (mode == .subFramePulse)
+                _timingMode = mode
+            }
+        }
+    }
+
     private let inspector = AXInspector()
     private let isolated: Bool
     let pacing: ClickPacing
     let heldState: HeldInputState
     let virtualInput: VirtualInput
+    let stealthFallbackCache: StealthFallbackCache
+    let stealthPulseRunner: StealthSubFramePulseRunner
+    private let clickTelemetry = ClickTelemetryBox()
+
+    /// Whether the most recent click dispatched by this executor used sub-frame stealth pulse delivery.
+    var lastClickUsedStealthSubFrame: Bool {
+        clickTelemetry.lastClickUsedStealthSubFrame
+    }
+
+    /// Timing mode of the most recent physical single left-click dispatched by this executor.
+    var lastClickTimingMode: StealthClickTimingMode? {
+        clickTelemetry.lastClickTimingMode
+    }
 
     /// A per-dispatch receipt. Early voice releases, thrown errors and lost
     /// button ownership never produce a completed trajectory.
@@ -707,21 +790,36 @@ struct InputExecutor {
         self.pacing = ClickPacing()
         self.heldState = HeldInputState()
         self.virtualInput = VirtualInput()
+        self.stealthFallbackCache = .shared
+        self.stealthPulseRunner = .shared
     }
 
     init(
         isolated: Bool,
         pacing: ClickPacing = ClickPacing(),
         heldState: HeldInputState = HeldInputState(),
-        virtualInput: VirtualInput = VirtualInput()
+        virtualInput: VirtualInput = VirtualInput(),
+        stealthFallbackCache: StealthFallbackCache = .shared,
+        stealthPulseRunner: StealthSubFramePulseRunner = .shared
     ) {
         self.isolated = isolated
         self.pacing = pacing
         self.heldState = heldState
         self.virtualInput = virtualInput
+        self.stealthFallbackCache = stealthFallbackCache
+        self.stealthPulseRunner = stealthPulseRunner
     }
 
-    private let origin = CGEventSource(stateID: .privateState)
+    /// Creates a `.privateState` event source with `localEventsSuppressionInterval = 0.0`
+    /// (maps to `CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0)`), eliminating
+    /// macOS's default 250ms post-warp local hardware mouse suppression freeze.
+    private static func makeEventSource() -> CGEventSource? {
+        guard let source = CGEventSource(stateID: .privateState) else { return nil }
+        source.localEventsSuppressionInterval = 0.0
+        return source
+    }
+
+    private let origin: CGEventSource? = InputExecutor.makeEventSource()
     private let codes: [String: CGKeyCode] = [
         "A": 0, "S": 1, "D": 2, "F": 3, "H": 4, "G": 5, "Z": 6, "X": 7, "C": 8, "V": 9, "B": 11, "Q": 12, "W": 13, "E": 14, "R": 15, "Y": 16, "T": 17,
         "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "O": 31, "U": 32,
@@ -779,12 +877,21 @@ struct InputExecutor {
     }
 
     private func restore(_ original: CGPoint?, after target: CGPoint) {
-        guard shouldSyncHardwareCursor, isolated, !heldState.hasHeldMouseButton,
-              let original, let current = CGEvent(source: nil)?.location,
-              hypot(current.x - target.x, current.y - target.y) <= 3.5,
-              !CGEventSource.buttonState(.hidSystemState, button: .left),
-              !CGEventSource.buttonState(.hidSystemState, button: .right) else { return }
+        guard shouldSyncHardwareCursor, isolated else { return }
+        let current = CGEvent(source: nil)?.location
+        let physicalButtonDown = CGEventSource.buttonState(.hidSystemState, button: .left)
+            || CGEventSource.buttonState(.hidSystemState, button: .right)
+        guard StealthPointerRestore.shouldRestore(
+            saved: original,
+            current: current,
+            after: target,
+            hasHeldMouseButton: heldState.hasHeldMouseButton,
+            physicalButtonDown: physicalButtonDown
+        ), let original else { return }
+        RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
+        // Preserve full floating-point coordinates with zero integer truncation.
         _ = CGWarpMouseCursorPosition(original)
+        // Strictly re-affirm association (`1`); NEVER pass `0`.
         _ = CGAssociateMouseAndMouseCursorPosition(1)
     }
 
@@ -1825,6 +1932,30 @@ struct InputExecutor {
         return true
     }
 
+    /// Belt-and-suspenders hydration probe predicate: admits `canAcceptHydratedLink` whenever
+    /// `expected == nil`, even if `verifyLink` is nil, without weakening mismatched non-nil hit checks.
+    static func shouldProbeHydratedLink(
+        expected: AXItem?,
+        first: AXItem?,
+        second: AXItem?,
+        at point: CGPoint,
+        bounds: CGRect,
+        verifyLinkProvided: Bool
+    ) -> Bool {
+        _ = verifyLinkProvided
+        guard expected == nil,
+              AXItem.sameHit(first, second),
+              AXItem.controlHydrated(expected, second, at: point) else {
+            return false
+        }
+        return canAcceptHydratedLink(expected: expected, first: first, second: second, at: point, bounds: bounds)
+    }
+
+    private struct RecheckOutcome {
+        let hit: AXItem?
+        let isHydratedLink: Bool
+    }
+
     private func recheck(
         _ expected: AXItem?,
         at point: CGPoint,
@@ -1832,16 +1963,16 @@ struct InputExecutor {
         stage: String,
         verifyLink: (@MainActor @Sendable () async throws -> Bool)? = nil,
         report: (@MainActor @Sendable (String) -> Void)?
-    ) async throws -> AXItem? {
+    ) async throws -> RecheckOutcome {
         let first = inspector.hitTest(pid: frame.pid, point: point)
-        if AXItem.sameHit(expected, first) { return first }
+        if AXItem.sameHit(expected, first) { return RecheckOutcome(hit: first, isHydratedLink: false) }
         let cause = stage + " " + AXItem.comparison(expected, first)
         try await Task.sleep(for: .milliseconds(35))
         try ready(frame, at: point)
         let second = inspector.hitTest(pid: frame.pid, point: point)
         if AXItem.sameHit(expected, second) {
             await report?(cause)
-            return second
+            return RecheckOutcome(hit: second, isHydratedLink: false)
         }
         let mismatch = TargetMoved.hitChanged(cause + " / " + AXItem.comparison(expected, second))
         let sameEditableRect: Bool = {
@@ -1856,39 +1987,46 @@ struct InputExecutor {
             if sameEditableRect {
                 try ready(frame, at: point)
                 await report?("hydrated.input " + cause)
-                return expected == nil ? nil : second
+                return RecheckOutcome(hit: expected == nil ? nil : second, isHydratedLink: false)
             }
             try await Task.sleep(for: .milliseconds(25))
             try ready(frame, at: point)
             let third = inspector.hitTest(pid: frame.pid, point: point)
             if let third, third.isEditableInput, second.frame.close(to: third.frame, tolerance: 6) {
                 await report?("hydrated.input " + cause)
-                return expected == nil ? nil : third
+                return RecheckOutcome(hit: expected == nil ? nil : third, isHydratedLink: false)
             }
         }
-        let hydratedStableLink = Self.canAcceptHydratedLink(expected: expected, first: first, second: second, at: point, bounds: frame.bounds)
-        if let verifyLink, AXItem.sameHit(first, second),
+        let hydratedStableLink = Self.shouldProbeHydratedLink(
+            expected: expected,
+            first: first,
+            second: second,
+            at: point,
+            bounds: frame.bounds,
+            verifyLinkProvided: verifyLink != nil
+        )
+        if AXItem.sameHit(first, second),
            AXItem.controlHydrated(expected, second, at: point) {
-            if try await verifyLink() {
+            if let verifyLink, try await verifyLink() {
                 try ready(frame, at: point)
                 let last = inspector.hitTest(pid: frame.pid, point: point)
                 guard AXItem.sameHit(last, second) || AXItem.sameHit(last, expected) else { throw mismatch }
                 await report?("pixel " + cause)
                 // The visible point and receiving window were verified, not the
                 // lazily hydrated AX wrapper. Deliver real pixel click at `point`.
-                return nil
+                return RecheckOutcome(hit: nil, isHydratedLink: hydratedStableLink || second?.role == "AXLink")
             }
-            // Hover-animated / auto-playing cards (e.g., video posters or rich web tiles)
-            // change local pixels on hover while their lazily hydrated AXLink/AXButton stays
-            // rock-solid at the same coordinates. Confirm across a 3rd probe in the same window.
+            // Hover-animated / lazily hydrated web or Electron controls (`expected == nil -> stable AX target`):
+            // admit across a 3rd probe in the same window even when `verifyLink == nil`, while keeping
+            // mismatched non-nil hit checks strictly unchanged (`hydratedStableLink` requires `expected == nil`).
             if hydratedStableLink {
                 try await Task.sleep(for: .milliseconds(25))
                 try ready(frame, at: point)
                 let third = inspector.hitTest(pid: frame.pid, point: point)
-                if let third, AXItem.sameHit(second, third), !third.windowControl,
+                if let third, !third.isProtectedInput, AXItem.sameHit(second, third), !third.windowControl,
                    third.frame.insetBy(dx: -4, dy: -4).contains(point) {
                     await report?("hydrated.link " + cause)
-                    return nil
+                    return RecheckOutcome(hit: nil, isHydratedLink: true)
                 }
             }
         }
@@ -1970,6 +2108,7 @@ struct InputExecutor {
                 try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
                 let saved = CGEvent(source: nil)?.location
                 if shouldSyncHardwareCursor {
+                    RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                     _ = CGWarpMouseCursorPosition(target)
                     _ = CGAssociateMouseAndMouseCursorPosition(1)
                 }
@@ -1987,10 +2126,13 @@ struct InputExecutor {
             return "已悬停指针到 (\(Int(target.x)), \(Int(target.y)))"
 
         case .click, .clickElement:
+            clickTelemetry.reset()
             guard var clickPoint = point else { throw DiveError("未找到点击位置。") }
             let canVerifyLink = (a.count ?? 1) == 1 && (a.button == nil || a.button?.lowercased() == "left")
-            var fresh = try await recheck(hit, at: clickPoint, in: frame, stage: "prepress",
-                                          verifyLink: canVerifyLink ? verifyLink : nil, report: reportRecheck)
+            let recheckOutcome = try await recheck(hit, at: clickPoint, in: frame, stage: "prepress",
+                                                   verifyLink: canVerifyLink ? verifyLink : nil, report: reportRecheck)
+            var fresh = recheckOutcome.hit
+            let isHydratedLink = recheckOutcome.isHydratedLink
             clickTiming?.mark(.hit)
             let addressed = frame.ax.items.first(where: { $0.id == a.id })
             if let addressed, let fresh, !AXItem.sameHit(addressed, fresh) {
@@ -2071,20 +2213,66 @@ struct InputExecutor {
             try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
             let clicks = max(1, min(a.count ?? 1, 3))
             let ultraFast = SpeedProfile.current == .ultraFast
+            let resolvedClickHit = snappedSmallControl ?? fresh ?? addressed ?? hit
             let needsWebRestoreMargin = isWebElectronOrSpreadsheet(
                 frame,
-                hit: snappedSmallControl ?? fresh ?? addressed ?? hit
+                hit: resolvedClickHit
             )
-            let hoverMs = ultraFast ? (needsWebRestoreMargin ? 18 : 10) : 48
-            let dwellMs = ultraFast ? (needsWebRestoreMargin ? 24 : 18) : 58
-            let postUpMs = ultraFast ? (needsWebRestoreMargin ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
-            let interClickMs = ultraFast ? (needsWebRestoreMargin ? 45 : 40) : 75
+            let fallbackPromoted = stealthFallbackCache.shouldUseStandardDwell(
+                pid: frame.pid,
+                windowID: frame.windowID,
+                point: clickPoint
+            )
+            let stealthEligible = StealthClickEligibility.isEligible(
+                kind: a.kind,
+                clicks: clicks,
+                button: buttonName,
+                isolated: isolated,
+                shouldSyncHardwareCursor: shouldSyncHardwareCursor,
+                hasHeldMouseButton: heldState.hasHeldMouseButton,
+                hitRole: resolvedClickHit?.role,
+                isHydratedLink: isHydratedLink,
+                fallbackPromoted: fallbackPromoted
+            )
+            if ultraFast && stealthEligible && StealthClickEligibility.isPhysicalMouseStill() {
+                try Task.checkCancellation()
+                let budget = StealthClickTimingBudget.budget(
+                    isWebOrElectron: needsWebRestoreMargin,
+                    fallbackPromoted: false
+                )
+                let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
+                let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: 1)
+                let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: 1)
+                let virtualInputRef = virtualInput
+                let sendCallback = onBeforeFirstSendEvent
+                let pulseGeneration = LiveDispatchGate.current?.generation
+                _ = try await stealthPulseRunner.execute(
+                    at: clickPoint,
+                    budget: budget,
+                    heldState: heldState,
+                    expectedGeneration: pulseGeneration,
+                    clickTiming: clickTiming,
+                    onBeforeFirstSendEvent: sendCallback,
+                    postMove: { _ = try virtualInputRef.post(moveEv, payload: movePayload) },
+                    postDown: { _ = try virtualInputRef.post(downEv, payload: downPayload) },
+                    postUp: { _ = try virtualInputRef.post(upEv, payload: upPayload) }
+                )
+                clickTelemetry.record(mode: budget.mode)
+                return "系统点击并尝试还原指针，等待核对"
+            }
+
+            let useWebDwell = needsWebRestoreMargin || fallbackPromoted
+            let hoverMs = ultraFast ? (useWebDwell ? 18 : 10) : 48
+            let dwellMs = ultraFast ? (useWebDwell ? 24 : 18) : 58
+            let postUpMs = ultraFast ? (useWebDwell ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
+            let interClickMs = ultraFast ? (useWebDwell ? 45 : 40) : 75
 
             let saved = CGEvent(source: nil)?.location
             // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
             // (which updates hardware cursor sprite WITHOUT posting `.mouseMoved`/`mouseleave`, preserving open popovers
             // while never hijacking the user's system mouse under `privatePointer`).
             if shouldSyncHardwareCursor {
+                RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -2125,6 +2313,10 @@ struct InputExecutor {
                     respectQuietPeriod: !ultraFast
                 )
                 clickTiming?.mark(.settle)
+            }
+            if clicks == 1 && buttonName == "left" {
+                clickTelemetry.record(mode: .hoverPrimedWeb)
+                clickTiming?.recordStealthDelivery(mode: .hoverPrimedWeb)
             }
             return isolated ? "系统点击并尝试还原指针，等待核对" : "系统点击，等待核对"
 
@@ -2232,6 +2424,7 @@ struct InputExecutor {
             try await LiveDispatchGate.beforeInput(frame, at: target, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
+                RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(target)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -2601,6 +2794,7 @@ struct InputExecutor {
             }
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
+                RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -2699,6 +2893,7 @@ struct InputExecutor {
             }
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
+                RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -2839,6 +3034,7 @@ struct InputExecutor {
             return "已移动指针到 (\(Int(target.x)), \(Int(target.y)))"
 
         case .click, .clickElement:
+            clickTelemetry.reset()
             guard let point else { throw DiveError("未找到点击坐标。") }
             let buttonName = a.button?.lowercased() ?? "left"
             var resolvedDisplayHit: AXItem? = a.id.flatMap { id in ax.items.first(where: { $0.id == id }) }
@@ -2860,6 +3056,8 @@ struct InputExecutor {
             }
             if resolvedDisplayHit == nil {
                 resolvedDisplayHit = ax.items.first(where: {
+                    StealthClickEligibility.menuTrackingRoles.contains($0.role) && $0.frame.contains(point)
+                }) ?? ax.items.first(where: {
                     ($0.role == "AXLink" || $0.role == "AXWebArea") && $0.frame.contains(point)
                 })
             }
@@ -2868,13 +3066,57 @@ struct InputExecutor {
             let ultraFastDisp = SpeedProfile.current == .ultraFast
             let displayBundle = pid > 0 ? (NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "") : ""
             let isWebDisp = isWebElectronOrSpreadsheet(bundle: displayBundle, ax: ax, hit: resolvedDisplayHit)
-            let hoverDispMs = ultraFastDisp ? (isWebDisp ? 18 : 10) : 48
-            let dwellDispMs = ultraFastDisp ? (isWebDisp ? 24 : 18) : 58
-            let postUpDispMs = ultraFastDisp ? (isWebDisp ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
-            let interClickDispMs = ultraFastDisp ? (isWebDisp ? 45 : 40) : 75
+            let fallbackPromotedDisp = stealthFallbackCache.shouldUseStandardDwell(
+                pid: pid,
+                windowID: 0,
+                point: point
+            )
+            let stealthEligibleDisp = StealthClickEligibility.isEligible(
+                kind: a.kind,
+                clicks: clicks,
+                button: buttonName,
+                isolated: isolated,
+                shouldSyncHardwareCursor: shouldSyncHardwareCursor,
+                hasHeldMouseButton: heldState.hasHeldMouseButton,
+                hitRole: resolvedDisplayHit?.role,
+                isHydratedLink: false,
+                fallbackPromoted: fallbackPromotedDisp
+            )
+            if ultraFastDisp && stealthEligibleDisp && StealthClickEligibility.isPhysicalMouseStill() {
+                let budget = StealthClickTimingBudget.budget(
+                    isWebOrElectron: isWebDisp,
+                    fallbackPromoted: false
+                )
+                let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
+                let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
+                let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
+                let virtualInputRef = virtualInput
+                let sendCallback = onBeforeFirstSendEvent
+                let pulseGeneration = LiveDispatchGate.current?.generation
+                _ = try await stealthPulseRunner.execute(
+                    at: point,
+                    budget: budget,
+                    heldState: heldState,
+                    expectedGeneration: pulseGeneration,
+                    clickTiming: nil,
+                    onBeforeFirstSendEvent: sendCallback,
+                    postMove: { _ = try virtualInputRef.post(moveEv, payload: movePayload) },
+                    postDown: { _ = try virtualInputRef.post(downEv, payload: downPayload) },
+                    postUp: { _ = try virtualInputRef.post(upEv, payload: upPayload) }
+                )
+                clickTelemetry.record(mode: budget.mode)
+                return "已完成点击 (\(Int(point.x)), \(Int(point.y)))"
+            }
+
+            let useWebDwellDisp = isWebDisp || fallbackPromotedDisp
+            let hoverDispMs = ultraFastDisp ? (useWebDwellDisp ? 18 : 10) : 48
+            let dwellDispMs = ultraFastDisp ? (useWebDwellDisp ? 24 : 18) : 58
+            let postUpDispMs = ultraFastDisp ? (useWebDwellDisp ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
+            let interClickDispMs = ultraFastDisp ? (useWebDwellDisp ? 45 : 40) : 75
 
             let saved = CGEvent(source: nil)?.location
             if shouldSyncHardwareCursor {
+                RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(point)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
@@ -2904,6 +3146,9 @@ struct InputExecutor {
                     interClickMs: interClickDispMs,
                     respectQuietPeriod: !ultraFastDisp
                 )
+            }
+            if clicks == 1 && buttonName == "left" {
+                clickTelemetry.record(mode: .hoverPrimedWeb)
             }
             return "已完成点击 (\(Int(point.x)), \(Int(point.y)))"
 
@@ -3000,6 +3245,7 @@ struct InputExecutor {
             )
             let saved = CGEvent(source: nil)?.location
             if !isolated && shouldSyncHardwareCursor {
+                RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(target)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }

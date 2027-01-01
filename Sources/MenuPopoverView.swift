@@ -48,6 +48,10 @@ enum WorkbenchSection: String, CaseIterable, Identifiable {
 struct MenuPopoverView: View {
     @ObservedObject var state: Session
     @ObservedObject var modelConfigVM: ModelConfigViewModel
+    @ObservedObject private var updater = AutoUpdater.shared
+    private let isUpdateEnabled: Bool = AutoUpdater.shared.eligibility.isEnabled
+    private let currentVersionString: String = AutoUpdater.shared.currentVersionString
+    var onInstallUpdate: (() -> Void)? = nil
 
     private var chatgptStatus: ChatGPTSubscriptionManager.Status {
         _ = modelConfigVM.chatgptStatus
@@ -258,6 +262,15 @@ struct MenuPopoverView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isUpdateEnabled && activeSection == .models && modelConfigVM.channelTab == .advanced {
+                    autoUpdateAdvancedRow
+                }
+
+                Divider()
+                    .padding(.horizontal, 15)
+
+                updateFooter
             }
         }
         .frame(width: 400, height: 504)
@@ -267,6 +280,164 @@ struct MenuPopoverView: View {
             modelConfigVM.loadIfNeeded(from: state)
             modelConfigVM.refreshChatGPTStatus()
             state.permissions()
+        }
+    }
+
+    private var autoUpdateAdvancedRow: some View {
+        Toggle(isOn: Binding(
+            get: { state.prefs.autoUpdateAutoInstall },
+            set: { newValue in
+                guard state.prefs.autoUpdateAutoInstall != newValue else { return }
+                state.prefs.autoUpdateAutoInstall = newValue
+                state.savePreferences()
+            }
+        )) {
+            Text("空闲时自动下载更新")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.ink)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(Color.tile, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.rule, lineWidth: 0.7))
+        .padding(.horizontal, 15)
+        .padding(.bottom, 5)
+    }
+
+    private var updateFooter: some View {
+        HStack(spacing: 6) {
+            Text("v\(currentVersionString)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Color.quiet)
+                .lineLimit(1)
+
+            if isUpdateEnabled {
+                Spacer(minLength: 4)
+                updateStateControl
+            } else {
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 3)
+        .frame(minHeight: 22)
+    }
+
+    @ViewBuilder
+    private var updateStateControl: some View {
+        switch updater.state {
+        case .disabled:
+            EmptyView()
+        case .idle:
+            Button("检查更新") {
+                updater.checkForUpdatesManually()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(Color.quiet)
+        case .upToDate:
+            HStack(spacing: 6) {
+                Text("已是最新")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.quiet)
+                Button("检查更新") {
+                    updater.checkForUpdatesManually()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.quiet)
+            }
+        case .checking:
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("正在检查更新…")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.quiet)
+            }
+        case .available(let manifest):
+            HStack(spacing: 6) {
+                Text("发现 v\(manifest.version)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.menuLink)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.lightSea, in: Capsule())
+                Button("下载更新") {
+                    updater.downloadAndStage(manifest)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.menuLink)
+            }
+        case .downloading(let version, let progress):
+            HStack(spacing: 6) {
+                Text("下载 v\(version) \(Int(max(0, min(1, progress)) * 100))%")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(Color.quiet)
+                    .lineLimit(1)
+                Button("取消") {
+                    updater.cancelDownload()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.quiet)
+            }
+        case .verifying(let version):
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("校验 v\(version) 签名…")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.quiet)
+                    .lineLimit(1)
+            }
+        case .readyToInstall(let staged):
+            HStack(spacing: 6) {
+                Text("v\(staged.candidateVersion) 已就绪")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.menuLink)
+                    .lineLimit(1)
+                Button("重启更新") {
+                    onInstallUpdate?()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.menuLink)
+                .disabled(onInstallUpdate == nil)
+            }
+        case .rolledBackNotice(let message):
+            HStack(spacing: 6) {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(message)
+                Button("知道了") {
+                    updater.dismissNotice()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.orange)
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(message)
+                Button("重试") {
+                    updater.checkForUpdatesManually()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.menuLink)
+            }
         }
     }
 }
@@ -677,7 +848,7 @@ private struct ConsoleView: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 15)
-            .padding(.vertical, 6)
+            .padding(.vertical, 4)
         }
     }
 

@@ -242,8 +242,43 @@ struct DestructiveGuard {
             if ["取消", "cancel", "撤回删除", "撤销", "undo", "恢复", "restore"].contains(where: lower.contains) {
                 return false
             }
+            // Check unambiguous permanent/empty delete phrases BEFORE stripping safe compounds
+            // so e.g. "清空最近删除" / "empty recently deleted" always return true.
+            let unambiguousPermanentTerms = [
+                "永久删除", "彻底删除", "立即删除",
+                "清空废纸篓", "清空回收站", "清空最近删除",
+                "empty trash", "empty recently deleted", "empty deleted items",
+                "clear recently deleted", "clear deleted items",
+                "permanently delete", "delete permanently", "delete immediately"
+            ]
+            if unambiguousPermanentTerms.contains(where: lower.contains) {
+                return true
+            }
+            var sanitized = lower
+            // Strip "删除线" only when NOT immediately followed by "索" or "上"
+            // so "删除线"/"添加删除线" stay false while "删除线索"/"删除线上数据" return true.
+            let strikethroughToken = "删除线"
+            var searchStart = sanitized.startIndex
+            while searchStart < sanitized.endIndex,
+                  let range = sanitized.range(of: strikethroughToken, range: searchStart..<sanitized.endIndex) {
+                let nextChar: Character? = range.upperBound < sanitized.endIndex ? sanitized[range.upperBound] : nil
+                if nextChar != "索" && nextChar != "上" {
+                    sanitized.replaceSubrange(range, with: " ")
+                    searchStart = sanitized.index(range.lowerBound, offsetBy: 1)
+                } else {
+                    searchStart = range.upperBound
+                }
+            }
+            let safeDeleteCompounds = [
+                "最近删除", "已删除", "取消删除", "撤回删除", "撤销删除", "恢复删除",
+                "recently deleted", "deleted items", "strikethrough",
+                "undo delete", "cancel delete", "restore deleted"
+            ]
+            for compound in safeDeleteCompounds where sanitized.contains(compound) {
+                sanitized = sanitized.replacingOccurrences(of: compound, with: " ")
+            }
             let terms = ["删除", "删掉", "移到废纸篓", "移至废纸篓", "移除", "清空", "delete", "remove", "move to trash"]
-            return terms.contains(where: lower.contains)
+            return terms.contains(where: sanitized.contains)
         default:
             return false
         }

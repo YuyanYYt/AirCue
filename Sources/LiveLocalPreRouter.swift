@@ -171,6 +171,7 @@ struct LiveCoordinatorContextProvider {
     var answersDesktopChoice: (@MainActor (ReplyControl) -> Bool)?
     var isPTTInteraction: (@MainActor () -> Bool)?
     var hasActiveFollowUpContext: (@MainActor () -> Bool)?
+    var hasActiveConfirmCapsule: (@MainActor () -> Bool)?
 
     init(
         isHostTaskBusy: (@MainActor () -> Bool)? = nil,
@@ -183,7 +184,8 @@ struct LiveCoordinatorContextProvider {
         memorySummary: (@MainActor () -> String)? = nil,
         answersDesktopChoice: (@MainActor (ReplyControl) -> Bool)? = nil,
         isPTTInteraction: (@MainActor () -> Bool)? = nil,
-        hasActiveFollowUpContext: (@MainActor () -> Bool)? = nil
+        hasActiveFollowUpContext: (@MainActor () -> Bool)? = nil,
+        hasActiveConfirmCapsule: (@MainActor () -> Bool)? = nil
     ) {
         self.isHostTaskBusy = isHostTaskBusy
         self.hasPendingReviewCard = hasPendingReviewCard
@@ -196,6 +198,7 @@ struct LiveCoordinatorContextProvider {
         self.answersDesktopChoice = answersDesktopChoice
         self.isPTTInteraction = isPTTInteraction
         self.hasActiveFollowUpContext = hasActiveFollowUpContext
+        self.hasActiveConfirmCapsule = hasActiveConfirmCapsule
     }
 }
 
@@ -1049,5 +1052,304 @@ struct LiveLocalPreRouter {
                 liveRequest: request
             )
         }
+    }
+}
+
+// MARK: - Isolated Confirm-Capsule Voice Evaluator
+
+/// Voice outcome for an active countdown capsule. Strictly isolated from
+/// `ReviewCard` verbal-confirm blocking so `reviewCardVerbalConfirmBlocked`
+/// semantics remain 100% unchanged.
+enum ConfirmCapsuleVoiceAction: Equatable, Sendable {
+    case confirm
+    case cancel
+    case steer(String)
+    case ignore
+}
+
+/// Evaluates partial and final transcripts against an active countdown capsule
+/// under 6 guardrails:
+/// 1. Partials (`isFinal == false`) may ONLY trigger `.cancel`, never `.confirm`.
+/// 2. Negation/question tokens or poisoned negation state forbid `.confirm`.
+/// 3. Closed whole-clause confirm whitelist with action-verb consistency.
+/// 4. 180ms causal onset fence blocks pre-visual-reaction `.confirm`.
+/// 5. 650ms speaker echo quarantine blocks assistant-echo `.confirm` (non-headphones).
+/// 6. Substantive non-confirm/non-cancel/non-filler final utterances return `.steer`.
+struct ConfirmCapsuleVoiceEvaluator {
+    static let causalOnsetFenceNs: UInt64 = 180_000_000
+    static let speakerEchoQuarantineMs: Double = 650.0
+
+    private static let edges = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "，,。！？!?；;….~～"))
+    private static let confirmEdges = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "，,。！!；;….~～"))
+
+    private static let cancelLiveExact: Set<String> = [
+        "不要执行", "取消操作", "取消确认", "拒绝执行", "不同意执行", "不批准", "别执行",
+        "不要确认", "别确认", "不要点", "不要发", "别发", "不要删", "别删", "不发了", "别发了",
+        "不要提交", "别提交", "不提交了", "不要发布", "别发布", "不发布了",
+        "不要批准", "不删了", "先别发", "先别点", "先别删", "先别提交", "先取消",
+        "先别点发送", "别点发送", "不要点发送",
+        "先别点提交", "别点提交", "不要点提交",
+        "先别点发布", "别点发布", "不要点发布",
+        "先别点删除", "别点删除", "不要点删除",
+        "先别点批准", "别点批准", "不要点批准",
+        "wait", "hold on", "stop", "cancel", "abort"
+    ]
+
+    private static let cancelFinalExact: Set<String> = [
+        "不要", "拒绝", "不同意", "不批准", "不执行", "别执行", "别点它", "取消", "停", "算了",
+        "不行", "先不要", "不要点", "不要发", "不要删", "别删",
+        "no", "deny", "reject", "abort"
+    ]
+
+    private static let vetoCJK: [String] = [
+        "不", "别", "勿", "没", "等", "慢", "停", "算了", "取消", "错", "改",
+        "吗", "呢", "？", "?", "为什么", "怎么"
+    ]
+
+    private static let vetoASCII: [String] = [
+        "no", "not", "don't", "dont", "wait", "stop", "cancel"
+    ]
+
+    private static let leadingFillers: [String] = ["那个", "这个", "嗯", "呃", "啊"]
+
+    /// Whole-clause confirm phrases mapped to an optional required capsule verb.
+    /// `nil` means verb-agnostic (matches any active capsule verb).
+    private static let confirmPhrases: [String: String?] = [
+        // Verb-agnostic
+        "确认": nil,
+        "确定": nil,
+        "确认执行": nil,
+        "立即执行": nil,
+        "点吧": nil,
+        "好的": nil,
+        "可以": nil,
+        "行": nil,
+        "confirm": nil,
+        "yes": nil,
+        // Send
+        "确认发送": "发送",
+        "立即发送": "发送",
+        "可以发送": "发送",
+        "发送": "发送",
+        "发吧": "发送",
+        "send": "发送",
+        "confirm send": "发送",
+        // Submit
+        "确认提交": "提交",
+        "立即提交": "提交",
+        "可以提交": "提交",
+        "提交": "提交",
+        "submit": "提交",
+        "confirm submit": "提交",
+        // Publish
+        "确认发布": "发布",
+        "立即发布": "发布",
+        "可以发布": "发布",
+        "发布": "发布",
+        "publish": "发布",
+        "confirm publish": "发布",
+        // Delete
+        "确认删除": "删除",
+        "立即删除": "删除",
+        "可以删除": "删除",
+        "删除": "删除",
+        "delete": "删除",
+        "confirm delete": "删除",
+        // Approve
+        "确认批准": "批准",
+        "立即批准": "批准",
+        "可以批准": "批准",
+        "批准": "批准",
+        "approve": "批准",
+        "confirm approve": "批准"
+    ]
+
+    static func evaluate(
+        utterance raw: String,
+        isFinal: Bool,
+        capsuleVerb: String,
+        capsulePresentedTicks: UInt64,
+        speechStartedTicks: UInt64,
+        isHeadphoneOutput: Bool,
+        msSinceAssistantAudio: Double,
+        hasRecentNegation: Bool = false,
+        negationPoisoned: Bool = false
+    ) -> ConfirmCapsuleVoiceAction {
+        let trimmed = raw.trimmed
+        guard !trimmed.isEmpty else { return .ignore }
+
+        // 0ms cancel runs on both partial and final transcripts and bypasses onset/echo fences.
+        if isCancelPhrase(trimmed, isFinal: isFinal) {
+            return .cancel
+        }
+
+        // Guardrail 1: Partials may NEVER confirm or prematurely steer.
+        guard isFinal else {
+            return .ignore
+        }
+
+        // Ignore empty-after-punctuation, standalone fillers, exclamations, mic-test, and ambient markers.
+        let strippedPunct = trimmed.trimmingCharacters(in: edges)
+        guard !strippedPunct.isEmpty else { return .ignore }
+        if SpeechCommands.isStandaloneFiller(trimmed)
+            || SpeechCommands.isPureExclamation(trimmed)
+            || SpeechCommands.isMicTestUtterance(trimmed)
+            || SpeechCommands.containsAmbientMarker(trimmed) {
+            return .ignore
+        }
+
+        let lower = trimmed
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .lowercased()
+        let hasTextVeto = containsVeto(lower)
+        let confirmVetoed = hasTextVeto || hasRecentNegation || negationPoisoned
+
+        if let match = matchWholeClauseConfirm(trimmed) {
+            // Guardrail 2: Negation / question / poisoned negation forbids confirm.
+            if confirmVetoed {
+                return hasTextVeto ? .steer(trimmed) : .ignore
+            }
+            // Guardrail 4: Causal onset fence (180ms after capsule reveal).
+            let withinOnsetFence: Bool
+            if capsulePresentedTicks > UInt64.max - causalOnsetFenceNs {
+                withinOnsetFence = true
+            } else {
+                withinOnsetFence = speechStartedTicks < capsulePresentedTicks + causalOnsetFenceNs
+            }
+            if withinOnsetFence {
+                return .ignore
+            }
+            // Guardrail 5: Speaker echo quarantine (650ms for non-headphones; permits +.infinity when no TTS played).
+            if !isHeadphoneOutput && !(msSinceAssistantAudio >= speakerEchoQuarantineMs) {
+                return .ignore
+            }
+            // Guardrail 3: Action-verb consistency check.
+            let targetVerb = capsuleVerb.trimmed
+            if let requiredVerb = match.requiredVerb, requiredVerb != targetVerb {
+                return .steer(trimmed)
+            }
+            return .confirm
+        }
+
+        // Guardrail 6: Substantive final utterances steer (cancel capsule in 1 frame and route to session).
+        return .steer(trimmed)
+    }
+
+    private static func isCancelPhrase(_ raw: String, isFinal: Bool) -> Bool {
+        if SpeechBargeIn.isStop(raw, partial: !isFinal)
+            || SpeechBargeIn.splitStop(raw, partial: !isFinal) != nil {
+            return true
+        }
+        let strippedVocal = SpokenPrefix.stripLeadingFillers(raw)
+        let cleaned = stripOneLeadingFiller(strippedVocal).trimmingCharacters(in: edges)
+        guard !cleaned.isEmpty else { return false }
+        if SpeechBargeIn.isStop(cleaned, partial: !isFinal)
+            || SpeechBargeIn.splitStop(cleaned, partial: !isFinal) != nil {
+            return true
+        }
+
+        func matchesCandidate(_ candidate: String) -> Bool {
+            var norm = candidate
+                .replacingOccurrences(of: "’", with: "'")
+                .replacingOccurrences(of: "‘", with: "'")
+                .trimmingCharacters(in: edges)
+                .lowercased()
+            if !norm.contains(" ") {
+                norm = String(norm.filter { !$0.isWhitespace })
+            }
+            guard !norm.isEmpty, norm.count <= 20 else { return false }
+            while true {
+                if cancelLiveExact.contains(norm) { return true }
+                if isFinal && cancelFinalExact.contains(norm) { return true }
+                let compact = String(norm.filter { !$0.isWhitespace })
+                if cancelLiveExact.contains(compact) { return true }
+                if isFinal && cancelFinalExact.contains(compact) { return true }
+                guard norm.count > 1, let last = norm.last, "吧呀啊嘛呢哦了".contains(last) else {
+                    return false
+                }
+                norm.removeLast()
+            }
+        }
+
+        if matchesCandidate(cleaned) { return true }
+        let clauses = cleaned.split(whereSeparator: { "，,。！？!?；;\n".contains($0) })
+            .map { String($0).trimmingCharacters(in: edges) }
+            .filter { !$0.isEmpty }
+        if let leading = clauses.first, matchesCandidate(leading) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchWholeClauseConfirm(_ raw: String) -> (requiredVerb: String?, matched: Bool)? {
+        if raw.contains("？") || raw.contains("?") || raw.contains("吗") || raw.contains("呢") {
+            return nil
+        }
+        var candidate = stripOneLeadingFiller(raw).trimmingCharacters(in: confirmEdges)
+        guard !candidate.isEmpty, candidate.count <= 24 else { return nil }
+        let lowered = candidate
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .lowercased()
+
+        // Collapse whitespace only for CJK clauses; collapse runs to single space for ASCII phrases.
+        let isASCIIOnly = lowered.unicodeScalars.allSatisfy { $0.isASCII }
+        if isASCIIOnly {
+            let parts = lowered.split(whereSeparator: { $0.isWhitespace })
+            candidate = parts.joined(separator: " ")
+        } else {
+            candidate = String(lowered.filter { !$0.isWhitespace })
+        }
+
+        if let requiredVerb = confirmPhrases[candidate] {
+            return (requiredVerb, true)
+        }
+        // Allow stripping trailing soft particle (never questions or bare "发吧" -> "发").
+        if candidate.count > 1, let last = candidate.last, "吧啊呀哦啦".contains(last) {
+            let trimmedParticle = String(candidate.dropLast())
+            if trimmedParticle.count >= 2, let requiredVerb = confirmPhrases[trimmedParticle] {
+                return (requiredVerb, true)
+            }
+        }
+        return nil
+    }
+
+    private static func stripOneLeadingFiller(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for filler in leadingFillers where trimmed.hasPrefix(filler) {
+            let rest = trimmed.dropFirst(filler.count)
+            guard let first = rest.first else { continue }
+            if "，,、。；; \t".contains(first) {
+                return String(rest).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,、。；;")))
+            }
+        }
+        return trimmed
+    }
+
+    private static func containsVeto(_ lower: String) -> Bool {
+        if vetoCJK.contains(where: lower.contains) {
+            return true
+        }
+        for token in vetoASCII {
+            var searchStart = lower.startIndex
+            while searchStart < lower.endIndex,
+                  let range = lower.range(of: token, range: searchStart..<lower.endIndex) {
+                let leftOK = range.lowerBound == lower.startIndex || !isASCIIAlphaNum(lower[lower.index(before: range.lowerBound)])
+                let rightOK = range.upperBound == lower.endIndex || !isASCIIAlphaNum(lower[range.upperBound])
+                if leftOK && rightOK {
+                    return true
+                }
+                searchStart = range.upperBound
+            }
+        }
+        return false
+    }
+
+    private static func isASCIIAlphaNum(_ ch: Character) -> Bool {
+        guard ch.isASCII, let v = ch.asciiValue else { return false }
+        return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
     }
 }

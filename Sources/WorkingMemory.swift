@@ -526,6 +526,7 @@ final class TaskExecutionCarryover {
     func resetPrepStreakForQuestionTurn() {
         distinctPrepStreak = 0
         cycleCarryover?.resetPrepStreakForQuestionTurn()
+        progressCarryover = progressCarryover?.clearingTransientLocksForFreshUserTurn()
     }
 
     func appendCycleSnapshot(_ snapshot: CycleSnapshot) {
@@ -548,6 +549,10 @@ final class TaskExecutionCarryover {
         suppressNextCrosshair = false
         cycleSnapshots.removeAll()
         cycleCarryover = nil
+        progressCarryover = progressCarryover?.clearingTransientLocksForFreshUserTurn(
+            retainProbationary: false,
+            releaseProbationRelocked: true
+        )
         lastAdvisoryStallSignature = nil
     }
 

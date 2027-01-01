@@ -5,16 +5,46 @@ private let diveHotkeySignature: OSType = 0x43505444
 
 @MainActor
 final class GlobalHotkeys {
-    private var refs:[EventHotKeyRef]=[]
-    private var escapeRef: EventHotKeyRef?
-    private var handler: EventHandlerRef?
+    private nonisolated(unsafe) var refs:[EventHotKeyRef]=[]
+    private nonisolated(unsafe) var escapeRef: EventHotKeyRef?
+    private nonisolated(unsafe) var confirmTabRef: EventHotKeyRef?
+    private nonisolated(unsafe) var handler: EventHandlerRef?
+    private nonisolated(unsafe) var confirmDeadlineTimer: Timer?
     private var pressed = Set<UInt32>()
+    private var escapeStopEnabled = false
+    private(set) var confirmCapsuleActive = false
+    private var confirmCapsuleToken: UInt64 = 0
     private var voiceDown: (()->Void)?
     private var voiceUp: (()->Void)?
     private var show: (()->Void)?
     private var escape: (()->Void)?
+    private var confirmCapsuleTab: (()->Void)?
+    private var confirmCapsuleEscape: (()->Void)?
     private(set) var voiceLabel="⌥ 空格"
     private(set) var showLabel="⌃⌥ 空格"
+    var isEscapeRegistered: Bool { escapeRef != nil }
+    var isConfirmTabRegistered: Bool { confirmTabRef != nil }
+
+    deinit {
+        confirmDeadlineTimer?.invalidate()
+        confirmDeadlineTimer = nil
+        if let ref = confirmTabRef {
+            UnregisterEventHotKey(ref)
+            confirmTabRef = nil
+        }
+        if let ref = escapeRef {
+            UnregisterEventHotKey(ref)
+            escapeRef = nil
+        }
+        for ref in refs {
+            UnregisterEventHotKey(ref)
+        }
+        refs.removeAll()
+        if let handler {
+            RemoveEventHandler(handler)
+            self.handler = nil
+        }
+    }
 
     func install(onVoiceDown:@escaping ()->Void,onVoiceUp:@escaping ()->Void,
                  onShow:@escaping ()->Void, onEscape:(()->Void)? = nil)->[String] {
@@ -57,11 +87,87 @@ final class GlobalHotkeys {
         return warnings
     }
     func setEscapeStop(enabled: Bool) {
+        escapeStopEnabled = enabled
+        syncEscapeRegistration()
+    }
+    /// Scoped hotkey lease for an active confirmation capsule.
+    /// Reuses ref-counted `kVK_Escape` (`id = 2`) without duplicating it and
+    /// registers bare `kVK_Tab` (`id = 4`, `modifiers = 0`) with a hard deadline
+    /// watchdog so `Tab` can never remain intercepted.
+    func setConfirmCapsuleHotkeys(
+        enabled: Bool,
+        deadlineSeconds: TimeInterval = 10.5,
+        onTab: (() -> Void)? = nil,
+        onEscape: (() -> Void)? = nil
+    ) {
+        confirmCapsuleToken &+= 1
+        confirmDeadlineTimer?.invalidate()
+        confirmDeadlineTimer = nil
+
         if enabled {
+            guard handler != nil else {
+                clearConfirmCapsuleState()
+                return
+            }
+            confirmCapsuleActive = true
+            confirmCapsuleTab = onTab
+            confirmCapsuleEscape = onEscape
+            syncEscapeRegistration()
+            if confirmTabRef == nil {
+                var ref: EventHotKeyRef?
+                let ok = RegisterEventHotKey(
+                    UInt32(kVK_Tab),
+                    0,
+                    EventHotKeyID(signature: diveHotkeySignature, id: 4),
+                    GetApplicationEventTarget(),
+                    0,
+                    &ref
+                )
+                if ok == noErr, let ref {
+                    confirmTabRef = ref
+                }
+            }
+            let clamped = (deadlineSeconds.isFinite && deadlineSeconds > 0)
+                ? min(30.0, max(0.5, deadlineSeconds))
+                : 10.5
+            let token = confirmCapsuleToken
+            let timer = Timer(timeInterval: clamped, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.confirmCapsuleToken == token else { return }
+                    self.setConfirmCapsuleHotkeys(enabled: false)
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            confirmDeadlineTimer = timer
+        } else {
+            clearConfirmCapsuleState()
+        }
+    }
+    private func clearConfirmCapsuleState() {
+        confirmCapsuleActive = false
+        confirmCapsuleTab = nil
+        confirmCapsuleEscape = nil
+        if let ref = confirmTabRef {
+            UnregisterEventHotKey(ref)
+            confirmTabRef = nil
+        }
+        pressed.remove(4)
+        pressed.remove(2)
+        syncEscapeRegistration()
+    }
+    private func syncEscapeRegistration() {
+        let shouldRegister = escapeStopEnabled || confirmCapsuleActive
+        if shouldRegister {
             guard escapeRef == nil, handler != nil else { return }
             var ref: EventHotKeyRef?
-            let ok = RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: diveHotkeySignature, id: 2),
-                                         GetApplicationEventTarget(), 0, &ref)
+            let ok = RegisterEventHotKey(
+                UInt32(kVK_Escape),
+                0,
+                EventHotKeyID(signature: diveHotkeySignature, id: 2),
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
             if ok == noErr, let ref {
                 escapeRef = ref
             }
@@ -78,14 +184,27 @@ final class GlobalHotkeys {
             guard pressed.insert(id).inserted else { return }
             switch id {
             case 1: voiceDown?()
-            case 2: escape?()
+            case 2:
+                if confirmCapsuleActive {
+                    let cb = confirmCapsuleEscape
+                    cb?()
+                } else {
+                    escape?()
+                }
             case 3: show?()
+            case 4:
+                if confirmCapsuleActive {
+                    let cb = confirmCapsuleTab
+                    cb?()
+                }
             default: break
             }
         } else if pressed.remove(id) != nil, id==1 { voiceUp?() }
     }
     func uninstall() {
-        setEscapeStop(enabled: false)
+        escapeStopEnabled = false
+        setConfirmCapsuleHotkeys(enabled: false)
+        syncEscapeRegistration()
         refs.forEach { UnregisterEventHotKey($0) }
         refs.removeAll()
         pressed.removeAll()

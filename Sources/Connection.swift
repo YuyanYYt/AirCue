@@ -658,6 +658,8 @@ struct Preferences: Codable, Equatable, Sendable {
     var allowChatGPTSpeculativeRequests: Bool = false
     /// Optional Berserk ultra-low-latency mode override; `nil` inherits the build default (`false` unless `-DBERSERK_DEFAULT`).
     var berserkMode: Bool? = nil
+    /// Explicit user opt-in to automatically download verified updates and install on next launch.
+    var autoUpdateAutoInstall: Bool = false
 
     var isBerserkMode: Bool {
         if let explicit = berserkMode { return explicit }
@@ -1096,6 +1098,7 @@ extension Preferences {
         preferredReplyTone = try c.decodeIfPresent(ReplyTone.self, forKey: .preferredReplyTone) ?? defaults.preferredReplyTone
         allowChatGPTSpeculativeRequests = try c.decodeIfPresent(Bool.self, forKey: .allowChatGPTSpeculativeRequests) ?? defaults.allowChatGPTSpeculativeRequests
         berserkMode = try c.decodeIfPresent(Bool.self, forKey: .berserkMode)
+        autoUpdateAutoInstall = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateAutoInstall) ?? defaults.autoUpdateAutoInstall
     }
 }
 

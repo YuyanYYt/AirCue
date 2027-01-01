@@ -2045,9 +2045,14 @@ final class SkydiveRealtimeCoordinator {
         var bargeInDispatched = false
         var emittedEarlyClause = false
         var watchdog: Task<Void, Never>?
+        var completedKeyCleanupTask: Task<Void, Never>?
         init(key: String, anchor: Timeline.Anchor) {
             self.key = key
             self.anchor = anchor
+        }
+        deinit {
+            watchdog?.cancel()
+            completedKeyCleanupTask?.cancel()
         }
     }
 
@@ -2207,6 +2212,10 @@ final class SkydiveRealtimeCoordinator {
     private(set) var isWatchLeaseActive = false
     var isHostTaskBusy: (() -> Bool)?
     var hasPendingReviewCard: (() -> Bool)?
+    var hasActiveConfirmCapsule: (() -> Bool)?
+    var onConfirmCapsuleSpeechBegan: ((UInt64) -> Void)?
+    var onConfirmCapsuleSpeechUpdate: ((Bool, Bool) -> Void)?
+    var onConfirmCapsuleVoiceInput: ((_ utterance: String, _ isFinal: Bool, _ speechStartedTicks: UInt64, _ negationPoisoned: Bool) -> ConfirmCapsuleVoiceAction?)?
     /// Unified single event sink & host-context provider shared across ALL Live protocol adapters.
     var onUnifiedEvent: ((UnifiedLiveCoordinatorEvent) -> Void)?
     var contextProvider: LiveCoordinatorContextProvider?
@@ -2261,6 +2270,10 @@ final class SkydiveRealtimeCoordinator {
 
     private func effectiveHasPendingReviewCard() -> Bool {
         contextProvider?.hasPendingReviewCard?() ?? hasPendingReviewCard?() ?? false
+    }
+
+    private func effectiveHasActiveConfirmCapsule() -> Bool {
+        contextProvider?.hasActiveConfirmCapsule?() ?? hasActiveConfirmCapsule?() ?? false
     }
 
     private func effectiveIsReplyCorrection(_ text: String) -> Bool {
@@ -2782,7 +2795,10 @@ final class SkydiveRealtimeCoordinator {
     }
 
     private func clearTurnSlots() {
-        for slot in turnSlots.values { slot.watchdog?.cancel() }
+        for slot in turnSlots.values {
+            slot.watchdog?.cancel()
+            slot.completedKeyCleanupTask?.cancel()
+        }
         turnSlots.removeAll()
         turnOrder.removeAll()
         currentTurnKey = nil
@@ -2797,6 +2813,7 @@ final class SkydiveRealtimeCoordinator {
         while turnOrder.count > 16 {
             let evicted = turnOrder.removeFirst()
             turnSlots[evicted]?.watchdog?.cancel()
+            turnSlots[evicted]?.completedKeyCleanupTask?.cancel()
             turnSlots.removeValue(forKey: evicted)
         }
         return created
@@ -3728,6 +3745,7 @@ final class SkydiveRealtimeCoordinator {
             guard let self else { return true }
             if self.effectiveIsHostTaskBusy() { return false }
             if self.effectiveHasPendingReviewCard() { return false }
+            if self.effectiveHasActiveConfirmCapsule() { return false }
             if Self.assistantSurfacePrefilterCues.contains(where: utterance.contains),
                AssistantSurface.request(utterance) != nil {
                 return false
@@ -3743,6 +3761,18 @@ final class SkydiveRealtimeCoordinator {
         lastLiveRouterOutcomeMeta = nil
         liveRouter.hasPendingReviewCard = { [weak self] in
             self?.effectiveHasPendingReviewCard() ?? false
+        }
+        liveRouter.hasActiveConfirmCapsule = { [weak self] in
+            self?.effectiveHasActiveConfirmCapsule() ?? false
+        }
+        liveRouter.onConfirmCapsuleSpeechBegan = { [weak self] ticks in
+            self?.onConfirmCapsuleSpeechBegan?(ticks)
+        }
+        liveRouter.onConfirmCapsuleSpeechUpdate = { [weak self] open, partialOrAwaiting in
+            self?.onConfirmCapsuleSpeechUpdate?(open, partialOrAwaiting)
+        }
+        liveRouter.onConfirmCapsuleVoiceInput = { [weak self] utterance, isFinal, ticks, negationPoisoned in
+            self?.onConfirmCapsuleVoiceInput?(utterance, isFinal, ticks, negationPoisoned)
         }
         liveRouter.hasVisibleReply = { [weak self] in
             self?.contextProvider?.hasVisibleReply?() ?? self?.openAILiveHasVisibleReply?() ?? false
@@ -3947,6 +3977,18 @@ final class SkydiveRealtimeCoordinator {
         let router = OpenAILiveTurnRouter()
         router.hasPendingReviewCard = { [weak self] in
             self?.effectiveHasPendingReviewCard() ?? false
+        }
+        router.hasActiveConfirmCapsule = { [weak self] in
+            self?.effectiveHasActiveConfirmCapsule() ?? false
+        }
+        router.onConfirmCapsuleSpeechBegan = { [weak self] ticks in
+            self?.onConfirmCapsuleSpeechBegan?(ticks)
+        }
+        router.onConfirmCapsuleSpeechUpdate = { [weak self] open, partialOrAwaiting in
+            self?.onConfirmCapsuleSpeechUpdate?(open, partialOrAwaiting)
+        }
+        router.onConfirmCapsuleVoiceInput = { [weak self] utterance, isFinal, ticks, negationPoisoned in
+            self?.onConfirmCapsuleVoiceInput?(utterance, isFinal, ticks, negationPoisoned)
         }
         router.hasRecentReply = { [weak self] in
             self?.contextProvider?.hasRecentReply?() ?? self?.openAILiveHasRecentReply?() ?? false
@@ -4437,6 +4479,11 @@ final class SkydiveRealtimeCoordinator {
     }
 
     private func finalizeTurn(_ turn: TurnSlot, text: String) {
+        guard !turn.completed else {
+            turn.watchdog?.cancel()
+            turn.watchdog = nil
+            return
+        }
         turn.watchdog?.cancel()
         turn.watchdog = nil
         turn.completed = true
@@ -4469,8 +4516,12 @@ final class SkydiveRealtimeCoordinator {
         case "input_audio_buffer.speech_started":
             // If an earlier turn is still waiting for server .completed across a quick breath pause,
             // arm a watchdog on THAT turn without clobbering its partial or cursor!
-            if let prevKey = currentTurnKey, let prev = turnSlots[prevKey], !prev.completed, !prev.partial.trimmed.isEmpty {
-                scheduleTurnWatchdog(prev, ms: 850)
+            if let prevKey = currentTurnKey, let prev = turnSlots[prevKey] {
+                prev.completedKeyCleanupTask?.cancel()
+                prev.completedKeyCleanupTask = nil
+                if !prev.completed, !prev.partial.trimmed.isEmpty {
+                    scheduleTurnWatchdog(prev, ms: 850)
+                }
             }
             let nowAnchor = Timeline.Anchor()
             speechStartAnchor = nowAnchor
@@ -4481,6 +4532,12 @@ final class SkydiveRealtimeCoordinator {
             let key = ((event["item_id"] as? String)?.trimmed).flatMap { $0.isEmpty ? nil : $0 } ?? "turn_\(utteranceSeq)"
             currentTurnKey = key
             let turn = slot(for: key, anchor: nowAnchor)
+            turn.completedKeyCleanupTask?.cancel()
+            turn.completedKeyCleanupTask = nil
+            if effectiveHasActiveConfirmCapsule() {
+                onConfirmCapsuleSpeechBegan?(nowAnchor.ticks)
+                onConfirmCapsuleSpeechUpdate?(true, false)
+            }
             onUtteranceStart?(turn.anchor)
             liveUserTranscript = ""
             if serverResponseActive {
@@ -4492,6 +4549,9 @@ final class SkydiveRealtimeCoordinator {
             let key = resolveTurnKey(from: event, allowCompleted: true)
             let turn = slot(for: key)
             turn.speechStopped = true
+            if effectiveHasActiveConfirmCapsule() {
+                onConfirmCapsuleSpeechUpdate?(false, !turn.completed)
+            }
             if !turn.completed, !turn.partial.trimmed.isEmpty {
                 scheduleTurnWatchdog(turn, ms: 420)
             }
@@ -4501,36 +4561,45 @@ final class SkydiveRealtimeCoordinator {
             let stash = (event["stash"] as? String) ?? ""
             let combined = (fixed + stash).trimmed
             if !combined.isEmpty {
-                let key = resolveTurnKey(from: event, allowCompleted: false)
-                currentTurnKey = key
+                let key = resolveTurnKey(from: event, allowCompleted: true)
                 let turn = slot(for: key)
+                guard !turn.completed else { return }
+                currentTurnKey = key
                 turn.partial = combined
                 liveUserTranscript = combined
                 processStreamingPartial(turn)
-                scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
+                if !turn.completed {
+                    scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
+                }
             }
 
         case "conversation.item.input_audio_transcription.delta":
             if let delta = event["delta"] as? String, !delta.isEmpty {
-                let key = resolveTurnKey(from: event, allowCompleted: false)
-                currentTurnKey = key
+                let key = resolveTurnKey(from: event, allowCompleted: true)
                 let turn = slot(for: key)
+                guard !turn.completed else { return }
+                currentTurnKey = key
                 turn.partial += delta
                 liveUserTranscript = turn.partial
                 processStreamingPartial(turn)
-                scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
+                if !turn.completed {
+                    scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
+                }
             } else {
                 let fixed = (event["text"] as? String) ?? ""
                 let stash = (event["stash"] as? String) ?? ""
                 let combined = (fixed + stash).trimmed
                 if !combined.isEmpty {
-                    let key = resolveTurnKey(from: event, allowCompleted: false)
-                    currentTurnKey = key
+                    let key = resolveTurnKey(from: event, allowCompleted: true)
                     let turn = slot(for: key)
+                    guard !turn.completed else { return }
+                    currentTurnKey = key
                     turn.partial = combined
                     liveUserTranscript = combined
                     processStreamingPartial(turn)
-                    scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
+                    if !turn.completed {
+                        scheduleTurnWatchdog(turn, ms: turn.speechStopped ? 320 : 1350)
+                    }
                 }
             }
 
@@ -4540,6 +4609,8 @@ final class SkydiveRealtimeCoordinator {
             let turn = slot(for: key)
             turn.watchdog?.cancel()
             turn.watchdog = nil
+            turn.completedKeyCleanupTask?.cancel()
+            turn.completedKeyCleanupTask = nil
             let clean = (event["transcript"] as? String ?? "").trimmed
             let fallback = turn.partial.trimmed
             turn.partial = ""
@@ -4552,6 +4623,9 @@ final class SkydiveRealtimeCoordinator {
             // recognition is not permission to act on a half-heard instruction.
             let text = clean.isEmpty ? fallback : clean
             if type == "conversation.item.input_audio_transcription.failed" || text.isEmpty {
+                if effectiveHasActiveConfirmCapsule() {
+                    onConfirmCapsuleSpeechUpdate?(false, false)
+                }
                 if isCurrent, !turn.completed, !turn.emittedEarlyClause {
                     onMetric?("asr.missing", turn.anchor, "语音没有可用的转写")
                     onBanner?("没听清，请再说一次")
@@ -4656,8 +4730,35 @@ final class SkydiveRealtimeCoordinator {
     }
 
     private func processStreamingPartial(_ turn: TurnSlot) {
+        guard !turn.completed else { return }
         let partialText = turn.partial
         onHeard?(partialText)
+        if effectiveHasActiveConfirmCapsule() {
+            onLivePartial?(partialText)
+            if !effectiveHasActiveConfirmCapsule() {
+                turn.completed = true
+                turn.watchdog?.cancel()
+                turn.watchdog = nil
+                turn.partial = ""
+                liveUserTranscript = ""
+                // Keep `currentTurnKey` bound to `turn.key` until `.completed`/`.failed`/next `speech_started`
+                // so trailing item_id-less deltas swallow cleanly, with a 3s bounded cleanup watchdog.
+                turn.completedKeyCleanupTask?.cancel()
+                let key = turn.key
+                turn.completedKeyCleanupTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(3000))
+                    guard !Task.isCancelled,
+                          let self,
+                          self.currentTurnKey == key,
+                          self.turnSlots[key]?.completed == true else {
+                        return
+                    }
+                    self.currentTurnKey = nil
+                    self.liveUserTranscript = ""
+                }
+            }
+            return
+        }
         let pkt = SpeechPacket(text: partialText, parts: [], last: false, sentenceID: nil, sentenceEnded: false)
         let earlyClauses = turn.cursor.update(pkt, settled: false)
         if let live = turn.cursor.livePartial {

@@ -67,6 +67,15 @@ final class RealtimeInterruptBus: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Clears ONLY any pending voice interrupt while strictly preserving any pending
+    /// physical mouse takeover (`pendingTakeoverEpochValue` / `pendingTakeoverSetTicks`).
+    func clearPendingVoiceInterrupt() {
+        lock.lock()
+        pendingVoiceEpochValue = 0
+        pendingVoiceSetTicks = 0
+        lock.unlock()
+    }
+
     var currentVoiceInterruptEpoch: UInt64 {
         lock.lock()
         let v = voiceEpoch
