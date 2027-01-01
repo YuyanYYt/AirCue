@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <defs>
+    <marker id="arch-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#94A3B8"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", Arial, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Crisp White Card Matching benchmark-evolution.png -->
+  <rect x="1" y="1" width="1198" height="318" rx="18" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+
+  <text x="36" y="44" font-size="19" font-weight="700" fill="#111827">AirCue 双端统一实时架构与本地安全边界</text>
+  <text x="1164" y="44" text-anchor="end" font-size="13" fill="#6B7280">macOS 14+ (Swift / Rust)  |  Android 11–16 (Kotlin / Compose)</text>
+
+  <!-- Stage 1: Capture -->
+  <rect x="36" y="72" width="252" height="212" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="162" y="102" text-anchor="middle" font-size="15" font-weight="700" fill="#0F172A">多模态实时采集</text>
+  <rect x="54" y="118" width="216" height="42" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="162" y="144" text-anchor="middle" font-size="13" fill="#334155">WebRTC 音视频 / 流式 ASR</text>
+  <rect x="54" y="170" width="216" height="42" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="162" y="196" text-anchor="middle" font-size="13" fill="#334155">14px 对齐采帧 / 投屏兜底</text>
+  <rect x="54" y="222" width="216" height="44" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="162" y="242" text-anchor="middle" font-size="13" fill="#334155">20Hz 移动追踪 / 时间轴回溯</text>
+  <text x="162" y="258" text-anchor="middle" font-size="11.5" fill="#64748B">AX 控件树 + 开口打断检测</text>
+
+  <line x1="288" y1="178" x2="328" y2="178" stroke="#94A3B8" stroke-width="2" marker-end="url(#arch-arrow)"/>
+
+  <!-- Stage 2: Reasoning -->
+  <rect x="330" y="72" width="264" height="212" rx="14" fill="#F0F7FF" stroke="#93C5FD" stroke-width="1.4"/>
+  <text x="462" y="102" text-anchor="middle" font-size="15" font-weight="700" fill="#0066D6">双通道推理与记忆引擎</text>
+  <rect x="348" y="118" width="228" height="42" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="462" y="144" text-anchor="middle" font-size="13" font-weight="600" fill="#0066D6">gpt-live-1.2 / Omni 全双工</text>
+  <rect x="348" y="170" width="228" height="42" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="462" y="196" text-anchor="middle" font-size="13" fill="#1E293B">共享前缀 KV 缓存 / 按需反思</text>
+  <rect x="348" y="222" width="228" height="44" rx="8" fill="#FFFFFF" stroke="#BFDBFE"/>
+  <text x="462" y="242" text-anchor="middle" font-size="13" fill="#1E293B">官方 GPT 订阅 / 任意视觉模型</text>
+  <text x="462" y="258" text-anchor="middle" font-size="11.5" fill="#64748B">0..1000 与原图像素双坐标系</text>
+
+  <line x1="594" y1="178" x2="634" y2="178" stroke="#94A3B8" stroke-width="2" marker-end="url(#arch-arrow)"/>
+
+  <!-- Stage 3: Security Kernel -->
+  <rect x="636" y="72" width="244" height="212" rx="14" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.4"/>
+  <text x="758" y="102" text-anchor="middle" font-size="15" font-weight="700" fill="#047857">本地安全与隐私边界</text>
+  <rect x="654" y="118" width="208" height="42" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="758" y="144" text-anchor="middle" font-size="13" font-weight="600" fill="#047857">Rust 安全内核 (&lt; 1 ms)</text>
+  <rect x="654" y="170" width="208" height="42" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="758" y="196" text-anchor="middle" font-size="13" fill="#1E293B">不可逆操作拦截 / 双层脱敏</text>
+  <rect x="654" y="222" width="208" height="44" rx="8" fill="#FFFFFF" stroke="#A7F3D0"/>
+  <text x="758" y="242" text-anchor="middle" font-size="13" fill="#1E293B">纯本机密钥隔离存储</text>
+  <text x="758" y="258" text-anchor="middle" font-size="11.5" fill="#64748B">macOS 0600 / Android AES-256</text>
+
+  <line x1="880" y1="178" x2="920" y2="178" stroke="#94A3B8" stroke-width="2" marker-end="url(#arch-arrow)"/>
+
+  <!-- Stage 4: Native Execution -->
+  <rect x="922" y="72" width="242" height="212" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.2"/>
+  <text x="1043" y="102" text-anchor="middle" font-size="15" font-weight="700" fill="#0F172A">原生执行与闭环核验</text>
+  <rect x="940" y="118" width="206" height="42" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="1043" y="144" text-anchor="middle" font-size="13" fill="#334155">120fps 虚拟指针 / 键鼠派发</text>
+  <rect x="940" y="170" width="206" height="42" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="1043" y="196" text-anchor="middle" font-size="13" fill="#334155">既可点也可圈透明屏幕标注</text>
+  <rect x="940" y="222" width="206" height="44" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <text x="1043" y="242" text-anchor="middle" font-size="13" fill="#334155">Android 无障碍悬浮胶囊</text>
+  <text x="1043" y="258" text-anchor="middle" font-size="11.5" fill="#64748B">操作后结果核验 / Esc 急停</text>
+</svg>

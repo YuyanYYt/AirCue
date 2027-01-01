@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560">
+  <defs>
+    <linearGradient id="grad-aircue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#007AFF"/>
+    </linearGradient>
+    <linearGradient id="grad-aircue-v" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#007AFF"/>
+    </linearGradient>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", Arial, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Crisp White Card Matching Author's benchmark-evolution.png -->
+  <rect x="1" y="1" width="1198" height="558" rx="18" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="48" font-size="22" font-weight="700" fill="#111827">主流 Skydive 与开源桌面智能体横向对比（Skydive-Arena 核心 5 题）</text>
+  <rect x="862" y="23" width="302" height="34" rx="17" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="1013" y="45" text-anchor="middle" font-size="14" font-weight="600" fill="#0066D6">AirCue v0.7.1：855.2 分（核心 5 题开源第一）</text>
+  <text x="36" y="76" font-size="14" fill="#6B7280">AirCue、MiniSkydive、Baseline CUA、Open-Skydive、Freefall 使用 DeepSeek-V4.1-Flash，其余项目使用各自模型。</text>
+
+  <!-- Center Vertical Divider -->
+  <line x1="554" y1="108" x2="554" y2="486" stroke="#EEF2F6" stroke-width="1.5"/>
+
+  <!-- ==================== LEFT PANEL: CORE 5 RANKING ==================== -->
+  <text x="36" y="126" font-size="15" font-weight="600" fill="#374151">核心 5 题平均分排名（满分 1000）</text>
+
+  <!-- Subtle X-axis guide lines (barX=188, maxW=276) -->
+  <line x1="188" y1="142" x2="188" y2="466" stroke="#F1F5F9" stroke-width="1"/>
+  <line x1="257" y1="142" x2="257" y2="466" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="326" y1="142" x2="326" y2="466" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="395" y1="142" x2="395" y2="466" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="464" y1="142" x2="464" y2="466" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Row 1: Skydive (Closed Ref) 938.4 -->
+  <text x="176" y="162" text-anchor="end" font-size="13" font-weight="600" fill="#64748B">Skydive</text>
+  <text x="176" y="176" text-anchor="end" font-size="11" fill="#94A3B8">闭源专有参考</text>
+  <rect x="188" y="152" width="259" height="22" rx="6" fill="#CBD5E1"/>
+  <text x="456" y="168" font-size="13" font-weight="600" fill="#64748B">938.4</text>
+
+  <!-- Row 2: AirCue v0.7.1 (Highlighted) 855.2 -->
+  <rect x="26" y="186" width="508" height="44" rx="10" fill="#F0F7FF" stroke="#93C5FD" stroke-width="1.2"/>
+  <text x="176" y="205" text-anchor="end" font-size="13.5" font-weight="700" fill="#0066D6">AirCue v0.7.1</text>
+  <text x="176" y="220" text-anchor="end" font-size="11" fill="#3B82F6">开源原生桌面助手</text>
+  <rect x="188" y="196" width="236" height="24" rx="6" fill="url(#grad-aircue)"/>
+  <text x="434" y="213" font-size="14" font-weight="700" fill="#0066D6">855.2</text>
+
+  <!-- Row 3: MiniSkydive 620.0 -->
+  <text x="176" y="250" text-anchor="end" font-size="13" font-weight="600" fill="#1F2937">MiniSkydive</text>
+  <text x="176" y="264" text-anchor="end" font-size="11" fill="#94A3B8">南京大学 MiG-NJU</text>
+  <rect x="188" y="241" width="171.1" height="22" rx="6" fill="#F97316"/>
+  <text x="368" y="257" font-size="13" font-weight="600" fill="#1F2937">620.0</text>
+
+  <!-- Row 4: Baseline CUA 474.8 -->
+  <text x="176" y="294" text-anchor="end" font-size="13" font-weight="500" fill="#374151">Baseline CUA</text>
+  <rect x="188" y="280" width="131.0" height="20" rx="5" fill="#64748B"/>
+  <text x="328" y="295" font-size="13" font-weight="500" fill="#4B5563">474.8</text>
+
+  <!-- Row 5: Open-Skydive 400.2 -->
+  <text x="176" y="334" text-anchor="end" font-size="13" font-weight="500" fill="#374151">Open-Skydive</text>
+  <rect x="188" y="320" width="110.5" height="20" rx="5" fill="#64748B"/>
+  <text x="308" y="335" font-size="13" font-weight="500" fill="#4B5563">400.2</text>
+
+  <!-- Row 6: Freefall 354.4 -->
+  <text x="176" y="374" text-anchor="end" font-size="13" font-weight="500" fill="#374151">Freefall</text>
+  <rect x="188" y="360" width="97.8" height="20" rx="5" fill="#64748B"/>
+  <text x="295" y="375" font-size="13" font-weight="500" fill="#4B5563">354.4</text>
+
+  <!-- Row 7: GUI-Owl-1.5 86.6 -->
+  <text x="176" y="414" text-anchor="end" font-size="13" font-weight="500" fill="#6B7280">GUI-Owl-1.5</text>
+  <rect x="188" y="400" width="23.9" height="19" rx="5" fill="#94A3B8"/>
+  <text x="220" y="414" font-size="12.5" fill="#6B7280">86.6</text>
+
+  <!-- Row 8: OpenCUA 53.6 -->
+  <text x="176" y="452" text-anchor="end" font-size="13" font-weight="500" fill="#6B7280">OpenCUA</text>
+  <rect x="188" y="438" width="14.8" height="19" rx="5" fill="#94A3B8"/>
+  <text x="211" y="452" font-size="12.5" fill="#6B7280">53.6</text>
+
+  <!-- X-axis ticks -->
+  <text x="188" y="482" text-anchor="middle" font-size="11.5" fill="#9CA3AF">0</text>
+  <text x="257" y="482" text-anchor="middle" font-size="11.5" fill="#9CA3AF">250</text>
+  <text x="326" y="482" text-anchor="middle" font-size="11.5" fill="#9CA3AF">500</text>
+  <text x="395" y="482" text-anchor="middle" font-size="11.5" fill="#9CA3AF">750</text>
+  <text x="464" y="482" text-anchor="middle" font-size="11.5" fill="#9CA3AF">1000</text>
+
+  <!-- ==================== RIGHT PANEL: 5 TASKS GROUPED BARS ==================== -->
+  <text x="582" y="126" font-size="15" font-weight="600" fill="#374151">核心 5 题分项对比（标注 AirCue 与 MiniSkydive）</text>
+
+  <!-- Legend -->
+  <rect x="582" y="143" width="11" height="11" rx="3" fill="#CBD5E1"/>
+  <text x="598" y="153" font-size="12" fill="#6B7280">Skydive (闭源)</text>
+  <rect x="692" y="143" width="11" height="11" rx="3" fill="#007AFF"/>
+  <text x="708" y="153" font-size="12" font-weight="600" fill="#1F2937">AirCue v0.7.1</text>
+  <rect x="798" y="143" width="11" height="11" rx="3" fill="#F97316"/>
+  <text x="814" y="153" font-size="12" fill="#6B7280">MiniSkydive</text>
+  <rect x="896" y="143" width="11" height="11" rx="3" fill="#64748B"/>
+  <text x="912" y="153" font-size="12" fill="#6B7280">Baseline CUA</text>
+  <rect x="1004" y="143" width="11" height="11" rx="3" fill="#10B981"/>
+  <text x="1020" y="153" font-size="12" fill="#6B7280">Open-Skydive</text>
+
+  <!-- Y-axis gridlines (top=188 -> 1000, bot=438 -> 0, scale=0.25 px/pt) -->
+  <line x1="622" y1="188" x2="1162" y2="188" stroke="#F1F5F9" stroke-width="1"/>
+  <line x1="622" y1="250.5" x2="1162" y2="250.5" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="622" y1="313" x2="1162" y2="313" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="622" y1="375.5" x2="1162" y2="375.5" stroke="#F1F5F9" stroke-width="1" stroke-dasharray="3 3"/>
+  <line x1="622" y1="438" x2="1162" y2="438" stroke="#E5E7EB" stroke-width="1.2"/>
+
+  <text x="612" y="192" text-anchor="end" font-size="11.5" fill="#9CA3AF">1000</text>
+  <text x="612" y="254.5" text-anchor="end" font-size="11.5" fill="#9CA3AF">750</text>
+  <text x="612" y="317" text-anchor="end" font-size="11.5" fill="#9CA3AF">500</text>
+  <text x="612" y="379.5" text-anchor="end" font-size="11.5" fill="#9CA3AF">250</text>
+  <text x="612" y="442" text-anchor="end" font-size="11.5" fill="#9CA3AF">0</text>
+
+  <!-- Group 1: B1 That (center=676, bars at 636,653,670,687,704, w=14) -> [994, 987, 330, 130, 128] -->
+  <rect x="636" y="189.5" width="14" height="248.5" rx="3" fill="#CBD5E1"/>
+  <rect x="653" y="191.3" width="14" height="246.7" rx="3" fill="url(#grad-aircue-v)"/>
+  <text x="660" y="184" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0066D6">987</text>
+  <rect x="670" y="355.5" width="14" height="82.5" rx="3" fill="#F97316"/>
+  <text x="677" y="349" text-anchor="middle" font-size="11" font-weight="600" fill="#EA580C">330</text>
+  <rect x="687" y="405.5" width="14" height="32.5" rx="3" fill="#64748B"/>
+  <rect x="704" y="406.0" width="14" height="32.0" rx="3" fill="#10B981"/>
+  <text x="677" y="460" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1F2937">B1 That</text>
+  <text x="677" y="476" text-anchor="middle" font-size="11" fill="#9CA3AF">起音时序</text>
+
+  <!-- Group 2: C1 Stop (center=784, bars at 744,761,778,795,812) -> [972, 837, 680, 347, 742] -->
+  <rect x="744" y="195.0" width="14" height="243.0" rx="3" fill="#CBD5E1"/>
+  <rect x="761" y="228.8" width="14" height="209.2" rx="3" fill="url(#grad-aircue-v)"/>
+  <text x="768" y="222" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0066D6">837</text>
+  <rect x="778" y="268.0" width="14" height="170.0" rx="3" fill="#F97316"/>
+  <text x="785" y="261" text-anchor="middle" font-size="11" font-weight="600" fill="#EA580C">680</text>
+  <rect x="795" y="351.3" width="14" height="86.7" rx="3" fill="#64748B"/>
+  <rect x="812" y="252.5" width="14" height="185.5" rx="3" fill="#10B981"/>
+  <text x="785" y="460" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1F2937">C1 Stop</text>
+  <text x="785" y="476" text-anchor="middle" font-size="11" fill="#9CA3AF">语音叫停</text>
+
+  <!-- Group 3: C2 Studio (center=892, bars at 852,869,886,903,920) -> [938, 864, 889, 841, 306] -->
+  <rect x="852" y="203.5" width="14" height="234.5" rx="3" fill="#CBD5E1"/>
+  <rect x="869" y="222.0" width="14" height="216.0" rx="3" fill="url(#grad-aircue-v)"/>
+  <text x="872" y="216" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0066D6">864</text>
+  <rect x="886" y="215.8" width="14" height="222.2" rx="3" fill="#F97316"/>
+  <text x="899" y="206" text-anchor="middle" font-size="11" font-weight="600" fill="#EA580C">889</text>
+  <rect x="903" y="227.8" width="14" height="210.2" rx="3" fill="#64748B"/>
+  <rect x="920" y="361.5" width="14" height="76.5" rx="3" fill="#10B981"/>
+  <text x="893" y="460" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1F2937">C2 Studio</text>
+  <text x="893" y="476" text-anchor="middle" font-size="11" fill="#9CA3AF">画布协作</text>
+
+  <!-- Group 4: E2 Desk (center=1000, bars at 960,977,994,1011,1028) -> [989, 961, 924, 847, 636] -->
+  <rect x="960" y="190.8" width="14" height="247.2" rx="3" fill="#CBD5E1"/>
+  <rect x="977" y="197.8" width="14" height="240.2" rx="3" fill="url(#grad-aircue-v)"/>
+  <text x="984" y="191" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0066D6">961</text>
+  <rect x="994" y="207.0" width="14" height="231.0" rx="3" fill="#F97316"/>
+  <text x="1004" y="201" text-anchor="middle" font-size="11" font-weight="600" fill="#EA580C">924</text>
+  <rect x="1011" y="226.3" width="14" height="211.7" rx="3" fill="#64748B"/>
+  <rect x="1028" y="279.0" width="14" height="159.0" rx="3" fill="#10B981"/>
+  <text x="1001" y="460" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1F2937">E2 Desk</text>
+  <text x="1001" y="476" text-anchor="middle" font-size="11" fill="#9CA3AF">电子表格</text>
+
+  <!-- Group 5: E3 Mask (center=1108, bars at 1068,1085,1102,1119,1136) -> [799, 627, 277, 209, 189] -->
+  <rect x="1068" y="238.3" width="14" height="199.7" rx="3" fill="#CBD5E1"/>
+  <rect x="1085" y="281.3" width="14" height="156.7" rx="3" fill="url(#grad-aircue-v)"/>
+  <text x="1092" y="274" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0066D6">627</text>
+  <rect x="1102" y="368.8" width="14" height="69.2" rx="3" fill="#F97316"/>
+  <text x="1109" y="362" text-anchor="middle" font-size="11" font-weight="600" fill="#EA580C">277</text>
+  <rect x="1119" y="385.8" width="14" height="52.2" rx="3" fill="#64748B"/>
+  <rect x="1136" y="390.8" width="14" height="47.2" rx="3" fill="#10B981"/>
+  <text x="1109" y="460" text-anchor="middle" font-size="12.5" font-weight="600" fill="#1F2937">E3 Mask</text>
+  <text x="1109" y="476" text-anchor="middle" font-size="11" fill="#9CA3AF">动态遮挡</text>
+
+  <!-- Footer -->
+  <line x1="36" y1="504" x2="1164" y2="504" stroke="#EEF2F6" stroke-width="1.2"/>
+  <text x="36" y="534" font-size="12.5" fill="#6B7280">基准出处：Skydive-Arena（南京大学 MiG-NJU / MiniSkydive，arXiv:2612.35593）</text>
+  <text x="1164" y="534" text-anchor="end" font-size="12.5" fill="#6B7280">AirCue v0.7.1 领先 MiniSkydive +235.2 分 · B1 / C1 / E2 / E3 四项开源第一 · 含 D1/D2 七题均分 735.6</text>
+</svg>
