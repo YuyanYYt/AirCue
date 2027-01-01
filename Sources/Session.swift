@@ -654,13 +654,31 @@ final class Session: ObservableObject {
         case .confirm:
             clearConfirmCapsuleSpeechPauseAndVoiceInterrupt()
             _ = onConfirmCapsuleVoiceDecision?(.confirm)
+            measure(
+                "confirm_capsule.voice_confirm",
+                .init(),
+                "语音确认胶囊：confirm",
+                details: ["action": "confirm", "final": isFinal ? "1" : "0"]
+            )
         case .cancel:
             _ = onConfirmCapsuleVoiceDecision?(.cancel)
+            measure(
+                "confirm_capsule.voice_confirm",
+                .init(),
+                "语音确认胶囊：cancel",
+                details: ["action": "cancel", "final": isFinal ? "1" : "0"]
+            )
         case .steer(let text):
             let resolved = onConfirmCapsuleVoiceDecision?(.steer(text)) ?? false
             if resolved {
                 confirmCapsuleSteerDeferredToVoiceRouter = (generation: state.generation, utterance: text)
             }
+            measure(
+                "confirm_capsule.voice_confirm",
+                .init(),
+                "语音确认胶囊：steer",
+                details: ["action": "steer", "final": isFinal ? "1" : "0"]
+            )
         case .ignore:
             if isFinal {
                 clearConfirmCapsuleSpeechPauseAndVoiceInterrupt()
@@ -779,6 +797,7 @@ final class Session: ObservableObject {
     private static let maxDraftedTableKeys = 32
     private var lastLiveMemoryEpoch: UInt64 = 0
     var lastRoutedContinuationMode: TaskContinuationMode = .newTopicPivot
+    private var priorThreadWasCompletedBeforeRoute: Bool = false
     var pendingRouteUtterance: String? = nil
     private var bgOCRPrewarm: (pid: pid_t, windowID: CGWindowID, alignment: ClickAlignment)? = nil
     private let shellController = ActiveShellController()
@@ -1359,6 +1378,10 @@ final class Session: ObservableObject {
         return vaultNames.contains(where: { lower.contains($0) })
     }
 
+    private nonisolated static let excludedStealthRoles: Set<String> = [
+        "AXSwitch", "AXCheckBox", "AXDisclosureTriangle", "AXRadioButton"
+    ]
+
     /// Strict predicate gating `StealthFallbackCache.recordUnchangedSubFrameClick`:
     /// only strictly non-destructive, non-toggle, Tier-0 clicks may be promoted to hover-primed dwell.
     nonisolated static func isNonDestructiveStealthClick(
@@ -1368,8 +1391,10 @@ final class Session: ObservableObject {
         sending: Bool,
         isItemDelete: Bool,
         effectiveRisk: RiskLevel,
-        confirmationTier: ActionConfirmationTier
+        confirmationTier: ActionConfirmationTier,
+        focusedRole: String = ""
     ) -> Bool {
+        _ = focusedRole
         guard [.click, .clickElement].contains(action.kind),
               !sending,
               !isItemDelete,
@@ -1377,7 +1402,7 @@ final class Session: ObservableObject {
               confirmationTier == .fastPass else {
             return false
         }
-        if role == "AXSwitch" || role == "AXCheckBox" {
+        if Self.excludedStealthRoles.contains(role) {
             return false
         }
         let lower = label.trimmed.lowercased()
@@ -1388,6 +1413,478 @@ final class Session: ObservableObject {
             }
         }
         return true
+    }
+
+    /// Promotes a sub-frame click cell into `StealthFallbackCache` when the click produced either
+    /// `.unchanged` or a low-delta non-substantive `AXWebArea -> AXComboBox` focus shift (`cr < 0.015`).
+    nonisolated static func shouldPromoteStealthFallback(
+        for feedback: ActionFeedback,
+        before: Observation? = nil,
+        after: Observation? = nil
+    ) -> Bool {
+        guard !feedback.wasCompactPopoverToggle else {
+            return false
+        }
+        if feedback.evidence == .unchanged {
+            return true
+        }
+        if let before, let after,
+           before.ax.focusedRole == "AXWebArea",
+           after.ax.focusedRole == "AXComboBox",
+           feedback.change < 0.015,
+           feedback.progressTier != .substantive {
+            return true
+        }
+        return false
+    }
+
+    /// Per-run surface commit context tracked symmetrically across `stream.action` and normal dispatch.
+    /// Keeps a PID-scoped `CMD+L`/`CMD+T` latch resilient to transient browser `windowID` flicker,
+    /// and a slim `(pid, windowID)`-scoped `formInputTouchedKey` strictly excluded from omnibox/search typing.
+    struct SurfaceCommitContext: Equatable, Sendable {
+        struct FormSurfaceKey: Equatable, Sendable {
+            let pid: pid_t
+            let windowID: CGWindowID
+        }
+
+        var cmdLPid: pid_t = 0
+        var cmdLStep: Int = -10
+        var formInputTouchedKey: FormSurfaceKey? = nil
+
+        func isCmdLLatchActive(for frame: Observation, atStep currentStep: Int) -> Bool {
+            cmdLPid > 0
+                && frame.pid == cmdLPid
+                && currentStep >= cmdLStep
+                && (currentStep - cmdLStep) <= 4
+        }
+
+        func isFormInputTouched(for frame: Observation) -> Bool {
+            guard let key = formInputTouchedKey else { return false }
+            return key.pid == frame.pid && key.windowID == frame.windowID
+        }
+
+        private static let cmdLClearingChords: Set<String> = [
+            "ESC", "TAB", "SHIFT+TAB", "CTRL+TAB", "F6", "SHIFT+F6"
+        ]
+
+        mutating func reconcileSurface(with frame: Observation) {
+            if cmdLPid > 0 {
+                let focusConfirmedInWebArea = frame.ax.axReadable
+                    && frame.ax.axFocusQueryClean
+                    && frame.ax.focusAncestryResolved
+                    && frame.ax.focusedInsideWebArea
+                if frame.pid != cmdLPid || focusConfirmedInWebArea {
+                    cmdLPid = 0
+                    cmdLStep = -10
+                }
+            }
+            if let key = formInputTouchedKey,
+               key.pid != frame.pid || key.windowID != frame.windowID {
+                formInputTouchedKey = nil
+            }
+        }
+
+        mutating func recordDispatchedAction(
+            _ action: Action,
+            in frame: Observation,
+            atStep currentStep: Int,
+            point: CGPoint?,
+            hit: AXItem?,
+            item: AXItem?,
+            isBrowserBundle: Bool
+        ) {
+            reconcileSurface(with: frame)
+            switch action.kind {
+            case .key:
+                let upperKeys = (action.keys ?? []).map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+                let chord = LiveOperation.normalizedChord(upperKeys)
+                if upperKeys.contains("ESC")
+                    || upperKeys.contains("ESCAPE")
+                    || chord.map({ Self.cmdLClearingChords.contains($0) }) == true {
+                    cmdLPid = 0
+                    cmdLStep = -10
+                } else if isBrowserBundle && (chord == "CMD+L" || chord == "CMD+T") {
+                    cmdLPid = frame.pid
+                    cmdLStep = currentStep
+                }
+            case .click, .clickElement:
+                if cmdLPid > 0 && frame.pid == cmdLPid,
+                   let pt = point,
+                   Self.isClickInsideWebContentBelowTopChrome(point: pt, in: frame, hit: hit, item: item) {
+                    cmdLPid = 0
+                    cmdLStep = -10
+                }
+            case .text, .pasteText:
+                let cmdLActive = isCmdLLatchActive(for: frame, atStep: currentStep)
+                if !Self.isOmniboxOrSearchInput(frame: frame, isBrowserBundle: isBrowserBundle, cmdLLatchActive: cmdLActive),
+                   Self.isEditableFormInput(frame: frame) {
+                    formInputTouchedKey = FormSurfaceKey(
+                        pid: frame.pid,
+                        windowID: frame.windowID
+                    )
+                }
+            default:
+                break
+            }
+        }
+
+        private static func isClickInsideWebContentBelowTopChrome(
+            point: CGPoint,
+            in frame: Observation,
+            hit: AXItem?,
+            item: AXItem?
+        ) -> Bool {
+            let win = frame.effectiveWindowBounds.isEmpty ? frame.bounds : frame.effectiveWindowBounds
+            guard !win.isNull, !win.isEmpty else { return false }
+            if hit?.windowControl == true || item?.windowControl == true {
+                return false
+            }
+            let webRect: CGRect? = {
+                if let wa = frame.ax.webAreaFrame, !wa.isNull, !wa.isEmpty {
+                    return wa
+                }
+                return frame.ax.items
+                    .first(where: { $0.role == "AXWebArea" && !$0.frame.isNull && !$0.frame.isEmpty })?
+                    .frame
+            }()
+            if let webRect, webRect.minY > win.minY + 24.0 {
+                return webRect.contains(point) && point.y > webRect.minY + 6.0
+            }
+            let topChromeCeiling = min(160.0, max(100.0, win.height * 0.20))
+            return point.y > win.minY + topChromeCeiling
+        }
+
+        private static func isOmniboxOrSearchInput(
+            frame: Observation,
+            isBrowserBundle: Bool,
+            cmdLLatchActive: Bool
+        ) -> Bool {
+            if frame.ax.focusedRole == "AXSearchField" {
+                return true
+            }
+            let focusOutsideWebVerified = frame.ax.axReadable
+                && frame.ax.axFocusQueryClean
+                && frame.ax.focusAncestryResolved
+                && !frame.ax.focusedInsideWebArea
+            let meta = (frame.ax.focusedLabel + " " + frame.ax.focusedIdentifier).trimmed.lowercased()
+            let searchOrAddressTokens = [
+                "搜索", "查找", "筛选", "过滤", "检索", "地址", "网址", "智能搜索",
+                "search", "find", "filter", "address", "location bar", "url", "omnibox", "unifiedfield"
+            ]
+            if isBrowserBundle && focusOutsideWebVerified && !frame.ax.hasModalOrSheet {
+                if cmdLLatchActive || frame.ax.focusedInToolbar {
+                    return true
+                }
+                if let fRect = frame.ax.focusedFrame, !fRect.isNull, !fRect.isEmpty {
+                    let win = frame.effectiveWindowBounds.isEmpty ? frame.bounds : frame.effectiveWindowBounds
+                    if BrowserSearch.addressShape(
+                        label: frame.ax.focusedLabel,
+                        identifier: frame.ax.focusedIdentifier,
+                        rect: fRect,
+                        in: win,
+                        toolbar: frame.ax.focusedInToolbar,
+                        afterShortcut: cmdLLatchActive
+                    ) {
+                        return true
+                    }
+                }
+            }
+            if !meta.isEmpty && searchOrAddressTokens.contains(where: { meta.contains($0) }) {
+                let pureSearchTokens = ["搜索", "查找", "筛选", "过滤", "检索", "search", "find", "filter"]
+                if pureSearchTokens.contains(where: { meta.contains($0) }) {
+                    return true
+                }
+                if focusOutsideWebVerified && !frame.ax.hasModalOrSheet {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private static func isEditableFormInput(frame: Observation) -> Bool {
+            if frame.ax.focusedIsSecureTextField
+                || frame.ax.focusedRole == kAXSecureTextFieldSubrole
+                || frame.ax.focusedSubrole == kAXSecureTextFieldSubrole {
+                return false
+            }
+            if ["AXTextField", "AXTextArea", "AXComboBox"].contains(frame.ax.focusedRole) {
+                return true
+            }
+            if frame.ax.focusedEditableAncestor || frame.ax.focusedIsEditable == true {
+                return true
+            }
+            return frame.ax.hasModalOrSheet
+        }
+    }
+
+    private nonisolated static let browserAddressCueTokens: [String] = [
+        "地址", "网址", "智能搜索", "address", "location bar",
+        "url", "omnibox", "smart search", "unifiedfield"
+    ]
+
+    /// Leaf-locked cache of macOS LaunchServices HTTPS handler bundle identifiers (`< 0.5us` after warm-up).
+    private final class HTTPSHandlerBundleCache: @unchecked Sendable {
+        static let shared = HTTPSHandlerBundleCache()
+        private let lock = NSLock()
+        private var cachedBundleIDs: Set<String>? = nil
+
+        func contains(_ bundleID: String) -> Bool {
+            let normalized = bundleID.trimmed.lowercased()
+            guard !normalized.isEmpty else { return false }
+            if let cached = lock.withLock({ cachedBundleIDs }) {
+                return cached.contains(normalized)
+            }
+            let discovered: Set<String> = {
+                guard let probeURL = URL(string: "https://example.com") else { return [] }
+                let appURLs = NSWorkspace.shared.urlsForApplications(toOpen: probeURL)
+                var ids = Set<String>()
+                ids.reserveCapacity(appURLs.count)
+                for appURL in appURLs {
+                    if let bid = Bundle(url: appURL)?.bundleIdentifier?.trimmed.lowercased(), !bid.isEmpty {
+                        ids.insert(bid)
+                    }
+                }
+                return ids
+            }()
+            return lock.withLock {
+                if cachedBundleIDs == nil {
+                    cachedBundleIDs = discovered
+                }
+                return cachedBundleIDs?.contains(normalized) ?? false
+            }
+        }
+    }
+
+    private func isBrowserBundle(for frame: Observation) -> Bool {
+        if let matched = apps.first(where: { $0.id == frame.bundle }) {
+            return matched.webCapable
+        }
+        if currentTarget?.id == frame.bundle, currentTarget?.webCapable == true {
+            return true
+        }
+        return HTTPSHandlerBundleCache.shared.contains(frame.bundle)
+    }
+
+    /// 5-way structural conjunction proving a plain `RETURN` targets a browser's native
+    /// top-chrome address bar (never an in-page web chat composer, form, or modal dialog).
+    nonisolated static func isBrowserAddressBarNavigation(
+        action: Action,
+        frame: Observation,
+        isBrowserBundle: Bool,
+        reviewLabel: String = "",
+        cmdLLatchActive: Bool = false,
+        latestInput: String = ""
+    ) -> Bool {
+        // 1. Plain RETURN in a browser bundle (rejects CMD/CTRL/SHIFT/ALT+RETURN and other chords).
+        guard isBrowserBundle,
+              action.kind == .key,
+              let rawKeys = action.keys, !rawKeys.isEmpty else {
+            return false
+        }
+        let keys = rawKeys.map(\.trimmed).filter { !$0.isEmpty }
+        guard LiveOperation.normalizedChord(keys) == "RETURN" else { return false }
+
+        // 2. Single-line non-secure native text/search/combo input without editable-ancestor composer.
+        guard ["AXTextField", "AXSearchField", "AXComboBox"].contains(frame.ax.focusedRole),
+              !frame.ax.focusedEditableAncestor,
+              !frame.ax.focusedIsSecureTextField,
+              frame.ax.focusedRole != kAXSecureTextFieldSubrole,
+              frame.ax.focusedSubrole != kAXSecureTextFieldSubrole,
+              !frame.ax.secure else {
+            return false
+        }
+
+        // 3. Strictly outside web content (`AXWebArea`) with verified focus ancestry, and outside modal/sheet overlays.
+        guard frame.ax.axReadable,
+              frame.ax.axFocusQueryClean,
+              frame.ax.focusAncestryResolved,
+              !frame.ax.focusedInsideWebArea,
+              !frame.ax.hasModalOrSheet else {
+            return false
+        }
+
+        // 4. Top-chrome geometry gate above `webAreaFrame` (or strict `cmdLLatchActive && focusedInToolbar` if frame unavailable).
+        let win = frame.effectiveWindowBounds.isEmpty ? frame.bounds : frame.effectiveWindowBounds
+        guard !win.isNull, !win.isEmpty else { return false }
+        let webAreaRect: CGRect? = {
+            if let wa = frame.ax.webAreaFrame, !wa.isNull, !wa.isEmpty {
+                return wa
+            }
+            return frame.ax.items
+                .first(where: { $0.role == "AXWebArea" && !$0.frame.isNull && !$0.frame.isEmpty })?
+                .frame
+        }()
+        if let fRect = frame.ax.focusedFrame, !fRect.isNull, !fRect.isEmpty {
+            let validSize = fRect.height <= 56.0 && fRect.width >= 112.0
+            let inTopChromeBand = validSize
+                && (fRect.midY - win.minY) <= min(160.0, max(100.0, win.height * 0.20))
+            if let wa = webAreaRect,
+               wa.minY > win.minY + 24.0,
+               fRect.maxX > wa.minX && fRect.minX < wa.maxX {
+                guard validSize && fRect.maxY <= wa.minY + 6.0 else {
+                    return false
+                }
+            } else {
+                guard inTopChromeBand else {
+                    return false
+                }
+            }
+        } else {
+            guard cmdLLatchActive && frame.ax.focusedInToolbar else {
+                return false
+            }
+        }
+
+        // 5. Positive browser-chrome proof (`latestInput` alone is never sufficient; `reviewLabel` is OS-only).
+        _ = latestInput
+        let addressShapeMatch: Bool = {
+            guard let fRect = frame.ax.focusedFrame, !fRect.isNull, !fRect.isEmpty else { return false }
+            return BrowserSearch.addressShape(
+                label: frame.ax.focusedLabel,
+                identifier: frame.ax.focusedIdentifier,
+                rect: fRect,
+                in: win,
+                toolbar: frame.ax.focusedInToolbar,
+                afterShortcut: cmdLLatchActive
+            )
+        }()
+        let combinedMeta = [frame.ax.focusedLabel, frame.ax.focusedIdentifier, reviewLabel]
+            .map(\.trimmed)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+        let hasAddressCue = !combinedMeta.isEmpty
+            && browserAddressCueTokens.contains(where: { combinedMeta.contains($0) })
+        return frame.ax.focusedInToolbar || addressShapeMatch || cmdLLatchActive || hasAddressCue
+    }
+
+    /// Non-blocking `< 3us` credential-domain surface detector shared across normal and streaming paths.
+    nonisolated static func detectSensitiveActionContext(
+        frame: Observation,
+        completedLines: [VisualSearch.Line]?,
+        cachedLines: [VisibleTextLine]?
+    ) -> SensitiveActionContext {
+        if IrreversibleActionClassifier.containsCredentialDomainCue(in: frame.ax.windowTitle)
+            || IrreversibleActionClassifier.containsCredentialDomainCue(in: frame.ax.focusedLabel) {
+            return .credentialProvisioning
+        }
+        if frame.ax.readouts.contains(where: \.hasCredentialCue) {
+            return .credentialProvisioning
+        }
+        for item in frame.ax.items where !item.windowControl && !item.isProtectedInput {
+            if IrreversibleActionClassifier.containsCredentialDomainCue(in: item.label) {
+                return .credentialProvisioning
+            }
+        }
+        if let completedLines {
+            for line in completedLines.prefix(32) {
+                if IrreversibleActionClassifier.containsCredentialDomainCue(in: line.value) {
+                    return .credentialProvisioning
+                }
+            }
+        }
+        if let cachedLines {
+            for line in cachedLines.prefix(32) {
+                if IrreversibleActionClassifier.containsCredentialDomainCue(in: line.text) {
+                    return .credentialProvisioning
+                }
+            }
+        }
+        return .none
+    }
+
+    nonisolated static func hasSiblingCancelControl(
+        near clickPoint: CGPoint,
+        in frame: Observation,
+        completedLines: [VisualSearch.Line]?
+    ) -> Bool {
+        enum CancelKind { case cancel, close }
+        func classifyCancelLabel(_ raw: String) -> CancelKind? {
+            let trimmed = raw.trimmed
+            guard !trimmed.isEmpty, trimmed.count <= 16 else { return nil }
+            if trimmed == "取消" { return .cancel }
+            if trimmed == "关闭" { return .close }
+            let lower = trimmed.lowercased()
+            if lower == "cancel" { return .cancel }
+            if lower == "close" { return .close }
+            return nil
+        }
+        func isWithinSiblingProximity(_ rect: CGRect, kind: CancelKind) -> Bool {
+            let dx = abs(rect.midX - clickPoint.x)
+            let dy = abs(rect.midY - clickPoint.y)
+            switch kind {
+            case .cancel:
+                let sameRow = dy <= 24.0 && dx <= 180.0
+                let stacked = dx <= 64.0 && dy <= 60.0
+                return sameRow || stacked
+            case .close:
+                return dy <= 24.0 && dx <= 180.0
+            }
+        }
+        for item in frame.ax.items where !item.windowControl && !item.frame.isNull && !item.frame.isEmpty {
+            guard !item.frame.contains(clickPoint),
+                  let kind = classifyCancelLabel(item.label) else {
+                continue
+            }
+            if isWithinSiblingProximity(item.frame, kind: kind) {
+                return true
+            }
+        }
+        if let completedLines {
+            for line in completedLines where line.confidence >= 0.3 && !line.rect.isNull && !line.rect.isEmpty {
+                guard !line.rect.insetBy(dx: -4.0, dy: -4.0).contains(clickPoint),
+                      let kind = classifyCancelLabel(line.value) else {
+                    continue
+                }
+                if isWithinSiblingProximity(line.rect, kind: kind) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated static func detectModalOrFormCommit(
+        action: Action,
+        point: CGPoint?,
+        frame: Observation,
+        formInputTouchedMatchesCurrentSurface: Bool,
+        completedLines: [VisualSearch.Line]?
+    ) -> Bool {
+        if frame.ax.hasModalOrSheet || formInputTouchedMatchesCurrentSurface {
+            return true
+        }
+        if [.click, .clickElement].contains(action.kind), let clickPt = point {
+            return hasSiblingCancelControl(near: clickPt, in: frame, completedLines: completedLines)
+        }
+        return false
+    }
+
+    /// Captures a local `88x48` luma verification patch centered at `point` using a fresh `100x64pt`
+    /// native ROI capture when available (fallback to `obs.picture.patch`). Used symmetrically pre-
+    /// and post-capsule so `Picture.samePatch` always compares identical geometry and scale.
+    private func captureLocalVerifyPatch(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowBounds: CGRect,
+        at point: CGPoint,
+        in obs: Observation
+    ) async -> (bytes: [UInt8], fromNativeROI: Bool, roiGlobal: CGRect?) {
+        guard !obs.effectiveLimitedSharing else { return ([], false, nil) }
+        if !practiceMode {
+            let roiRect = CGRect(x: point.x - 50.0, y: point.y - 32.0, width: 100.0, height: 64.0)
+            if let roi = await desktop.captureNativeROI(
+                pid: pid,
+                windowID: windowID,
+                windowBounds: windowBounds,
+                roiGlobal: roiRect,
+                frame: obs
+            ), let luma = try? Picture.luma(roi.image, width: 88, height: 48), luma.count == 88 * 48 {
+                return (luma, true, roi.roiGlobal)
+            }
+        }
+        let fallback = obs.picture.patch(point, in: obs.bounds)
+        return (fallback.count == 88 * 48 ? fallback : [], false, nil)
     }
 
     /// Strictly low-risk, reversible browsing/media/navigation goals safe for soft-pause
@@ -2219,14 +2716,26 @@ final class Session: ObservableObject {
         "发送", "send", "提交", "发布", "submit", "publish",
         "批准", "approve", "移到废纸篓", "移至废纸篓", "move to trash",
         "删除", "delete", "移除", "清空", "永久删除", "抹掉", "卸载", "格式化", "注销",
-        "转账", "支付", "付款", "购买", "下单", "确认付款", "结账", "结算", "checkout", "退款", "refund", "扣款", "汇款", "提现"
+        "转账", "支付", "付款", "购买", "下单", "确认付款", "结账", "结算", "checkout", "退款", "refund", "扣款", "汇款", "提现",
+        "创建", "生成", "确认创建", "确认生成", "立即创建", "立即生成", "重新生成",
+        "重置密钥", "重置秘钥", "轮换密钥", "轮换秘钥", "吊销", "使失效",
+        "create", "generate", "regenerate", "rotate", "revoke"
+    ]
+
+    private static let streamingDisallowedDropdownRoles: Set<String> = [
+        "AXComboBox", "AXPopUpButton"
     ]
 
     private func isSafeStreamingDispatchAction(
         _ action: Action,
         in frame: Observation,
         targetHint: String?,
-        thought: String
+        thought: String,
+        completedLines: [VisualSearch.Line]? = nil,
+        cachedLines: [VisibleTextLine]? = nil,
+        formInputTouched: Bool = false,
+        authorizationSource: String = "",
+        itemDeletesCompleted: Int = 0
     ) -> Bool {
         let privacyEnforced = TurboPrivacyPolicy.isPrivacyEnforced
         if privacyEnforced {
@@ -2243,39 +2752,116 @@ final class Session: ObservableObject {
         }
         switch action.kind {
         case .click, .clickElement:
+            if Self.streamingDisallowedDropdownRoles.contains(frame.ax.focusedRole) {
+                return false
+            }
             if let itemID = action.id,
                let axItem = frame.ax.items.first(where: { $0.id == itemID }),
                (axItem.windowControl || axItem.isSecureTextField || (privacyEnforced && axItem.isProtectedInput)) {
                 return false
             }
-            if let pt = try? action.target(in: frame),
+            let targetPt = try? action.target(in: frame)
+            if let pt = targetPt,
                frame.ax.items.contains(where: { ($0.windowControl || $0.isSecureTextField || (privacyEnforced && $0.isProtectedInput)) && $0.frame.contains(pt) }) {
                 return false
             }
             let axItem = action.id.flatMap { aid in frame.ax.items.first(where: { $0.id == aid }) }
-            let axLabel = axItem?.label ?? ""
+                ?? targetPt.flatMap { pt in frame.ax.items.first(where: { !$0.windowControl && $0.frame.contains(pt) }) }
+            let axLabel = axItem?.label.trimmed ?? ""
             let axRole = axItem?.role ?? ""
-            let combined = [axLabel, action.label ?? "", targetHint ?? "", thought]
+            if Self.streamingDisallowedDropdownRoles.contains(axRole) {
+                return false
+            }
+            let sensitiveCtx = Self.detectSensitiveActionContext(
+                frame: frame,
+                completedLines: completedLines,
+                cachedLines: cachedLines
+            )
+            let isModalCommit = Self.detectModalOrFormCommit(
+                action: action,
+                point: targetPt,
+                frame: frame,
+                formInputTouchedMatchesCurrentSurface: formInputTouched,
+                completedLines: completedLines
+            )
+            let ocrLabel: String = {
+                guard let pt = targetPt else { return "" }
+                if let completedLines {
+                    if let exact = completedLines.first(where: { $0.rect.insetBy(dx: -8, dy: -6).contains(pt) })?.value.trimmed, !exact.isEmpty {
+                        return exact
+                    }
+                    if (isModalCommit || sensitiveCtx == .credentialProvisioning),
+                       let wide = completedLines.first(where: { $0.rect.insetBy(dx: -14, dy: -10).contains(pt) })?.value.trimmed, !wide.isEmpty {
+                        return wide
+                    }
+                }
+                if (isModalCommit || sensitiveCtx == .credentialProvisioning),
+                   !frame.ax.secure, !frame.effectiveLimitedSharing,
+                   let cachedLines,
+                   frame.bounds.width > 0, frame.bounds.height > 0 {
+                    let normPt = CGPoint(
+                        x: (pt.x - frame.bounds.minX) / frame.bounds.width,
+                        y: (pt.y - frame.bounds.minY) / frame.bounds.height
+                    )
+                    let padX = 14.0 / frame.bounds.width
+                    let padY = 10.0 / frame.bounds.height
+                    if let cachedHit = cachedLines.first(where: {
+                        $0.unitRect.insetBy(dx: -padX, dy: -padY).contains(normPt)
+                    })?.text.trimmed, !cachedHit.isEmpty {
+                        return cachedHit
+                    }
+                }
+                return ""
+            }()
+            let osLabel = axLabel.isEmpty ? ocrLabel : axLabel
+            let modelHintLabel = [action.label ?? "", targetHint ?? "", thought]
                 .map(\.trimmed)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
-                .lowercased()
-            if Self.streamingIrreversibleCues.contains(where: { combined.contains($0) }) {
+            let lowerOs = osLabel.lowercased()
+            let lowerModel = modelHintLabel.lowercased()
+            if Self.streamingIrreversibleCues.contains(where: { lowerOs.contains($0) || lowerModel.contains($0) }) {
                 return false
             }
-            if DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: combined) {
+            let osIsDelete = DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: osLabel)
+            let modelIsDelete = !modelHintLabel.isEmpty
+                && DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: modelHintLabel)
+            if osIsDelete || modelIsDelete {
                 return false
             }
-            let streamTier = IrreversibleActionClassifier.classify(
+            let isTerminalOrVault = Self.isAlwaysProtectedVaultOrSystemAuthBundle(frame.bundle)
+                || EpisodicFrameArchive.isProtectedVaultBundle(frame.bundle)
+                || Self.isSystemSettingsBundle(frame.bundle)
+            let osTier = IrreversibleActionClassifier.classify(
                 actionKind: action.kind,
                 keys: action.keys,
-                label: [axLabel, action.label ?? "", targetHint ?? ""].map(\.trimmed).filter { !$0.isEmpty }.joined(separator: " "),
+                label: osLabel,
                 role: axRole,
                 isItemDelete: false,
-                isTerminalOrVault: Self.isAlwaysProtectedVaultOrSystemAuthBundle(frame.bundle)
-                    || EpisodicFrameArchive.isProtectedVaultBundle(frame.bundle)
-                    || Self.isSystemSettingsBundle(frame.bundle)
+                authorizationSource: authorizationSource,
+                itemDeletesCompleted: itemDeletesCompleted,
+                isTerminalOrVault: isTerminalOrVault,
+                sensitiveContext: sensitiveCtx,
+                isModalOrFormCommit: isModalCommit
             )
+            let streamTier: ActionConfirmationTier
+            if !modelHintLabel.isEmpty {
+                let modelTier = IrreversibleActionClassifier.classify(
+                    actionKind: action.kind,
+                    keys: action.keys,
+                    label: modelHintLabel,
+                    role: axRole,
+                    isItemDelete: false,
+                    authorizationSource: authorizationSource,
+                    itemDeletesCompleted: itemDeletesCompleted,
+                    isTerminalOrVault: isTerminalOrVault,
+                    sensitiveContext: sensitiveCtx,
+                    isModalOrFormCommit: isModalCommit
+                )
+                streamTier = IrreversibleActionClassifier.maxTier(osTier, modelTier)
+            } else {
+                streamTier = osTier
+            }
             if streamTier != .fastPass {
                 return false
             }
@@ -2802,7 +3388,7 @@ final class Session: ObservableObject {
         }
 
         if !isConditionalWait && !practiceMode {
-            if cycleDetector.distinctPrepStreak == 9 || cycleDetector.sameStripPrepStreak == 8 {
+            if !feedback.comboboxBlurWithoutSelection && (cycleDetector.distinctPrepStreak == 9 || cycleDetector.sameStripPrepStreak == 8) {
                 let clusterPts = cycleDetector.recentPrepClusterPoints(in: frame.bounds)
                 if !clusterPts.isEmpty {
                     policy.lockOscillatingCycle(points: clusterPts, in: frame)
@@ -2812,11 +3398,20 @@ final class Session: ObservableObject {
                 measure("cycle.prep_strip_lock", verifyStart, "连续准备点击停滞锁止（streak=\(cycleDetector.distinctPrepStreak), strip=\(cycleDetector.sameStripPrepStreak)）", frame: frame)
                 warnedBurstThisStep = true
             } else if !prepOscLoopTriggered &&
+                      !feedback.comboboxBlurWithoutSelection &&
                       cycleDetector.distinctPrepStreak >= 7 &&
                       (cycleDetector.distinctPrepStreak == 7 || cycleDetector.distinctPrepStreak % 3 == 0) {
                 history.append("已连续多步调整界面选项但正文/画布尚未产生目标变化：若工具已就绪请开始绘制/输入正文；若受阻请 ask；严禁未经核实触发发送、删除或支付。")
                 measure("cycle.distinct_prep_hint", verifyStart, "连续 \(cycleDetector.distinctPrepStreak) 步独立准备控件零产出，注入中性诊断提示", frame: frame)
                 warnedBurstThisStep = true
+            }
+            if feedback.comboboxBlurWithoutSelection,
+               let beforeComboFrame = previous.ax.focusedFrame,
+               !beforeComboFrame.isNull, !beforeComboFrame.isEmpty {
+                policy.clearTransientLocks(overlapping: beforeComboFrame, in: previous)
+                if previous.pid == frame.pid && previous.windowID == frame.windowID {
+                    policy.clearTransientLocks(overlapping: beforeComboFrame, in: frame)
+                }
             }
         }
         if warnedBurstThisStep {
@@ -5796,7 +6391,7 @@ final class Session: ObservableObject {
             }()
             presentConversationalBubble(
                 result,
-                autoFadeAfter: ask ? 8 : 4,
+                autoFadeAfter: ask ? 10.0 : 4.0,
                 color: request.decision.answerColor,
                 ephemeral: liveSurfaceEphemeral
             )
@@ -11139,6 +11734,7 @@ final class Session: ObservableObject {
             handleHomophoneConfirmIfNeeded(rawRouteInput)
             let osFront = osFrontAtStart
             let priorThreadBundleBeforeRoute = workingMemory.activeThread?.appBundle
+            let priorThreadCompleted = (workingMemory.activeThread?.status == .completed)
             let routed = workingMemory.routeUtterance(
                 rawRouteInput,
                 busy: false,
@@ -11149,6 +11745,12 @@ final class Session: ObservableObject {
                 isEphemeral: isCurrentFrontSurfaceEphemeral()
             )
             lastRoutedContinuationMode = routed
+            switch routed {
+            case .newTopicPivot, .spawnFollowUpTask:
+                priorThreadWasCompletedBeforeRoute = false
+            default:
+                priorThreadWasCompletedBeforeRoute = priorThreadCompleted
+            }
             if routed != .conversationalQA {
                 if let checkpointHandoff = liveJob?.resumeFrom?.handoffState {
                     let baseHandoff = (liveJob?.decision.relation == .followUp || liveJob?.resumeFrom?.phase == .awaitingUser)
@@ -11187,6 +11789,7 @@ final class Session: ObservableObject {
         } else {
             activeLiveHandoffState = nil
             lastRoutedContinuationMode = .newTopicPivot
+            priorThreadWasCompletedBeforeRoute = false
         }
         let isQA = (lastRoutedContinuationMode == .conversationalQA)
         let authSourceForTask = (isQA ? nil : (liveJob?.decision.kind == .resume ? liveJob?.resumeFrom?.original : nil)) ?? liveOriginalUtterance ?? goal
@@ -11742,7 +12345,7 @@ final class Session: ObservableObject {
             if replyOwner?.attempt == (finishedID ?? attempt) { dismissScreenReply() }
         } else if isConversationalReply && !message.trimmed.isEmpty {
             let owner = state == .question ? nil : currentReplyOwner
-            presentConversationalBubble(message, autoFadeAfter: state == .question ? 8.0 : 4.2, owner: owner, ephemeral: runIsEphemeral)
+            presentConversationalBubble(message, autoFadeAfter: state == .question ? 10.0 : 4.2, owner: owner, ephemeral: runIsEphemeral)
         } else if state == .failed && !message.trimmed.isEmpty {
             presentConversationalBubble(message, autoFadeAfter: 4.5, ephemeral: runIsEphemeral)
         }
@@ -11873,7 +12476,7 @@ final class Session: ObservableObject {
         }
         return await withCheckedContinuation { decision=$0 }
     }
-    private func observe(_ pid:pid_t,id:UUID,resolutionOverride:Int?=nil) async throws -> Observation {
+    private func observe(_ pid:pid_t,id:UUID,resolutionOverride:Int?=nil,notBeforeNs:UInt64=0) async throws -> Observation {
         try guardCurrent(id)
         let anchor=Timeline.Anchor()
         if practiceMode {
@@ -11883,7 +12486,7 @@ final class Session: ObservableObject {
             return f
         }
         let effectiveLimitOverride = resolutionOverride ?? activeResolutionOverride
-        if canUseLivePrefetch && !practiceMode {
+        if canUseLivePrefetch && !practiceMode && notBeforeNs == 0 {
             canUseLivePrefetch = false
             let prefetchTTL: TimeInterval = SpeedProfile.current == .ultraFast
                 ? LiveSceneSampler.hotPrefetchTTL
@@ -11911,7 +12514,7 @@ final class Session: ObservableObject {
                 defer { self.updateCapsuleVisibility(.plannerCapture, active: false) }
                 obsCaptureTicks = DispatchTime.now().uptimeNanoseconds
                 let (limit, quality) = DesktopCapture.visualSettings(self.prefs, overrideLimit: effectiveLimitOverride)
-                return try await self.desktop.observe(pid:pid,limit:limit,quality:quality)
+                return try await self.desktop.observe(pid:pid,limit:limit,quality:quality,notBeforeNs:notBeforeNs)
             })
             try guardCurrent(id)
             if !practiceMode && (listening || currentVoice != nil) && !f.isIsolatedUnderlay {
@@ -12099,17 +12702,44 @@ extension Session {
 
     func effectiveAuthorizationSource(for goal: String) -> String {
         let current = liveOriginalUtterance ?? goal
-        if lastRoutedContinuationMode == .conversationalQA || lastRoutedContinuationMode == .newTopicPivot {
+        switch lastRoutedContinuationMode {
+        case .conversationalQA, .newTopicPivot, .correctionFeedback, .spawnFollowUpTask:
             return current
+        case .confirmContinue, .refineConstraint, .workspacePrep:
+            break
         }
-        if let prior = liveJob?.resumeFrom, !prior.original.trimmed.isEmpty {
-            if liveJob?.decision.kind == .resume {
+        if let job = liveJob {
+            guard let prior = job.resumeFrom,
+                  prior.phase != .completed,
+                  prior.phase != .cancelled,
+                  job.decision.relation != .correct,
+                  job.decision.relation != .takeover,
+                  !prior.original.trimmed.isEmpty else {
+                return current
+            }
+            if job.decision.kind == .resume {
                 return prior.original
             }
             if prior.original == current {
                 return current
             }
             return String((prior.original + " ➝ " + current).suffix(1400))
+        }
+        if !workingMemory.isExpired(),
+           let thread = workingMemory.activeThread,
+           thread.isUnfinished,
+           !priorThreadWasCompletedBeforeRoute,
+           (lastRoutedContinuationMode == .confirmContinue || lastRoutedContinuationMode == .refineConstraint) {
+            let objective = thread.mainObjective.trimmed
+            if !objective.isEmpty {
+                if current.trimmed.isEmpty {
+                    return objective
+                }
+                if objective == current.trimmed {
+                    return current
+                }
+                return String((objective + " ➝ " + current).suffix(1400))
+            }
         }
         return current
     }
@@ -13192,6 +13822,7 @@ extension Session {
             history.append("另有独立任务排队。核实本次要求全部满足后立即结束，不要等待无关内容。打开页面或提交搜索只代表一步，不能跳过本次尚未满足的要求。")
         }
         var latestInput=""
+        var surfaceCommitContext = SurfaceCommitContext()
         var r2DraftState: R2DraftState? = nil
         var partialDraftIntervened = false
         var consecutiveR2ZeroEvidenceClicks = 0
@@ -15368,6 +15999,9 @@ extension Session {
                 let streamGoalForCheck = activeGoal
                 let streamDeadQuerySurfaceKey = Self.windowSurfaceKey(of: streamBaseFrame)
                 let streamAntiLoopSnapshot = antiLoop
+                surfaceCommitContext.reconcileSurface(with: streamBaseFrame)
+                let streamCmdLLatchActive = surfaceCommitContext.isCmdLLatchActive(for: streamBaseFrame, atStep: step)
+                let streamFormInputTouched = surfaceCommitContext.isFormInputTouched(for: streamBaseFrame)
                 func reconcileStreamedEffectAction(
                     _ effectAction: Action,
                     outcome effectOutcome: SerialActionPipeline.SlotOutcome,
@@ -15376,10 +16010,19 @@ extension Session {
                     afterOCR: VisibleTextSnapshot?
                 ) -> (hardExitQuestion: String?, triggeredLoopBreak: Bool) {
                     let verifyStart = Timeline.Anchor()
-                    let unchangedNote = streamFeedback.evidence == .unchanged
-                        ? "（暂未检测到界面变化，禁止在原地盲目重复点击）"
-                        : ""
+                    let unchangedNote: String = {
+                        if streamFeedback.comboboxBlurWithoutSelection {
+                            return "（下拉面板已收起但未确认选中目标选项）"
+                        }
+                        if streamFeedback.evidence == .unchanged {
+                            return "（暂未检测到界面变化，禁止在原地盲目重复点击）"
+                        }
+                        return ""
+                    }()
                     history.append("画面反馈：\(streamFeedback.summary)\(unchangedNote)")
+                    if let hint = streamFeedback.plannerHint, !hint.isEmpty {
+                        history.append(hint)
+                    }
                     if let claimedAct = claimedSlotBox.action, claimedAct.effect {
                         claimedSlotBox.action = nil
                         try? policy.before(claimedAct, in: previousStreamFrame)
@@ -15412,6 +16055,14 @@ extension Session {
                         )
                     } catch {
                         streamStagnationErr = error
+                    }
+                    if streamFeedback.comboboxBlurWithoutSelection,
+                       let beforeComboFrame = previousStreamFrame.ax.focusedFrame,
+                       !beforeComboFrame.isNull, !beforeComboFrame.isEmpty {
+                        policy.clearTransientLocks(overlapping: beforeComboFrame, in: previousStreamFrame)
+                        if previousStreamFrame.pid == frame.pid && previousStreamFrame.windowID == frame.windowID {
+                            policy.clearTransientLocks(overlapping: beforeComboFrame, in: frame)
+                        }
                     }
                     if streamStagnationErr == nil,
                        [.click, .clickElement].contains(effectAction.kind),
@@ -15476,6 +16127,12 @@ extension Session {
                         if let revisitedPt = cycleDetector.lastRevisitedPoint,
                            !oscPoints.contains(where: { hypot($0.x - revisitedPt.x, $0.y - revisitedPt.y) < 15.0 }) {
                             oscPoints.append(revisitedPt)
+                        }
+                        if streamFeedback.comboboxBlurWithoutSelection,
+                           let beforeComboFrame = previousStreamFrame.ax.focusedFrame,
+                           !beforeComboFrame.isNull, !beforeComboFrame.isEmpty {
+                            let protectedComboRect = beforeComboFrame.insetBy(dx: -4, dy: -4)
+                            oscPoints.removeAll { protectedComboRect.contains($0) }
                         }
                         if !oscPoints.isEmpty {
                             policy.lockOscillatingCycle(points: oscPoints, in: frame)
@@ -15562,6 +16219,15 @@ extension Session {
                     lastStepChanged = streamChanged
                     activeRunStallSnapshot.isScrollingOrBrowsing = (effectAction.kind == .scroll)
                     syncCarryoverInPlace()
+                    measure(
+                        "verify",
+                        verifyStart,
+                        streamFeedback.summary + " · 焦点 " + previousStreamFrame.ax.focusedRole + " → " + frame.ax.focusedRole,
+                        frame: frame,
+                        target: effectOutcome.targetPoint,
+                        change: streamFeedback.change,
+                        route: streamFeedback.route
+                    )
                     if let stagnationErr = streamStagnationErr {
                         pendingKVCommit = nil
                         return (stagnationErr.localizedDescription.redacted.compact, true)
@@ -15571,7 +16237,7 @@ extension Session {
                         return (hardBreakerQuestion, true)
                     }
                     let streamLoopOrStripLocked = streamPrepOscLoopTriggered
-                        || (!practiceMode && (cycleDetector.distinctPrepStreak == 9 || cycleDetector.sameStripPrepStreak == 8))
+                        || (!practiceMode && !streamFeedback.comboboxBlurWithoutSelection && (cycleDetector.distinctPrepStreak == 9 || cycleDetector.sameStripPrepStreak == 8))
                     return (nil, streamLoopOrStripLocked)
                 }
                 let streamPipeline = SerialActionPipeline(
@@ -15676,27 +16342,87 @@ extension Session {
                           (!TurboPrivacyPolicy.isPrivacyEnforced || (hit?.isProtectedInput != true && item?.isProtectedInput != true)) else {
                         return nil
                     }
+                    let streamCompletedLines = alignment?.completedLines
+                    let streamCachedSnap = self.visibleTextCache.snapshot(
+                        for: streamBaseFrame,
+                        isEphemeral: self.isEphemeralSurface(streamBaseFrame)
+                    )
+                    let streamSensitiveCtx = Self.detectSensitiveActionContext(
+                        frame: streamBaseFrame,
+                        completedLines: streamCompletedLines,
+                        cachedLines: streamCachedSnap?.lines
+                    )
+                    let streamModalCommit = Self.detectModalOrFormCommit(
+                        action: execAction,
+                        point: targetPt,
+                        frame: streamBaseFrame,
+                        formInputTouchedMatchesCurrentSurface: streamFormInputTouched,
+                        completedLines: streamCompletedLines
+                    )
+                    let streamOcrLabel: String = {
+                        guard let pt = targetPt else { return "" }
+                        if let lines = streamCompletedLines {
+                            if let exact = lines.first(where: { $0.rect.insetBy(dx: -8, dy: -6).contains(pt) })?.value.trimmed, !exact.isEmpty {
+                                return exact
+                            }
+                            if (streamModalCommit || streamSensitiveCtx == .credentialProvisioning),
+                               let wide = lines.first(where: { $0.rect.insetBy(dx: -14, dy: -10).contains(pt) })?.value.trimmed, !wide.isEmpty {
+                                return wide
+                            }
+                        }
+                        if (streamModalCommit || streamSensitiveCtx == .credentialProvisioning),
+                           !streamBaseFrame.ax.secure, !streamBaseFrame.effectiveLimitedSharing,
+                           let cachedLines = streamCachedSnap?.lines,
+                           streamBaseFrame.bounds.width > 0, streamBaseFrame.bounds.height > 0 {
+                            let normPt = CGPoint(
+                                x: (pt.x - streamBaseFrame.bounds.minX) / streamBaseFrame.bounds.width,
+                                y: (pt.y - streamBaseFrame.bounds.minY) / streamBaseFrame.bounds.height
+                            )
+                            let padX = 14.0 / streamBaseFrame.bounds.width
+                            let padY = 10.0 / streamBaseFrame.bounds.height
+                            if let cachedHit = cachedLines.first(where: {
+                                $0.unitRect.insetBy(dx: -padX, dy: -padY).contains(normPt)
+                            })?.text.trimmed, !cachedHit.isEmpty {
+                                return cachedHit
+                            }
+                        }
+                        return ""
+                    }()
+                    let streamAXLabel = [hit?.label ?? "", item?.label ?? ""]
+                        .map(\.trimmed)
+                        .first(where: { !$0.isEmpty }) ?? ""
+                    let streamOsLabel = streamAXLabel.isEmpty ? streamOcrLabel : streamAXLabel
+                    let streamModelHintLabel = [stepThoughtBox.target ?? "", execAction.label ?? ""]
+                        .map(\.trimmed)
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
                     if [.click, .clickElement].contains(execAction.kind) {
+                        guard !Self.streamingDisallowedDropdownRoles.contains(streamBaseFrame.ax.focusedRole),
+                              !Self.streamingDisallowedDropdownRoles.contains(hit?.role ?? ""),
+                              !Self.streamingDisallowedDropdownRoles.contains(item?.role ?? "") else {
+                            return nil
+                        }
                         guard item?.windowControl != true, hit?.windowControl != true else { return nil }
-                        let hitLabel = [hit?.label ?? "", item?.label ?? ""].joined(separator: " ").lowercased()
-                        if Self.streamingIrreversibleCues.contains(where: { hitLabel.contains($0) }) {
+                        let lowerOs = [hit?.label ?? "", item?.label ?? "", streamOcrLabel]
+                            .map(\.trimmed)
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " ")
+                            .lowercased()
+                        let lowerModel = streamModelHintLabel.lowercased()
+                        if Self.streamingIrreversibleCues.contains(where: { lowerOs.contains($0) || lowerModel.contains($0) }) {
                             return nil
                         }
                     }
-                    let streamRole = targetPt == nil ? streamBaseFrame.ax.focusedRole : (item?.role ?? "")
+                    let streamRole = targetPt == nil ? streamBaseFrame.ax.focusedRole : (item?.role ?? hit?.role ?? "")
                     guard streamRole != kAXSecureTextFieldSubrole,
                           !(targetPt == nil && (streamBaseFrame.ax.focusedIsSecureTextField || streamBaseFrame.ax.focusedRole == kAXSecureTextFieldSubrole)) else {
                         return nil
                     }
-                    let streamLabel = [hit?.label ?? "", item?.label ?? "", stepThoughtBox.target ?? ""]
-                        .map(\.trimmed)
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " ")
                     let streamReview = try Core.review(LocalReview(
                         action: execAction,
                         bundle: streamBaseFrame.bundle,
                         role: streamRole,
-                        label: streamLabel,
+                        label: streamOsLabel,
                         secure: streamBaseFrame.ax.secure || TurboPrivacyPolicy.isLiveSecureInputBlocked(),
                         strict: self.strictForRun,
                         expected_app: false,
@@ -15707,23 +16433,59 @@ extension Session {
                     guard streamReview.decision != .block else {
                         return nil
                     }
-                    let streamTier = IrreversibleActionClassifier.classify(
+                    let streamIsBrowserAddrNav = Self.isBrowserAddressBarNavigation(
+                        action: execAction,
+                        frame: streamBaseFrame,
+                        isBrowserBundle: self.isBrowserBundle(for: streamBaseFrame),
+                        reviewLabel: streamOsLabel,
+                        cmdLLatchActive: streamCmdLLatchActive,
+                        latestInput: latestInput
+                    )
+                    let streamTerminalOrVault = Self.isAlwaysProtectedVaultOrSystemAuthBundle(streamBaseFrame.bundle)
+                        || EpisodicFrameArchive.isProtectedVaultBundle(streamBaseFrame.bundle)
+                        || Self.isSystemSettingsBundle(streamBaseFrame.bundle)
+                        || (Self.isTerminalBundle(streamBaseFrame.bundle) && streamReview.decision == .confirm)
+                    let streamOsIsDelete = DestructiveGuard.isItemDeleteAction(execAction, focusedRole: streamRole, targetLabel: streamOsLabel)
+                    let streamModelIsDelete = !streamModelHintLabel.isEmpty
+                        && DestructiveGuard.isItemDeleteAction(execAction, focusedRole: streamRole, targetLabel: streamModelHintLabel)
+                    let streamOsTier = IrreversibleActionClassifier.classify(
                         actionKind: execAction.kind,
                         keys: execAction.keys,
-                        label: streamLabel,
+                        label: streamOsLabel,
                         role: streamRole,
                         localDecision: streamReview.decision,
-                        isItemDelete: DestructiveGuard.isItemDeleteAction(execAction, focusedRole: streamRole, targetLabel: streamLabel),
+                        isItemDelete: streamOsIsDelete,
                         authorizationSource: authorizationSource,
                         itemDeletesCompleted: itemDeletesCompleted,
-                        isTerminalOrVault: Self.isAlwaysProtectedVaultOrSystemAuthBundle(streamBaseFrame.bundle)
-                            || EpisodicFrameArchive.isProtectedVaultBundle(streamBaseFrame.bundle)
-                            || Self.isSystemSettingsBundle(streamBaseFrame.bundle)
-                            || (Self.isTerminalBundle(streamBaseFrame.bundle) && streamReview.decision == .confirm)
+                        isTerminalOrVault: streamTerminalOrVault,
+                        isBrowserAddressNavigation: streamIsBrowserAddrNav,
+                        sensitiveContext: streamSensitiveCtx,
+                        isModalOrFormCommit: streamModalCommit
                     )
+                    let streamTier: ActionConfirmationTier
+                    if !streamModelHintLabel.isEmpty {
+                        let streamModelTier = IrreversibleActionClassifier.classify(
+                            actionKind: execAction.kind,
+                            keys: execAction.keys,
+                            label: streamModelHintLabel,
+                            role: streamRole,
+                            localDecision: streamReview.decision,
+                            isItemDelete: streamModelIsDelete,
+                            authorizationSource: authorizationSource,
+                            itemDeletesCompleted: itemDeletesCompleted,
+                            isTerminalOrVault: streamTerminalOrVault,
+                            isBrowserAddressNavigation: streamIsBrowserAddrNav,
+                            sensitiveContext: streamSensitiveCtx,
+                            isModalOrFormCommit: streamModalCommit
+                        )
+                        streamTier = IrreversibleActionClassifier.maxTier(streamOsTier, streamModelTier)
+                    } else {
+                        streamTier = streamOsTier
+                    }
                     guard streamTier == .fastPass else {
                         return nil
                     }
+                    let streamLabel = streamOsLabel.isEmpty ? streamModelHintLabel : streamOsLabel
                     if execAction.kind == .text || execAction.kind == .search {
                         let q = (execAction.text ?? execAction.query ?? "").trimmed
                         if !q.isEmpty,
@@ -15757,6 +16519,10 @@ extension Session {
                     claimedSlotBox.reset()
                     claimedSlotBox.action = execAction
                     let slotStart = Timeline.Anchor()
+                    let streamIsSingleLeftTap = [.click, .clickElement].contains(execAction.kind)
+                        && (execAction.count ?? 1) == 1
+                        && (execAction.button == nil || execAction.button?.lowercased() == "left")
+                    let streamClickTiming: ClickTiming? = streamIsSingleLeftTap ? ClickTiming(start: slotStart.ticks) : nil
                     if let pt = targetPt, self.prefs.privatePointer,
                        [.click, .clickElement].contains(execAction.kind),
                        !self.heldInput.hasHeldMouseButton {
@@ -15778,9 +16544,6 @@ extension Session {
                     executor.onResetNotDispatchedSendAttempt = {
                         claimedSlotBox.reset()
                     }
-                    let streamIsSingleLeftTap = [.click, .clickElement].contains(execAction.kind)
-                        && (execAction.count ?? 1) == 1
-                        && (execAction.button == nil || execAction.button?.lowercased() == "left")
                     let streamAllowVisual = streamIsSingleLeftTap && !self.strictForRun
                     if execAction.kind == .scroll {
                         self.clearAnnotationsForScrollIfNeeded()
@@ -15791,6 +16554,7 @@ extension Session {
                         hit: hit,
                         preferAX: false,
                         currentCursor: self.cursorPosition,
+                        clickTiming: streamClickTiming,
                         verifyLink: { [weak self] in
                             guard streamAllowVisual, let self, let pt = targetPt, self.attempt == id else { return false }
                             let check1 = try await self.observe(streamBaseFrame.pid, id: id)
@@ -15825,13 +16589,22 @@ extension Session {
                         self.onHighlight?(pt)
                         self.onPulse?()
                     }
+                    var streamDetails = [String: String]()
+                    if let restored = streamClickTiming?.restoredCursor {
+                        streamDetails["restored_cursor"] = restored ? "1" : "0"
+                    }
+                    if let mode = streamClickTiming?.stealthTimingMode {
+                        streamDetails["stealth_mode"] = mode.rawValue
+                    }
                     self.measure(
                         "stream.action",
                         slotStart,
                         "流式抢跑 slot#\(slotIndex) \(execAction.kind.rawValue) · \(fb)",
                         frame: streamBaseFrame,
                         target: targetPt,
-                        route: "stream.slot\(slotIndex)"
+                        route: "stream.slot\(slotIndex)",
+                        details: streamDetails,
+                        clickTiming: streamClickTiming
                     )
                     return SerialActionPipeline.SlotOutcome(
                         slotIndex: slotIndex,
@@ -15848,7 +16621,10 @@ extension Session {
                         usedStealthSubFrame: streamUsedStealthSubFrame,
                         stealthFallbackCache: streamStealthCache,
                         dispatchedAtNs: streamDispatchedAtNs,
-                        hitItem: hit
+                        hitItem: hit,
+                        clickTiming: streamClickTiming,
+                        sensitiveContext: streamSensitiveCtx,
+                        isModalOrFormCommit: streamModalCommit
                     )
                 }
                 var streamPipelineDrained = false
@@ -15876,7 +16652,15 @@ extension Session {
                                   streamedAction,
                                   in: streamBaseFrame,
                                   targetHint: stepThoughtBox.target,
-                                  thought: stepThoughtBox.text
+                                  thought: stepThoughtBox.text,
+                                  completedLines: alignment?.completedLines,
+                                  cachedLines: self.visibleTextCache.snapshot(
+                                      for: streamBaseFrame,
+                                      isEphemeral: isEphemeralPlanSurface
+                                  )?.lines,
+                                  formInputTouched: streamFormInputTouched,
+                                  authorizationSource: authorizationSource,
+                                  itemDeletesCompleted: itemDeletesCompleted
                               ) else {
                             streamPipeline.stopAcceptingFurtherSlots()
                             break
@@ -16147,6 +16931,15 @@ extension Session {
                                 if [.click, .clickElement].contains(act.kind), let pt = out.targetPoint {
                                     lastClickAnchor = (point: pt, pid: previousStreamFrame.pid, windowID: previousStreamFrame.windowID, bounds: previousStreamFrame.bounds, at: ContinuousClock.now)
                                 }
+                                surfaceCommitContext.recordDispatchedAction(
+                                    act,
+                                    in: previousStreamFrame,
+                                    atStep: step,
+                                    point: out.targetPoint,
+                                    hit: out.hitItem,
+                                    item: previousStreamFrame.ax.items.first(where: { $0.id == act.id }) ?? out.hitItem,
+                                    isBrowserBundle: isBrowserBundle(for: previousStreamFrame)
+                                )
                                 if out.hadEffect {
                                     effectAction = act
                                     lastEffectOutcome = out
@@ -16172,22 +16965,25 @@ extension Session {
                                     await probeDesktop.probeLightPostAction(matching: probeBefore, notBeforeNs: notBeforeNs)
                                 }
                             }
+                            let streamNotBeforeNs = lastEffectOutcome.dispatchedAtNs
                             var streamFeedback = try await ActionFeedback.collect(
                                 before: previousStreamFrame,
                                 action: effectAction,
                                 settleMS: min(prefs.settle, 160),
                                 practice: practiceMode,
+                                clickTiming: lastEffectOutcome.clickTiming,
                                 hit: lastEffectOutcome.hitItem,
                                 beforeContentTextDigest: beforeStreamDigest,
                                 afterContentTextDigest: nil,
                                 probeLight: streamLightProbe,
-                                actionDispatchNs: lastEffectOutcome.dispatchedAtNs
+                                actionDispatchNs: streamNotBeforeNs
                             ) { [weak self] in
                                 guard let self else { throw CancellationError() }
-                                return try await self.observe(pid, id: id)
+                                return try await self.observe(pid, id: id, notBeforeNs: streamNotBeforeNs)
                             }
                             try guardCurrent(id)
                             frame = streamFeedback.frame
+                            surfaceCommitContext.reconcileSurface(with: frame)
                             let afterStreamEph = isEphemeralSurface(frame)
                             if !afterStreamEph {
                                 _ = frame.picture.prewarmJPEG(priority: .userInitiated)
@@ -16205,10 +17001,11 @@ extension Session {
                                 if refined.evidence == streamFeedback.evidence {
                                     streamFeedback.progressTier = refined.progressTier
                                     streamFeedback.wasCompactPopoverToggle = refined.wasCompactPopoverToggle
+                                    streamFeedback.comboboxBlurWithoutSelection = refined.comboboxBlurWithoutSelection
                                 }
                             }
                             if lastEffectOutcome.usedStealthSubFrame,
-                               streamFeedback.evidence == .unchanged,
+                               Self.shouldPromoteStealthFallback(for: streamFeedback, before: previousStreamFrame, after: frame),
                                let clickPt = lastEffectOutcome.targetPoint {
                                 let isDelete = DestructiveGuard.isItemDeleteAction(effectAction, focusedRole: lastEffectOutcome.targetRole, targetLabel: lastEffectOutcome.targetLabel)
                                 let tier = IrreversibleActionClassifier.classify(
@@ -16218,7 +17015,9 @@ extension Session {
                                     role: lastEffectOutcome.targetRole,
                                     isItemDelete: isDelete,
                                     authorizationSource: authorizationSource,
-                                    itemDeletesCompleted: itemDeletesCompleted
+                                    itemDeletesCompleted: itemDeletesCompleted,
+                                    sensitiveContext: lastEffectOutcome.sensitiveContext,
+                                    isModalOrFormCommit: lastEffectOutcome.isModalOrFormCommit
                                 )
                                 if Self.isNonDestructiveStealthClick(
                                     action: effectAction,
@@ -16227,7 +17026,8 @@ extension Session {
                                     sending: false,
                                     isItemDelete: isDelete,
                                     effectiveRisk: lastEffectOutcome.riskLevel,
-                                    confirmationTier: tier
+                                    confirmationTier: tier,
+                                    focusedRole: previousStreamFrame.ax.focusedRole
                                 ) {
                                     lastEffectOutcome.stealthFallbackCache.recordUnchangedSubFrameClick(
                                         pid: previousStreamFrame.pid,
@@ -16412,6 +17212,15 @@ extension Session {
                             if [.click, .clickElement].contains(act.kind), let pt = out.targetPoint {
                                 lastClickAnchor = (point: pt, pid: previousStreamFrame.pid, windowID: previousStreamFrame.windowID, bounds: previousStreamFrame.bounds, at: ContinuousClock.now)
                             }
+                            surfaceCommitContext.recordDispatchedAction(
+                                act,
+                                in: previousStreamFrame,
+                                atStep: step,
+                                point: out.targetPoint,
+                                hit: out.hitItem,
+                                item: previousStreamFrame.ax.items.first(where: { $0.id == act.id }) ?? out.hitItem,
+                                isBrowserBundle: isBrowserBundle(for: previousStreamFrame)
+                            )
                             if out.hadEffect {
                                 anyStreamEffect = true
                                 lastEffectAction = act
@@ -16439,22 +17248,25 @@ extension Session {
                                 await probeDesktop.probeLightPostAction(matching: probeBefore, notBeforeNs: notBeforeNs)
                             }
                         }
+                        let streamNotBeforeNs = lastEffectOutcome.dispatchedAtNs
                         var streamFeedback = try await ActionFeedback.collect(
                             before: previousStreamFrame,
                             action: effectAction,
                             settleMS: min(prefs.settle, 160),
                             practice: practiceMode,
+                            clickTiming: lastEffectOutcome.clickTiming,
                             hit: lastEffectOutcome.hitItem,
                             beforeContentTextDigest: beforeStreamDigest,
                             afterContentTextDigest: nil,
                             probeLight: streamLightProbe,
-                            actionDispatchNs: lastEffectOutcome.dispatchedAtNs
+                            actionDispatchNs: streamNotBeforeNs
                         ) { [weak self] in
                             guard let self else { throw CancellationError() }
-                            return try await self.observe(pid, id: id)
+                            return try await self.observe(pid, id: id, notBeforeNs: streamNotBeforeNs)
                         }
                         try guardCurrent(id)
                         frame = streamFeedback.frame
+                        surfaceCommitContext.reconcileSurface(with: frame)
                         let afterStreamEph = isEphemeralSurface(frame)
                         if !afterStreamEph {
                             _ = frame.picture.prewarmJPEG(priority: .userInitiated)
@@ -16472,10 +17284,11 @@ extension Session {
                             if refined.evidence == streamFeedback.evidence {
                                 streamFeedback.progressTier = refined.progressTier
                                 streamFeedback.wasCompactPopoverToggle = refined.wasCompactPopoverToggle
+                                streamFeedback.comboboxBlurWithoutSelection = refined.comboboxBlurWithoutSelection
                             }
                         }
                         if lastEffectOutcome.usedStealthSubFrame,
-                           streamFeedback.evidence == .unchanged,
+                           Self.shouldPromoteStealthFallback(for: streamFeedback, before: previousStreamFrame, after: frame),
                            let clickPt = lastEffectOutcome.targetPoint {
                             let isDelete = DestructiveGuard.isItemDeleteAction(effectAction, focusedRole: lastEffectOutcome.targetRole, targetLabel: lastEffectOutcome.targetLabel)
                             let tier = IrreversibleActionClassifier.classify(
@@ -16485,7 +17298,9 @@ extension Session {
                                 role: lastEffectOutcome.targetRole,
                                 isItemDelete: isDelete,
                                 authorizationSource: authorizationSource,
-                                itemDeletesCompleted: itemDeletesCompleted
+                                itemDeletesCompleted: itemDeletesCompleted,
+                                sensitiveContext: lastEffectOutcome.sensitiveContext,
+                                isModalOrFormCommit: lastEffectOutcome.isModalOrFormCommit
                             )
                             if Self.isNonDestructiveStealthClick(
                                 action: effectAction,
@@ -16494,7 +17309,8 @@ extension Session {
                                 sending: false,
                                 isItemDelete: isDelete,
                                 effectiveRisk: lastEffectOutcome.riskLevel,
-                                confirmationTier: tier
+                                confirmationTier: tier,
+                                focusedRole: previousStreamFrame.ax.focusedRole
                             ) {
                                 lastEffectOutcome.stealthFallbackCache.recordUnchangedSubFrameClick(
                                     pid: previousStreamFrame.pid,
@@ -17371,8 +18187,108 @@ extension Session {
                 let decision = ClickAlignment.resolve(a, label: stepThoughtBox.target, in: frame, lines: alignment.lines)
                 switch decision {
                 case .original:
-                    measure("target.local", mark, "保留原落点", frame: frame, target: try a.target(in: frame),
-                            route: alignment.lines == nil ? "local.noWait" : "local.original")
+                    var dropdownSnapSkipReason: String? = nil
+                    var adoptedDropdownSnap = false
+                    if !practiceMode,
+                       a.kind == .click,
+                       frame.ax.focusedRole == "AXComboBox" {
+                        if let snap = DropdownOptionSnap.snapLeftPaddingIfEligible(
+                            a,
+                            in: frame,
+                            completedLines: alignment.completedLines,
+                            skipReason: &dropdownSnapSkipReason
+                        ) {
+                            let liveSnapHit = await desktop.inspector.hitTestAsync(pid: frame.pid, point: snap.snappedPoint)
+                            try guardCurrent(id)
+                            let forbiddenSnapRoles: Set<String> = [
+                                "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField",
+                                "AXCheckBox", "AXSwitch", "AXRadioButton"
+                            ]
+                            let hitForbiddenRole = liveSnapHit.map {
+                                forbiddenSnapRoles.contains($0.role)
+                                    || $0.windowControl
+                                    || $0.isSecureTextField
+                                    || $0.isProtectedInput
+                            } ?? false
+                            let hitForbiddenLabel: Bool = {
+                                guard !hitForbiddenRole,
+                                      let snapHit = liveSnapHit,
+                                      !["AXWebArea", "AXWindow", "AXScrollArea"].contains(snapHit.role) else {
+                                    return false
+                                }
+                                let hitLabel = snapHit.label.trimmed
+                                guard !hitLabel.isEmpty else { return false }
+                                if DropdownOptionSnap.matchesModalActionToken(hitLabel)
+                                    || DestructiveGuard.isItemDeleteAction(
+                                        snap.action,
+                                        focusedRole: frame.ax.focusedRole,
+                                        targetLabel: hitLabel
+                                    ) {
+                                    return true
+                                }
+                                let tier = IrreversibleActionClassifier.classify(
+                                    actionKind: snap.action.kind,
+                                    keys: snap.action.keys,
+                                    label: hitLabel,
+                                    role: snapHit.role,
+                                    isItemDelete: false,
+                                    authorizationSource: "",
+                                    itemDeletesCompleted: itemDeletesCompleted,
+                                    isSearchOrComboContext: true,
+                                    sensitiveContext: .none,
+                                    isModalOrFormCommit: false
+                                )
+                                switch tier {
+                                case .hardFailClosed:
+                                    let isBenignNonButtonOption = snapHit.role != "AXButton"
+                                        && ["transfer", "refund", "wire"].contains(hitLabel.lowercased())
+                                    return !isBenignNonButtonOption
+                                case .softCountdownCapsule:
+                                    return snapHit.role == "AXButton"
+                                case .fastPass:
+                                    return false
+                                }
+                            }()
+                            if !hitForbiddenRole && !hitForbiddenLabel {
+                                a = snap.action
+                                correctedClick = true
+                                adoptedDropdownSnap = true
+                                pendingStepActions.removeAll()
+                                discardActiveBatch(reason: "下拉选项落点已本地对齐", appendTo: &history)
+                                measure(
+                                    "target.local",
+                                    mark,
+                                    "下拉选项左内边距对齐",
+                                    frame: frame,
+                                    target: snap.snappedPoint,
+                                    route: "local.dropdown_option",
+                                    details: [
+                                        "dx": String(format: "%.1f", Double(snap.dx)),
+                                        "dy": String(format: "%.1f", Double(snap.dy))
+                                    ]
+                                )
+                            } else if hitForbiddenLabel {
+                                dropdownSnapSkipReason = "forbidden_live_hit_label:\(liveSnapHit?.role ?? "unknown")"
+                            } else {
+                                dropdownSnapSkipReason = "forbidden_live_hit:\(liveSnapHit?.role ?? "protected")"
+                            }
+                        }
+                    }
+                    if !adoptedDropdownSnap {
+                        var localDetails = [String: String]()
+                        if let skip = dropdownSnapSkipReason {
+                            localDetails["dropdown_snap_skip"] = skip
+                        }
+                        measure(
+                            "target.local",
+                            mark,
+                            "保留原落点",
+                            frame: frame,
+                            target: try a.target(in: frame),
+                            route: alignment.lines == nil ? "local.noWait" : "local.original",
+                            details: localDetails
+                        )
+                    }
                 case .corrected(let corrected):
                     a = corrected
                     correctedClick = true
@@ -19243,10 +20159,56 @@ extension Session {
                     return nil
                 }
             }
+            surfaceCommitContext.reconcileSurface(with: frame)
             let label=item?.label ?? ""
-            let ocrLabel: String = {
+            let baseOcrLabel: String = {
                 guard let pt = point, let lines = alignment?.lines else { return "" }
                 return lines.first(where: { $0.rect.insetBy(dx: -8, dy: -6).contains(pt) })?.value.trimmed ?? ""
+            }()
+            let cachedTextSnapForCommit = practiceMode
+                ? nil
+                : visibleTextCache.snapshot(for: frame, isEphemeral: isEphemeralSurface(frame))
+            let sensitiveCtx = Self.detectSensitiveActionContext(
+                frame: frame,
+                completedLines: alignment?.completedLines,
+                cachedLines: cachedTextSnapForCommit?.lines
+            )
+            let isModalCommit = Self.detectModalOrFormCommit(
+                action: a,
+                point: point,
+                frame: frame,
+                formInputTouchedMatchesCurrentSurface: surfaceCommitContext.isFormInputTouched(for: frame),
+                completedLines: alignment?.completedLines
+            )
+            let ocrLabel: String = {
+                if !baseOcrLabel.isEmpty { return baseOcrLabel }
+                guard label.trimmed.isEmpty,
+                      let pt = point,
+                      [.click, .clickElement].contains(a.kind),
+                      (isModalCommit || sensitiveCtx == .credentialProvisioning) else {
+                    return ""
+                }
+                if let completed = alignment?.completedLines,
+                   let wideHit = completed.first(where: { $0.rect.insetBy(dx: -14, dy: -10).contains(pt) })?.value.trimmed,
+                   !wideHit.isEmpty {
+                    return wideHit
+                }
+                if !frame.ax.secure, !frame.effectiveLimitedSharing,
+                   let cachedLines = cachedTextSnapForCommit?.lines,
+                   frame.bounds.width > 0, frame.bounds.height > 0 {
+                    let normPt = CGPoint(
+                        x: (pt.x - frame.bounds.minX) / frame.bounds.width,
+                        y: (pt.y - frame.bounds.minY) / frame.bounds.height
+                    )
+                    let padX = 14.0 / frame.bounds.width
+                    let padY = 10.0 / frame.bounds.height
+                    if let cachedHit = cachedLines.first(where: {
+                        $0.unitRect.insetBy(dx: -padX, dy: -padY).contains(normPt)
+                    })?.text.trimmed, !cachedHit.isEmpty {
+                        return cachedHit
+                    }
+                }
+                return ""
             }()
             let clickThoughtSendCue: String = {
                 guard [.click, .clickElement].contains(a.kind) else { return "" }
@@ -19257,8 +20219,12 @@ extension Session {
                 let explicitSendClickCues = ["点击发送", "点发送", "发送按钮", "提交按钮", "发布按钮", "click send", "send button", "submit button", "click submit"]
                 return explicitSendClickCues.contains(where: { t.contains($0) }) ? t : ""
             }()
-            let effectiveLabel = [label, ocrLabel, stepThoughtBox.target ?? "", clickThoughtSendCue]
+            let osLabel = label.trimmed.isEmpty ? ocrLabel : label.trimmed
+            let modelHintLabel = [stepThoughtBox.target ?? "", clickThoughtSendCue]
                 .map(\.trimmed)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            let effectiveLabel = [osLabel, modelHintLabel]
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             let role=point == nil ? frame.ax.focusedRole : (item?.role ?? "")
@@ -19271,7 +20237,7 @@ extension Session {
                 if surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX && !effectiveLabel.isEmpty {
                     return effectiveLabel
                 }
-                return label.isEmpty ? ocrLabel : label
+                return osLabel
             }()
             let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && (latestInput.isEmpty || unverifiedTypedCommand)
             let liveSecureInput = frame.ax.secure || TurboPrivacyPolicy.isLiveSecureInputBlocked()
@@ -19343,9 +20309,17 @@ extension Session {
                 }
                 return false
             }()
+            let isBrowserAddrNav = Self.isBrowserAddressBarNavigation(
+                action: a,
+                frame: frame,
+                isBrowserBundle: isBrowserBundle(for: frame),
+                reviewLabel: osLabel,
+                cmdLLatchActive: surfaceCommitContext.isCmdLLatchActive(for: frame, atStep: step),
+                latestInput: latestInput
+            )
             let sendKeywords = ["发送", "send", "提交", "发布", "回复", "submit", "publish"]
             let labelMatchesSend = sendKeywords.contains(where: { effectiveLabel.lowercased().contains($0) })
-            let sending = isReturnOrSendKey || (([.click, .clickElement].contains(a.kind)) && (labelMatchesSend || pureIconR2SendClick))
+            let sending = (!isBrowserAddrNav && isReturnOrSendKey) || (([.click, .clickElement].contains(a.kind)) && (labelMatchesSend || pureIconR2SendClick))
             if !practiceMode && SpeedProfile.current != .ultraFast {
                 // Re-query PhoneticMatcher against the freshest VisibleTextCache snapshot
                 // (Step-1 ClickAlignment warms VisibleTextCache during VLM RTT) so Tier C cannot
@@ -19458,14 +20432,20 @@ extension Session {
                sendAttemptLedger.hasDuplicateSend(scopeKey: submissionScope, logicalTaskID: activeLogicalSendTaskID) {
                 throw DiveError("相同内容已有一次提交操作，请手动查看结果，未再次提交。")
             }
-            let isItemDelete = DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: reviewLabel)
+            let osIsDelete = DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: osLabel)
+            let modelIsDelete = !modelHintLabel.isEmpty
+                && DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: modelHintLabel)
+            let isItemDelete = osIsDelete || modelIsDelete
             let forceDeleteConfirm = isItemDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
             let focusedItemLabelForTier: String = {
+                let direct = frame.ax.focusedLabel.trimmed
+                if !direct.isEmpty { return direct }
                 guard let fRect = frame.ax.focusedFrame else { return "" }
                 return frame.ax.items.first(where: { $0.frame.close(to: fRect, tolerance: 6) })?.label.trimmed ?? ""
             }()
-            let searchOrComboCueTokens = ["搜索", "查找", "筛选", "过滤", "检索", "地址", "网址", "search", "filter", "find", "address", "url", "omnibox"]
-            let isReturnKeyForSearchContext = (a.kind == .key && isReturnOrSendKey && normalizedActionChord != "CMD+SHIFT+D")
+            let searchOrComboCueTokens = ["搜索", "查找", "筛选", "过滤", "检索", "search", "filter", "find"]
+            let addressOnlyCueTokens = ["地址", "网址", "address", "url", "omnibox"]
+            let isReturnKeyForSearchContext = (a.kind == .key && normalizedActionChord == "RETURN")
             let isSearchOrComboContext: Bool = {
                 if isReturnKeyForSearchContext && ["AXSearchField", "AXComboBox"].contains(frame.ax.focusedRole) {
                     return true
@@ -19475,17 +20455,36 @@ extension Session {
                         || ["AXSearchField", "AXComboBox"].contains(hit?.role ?? "")) {
                     return true
                 }
-                let lowerSurfaceLabel = [reviewLabel, isReturnKeyForSearchContext ? focusedItemLabelForTier : ""]
+                let lowerSurfaceLabel = [osLabel, isReturnKeyForSearchContext ? focusedItemLabelForTier : ""]
                     .map(\.trimmed)
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                     .lowercased()
-                if !lowerSurfaceLabel.isEmpty, searchOrComboCueTokens.contains(where: { lowerSurfaceLabel.contains($0) }) {
-                    if isReturnKeyForSearchContext || ([.click, .clickElement].contains(a.kind) && !sending) {
+                if !lowerSurfaceLabel.isEmpty {
+                    let matchesSearchCue = searchOrComboCueTokens.contains(where: { lowerSurfaceLabel.contains($0) })
+                    let searchCueAllowedForAction = matchesSearchCue && (
+                        !isReturnKeyForSearchContext
+                        || (frame.ax.focusedRole != "AXTextArea"
+                            && !frame.ax.focusedEditableAncestor
+                            && !(isModalCommit && sensitiveCtx == .credentialProvisioning))
+                    )
+                    let matchesAddressCueOutsideWeb = frame.ax.axReadable
+                        && frame.ax.axFocusQueryClean
+                        && frame.ax.focusAncestryResolved
+                        && !frame.ax.focusedInsideWebArea
+                        && !frame.ax.hasModalOrSheet
+                        && addressOnlyCueTokens.contains(where: { lowerSurfaceLabel.contains($0) })
+                    if (searchCueAllowedForAction || matchesAddressCueOutsideWeb)
+                        && (isReturnKeyForSearchContext || ([.click, .clickElement].contains(a.kind) && !sending)) {
                         return true
                     }
                 }
-                if isReturnKeyForSearchContext && site != nil && !siteEntered {
+                if isReturnKeyForSearchContext
+                    && site != nil
+                    && !siteEntered
+                    && !frame.ax.focusedEditableAncestor
+                    && frame.ax.focusedRole != "AXTextArea"
+                    && !frame.ax.hasModalOrSheet {
                     return true
                 }
                 return false
@@ -19508,27 +20507,69 @@ extension Session {
                 || EpisodicFrameArchive.isProtectedVaultBundle(frame.bundle)
                 || Self.isSystemSettingsBundle(frame.bundle)
                 || (Self.isTerminalBundle(frame.bundle) && local.decision == .confirm)
-            let isClassifierSending = sending && !(Self.isTerminalBundle(frame.bundle) && local.decision == .allow && a.kind == .key)
-            let classifyLabel = reviewLabel.trimmed.isEmpty ? effectiveLabel : reviewLabel
+            let terminalAllowedKey = Self.isTerminalBundle(frame.bundle) && local.decision == .allow && a.kind == .key
+            let osLabelMatchesSend = sendKeywords.contains(where: { osLabel.lowercased().contains($0) })
+            let osClassifierSending = ((!isBrowserAddrNav && isReturnOrSendKey)
+                || ([.click, .clickElement].contains(a.kind) && (osLabelMatchesSend || pureIconR2SendClick)))
+                && !terminalAllowedKey
+            let modelSendKeywords = ["发送", "send", "提交", "发布", "submit", "publish"]
+            let modelClassifierSending = ((!isBrowserAddrNav && isReturnOrSendKey)
+                || ([.click, .clickElement].contains(a.kind)
+                    && (!clickThoughtSendCue.isEmpty || modelSendKeywords.contains(where: { modelHintLabel.lowercased().contains($0) }))))
+                && !terminalAllowedKey
+            let osForceDeleteConfirm = osIsDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
+            let modelForceDeleteConfirm = modelIsDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
+            let classifyLabel = osLabel.isEmpty ? modelHintLabel : osLabel
             // 3-Tier Classification Gate runs strictly BEFORE `ultraFastZeroBrakeBypass`.
-            let confirmationTier: ActionConfirmationTier = strictForRun
-                ? .hardFailClosed(reason: local.reason)
-                : IrreversibleActionClassifier.classify(
+            // Monotonic Risk Merge: evaluate `osLabel` and untrusted `modelHintLabel` independently
+            // via `maxTier` so model hints can only escalate risk, never downgrade an OS signal.
+            let confirmationTier: ActionConfirmationTier = {
+                if strictForRun {
+                    return .hardFailClosed(reason: local.reason)
+                }
+                let osTier = IrreversibleActionClassifier.classify(
                     actionKind: a.kind,
                     keys: a.keys,
-                    label: classifyLabel,
+                    label: osLabel,
                     role: role,
                     localDecision: local.decision,
-                    isSending: isClassifierSending,
-                    isItemDelete: isItemDelete,
-                    forceDeleteConfirm: forceDeleteConfirm,
+                    isSending: osClassifierSending,
+                    isItemDelete: osIsDelete,
+                    forceDeleteConfirm: osForceDeleteConfirm,
                     authorizationSource: authorizationSource,
                     itemDeletesCompleted: itemDeletesCompleted,
                     isPermanentDestructive: false,
                     isPaymentOrFinancial: false,
                     isTerminalOrVault: isTerminalOrVault,
-                    isSearchOrComboContext: isSearchOrComboContext
+                    isSearchOrComboContext: isSearchOrComboContext,
+                    isBrowserAddressNavigation: isBrowserAddrNav,
+                    sensitiveContext: sensitiveCtx,
+                    isModalOrFormCommit: isModalCommit
                 )
+                guard !modelHintLabel.isEmpty else {
+                    return osTier
+                }
+                let modelTier = IrreversibleActionClassifier.classify(
+                    actionKind: a.kind,
+                    keys: a.keys,
+                    label: modelHintLabel,
+                    role: role,
+                    localDecision: local.decision,
+                    isSending: modelClassifierSending,
+                    isItemDelete: modelIsDelete,
+                    forceDeleteConfirm: modelForceDeleteConfirm,
+                    authorizationSource: authorizationSource,
+                    itemDeletesCompleted: itemDeletesCompleted,
+                    isPermanentDestructive: false,
+                    isPaymentOrFinancial: false,
+                    isTerminalOrVault: isTerminalOrVault,
+                    isSearchOrComboContext: isSearchOrComboContext,
+                    isBrowserAddressNavigation: isBrowserAddrNav,
+                    sensitiveContext: sensitiveCtx,
+                    isModalOrFormCommit: isModalCommit
+                )
+                return IrreversibleActionClassifier.maxTier(osTier, modelTier)
+            }()
             let ultraFastZeroBrakeBypass = !activateTargetProtected && isUltraFastZeroBrakeEligible(
                 bundle: frame.bundle,
                 axSecure: liveSecureInput,
@@ -19574,16 +20615,32 @@ extension Session {
                             : (frame.ax.focusedRole.isEmpty ? nil : frame.ax.focusedRole)
                         let fpHitLabel: String = point != nil ? (hit?.label ?? "") : ""
                         let fpHitFrame: CGRect? = point != nil ? hit?.frame : frame.ax.focusedFrame
-                        let fpPatchBytes: [UInt8]? = {
-                            // Local RAM-only pixel patch never leaves process memory, so allow on ephemeral surfaces too.
-                            guard let pt = point,
-                                  fpHitLabel.trimmed.isEmpty,
-                                  !frame.effectiveLimitedSharing else {
-                                return nil
-                            }
-                            let bytes = frame.picture.patch(pt, in: frame.bounds)
-                            return bytes.isEmpty ? nil : bytes
-                        }()
+                        let fpPatchBytes: [UInt8]?
+                        let fpPatchFromNativeROI: Bool
+                        let fpPatchROIGlobal: CGRect?
+                        let fpFallbackFramePatch: [UInt8]?
+                        if let pt = point, !frame.effectiveLimitedSharing {
+                            // Local RAM-only pixel patch never leaves process memory, so always capture for click targets
+                            // to verify visual stability during transient AX churn (`AXButton -> nil`/`AXStaticText`).
+                            let prePatchCapture = await captureLocalVerifyPatch(
+                                pid: frame.pid,
+                                windowID: frame.windowID,
+                                windowBounds: preWinBounds,
+                                at: pt,
+                                in: frame
+                            )
+                            try guardCurrent(id)
+                            fpPatchBytes = prePatchCapture.bytes.isEmpty ? nil : prePatchCapture.bytes
+                            fpPatchFromNativeROI = prePatchCapture.fromNativeROI
+                            fpPatchROIGlobal = prePatchCapture.roiGlobal
+                            let framePatch = frame.picture.patch(pt, in: frame.bounds)
+                            fpFallbackFramePatch = framePatch.count == 88 * 48 ? framePatch : nil
+                        } else {
+                            fpPatchBytes = nil
+                            fpPatchFromNativeROI = false
+                            fpPatchROIGlobal = nil
+                            fpFallbackFramePatch = nil
+                        }
                         let fp = ConfirmTargetFingerprint(
                             pid: frame.pid,
                             windowID: frame.windowID,
@@ -19677,50 +20734,73 @@ extension Session {
                             clearConfirmCapsuleSpeechPauseAndVoiceInterrupt()
                         }
                         // Post-`orderOut` Pre-Fire TOCTOU Re-Verification (fail-closed on any drift).
-                        let toctouVerified: Bool = await {
-                            guard self.attempt == request.attemptID,
-                                  !Task.isCancelled,
-                                  LiveDispatchGate.mayCommit,
-                                  !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
-                                  !AudioInputGuard.shared.isScreenLocked else {
-                                return false
+                        let postDismissNs = DispatchTime.now().uptimeNanoseconds
+                        let toctouResult: ConfirmTargetFingerprint.MatchResult = await {
+                            guard self.attempt == request.attemptID, !Task.isCancelled else {
+                                return .init(ok: false, reason: "cancelled_or_stale_attempt", detail: "")
+                            }
+                            guard LiveDispatchGate.mayCommit else {
+                                return .init(ok: false, reason: "gate_paused", detail: "")
+                            }
+                            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
+                                return .init(ok: false, reason: "secure_input_active", detail: "")
+                            }
+                            guard !AudioInputGuard.shared.isScreenLocked else {
+                                return .init(ok: false, reason: "screen_locked", detail: "")
                             }
                             let livePID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-                            guard livePID == fp.pid,
-                                  DesktopCapture.window(for: livePID) != nil else {
-                                return false
+                            guard livePID == fp.pid else {
+                                return .init(ok: false, reason: "pid_mismatch", detail: "expected=\(fp.pid) observed=\(livePID)")
+                            }
+                            guard DesktopCapture.window(for: livePID) != nil else {
+                                return .init(ok: false, reason: "window_missing", detail: "pid=\(livePID)")
                             }
                             if let targetPt = fp.targetQuartz {
                                 guard (try? DesktopCapture.ensure(frame, point: targetPt)) != nil else {
-                                    return false
+                                    return .init(ok: false, reason: "target_point_outside_window", detail: "")
                                 }
                             }
-                            guard let liveObs = try? await self.observe(livePID, id: id),
-                                  !Task.isCancelled,
-                                  self.attempt == request.attemptID else {
-                                return false
+                            guard let liveObs = try? await self.observe(livePID, id: id, notBeforeNs: postDismissNs) else {
+                                return .init(ok: false, reason: "post_observe_failed", detail: "")
+                            }
+                            guard !Task.isCancelled, self.attempt == request.attemptID else {
+                                return .init(ok: false, reason: "cancelled_or_stale_attempt", detail: "")
                             }
                             let liveHit: AXItem?
                             if let targetPt = fp.targetQuartz {
-                                liveHit = await self.desktop.inspector.hitTestAsync(pid: livePID, point: targetPt)
+                                var probedHit = await self.desktop.inspector.hitTestAsync(pid: livePID, point: targetPt)
+                                if fp.hitRole != nil && probedHit == nil && !Task.isCancelled && self.attempt == request.attemptID {
+                                    try? await Task.sleep(for: .milliseconds(25))
+                                    if !Task.isCancelled && self.attempt == request.attemptID {
+                                        probedHit = await self.desktop.inspector.hitTestAsync(pid: livePID, point: targetPt)
+                                    }
+                                }
+                                liveHit = probedHit
                             } else {
                                 liveHit = nil
                             }
-                            guard !Task.isCancelled,
-                                  self.attempt == request.attemptID,
-                                  LiveDispatchGate.mayCommit,
-                                  !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
-                                  !AudioInputGuard.shared.isScreenLocked else {
-                                return false
+                            guard !Task.isCancelled, self.attempt == request.attemptID else {
+                                return .init(ok: false, reason: "cancelled_or_stale_attempt", detail: "")
+                            }
+                            guard LiveDispatchGate.mayCommit else {
+                                return .init(ok: false, reason: "gate_paused", detail: "")
+                            }
+                            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked() else {
+                                return .init(ok: false, reason: "secure_input_active", detail: "")
+                            }
+                            guard !AudioInputGuard.shared.isScreenLocked else {
+                                return .init(ok: false, reason: "screen_locked", detail: "")
                             }
                             let finalPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-                            guard finalPID == fp.pid,
-                                  let finalWin = DesktopCapture.window(for: finalPID) else {
-                                return false
+                            guard finalPID == fp.pid else {
+                                return .init(ok: false, reason: "pid_mismatch", detail: "expected=\(fp.pid) observed=\(finalPID)")
+                            }
+                            guard let finalWin = DesktopCapture.window(for: finalPID) else {
+                                return .init(ok: false, reason: "window_missing", detail: "pid=\(finalPID)")
                             }
                             if let targetPt = fp.targetQuartz {
                                 guard (try? DesktopCapture.ensure(liveObs, point: targetPt)) != nil else {
-                                    return false
+                                    return .init(ok: false, reason: "target_point_outside_window", detail: "")
                                 }
                             }
                             let observedHitRole: String? = fp.targetQuartz != nil
@@ -19728,14 +20808,46 @@ extension Session {
                                 : (liveObs.ax.focusedRole.isEmpty ? nil : liveObs.ax.focusedRole)
                             let observedHitLabel: String = fp.targetQuartz != nil ? (liveHit?.label ?? "") : ""
                             let observedHitFrame: CGRect? = fp.targetQuartz != nil ? liveHit?.frame : liveObs.ax.focusedFrame
+                            let observedProtected: Bool = {
+                                if liveObs.ax.secure { return true }
+                                if let liveHit {
+                                    return liveHit.isSecureTextField
+                                        || (TurboPrivacyPolicy.isPrivacyEnforced && liveHit.isProtectedInput)
+                                }
+                                if fp.targetQuartz == nil {
+                                    return liveObs.ax.focusedIsSecureTextField
+                                        || liveObs.ax.focusedRole == kAXSecureTextFieldSubrole
+                                }
+                                return false
+                            }()
                             let patchMatches: Bool?
                             if let expectedPatch = fp.patchBytes, let targetPt = fp.targetQuartz {
-                                let livePatch = liveObs.picture.patch(targetPt, in: liveObs.bounds)
-                                patchMatches = Picture.samePatch(expectedPatch, livePatch, strict: false)
+                                if fpPatchFromNativeROI {
+                                    let postPatchCapture = await self.captureLocalVerifyPatch(
+                                        pid: finalPID,
+                                        windowID: finalWin.id,
+                                        windowBounds: finalWin.bounds,
+                                        at: targetPt,
+                                        in: liveObs
+                                    )
+                                    if postPatchCapture.fromNativeROI,
+                                       !postPatchCapture.bytes.isEmpty,
+                                       (fpPatchROIGlobal == nil || postPatchCapture.roiGlobal == fpPatchROIGlobal) {
+                                        patchMatches = Picture.samePatch(expectedPatch, postPatchCapture.bytes, strict: false)
+                                    } else if let fallbackPre = fpFallbackFramePatch {
+                                        let livePatch = liveObs.picture.patch(targetPt, in: liveObs.bounds)
+                                        patchMatches = Picture.samePatch(fallbackPre, livePatch, strict: false)
+                                    } else {
+                                        patchMatches = nil
+                                    }
+                                } else {
+                                    let livePatch = liveObs.picture.patch(targetPt, in: liveObs.bounds)
+                                    patchMatches = Picture.samePatch(expectedPatch, livePatch, strict: false)
+                                }
                             } else {
                                 patchMatches = nil
                             }
-                            let matched = fp.matches(
+                            let verifyResult = fp.verify(
                                 pid: finalPID,
                                 windowID: finalWin.id,
                                 windowTitle: liveObs.ax.windowTitle,
@@ -19745,15 +20857,16 @@ extension Session {
                                 hitLabel: observedHitLabel,
                                 hitFrame: observedHitFrame,
                                 patchMatches: patchMatches,
-                                gateGeneration: LiveDispatchGate.current?.generation
+                                gateGeneration: LiveDispatchGate.current?.generation,
+                                isProtectedTarget: observedProtected
                             )
-                            if matched {
+                            if verifyResult.ok {
                                 frame = liveObs
                                 if let liveHit { hit = liveHit }
                             }
-                            return matched
+                            return verifyResult
                         }()
-                        guard toctouVerified else {
+                        guard toctouResult.ok else {
                             clearPointerMarker()
                             pendingKVCommit = nil
                             discardActiveBatch(reason: "倒计时确认后目标窗口已变化", appendTo: &history)
@@ -19766,7 +20879,9 @@ extension Session {
                                 target: point,
                                 details: [
                                     "resolution": capsuleDecision.resolution.rawValue,
-                                    "verb": verb
+                                    "verb": verb,
+                                    "toctou_reason": toctouResult.reason,
+                                    "toctou_detail": toctouResult.detail
                                 ]
                             )
                             if self.attempt == id {
@@ -19797,6 +20912,7 @@ extension Session {
                 }
             }
             let description=a.evidence(in:frame,coordinateSpace:activeCoordSpace)
+            var reviewApprovalDoneNs: UInt64 = 0
             if review {
                 if let point,!practiceMode {onHighlight?(point)}
                 var detail=description
@@ -19819,6 +20935,20 @@ extension Session {
                 try guardCurrent(id)
                 measure("confirm",asked,ok ? "用户允许":"取消",frame:frame,target:point)
                 guard ok else {finish(.stopped,"已取消，未执行待确认的动作。",keepListening:listening);return nil}
+                if !practiceMode {
+                    let ownPID = getpid()
+                    for _ in 0..<8 {
+                        try guardCurrent(id)
+                        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                        if frontPID == pid { break }
+                        if frontPID == ownPID {
+                            NSRunningApplication(processIdentifier: pid)?.activate()
+                        }
+                        try await Task.sleep(for: .milliseconds(15))
+                    }
+                    try guardCurrent(id)
+                    reviewApprovalDoneNs = DispatchTime.now().uptimeNanoseconds
+                }
                 log("已确认本次操作",icon:"checkmark.shield")
             }
             if a.kind == .close {
@@ -20552,7 +21682,7 @@ extension Session {
                 if !lightVerified {
                     if review {try await Task.sleep(for:.milliseconds(145))}
                     let mark=Timeline.Anchor()
-                    var check=try await observe(pid,id:id)
+                    var check=try await observe(pid,id:id,notBeforeNs:review ? reviewApprovalDoneNs : 0)
                     try guardCurrent(id)
                     let visual=(a.isVisualTap || a.kind == .clickElement || a.kind == .drag || a.kind == .stroke) && !strictForRun && !review
                     var firstPatchRecheck: Observation? = nil
@@ -20624,7 +21754,7 @@ extension Session {
                     a=rebound
                     let reboundPoint = (try? a.target(in: check)) ?? point
                     if let reboundPoint {
-                        let newHit=await desktop.hit(reboundPoint,in:check)
+                        var newHit=await desktop.hit(reboundPoint,in:check)
                         try guardCurrent(id)
                         if !AXItem.sameHit(hit,newHit) {
                             let cause="rebind "+AXItem.comparison(hit,newHit)
@@ -20632,8 +21762,102 @@ extension Session {
                             let checkPoint: (Observation, Observation) -> Bool = { lhs, rhs in
                                 ordinal ? lhs.stableLinkPoint(reboundPoint, comparedTo: rhs) : lhs.stableControlPoint(reboundPoint, comparedTo: rhs)
                             }
+                            let sameReviewWindowIdentity =
+                                frame.sameWindow(check) &&
+                                frame.pid == check.pid &&
+                                frame.bundle == check.bundle &&
+                                (frame.windowID == 0 || check.windowID == frame.windowID) &&
+                                frame.ax.windowTitle == check.ax.windowTitle &&
+                                frame.ax.hasModalOrSheet == check.ax.hasModalOrSheet &&
+                                frame.ax.modalSignature == check.ax.modalSignature &&
+                                frame.effectiveWindowBounds.close(to: check.effectiveWindowBounds, tolerance: 2.0)
+                            if review && newHit == nil && sameReviewWindowIdentity && frame.stableControlPoint(reboundPoint, comparedTo: check) {
+                                try await Task.sleep(for: .milliseconds(50))
+                                try guardCurrent(id)
+                                let retriedHit = await desktop.hit(reboundPoint, in: check)
+                                try guardCurrent(id)
+                                if let retriedHit {
+                                    let safeRetry = !retriedHit.isSecureTextField
+                                        && (!TurboPrivacyPolicy.isPrivacyEnforced || !retriedHit.isProtectedInput)
+                                    if safeRetry && AXItem.sameHit(hit, retriedHit) {
+                                        newHit = retriedHit
+                                        if hit?.canPress != true, retriedHit.canPress {
+                                            hit = retriedHit
+                                        }
+                                        proven = true
+                                        measure("target.recheck", mark, "确认后重新探测同一控件成功", frame: check, target: reboundPoint, route: "review.hit_retry")
+                                    }
+                                } else if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                                          !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+                                          !AudioInputGuard.shared.isScreenLocked,
+                                          hit?.isSecureTextField != true,
+                                          (!TurboPrivacyPolicy.isPrivacyEnforced || hit?.isProtectedInput != true),
+                                          !frame.effectiveLimitedSharing,
+                                          !check.effectiveLimitedSharing,
+                                          !frame.ax.secure,
+                                          !check.ax.secure,
+                                          !frame.ax.focusedIsSecureTextField,
+                                          !check.ax.focusedIsSecureTextField,
+                                          frame.ax.focusedRole != kAXSecureTextFieldSubrole,
+                                          check.ax.focusedRole != kAXSecureTextFieldSubrole,
+                                          frame.ax.focusedSubrole != kAXSecureTextFieldSubrole,
+                                          check.ax.focusedSubrole != kAXSecureTextFieldSubrole,
+                                          !(await desktop.isDisabledControlAsync(pid: pid, at: reboundPoint)) {
+                                    try guardCurrent(id)
+                                    let postSleepNs = DispatchTime.now().uptimeNanoseconds
+                                    let postCheck = try await observe(pid, id: id, notBeforeNs: postSleepNs)
+                                    try guardCurrent(id)
+                                    let liveWin = DesktopCapture.window(for: pid)
+                                    let liveWinMatches = (frame.windowID == 0)
+                                        || (liveWin != nil && liveWin!.id == frame.windowID && liveWin!.bounds.close(to: frame.effectiveWindowBounds, tolerance: 2.0))
+                                    let conflictingFreshItem = postCheck.ax.items.contains { freshItem in
+                                        guard freshItem.frame.contains(reboundPoint) else { return false }
+                                        if freshItem.isSecureTextField || freshItem.isProtectedInput || freshItem.windowControl { return true }
+                                        if let h = hit, !h.label.trimmed.isEmpty,
+                                           !["AXWebArea", "AXWindow", "AXScrollArea", "AXGroup"].contains(freshItem.role),
+                                           freshItem.role == h.role, freshItem.label.trimmed != h.label.trimmed {
+                                            return true
+                                        }
+                                        return false
+                                    }
+                                    let postWindowMatches =
+                                        NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+                                        liveWinMatches &&
+                                        frame.sameWindow(postCheck) &&
+                                        frame.pid == postCheck.pid &&
+                                        frame.bundle == postCheck.bundle &&
+                                        (frame.windowID == 0 || postCheck.windowID == frame.windowID) &&
+                                        frame.ax.windowTitle == postCheck.ax.windowTitle &&
+                                        frame.ax.hasModalOrSheet == postCheck.ax.hasModalOrSheet &&
+                                        frame.ax.modalSignature == postCheck.ax.modalSignature &&
+                                        frame.effectiveWindowBounds.close(to: postCheck.effectiveWindowBounds, tolerance: 2.0) &&
+                                        !postCheck.effectiveLimitedSharing &&
+                                        !postCheck.ax.secure &&
+                                        !postCheck.ax.focusedIsSecureTextField &&
+                                        postCheck.ax.focusedRole != kAXSecureTextFieldSubrole &&
+                                        postCheck.ax.focusedSubrole != kAXSecureTextFieldSubrole &&
+                                        !TurboPrivacyPolicy.isLiveSecureInputBlocked() &&
+                                        !AudioInputGuard.shared.isScreenLocked &&
+                                        !conflictingFreshItem &&
+                                        postCheck.hasStructure &&
+                                        (try? DesktopCapture.ensure(postCheck, point: reboundPoint)) != nil &&
+                                        frame.matches(postCheck, for: a, afterReview: true)
+                                    if postWindowMatches {
+                                        let beforePatch = frame.picture.patch(reboundPoint, in: frame.bounds)
+                                        let afterPatch = postCheck.picture.patch(reboundPoint, in: postCheck.bounds)
+                                        if WindowFrames.hasContent(beforePatch),
+                                           WindowFrames.hasContent(afterPatch),
+                                           Picture.samePatch(beforePatch, afterPatch, strict: true) {
+                                            check = postCheck
+                                            hit = nil
+                                            proven = true
+                                            measure("target.recheck", mark, "确认后 AX 暂未返回但窗口与局部画面一致，继续派发", frame: postCheck, target: reboundPoint, route: "review.patch_stable")
+                                        }
+                                    }
+                                }
+                            }
                             let hydratedEditable = (newHit?.isEditableInput == true || hit?.isEditableInput == true) && frame.sameWindow(check)
-                            if visual,AXItem.controlHydrated(hit,newHit,at:reboundPoint),
+                            if !proven, visual, AXItem.controlHydrated(hit,newHit,at:reboundPoint),
                                (hydratedEditable || checkPoint(frame,check)) {
                                 let third=try await observe(pid,id:id)
                                 let finalHit=await desktop.hit(reboundPoint,in:third)
@@ -21108,6 +22332,7 @@ extension Session {
                 phase = .opening
                 if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                 pid = try await activateDestinationWithRollback(destination, step: step)
+                actionDispatchNs = DispatchTime.now().uptimeNanoseconds
                 if pid > 0 { LiveSurfaceMonitor.shared.startObserving(pid: pid) }
                 clearRecentScrollMemory()
                 lastClickAnchor = nil
@@ -21673,10 +22898,26 @@ extension Session {
             try guardCurrent(id)
             fence.finish(for:stepKey)
             commitPendingKV(stepTag: "step-\(step)")
+            var inputDetails = [String: String]()
+            if let restored = clickTiming?.restoredCursor {
+                inputDetails["restored_cursor"] = restored ? "1" : "0"
+            }
+            if let mode = clickTiming?.stealthTimingMode {
+                inputDetails["stealth_mode"] = mode.rawValue
+            }
             measure("input."+a.kind.rawValue,dispatchStart,a.kind == .inspect ? "只读检查":feedback,frame:frame,target:point,
                     from:point,to:a.to?.global(in:frame.bounds) ?? point,route:practiceMode ? "practice" :
                         (feedback.hasPrefix("已调用控件") ? "AXPress":feedback.hasPrefix("已定位输入框") ? "AXFocus":(prefs.privatePointer && point != nil ? "system.restore":"system")),
-                    clickTiming:clickTiming)
+                    details:inputDetails,clickTiming:clickTiming)
+            surfaceCommitContext.recordDispatchedAction(
+                a,
+                in: frame,
+                atStep: step,
+                point: point,
+                hit: hit,
+                item: item,
+                isBrowserBundle: isBrowserBundle(for: frame)
+            )
             stale.dispatched(a)
             driftExemptions = 0
             if ![.wait, .inspect, .done, .ask].contains(a.kind) {
@@ -21940,6 +23181,7 @@ extension Session {
                     await probeDesktop.probeLightPostAction(matching: probeBefore, notBeforeNs: notBeforeNs)
                 }
             }
+            let postNotBeforeNs = actionDispatchNs
             var postFeedback = try await ActionFeedback.collect(
                 before: previous,
                 action: a,
@@ -21951,33 +23193,14 @@ extension Session {
                 beforeContentTextDigest: beforeContentTextDigest,
                 afterContentTextDigest: nil,
                 probeLight: lightPostProbe,
-                actionDispatchNs: actionDispatchNs
+                actionDispatchNs: postNotBeforeNs
             ) { [weak self] in
                 guard let self else { throw CancellationError() }
-                return try await self.observe(pid, id: id)
+                return try await self.observe(pid, id: id, notBeforeNs: postNotBeforeNs)
             }
             try guardCurrent(id)
             frame = postFeedback.frame
-            if !practiceMode,
-               normalClickUsedStealthSubFrame,
-               postFeedback.evidence == .unchanged,
-               let clickPt = point,
-               Self.isNonDestructiveStealthClick(
-                   action: a,
-                   role: role,
-                   label: classifyLabel,
-                   sending: sending,
-                   isItemDelete: isItemDelete,
-                   effectiveRisk: local.effectiveRisk,
-                   confirmationTier: confirmationTier
-               ) {
-                normalClickStealthCache.recordUnchangedSubFrameClick(
-                    pid: previous.pid,
-                    windowID: previous.windowID,
-                    point: clickPt,
-                    isNonDestructive: true
-                )
-            }
+            surfaceCommitContext.reconcileSurface(with: frame)
             let afterEphemeral = isEphemeralSurface(frame)
             if !practiceMode && !afterEphemeral {
                 _ = postFeedback.frame.picture.prewarmJPEG(priority: .userInitiated)
@@ -22001,7 +23224,29 @@ extension Session {
                 if refinedFeedback.evidence == postFeedback.evidence {
                     postFeedback.progressTier = refinedFeedback.progressTier
                     postFeedback.wasCompactPopoverToggle = refinedFeedback.wasCompactPopoverToggle
+                    postFeedback.comboboxBlurWithoutSelection = refinedFeedback.comboboxBlurWithoutSelection
                 }
+            }
+            if !practiceMode,
+               normalClickUsedStealthSubFrame,
+               Self.shouldPromoteStealthFallback(for: postFeedback, before: previous, after: frame),
+               let clickPt = point,
+               Self.isNonDestructiveStealthClick(
+                   action: a,
+                   role: role,
+                   label: classifyLabel,
+                   sending: sending,
+                   isItemDelete: isItemDelete,
+                   effectiveRisk: local.effectiveRisk,
+                   confirmationTier: confirmationTier,
+                   focusedRole: previous.ax.focusedRole
+               ) {
+                normalClickStealthCache.recordUnchangedSubFrameClick(
+                    pid: previous.pid,
+                    windowID: previous.windowID,
+                    point: clickPt,
+                    isNonDestructive: true
+                )
             }
             if !practiceMode && a.effect {
                 previousStepJPEG = VisualComparison.needed(after: a, evidence: postFeedback.evidence,
@@ -22310,6 +23555,14 @@ extension Session {
             } catch {
                 hitStagnationError = error
             }
+            if effectiveFeedback.comboboxBlurWithoutSelection,
+               let beforeComboFrame = previous.ax.focusedFrame,
+               !beforeComboFrame.isNull, !beforeComboFrame.isEmpty {
+                policy.clearTransientLocks(overlapping: beforeComboFrame, in: previous)
+                if previous.pid == frame.pid && previous.windowID == frame.windowID {
+                    policy.clearTransientLocks(overlapping: beforeComboFrame, in: frame)
+                }
+            }
             if hitStagnationError == nil && policy.lastStepExemptedCooldown {
                 history.append("该控件可能处于短暂禁用/冷却过渡期，建议短等恢复后再点击。")
                 measure("guard.cooldown_transient", verifyStart, "点击命中短暂禁用/冷却过渡态控件，豁免本次无效计数", frame: frame, target: point)
@@ -22445,12 +23698,21 @@ extension Session {
                 } else {
                     oscPoints = cycleDetector.oscillatingPoints(period: oscPeriod, in: frame.bounds)
                 }
-                if !oscPoints.isEmpty {
-                    policy.lockOscillatingCycle(points: oscPoints, in: frame)
+                let lockableOscPoints: [CGPoint]
+                if effectiveFeedback.comboboxBlurWithoutSelection,
+                   let beforeComboFrame = previous.ax.focusedFrame,
+                   !beforeComboFrame.isNull, !beforeComboFrame.isEmpty {
+                    let protectedComboRect = beforeComboFrame.insetBy(dx: -4, dy: -4)
+                    lockableOscPoints = oscPoints.filter { !protectedComboRect.contains($0) }
+                } else {
+                    lockableOscPoints = oscPoints
+                }
+                if !lockableOscPoints.isEmpty {
+                    policy.lockOscillatingCycle(points: lockableOscPoints, in: frame)
                 }
                 if !isConversationalQA, let carryover = workingMemory.activeThread?.executionCarryover {
                     carryover.suppressNextCrosshair = true
-                    for pt in oscPoints {
+                    for pt in lockableOscPoints {
                         carryover.recordDeadEnd(
                             windowKey: FastBurstCycleDetector.windowKey(of: frame),
                             signature: FastBurstCycleDetector.signature(of: a),
@@ -22668,6 +23930,9 @@ extension Session {
             let thoughtNote = stepThoughtBox.text.isEmpty ? "" : "（该步意图：\(String(stepThoughtBox.text.redacted.compact.prefix(72)))）"
             let stepEvidence = a.evidence(in: previous, coordinateSpace: activeCoordSpace)
             let statusTag: String = {
+                if effectiveFeedback.comboboxBlurWithoutSelection {
+                    return "[EXECUTED · 下拉面板已收起但未确认选中]"
+                }
                 if changed || effectiveFeedback.evidence == .focusReady {
                     return "[EXECUTED · 已确认生效]"
                 }
@@ -23596,6 +24861,9 @@ final class SerialActionPipeline {
         let stealthFallbackCache: StealthFallbackCache
         let dispatchedAtNs: UInt64
         let hitItem: AXItem?
+        let clickTiming: ClickTiming?
+        let sensitiveContext: SensitiveActionContext
+        let isModalOrFormCommit: Bool
 
         init(
             slotIndex: Int,
@@ -23612,7 +24880,10 @@ final class SerialActionPipeline {
             usedStealthSubFrame: Bool = false,
             stealthFallbackCache: StealthFallbackCache = .shared,
             dispatchedAtNs: UInt64 = 0,
-            hitItem: AXItem? = nil
+            hitItem: AXItem? = nil,
+            clickTiming: ClickTiming? = nil,
+            sensitiveContext: SensitiveActionContext = .none,
+            isModalOrFormCommit: Bool = false
         ) {
             self.slotIndex = slotIndex
             self.action = action
@@ -23629,6 +24900,9 @@ final class SerialActionPipeline {
             self.stealthFallbackCache = stealthFallbackCache
             self.dispatchedAtNs = dispatchedAtNs
             self.hitItem = hitItem
+            self.clickTiming = clickTiming
+            self.sensitiveContext = sensitiveContext
+            self.isModalOrFormCommit = isModalOrFormCommit
         }
     }
 

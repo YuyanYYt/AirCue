@@ -629,6 +629,7 @@ final class ClickTiming: @unchecked Sendable {
     private var _resolvedClickHit: AXItem?
     private var _usedStealthSubFrame = false
     private var _stealthTimingMode: StealthClickTimingMode?
+    private var _restoredCursor: Bool?
 
     var milliseconds: [String: Double] {
         lock.withLock { _milliseconds }
@@ -650,6 +651,10 @@ final class ClickTiming: @unchecked Sendable {
         lock.withLock { _stealthTimingMode }
     }
 
+    var restoredCursor: Bool? {
+        lock.withLock { _restoredCursor }
+    }
+
     init(start: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         self.previous = start
     }
@@ -665,6 +670,12 @@ final class ClickTiming: @unchecked Sendable {
         lock.withLock {
             _usedStealthSubFrame = (mode == .subFramePulse)
             _stealthTimingMode = mode
+        }
+    }
+
+    func recordRestoredCursor(_ value: Bool) {
+        lock.withLock {
+            _restoredCursor = value
         }
     }
 
@@ -876,23 +887,68 @@ struct InputExecutor {
         virtualInput.isLiveHardware && AXIsProcessTrusted()
     }
 
-    private func restore(_ original: CGPoint?, after target: CGPoint) {
+    private func restore(
+        _ original: CGPoint?,
+        after target: CGPoint,
+        syntheticButton: CGMouseButton? = nil,
+        timing: ClickTiming? = nil
+    ) {
         guard shouldSyncHardwareCursor, isolated else { return }
         let current = CGEvent(source: nil)?.location
-        let physicalButtonDown = CGEventSource.buttonState(.hidSystemState, button: .left)
-            || CGEventSource.buttonState(.hidSystemState, button: .right)
+        func isOtherPhysicalButtonDown() -> Bool {
+            let leftDown = (syntheticButton == .left)
+                ? false
+                : CGEventSource.buttonState(.hidSystemState, button: .left)
+            let rightDown = (syntheticButton == .right)
+                ? false
+                : CGEventSource.buttonState(.hidSystemState, button: .right)
+            return leftDown || rightDown
+        }
         guard StealthPointerRestore.shouldRestore(
             saved: original,
             current: current,
             after: target,
             hasHeldMouseButton: heldState.hasHeldMouseButton,
-            physicalButtonDown: physicalButtonDown
-        ), let original else { return }
+            physicalButtonDown: isOtherPhysicalButtonDown()
+        ), let original else {
+            timing?.recordRestoredCursor(false)
+            return
+        }
         RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
         // Preserve full floating-point coordinates with zero integer truncation.
         _ = CGWarpMouseCursorPosition(original)
         // Strictly re-affirm association (`1`); NEVER pass `0`.
         _ = CGAssociateMouseAndMouseCursorPosition(1)
+
+        let maxDrift = StealthPointerRestore.manualTakeoverDriftThreshold
+        let savedFarFromTarget = hypot(original.x - target.x, original.y - target.y) > maxDrift
+        let wasStaleAtSaved = savedFarFromTarget && current.map {
+            hypot($0.x - original.x, $0.y - original.y) <= maxDrift
+        } == true
+        let afterFirstRestore = CGEvent(source: nil)?.location
+        let stillNearTargetAfterRestore = savedFarFromTarget && afterFirstRestore.map {
+            hypot($0.x - target.x, $0.y - target.y) <= maxDrift
+        } == true
+        if wasStaleAtSaved || stillNearTargetAfterRestore {
+            for _ in 0..<StealthSubFramePulseRunner.postWarpDrainMaxChecks {
+                StealthSubFramePulseRunner.machWait(nanoseconds: StealthSubFramePulseRunner.postWarpDrainStepNs)
+                if heldState.hasHeldMouseButton || isOtherPhysicalButtonDown() {
+                    break
+                }
+                guard let probe = CGEvent(source: nil)?.location,
+                      probe.x.isFinite, probe.y.isFinite else {
+                    continue
+                }
+                if hypot(probe.x - target.x, probe.y - target.y) <= maxDrift {
+                    RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
+                    _ = CGWarpMouseCursorPosition(original)
+                    _ = CGAssociateMouseAndMouseCursorPosition(1)
+                } else if hypot(probe.x - original.x, probe.y - original.y) > maxDrift {
+                    break
+                }
+            }
+        }
+        timing?.recordRestoredCursor(true)
     }
 
     private func ready(
@@ -1951,6 +2007,63 @@ struct InputExecutor {
         return canAcceptHydratedLink(expected: expected, first: first, second: second, at: point, bounds: bounds)
     }
 
+    /// Magnetic small-control snap candidate selector: excludes secure/protected fields,
+    /// ranks ALL small nearby AX items and requires a `>= 4pt` ambiguity margin BEFORE
+    /// role/safety screening of `best.0` so nearby protected or window controls are never bypassed.
+    static func magneticSmallControlSnap(
+        clickPoint: CGPoint,
+        fresh: AXItem?,
+        items: [AXItem],
+        preferAX: Bool
+    ) -> AXItem? {
+        guard fresh == nil || fresh?.canPress == false || ["AXWebArea", "AXGroup"].contains(fresh?.role ?? "") else {
+            return nil
+        }
+        guard fresh?.isEditableInput != true else {
+            return nil
+        }
+        guard fresh?.isSecureTextField != true, fresh?.isProtectedInput != true else {
+            return nil
+        }
+        let smallRoles: Set<String> = [
+            "AXButton", "AXTab", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox", "AXSwitch"
+        ]
+        let snapRadius: CGFloat = preferAX ? 12 : 9
+        let maxDist: CGFloat = preferAX ? 16 : 12
+        if items.contains(where: {
+            ($0.isSecureTextField || $0.isProtectedInput)
+                && $0.frame.insetBy(dx: -snapRadius, dy: -snapRadius).contains(clickPoint)
+        }) {
+            return nil
+        }
+        let candidates = items.compactMap { item -> (AXItem, CGFloat)? in
+            guard item.frame.width >= 8, item.frame.width <= 72,
+                  item.frame.height >= 8, item.frame.height <= 52 else { return nil }
+            let expanded = item.frame.insetBy(dx: -snapRadius, dy: -snapRadius)
+            guard expanded.contains(clickPoint) else { return nil }
+            let dist = hypot(item.frame.midX - clickPoint.x, item.frame.midY - clickPoint.y)
+            return dist <= maxDist ? (item, dist) : nil
+        }.sorted { $0.1 < $1.1 }
+        guard let best = candidates.first,
+              candidates.count == 1 || candidates[1].1 - best.1 >= 4 else {
+            return nil
+        }
+        let target = best.0
+        guard !target.windowControl,
+              !target.isSecureTextField,
+              !target.isProtectedInput,
+              target.canPress,
+              smallRoles.contains(target.role) else {
+            return nil
+        }
+        if items.contains(where: {
+            ($0.isSecureTextField || $0.isProtectedInput) && $0.frame.intersects(target.frame)
+        }) {
+            return nil
+        }
+        return target
+    }
+
     private struct RecheckOutcome {
         let hit: AXItem?
         let isHydratedLink: Bool
@@ -2144,29 +2257,30 @@ struct InputExecutor {
             }
             let effectiveLimitedSharing = TurboPrivacyPolicy.isPrivacyEnforced && frame.limitedSharing
             let buttonName = a.button?.lowercased() ?? "left"
-            // Magnetic Small-Control Snap: when a visual click lands within 12pt of a small pressable AX control
-            // (e.g., browser '+' new-tab/window button or compact app toolbar icon) without directly hitting another pressable item,
-            // snap to the AX control's exact center and allow AXPress/pixel delivery on target.
+            // Magnetic Small-Control Snap: when a visual click lands within snapRadius of a small pressable AX control
+            // without directly hitting another pressable item, snap to its center after ambiguity + safety screening.
             var snappedSmallControl: AXItem? = nil
             if !preservePoint, a.kind == .click, (a.count ?? 1) == 1, buttonName == "left",
-               (fresh == nil || fresh?.canPress == false || ["AXWebArea", "AXGroup"].contains(fresh?.role ?? "")) {
-                let smallRoles: Set<String> = ["AXButton", "AXTab", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox", "AXSwitch"]
-                let snapRadius: CGFloat = preferAX ? 12 : 9
-                let maxDist: CGFloat = preferAX ? 16 : 12
-                let candidates = frame.ax.items.compactMap { item -> (AXItem, CGFloat)? in
-                    guard !item.windowControl, item.canPress, smallRoles.contains(item.role),
-                          item.frame.width >= 8, item.frame.width <= 72,
-                          item.frame.height >= 8, item.frame.height <= 52 else { return nil }
-                    let expanded = item.frame.insetBy(dx: -snapRadius, dy: -snapRadius)
-                    guard expanded.contains(clickPoint) else { return nil }
-                    let dist = hypot(item.frame.midX - clickPoint.x, item.frame.midY - clickPoint.y)
-                    return dist <= maxDist ? (item, dist) : nil
-                }.sorted { $0.1 < $1.1 }
-                if let best = candidates.first,
-                   (candidates.count == 1 || candidates[1].1 - best.1 >= 4) {
-                    snappedSmallControl = best.0
-                    clickPoint = best.0.frame.center
-                    if preferAX { fresh = best.0 }
+               let snapped = Self.magneticSmallControlSnap(
+                clickPoint: clickPoint,
+                fresh: fresh,
+                items: frame.ax.items,
+                preferAX: preferAX
+               ) {
+                let vetoedByLiveHit: Bool
+                if virtualInput.isLiveHardware,
+                   let snappedHit = inspector.hitTest(pid: frame.pid, point: snapped.frame.center) {
+                    vetoedByLiveHit = snappedHit.isProtectedInput
+                        || snappedHit.isSecureTextField
+                        || snappedHit.windowControl
+                        || snappedHit.isEditableInput
+                } else {
+                    vetoedByLiveHit = false
+                }
+                if !vetoedByLiveHit {
+                    snappedSmallControl = snapped
+                    clickPoint = snapped.frame.center
+                    if preferAX { fresh = snapped }
                 }
             }
             clickTiming?.recordResolvedTarget(
@@ -2223,6 +2337,8 @@ struct InputExecutor {
                 windowID: frame.windowID,
                 point: clickPoint
             )
+            let isEditorBlurToButton = ["AXTextField", "AXTextArea", "AXSearchField"].contains(frame.ax.focusedRole)
+                && resolvedClickHit?.role == "AXButton"
             let stealthEligible = StealthClickEligibility.isEligible(
                 kind: a.kind,
                 clicks: clicks,
@@ -2232,7 +2348,9 @@ struct InputExecutor {
                 hasHeldMouseButton: heldState.hasHeldMouseButton,
                 hitRole: resolvedClickHit?.role,
                 isHydratedLink: isHydratedLink,
-                fallbackPromoted: fallbackPromoted
+                fallbackPromoted: fallbackPromoted,
+                focusedRole: frame.ax.focusedRole,
+                isEditorBlurToButton: isEditorBlurToButton
             )
             if ultraFast && stealthEligible && StealthClickEligibility.isPhysicalMouseStill() {
                 try Task.checkCancellation()
@@ -2262,12 +2380,23 @@ struct InputExecutor {
             }
 
             let useWebDwell = needsWebRestoreMargin || fallbackPromoted
+            let isComboBoxClick = StealthClickEligibility.comboBoxRoles.contains(frame.ax.focusedRole)
+                || resolvedClickHit.map { StealthClickEligibility.comboBoxRoles.contains($0.role) } == true
+            let comboPostUpMs = Int(StealthClickEligibility.comboboxPostUpNs / 1_000_000)
             let hoverMs = ultraFast ? (useWebDwell ? 18 : 10) : 48
             let dwellMs = ultraFast ? (useWebDwell ? 24 : 18) : 58
-            let postUpMs = ultraFast ? (useWebDwell ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
+            let postUpMs: Int
+            if ultraFast {
+                postUpMs = isComboBoxClick
+                    ? comboPostUpMs
+                    : (useWebDwell ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0))
+            } else {
+                postUpMs = 85
+            }
             let interClickMs = ultraFast ? (useWebDwell ? 45 : 40) : 75
 
             let saved = CGEvent(source: nil)?.location
+            var postedSyntheticButton: CGMouseButton? = nil
             // Sync WindowServer hardware cursor during press/release, then silently warp back via CGWarpMouseCursorPosition
             // (which updates hardware cursor sprite WITHOUT posting `.mouseMoved`/`mouseleave`, preserving open popovers
             // while never hijacking the user's system mouse under `privatePointer`).
@@ -2276,7 +2405,14 @@ struct InputExecutor {
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: clickPoint) }
+            defer {
+                restore(
+                    saved,
+                    after: clickPoint,
+                    syntheticButton: postedSyntheticButton,
+                    timing: clickTiming
+                )
+            }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(hoverMs))
@@ -2292,6 +2428,7 @@ struct InputExecutor {
                 let (upEv, upPayload) = mouseEvent(spec.up, clickPoint, button: spec.button, buttonNumber: spec.number, count: n)
                 try await LiveDispatchGate.beforeInput(frame, at: clickPoint, since: inputGeneration)
                 if n == 1 { onBeforeFirstSendEvent?() }
+                postedSyntheticButton = spec.button
                 try post(downEv, payload: downPayload)
                 clickTiming?.mark(.beforeDown)
                 let press = heldState.recordMouseDown(spec.button, at: clickPoint)
@@ -2380,7 +2517,8 @@ struct InputExecutor {
             let spec = Self.mouseTypes(for: a.button)
             try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: point) }
+            var postedSyntheticButton: CGMouseButton? = nil
+            defer { restore(saved, after: point, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(20))
@@ -2389,6 +2527,7 @@ struct InputExecutor {
             let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
             try await LiveDispatchGate.beforeInput(frame, at: point, since: inputGeneration)
             onBeforeFirstSendEvent?()
+            postedSyntheticButton = spec.button
             try post(downEv, payload: downPayload)
             let press = heldState.recordMouseDown(spec.button, at: point)
             defer {
@@ -2510,7 +2649,8 @@ struct InputExecutor {
             var last = from
             try await LiveDispatchGate.beforeInput(frame, at: from, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: last) }
+            var postedSyntheticButton: CGMouseButton? = nil
+            defer { restore(saved, after: last, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, from)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(18))
@@ -2518,6 +2658,7 @@ struct InputExecutor {
             let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
             try await LiveDispatchGate.beforeInput(frame, at: from, since: inputGeneration)
             try post(downEv, payload: downPayload)
+            postedSyntheticButton = .left
             let press = heldState.recordMouseDown(.left, at: from)
             let dragGeneration = LiveDispatchGate.current?.generation
             func releaseDrag() {
@@ -2579,7 +2720,8 @@ struct InputExecutor {
             var last = startPt
             try await LiveDispatchGate.beforeInput(frame, at: startPt, since: inputGeneration)
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: last) }
+            var postedSyntheticButton: CGMouseButton? = nil
+            defer { restore(saved, after: last, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, startPt)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(18))
@@ -2587,6 +2729,7 @@ struct InputExecutor {
             let (downEv, downPayload) = mouseEvent(spec.down, startPt, button: spec.button, buttonNumber: spec.number, count: 1)
             try await LiveDispatchGate.beforeInput(frame, at: startPt, since: inputGeneration)
             try post(downEv, payload: downPayload)
+            postedSyntheticButton = spec.button
             let press = heldState.recordMouseDown(spec.button, at: startPt)
             let dragGeneration = LiveDispatchGate.current?.generation
             @discardableResult func releaseStroke() -> Bool {
@@ -2793,12 +2936,13 @@ struct InputExecutor {
                 try await preflight(frame, at: clickPoint)
             }
             let saved = CGEvent(source: nil)?.location
+            var postedSyntheticButton: CGMouseButton? = nil
             if shouldSyncHardwareCursor {
                 RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: clickPoint) }
+            defer { restore(saved, after: clickPoint, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
             let hoverMs = SpeedProfile.current == .ultraFast ? 18 : 30
@@ -2811,6 +2955,7 @@ struct InputExecutor {
                 onBeforeFirstSendEvent?()
                 sentFirstEvent = true
             }
+            postedSyntheticButton = .left
             try post(downEv, payload: downPayload)
             let press = heldState.recordMouseDown(.left, at: clickPoint)
             var released = false
@@ -2892,12 +3037,13 @@ struct InputExecutor {
                 try await preflight(frame, at: clickPoint)
             }
             let saved = CGEvent(source: nil)?.location
+            var postedSyntheticButton: CGMouseButton? = nil
             if shouldSyncHardwareCursor {
                 RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(clickPoint)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: clickPoint) }
+            defer { restore(saved, after: clickPoint, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(20))
@@ -2909,6 +3055,7 @@ struct InputExecutor {
                 onBeforeFirstSendEvent?()
                 sentFirstEvent = true
             }
+            postedSyntheticButton = .left
             try post(downEv, payload: downPayload)
             let press = heldState.recordMouseDown(.left, at: clickPoint)
             var released = false
@@ -3056,9 +3203,12 @@ struct InputExecutor {
             }
             if resolvedDisplayHit == nil {
                 resolvedDisplayHit = ax.items.first(where: {
-                    StealthClickEligibility.menuTrackingRoles.contains($0.role) && $0.frame.contains(point)
+                    (StealthClickEligibility.menuTrackingRoles.contains($0.role)
+                        || StealthClickEligibility.comboBoxRoles.contains($0.role)) && $0.frame.contains(point)
                 }) ?? ax.items.first(where: {
                     ($0.role == "AXLink" || $0.role == "AXWebArea") && $0.frame.contains(point)
+                }) ?? ax.items.first(where: {
+                    $0.role == "AXButton" && $0.frame.contains(point)
                 })
             }
             let spec = Self.mouseTypes(for: buttonName)
@@ -3071,6 +3221,8 @@ struct InputExecutor {
                 windowID: 0,
                 point: point
             )
+            let isEditorBlurToButtonDisp = ["AXTextField", "AXTextArea", "AXSearchField"].contains(ax.focusedRole)
+                && resolvedDisplayHit?.role == "AXButton"
             let stealthEligibleDisp = StealthClickEligibility.isEligible(
                 kind: a.kind,
                 clicks: clicks,
@@ -3080,7 +3232,9 @@ struct InputExecutor {
                 hasHeldMouseButton: heldState.hasHeldMouseButton,
                 hitRole: resolvedDisplayHit?.role,
                 isHydratedLink: false,
-                fallbackPromoted: fallbackPromotedDisp
+                fallbackPromoted: fallbackPromotedDisp,
+                focusedRole: ax.focusedRole,
+                isEditorBlurToButton: isEditorBlurToButtonDisp
             )
             if ultraFastDisp && stealthEligibleDisp && StealthClickEligibility.isPhysicalMouseStill() {
                 let budget = StealthClickTimingBudget.budget(
@@ -3109,18 +3263,29 @@ struct InputExecutor {
             }
 
             let useWebDwellDisp = isWebDisp || fallbackPromotedDisp
+            let isComboBoxDisp = StealthClickEligibility.comboBoxRoles.contains(ax.focusedRole)
+                || resolvedDisplayHit.map { StealthClickEligibility.comboBoxRoles.contains($0.role) } == true
+            let comboPostUpDispMs = Int(StealthClickEligibility.comboboxPostUpNs / 1_000_000)
             let hoverDispMs = ultraFastDisp ? (useWebDwellDisp ? 18 : 10) : 48
             let dwellDispMs = ultraFastDisp ? (useWebDwellDisp ? 24 : 18) : 58
-            let postUpDispMs = ultraFastDisp ? (useWebDwellDisp ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0)) : 85
+            let postUpDispMs: Int
+            if ultraFastDisp {
+                postUpDispMs = isComboBoxDisp
+                    ? comboPostUpDispMs
+                    : (useWebDwellDisp ? 16 : ((isolated && shouldSyncHardwareCursor) ? 6 : 0))
+            } else {
+                postUpDispMs = 85
+            }
             let interClickDispMs = ultraFastDisp ? (useWebDwellDisp ? 45 : 40) : 75
 
             let saved = CGEvent(source: nil)?.location
+            var postedSyntheticButton: CGMouseButton? = nil
             if shouldSyncHardwareCursor {
                 RealtimeInterruptBus.shared.recordSyntheticWarp(suppressMs: StealthSubFramePulseRunner.syntheticWarpSuppressMs)
                 _ = CGWarpMouseCursorPosition(point)
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             }
-            defer { restore(saved, after: point) }
+            defer { restore(saved, after: point, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(hoverDispMs))
@@ -3128,6 +3293,7 @@ struct InputExecutor {
                 try Task.checkCancellation()
                 let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: n)
                 let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: n)
+                postedSyntheticButton = spec.button
                 try post(downEv, payload: downPayload)
                 let press = heldState.recordMouseDown(spec.button, at: point)
                 var released = false
@@ -3205,13 +3371,15 @@ struct InputExecutor {
             let holdMs = max(1, min(10_000, a.ms ?? 400))
             let spec = Self.mouseTypes(for: a.button)
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: point) }
+            var postedSyntheticButton: CGMouseButton? = nil
+            defer { restore(saved, after: point, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(16))
             let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
             let (upEv, upPayload) = mouseEvent(spec.up, point, button: spec.button, buttonNumber: spec.number, count: 1)
             try post(downEv, payload: downPayload)
+            postedSyntheticButton = spec.button
             let press = heldState.recordMouseDown(spec.button, at: point)
             defer {
                 if heldState.takePress(spec.button, owner:press) {
@@ -3327,13 +3495,15 @@ struct InputExecutor {
             }
             var last = from
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: last) }
+            var postedSyntheticButton: CGMouseButton? = nil
+            defer { restore(saved, after: last, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, from)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(16))
             let (downEv, downPayload) = mouseEvent(.leftMouseDown, from)
             try await LiveDispatchGate.beforeInput()
             try post(downEv, payload: downPayload)
+            postedSyntheticButton = .left
             let press = heldState.recordMouseDown(.left, at: from)
             let dragGeneration = LiveDispatchGate.current?.generation
             func releaseDrag() {
@@ -3392,13 +3562,15 @@ struct InputExecutor {
             let holdEndMs = max(0, min(1000, a.hold_end_ms ?? 45))
             var last = startPt
             let saved = CGEvent(source: nil)?.location
-            defer { restore(saved, after: last) }
+            var postedSyntheticButton: CGMouseButton? = nil
+            defer { restore(saved, after: last, syntheticButton: postedSyntheticButton) }
             let (moveEv, movePayload) = mouseEvent(.mouseMoved, startPt)
             try post(moveEv, payload: movePayload)
             try await Task.sleep(for: .milliseconds(16))
             let (downEv, downPayload) = mouseEvent(spec.down, startPt, button: spec.button, buttonNumber: spec.number, count: 1)
             try await LiveDispatchGate.beforeInput()
             try post(downEv, payload: downPayload)
+            postedSyntheticButton = spec.button
             let press = heldState.recordMouseDown(spec.button, at: startPt)
             let dragGeneration = LiveDispatchGate.current?.generation
             func releaseStroke() {

@@ -1793,7 +1793,12 @@ struct Observation: Sendable {
             axFocusQueryClean:ax.axFocusQueryClean,hasNonShellAXNode:ax.hasNonShellAXNode,
             focusedEditableAncestor:ax.focusedEditableAncestor,windowControlCount:ax.windowControlCount,
             hasModalOrSheet:ax.hasModalOrSheet,modalSignature:ax.modalSignature,
-            nonWindowControlCount:ax.nonWindowControlCount)
+            nonWindowControlCount:ax.nonWindowControlCount,
+            focusedIsSecureTextField:ax.focusedIsSecureTextField,
+            focusedLabel:ax.focusedLabel,focusedSubrole:ax.focusedSubrole,
+            focusedIdentifier:ax.focusedIdentifier,focusedInsideWebArea:ax.focusedInsideWebArea,
+            focusedInToolbar:ax.focusedInToolbar,focusAncestryResolved:ax.focusAncestryResolved,
+            webAreaFrame:ax.webAreaFrame)
         return Self(pid:pid,bundle:bundle,name:name,windowID:windowID,bounds:bounds,ax:unnumbered,
                     picture:picture,captured:captured,captureRoute:captureRoute,limitedSharing:limitedSharing,
                     isDesktop:isDesktop,isIsolatedUnderlay:isIsolatedUnderlay,windowBounds:windowBounds,
@@ -2654,8 +2659,12 @@ struct ProgressGuard {
         var count: Int
     }
 
-    private static let toggleRepeatWarningMessage =
-        "【状态核对提醒】你刚刚已点击过该坐标一次；若该按钮是播放/暂停或开关控件，重复点击会反向切换状态。请先核对当前画面：若已在播放且正在等待条件，请使用 wait(wait_mode=\"condition\") 观察，不要重复点击同一按钮。"
+    static func toggleRepeatWarningMessage(forRole role: String? = nil) -> String {
+        if let role, ["AXComboBox", "AXPopUpButton", "AXMenuButton"].contains(role) {
+            return "【状态核对提醒】你刚刚已点击过该下拉选择控件（\(role)）一次；重复点击同一位置可能会把已展开的选项面板重新收起！请先核对当前画面：若选项列表已展开，请直接点击目标选项文字正中，或使用 key [\"DOWN\"] + [\"RETURN\"] 选择，不要盲目重复点击触发框。"
+        }
+        return "【状态核对提醒】你刚刚已点击过该坐标一次；若该按钮是播放/暂停或开关控件，重复点击会反向切换状态。请先核对当前画面：若已在播放且正在等待条件，请使用 wait(wait_mode=\"condition\") 观察，不要重复点击同一按钮。"
+    }
 
     private static func isCalculatorApp(_ frame: Observation) -> Bool {
         let bundleLower = frame.bundle.trimmed.lowercased()
@@ -2766,7 +2775,13 @@ struct ProgressGuard {
         if Self.isCalculatorApp(frame) || Self.goalRequestsExplicitMultiClick(goal) {
             return nil
         }
-        let resolvedRole = Self.hitRole(for: action, in: frame)
+        var resolvedRole = Self.hitRole(for: action, in: frame)
+        if ["", "AXGroup", "AXWebArea", "AXScrollArea", "AXUnknown"].contains(resolvedRole),
+           ["AXComboBox", "AXPopUpButton", "AXMenuButton"].contains(frame.ax.focusedRole),
+           let fRect = frame.ax.focusedFrame,
+           fRect.insetBy(dx: -4, dy: -4).contains(point) {
+            resolvedRole = frame.ax.focusedRole
+        }
         let resolvedLabel = Self.hitLabel(for: action, in: frame, explicitLabel: targetLabel ?? "")
         if Self.isRepeatableClickExclusion(role: resolvedRole, label: resolvedLabel) {
             return nil
@@ -2777,7 +2792,7 @@ struct ProgressGuard {
             hypot($0.point.x - point.x, $0.point.y - point.y) <= 18
         }) {
             recentToggleClickSpots[idx].count += 1
-            return recentToggleClickSpots[idx].count == 2 ? Self.toggleRepeatWarningMessage : nil
+            return recentToggleClickSpots[idx].count == 2 ? Self.toggleRepeatWarningMessage(forRole: resolvedRole) : nil
         }
         recentToggleClickSpots.append(ToggleClickSpot(pid: frame.pid, window: frame.windowID, point: point, count: 1))
         if recentToggleClickSpots.count > 12 {
@@ -2888,8 +2903,8 @@ struct ProgressGuard {
         "AXTextField", "AXSearchField", "AXComboBox", "AXButton", "AXTab", "AXTabButton"
     ]
 
-    private static let wideInputControlRoles: Set<String> = [
-        "AXTextField", "AXSearchField", "AXComboBox"
+    private static let wideTextFieldRoles: Set<String> = [
+        "AXTextField", "AXSearchField"
     ]
 
     private static let tabControlRoles: Set<String> = [
@@ -2901,13 +2916,33 @@ struct ProgressGuard {
               rect.width > 0, rect.height > 0,
               rect.width.isFinite, rect.height.isFinite,
               rect.origin.x.isFinite, rect.origin.y.isFinite else { return false }
-        if wideInputControlRoles.contains(role) {
-            return (rect.width <= 600 && rect.height <= 120) || (rect.width <= 1400 && rect.height <= 80)
+        if role == "AXComboBox" {
+            return rect.width <= 160 && rect.height <= 80
+        }
+        if wideTextFieldRoles.contains(role) {
+            return rect.width <= 480 && rect.height <= 120
         }
         if tabControlRoles.contains(role) {
             return rect.width <= 380 && rect.height <= 72
         }
         return rect.width <= 480 && rect.height <= 72
+    }
+
+    private static func isWideInputBarRect(_ rect: CGRect, role: String) -> Bool {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite,
+              rect.width > 0, rect.height > 0 else { return false }
+        if role == "AXComboBox" {
+            return rect.width > 160 && rect.width <= 1600 && rect.height <= 80
+        }
+        if wideTextFieldRoles.contains(role) {
+            return rect.width > 480 && rect.width <= 1600 && rect.height <= 120
+        }
+        return false
+    }
+
+    private static func isTrackableControlRect(_ rect: CGRect, role: String) -> Bool {
+        isCompactControlRect(rect, role: role) || isWideInputBarRect(rect, role: role)
     }
 
     fileprivate static func matchesCompactControlFrame(role: String, hitFrame: CGRect?, at point: CGPoint) -> Bool {
@@ -2926,7 +2961,7 @@ struct ProgressGuard {
         }
         guard Self.compactControlRoles.contains(frame.ax.focusedRole),
               let fRect = frame.ax.focusedFrame,
-              Self.isCompactControlRect(fRect, role: frame.ax.focusedRole) else {
+              Self.isTrackableControlRect(fRect, role: frame.ax.focusedRole) else {
             return
         }
         var ring = recentCompactFocusRings[key] ?? WindowFocusRing(windowTitle: title, entries: [])
@@ -3009,22 +3044,25 @@ struct ProgressGuard {
         return false
     }
 
-    private func matchesProbationarySpot(at point: CGPoint, in frame: Observation) -> Bool {
-        probationaryReleasedSpots.contains {
-            $0.pid == frame.pid &&
-            $0.windowID == frame.windowID &&
-            (hypot($0.x - point.x, $0.y - point.y) <= 15 ||
-             Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: point))
+    private static func matchesProbationaryEntry(
+        _ spot: ProbationaryReleasedSpot,
+        at point: CGPoint,
+        in frame: Observation
+    ) -> Bool {
+        guard spot.pid == frame.pid && spot.windowID == frame.windowID else { return false }
+        if hypot(spot.x - point.x, spot.y - point.y) <= 15 { return true }
+        if matchesWideControlWithinRadius(spot.hitFrame, role: spot.role, anchor: spot.point, point: point) {
+            return true
         }
+        return matchesCompactControlFrame(role: spot.role, hitFrame: spot.hitFrame, at: point)
+    }
+
+    private func matchesProbationarySpot(at point: CGPoint, in frame: Observation) -> Bool {
+        probationaryReleasedSpots.contains { Self.matchesProbationaryEntry($0, at: point, in: frame) }
     }
 
     private mutating func removeProbationarySpots(near point: CGPoint, in frame: Observation) {
-        probationaryReleasedSpots.removeAll {
-            $0.pid == frame.pid &&
-            $0.windowID == frame.windowID &&
-            (hypot($0.x - point.x, $0.y - point.y) <= 15 ||
-             Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: point))
-        }
+        probationaryReleasedSpots.removeAll { Self.matchesProbationaryEntry($0, at: point, in: frame) }
     }
 
     private func resolveCompactControlHit(
@@ -3042,32 +3080,32 @@ struct ProgressGuard {
 
         if let hit = currentHit,
            Self.compactControlRoles.contains(hit.role),
-           Self.isCompactControlRect(hit.frame, role: hit.role),
+           Self.isTrackableControlRect(hit.frame, role: hit.role),
            hit.frame.contains(point) {
             return (hit.role, hit.frame, hit.label)
         }
         if let spot = matchedSpot,
            Self.compactControlRoles.contains(spot.role),
            let sRect = spot.hitFrame,
-           Self.isCompactControlRect(sRect, role: spot.role),
+           Self.isTrackableControlRect(sRect, role: spot.role),
            sRect.contains(point) {
             return (spot.role, sRect, spot.label)
         }
         if !explicitRole.trimmed.isEmpty,
            Self.compactControlRoles.contains(explicitRole),
            let eRect = explicitFrame,
-           Self.isCompactControlRect(eRect, role: explicitRole),
+           Self.isTrackableControlRect(eRect, role: explicitRole),
            eRect.contains(point) {
             return (explicitRole, eRect, bestHit?.label ?? "")
         }
         if let best = bestHit,
            Self.compactControlRoles.contains(best.role),
-           Self.isCompactControlRect(best.frame, role: best.role) {
+           Self.isTrackableControlRect(best.frame, role: best.role) {
             return (best.role, best.frame, best.label)
         }
         if Self.compactControlRoles.contains(frame.ax.focusedRole),
            let fRect = frame.ax.focusedFrame,
-           Self.isCompactControlRect(fRect, role: frame.ax.focusedRole),
+           Self.isTrackableControlRect(fRect, role: frame.ax.focusedRole),
            fRect.contains(point) {
             return (frame.ax.focusedRole, fRect, bestHit?.label ?? "")
         }
@@ -3151,32 +3189,53 @@ struct ProgressGuard {
         }
     }
 
+    private static func sharesSpotOrWideControl(
+        role: String,
+        hitFrame: CGRect?,
+        anchor: CGPoint,
+        _ a: CGPoint,
+        _ b: CGPoint
+    ) -> Bool {
+        if matchesCompactControlFrame(role: role, hitFrame: hitFrame, at: a) &&
+           matchesCompactControlFrame(role: role, hitFrame: hitFrame, at: b) {
+            return true
+        }
+        return matchesWideControlWithinRadius(hitFrame, role: role, anchor: anchor, point: a) &&
+            matchesWideControlWithinRadius(hitFrame, role: role, anchor: anchor, point: b)
+    }
+
     private func pointsShareRecordedCompactControl(_ a: CGPoint, _ b: CGPoint, in frame: Observation) -> Bool {
         if stagnantClicks.contains(where: {
             $0.pid == frame.pid && $0.window == frame.windowID &&
-            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: a) &&
-            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: b)
+            Self.sharesSpotOrWideControl(role: $0.role, hitFrame: $0.hitFrame, anchor: $0.point, a, b)
         }) {
             return true
         }
         if protectedStagnantClicks.contains(where: {
             $0.pid == frame.pid && $0.window == frame.windowID &&
-            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: a) &&
-            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: b)
+            Self.sharesSpotOrWideControl(role: $0.role, hitFrame: $0.hitFrame, anchor: $0.point, a, b)
         }) {
             return true
         }
         return pingPongLockedPoints.contains(where: {
             $0.pid == frame.pid && $0.window == frame.windowID &&
             !Self.isLockEntryInvalidatedByAXTopology($0, in: frame) &&
-            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: a) &&
-            Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: b)
+            Self.sharesSpotOrWideControl(role: $0.role, hitFrame: $0.hitFrame, anchor: $0.point, a, b)
         })
+    }
+
+    private static func matchesWideControlWithinRadius(_ rect: CGRect?, role: String, anchor: CGPoint, point: CGPoint) -> Bool {
+        guard let rect, !rect.isEmpty, rect.contains(point),
+              isWideInputBarRect(rect, role: role) else { return false }
+        return hypot(anchor.x - point.x, anchor.y - point.y) <= 42.0
     }
 
     private static func matchesLockedEntry(_ entry: BlockedProposalEntry, at point: CGPoint, in frame: Observation) -> Bool {
         guard entry.pid == frame.pid && entry.window == frame.windowID else { return false }
         if hypot(entry.point.x - point.x, entry.point.y - point.y) < 15 { return true }
+        if matchesWideControlWithinRadius(entry.hitFrame, role: entry.role, anchor: entry.point, point: point) {
+            return true
+        }
         if matchesCompactControlFrame(role: entry.role, hitFrame: entry.hitFrame, at: point) {
             return true
         }
@@ -3188,6 +3247,9 @@ struct ProgressGuard {
         if hypot(spot.point.x - point.x, spot.point.y - point.y) < 15 { return true }
         if spot.isHighRiskOrToggle || spot.riskLevel == .high,
            let rect = spot.hitFrame, !rect.isEmpty, rect.contains(point) {
+            return true
+        }
+        if matchesWideControlWithinRadius(spot.hitFrame, role: spot.role, anchor: spot.point, point: point) {
             return true
         }
         if matchesCompactControlFrame(role: spot.role, hitFrame: spot.hitFrame, at: point) {
@@ -3510,8 +3572,7 @@ struct ProgressGuard {
             let matchingLocks = pingPongLockedPoints.filter {
                 $0.pid == spot.pid && $0.window == spot.window &&
                 ($0.lockedAtRevision == nil || interactionStateRevision <= $0.lockedAtRevision!) &&
-                (hypot($0.point.x - spot.point.x, $0.point.y - spot.point.y) < 15 ||
-                 Self.matchesCompactControlFrame(role: $0.role, hitFrame: $0.hitFrame, at: spot.point))
+                Self.matchesLockedEntry($0, at: spot.point, in: frame)
             }
             if matchingLocks.contains(where: { !Self.isLockEntryInvalidatedByAXTopology($0, in: frame) }) {
                 return true
@@ -3564,7 +3625,7 @@ struct ProgressGuard {
             guard genericRoles.contains(baseRole),
                   Self.compactControlRoles.contains(frame.ax.focusedRole),
                   let fRect = frame.ax.focusedFrame,
-                  Self.isCompactControlRect(fRect, role: frame.ax.focusedRole),
+                  Self.isTrackableControlRect(fRect, role: frame.ax.focusedRole),
                   fRect.contains(point) else { return nil }
             return (frame.ax.focusedRole, fRect)
         }()
@@ -3666,6 +3727,51 @@ struct ProgressGuard {
             }
         }
     }
+    mutating func clearTransientLocks(overlapping rect: CGRect, in frame: Observation) {
+        guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.size.width.isFinite, rect.size.height.isFinite,
+              !rect.isNull, !rect.isEmpty else { return }
+        let expanded = rect.insetBy(dx: -4, dy: -4)
+        let nearPointExpanded = expanded.insetBy(dx: -15, dy: -15)
+        let wideBarPointExpanded = expanded.insetBy(dx: -42, dy: -42)
+        func overlaps(_ point: CGPoint, _ hitFrame: CGRect?, _ role: String) -> Bool {
+            if nearPointExpanded.contains(point) { return true }
+            guard let hf = hitFrame, !hf.isNull, !hf.isEmpty else { return false }
+            if Self.isWideInputBarRect(hf, role: role), hf.intersects(expanded) {
+                return wideBarPointExpanded.contains(point)
+            }
+            if Self.compactControlRoles.contains(role),
+               Self.isCompactControlRect(hf, role: role),
+               hf.intersects(expanded) {
+                return true
+            }
+            return false
+        }
+        stagnantClicks.removeAll { spot in
+            spot.pid == frame.pid && spot.window == frame.windowID &&
+            overlaps(spot.point, spot.hitFrame, spot.role)
+        }
+        pingPongLockedPoints.removeAll { entry in
+            entry.pid == frame.pid && entry.window == frame.windowID &&
+            overlaps(entry.point, entry.hitFrame, entry.role) &&
+            !protectedStagnantClicks.contains(where: { Self.matchesSpot($0, at: entry.point, in: frame) })
+        }
+        pingPongPairs.removeAll { pair in
+            pair.pid == frame.pid && pair.window == frame.windowID &&
+            nearPointExpanded.contains(pair.stagnantPoint)
+        }
+        probationaryReleasedSpots.removeAll { spot in
+            spot.pid == frame.pid && spot.windowID == frame.windowID &&
+            overlaps(spot.point, spot.hitFrame, spot.role)
+        }
+        if let lb = lastBlockedPoint,
+           lb.pid == frame.pid, lb.window == frame.windowID,
+           nearPointExpanded.contains(lb.point) {
+            lastBlockedPoint = nil
+            consecutiveBlockedRepeats = 0
+        }
+    }
+
     private mutating func releaseStagnantClicks(near point: CGPoint, in frame: Observation) {
         stagnantClicks.removeAll { Self.matchesSpot($0, at: point, in: frame) }
         protectedStagnantClicks.removeAll { Self.matchesSpot($0, at: point, in: frame) }

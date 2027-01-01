@@ -179,7 +179,16 @@ struct ActionFeedback: Sendable {
         case target, editor, viewport, content, screen, output
         case loading, background, unchanged
 
-        func canAdvanceImmediately(after kind: Kind, samples: Int = 2, change: Double = 0.02, isDesktop: Bool = true) -> Bool {
+        func canAdvanceImmediately(
+            after kind: Kind,
+            samples: Int = 2,
+            change: Double = 0.02,
+            isDesktop: Bool = true,
+            involvesDropdown: Bool = false
+        ) -> Bool {
+            if involvesDropdown && samples == 1 && change < 0.015 && (kind == .click || kind == .clickElement) {
+                return false
+            }
             switch self {
             case .window, .title: return true
             case .focus, .focusReady, .controls: return kind != .scroll
@@ -218,6 +227,7 @@ struct ActionFeedback: Sendable {
     let change: Double
     var progressTier: ProgressTier
     var wasCompactPopoverToggle: Bool = false
+    var comboboxBlurWithoutSelection: Bool = false
     private let kind: Kind
     private let editingKey: Bool
     private(set) var strokePatch: StrokePatch? = nil
@@ -226,8 +236,44 @@ struct ActionFeedback: Sendable {
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
     ]
 
+    private static let pureEditableTextRoles: Set<String> = [
+        "AXSearchField", "AXTextField", "AXTextArea"
+    ]
+
+    private static let dropdownRoles: Set<String> = [
+        "AXComboBox", "AXPopUpButton"
+    ]
+
+    private static let comboboxBlurContainerRoles: Set<String> = [
+        "AXWebArea", "AXGroup", "AXScrollArea", "AXWindow", "AXUnknown", ""
+    ]
+
     private static func isEditableRole(_ role: String) -> Bool {
         editableRoles.contains(role) || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole)
+    }
+
+    /// True ONLY for pure text inputs (`AXSearchField`, `AXTextField`, `AXTextArea`, or an unwrapped
+    /// `focusedEditableAncestor` when `focusedRole` is NOT `AXComboBox`/`AXPopUpButton`).
+    /// Dropdown controls NEVER qualify for `.focusReady` even when `focusedIsEditable == true`.
+    static func isEditableTextTarget(in ax: AXContext) -> Bool {
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            guard !ax.secure,
+                  !ax.focusedIsSecureTextField,
+                  ax.focusedSubrole != kAXSecureTextFieldSubrole else {
+                return false
+            }
+        }
+        let role = ax.focusedRole
+        if dropdownRoles.contains(role) { return false }
+        if pureEditableTextRoles.contains(role)
+            || (TurboPrivacyPolicy.isRuntimeUnrestricted && role == kAXSecureTextFieldSubrole) {
+            if ax.focusedIsEditable != false { return true }
+            return role == "AXTextArea" && ax.focusedEditableAncestor
+        }
+        if ax.focusedEditableAncestor && ["AXTextArea", "AXGroup", "AXWebArea"].contains(role) {
+            return true
+        }
+        return false
     }
 
     private static let nonFieldContainerRoles: Set<String> = [
@@ -438,6 +484,7 @@ struct ActionFeedback: Sendable {
             change: change,
             progressTier: .controlOnly,
             wasCompactPopoverToggle: wasCompactPopoverToggle,
+            comboboxBlurWithoutSelection: false,
             kind: kind,
             editingKey: editingKey
         )
@@ -462,8 +509,17 @@ struct ActionFeedback: Sendable {
     }
 
     var plannerHint: String? {
+        if comboboxBlurWithoutSelection {
+            return "下拉框选项列表已收起且未选中选项。请重新点击下拉框触发区域展开列表，展开后优先点击目标选项文字正中，或使用 key [\"DOWN\"] + [\"RETURN\"] 完成选择。"
+        }
         if evidence == .focusReady {
             return "当前输入框已确认持有键盘光标焦点（现代对话框在键入首个字前仍保留灰色占位提示词且无明显像素变化，属正常现象）！下一步请立即调用 {\"kind\":\"text\",\"text\":\"...\"} 输入文字，严禁再次点击该输入框。"
+        }
+        if (kind == .click || kind == .clickElement),
+           Self.dropdownRoles.contains(frame.ax.focusedRole),
+           change < 0.015,
+           [.focus, .unchanged, .target, .background].contains(evidence) {
+            return "当前下拉选择控件（\(frame.ax.focusedRole)）已聚焦（非纯文本输入框，严禁盲目输入文字）。请先确认选项列表是否已展开：若已展开请直接点击目标选项文字正中；若未展开请再次点击触发区域或使用 key [\"SPACE\"] / [\"DOWN\"] + [\"RETURN\"] 展开并选择。"
         }
         guard !changed else { return nil }
         if editingKey {
@@ -529,7 +585,15 @@ struct ActionFeedback: Sendable {
         // Count the physical post-release dwell toward the first probe only.
         // A slow navigation still gets the full original observation window.
         let releaseWait = clickTiming?.takeReleaseWaitMS(for: action) ?? 0
-        var due = single ? 0 : max(0, first - releaseWait)
+        let targetPoint = try? action.target(in: before)
+        let hitIsDropdown = Self.dropdownRoles.contains(hit?.role ?? "")
+            || (targetPoint.map { pt in
+                before.ax.items.contains { !$0.windowControl && Self.dropdownRoles.contains($0.role) && $0.frame.contains(pt) }
+            } ?? false)
+        let isComboboxClick = (action.kind == .click || action.kind == .clickElement)
+            && (Self.dropdownRoles.contains(before.ax.focusedRole) || hitIsDropdown)
+        let effectiveFirst = isComboboxClick ? max(first, 110) : first
+        var due = single ? 0 : max(0, effectiveFirst - releaseWait)
         let region = Region(action, in: before, editorBand: editorBand)
         let editingKey = isEditorEditingKey(action, in: before)
         let navOnlyKey = isNavigationOnlyKey(action)
@@ -538,7 +602,7 @@ struct ActionFeedback: Sendable {
         let maxSamples = single ? 1 : 3
         let maxLightSample = (action.kind == .click || action.kind == .clickElement) ? 1 : (maxSamples - 1)
         let isClickOnAlreadyFocusedEditor = (action.kind == .click || action.kind == .clickElement)
-            && isEditableRole(before.ax.focusedRole)
+            && isEditableTextTarget(in: before.ax)
             && region.matchesFocusedEditor(in: before)
         let unchangedLimit = ultraFast
             ? (isWebOrNav ? 260 : 240)
@@ -616,13 +680,16 @@ struct ActionFeedback: Sendable {
                             hit: clickTiming?.resolvedClickHit ?? hit,
                             lumaCache: &lumaGridCache) {
                 return Self(frame: frame, evidence: .output, samples: samples, change: result.change,
-                            progressTier: .substantive, wasCompactPopoverToggle: false, kind: action.kind, editingKey: editingKey)
+                            progressTier: .substantive, wasCompactPopoverToggle: false,
+                            comboboxBlurWithoutSelection: false, kind: action.kind, editingKey: editingKey)
             }
+            let resultInvolvesDropdown = isComboboxClick || Self.dropdownRoles.contains(frame.ax.focusedRole)
             if single || samples == 3 || result.evidence.canAdvanceImmediately(
                 after: action.kind,
                 samples: samples,
                 change: result.change,
-                isDesktop: result.frame.isDesktop
+                isDesktop: result.frame.isDesktop,
+                involvesDropdown: resultInvolvesDropdown
             ) {
                 return result
             }
@@ -656,7 +723,8 @@ struct ActionFeedback: Sendable {
                 }
                 if elapsed >= limit { return result }
                 if result.changed {
-                    due = min(limit, max(first, elapsed + 45))
+                    let minDropdownNext = resultInvolvesDropdown ? 120 : first
+                    due = min(limit, max(minDropdownNext, elapsed + 45))
                 } else {
                     let retry = min(limit, max(first + 75, elapsed + 90))
                     due = elapsed < retry ? retry : limit
@@ -735,6 +803,12 @@ struct ActionFeedback: Sendable {
                 beforeContentTextDigest: beforeContentTextDigest,
                 afterContentTextDigest: afterContentTextDigest
             )
+            let blurNoSelection = Self.detectComboboxBlurWithoutSelection(
+                before: before,
+                after: after,
+                evidence: evidence,
+                progressTier: classified.tier
+            )
             return Self(
                 frame: after,
                 evidence: evidence,
@@ -742,6 +816,7 @@ struct ActionFeedback: Sendable {
                 change: total,
                 progressTier: classified.tier,
                 wasCompactPopoverToggle: classified.wasCompactPopoverToggle,
+                comboboxBlurWithoutSelection: blurNoSelection,
                 kind: kind,
                 editingKey: editingKey,
                 strokePatch: patch
@@ -758,11 +833,13 @@ struct ActionFeedback: Sendable {
             return result(.unchanged)
         }
         // A web container can change its focus rectangle even when the click
-        // landed on blank space. Only a matching editor proves focus on a tap.
+        // landed on blank space. Only a matching editor or dropdown proves focus on a tap.
         let tap = kind == .click || kind == .clickElement
-        let editor = tap && Self.isEditableRole(after.ax.focusedRole)
+        let pureTextTarget = Self.isEditableTextTarget(in: after.ax)
+        let dropdownTarget = Self.dropdownRoles.contains(after.ax.focusedRole)
+        let focusTrackedTap = tap && (pureTextTarget || dropdownTarget)
             && region.matchesFocusedEditor(in: after)
-        if !tap || editor {
+        if !tap || focusTrackedTap {
             if before.ax.focusedRole != after.ax.focusedRole { return result(.focus) }
             switch (before.ax.focusedFrame, after.ax.focusedFrame) {
             case (nil, nil): break
@@ -786,10 +863,116 @@ struct ActionFeedback: Sendable {
         if (kind == .pasteTable || kind == .pasteText), total >= 0.012 {
             return result(.screen)
         }
-        if !practice, editor {
+        if !practice, tap, pureTextTarget, region.matchesFocusedEditor(in: after) {
             return result(.focusReady)
         }
         return result(total > 0.00012 ? .background : .unchanged)
+    }
+
+    private static func regionLuma(_ frame: Observation, rect: CGRect, width: Int = 96, height: Int = 24) -> [UInt8]? {
+        let image = frame.picture.image
+        guard frame.bounds.width > 0, frame.bounds.height > 0, !rect.isNull, !rect.isEmpty else { return nil }
+        let scaleX = CGFloat(image.width) / frame.bounds.width
+        let scaleY = CGFloat(image.height) / frame.bounds.height
+        let imageRect = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let pixels = CGRect(
+            x: (rect.minX - frame.bounds.minX) * scaleX,
+            y: (rect.minY - frame.bounds.minY) * scaleY,
+            width: rect.width * scaleX,
+            height: rect.height * scaleY
+        ).integral.intersection(imageRect)
+        guard pixels.width >= 4, pixels.height >= 4,
+              let crop = image.cropping(to: pixels) else { return nil }
+        guard let bytes = try? Picture.luma(crop, width: width, height: height),
+              bytes.count == width * height else { return nil }
+        return bytes
+    }
+
+    static func detectComboboxBlurWithoutSelection(
+        before: Observation,
+        after: Observation,
+        evidence: Evidence,
+        progressTier: ProgressTier
+    ) -> Bool {
+        guard before.pid == after.pid,
+              before.windowID == after.windowID,
+              !before.effectiveLimitedSharing,
+              !after.effectiveLimitedSharing,
+              !before.ax.secure,
+              !after.ax.secure,
+              before.ax.focusedRole == "AXComboBox",
+              comboboxBlurContainerRoles.contains(after.ax.focusedRole),
+              progressTier != .substantive,
+              ![.window, .title, .content, .output, .editor, .viewport].contains(evidence),
+              let comboFrame = before.ax.focusedFrame,
+              !comboFrame.isNull, !comboFrame.isEmpty,
+              comboFrame.width >= 16, comboFrame.height >= 12 else {
+            return false
+        }
+        if after.ax.hasModalOrSheet &&
+           (before.ax.hasModalOrSheet != after.ax.hasModalOrSheet ||
+            before.ax.modalSignature != after.ax.modalSignature) {
+            return false
+        }
+
+        func nearestComboLabel(in ax: AXContext) -> String? {
+            let matches = ax.items.filter { item in
+                !item.windowControl && item.role == "AXComboBox" &&
+                (item.frame.close(to: comboFrame, tolerance: 8) || item.frame.intersects(comboFrame))
+            }
+            guard let best = matches.min(by: {
+                hypot($0.frame.midX - comboFrame.midX, $0.frame.midY - comboFrame.midY) <
+                hypot($1.frame.midX - comboFrame.midX, $1.frame.midY - comboFrame.midY)
+            }) else { return nil }
+            let clean = best.label.trimmed
+            return clean.isEmpty ? nil : clean
+        }
+        if let afterLabel = nearestComboLabel(in: after.ax),
+           (nearestComboLabel(in: before.ax) ?? "") != afterLabel {
+            return false
+        }
+
+        func readoutDigests(in ax: AXContext) -> [Int] {
+            ax.readouts
+                .filter { !$0.isTimerLike && $0.frame.intersects(comboFrame) }
+                .sorted {
+                    if abs($0.frame.minY - $1.frame.minY) > 1 { return $0.frame.minY < $1.frame.minY }
+                    return $0.frame.minX < $1.frame.minX
+                }
+                .map(\.digest)
+        }
+        let beforeDigests = readoutDigests(in: before.ax)
+        let afterDigests = readoutDigests(in: after.ax)
+        if !afterDigests.isEmpty && (beforeDigests.isEmpty || beforeDigests != afterDigests) {
+            return false
+        }
+
+        let leftInset = min(12.0, comboFrame.width * 0.08)
+        let rightInset = min(28.0, comboFrame.width * 0.18)
+        let verticalInset = min(4.0, comboFrame.height * 0.15)
+        let band = CGRect(
+            x: comboFrame.minX + leftInset,
+            y: comboFrame.minY + verticalInset,
+            width: comboFrame.width - leftInset - rightInset,
+            height: comboFrame.height - 2 * verticalInset
+        ).intersection(before.bounds).intersection(after.bounds)
+        guard !band.isNull, band.width >= 8, band.height >= 6,
+              let beforeBand = regionLuma(before, rect: band),
+              let afterBand = regionLuma(after, rect: band),
+              beforeBand.count == afterBand.count, !beforeBand.isEmpty,
+              Core.change(beforeBand, afterBand) <= 0.004 else {
+            return false
+        }
+        if band.width > 220.0 {
+            let leftBand = CGRect(x: band.minX, y: band.minY, width: 220.0, height: band.height)
+            guard let beforeLeft = regionLuma(before, rect: leftBand),
+                  let afterLeft = regionLuma(after, rect: leftBand),
+                  beforeLeft.count == afterLeft.count, !beforeLeft.isEmpty else {
+                return false
+            }
+            return Core.change(beforeLeft, afterLeft) <= 0.004
+        }
+        return true
     }
 
     /// Fused remote-readout verifier: combines control-hit safety (`canPress` + magnetic-snap sync),

@@ -78,11 +78,14 @@ enum PrivacySurfacePolicy {
     ]
 
     private static let sensitiveTitleSubstringsCJK = [
-        "支付密码", "密码", "口令", "密钥", "验证码", "助记词", "私钥"
+        "支付密码", "密码", "口令", "密钥", "秘钥", "验证码", "助记词", "私钥"
     ]
 
     private static let sensitiveTitleSubstringsASCII = [
-        "password", "passcode", "seed phrase"
+        "password", "passcode", "seed phrase",
+        "api key", "api_key", "apikey", "api-key",
+        "secret key", "access key", "access token",
+        "private key", "ssh key", "client secret"
     ]
 
     private static let sensitiveTitleWholeWordsASCII = [

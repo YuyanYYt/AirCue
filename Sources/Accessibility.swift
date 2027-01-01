@@ -125,12 +125,14 @@ struct AXReadout: Sendable {
     let frame: CGRect
     let digest: Int
     let isTimerLike: Bool
+    let hasCredentialCue: Bool
 
-    init(role: String, frame: CGRect, text: String) {
+    init(role: String, frame: CGRect, text: String, hasCredentialCue: Bool? = nil) {
         self.role = role
         self.frame = frame
         self.digest = text.hashValue
         self.isTimerLike = Self.looksLikeTimer(text)
+        self.hasCredentialCue = hasCredentialCue ?? IrreversibleActionClassifier.containsCredentialDomainCue(text)
     }
 
     /// Rejects live clocks and media playback timers (e.g. "01:23", "12:34:56", "01:23 / 04:56",
@@ -245,6 +247,20 @@ struct AXContext: Sendable {
     /// Unconditional metadata flag indicating whether the focused element is a secure/password field
     /// (`kAXSecureTextFieldSubrole` or `AXProtectedContent`), independent of `TurboPrivacyPolicy`.
     var focusedIsSecureTextField: Bool = false
+    /// Sanitized label/title/placeholder of the currently focused AX element.
+    var focusedLabel: String = ""
+    /// AX subrole of the currently focused element (e.g. `AXSearchField`).
+    var focusedSubrole: String = ""
+    /// AX identifier (`kAXIdentifierAttribute`) of the currently focused element.
+    var focusedIdentifier: String = ""
+    /// True when the focused element is or resides inside an `AXWebArea` document container.
+    var focusedInsideWebArea: Bool = false
+    /// True when the focused element resides inside an `AXToolbar` container (e.g. browser chrome / address bar).
+    var focusedInToolbar: Bool = false
+    /// True when the focused element's ancestor chain to window/web-area/root was cleanly resolved without cap, timeout, cycle, cross-PID, or IPC error.
+    var focusAncestryResolved: Bool = false
+    /// Largest clipped `AXWebArea` bounds (>= 80x80 pt) discovered during window BFS traversal.
+    var webAreaFrame: CGRect? = nil
 
     init(
         windowTitle: String,
@@ -267,7 +283,14 @@ struct AXContext: Sendable {
         hasModalOrSheet: Bool = false,
         modalSignature: Int = 0,
         nonWindowControlCount: Int? = nil,
-        focusedIsSecureTextField: Bool = false
+        focusedIsSecureTextField: Bool = false,
+        focusedLabel: String = "",
+        focusedSubrole: String = "",
+        focusedIdentifier: String = "",
+        focusedInsideWebArea: Bool = false,
+        focusedInToolbar: Bool = false,
+        focusAncestryResolved: Bool = false,
+        webAreaFrame: CGRect? = nil
     ) {
         self.windowTitle = windowTitle
         self.windowFrame = windowFrame
@@ -290,6 +313,13 @@ struct AXContext: Sendable {
         self.modalSignature = modalSignature
         self.nonWindowControlCount = nonWindowControlCount ?? items.reduce(0) { $0 + ($1.windowControl ? 0 : 1) }
         self.focusedIsSecureTextField = focusedIsSecureTextField
+        self.focusedLabel = focusedLabel
+        self.focusedSubrole = focusedSubrole
+        self.focusedIdentifier = focusedIdentifier
+        self.focusedInsideWebArea = focusedInsideWebArea
+        self.focusedInToolbar = focusedInToolbar
+        self.focusAncestryResolved = focusAncestryResolved
+        self.webAreaFrame = webAreaFrame
     }
 
     /// Detects genuine modal sheets/dialogs while explicitly excluding `AXPopover`
@@ -416,13 +446,15 @@ final class AXInspector: Sendable {
         let hidden: Bool
         let enabled: Bool
         let identifier: String
+        let hasCredentialCue: Bool
     }
 
     private static func empty(secure: Bool = false) -> AXContext {
         AXContext(windowTitle: "", windowFrame: nil, items: [],
                   focusedRole: secure ? "AXSecureTextField" : "", secure: secure, focusedFrame: nil,
                   axReadable: false, axTraversalComplete: false, axFocusQueryClean: false,
-                  focusedIsSecureTextField: secure)
+                  focusedIsSecureTextField: secure,
+                  focusAncestryResolved: false, webAreaFrame: nil)
     }
 
     private static func axErrorValue(_ raw: AnyObject) -> AXError? {
@@ -536,6 +568,85 @@ final class AXInspector: Sendable {
         guard let window = element(state[1], pid: pid), let root = readNode(window),
               !root.hidden, (TurboPrivacyPolicy.isRuntimeUnrestricted || !root.secure), let windowFrame = root.frame,
               windowFrame.intersects(bounds) else { return Self.empty() }
+
+        let focusedLabel = focus?.label ?? ""
+        let focusedSubrole = focus?.subrole ?? ""
+        let rawFocusedIdentifier = String((focus?.identifier ?? "").prefix(128))
+        let focusedIdentifier = (TurboPrivacyPolicy.isPrivacyEnforced && (
+            focus?.secure == true
+            || focus?.isSecureTextField == true
+            || Self.containsFilteredPattern(rawFocusedIdentifier)
+        )) ? "" : rawFocusedIdentifier
+        var focusedInsideWebArea = unwrappedInsideWebContainer || (focus?.role == "AXWebArea")
+        var focusedInToolbar = false
+        var focusAncestryResolved = false
+        if focusedInsideWebArea {
+            focusAncestryResolved = axFocusQueryClean
+        } else if axFocusQueryClean, let startElem = focusElem {
+            if CFEqual(startElem, window) {
+                focusAncestryResolved = true
+                focusedInToolbar = (focus?.role == "AXToolbar")
+            } else {
+                let parentWalkDeadline = min(deadline, DispatchTime.now() + .milliseconds(25))
+                var current = startElem
+                var currentRole = focus?.role ?? ""
+                var seenAncestors = Set<AXUIElement>()
+                seenAncestors.insert(current)
+                var walkResolved = false
+                var sawToolbar = (currentRole == "AXToolbar")
+                for _ in 0..<48 {
+                    guard DispatchTime.now() < parentWalkDeadline, !isCancelled() else {
+                        walkResolved = false
+                        break
+                    }
+                    var parentRef: CFTypeRef?
+                    let parentStatus = AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef)
+                    if parentStatus == .noValue || parentStatus == .attributeUnsupported || parentStatus == .notImplemented {
+                        walkResolved = (currentRole == "AXWindow" || currentRole == "AXApplication")
+                        break
+                    }
+                    guard parentStatus == .success, let parentRef,
+                          CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+                        walkResolved = false
+                        break
+                    }
+                    let anc = parentRef as! AXUIElement
+                    var ancOwner: pid_t = 0
+                    guard AXUIElementGetPid(anc, &ancOwner) == .success, ancOwner == pid,
+                          seenAncestors.insert(anc).inserted else {
+                        walkResolved = false
+                        break
+                    }
+                    if CFEqual(anc, window) {
+                        walkResolved = true
+                        break
+                    }
+                    var roleRef: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(anc, kAXRoleAttribute as CFString, &roleRef) == .success,
+                          let ancRole = roleRef as? String else {
+                        walkResolved = false
+                        break
+                    }
+                    if ancRole == "AXApplication" {
+                        walkResolved = true
+                        break
+                    }
+                    if ancRole == "AXWebArea" {
+                        focusedInsideWebArea = true
+                        sawToolbar = false
+                        walkResolved = true
+                        break
+                    } else if ancRole == "AXToolbar" {
+                        sawToolbar = true
+                    }
+                    current = anc
+                    currentRole = ancRole
+                }
+                focusAncestryResolved = walkResolved
+                focusedInToolbar = walkResolved && sawToolbar && !focusedInsideWebArea
+            }
+        }
+
         let visible = windowFrame.intersection(bounds)
         let precomputedWindows = Self.frontOccludingWindows(intersecting: visible)
         var traversalIncomplete = false
@@ -544,6 +655,7 @@ final class AXInspector: Sendable {
         var modalHasher = Hasher()
         var result = [AXItem]()
         var scrollAreas = [CGRect]()
+        var webAreaFrame: CGRect? = nil
         var textRegions = [CGRect]()
         var readouts = [AXReadout]()
         var queue: [(AXUIElement, Int)] = [(window, 0)]
@@ -581,13 +693,27 @@ final class AXInspector: Sendable {
             }
             if ["AXScrollArea", "AXWebArea"].contains(node.role), let frame = node.frame {
                 let clipped = frame.intersection(visible)
-                if clipped.width >= 80 && clipped.height >= 80 {
+                if !clipped.isNull, clipped.width >= 80 && clipped.height >= 80 {
                     scrollAreas.append(clipped)
+                    if node.role == "AXWebArea" {
+                        if let existing = webAreaFrame {
+                            if (clipped.width * clipped.height) > (existing.width * existing.height) {
+                                webAreaFrame = clipped
+                            }
+                        } else {
+                            webAreaFrame = clipped
+                        }
+                    }
                 }
             }
             if readouts.count < 32, node.role == "AXStaticText" || node.role == "AXValueIndicator",
-               !node.label.isEmpty, let frame = node.frame, visible.contains(frame) {
-                readouts.append(AXReadout(role: node.role, frame: frame, text: node.label))
+               (!node.label.isEmpty || node.hasCredentialCue), let frame = node.frame, visible.contains(frame) {
+                readouts.append(AXReadout(
+                    role: node.role,
+                    frame: frame,
+                    text: node.label,
+                    hasCredentialCue: node.hasCredentialCue || IrreversibleActionClassifier.containsCredentialDomainCue(node.label)
+                ))
             }
             if node.enabled, Self.isControlRole(node.role), let frame = node.frame,
                visible.contains(frame), DispatchTime.now() < deadline,
@@ -704,7 +830,14 @@ final class AXInspector: Sendable {
                          hasModalOrSheet: hasModalOrSheet,
                          modalSignature: modalSignature,
                          nonWindowControlCount: nonWindowControlCount,
-                         focusedIsSecureTextField: focus?.isSecureTextField ?? false)
+                         focusedIsSecureTextField: focus?.isSecureTextField ?? false,
+                         focusedLabel: focusedLabel,
+                         focusedSubrole: focusedSubrole,
+                         focusedIdentifier: focusedIdentifier,
+                         focusedInsideWebArea: focusedInsideWebArea,
+                         focusedInToolbar: focusedInToolbar,
+                         focusAncestryResolved: focusAncestryResolved,
+                         webAreaFrame: webAreaFrame)
     }
 
     private enum AsyncHitPhase1: Sendable {
@@ -1466,11 +1599,20 @@ final class AXInspector: Sendable {
         let protected = TurboPrivacyPolicy.isPrivacyEnforced && (
             rawSecureTextField || (Self.inputRoles.contains(role) && texts.contains(where: Self.sensitive))
         )
+        let hasCredentialCue = !rawSecureTextField
+            && !protected
+            && texts.contains { raw in
+                let head = String(raw.prefix(160))
+                return !head.isEmpty
+                    && !Self.containsFilteredPattern(head)
+                    && IrreversibleActionClassifier.containsCredentialDomainCue(head)
+            }
         let label = protected ? "" : (subrole=="AXSearchField" ? "搜索 "+Self.clean(texts.first ?? "") : Self.clean(texts.first ?? ""))
         return Node(role: role, subrole: subrole, frame: Self.frame(v[2], v[3]),
                     label: label, secure: protected, isSecureTextField: rawSecureTextField,
                     hidden: v[8] as? Bool == true,
-                    enabled: v[7] as? Bool != false, identifier: v[10] as? String ?? "")
+                    enabled: v[7] as? Bool != false, identifier: v[10] as? String ?? "",
+                    hasCredentialCue: hasCredentialCue)
     }
 
     private static func frame(_ pos: AnyObject, _ size: AnyObject) -> CGRect? {

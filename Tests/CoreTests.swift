@@ -92,6 +92,7 @@ actor Stub:ActionPlanner {
                 ("LiveWave19CP52ControlTests", true, { try await LiveWave19CP52ControlTests.run() }),
                 ("LiveWave20CP53ActivationTests", true, { try await LiveWave20CP53ActivationTests.run() }),
                 ("LiveWave21CP54Tests", true, { try await LiveWave21CP54Tests.runAll() }),
+                ("LiveWave22CP542Tests", true, { try await LiveWave22CP542Tests.runAll() }),
                 ("ActionFeedbackTests", true, { try await ActionFeedbackTests.run() }),
                 ("AppRoutingTests", true, { try AppRoutingTests.run() }),
                 ("SpeechCommandsTests", true, { try SpeechCommandsTests.run() }),

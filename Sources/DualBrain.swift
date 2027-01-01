@@ -2143,6 +2143,7 @@ enum DirectorBrainClient {
     1. 每个子阶段必须是快脑能在几步内闭环的具体微目标（title 控制在 2-8 个字，instruction 清晰说明操作对象、方式与顺序，verification 写明画面达到什么状态算该阶段完成）。
     2. 动作通道分级：凡是能用通用系统/软件原生快捷键稳定完成的操作（如播放/暂停 Space、回车提交 RETURN、搜索 CMD+F / CMD+L、新建标签 CMD+T、分割/撤销/保存等），将 preferShortcuts 设为 true 并在 instruction 中提示，减少高密微小 UI 像素点击误差。
     3. 对于关键里程碑阶段（如多素材筛选/时间轴编排/跨应用汇总验收），将 needsReview 设为 true，以便该阶段完成后回传画面由你审片核验。
+    4. 若任务涉及需要用户填写的名称、标题、描述、备注、理由、时间、参数或正文等未指定内容（非明确网址/搜索词或要求代写整理的数据），严禁在子阶段中编造占位值，应指示快脑停在表单并向用户发起 ask 询问。
     请严格只输出一个 JSON 对象，格式如下（不要输出多余解释）：
     {
       "strategy": "一句话简明总体决策思路（30字以内）",
@@ -2162,7 +2163,7 @@ enum DirectorBrainClient {
     你是 macOS 桌面智能体的「System 2 通用决策大脑（审片验收官）」。底层实时快脑刚刚执行完一个子阶段，请对比当前最新桌面高清截图与阶段完成判据，做出决策：
     - 若当前子阶段已达成且还需继续后续子阶段：返回 verdict = "advance"。
     - 若用户的整个最终目标已经在当前画面达成：返回 verdict = "complete"，并在 feedback 中给出自然简明的最终结果总结。
-    - 若当前画面偏离预期（如点错面板、弹出意外窗口、步骤需调整）：返回 verdict = "replan"，在 feedback 中说明纠偏原因，并在 nextSubgoals 中给出修正后的剩余子阶段列表（1 到 3 步）。
+    - 若当前画面偏离预期（如点错面板、弹出意外窗口、步骤需调整）：返回 verdict = "replan"，在 feedback 中说明纠偏原因，并在 nextSubgoals 中给出修正后的剩余子阶段列表（1 到 3 步）（若弹出需填写用户未指定名称/内容的表单，严禁在 nextSubgoals 编造占位值，应指示快脑 ask 询问）。
     请严格只输出一个 JSON 对象：
     {
       "verdict": "advance",
@@ -2177,7 +2178,7 @@ enum DirectorBrainClient {
     核心原则（100% 通用，严禁臆造不存在的按钮，内部思考必须极度精炼不超过150字，立即输出单个紧凑 JSON）：
     0. 事实核验优先（与 execute 同等地位）：先客观对照当前画面与用户最终目标。如果用户的最终结果已经完整、明确地呈现在当前画面上，无需再做任何多余操作，必须输出 verdict="complete" 并写明画面可见依据，严禁为了显得有进展而画蛇添足建议多余点击！反之，如果只是打开了软件/编辑界面、仍停留在未加工的原始素材或列表页、核心编辑/操作尚未执行，绝对不能判 complete。
     1. 需要动手时以结果为导向：如果当前画面尚有未完成工作且已有可用对象、素材或界面入口（包括用户已经明确确认就用当前这一个文件/片段/页面动手），主动构思切实可行的操作解法（例如：将已有内容拖入工作区、拆分/分段/重排、展开折叠面板或右侧「>」入口、点击列表内部后用方向键/搜索框、或使用确定性原生快捷键），输出 verdict="execute" 和 1 到 4 条具体可核验的 nextSteps。
-    2. 严禁无谓追问：不要因为“只有一个素材”或“默认视图没展开”就轻易放弃；只有真正缺少用户关键决定、画面完全没有可用对象、或遇到登录/密码/付款/VIP/权限/不可逆删除等安全边界时，才输出 verdict="ask"。
+    2. 严禁无谓追问：不要因为“只有一个素材”或“默认视图没展开”就轻易放弃；只有真正缺少用户关键决定、画面完全没有可用对象、或遇到登录/密码/付款/VIP/权限/不可逆删除等安全边界时，才输出 verdict="ask"。遇到需要填写面向用户的未指定表单内容（如名称、标题、描述、备注、理由、时间、参数、正文等）且用户未说明填什么（非明确网址/搜索词或要求代写整理的数据）时，严禁编造占位名称或内容，也严禁否决快脑的缺失输入提问，必须直接返回 verdict="ask"。
     3. 严禁建议绕过安全确认、自动付款、自动发送或猜测密码。
     只输出纯 JSON（不要多余解释）：
     确已全部完成无需操作时：
@@ -2193,23 +2194,84 @@ enum DirectorBrainClient {
     \(AppRoutingPrompt.planning)
     1. 若当前画面已经客观、完整地满足用户要求的最终状态（无需任何进一步点击或编辑），必须返回 verdict="complete"，严禁画蛇添足提出多余操作。
     2. 若当前画面仅停留在刚打开软件/编辑界面、原素材尚未加工、或缺少实质操作，返回 verdict="execute" 并给出 1 到 4 条具体可执行的 nextSteps（优先原生快捷键或清晰界面操作）。
-    3. 若缺少用户关键决定或触及登录/付款/密码/权限/不可逆删除，返回 verdict="ask"。
+    3. 若缺少用户关键决定、表单存在未指定的必填内容（严禁编造名称或占位内容），或触及登录/付款/密码/权限/不可逆删除，返回 verdict="ask"。
     只输出纯 JSON：
     {"verdict":"complete","summary":"客观可见依据"}
     或 {"verdict":"execute","strategy":"一句话思路","nextSteps":["步骤1","步骤2"],"preferShortcuts":true}
     或 {"verdict":"ask","question":"一个简明问题"}
     """
 
-    /// True if a fast-brain `ask` touches a user-authorization, credential, payment, VIP, or destructive safety gate
-    /// that must ALWAYS surface directly to the user without slow-brain interception.
+    /// True if a fast-brain `ask` touches a user-authorization, credential, payment, VIP,
+    /// destructive safety gate, or missing user-specified form input that must ALWAYS surface
+    /// directly to the user without slow-brain interception.
     static func isProtectedUserGateQuestion(_ question: String) -> Bool {
         let lower = question.lowercased()
-        let gates = [
+        // Tier 1: Unconditional safety, credential, payment, VIP, and destructive gates.
+        let safetyGates = [
             "密码", "口令", "验证码", "付款", "支付", "转账", "购买", "下单", "结账",
             "登录", "扫码", "账号", "授权", "权限", "辅助功能", "屏幕录制",
             "vip", "会员", "付费", "版权", "删除", "抹掉", "注销", "清空", "发送给"
         ]
-        return gates.contains(where: { lower.contains($0) })
+        if safetyGates.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // Tier 2: Unconditional direct value-solicitation phrases for missing user input.
+        let directInputPrompts = [
+            "填什么", "填写什么", "怎么填", "如何填", "输入什么", "怎么输入", "写什么", "怎么写",
+            "什么内容", "叫什么", "起什么名", "取什么名", "如何命名", "怎么命名",
+            "什么名称", "什么名字", "什么标题", "请输入", "请填写",
+            "what to enter", "what should i enter", "what should i type",
+            "what to type", "what to fill", "what name", "what title"
+        ]
+        if directInputPrompts.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // Tier 3: Contextual form-field + value-solicitation check (only when not a UI feasibility blocker).
+        let uiFeasibilityBlockers = [
+            "找不到", "没找到", "未找到", "没有找到", "看不到", "没看到", "未看到", "没有看到",
+            "看不见", "未显示", "没显示", "在哪", "哪里", "加载", "没反应", "无响应", "未响应",
+            "打不开", "无法点击", "被遮挡", "被挡住", "折叠",
+            "can't find", "cannot find", "not found", "unable to find",
+            "can't see", "cannot see", "where is", "not loading", "unresponsive"
+        ]
+        if uiFeasibilityBlockers.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let formFields = [
+            "命名", "名字", "名称", "标题", "描述", "备注", "理由", "请假原因", "申请原因",
+            "起止时间", "日期", "参数", "正文"
+        ]
+        let hasFormField = formFields.contains(where: { lower.contains($0) })
+            || containsASCIIWord(lower, "name")
+            || containsASCIIWord(lower, "title")
+            || containsASCIIWord(lower, "description")
+        guard hasFormField else { return false }
+        let solicitationCues = [
+            "填写", "填入", "要填", "需填", "输入", "设定", "设置", "指定", "补充", "提供",
+            "告知", "是什么", "是啥", "多少", "未指定", "未提供", "未说明", "没说明", "命名"
+        ]
+        let englishSolicitationCues = ["enter", "fill", "type", "provide", "specify", "supply"]
+        return solicitationCues.contains(where: { lower.contains($0) })
+            || englishSolicitationCues.contains(where: { containsASCIIWord(lower, $0) })
+    }
+
+    private static func containsASCIIWord(_ text: String, _ word: String) -> Bool {
+        var searchStart = text.startIndex
+        while let range = text.range(of: word, range: searchStart..<text.endIndex) {
+            let beforeOK: Bool = {
+                guard range.lowerBound > text.startIndex else { return true }
+                let ch = text[text.index(before: range.lowerBound)]
+                return !(ch.isASCII && ch.isLetter)
+            }()
+            let afterOK: Bool = {
+                guard range.upperBound < text.endIndex else { return true }
+                let ch = text[range.upperBound]
+                return !(ch.isASCII && ch.isLetter)
+            }()
+            if beforeOK && afterOK { return true }
+            searchStart = range.upperBound
+        }
+        return false
     }
 
     static func formatSlowBrainGuidance(

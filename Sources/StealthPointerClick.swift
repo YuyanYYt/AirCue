@@ -198,6 +198,13 @@ enum StealthClickEligibility {
         "NSMenu",
     ]
 
+    static let comboBoxRoles: Set<String> = [
+        "AXComboBox",
+        "AXPopUpButton",
+        "AXMenuButton",
+    ]
+
+    static let comboboxPostUpNs: UInt64 = 28_000_000
     static let defaultMouseStillThresholdSeconds: TimeInterval = 0.035
 
     static func isEligible(
@@ -209,7 +216,9 @@ enum StealthClickEligibility {
         hasHeldMouseButton: Bool,
         hitRole: String?,
         isHydratedLink: Bool,
-        fallbackPromoted: Bool
+        fallbackPromoted: Bool,
+        focusedRole: String = "",
+        isEditorBlurToButton: Bool = false
     ) -> Bool {
         guard kind == .click || kind == .clickElement else { return false }
         guard clicks == 1 else { return false }
@@ -219,7 +228,11 @@ enum StealthClickEligibility {
         guard !hasHeldMouseButton else { return false }
         guard !isHydratedLink else { return false }
         guard !fallbackPromoted else { return false }
-        if let hitRole, menuTrackingRoles.contains(hitRole) {
+        guard !isEditorBlurToButton else { return false }
+        if comboBoxRoles.contains(focusedRole) {
+            return false
+        }
+        if let hitRole, menuTrackingRoles.contains(hitRole) || comboBoxRoles.contains(hitRole) {
             return false
         }
         return true
@@ -230,9 +243,11 @@ enum StealthClickEligibility {
     ) -> Bool {
         let sinceMove = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .mouseMoved)
         let leftDown = CGEventSource.buttonState(.hidSystemState, button: .left)
+        let rightDown = CGEventSource.buttonState(.hidSystemState, button: .right)
         return isPhysicalMouseStill(
             secondsSinceMouseMove: sinceMove,
             leftButtonDown: leftDown,
+            rightButtonDown: rightDown,
             thresholdSeconds: thresholdSeconds
         )
     }
@@ -240,9 +255,10 @@ enum StealthClickEligibility {
     static func isPhysicalMouseStill(
         secondsSinceMouseMove: TimeInterval,
         leftButtonDown: Bool,
+        rightButtonDown: Bool = false,
         thresholdSeconds: TimeInterval = defaultMouseStillThresholdSeconds
     ) -> Bool {
-        secondsSinceMouseMove >= thresholdSeconds && !leftButtonDown
+        secondsSinceMouseMove >= thresholdSeconds && !leftButtonDown && !rightButtonDown
     }
 }
 
@@ -265,7 +281,9 @@ enum StealthPointerRestore {
               target.x.isFinite, target.y.isFinite else {
             return false
         }
-        return hypot(current.x - target.x, current.y - target.y) <= maxDrift
+        let nearTarget = hypot(current.x - target.x, current.y - target.y) <= maxDrift
+        let staleAtSaved = hypot(current.x - saved.x, current.y - saved.y) <= maxDrift
+        return nearTarget || staleAtSaved
     }
 }
 
@@ -280,6 +298,8 @@ enum StealthPointerRestore {
 final class StealthSubFramePulseRunner: @unchecked Sendable {
     static let shared = StealthSubFramePulseRunner()
     static let syntheticWarpSuppressMs: Int = 40
+    static let postWarpDrainStepNs: UInt64 = 600_000
+    static let postWarpDrainMaxChecks: Int = 4
 
     struct PulseResult: Sendable, Equatable {
         let mode: StealthClickTimingMode
@@ -311,8 +331,9 @@ final class StealthSubFramePulseRunner: @unchecked Sendable {
                 _ = CGAssociateMouseAndMouseCursorPosition(1)
             },
             isPhysicalButtonDown: {
-                CGEventSource.buttonState(.hidSystemState, button: .left)
-                    || CGEventSource.buttonState(.hidSystemState, button: .right)
+                // Only check non-synthetic `.right` during post-click restore; reading `.hidSystemState`
+                // `.left` right after posting synthetic `.leftMouseUp` can transiently reflect our own click.
+                CGEventSource.buttonState(.hidSystemState, button: .right)
             },
             interruptBus: .shared
         )
@@ -472,6 +493,7 @@ final class StealthSubFramePulseRunner: @unchecked Sendable {
         var pressOwner: UUID?
         var pressConsumed = false
         var warped = false
+        var didWarp = false
         var restoredCursor = false
 
         var beforeMoveAtNs: UInt64?
@@ -495,6 +517,9 @@ final class StealthSubFramePulseRunner: @unchecked Sendable {
                 if completedPulse {
                     clickTiming.recordStealthDelivery(mode: budget.mode)
                 }
+                if didWarp {
+                    clickTiming.recordRestoredCursor(restoredCursor)
+                }
             }
         }
 
@@ -503,16 +528,45 @@ final class StealthSubFramePulseRunner: @unchecked Sendable {
             warped = false
             let current = env.cursorLocation()
             let physicalButtonDown = env.isPhysicalButtonDown()
-            if StealthPointerRestore.shouldRestore(
+            guard StealthPointerRestore.shouldRestore(
                 saved: saved,
                 current: current,
                 after: clickPoint,
                 hasHeldMouseButton: heldState.hasHeldMouseButton,
                 physicalButtonDown: physicalButtonDown
-            ), let saved {
-                env.interruptBus.recordSyntheticWarp(suppressMs: syntheticWarpSuppressMs)
-                env.warpCursor(saved)
-                restoredCursor = true
+            ), let saved else {
+                return
+            }
+            env.interruptBus.recordSyntheticWarp(suppressMs: syntheticWarpSuppressMs)
+            env.warpCursor(saved)
+            restoredCursor = true
+
+            let maxDrift = StealthPointerRestore.manualTakeoverDriftThreshold
+            let savedFarFromTarget = hypot(saved.x - clickPoint.x, saved.y - clickPoint.y) > maxDrift
+            let wasStaleAtSaved = savedFarFromTarget && current.map {
+                hypot($0.x - saved.x, $0.y - saved.y) <= maxDrift
+            } == true
+            let afterFirstRestore = env.cursorLocation()
+            let stillNearTargetAfterRestore = savedFarFromTarget && afterFirstRestore.map {
+                hypot($0.x - clickPoint.x, $0.y - clickPoint.y) <= maxDrift
+            } == true
+            if wasStaleAtSaved || stillNearTargetAfterRestore {
+                for _ in 0..<Self.postWarpDrainMaxChecks {
+                    env.waitNs(Self.postWarpDrainStepNs)
+                    if heldState.hasHeldMouseButton || env.isPhysicalButtonDown() {
+                        break
+                    }
+                    guard let probe = env.cursorLocation(),
+                          probe.x.isFinite, probe.y.isFinite else {
+                        continue
+                    }
+                    if hypot(probe.x - clickPoint.x, probe.y - clickPoint.y) <= maxDrift {
+                        env.interruptBus.recordSyntheticWarp(suppressMs: syntheticWarpSuppressMs)
+                        env.warpCursor(saved)
+                    } else if hypot(probe.x - saved.x, probe.y - saved.y) > maxDrift {
+                        break
+                    }
+                }
             }
         }
 
@@ -542,6 +596,7 @@ final class StealthSubFramePulseRunner: @unchecked Sendable {
         env.interruptBus.recordSyntheticWarp(suppressMs: syntheticWarpSuppressMs)
         env.warpCursor(clickPoint)
         warped = true
+        didWarp = true
 
         try postMove()
         env.waitNs(budget.hoverNs)

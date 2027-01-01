@@ -12,12 +12,44 @@ enum ActionConfirmationTier: Sendable, Equatable {
     case hardFailClosed(reason: String)
 }
 
+/// Sensitivity domain of the active surface used for context-aware commit classification.
+enum SensitiveActionContext: Equatable, Sendable {
+    case none
+    case credentialProvisioning
+}
+
 /// Captures the exact physical target surface identity before presenting a
 /// countdown capsule so pre-fire revalidation detects any window, modal, label,
 /// geometry, generation, or local pixel-patch drift.
 struct ConfirmTargetFingerprint: Sendable, Equatable {
     static let windowBoundsTolerance: CGFloat = 1.0
     static let hitFrameTolerance: CGFloat = 6.0
+    static let verifyWindowBoundsTolerance: CGFloat = 2.0
+    static let verifyHitFrameTolerance: CGFloat = 8.0
+
+    private static let benignClickableWrapperRoles: Set<String> = [
+        "AXButton", "AXStaticText", "AXGroup"
+    ]
+
+    private static let benignAppearedTargetRoles: Set<String> = [
+        "AXButton", "AXStaticText", "AXGroup", "AXImage",
+        "AXMenuItem", "AXCell", "AXRow", "AXPopUpButton", "AXMenuButton"
+    ]
+
+    private static let cancelPolarityMarkersCJK: [String] = [
+        "取消", "撤回", "撤销", "放弃", "不", "别", "勿", "禁止", "拒绝", "停止", "关闭"
+    ]
+
+    private static let cancelPolarityMarkersASCII: [String] = [
+        "cancel", "undo", "abort", "don't", "dont", "do not",
+        "never", "not", "no", "reject", "dismiss", "close"
+    ]
+
+    struct MatchResult: Sendable, Equatable {
+        let ok: Bool
+        let reason: String
+        let detail: String
+    }
 
     let pid: pid_t
     let windowID: CGWindowID
@@ -57,6 +89,36 @@ struct ConfirmTargetFingerprint: Sendable, Equatable {
         self.gateGeneration = gateGeneration
     }
 
+    func verify(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowTitle: String,
+        modalSignature: String,
+        windowBounds: CGRect,
+        hitRole: String?,
+        hitLabel: String,
+        hitFrame: CGRect?,
+        patchMatches: Bool? = nil,
+        gateGeneration: UInt64? = nil,
+        isProtectedTarget: Bool = false
+    ) -> MatchResult {
+        verifyCore(
+            pid: pid,
+            windowID: windowID,
+            windowTitle: windowTitle,
+            modalSignature: modalSignature,
+            windowBounds: windowBounds,
+            hitRole: hitRole,
+            hitLabel: hitLabel,
+            hitFrame: hitFrame,
+            patchMatches: patchMatches,
+            gateGeneration: gateGeneration,
+            isProtectedTarget: isProtectedTarget,
+            windowTolerance: Self.verifyWindowBoundsTolerance,
+            frameTolerance: Self.verifyHitFrameTolerance
+        )
+    }
+
     func matches(
         pid: pid_t,
         windowID: CGWindowID,
@@ -69,39 +131,236 @@ struct ConfirmTargetFingerprint: Sendable, Equatable {
         patchMatches: Bool? = nil,
         gateGeneration: UInt64?
     ) -> Bool {
-        guard self.pid == pid,
-              self.windowID == windowID,
-              self.windowTitle == windowTitle,
-              self.modalSignature == modalSignature else {
-            return false
+        verifyCore(
+            pid: pid,
+            windowID: windowID,
+            windowTitle: windowTitle,
+            modalSignature: modalSignature,
+            windowBounds: windowBounds,
+            hitRole: hitRole,
+            hitLabel: hitLabel,
+            hitFrame: hitFrame,
+            patchMatches: patchMatches,
+            gateGeneration: gateGeneration,
+            isProtectedTarget: false,
+            windowTolerance: Self.windowBoundsTolerance,
+            frameTolerance: Self.hitFrameTolerance
+        ).ok
+    }
+
+    private func verifyCore(
+        pid: pid_t,
+        windowID: CGWindowID,
+        windowTitle: String,
+        modalSignature: String,
+        windowBounds: CGRect,
+        hitRole: String?,
+        hitLabel: String,
+        hitFrame: CGRect?,
+        patchMatches: Bool?,
+        gateGeneration: UInt64?,
+        isProtectedTarget: Bool,
+        windowTolerance: CGFloat,
+        frameTolerance: CGFloat
+    ) -> MatchResult {
+        // 1. Hard fail-closed checks (never relaxed)
+        guard self.pid == pid else {
+            return MatchResult(
+                ok: false,
+                reason: "pid_mismatch",
+                detail: "expected=\(self.pid) observed=\(pid)"
+            )
+        }
+        guard self.windowID == windowID else {
+            return MatchResult(
+                ok: false,
+                reason: "window_id_mismatch",
+                detail: "expected=\(self.windowID) observed=\(windowID)"
+            )
+        }
+        guard self.windowTitle == windowTitle else {
+            return MatchResult(
+                ok: false,
+                reason: "window_title_changed",
+                detail: "expected_len=\(self.windowTitle.count) observed_len=\(windowTitle.count)"
+            )
+        }
+        guard self.modalSignature == modalSignature else {
+            return MatchResult(
+                ok: false,
+                reason: "modal_signature_changed",
+                detail: "expected=\(self.modalSignature) observed=\(modalSignature)"
+            )
         }
         if self.gateGeneration != nil || gateGeneration != nil {
-            guard self.gateGeneration == gateGeneration else { return false }
+            guard self.gateGeneration == gateGeneration else {
+                return MatchResult(
+                    ok: false,
+                    reason: "gate_generation_changed",
+                    detail: "expected=\(self.gateGeneration.map(String.init) ?? "nil") observed=\(gateGeneration.map(String.init) ?? "nil")"
+                )
+            }
         }
-        guard Self.rectsMatch(self.windowBounds, windowBounds, tolerance: Self.windowBoundsTolerance) else {
-            return false
+        guard Self.rectsMatch(self.windowBounds, windowBounds, tolerance: windowTolerance) else {
+            return MatchResult(
+                ok: false,
+                reason: "window_bounds_drifted",
+                detail: "tol=\(windowTolerance) dx=\(abs(self.windowBounds.minX - windowBounds.minX)) dy=\(abs(self.windowBounds.minY - windowBounds.minY))"
+            )
         }
-        guard self.hitRole == hitRole, self.hitLabel == hitLabel else {
-            return false
+        guard !isProtectedTarget, hitRole != "AXSecureTextField", self.hitRole != "AXSecureTextField" else {
+            return MatchResult(
+                ok: false,
+                reason: "target_protected",
+                detail: "role=\(hitRole ?? "none")"
+            )
         }
+
+        // 2. Resilient target control check
+        let expLabel = self.hitLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let obsLabel = hitLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let patchDesc = patchMatches.map(String.init) ?? "nil"
+
+        if !expLabel.isEmpty && !obsLabel.isEmpty && expLabel != obsLabel {
+            let compatible = (expLabel.contains(obsLabel) || obsLabel.contains(expLabel))
+                && Self.hasCancelPolarity(expLabel) == Self.hasCancelPolarity(obsLabel)
+                && !IrreversibleActionClassifier.hasLabelRiskEscalation(from: self.hitLabel, to: hitLabel)
+            guard compatible, patchMatches == true else {
+                return MatchResult(
+                    ok: false,
+                    reason: "hit_label_changed",
+                    detail: "expected_len=\(expLabel.count) observed_len=\(obsLabel.count) patch=\(patchDesc)"
+                )
+            }
+        }
+
+        switch (self.hitRole, hitRole) {
+        case (nil, nil):
+            break
+        case (let expRole?, nil):
+            guard patchMatches == true else {
+                return MatchResult(
+                    ok: false,
+                    reason: "hit_disappeared_patch_changed",
+                    detail: "role=\(expRole)->none patch=\(patchDesc)"
+                )
+            }
+        case (nil, let obsRole?):
+            guard patchMatches == true, Self.benignAppearedTargetRoles.contains(obsRole) else {
+                return MatchResult(
+                    ok: false,
+                    reason: "hit_role_appeared_mismatch",
+                    detail: "role=none->\(obsRole) patch=\(patchDesc)"
+                )
+            }
+        case (let expRole?, let obsRole?):
+            if expRole != obsRole {
+                let benignPair = Self.benignClickableWrapperRoles.contains(expRole)
+                    && Self.benignClickableWrapperRoles.contains(obsRole)
+                let verifiedPair = patchMatches == true
+                    || (patchMatches == nil && self.patchBytes == nil && !expLabel.isEmpty && expLabel == obsLabel)
+                guard benignPair && verifiedPair else {
+                    return MatchResult(
+                        ok: false,
+                        reason: "hit_role_changed",
+                        detail: "role=\(expRole)->\(obsRole) patch=\(patchDesc)"
+                    )
+                }
+            } else if expLabel.isEmpty != obsLabel.isEmpty {
+                if patchMatches == false {
+                    return MatchResult(
+                        ok: false,
+                        reason: "patch_changed",
+                        detail: "role=\(expRole) label_hydration_patch_false"
+                    )
+                }
+                guard patchMatches == true else {
+                    return MatchResult(
+                        ok: false,
+                        reason: "hit_label_changed",
+                        detail: "expected_len=\(expLabel.count) observed_len=\(obsLabel.count) patch=nil"
+                    )
+                }
+            }
+        }
+
         switch (self.hitFrame, hitFrame) {
         case (nil, nil):
             break
         case (let expected?, let observed?):
-            guard Self.rectsMatch(expected, observed, tolerance: Self.hitFrameTolerance) else {
-                return false
+            let withinTolerance = Self.rectsMatch(expected, observed, tolerance: frameTolerance)
+            let nestedAtTarget: Bool = {
+                guard !withinTolerance,
+                      patchMatches == true,
+                      Self.isFiniteNonEmptyRect(expected),
+                      Self.isFiniteNonEmptyRect(observed),
+                      let target = self.targetQuartz,
+                      target.x.isFinite, target.y.isFinite else {
+                    return false
+                }
+                let expExpanded = expected.insetBy(dx: -4, dy: -4)
+                let obsExpanded = observed.insetBy(dx: -4, dy: -4)
+                guard expExpanded.contains(target), obsExpanded.contains(target) else {
+                    return false
+                }
+                return expExpanded.contains(observed) || obsExpanded.contains(expected)
+            }()
+            guard withinTolerance || nestedAtTarget else {
+                return MatchResult(
+                    ok: false,
+                    reason: "hit_frame_drifted",
+                    detail: "tol=\(frameTolerance) patch=\(patchDesc)"
+                )
             }
         default:
-            return false
+            guard patchMatches == true else {
+                return MatchResult(
+                    ok: false,
+                    reason: "hit_frame_missing_patch_changed",
+                    detail: "expected_frame=\(self.hitFrame != nil) observed_frame=\(hitFrame != nil) patch=\(patchDesc)"
+                )
+            }
         }
+
         if patchMatches == false {
-            return false
+            return MatchResult(
+                ok: false,
+                reason: "patch_changed",
+                detail: "role=\(self.hitRole ?? "none")->\(hitRole ?? "none")"
+            )
         }
-        if self.hitLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        if ((self.hitRole == nil && hitRole == nil) || (expLabel.isEmpty && obsLabel.isEmpty)),
            let bytes = self.patchBytes, !bytes.isEmpty {
-            guard patchMatches == true else { return false }
+            guard patchMatches == true else {
+                return MatchResult(
+                    ok: false,
+                    reason: "patch_required_unverified",
+                    detail: "patch=\(patchDesc)"
+                )
+            }
         }
-        return true
+
+        return MatchResult(ok: true, reason: "ok", detail: "")
+    }
+
+    private static func hasCancelPolarity(_ lowerLabel: String) -> Bool {
+        let normalizedQuotes = lowerLabel
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+        let compactNoSpace = String(normalizedQuotes.filter { !$0.isWhitespace })
+        if cancelPolarityMarkersCJK.contains(where: compactNoSpace.contains) {
+            return true
+        }
+        let collapsedASCII = normalizedQuotes.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return cancelPolarityMarkersASCII.contains {
+            IrreversibleActionClassifier.containsASCIIPhrase(collapsedASCII, $0)
+        }
+    }
+
+    private static func isFiniteNonEmptyRect(_ r: CGRect) -> Bool {
+        !r.isNull && !r.isInfinite && !r.isEmpty
+            && r.origin.x.isFinite && r.origin.y.isFinite
+            && r.size.width.isFinite && r.size.height.isFinite
     }
 
     private static func rectsMatch(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
@@ -307,7 +566,183 @@ enum IrreversibleActionClassifier {
 
     private static let neutralReplyOrNavExact: Set<String> = [
         "回复", "reply", "取消", "cancel", "撤销", "undo", "恢复", "restore",
-        "返回", "back", "下一步", "next", "上一步", "previous"
+        "返回", "back", "下一步", "next", "上一步", "previous",
+        "关闭", "close", "复制", "copy"
+    ]
+
+    private static let specificConfirmationVerbs: Set<String> = [
+        "删除", "创建", "提交", "发布", "批准", "发送"
+    ]
+
+    private static let credentialDomainASCII: [String] = [
+        "api key", "api keys", "apikey", "api-key", "api_key",
+        "secret key", "secret keys",
+        "access key", "access keys",
+        "private key", "private keys",
+        "ssh key", "ssh keys",
+        "deploy key", "deploy keys",
+        "signing key", "signing keys",
+        "encryption key", "encryption keys",
+        "client secret", "client secrets",
+        "access token", "access tokens",
+        "bearer token", "bearer tokens",
+        "personal access token", "personal access tokens",
+        "auth token", "auth tokens",
+        "api token", "api tokens",
+        "webhook secret", "webhook secrets",
+        "oauth secret", "oauth secrets",
+        "passkey", "passkeys"
+    ]
+
+    private static let credentialDomainCJK: [String] = [
+        "api密钥", "api 密钥", "密钥", "秘钥", "访问令牌", "个人令牌",
+        "私钥", "访问凭证", "回调密钥", "应用密钥", "签名密钥", "令牌"
+    ]
+
+    private static let safeTokenUsageCompounds: [String] = [
+        "令牌消耗", "令牌用量", "令牌余额",
+        "令牌 消耗", "令牌 用量", "令牌 余额",
+        "token 消耗", "token 用量", "token 余额", "token 统计", "token 数量",
+        "token消耗", "token用量", "token余额", "token统计", "token数量",
+        "token usage", "token count", "token limit", "token cost"
+    ]
+
+    private static let credentialShortNounsASCII: [String] = [
+        "key", "keys", "token", "tokens", "secret", "secrets", "credential", "credentials"
+    ]
+
+    private static let credentialIntentNounsASCII: [String] = [
+        "api", "key", "keys", "token", "tokens", "secret", "secrets", "credential", "credentials"
+    ]
+
+    private static let credentialIntentNounsCJK: [String] = [
+        "凭证", "口令"
+    ]
+
+    private static let credentialCreateIntentVerbsCJK: [String] = [
+        "重新生成", "立即创建", "确认创建", "立即生成", "确认生成",
+        "创建", "生成", "新建", "签发", "申请", "新增", "添加",
+        "重置", "轮换", "吊销", "使失效"
+    ]
+
+    private static let credentialCreateIntentVerbsASCII: [String] = [
+        "create", "creating", "generate", "generating", "mint", "minting",
+        "issue", "issuing", "provision", "provisioning", "rotate", "rotating",
+        "regenerate", "regenerating", "revoke", "revoking", "roll", "reset",
+        "add", "adding", "make", "making"
+    ]
+
+    private static let benignIntentCreatePrefixesCJK: [String] = [
+        "新建", "创建", "新增", "添加"
+    ]
+
+    private static let benignIntentQuantifiersCJK: [String] = [
+        "一个新的", "一个新", "一个", "1个", "新的", "空白", "个", "新"
+    ]
+
+    private static let benignIntentNounsCJK: [String] = [
+        "无痕窗口", "标签页", "文件夹", "备忘录", "幻灯片",
+        "标签", "窗口", "目录", "文档", "表格", "画布",
+        "笔记", "对话", "会话", "群聊", "项目", "页面", "文件"
+    ]
+
+    private static let benignIntentCreatePrefixesASCII: [String] = [
+        "creating", "create", "making", "make", "adding", "add", "new"
+    ]
+
+    private static let benignIntentDeterminersASCII: [String] = [
+        "a new ", "a blank ", "an ", "a ", "the ", "new ", "blank "
+    ]
+
+    private static let benignIntentNounsASCII: [String] = [
+        "documents", "document", "projects", "project", "windows", "window",
+        "folders", "folder", "canvas", "sheets", "sheet", "notes", "note",
+        "files", "file", "chats", "chat", "pages", "page", "tabs", "tab", "doc"
+    ]
+
+    private static let benignUICreationCJK: [String] = [
+        "新建标签页", "新标签页", "新建窗口", "新建无痕", "新建文件夹",
+        "新建文档", "新建画布", "新建笔记", "新建对话", "新对话",
+        "新建群聊", "创建文档", "创建项目"
+    ]
+
+    private static let benignUICreationASCII: [String] = [
+        "new tab", "new window", "new folder", "new document",
+        "new canvas", "new chat", "new file", "new note",
+        "rotate left", "rotate right", "rotate clockwise", "rotate counterclockwise"
+    ]
+
+    private static let createCancelExactCJK: Set<String> = [
+        "取消创建", "取消生成", "取消新建", "取消确认", "取消保存", "取消应用",
+        "放弃创建", "放弃生成", "放弃新建"
+    ]
+
+    private static let createCancelPrefixesCJK: [String] = [
+        "取消创建", "取消生成", "取消新建", "放弃创建", "放弃生成", "放弃新建"
+    ]
+
+    private static let createCancelExactASCII: Set<String> = [
+        "cancel create", "cancel creation", "cancel save", "cancel generate"
+    ]
+
+    private static let createCancelPrefixesASCII: [String] = [
+        "cancel create", "cancel creating", "cancel creation",
+        "cancel generate", "cancel generating"
+    ]
+
+    private static let immediateCredentialContextFreeCJK: [String] = [
+        "重置密钥", "轮换密钥", "重置秘钥", "轮换秘钥", "重置令牌", "轮换令牌", "吊销"
+    ]
+
+    private static let immediateCredentialContextFreeASCII: [String] = [
+        "roll key", "roll keys",
+        "generate key", "generate keys",
+        "generate token", "generate tokens",
+        "generate secret", "generate secrets",
+        "create token", "create tokens",
+        "issue key", "issue keys",
+        "rotate key", "rotate keys", "rotate token", "rotate secret",
+        "regenerate key", "regenerate token", "regenerate secret",
+        "revoke"
+    ]
+
+    private static let immediateCredentialContextGatedCJK: [String] = [
+        "立即创建", "确认创建", "立即生成", "确认生成", "重新生成", "使失效"
+    ]
+
+    private static let immediateCredentialContextGatedASCII: [String] = [
+        "regenerate", "rotate"
+    ]
+
+    private static let immediateCredentialPairedVerbsCJK: [String] = [
+        "立即创建", "确认创建", "立即生成", "确认生成", "重新生成",
+        "生成", "签发", "重置", "轮换", "吊销", "使失效"
+    ]
+
+    private static let immediateCredentialPairedVerbsASCII: [String] = [
+        "generate", "issue", "roll", "reset", "rotate", "regenerate", "revoke", "mint"
+    ]
+
+    private static let createVerbCJK: [String] = [
+        "确认创建", "立即创建", "确认生成", "立即生成",
+        "创建", "生成", "新建", "签发"
+    ]
+
+    private static let createVerbASCII: [String] = [
+        "create", "generate", "issue", "mint", "provision"
+    ]
+
+    private static let safeAppScopeModalCompoundsCJK: [String] = [
+        "选择应用", "所属应用", "全部应用", "关联应用", "切换应用",
+        "应用列表", "应用范围", "应用名称", "未完成", "未保存"
+    ]
+
+    private static let genericModalCommitCJK: [String] = [
+        "确认", "确定", "保存", "完成", "应用", "提交"
+    ]
+
+    private static let genericModalCommitASCII: [String] = [
+        "confirm", "ok", "save", "done", "apply", "submit"
     ]
 
     private static let searchOrFilterMarkersCJK: [String] = ["搜索", "查找", "筛选", "过滤", "检索"]
@@ -327,6 +762,7 @@ enum IrreversibleActionClassifier {
 
     private struct NormalizedLabel {
         let sanitizedLower: String
+        let collapsedLower: String
         let compactCJKStrict: String
         let compactCJKTier1: String
     }
@@ -364,6 +800,9 @@ enum IrreversibleActionClassifier {
         isPaymentOrFinancial: Bool = false,
         isTerminalOrVault: Bool = false,
         isSearchOrComboContext: Bool = false,
+        isBrowserAddressNavigation: Bool = false,
+        sensitiveContext: SensitiveActionContext = .none,
+        isModalOrFormCommit: Bool = false,
         countdownSeconds: TimeInterval = defaultCountdownSeconds
     ) -> ActionConfirmationTier {
         let safeCountdown = (countdownSeconds.isFinite && countdownSeconds > 0)
@@ -438,9 +877,21 @@ enum IrreversibleActionClassifier {
             if let keys = normKeys, keys.isReturn, (keys.hasShift || keys.hasAlt), !keys.hasCmd {
                 return .fastPass
             }
+            let isPlainReturn = normKeys.map {
+                $0.count == 1 && $0.isReturn && !$0.hasCmd && !$0.hasCtrl && !$0.hasShift && !$0.hasAlt
+            } == true
             let isReturnKey = normKeys.map { $0.isReturn && ((!$0.hasShift && !$0.hasAlt) || $0.hasCmd) } == true
             if isReturnKey {
-                if isSearchOrComboContext || role == "AXSearchField" || role == "AXComboBox" {
+                if isPlainReturn && isBrowserAddressNavigation {
+                    return .fastPass
+                }
+                if sensitiveContext == .credentialProvisioning && isModalOrFormCommit {
+                    if !hasCredentialCreateIntent(authorizationSource) {
+                        return .hardFailClosed(reason: "当前指令未明确要求创建或变更凭据密钥，已拦截。")
+                    }
+                    return .softCountdownCapsule(verb: "创建", countdownSeconds: safeCountdown)
+                }
+                if isPlainReturn && (isSearchOrComboContext || role == "AXSearchField" || role == "AXComboBox") {
                     return .fastPass
                 }
                 if isSending {
@@ -462,11 +913,12 @@ enum IrreversibleActionClassifier {
 
         let norm = normLabel ?? normalizeLabel(trimmedLabel)
 
-        if neutralReplyOrNavExact.contains(norm.sanitizedLower) {
+        if neutralReplyOrNavExact.contains(norm.sanitizedLower)
+            || neutralReplyOrNavExact.contains(norm.compactCJKTier1) {
             return .fastPass
         }
 
-        if isSendSubmitCancelExempt(norm) {
+        if isSendSubmitCancelExempt(norm) || isCreateCancelExempt(norm) {
             return .fastPass
         }
 
@@ -478,10 +930,66 @@ enum IrreversibleActionClassifier {
             return .fastPass
         }
 
+        let isClickAction = actionKind == .click || actionKind == .clickElement
+        if isClickAction && editableOrSearchRoles.contains(role) {
+            return .fastPass
+        }
+
+        // Converged 3-Way Hybrid for credential creation, immediate-mint, rotation, and revocation.
+        if isClickAction {
+            let hasLabelCredentialCue = containsCredentialDomainCue(norm)
+
+            if (sensitiveContext == .none || !isModalOrFormCommit),
+               !hasLabelCredentialCue,
+               matchesBenignUICreation(norm) {
+                return .fastPass
+            }
+
+            if matchesImmediateCredentialAction(
+                norm,
+                hasLabelCredentialCue: hasLabelCredentialCue,
+                sensitiveContext: sensitiveContext
+            ) {
+                if !hasCredentialCreateIntent(authorizationSource) {
+                    return .hardFailClosed(reason: "当前指令未明确要求创建或变更凭据密钥，已拦截。")
+                }
+                let isCreateOrRegen = matchesCreateVerb(norm)
+                    || norm.compactCJKTier1.contains("重新生成")
+                    || containsASCIIWord(norm.collapsedLower, "regenerate")
+                return .softCountdownCapsule(
+                    verb: displayVerb(norm: norm, isDelete: false, isSend: false, isCreate: isCreateOrRegen),
+                    countdownSeconds: safeCountdown
+                )
+            }
+            let matchesCredentialModalCommit = isModalOrFormCommit && (
+                (sensitiveContext == .credentialProvisioning
+                    && (matchesCreateVerb(norm) || matchesGenericModalCommitVerb(norm) || (trimmedLabel.isEmpty && role == "AXButton")))
+                || (hasLabelCredentialCue
+                    && (matchesCreateVerb(norm) || matchesGenericModalCommitVerb(norm) || containsASCIIWord(norm.collapsedLower, "new")))
+            )
+            if matchesCredentialModalCommit {
+                if !hasCredentialCreateIntent(authorizationSource) {
+                    return .hardFailClosed(reason: "当前指令未明确要求创建或变更凭据密钥，已拦截。")
+                }
+                return .softCountdownCapsule(
+                    verb: matchesSubmit(norm) ? "提交" : "创建",
+                    countdownSeconds: safeCountdown
+                )
+            }
+            if (sensitiveContext == .credentialProvisioning || hasLabelCredentialCue)
+                && !isModalOrFormCommit
+                && (matchesCreateVerb(norm) || (hasLabelCredentialCue && containsASCIIWord(norm.collapsedLower, "new"))) {
+                if !hasCredentialCreateIntent(authorizationSource) {
+                    return .hardFailClosed(reason: "当前指令未明确要求创建或变更凭据密钥，已拦截。")
+                }
+                return .fastPass
+            }
+        }
+
         // Tier 1: Final commits and explicit send operations.
         if isSending {
             return .softCountdownCapsule(
-                verb: displayVerb(for: trimmedLabel, isDelete: false, isSend: true),
+                verb: displayVerb(norm: norm, isDelete: false, isSend: true, isCreate: false),
                 countdownSeconds: safeCountdown
             )
         }
@@ -497,7 +1005,7 @@ enum IrreversibleActionClassifier {
 
         if isCommitLabel {
             return .softCountdownCapsule(
-                verb: displayVerb(for: trimmedLabel, isDelete: false, isSend: false),
+                verb: displayVerb(norm: norm, isDelete: false, isSend: false, isCreate: false),
                 countdownSeconds: safeCountdown
             )
         }
@@ -505,10 +1013,196 @@ enum IrreversibleActionClassifier {
         return .fastPass
     }
 
+    /// Monotonic confirmation tier merge (`.fastPass < .softCountdownCapsule < .hardFailClosed`).
+    /// When both tiers are `.softCountdownCapsule`, preserves `a` unless `a` uses generic `"确认"`
+    /// and `b` provides a specific action verb.
+    static func maxTier(_ a: ActionConfirmationTier, _ b: ActionConfirmationTier) -> ActionConfirmationTier {
+        switch (a, b) {
+        case (.hardFailClosed, _):
+            return a
+        case (_, .hardFailClosed):
+            return b
+        case let (.softCountdownCapsule(verbA, cdA), .softCountdownCapsule(verbB, cdB)):
+            let mergedCountdown = max(cdA, cdB)
+            if verbA == "确认" && specificConfirmationVerbs.contains(verbB) {
+                return .softCountdownCapsule(verb: verbB, countdownSeconds: mergedCountdown)
+            }
+            return .softCountdownCapsule(verb: verbA, countdownSeconds: mergedCountdown)
+        case (.softCountdownCapsule, .fastPass):
+            return a
+        case (.fastPass, .softCountdownCapsule):
+            return b
+        case (.fastPass, .fastPass):
+            return .fastPass
+        }
+    }
+
+    /// Deterministic sub-microsecond detector for API key / secret / token / credential domain cues.
+    /// Never matches bare `"key"`, bare `"token"`, `"tokens"`, or token-consumption metrics.
+    static func containsCredentialDomainCue(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return containsCredentialDomainCue(normalizeLabel(trimmed))
+    }
+
+    static func containsCredentialDomainCue(in text: String) -> Bool {
+        containsCredentialDomainCue(text)
+    }
+
+    private static func containsCredentialDomainCue(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.collapsedLower.isEmpty else { return false }
+        if credentialDomainASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) }) {
+            return true
+        }
+        let cjkCleaned = stripCompounds(from: norm.compactCJKStrict, compounds: safeTokenUsageCompounds)
+        return credentialDomainCJK.contains(where: cjkCleaned.contains)
+    }
+
+    /// Deterministic authorization check for credential creation, rotation, or revocation intent.
+    /// Requires an un-negated creation/rotation/revocation verb paired with an un-negated credential cue
+    /// (clause-local first; cross-clause fallback only when zero negated create verbs exist and benign UI creations are stripped).
+    static func hasCredentialCreateIntent(_ authorizationSource: String) -> Bool {
+        let trimmed = authorizationSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let sanitized = collapseSanitizedLower(trimmed)
+        guard !sanitized.isEmpty else { return false }
+
+        let cleaned = stripCompounds(from: sanitized, compounds: safeTokenUsageCompounds)
+        let clauses = splitIntentClauses(cleaned)
+        guard !clauses.isEmpty else { return false }
+
+        var anyUnnegatedCreateVerb = false
+        var anyNegatedCreateVerb = false
+        var anyUnnegatedDomainCue = false
+
+        for rawClause in clauses {
+            let verbClause = stripBenignUICreationPhrases(from: rawClause)
+            var clauseHasUnnegatedCreate = false
+            var clauseHasNegatedCreate = false
+
+            for verb in credentialCreateIntentVerbsCJK {
+                var searchStart = verbClause.startIndex
+                while searchStart < verbClause.endIndex,
+                      let range = verbClause.range(of: verb, range: searchStart..<verbClause.endIndex) {
+                    if isClauseNegated(verbClause, before: range.lowerBound) {
+                        clauseHasNegatedCreate = true
+                    } else {
+                        clauseHasUnnegatedCreate = true
+                    }
+                    searchStart = range.upperBound
+                }
+            }
+            for verb in credentialCreateIntentVerbsASCII {
+                var searchStart = verbClause.startIndex
+                while searchStart < verbClause.endIndex,
+                      let range = findASCIIWord(verbClause, verb, from: searchStart) {
+                    if isClauseNegated(verbClause, before: range.lowerBound) {
+                        clauseHasNegatedCreate = true
+                    } else {
+                        clauseHasUnnegatedCreate = true
+                    }
+                    searchStart = range.upperBound
+                }
+            }
+
+            var clauseHasUnnegatedDomainCue = false
+            for cue in credentialDomainCJK {
+                var searchStart = rawClause.startIndex
+                while searchStart < rawClause.endIndex,
+                      let range = rawClause.range(of: cue, range: searchStart..<rawClause.endIndex) {
+                    if !isClauseNegated(rawClause, before: range.lowerBound) {
+                        clauseHasUnnegatedDomainCue = true
+                        break
+                    }
+                    searchStart = range.upperBound
+                }
+                if clauseHasUnnegatedDomainCue { break }
+            }
+            if !clauseHasUnnegatedDomainCue {
+                for cue in credentialDomainASCII {
+                    var searchStart = rawClause.startIndex
+                    while searchStart < rawClause.endIndex,
+                          let range = findASCIIWord(rawClause, cue, from: searchStart) {
+                        if !isClauseNegated(rawClause, before: range.lowerBound) {
+                            clauseHasUnnegatedDomainCue = true
+                            break
+                        }
+                        searchStart = range.upperBound
+                    }
+                    if clauseHasUnnegatedDomainCue { break }
+                }
+            }
+
+            // Clause-initial imperative shorthand ("new secret key" / "please new api key"),
+            // never mid-clause adjective ("summarize the new api key pricing page").
+            if !clauseHasUnnegatedCreate && clauseHasUnnegatedDomainCue {
+                let leadTrimmed = verbClause.drop(while: { $0 == " " })
+                let afterPlease = leadTrimmed.hasPrefix("please ")
+                    ? leadTrimmed.dropFirst(7).drop(while: { $0 == " " })
+                    : leadTrimmed
+                if afterPlease.hasPrefix("new ") {
+                    clauseHasUnnegatedCreate = true
+                }
+            }
+
+            var clauseHasUnnegatedShortNoun = false
+            if clauseHasUnnegatedCreate && !clauseHasUnnegatedDomainCue {
+                for noun in credentialIntentNounsASCII {
+                    var searchStart = rawClause.startIndex
+                    while searchStart < rawClause.endIndex,
+                          let range = findASCIIWord(rawClause, noun, from: searchStart) {
+                        if !isClauseNegated(rawClause, before: range.lowerBound) {
+                            clauseHasUnnegatedShortNoun = true
+                            break
+                        }
+                        searchStart = range.upperBound
+                    }
+                    if clauseHasUnnegatedShortNoun { break }
+                }
+                if !clauseHasUnnegatedShortNoun {
+                    for noun in credentialIntentNounsCJK {
+                        var searchStart = rawClause.startIndex
+                        while searchStart < rawClause.endIndex,
+                              let range = rawClause.range(of: noun, range: searchStart..<rawClause.endIndex) {
+                            if !isClauseNegated(rawClause, before: range.lowerBound) {
+                                clauseHasUnnegatedShortNoun = true
+                                break
+                            }
+                            searchStart = range.upperBound
+                        }
+                        if clauseHasUnnegatedShortNoun { break }
+                    }
+                }
+            }
+
+            // Pass 1: Clause-local authorization (un-negated create verb + un-negated credential cue/noun in same clause).
+            if clauseHasUnnegatedCreate && (clauseHasUnnegatedDomainCue || clauseHasUnnegatedShortNoun) {
+                return true
+            }
+
+            if clauseHasUnnegatedCreate { anyUnnegatedCreateVerb = true }
+            if clauseHasNegatedCreate { anyNegatedCreateVerb = true }
+            if clauseHasUnnegatedDomainCue { anyUnnegatedDomainCue = true }
+        }
+
+        // Pass 2: Cross-clause fallback (e.g. "打开 API key 页面，帮我新建一个"),
+        // allowed strictly when an un-negated create verb exists, zero negated create verbs exist,
+        // and an un-negated credential domain cue was established.
+        return anyUnnegatedCreateVerb && !anyNegatedCreateVerb && anyUnnegatedDomainCue
+    }
+
+    static func hasCredentialCreateIntent(in authorizationSource: String) -> Bool {
+        hasCredentialCreateIntent(authorizationSource)
+    }
+
     /// Returns a concise, zero-PII Chinese action verb safe for OBS display.
-    static func displayVerb(for label: String, isDelete: Bool, isSend: Bool) -> String {
+    static func displayVerb(for label: String, isDelete: Bool, isSend: Bool, isCreate: Bool = false) -> String {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let norm = normalizeLabel(trimmed)
+        return displayVerb(norm: normalizeLabel(trimmed), isDelete: isDelete, isSend: isSend, isCreate: isCreate)
+    }
+
+    private static func displayVerb(norm: NormalizedLabel, isDelete: Bool, isSend: Bool, isCreate: Bool) -> String {
         let candidate: String
         if isDelete || matchesTrashOrDelete(norm) {
             candidate = "删除"
@@ -516,6 +1210,8 @@ enum IrreversibleActionClassifier {
             candidate = "发布"
         } else if matchesApprove(norm) {
             candidate = "批准"
+        } else if isCreate || matchesCreateVerb(norm) {
+            candidate = "创建"
         } else if matchesSubmit(norm) {
             candidate = "提交"
         } else if matchesSend(norm) || isSend {
@@ -592,11 +1288,52 @@ enum IrreversibleActionClassifier {
         scalar.value == 0x20 || scalar.value == 0x09 || scalar.value == 0x00A0 || scalar.value == 0x3000
     }
 
+    private static func appendLowercasedScalar(_ scalar: UnicodeScalar, to target: inout String) {
+        let v = scalar.value
+        if v < 0x80 {
+            let folded = (v >= 0x41 && v <= 0x5A) ? UnicodeScalar(v &+ 32)! : scalar
+            target.unicodeScalars.append(folded)
+        } else if v >= 0xFF21 && v <= 0xFF3A {
+            target.unicodeScalars.append(UnicodeScalar(v &+ 32)!)
+        } else if (v >= 0x2E80 && v <= 0x9FFF)
+                    || (v >= 0xAC00 && v <= 0xD7AF)
+                    || (v >= 0xF900 && v <= 0xFAFF) {
+            target.unicodeScalars.append(scalar)
+        } else {
+            target.append(String(scalar).lowercased())
+        }
+    }
+
     private static func normalizeLabel(_ raw: String) -> NormalizedLabel {
         if raw.utf8.allSatisfy({ $0 < 0x80 }) {
-            let lower = raw.lowercased()
+            var lowerBytes = [UInt8]()
+            lowerBytes.reserveCapacity(raw.utf8.count)
+            var collapsedBytes = [UInt8]()
+            collapsedBytes.reserveCapacity(raw.utf8.count)
+            var prevSpace = false
+            for b in raw.utf8 {
+                let low = (b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b
+                lowerBytes.append(low)
+                if low == 0x20 || low == 0x09 || low == 0x0A || low == 0x0D {
+                    if !prevSpace && !collapsedBytes.isEmpty {
+                        collapsedBytes.append(0x20)
+                        prevSpace = true
+                    }
+                } else {
+                    prevSpace = false
+                    collapsedBytes.append(low)
+                }
+            }
+            if collapsedBytes.last == 0x20 {
+                collapsedBytes.removeLast()
+            }
+            let lower = String(decoding: lowerBytes, as: UTF8.self)
+            let collapsed = (collapsedBytes.count == lowerBytes.count && collapsedBytes == lowerBytes)
+                ? lower
+                : String(decoding: collapsedBytes, as: UTF8.self)
             return NormalizedLabel(
                 sanitizedLower: lower,
+                collapsedLower: collapsed,
                 compactCJKStrict: lower,
                 compactCJKTier1: lower
             )
@@ -604,10 +1341,13 @@ enum IrreversibleActionClassifier {
 
         var sanitized = ""
         sanitized.reserveCapacity(raw.utf8.count)
+        var collapsed = ""
+        collapsed.reserveCapacity(raw.utf8.count)
         var strict = ""
         strict.reserveCapacity(raw.utf8.count)
         var tier1 = ""
         tier1.reserveCapacity(raw.utf8.count)
+        var previousCollapsedSpace = false
 
         var lineScalars: [UnicodeScalar] = []
         lineScalars.reserveCapacity(32)
@@ -615,21 +1355,37 @@ enum IrreversibleActionClassifier {
         func flushLine(newline: UnicodeScalar?) {
             let isButtonLength = lineScalars.count <= 16
             for scalar in lineScalars {
-                let low = String(scalar).lowercased()
-                sanitized.append(low)
                 let isSpace = isHorizontalSpace(scalar)
                 let isDot = scalar.value == 0x00B7 || scalar.value == 0x2022 // '·', '•'
+                appendLowercasedScalar(scalar, to: &sanitized)
+                if isSpace {
+                    if !previousCollapsedSpace && !collapsed.isEmpty {
+                        collapsed.unicodeScalars.append(" ")
+                        previousCollapsedSpace = true
+                    }
+                } else {
+                    previousCollapsedSpace = false
+                    if scalar == "’" || scalar == "‘" {
+                        collapsed.unicodeScalars.append("'")
+                    } else {
+                        appendLowercasedScalar(scalar, to: &collapsed)
+                    }
+                }
                 if !isSpace && !isDot {
-                    strict.append(low)
+                    appendLowercasedScalar(scalar, to: &strict)
                 }
                 if !isSpace || !isButtonLength {
-                    tier1.append(low)
+                    appendLowercasedScalar(scalar, to: &tier1)
                 }
             }
             if newline != nil {
-                sanitized.append("\n")
-                strict.append("\n")
-                tier1.append("\n")
+                sanitized.unicodeScalars.append("\n")
+                strict.unicodeScalars.append("\n")
+                tier1.unicodeScalars.append("\n")
+                if !previousCollapsedSpace && !collapsed.isEmpty {
+                    collapsed.unicodeScalars.append(" ")
+                    previousCollapsedSpace = true
+                }
             }
             lineScalars.removeAll(keepingCapacity: true)
         }
@@ -654,9 +1410,13 @@ enum IrreversibleActionClassifier {
             lineScalars.append(scalar)
         }
         flushLine(newline: nil)
+        if collapsed.hasSuffix(" ") {
+            collapsed.removeLast()
+        }
 
         return NormalizedLabel(
             sanitizedLower: sanitized,
+            collapsedLower: collapsed,
             compactCJKStrict: strict,
             compactCJKTier1: tier1
         )
@@ -672,7 +1432,251 @@ enum IrreversibleActionClassifier {
 
     private static func isSendSubmitCancelExempt(_ norm: NormalizedLabel) -> Bool {
         sendSubmitCancelExactCJK.contains(norm.compactCJKTier1)
-            || sendSubmitCancelExactASCII.contains(norm.sanitizedLower)
+            || sendSubmitCancelExactASCII.contains(norm.collapsedLower)
+    }
+
+    private static func isCreateCancelExempt(_ norm: NormalizedLabel) -> Bool {
+        if createCancelExactCJK.contains(norm.compactCJKTier1)
+            || createCancelExactASCII.contains(norm.collapsedLower) {
+            return true
+        }
+        if createCancelPrefixesCJK.contains(where: { norm.compactCJKTier1.hasPrefix($0) || norm.compactCJKStrict.hasPrefix($0) }) {
+            return true
+        }
+        return createCancelPrefixesASCII.contains(where: norm.collapsedLower.hasPrefix)
+    }
+
+    private static func collapseSanitizedLower(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.utf8.count)
+        var previousWasSpace = false
+        for scalar in raw.unicodeScalars where !isEvasionScalar(scalar) {
+            if isHorizontalSpace(scalar) || scalar.value == 0x0A || scalar.value == 0x0D {
+                if !previousWasSpace && !out.isEmpty {
+                    out.unicodeScalars.append(" ")
+                    previousWasSpace = true
+                }
+                continue
+            }
+            previousWasSpace = false
+            if scalar == "’" || scalar == "‘" {
+                out.unicodeScalars.append("'")
+            } else {
+                appendLowercasedScalar(scalar, to: &out)
+            }
+        }
+        if out.hasSuffix(" ") {
+            out.removeLast()
+        }
+        return out
+    }
+
+    private static func splitIntentClauses(_ text: String) -> [String] {
+        var primarySegments: [String] = []
+        var segmentStart = text.startIndex
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            if clauseBoundaryChars.contains(text[cursor]) {
+                let slice = text[segmentStart..<cursor]
+                if !slice.isEmpty {
+                    primarySegments.append(String(slice))
+                }
+                segmentStart = text.index(after: cursor)
+            }
+            cursor = text.index(after: cursor)
+        }
+        if segmentStart < text.endIndex {
+            primarySegments.append(String(text[segmentStart..<text.endIndex]))
+        }
+
+        var result: [String] = []
+        result.reserveCapacity(primarySegments.count)
+        for seg in primarySegments {
+            var pieces = [seg]
+            for marker in contrastClauseMarkers where seg.contains(marker) {
+                var nextPieces: [String] = []
+                for piece in pieces {
+                    var start = piece.startIndex
+                    while start < piece.endIndex,
+                          let range = piece.range(of: marker, range: start..<piece.endIndex) {
+                        if start < range.lowerBound {
+                            nextPieces.append(String(piece[start..<range.lowerBound]))
+                        }
+                        start = range.upperBound
+                    }
+                    if start < piece.endIndex {
+                        nextPieces.append(String(piece[start..<piece.endIndex]))
+                    }
+                }
+                pieces = nextPieces
+            }
+            for piece in pieces where !piece.isEmpty {
+                result.append(piece)
+            }
+        }
+        return result
+    }
+
+    private static func stripBenignUICreationPhrases(from clause: String) -> String {
+        var out = clause
+
+        for prefix in benignIntentCreatePrefixesCJK where out.contains(prefix) {
+            var searchStart = out.startIndex
+            while searchStart < out.endIndex,
+                  let prefixRange = out.range(of: prefix, range: searchStart..<out.endIndex) {
+                var tail = prefixRange.upperBound
+                while tail < out.endIndex && out[tail] == " " {
+                    tail = out.index(after: tail)
+                }
+                for q in benignIntentQuantifiersCJK {
+                    if out[tail...].hasPrefix(q) {
+                        tail = out.index(tail, offsetBy: q.count)
+                        while tail < out.endIndex && out[tail] == " " {
+                            tail = out.index(after: tail)
+                        }
+                        break
+                    }
+                }
+                var matchedNounEnd: String.Index?
+                for noun in benignIntentNounsCJK {
+                    if out[tail...].hasPrefix(noun) {
+                        matchedNounEnd = out.index(tail, offsetBy: noun.count)
+                        break
+                    }
+                }
+                if let nounEnd = matchedNounEnd {
+                    let utf8Offset = out.utf8.distance(from: out.startIndex, to: prefixRange.lowerBound)
+                    out.replaceSubrange(prefixRange.lowerBound..<nounEnd, with: " ")
+                    searchStart = out.utf8.index(out.startIndex, offsetBy: min(utf8Offset + 1, out.utf8.count))
+                } else {
+                    searchStart = prefixRange.upperBound
+                }
+            }
+        }
+
+        for prefix in benignIntentCreatePrefixesASCII {
+            var searchStart = out.startIndex
+            while searchStart < out.endIndex,
+                  let prefixRange = findASCIIWord(out, prefix, from: searchStart) {
+                var tail = prefixRange.upperBound
+                guard tail < out.endIndex && out[tail] == " " else {
+                    searchStart = prefixRange.upperBound
+                    continue
+                }
+                while tail < out.endIndex && out[tail] == " " {
+                    tail = out.index(after: tail)
+                }
+                for det in benignIntentDeterminersASCII {
+                    if out[tail...].hasPrefix(det) {
+                        tail = out.index(tail, offsetBy: det.count)
+                        while tail < out.endIndex && out[tail] == " " {
+                            tail = out.index(after: tail)
+                        }
+                        break
+                    }
+                }
+                var matchedNounEnd: String.Index?
+                for noun in benignIntentNounsASCII {
+                    if out[tail...].hasPrefix(noun) {
+                        let candidateEnd = out.index(tail, offsetBy: noun.count)
+                        if candidateEnd == out.endIndex || !isASCIIAlphaNumeric(out[candidateEnd]) {
+                            matchedNounEnd = candidateEnd
+                            break
+                        }
+                    }
+                }
+                if let nounEnd = matchedNounEnd {
+                    let utf8Offset = out.utf8.distance(from: out.startIndex, to: prefixRange.lowerBound)
+                    out.replaceSubrange(prefixRange.lowerBound..<nounEnd, with: " ")
+                    searchStart = out.utf8.index(out.startIndex, offsetBy: min(utf8Offset + 1, out.utf8.count))
+                } else {
+                    searchStart = prefixRange.upperBound
+                }
+            }
+        }
+
+        out = stripCompounds(from: out, compounds: benignUICreationCJK)
+        out = stripCompounds(from: out, compounds: benignUICreationASCII)
+        return out
+    }
+
+    private static func matchesBenignUICreation(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.collapsedLower.isEmpty else { return false }
+        return benignUICreationCJK.contains(where: norm.compactCJKTier1.contains)
+            || benignUICreationASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) })
+    }
+
+    private static func matchesImmediateCredentialAction(
+        _ norm: NormalizedLabel,
+        hasLabelCredentialCue: Bool,
+        sensitiveContext: SensitiveActionContext
+    ) -> Bool {
+        guard !norm.collapsedLower.isEmpty, !isCreateCancelExempt(norm) else { return false }
+
+        // 1. Context-free explicit credential mint / rotation / revocation labels.
+        if immediateCredentialContextFreeCJK.contains(where: norm.compactCJKTier1.contains) {
+            return true
+        }
+        if immediateCredentialContextFreeASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) }) {
+            return true
+        }
+        if hasLabelCredentialCue {
+            if immediateCredentialPairedVerbsCJK.contains(where: norm.compactCJKTier1.contains) {
+                return true
+            }
+            if immediateCredentialPairedVerbsASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) }) {
+                return true
+            }
+        }
+
+        // 2. Context-gated verbs (active ONLY inside .credentialProvisioning or when label carries a credential cue).
+        guard sensitiveContext == .credentialProvisioning || hasLabelCredentialCue else {
+            return false
+        }
+        if immediateCredentialContextGatedCJK.contains(where: norm.compactCJKTier1.contains) {
+            return true
+        }
+        if immediateCredentialContextGatedASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) }) {
+            return true
+        }
+        let hasShortCredentialNoun = credentialShortNounsASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) })
+            || norm.compactCJKTier1.contains("凭证")
+        if hasShortCredentialNoun {
+            if immediateCredentialPairedVerbsCJK.contains(where: norm.compactCJKTier1.contains) {
+                return true
+            }
+            if immediateCredentialPairedVerbsASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func matchesCreateVerb(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.collapsedLower.isEmpty, !isCreateCancelExempt(norm) else { return false }
+        return createVerbCJK.contains(where: norm.compactCJKTier1.contains)
+            || createVerbASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) })
+    }
+
+    private static func matchesGenericModalCommitVerb(_ norm: NormalizedLabel) -> Bool {
+        guard !norm.collapsedLower.isEmpty,
+              !isSendSubmitCancelExempt(norm),
+              !isCreateCancelExempt(norm) else {
+            return false
+        }
+        if norm.compactCJKTier1.contains("取消") || norm.compactCJKTier1.contains("撤销")
+            || norm.compactCJKTier1.contains("放弃") {
+            return false
+        }
+        if containsASCIIWord(norm.collapsedLower, "cancel") || containsASCIIWord(norm.collapsedLower, "undo")
+            || containsASCIIWord(norm.collapsedLower, "back") {
+            return false
+        }
+        let cjkSafe = stripCompounds(from: norm.compactCJKTier1, compounds: safeAppScopeModalCompoundsCJK)
+        if genericModalCommitCJK.contains(where: cjkSafe.contains) {
+            return true
+        }
+        return genericModalCommitASCII.contains(where: { containsASCIIWord(norm.collapsedLower, $0) })
     }
 
     private static func matchesPermanentDestruction(_ norm: NormalizedLabel) -> Bool {
@@ -862,6 +1866,62 @@ enum IrreversibleActionClassifier {
             if containsASCIIWord(lookback, word) {
                 return true
             }
+        }
+        return false
+    }
+
+    fileprivate static func containsASCIIPhrase(_ text: String, _ phrase: String) -> Bool {
+        containsASCIIWord(text, phrase)
+    }
+
+    private static let destructiveOrRotateCredentialVerbsCJK: [String] = [
+        "重新生成", "重置", "轮换", "吊销", "使失效"
+    ]
+
+    private static let destructiveOrRotateCredentialVerbsASCII: [String] = [
+        "regenerate", "rotate", "revoke", "reset", "roll"
+    ]
+
+    fileprivate static func hasLabelRiskEscalation(from expectedRaw: String, to observedRaw: String) -> Bool {
+        let expNorm = normalizeLabel(expectedRaw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let obsNorm = normalizeLabel(observedRaw.trimmingCharacters(in: .whitespacesAndNewlines))
+        if matchesPermanentDestruction(obsNorm) && !matchesPermanentDestruction(expNorm) {
+            return true
+        }
+        if matchesPayment(obsNorm) && !matchesPayment(expNorm) {
+            return true
+        }
+        if matchesTrashOrDelete(obsNorm) && !matchesTrashOrDelete(expNorm) {
+            return true
+        }
+        let obsRotateOrRevoke = destructiveOrRotateCredentialVerbsCJK.contains(where: obsNorm.compactCJKTier1.contains)
+            || destructiveOrRotateCredentialVerbsASCII.contains(where: { containsASCIIWord(obsNorm.collapsedLower, $0) })
+        let expRotateOrRevoke = destructiveOrRotateCredentialVerbsCJK.contains(where: expNorm.compactCJKTier1.contains)
+            || destructiveOrRotateCredentialVerbsASCII.contains(where: { containsASCIIWord(expNorm.collapsedLower, $0) })
+        if obsRotateOrRevoke && !expRotateOrRevoke {
+            return true
+        }
+        let obsImmediate = matchesImmediateCredentialAction(
+            obsNorm,
+            hasLabelCredentialCue: containsCredentialDomainCue(obsNorm),
+            sensitiveContext: .credentialProvisioning
+        )
+        let expImmediate = matchesImmediateCredentialAction(
+            expNorm,
+            hasLabelCredentialCue: containsCredentialDomainCue(expNorm),
+            sensitiveContext: .credentialProvisioning
+        )
+        if obsImmediate && !expImmediate && !matchesCreateVerb(expNorm) {
+            return true
+        }
+        if matchesSend(obsNorm) && !matchesSend(expNorm) {
+            return true
+        }
+        if matchesPublish(obsNorm) && !matchesPublish(expNorm) {
+            return true
+        }
+        if matchesApprove(obsNorm) && !matchesApprove(expNorm) {
+            return true
         }
         return false
     }

@@ -2355,7 +2355,15 @@ struct DesktopCapture: Sendable {
                 windowControlCount: capturedAX.windowControlCount,
                 hasModalOrSheet: capturedAX.hasModalOrSheet,
                 modalSignature: capturedAX.modalSignature,
-                nonWindowControlCount: capturedAX.nonWindowControlCount
+                nonWindowControlCount: capturedAX.nonWindowControlCount,
+                focusedIsSecureTextField: capturedAX.focusedIsSecureTextField,
+                focusedLabel: capturedAX.focusedLabel,
+                focusedSubrole: capturedAX.focusedSubrole,
+                focusedIdentifier: capturedAX.focusedIdentifier,
+                focusedInsideWebArea: capturedAX.focusedInsideWebArea,
+                focusedInToolbar: capturedAX.focusedInToolbar,
+                focusAncestryResolved: capturedAX.focusAncestryResolved,
+                webAreaFrame: capturedAX.webAreaFrame
             )
         } else {
             let focus = inspector.focusInfo(pid: pid)
@@ -2365,7 +2373,8 @@ struct DesktopCapture: Sendable {
                 }
             }
             ax = AXContext(windowTitle: preSurface.title, windowFrame: window.bounds, items: [],
-                           focusedRole: focus.role, secure: false, focusedFrame: focus.frame)
+                           focusedRole: focus.role, secure: false, focusedFrame: focus.frame,
+                           axFocusQueryClean: false, focusAncestryResolved: false)
         }
         let resolvedTitle = ax.windowTitle.isEmpty ? preSurface.title : ax.windowTitle
         if TurboPrivacyPolicy.isPrivacyEnforced {

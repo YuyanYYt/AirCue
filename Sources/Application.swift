@@ -92,10 +92,13 @@ final class DisplayLinkCursor: NSObject {
         start: CFTimeInterval,
         duration: CFTimeInterval,
         onPoint: @MainActor (CGPoint) throws -> Void,
-        continuation: CheckedContinuation<Void, Error>?
+        continuation: CheckedContinuation<Void, Error>?,
+        nudgeSourceTarget: CGPoint?
     )?
     private var pulseState: (start: CFTimeInterval, duration: CFTimeInterval)?
     private var onPulseFrame: (@MainActor (CGFloat) -> Void)?
+    private var pendingArrivalPulse: (() -> Void)?
+    private var nudgeSuppression: (target: CGPoint, deadline: CFTimeInterval)?
 
     init(hostView: NSView) {
         self.hostView = hostView
@@ -114,6 +117,7 @@ final class DisplayLinkCursor: NSObject {
         onPoint: @escaping @MainActor (CGPoint) throws -> Void
     ) async throws {
         cancelGlide(error: CancellationError())
+        nudgeSuppression = nil
         glideGeneration &+= 1
         let generation = glideGeneration
         let route = CursorRoute(start: from, end: to)
@@ -134,7 +138,8 @@ final class DisplayLinkCursor: NSObject {
                     start: CACurrentMediaTime(),
                     duration: Double(effectiveMs) / 1000.0,
                     onPoint: onPoint,
-                    continuation: cont
+                    continuation: cont,
+                    nudgeSourceTarget: nil
                 )
                 ensureRunning(screen: screen)
             }
@@ -151,45 +156,105 @@ final class DisplayLinkCursor: NSObject {
         to: CGPoint,
         durationMs: Int,
         reduceMotion: Bool,
+        nudgeSourceTarget: CGPoint? = nil,
         onPoint: @escaping @MainActor (CGPoint) -> Void
     ) {
+        let now = CACurrentMediaTime()
+        let effectiveFrom: CGPoint
+        if let g = glideState, g.continuation == nil, g.nudgeSourceTarget == nil {
+            let currentProgress = g.duration <= 0 ? 1.0 : min(1.0, max(0.0, (now - g.start) / g.duration))
+            effectiveFrom = g.route.point(at: currentProgress)
+        } else {
+            effectiveFrom = from
+        }
         cancelGlide(error: CancellationError())
         glideGeneration &+= 1
-        let route = CursorRoute(start: from, end: to)
+        if let nudgeSource = nudgeSourceTarget {
+            pendingArrivalPulse = nil
+            nudgeSuppression = (target: nudgeSource, deadline: now + 0.18)
+        } else {
+            nudgeSuppression = nil
+            if pulseState != nil {
+                pulseState = nil
+                onPulseFrame?(1)
+            }
+        }
+        let route = CursorRoute(start: effectiveFrom, end: to)
         let effectiveMs = reduceMotion ? 0 : max(0, durationMs)
-        if effectiveMs == 0 || (hypot(to.x - from.x, to.y - from.y) < 1) {
+        if effectiveMs == 0 || (hypot(to.x - effectiveFrom.x, to.y - effectiveFrom.y) < 1) {
             onPoint(to)
+            stopIfIdle()
             return
         }
-        onPoint(from)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(DesktopCapture.appKitPoint(from)) })
+        onPoint(effectiveFrom)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(DesktopCapture.appKitPoint(effectiveFrom)) })
             ?? NSScreen.screens.first(where: { $0.frame.contains(DesktopCapture.appKitPoint(to)) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
         glideState = (
             route: route,
-            start: CACurrentMediaTime(),
+            start: now,
             duration: Double(effectiveMs) / 1000.0,
             onPoint: { pt in onPoint(pt) },
-            continuation: nil
+            continuation: nil,
+            nudgeSourceTarget: nudgeSourceTarget
         )
         ensureRunning(screen: screen)
+    }
+
+    func shouldDeferHighlight(at p: CGPoint) -> Bool {
+        if let suppression = nudgeSuppression {
+            if CACurrentMediaTime() <= suppression.deadline {
+                if hypot(suppression.target.x - p.x, suppression.target.y - p.y) <= 2.0 {
+                    return true
+                }
+            } else {
+                nudgeSuppression = nil
+            }
+        }
+        guard let g = glideState, g.continuation == nil else { return false }
+        if let nudgeSource = g.nudgeSourceTarget,
+           hypot(nudgeSource.x - p.x, nudgeSource.y - p.y) <= 2.0 {
+            return true
+        }
+        return hypot(g.route.end.x - p.x, g.route.end.y - p.y) <= 1.0
+    }
+
+    func cancelAsyncGlide() {
+        nudgeSuppression = nil
+        guard let g = glideState, g.continuation == nil else { return }
+        glideState = nil
+        pendingArrivalPulse = nil
+        stopIfIdle()
     }
 
     func startPulse(reduceMotion: Bool, onFrame: @escaping @MainActor (CGFloat) -> Void) {
         onPulseFrame = onFrame
         if reduceMotion {
+            pendingArrivalPulse = nil
             pulseState = nil
             onFrame(1)
             stopIfIdle()
             return
         }
+        if let g = glideState, g.continuation == nil, g.nudgeSourceTarget == nil {
+            pendingArrivalPulse = { [weak self] in
+                guard let self else { return }
+                self.onPulseFrame = onFrame
+                self.pulseState = (start: CACurrentMediaTime(), duration: 0.27)
+                self.ensureRunning(screen: self.hostView.window?.screen ?? NSScreen.main ?? NSScreen.screens.first)
+            }
+            return
+        }
+        pendingArrivalPulse = nil
         pulseState = (start: CACurrentMediaTime(), duration: 0.27)
         ensureRunning(screen: hostView.window?.screen ?? NSScreen.main ?? NSScreen.screens.first)
     }
 
     func stopAll() {
         cancelGlide(error: CancellationError())
+        nudgeSuppression = nil
+        pendingArrivalPulse = nil
         pulseState = nil
         onPulseFrame?(1)
         stopIfIdle()
@@ -211,6 +276,7 @@ final class DisplayLinkCursor: NSObject {
     }
 
     private func cancelGlide(error: Error) {
+        pendingArrivalPulse = nil
         guard let current = glideState else { return }
         glideState = nil
         current.continuation?.resume(throwing: error)
@@ -228,9 +294,14 @@ final class DisplayLinkCursor: NSObject {
                 if progress >= 1.0 {
                     glideState = nil
                     g.continuation?.resume()
+                    if let arrivalPulse = pendingArrivalPulse {
+                        pendingArrivalPulse = nil
+                        arrivalPulse()
+                    }
                 }
             } catch {
                 glideState = nil
+                pendingArrivalPulse = nil
                 g.continuation?.resume(throwing: error)
             }
         }
@@ -610,8 +681,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             self?.syncReviewPanel()
         }
         state.onHighlight = { [weak self] p in
-            self?.clampedPointerQuartz = nil
-            self?.mark(p)
+            guard let self else { return }
+            if self.displayCursor?.shouldDeferHighlight(at: p) == true { return }
+            self.displayCursor?.cancelAsyncGlide()
+            self.clampedPointerQuartz = nil
+            self.mark(p)
         }
         state.onClearTarget = { [weak self] point, control in
             self?.reserved = OverlayPlacement.protectedArea(
@@ -1656,7 +1730,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             from: start,
             to: chosen,
             durationMs: 180,
-            reduceMotion: state.reduceMotion
+            reduceMotion: state.reduceMotion,
+            nudgeSourceTarget: targetQuartz
         ) { [weak self] pt in
             guard let self else { return }
             if self.pointer.isVisible || self.state.isVoiceResident || self.state.prefs.showIndicator {
