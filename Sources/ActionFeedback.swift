@@ -184,19 +184,35 @@ struct ActionFeedback: Sendable {
             samples: Int = 2,
             change: Double = 0.02,
             isDesktop: Bool = true,
-            involvesDropdown: Bool = false
+            involvesDropdown: Bool = false,
+            isConfirmedCommit: Bool = false
         ) -> Bool {
             if involvesDropdown && samples == 1 && change < 0.015 && (kind == .click || kind == .clickElement) {
                 return false
             }
             switch self {
             case .window, .title: return true
-            case .focus, .focusReady, .controls: return kind != .scroll
+            case .focus:
+                if isConfirmedCommit && (kind == .click || kind == .clickElement) && change < 0.025 {
+                    return false
+                }
+                return kind != .scroll
+            case .focusReady, .controls: return kind != .scroll
             case .editor: return kind == .text || kind == .pasteText
             case .viewport: return kind == .scroll
             case .content: return kind == .click || kind == .clickElement
             case .target:
                 guard SpeedProfile.current == .ultraFast else { return false }
+                if isConfirmedCommit {
+                    switch kind {
+                    case .click, .clickElement:
+                        return change >= 0.025
+                    case .scroll, .pasteTable, .pasteText:
+                        return true
+                    default:
+                        return false
+                    }
+                }
                 let threshold = isDesktop ? 0.008 : 0.018
                 switch kind {
                 case .click, .clickElement:
@@ -210,6 +226,9 @@ struct ActionFeedback: Sendable {
                 guard SpeedProfile.current == .ultraFast else { return false }
                 switch kind {
                 case .click, .clickElement:
+                    if isConfirmedCommit {
+                        return change >= 0.025
+                    }
                     return samples == 1 ? (change >= 0.018) : (change >= 0.012)
                 case .scroll, .pasteTable, .pasteText:
                     return change >= 0.012
@@ -546,6 +565,7 @@ struct ActionFeedback: Sendable {
         editorBand: CGRect? = nil,
         beforeContentTextDigest: Int? = nil,
         afterContentTextDigest: Int? = nil,
+        isConfirmedCommit: Bool = false,
         nowMS: () -> Int = { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .milliseconds($0)) },
         probeLight: (@Sendable (_ notBeforeNs: UInt64) async -> DesktopCapture.LightPostActionProbe?)? = nil,
@@ -599,14 +619,14 @@ struct ActionFeedback: Sendable {
         let navOnlyKey = isNavigationOnlyKey(action)
         var prior: Self?
         var samples = 0
-        let maxSamples = single ? 1 : 3
+        let maxSamples = single ? 1 : (isConfirmedCommit ? 5 : 3)
         let maxLightSample = (action.kind == .click || action.kind == .clickElement) ? 1 : (maxSamples - 1)
         let isClickOnAlreadyFocusedEditor = (action.kind == .click || action.kind == .clickElement)
             && isEditableTextTarget(in: before.ax)
             && region.matchesFocusedEditor(in: before)
         let unchangedLimit = ultraFast
-            ? (isWebOrNav ? 260 : 240)
-            : (nominal + (canNavigate ? min(260, nominal) : 0))
+            ? (isConfirmedCommit ? 520 : (isWebOrNav ? 260 : 240))
+            : max(nominal + (canNavigate ? min(260, nominal) : 0), isConfirmedCommit ? 520 : 0)
         var lumaGridCache = LumaGridCache()
         while true {
             try Task.checkCancellation()
@@ -648,7 +668,8 @@ struct ActionFeedback: Sendable {
                     }
                     let elapsedAfterProbe = nowMS() - start
                     if focusFrameMatches && elapsedAfterProbe < unchangedLimit {
-                        let retry = min(unchangedLimit, max(first + 75, elapsedAfterProbe + 90))
+                        let stepMS = isConfirmedCommit ? 100 : 90
+                        let retry = min(unchangedLimit, max(first + 75, elapsedAfterProbe + stepMS))
                         due = elapsedAfterProbe < retry ? retry : unchangedLimit
                         continue
                     }
@@ -684,17 +705,41 @@ struct ActionFeedback: Sendable {
                             comboboxBlurWithoutSelection: false, kind: action.kind, editingKey: editingKey)
             }
             let resultInvolvesDropdown = isComboboxClick || Self.dropdownRoles.contains(frame.ax.focusedRole)
-            if single || samples == 3 || result.evidence.canAdvanceImmediately(
+            if single || samples == maxSamples || result.evidence.canAdvanceImmediately(
                 after: action.kind,
                 samples: samples,
                 change: result.change,
                 isDesktop: result.frame.isDesktop,
-                involvesDropdown: resultInvolvesDropdown
+                involvesDropdown: resultInvolvesDropdown,
+                isConfirmedCommit: isConfirmedCommit
             ) {
                 return result
             }
 
-            if result.changed, let prior, prior.evidence == result.evidence {
+            if isConfirmedCommit {
+                if samples >= 2 {
+                    if before.ax.modalSignature != frame.ax.modalSignature
+                        || before.ax.hasModalOrSheet != frame.ax.hasModalOrSheet
+                        || abs(before.contentControls - frame.contentControls) >= 2 {
+                        return result
+                    }
+                    if result.changed, let prior, prior.evidence == result.evidence {
+                        let movement = compare(
+                            before: prior.frame,
+                            after: frame,
+                            kind: action.kind,
+                            editingKey: editingKey,
+                            navOnlyKey: navOnlyKey,
+                            region: region,
+                            samples: 1,
+                            practice: practice,
+                            beforeContentTextDigest: beforeContentTextDigest,
+                            afterContentTextDigest: afterContentTextDigest
+                        )
+                        if !movement.changed && result.change >= 0.025 { return result }
+                    }
+                }
+            } else if result.changed, let prior, prior.evidence == result.evidence {
                 let movement = compare(
                     before: prior.frame,
                     after: frame,
@@ -711,9 +756,20 @@ struct ActionFeedback: Sendable {
             }
 
             let elapsed = nowMS() - start
+            let isInconclusiveConfirmedCommit = isConfirmedCommit
+                && (action.kind == .click || action.kind == .clickElement)
+                && (
+                    result.evidence == .unchanged
+                    || result.evidence == .background
+                    || ((result.evidence == .target || result.evidence == .focus)
+                        && result.change < 0.025
+                        && before.ax.windowTitle == frame.ax.windowTitle
+                        && before.ax.modalSignature == frame.ax.modalSignature
+                        && before.ax.hasModalOrSheet == frame.ax.hasModalOrSheet)
+                )
             if ultraFast {
                 let isBgOrUnchanged = (result.evidence == .background || result.evidence == .unchanged)
-                let limit: Int
+                var limit: Int
                 if isBgOrUnchanged {
                     limit = isWebOrNav ? 260 : 240
                 } else if result.evidence == .loading {
@@ -721,8 +777,13 @@ struct ActionFeedback: Sendable {
                 } else {
                     limit = max(220, isWebOrNav ? 260 : 240)
                 }
+                if isConfirmedCommit {
+                    limit = max(limit, 520)
+                }
                 if elapsed >= limit { return result }
-                if result.changed {
+                if isInconclusiveConfirmedCommit {
+                    due = min(limit, elapsed + 100)
+                } else if result.changed {
                     let minDropdownNext = resultInvolvesDropdown ? 120 : first
                     due = min(limit, max(minDropdownNext, elapsed + 45))
                 } else {
@@ -731,9 +792,14 @@ struct ActionFeedback: Sendable {
                 }
             } else {
                 let late = canNavigate || result.evidence == .loading
-                let limit = nominal + (late ? min(260, nominal) : 0)
+                var limit = nominal + (late ? min(260, nominal) : 0)
+                if isConfirmedCommit {
+                    limit = max(limit, 520)
+                }
                 if elapsed >= limit { return result }
-                if result.changed {
+                if isInconclusiveConfirmedCommit {
+                    due = min(limit, elapsed + 100)
+                } else if result.changed {
                     // Weak pixel evidence needs a stable sample at or beyond
                     // the previous first-probe time, even after a long dwell.
                     due = min(limit, max(first, elapsed + 45))

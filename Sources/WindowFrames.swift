@@ -305,6 +305,7 @@ enum WindowFrames {
             let config=SCStreamConfiguration()
             config.width=size.width
             config.height=size.height
+            config.pixelFormat=kCVPixelFormatType_32BGRA
             config.capturesAudio=false
             config.showsCursor=false
             config.shouldBeOpaque=true
@@ -366,6 +367,7 @@ enum WindowFrames {
             config.sourceRect = clampedROI
             config.width = max(16, Int((clampedROI.width * scale).rounded()))
             config.height = max(16, Int((clampedROI.height * scale).rounded()))
+            config.pixelFormat = kCVPixelFormatType_32BGRA
             config.capturesAudio = false
             config.showsCursor = false
             config.shouldBeOpaque = true
@@ -1335,13 +1337,11 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
         return (image: result.image, luma320x200: result.luma320x200, capturedNs: result.capturedNs)
     }
 
-    /// Extended lazy consumer pull returning the slot's locked `bounds` alongside `image`,
-    /// `luma320x200`, and `capturedNs` for caller-side display-coordinate consistency checks.
-    func pullLatestWithBounds(
+    private func pickHotSlot(
         displayID: CGDirectDisplayID,
-        notBeforeNs: UInt64 = 0,
+        notBeforeNs: UInt64,
         maxAgeNs: UInt64
-    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64, bounds: CGRect)? {
+    ) -> (slot: RingSlot, gen: UInt64)? {
         let liveBounds = CGDisplayBounds(displayID)
         let preBounds = lock.withLock { activeTarget?.bounds } ?? (liveBounds.isEmpty ? nil : liveBounds)
         guard checkPrivacyFloor(displayBounds: preBounds) else {
@@ -1388,6 +1388,34 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
             return nil
         }
 
+        return (slot, pulledGen)
+    }
+
+    private func finalizeHotSlot(_ slot: RingSlot, pulledGen: UInt64) -> Bool {
+        guard checkPrivacyFloor(displayBounds: slot.bounds) else {
+            stop()
+            return false
+        }
+        return lock.withLock {
+            slot.filterGen == filterGeneration && slot.capturedNs >= minTimestampNs && pulledGen == filterGeneration
+        }
+    }
+
+    /// Extended lazy consumer pull returning the slot's locked `bounds` alongside `image`,
+    /// `luma320x200`, and `capturedNs` for caller-side display-coordinate consistency checks.
+    func pullLatestWithBounds(
+        displayID: CGDirectDisplayID,
+        notBeforeNs: UInt64 = 0,
+        maxAgeNs: UInt64
+    ) -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64, bounds: CGRect)? {
+        guard let (slot, pulledGen) = pickHotSlot(
+            displayID: displayID,
+            notBeforeNs: notBeforeNs,
+            maxAgeNs: maxAgeNs
+        ) else {
+            return nil
+        }
+
         var materialized: CGImage?
         guard VTCreateCGImageFromCVPixelBuffer(slot.pixelBuffer, options: nil, imageOut: &materialized) == noErr,
               let image = materialized else {
@@ -1398,15 +1426,29 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
             return nil
         }
 
-        guard checkPrivacyFloor(displayBounds: slot.bounds) else {
-            stop()
+        guard finalizeHotSlot(slot, pulledGen: pulledGen) else { return nil }
+        return (image: image, luma320x200: luma, capturedNs: slot.capturedNs, bounds: slot.bounds)
+    }
+
+    /// Lightweight luma-only consumer pull returning `luma320x200`, `bounds`, and `capturedNs`
+    /// from the matching hot ring slot without materializing a `CGImage`.
+    func pullLatestLumaWithBounds(
+        displayID: CGDirectDisplayID,
+        maxAgeNs: UInt64,
+        notBeforeNs: UInt64 = 0
+    ) -> (luma320x200: [UInt8], bounds: CGRect, capturedNs: UInt64)? {
+        guard let (slot, pulledGen) = pickHotSlot(
+            displayID: displayID,
+            notBeforeNs: notBeforeNs,
+            maxAgeNs: maxAgeNs
+        ) else {
             return nil
         }
-        let stillValid = lock.withLock {
-            slot.filterGen == filterGeneration && slot.capturedNs >= minTimestampNs && pulledGen == filterGeneration
+        guard let luma = Self.extractLuma320x200(from: slot.pixelBuffer) else {
+            return nil
         }
-        guard stillValid else { return nil }
-        return (image: image, luma320x200: luma, capturedNs: slot.capturedNs, bounds: slot.bounds)
+        guard finalizeHotSlot(slot, pulledGen: pulledGen) else { return nil }
+        return (luma320x200: luma, bounds: slot.bounds, capturedNs: slot.capturedNs)
     }
 
     static func extractLuma320x200(from pixelBuffer: CVPixelBuffer) -> [UInt8]? {

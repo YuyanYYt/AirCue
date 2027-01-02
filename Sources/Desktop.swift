@@ -3500,10 +3500,10 @@ struct DesktopCapture: Sendable {
         }
 
         let targetDisplayID = Self.displayID(containing: before.bounds.center) ?? CGMainDisplayID()
-        guard let pulled = frameRing.pullLatestWithBounds(
+        guard let pulled = frameRing.pullLatestLumaWithBounds(
             displayID: targetDisplayID,
-            notBeforeNs: notBeforeNs,
-            maxAgeNs: 180_000_000
+            maxAgeNs: 180_000_000,
+            notBeforeNs: notBeforeNs
         ) else {
             return nil
         }

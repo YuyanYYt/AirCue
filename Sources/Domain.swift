@@ -1656,7 +1656,128 @@ struct Picture: @unchecked Sendable {
         return try? Self.encodeJPEGData(scaledCG, quality: Double(quality))
     }
     static func luma(_ cg: CGImage, width: Int, height: Int) throws -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: width * height)
+        let (dstPixels, dstOverflow) = width.multipliedReportingOverflow(by: height)
+        guard width > 0, height > 0, !dstOverflow, dstPixels > 0 else {
+            throw DiveError("无法核对画面。")
+        }
+        let srcW = cg.width
+        let srcH = cg.height
+        let (srcPixels, srcOverflow) = srcW.multipliedReportingOverflow(by: srcH)
+        if srcW >= 4, srcH >= 4, width >= 4, height >= 4, !srcOverflow, srcPixels > 0 {
+            @inline(__always)
+            func matrixAndScale(srcBGRA: inout vImage_Buffer) -> [UInt8]? {
+                // Full-range sRGB ITU-R BT.709 Y' = 0.2126*R' + 0.7152*G' + 0.0722*B'
+                // matching DisplayFrameRing.extractLuma320x200 on 420f Plane 0.
+                var matrix: [Int16] = [722, 7152, 2126, 0]
+                if srcW == width && srcH == height {
+                    var matErr: vImage_Error = kvImageNoError
+                    let out = [UInt8](unsafeUninitializedCapacity: dstPixels) { buf, count in
+                        var dst = vImage_Buffer(
+                            data: buf.baseAddress,
+                            height: vImagePixelCount(height),
+                            width: vImagePixelCount(width),
+                            rowBytes: width
+                        )
+                        matErr = vImageMatrixMultiply_ARGB8888ToPlanar8(
+                            &srcBGRA, &dst, &matrix, 10000, nil, 5000, vImage_Flags(kvImageNoFlags)
+                        )
+                        count = (matErr == kvImageNoError) ? dstPixels : 0
+                    }
+                    return matErr == kvImageNoError ? out : nil
+                }
+
+                let fullLumaPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: srcPixels)
+                defer { fullLumaPtr.deallocate() }
+                var lumaBuf = vImage_Buffer(
+                    data: fullLumaPtr,
+                    height: vImagePixelCount(srcH),
+                    width: vImagePixelCount(srcW),
+                    rowBytes: srcW
+                )
+                let matErr = vImageMatrixMultiply_ARGB8888ToPlanar8(
+                    &srcBGRA, &lumaBuf, &matrix, 10000, nil, 5000, vImage_Flags(kvImageNoFlags)
+                )
+                guard matErr == kvImageNoError else { return nil }
+
+                var scaleErr: vImage_Error = kvImageNoError
+                let out = [UInt8](unsafeUninitializedCapacity: dstPixels) { buf, count in
+                    var dst = vImage_Buffer(
+                        data: buf.baseAddress,
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: width
+                    )
+                    scaleErr = vImageScale_Planar8(
+                        &lumaBuf, &dst, nil, vImage_Flags(kvImageHighQualityResampling)
+                    )
+                    count = (scaleErr == kvImageNoError) ? dstPixels : 0
+                }
+                return scaleErr == kvImageNoError ? out : nil
+            }
+
+            // Fast zero-copy path for contiguous/strided sRGB BGRA8888 images (including cropped CGImages).
+            let rowBytes = cg.bytesPerRow
+            let (rowBytesNeeded, rbOverflow) = srcW.multipliedReportingOverflow(by: 4)
+            let (tailRows, tailOverflow) = (srcH - 1).multipliedReportingOverflow(by: rowBytes)
+            let (minLen, minLenOverflow) = tailRows.addingReportingOverflow(rowBytesNeeded)
+            if cg.bitsPerComponent == 8,
+               cg.bitsPerPixel == 32,
+               cg.decode == nil,
+               cg.colorSpace?.name == CGColorSpace.sRGB,
+               cg.byteOrderInfo == .order32Little,
+               (cg.alphaInfo == .premultipliedFirst || cg.alphaInfo == .noneSkipFirst),
+               !rbOverflow, !tailOverflow, !minLenOverflow,
+               rowBytes >= rowBytesNeeded,
+               let data = cg.dataProvider?.data,
+               CFDataGetLength(data) >= minLen,
+               let ptr = CFDataGetBytePtr(data) {
+                if let out = withExtendedLifetime(data, {
+                    var src = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: ptr),
+                        height: vImagePixelCount(srcH),
+                        width: vImagePixelCount(srcW),
+                        rowBytes: rowBytes
+                    )
+                    return matrixAndScale(srcBGRA: &src)
+                }) {
+                    return out
+                }
+            }
+
+            // General vImage sRGB BGRA8888 conversion path for other color spaces and pixel layouts.
+            if let srgb = CGColorSpace(name: CGColorSpace.sRGB) {
+                let out: [UInt8]? = withExtendedLifetime(srgb) {
+                    var format = vImage_CGImageFormat(
+                        bitsPerComponent: 8,
+                        bitsPerPixel: 32,
+                        colorSpace: Unmanaged.passUnretained(srgb),
+                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                        version: 0,
+                        decode: nil,
+                        renderingIntent: .defaultIntent
+                    )
+                    var src = vImage_Buffer()
+                    let initErr = vImageBuffer_InitWithCGImage(&src, &format, nil, cg, vImage_Flags(kvImageNoFlags))
+                    defer {
+                        if src.data != nil { free(src.data) }
+                    }
+                    guard initErr == kvImageNoError,
+                          src.data != nil,
+                          Int(src.width) == srcW,
+                          Int(src.height) == srcH,
+                          src.rowBytes >= srcW * 4 else {
+                        return nil
+                    }
+                    return matrixAndScale(srcBGRA: &src)
+                }
+                if let out {
+                    return out
+                }
+            }
+        }
+
+        // Fallback for < 4px images or if any vImage conversion fails.
+        var bytes = [UInt8](repeating: 0, count: dstPixels)
         try bytes.withUnsafeMutableBytes { p in
             guard let c = CGContext(data: p.baseAddress, width: width, height: height, bitsPerComponent: 8,
                                     bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)

@@ -1,14 +1,16 @@
 import AppKit
 import Carbon
 import CoreGraphics
+import CoreVideo
 import Foundation
 
-/// Wave 22 (CP5.4.2 Verification Suite)
-/// Offline, deterministic regression tests covering all 4 CP5.4.2 pillars:
+/// Wave 22 (CP5.4.2 / CP5.4.3 Verification Suite)
+/// Offline, deterministic regression tests covering all 5 pillars:
 /// 1. Zero-Tap Cursor Restore & Smooth Glide (`StealthClickEligibility`, `StealthPointerRestore`, `ClickTiming`, `InputExecutor.magneticSmallControlSnap`)
 /// 2. Confirm Gate Precision (`ConfirmKeyTapStateMachine` G1–G4, `IrreversibleActionClassifier`, `ConfirmTargetFingerprint.verify`, `Session.isBrowserAddressBarNavigation`, `Session.SurfaceCommitContext`)
 /// 3. Real Dropdown Fixes (`ActionFeedback.isEditableTextTarget`, `Evidence.canAdvanceImmediately`, `ActionFeedback.collect`, `detectComboboxBlurWithoutSelection`, `DropdownOptionSnap.snapLeftPaddingIfEligible`, `ProgressGuard`)
 /// 4. Non-Fabrication Prompt & DualBrain Gate (`ModelClient.directive`, `ModelClient.berserkSlimDirective`, `ModelClient.message0StaticDelta`, `DirectorBrainClient.isProtectedUserGateQuestion`)
+/// 5. CP5.4.3 Luma Parity, Confirmed-Commit Settle & Pre-Capsule Freshness (`Picture.luma`, `DisplayFrameRing.extractLuma320x200`, `ActionFeedback.collect(..., isConfirmedCommit:)`, `ConfirmTargetFingerprint.isPreCapsuleControlCompatible`, `ConfirmTargetFingerprint.verify`)
 @MainActor
 enum LiveWave22CP542Tests {
     private static func check(_ condition: Bool, _ message: String) throws {
@@ -20,7 +22,8 @@ enum LiveWave22CP542Tests {
         try test2Pillar2ConfirmKeyTapClassifierFingerprintAndSurface()
         try await test3Pillar3DropdownAndProgressGuardFixes()
         try test4Pillar4NonFabricationPromptAndDualBrainGate()
-        print("PASS LiveWave22CP542Tests (4 CP5.4.2 Stealth-Restore, Confirm-Gate, Dropdown & Non-Fabrication Pillars)")
+        try await test5Pillar5LumaParityCommitSettleAndPreCapsuleFreshness()
+        print("PASS LiveWave22CP542Tests (5 CP5.4.2/CP5.4.3 Stealth-Restore, Confirm-Gate, Dropdown, Non-Fabrication & Luma/Commit/Freshness Pillars)")
     }
 
     // MARK: - Synthetic Observation & Image Helpers
@@ -529,5 +532,274 @@ enum LiveWave22CP542Tests {
         for rescueQ in ["找不到标题输入框", "点击后没反应，不确定是什么原因", "需要先点击区块标题展开吗？"] {
             try check(!DirectorBrainClient.isProtectedUserGateQuestion(rescueQ), "UI feasibility rescue '\(rescueQ)' must NOT be blocked")
         }
+    }
+
+    // MARK: - Pillar 5: CP5.4.3 Luma Parity, Confirmed-Commit Settle & Pre-Capsule Freshness
+
+    private static func test5Pillar5LumaParityCommitSettleAndPreCapsuleFreshness() async throws {
+        // 5A. Picture.luma vs DisplayFrameRing.extractLuma320x200 sRGB/420f BT.709 color-chart parity
+        let chartW = 640, chartH = 400
+        var rgba = [UInt8](repeating: 255, count: chartW * chartH * 4)
+        @inline(__always) func fill(_ rect: CGRect, r: UInt8, g: UInt8, b: UInt8) {
+            let x0 = max(0, Int(rect.minX)), x1 = min(chartW, Int(rect.maxX))
+            let y0 = max(0, Int(rect.minY)), y1 = min(chartH, Int(rect.maxY))
+            for y in y0..<y1 {
+                let row = y * chartW * 4
+                for x in x0..<x1 {
+                    let off = row + x * 4
+                    rgba[off] = r; rgba[off + 1] = g; rgba[off + 2] = b; rgba[off + 3] = 255
+                }
+            }
+        }
+        // Top row: pure R, G, B, midgray blocks aligned on even boundaries.
+        fill(CGRect(x: 0, y: 0, width: 160, height: 200), r: 255, g: 0, b: 0)
+        fill(CGRect(x: 160, y: 0, width: 160, height: 200), r: 0, g: 255, b: 0)
+        fill(CGRect(x: 320, y: 0, width: 160, height: 200), r: 0, g: 0, b: 255)
+        fill(CGRect(x: 480, y: 0, width: 160, height: 200), r: 128, g: 128, b: 128)
+        // Bottom row: light canvas with dark text bars and a midgray block.
+        fill(CGRect(x: 0, y: 200, width: 640, height: 200), r: 240, g: 240, b: 240)
+        for barY in [232, 272, 312] {
+            fill(CGRect(x: 32, y: barY, width: 256, height: 16), r: 28, g: 28, b: 32)
+        }
+        fill(CGRect(x: 360, y: 224, width: 240, height: 152), r: 128, g: 128, b: 128)
+
+        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let chartProvider = CGDataProvider(data: Data(rgba) as CFData),
+              let chartCG = CGImage(
+                width: chartW, height: chartH, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: chartW * 4,
+                space: srgb, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: chartProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else { throw DiveError("LiveWave22CP542Tests failed: unable to build sRGB color chart CGImage") }
+
+        let pbAttrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        var pbOpt: CVPixelBuffer?
+        let pbStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault, chartW, chartH, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            pbAttrs as CFDictionary, &pbOpt
+        )
+        guard pbStatus == kCVReturnSuccess, let pixelBuffer = pbOpt else {
+            throw DiveError("LiveWave22CP542Tests failed: CVPixelBufferCreate 420f failed (\(pbStatus))")
+        }
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else {
+            throw DiveError("LiveWave22CP542Tests failed: CVPixelBufferLockBaseAddress failed")
+        }
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) {
+            let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            for y in 0..<chartH {
+                let srcRow = y * chartW * 4
+                let dstRow = y * yStride
+                for x in 0..<chartW {
+                    let off = srcRow + x * 4
+                    let r = Double(rgba[off]), g = Double(rgba[off + 1]), b = Double(rgba[off + 2])
+                    let yVal = (0.2126 * r + 0.7152 * g + 0.0722 * b).rounded()
+                    yPtr[dstRow + x] = UInt8(max(0, min(255, yVal)))
+                }
+            }
+        }
+        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) {
+            let uvPtr = uvBase.assumingMemoryBound(to: UInt8.self)
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+            let uvW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+            let uvH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+            for y in 0..<uvH {
+                let srcRow = (y * 2) * chartW * 4
+                let dstRow = y * uvStride
+                for x in 0..<uvW {
+                    let off = srcRow + (x * 2) * 4
+                    let r = Double(rgba[off]), g = Double(rgba[off + 1]), b = Double(rgba[off + 2])
+                    let cb = (128.0 - 0.1146 * r - 0.3854 * g + 0.5000 * b).rounded()
+                    let cr = (128.0 + 0.5000 * r - 0.4542 * g - 0.0458 * b).rounded()
+                    uvPtr[dstRow + x * 2] = UInt8(max(0, min(255, cb)))
+                    uvPtr[dstRow + x * 2 + 1] = UInt8(max(0, min(255, cr)))
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+
+        let picLuma = try Picture.luma(chartCG, width: Picture.sampleWidth, height: Picture.sampleHeight)
+        guard let pbLuma = DisplayFrameRing.extractLuma320x200(from: pixelBuffer) else {
+            throw DiveError("LiveWave22CP542Tests failed: extractLuma320x200 returned nil")
+        }
+        try check(picLuma.count == Picture.sampleWidth * Picture.sampleHeight && pbLuma.count == picLuma.count,
+                  "luma sample dimensions must both equal 320x200")
+        let parityDelta = Core.change(picLuma, pbLuma)
+        try check(parityDelta < 0.005,
+                  "Picture.luma vs extractLuma320x200 BT.709 parity delta must be < 0.005 (got \(String(format: "%.4f", parityDelta)))")
+
+        let swatches: [(name: String, x: Int, y: Int, expectedY: Int)] = [
+            ("red", 40, 50, 54), ("green", 120, 50, 182), ("blue", 200, 50, 18),
+            ("midgray", 280, 50, 128), ("darkBar", 80, 120, 28), ("lightBg", 80, 180, 240)
+        ]
+        for s in swatches {
+            let idx = s.y * Picture.sampleWidth + s.x
+            try check(abs(Int(picLuma[idx]) - s.expectedY) <= 2 && abs(Int(pbLuma[idx]) - s.expectedY) <= 2,
+                      "swatch '\(s.name)' must match BT.709 Y'=\(s.expectedY) (pic=\(picLuma[idx]) pb=\(pbLuma[idx]))")
+        }
+
+        // Cropped CGImage (strided bytesPerRow == parentWidth * 4 > 88 * 4) parity
+        let cropRect = CGRect(x: 120, y: 80, width: 88, height: 48)
+        guard let cropCG = chartCG.cropping(to: cropRect) else {
+            throw DiveError("LiveWave22CP542Tests failed: cropping chartCG failed")
+        }
+        try check(cropCG.width == 88 && cropCG.height == 48 && cropCG.bytesPerRow > cropCG.width * 4,
+                  "cropped CGImage must exercise strided bytesPerRow > 88 * 4 (got \(cropCG.bytesPerRow))")
+        var tightRGBA = [UInt8](repeating: 255, count: 88 * 48 * 4)
+        for y in 0..<48 {
+            let srcStart = (80 + y) * chartW * 4 + 120 * 4
+            let dstStart = y * 88 * 4
+            tightRGBA.replaceSubrange(dstStart..<(dstStart + 88 * 4), with: rgba[srcStart..<(srcStart + 88 * 4)])
+        }
+        guard let tightProvider = CGDataProvider(data: Data(tightRGBA) as CFData),
+              let tightCG = CGImage(
+                width: 88, height: 48, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 88 * 4,
+                space: srgb, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: tightProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else { throw DiveError("LiveWave22CP542Tests failed: unable to build non-cropped 88x48 CGImage") }
+        let cropLuma = try Picture.luma(cropCG, width: 88, height: 48)
+        let tightLuma = try Picture.luma(tightCG, width: 88, height: 48)
+        try check(cropLuma.count == 88 * 48 && tightLuma.count == 88 * 48, "88x48 luma counts must match")
+        var maxCropDiff = 0
+        for i in cropLuma.indices {
+            maxCropDiff = max(maxCropDiff, abs(Int(cropLuma[i]) - Int(tightLuma[i])))
+        }
+        try check(maxCropDiff <= 1, "cropped CGImage luma must match non-cropped copy within maxDiff <= 1 (got \(maxCropDiff))")
+
+        // DeviceGray 64x64 exact intensity preservation
+        let graySize = 64
+        var grayPixels = [UInt8](repeating: 0, count: graySize * graySize)
+        for y in 0..<graySize {
+            for x in 0..<graySize {
+                grayPixels[y * graySize + x] = UInt8((x * 3 + y * 2) & 0xFF)
+            }
+        }
+        guard let grayProvider = CGDataProvider(data: Data(grayPixels) as CFData),
+              let grayCG = CGImage(
+                width: graySize, height: graySize, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: graySize,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+                provider: grayProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+              ) else { throw DiveError("LiveWave22CP542Tests failed: unable to build DeviceGray 64x64 CGImage") }
+        let grayLuma = try Picture.luma(grayCG, width: graySize, height: graySize)
+        try check(grayLuma == grayPixels, "DeviceGray 64x64 Picture.luma must preserve exact intensity values")
+
+        // 5B. ActionFeedback.collect(..., isConfirmedCommit:) settle gating
+        let commitBtn = AXItem(id: 10, role: "AXButton", label: "确认", frame: CGRect(x: 540, y: 382, width: 120, height: 36), canPress: true)
+        let commitBefore = try makeObservation(windowTitle: "Token Setup", items: [commitBtn])
+        let commitClick = Action(
+            kind: .click,
+            x: UnitPoint(CGPoint(x: 600, y: 400), in: commitBefore.bounds).x,
+            y: UnitPoint(CGPoint(x: 600, y: 400), in: commitBefore.bounds).y
+        )
+        // Hollow focus ring patch (~1.17% change) inside 88x48 target patch -> .target with 0.008 <= change < 0.025
+        let smallCommitAfter = try makeObservation(
+            windowTitle: "Token Setup", items: [commitBtn],
+            patches: [
+                (rect: CGRect(x: 540, y: 344, width: 144, height: 96), luma: 40),
+                (rect: CGRect(x: 580, y: 372, width: 64, height: 40), luma: 232)
+            ]
+        )
+        let modalCommitAfter = try makeObservation(
+            windowTitle: "Token Created", items: [commitBtn],
+            patches: [(rect: CGRect(x: 300, y: 200, width: 520, height: 340), luma: 48)]
+        )
+        let windowCommitAfter = try makeObservation(
+            windowID: 2002, windowTitle: "Token Setup", items: [commitBtn],
+            patches: [(rect: CGRect(x: 300, y: 200, width: 520, height: 340), luma: 48)]
+        )
+        let smallCmp = ActionFeedback.compare(before: commitBefore, after: smallCommitAfter, action: commitClick)
+        let modalCmp = ActionFeedback.compare(before: commitBefore, after: modalCommitAfter, action: commitClick)
+        try check(smallCmp.evidence == .target && smallCmp.change >= 0.008 && smallCmp.change < 0.025,
+                  "synthetic focus-ring frame must yield .target with 0.008 <= change < 0.025 (got \(smallCmp.evidence), \(smallCmp.change))")
+        try check(modalCmp.evidence == .title && modalCmp.change >= 0.04,
+                  "synthetic modal frame must yield .title with change >= 0.04 (got \(modalCmp.evidence), \(modalCmp.change))")
+
+        var clockMS = 0, observeCount = 0
+        let unconfirmed = try await ActionFeedback.collect(
+            before: commitBefore, action: commitClick, settleMS: 220, practice: false,
+            isConfirmedCommit: false,
+            nowMS: { clockMS }, sleep: { ms in clockMS += ms },
+            observe: { observeCount += 1; return smallCommitAfter }
+        )
+        try check(unconfirmed.samples <= 2 && observeCount <= 2,
+                  "isConfirmedCommit: false must exit fast on small .target change (samples=\(unconfirmed.samples))")
+
+        clockMS = 0; observeCount = 0
+        let confirmedDelayed = try await ActionFeedback.collect(
+            before: commitBefore, action: commitClick, settleMS: 220, practice: false,
+            isConfirmedCommit: true,
+            nowMS: { clockMS }, sleep: { ms in clockMS += ms },
+            observe: { observeCount += 1; return observeCount < 3 ? smallCommitAfter : modalCommitAfter }
+        )
+        try check(confirmedDelayed.samples == 3 && observeCount == 3
+                  && confirmedDelayed.evidence == .title && confirmedDelayed.change >= 0.04,
+                  "isConfirmedCommit: true must keep polling past samples 1-2 small .target until sample 3 modal transition (samples=\(confirmedDelayed.samples) ev=\(confirmedDelayed.evidence))")
+
+        clockMS = 0; observeCount = 0
+        let confirmedFastTitle = try await ActionFeedback.collect(
+            before: commitBefore, action: commitClick, settleMS: 220, practice: false,
+            isConfirmedCommit: true,
+            nowMS: { clockMS }, sleep: { ms in clockMS += ms },
+            observe: { observeCount += 1; return modalCommitAfter }
+        )
+        try check(confirmedFastTitle.samples == 1 && observeCount == 1 && confirmedFastTitle.evidence == .title,
+                  "isConfirmedCommit: true must exit at sample 1 on fast .title transition")
+
+        clockMS = 0; observeCount = 0
+        let confirmedFastWindow = try await ActionFeedback.collect(
+            before: commitBefore, action: commitClick, settleMS: 220, practice: false,
+            isConfirmedCommit: true,
+            nowMS: { clockMS }, sleep: { ms in clockMS += ms },
+            observe: { observeCount += 1; return windowCommitAfter }
+        )
+        try check(confirmedFastWindow.samples == 1 && observeCount == 1 && confirmedFastWindow.evidence == .window,
+                  "isConfirmedCommit: true must exit at sample 1 on fast .window transition")
+
+        // 5C. ConfirmTargetFingerprint.isPreCapsuleControlCompatible & verify AXButton -> larger unlabeled AXGroup
+        let plannedCreate = AXItem(id: 1, role: "AXButton", label: "创建", frame: CGRect(x: 500, y: 400, width: 120, height: 36), canPress: true)
+        let liveGroup = AXItem(id: 2, role: "AXGroup", label: "", frame: CGRect(x: 200, y: 180, width: 480, height: 360), canPress: false)
+        let liveCopy = AXItem(id: 3, role: "AXButton", label: "复制", frame: CGRect(x: 500, y: 400, width: 120, height: 36), canPress: true)
+        let liveCreate = AXItem(id: 4, role: "AXButton", label: "创建", frame: CGRect(x: 500, y: 400, width: 120, height: 36), canPress: true)
+
+        let vanishedRes = ConfirmTargetFingerprint.isPreCapsuleControlCompatible(planned: plannedCreate, live: liveGroup, verb: "创建")
+        try check(!vanishedRes.ok && vanishedRes.reason == "planned_button_vanished_to_container",
+                  "AXButton('创建') -> larger unlabeled AXGroup must fail as planned_button_vanished_to_container (got ok=\(vanishedRes.ok) reason=\(vanishedRes.reason))")
+        let relabeledRes = ConfirmTargetFingerprint.isPreCapsuleControlCompatible(planned: plannedCreate, live: liveCopy, verb: "创建")
+        try check(!relabeledRes.ok,
+                  "AXButton('创建') -> AXButton('复制') must fail pre-capsule check")
+        try check(ConfirmTargetFingerprint.isPreCapsuleControlCompatible(planned: plannedCreate, live: liveCreate, verb: "创建").ok,
+                  "identical AXButton('创建') must pass pre-capsule check")
+        try check(ConfirmTargetFingerprint.isPreCapsuleControlCompatible(planned: nil, live: liveCreate, verb: "创建").ok,
+                  "nil planned AX must pass pre-capsule check (zero false-refresh on Capsule #1)")
+
+        let baseBounds = CGRect(x: 80, y: 60, width: 960, height: 680)
+        let createFP = ConfirmTargetFingerprint(
+            pid: 901, windowID: 42, windowTitle: "Credential Settings", modalSignature: "1:77",
+            windowBounds: baseBounds, targetQuartz: CGPoint(x: 540, y: 418),
+            hitRole: "AXButton", hitLabel: "创建", hitFrame: CGRect(x: 500, y: 400, width: 120, height: 36),
+            gateGeneration: 7
+        )
+        let vanishedVerify = verifyFP(
+            createFP, hitRole: "AXGroup", hitLabel: "",
+            hitFrame: CGRect(x: 200, y: 180, width: 520, height: 380), patchMatches: true
+        )
+        try check(!vanishedVerify.ok && vanishedVerify.reason == "hit_role_changed",
+                  "verify AXButton('创建') -> larger unlabeled AXGroup with patchMatches=true must fail as hit_role_changed (got ok=\(vanishedVerify.ok) reason=\(vanishedVerify.reason))")
+
+        let confirmFP = ConfirmTargetFingerprint(
+            pid: 901, windowID: 42, windowTitle: "Credential Settings", modalSignature: "1:77",
+            windowBounds: baseBounds, targetQuartz: CGPoint(x: 540, y: 418),
+            hitRole: "AXButton", hitLabel: "确认", hitFrame: CGRect(x: 500, y: 400, width: 120, height: 36),
+            gateGeneration: 7
+        )
+        let nestedTextVerify = verifyFP(
+            confirmFP, hitRole: "AXStaticText", hitLabel: "确认",
+            hitFrame: CGRect(x: 520, y: 408, width: 40, height: 20), patchMatches: true
+        )
+        try check(nestedTextVerify.ok,
+                  "same-size/nested AXButton('确认') -> AXStaticText('确认', 40x20) with patchMatches=true must still succeed")
     }
 }

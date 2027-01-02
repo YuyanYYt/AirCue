@@ -45,6 +45,18 @@ struct ConfirmTargetFingerprint: Sendable, Equatable {
         "never", "not", "no", "reject", "dismiss", "close"
     ]
 
+    private static let preCapsuleCommitVerbs: Set<String> = [
+        "创建", "提交", "发布", "批准", "发送", "删除"
+    ]
+
+    private static let preCapsuleNeutralLabels: Set<String> = [
+        "复制", "copy", "关闭", "close", "取消", "cancel", "知道了", "好的"
+    ]
+
+    private static let preCapsuleGenericContainerRoles: Set<String> = [
+        "AXGroup", "AXWebArea", "AXScrollArea"
+    ]
+
     struct MatchResult: Sendable, Equatable {
         let ok: Bool
         let reason: String
@@ -255,7 +267,17 @@ struct ConfirmTargetFingerprint: Sendable, Equatable {
             }
         case (let expRole?, let obsRole?):
             if expRole != obsRole {
-                let benignPair = Self.benignClickableWrapperRoles.contains(expRole)
+                let degradedToLargerUnlabeledGroup: Bool = {
+                    guard expRole == "AXButton", !expLabel.isEmpty,
+                          obsRole == "AXGroup", obsLabel.isEmpty,
+                          let expFrame = self.hitFrame, let obsFrame = hitFrame,
+                          Self.isFiniteNonEmptyRect(expFrame), Self.isFiniteNonEmptyRect(obsFrame) else {
+                        return false
+                    }
+                    return obsFrame.width > expFrame.width + 16 || obsFrame.height > expFrame.height + 16
+                }()
+                let benignPair = !degradedToLargerUnlabeledGroup
+                    && Self.benignClickableWrapperRoles.contains(expRole)
                     && Self.benignClickableWrapperRoles.contains(obsRole)
                 let verifiedPair = patchMatches == true
                     || (patchMatches == nil && self.patchBytes == nil && !expLabel.isEmpty && expLabel == obsLabel)
@@ -341,6 +363,61 @@ struct ConfirmTargetFingerprint: Sendable, Equatable {
         }
 
         return MatchResult(ok: true, reason: "ok", detail: "")
+    }
+
+    /// Pre-capsule live control freshness check comparing a planned target control against
+    /// the live hit-test control before opening a confirmation capsule.
+    /// Keeps `live == nil` compatible (`(true, "ok")`) so transient AX misses rely on
+    /// same-ROI pixel stability without false capsule refreshes.
+    nonisolated static func isPreCapsuleControlCompatible(
+        planned: AXItem?,
+        live: AXItem?,
+        verb: String
+    ) -> (ok: Bool, reason: String) {
+        if let live {
+            if live.isSecureTextField || live.isProtectedInput {
+                return (false, "target_protected")
+            }
+
+            let liveClean = live.label.trimmed
+            let liveLower = liveClean.lowercased()
+            let plannedClean = planned?.label.trimmed ?? ""
+            let plannedLower = plannedClean.lowercased()
+
+            if !liveClean.isEmpty, Self.preCapsuleCommitVerbs.contains(verb.trimmed) {
+                let punctAndWS = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+                let liveNorm = liveLower.trimmingCharacters(in: punctAndWS)
+                let plannedNorm = plannedLower.trimmingCharacters(in: punctAndWS)
+                let matchesPlanned = !plannedNorm.isEmpty && (liveLower == plannedLower || liveNorm == plannedNorm)
+                if !matchesPlanned
+                    && (Self.preCapsuleNeutralLabels.contains(liveLower)
+                        || Self.preCapsuleNeutralLabels.contains(liveNorm)) {
+                    return (false, "live_label_neutral")
+                }
+            }
+
+            if let planned {
+                if !plannedLower.isEmpty && !liveLower.isEmpty && plannedLower != liveLower {
+                    let compatible = (plannedLower.contains(liveLower) || liveLower.contains(plannedLower))
+                        && Self.hasCancelPolarity(plannedLower) == Self.hasCancelPolarity(liveLower)
+                        && !IrreversibleActionClassifier.hasLabelRiskEscalation(from: plannedClean, to: liveClean)
+                    if !compatible {
+                        return (false, "planned_live_label_changed")
+                    }
+                }
+
+                if planned.role == "AXButton",
+                   !plannedLower.isEmpty,
+                   Self.preCapsuleGenericContainerRoles.contains(live.role),
+                   liveLower.isEmpty,
+                   Self.isFiniteNonEmptyRect(planned.frame),
+                   Self.isFiniteNonEmptyRect(live.frame),
+                   (live.frame.width > planned.frame.width + 16 || live.frame.height > planned.frame.height + 16) {
+                    return (false, "planned_button_vanished_to_container")
+                }
+            }
+        }
+        return (true, "ok")
     }
 
     private static func hasCancelPolarity(_ lowerLabel: String) -> Bool {

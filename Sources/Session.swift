@@ -1887,6 +1887,57 @@ final class Session: ObservableObject {
         return (fallback.count == 88 * 48 ? fallback : [], false, nil)
     }
 
+    /// Crops the exact Quartz `roiGlobal` from `frame.picture.image` and computes an `88x48`
+    /// luma patch in-memory (`~0.04ms`, zero IPC) for pre-capsule visual freshness checks.
+    nonisolated static func cropPlannedROILuma88x48(from frame: Observation, roiGlobal: CGRect) -> [UInt8]? {
+        guard !roiGlobal.isNull, !roiGlobal.isInfinite, !roiGlobal.isEmpty,
+              roiGlobal.origin.x.isFinite, roiGlobal.origin.y.isFinite,
+              roiGlobal.width.isFinite, roiGlobal.height.isFinite,
+              !frame.bounds.isNull, !frame.bounds.isInfinite, !frame.bounds.isEmpty,
+              frame.bounds.origin.x.isFinite, frame.bounds.origin.y.isFinite,
+              frame.bounds.width.isFinite, frame.bounds.height.isFinite,
+              frame.bounds.width >= 8, frame.bounds.height >= 8 else {
+            return nil
+        }
+        // Only compare when `frame.picture.image` covers `roiGlobal` (2pt rounding margin);
+        // otherwise a truncated edge crop stretched to `88x48` would shift scale against the live ROI.
+        guard roiGlobal.minX >= frame.bounds.minX - 2.0,
+              roiGlobal.minY >= frame.bounds.minY - 2.0,
+              roiGlobal.maxX <= frame.bounds.maxX + 2.0,
+              roiGlobal.maxY <= frame.bounds.maxY + 2.0 else {
+            return nil
+        }
+        let imgW = frame.picture.image.width
+        let imgH = frame.picture.image.height
+        guard imgW >= 8, imgH >= 8 else { return nil }
+        let maxW = CGFloat(imgW)
+        let maxH = CGFloat(imgH)
+        let scaleX = maxW / frame.bounds.width
+        let scaleY = maxH / frame.bounds.height
+        guard scaleX.isFinite, scaleY.isFinite else { return nil }
+        let rawX0 = ((roiGlobal.minX - frame.bounds.minX) * scaleX).rounded()
+        let rawY0 = ((roiGlobal.minY - frame.bounds.minY) * scaleY).rounded()
+        let rawX1 = ((roiGlobal.maxX - frame.bounds.minX) * scaleX).rounded()
+        let rawY1 = ((roiGlobal.maxY - frame.bounds.minY) * scaleY).rounded()
+        guard rawX0.isFinite, rawY0.isFinite, rawX1.isFinite, rawY1.isFinite else { return nil }
+        let clampedX0 = min(maxW - 1, max(0, rawX0))
+        let clampedY0 = min(maxH - 1, max(0, rawY0))
+        let clampedX1 = min(maxW, max(clampedX0 + 1, rawX1))
+        let clampedY1 = min(maxH, max(clampedY0 + 1, rawY1))
+        let x0 = Int(clampedX0)
+        let y0 = Int(clampedY0)
+        let x1 = Int(clampedX1)
+        let y1 = Int(clampedY1)
+        let pxRect = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+        guard pxRect.width >= 4, pxRect.height >= 4,
+              let crop = frame.picture.image.cropping(to: pxRect),
+              let luma = try? Picture.luma(crop, width: 88, height: 48),
+              luma.count == 88 * 48 else {
+            return nil
+        }
+        return luma
+    }
+
     /// Strictly low-risk, reversible browsing/media/navigation goals safe for soft-pause
     /// and streaming additive-partial resumption (never high-risk/irreversible side effects).
     nonisolated static func isLowRiskReversibleGoal(_ goal: String) -> Bool {
@@ -14626,6 +14677,8 @@ extension Session {
         var activeMilestonePlan = ""
         var lastPointerMarker: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect)? = nil
         var lastClickAnchor: (point: CGPoint, pid: pid_t, windowID: CGWindowID, bounds: CGRect, at: ContinuousClock.Instant)? = nil
+        var lastConfirmedCommitAnchor: (step: Int, pid: pid_t, windowID: CGWindowID, point: CGPoint, verb: String, at: ContinuousClock.Instant)? = nil
+        var preCapsuleStaleRetries = 0
         var passiveMotionObservedWithoutAction = false
         var shouldAnnotateNextFrame = false
         var lastPointerWasIneffective = false
@@ -16931,6 +16984,9 @@ extension Session {
                                 if [.click, .clickElement].contains(act.kind), let pt = out.targetPoint {
                                     lastClickAnchor = (point: pt, pid: previousStreamFrame.pid, windowID: previousStreamFrame.windowID, bounds: previousStreamFrame.bounds, at: ContinuousClock.now)
                                 }
+                                if [.activate, .close, .text, .pasteText, .pasteTable].contains(act.kind) {
+                                    lastConfirmedCommitAnchor = nil
+                                }
                                 surfaceCommitContext.recordDispatchedAction(
                                     act,
                                     in: previousStreamFrame,
@@ -16944,6 +17000,7 @@ extension Session {
                                     effectAction = act
                                     lastEffectOutcome = out
                                     stale.dispatched(act)
+                                    preCapsuleStaleRetries = 0
                                     driftExemptions = 0
                                     rejected = 0
                                 }
@@ -16984,6 +17041,9 @@ extension Session {
                             try guardCurrent(id)
                             frame = streamFeedback.frame
                             surfaceCommitContext.reconcileSurface(with: frame)
+                            if frame.pid != previousStreamFrame.pid || frame.windowID != previousStreamFrame.windowID {
+                                lastConfirmedCommitAnchor = nil
+                            }
                             let afterStreamEph = isEphemeralSurface(frame)
                             if !afterStreamEph {
                                 _ = frame.picture.prewarmJPEG(priority: .userInitiated)
@@ -17212,6 +17272,9 @@ extension Session {
                             if [.click, .clickElement].contains(act.kind), let pt = out.targetPoint {
                                 lastClickAnchor = (point: pt, pid: previousStreamFrame.pid, windowID: previousStreamFrame.windowID, bounds: previousStreamFrame.bounds, at: ContinuousClock.now)
                             }
+                            if [.activate, .close, .text, .pasteText, .pasteTable].contains(act.kind) {
+                                lastConfirmedCommitAnchor = nil
+                            }
                             surfaceCommitContext.recordDispatchedAction(
                                 act,
                                 in: previousStreamFrame,
@@ -17226,6 +17289,7 @@ extension Session {
                                 lastEffectAction = act
                                 lastEffectOutcome = out
                                 stale.dispatched(act)
+                                preCapsuleStaleRetries = 0
                                 driftExemptions = 0
                                 rejected = 0
                             }
@@ -17267,6 +17331,9 @@ extension Session {
                         try guardCurrent(id)
                         frame = streamFeedback.frame
                         surfaceCommitContext.reconcileSurface(with: frame)
+                        if frame.pid != previousStreamFrame.pid || frame.windowID != previousStreamFrame.windowID {
+                            lastConfirmedCommitAnchor = nil
+                        }
                         let afterStreamEph = isEphemeralSurface(frame)
                         if !afterStreamEph {
                             _ = frame.picture.prewarmJPEG(priority: .userInitiated)
@@ -19510,6 +19577,8 @@ extension Session {
                     frame=outcome.frame
                     if outcome.typed || outcome.submitted {
                         clearRecentScrollMemory()
+                        lastConfirmedCommitAnchor = nil
+                        preCapsuleStaleRetries = 0
                         let bindFeedback = ActionFeedback.compare(before: fresh, after: frame, action: a)
                         recordStageEffect(a, evidence: bindFeedback.evidence, inBundle: frame.bundle)
                         lastRunEffects = completion.effects
@@ -19585,6 +19654,9 @@ extension Session {
             }
             let hydratingNow = isElectronHydrating(frame)
             var preDispatchProbe: PreDispatchAXProbeSnapshot? = nil
+            var preProbedFocus: (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool)? = nil
+            var preProbedFocusSeq: (frontmostPID: pid_t, windowTopologySeq: UInt64, focusSeq: UInt64)? = nil
+            var preProbedFocusNs: UInt64 = 0
             var preProbedHit: AXItem? = nil
             var hasPreProbedHit = false
             let focusProtectionClearNow: Bool
@@ -19621,6 +19693,9 @@ extension Session {
                     try guardCurrent(id)
                 }
                 let postProbeSeq = LiveSurfaceMonitor.shared.sequenceSnapshot()
+                preProbedFocus = preFocus
+                preProbedFocusSeq = (postProbeSeq == probeSeq) ? probeSeq : nil
+                preProbedFocusNs = probeStartNs
                 if focusProtectionClearNow,
                    preFocus.readable,
                    (!TurboPrivacyPolicy.isPrivacyEnforced || !preFocus.secure),
@@ -20587,6 +20662,7 @@ extension Session {
                 )
             }()
             var confirmCapsuleApproved = false
+            var confirmedCapsuleVerb: String? = nil
             var confirmCapsuleTargetToNudgeAside: CGPoint? = nil
             var hardFailClosedReason: String? = nil
             var capsuleFallbackReason: String? = nil
@@ -20608,21 +20684,91 @@ extension Session {
                     } else if let presentCapsule = onPresentConfirmCapsule {
                         review = false
                         let capsuleStart = Timeline.Anchor()
-                        let capsuleTargetQuartz = point ?? frame.ax.focusedFrame?.center ?? frame.effectiveWindowBounds.center
-                        let preWinBounds = DesktopCapture.window(for: frame.pid)?.bounds ?? frame.effectiveWindowBounds
-                        let fpHitRole: String? = point != nil
-                            ? hit?.role
-                            : (frame.ax.focusedRole.isEmpty ? nil : frame.ax.focusedRole)
-                        let fpHitLabel: String = point != nil ? (hit?.label ?? "") : ""
-                        let fpHitFrame: CGRect? = point != nil ? hit?.frame : frame.ax.focusedFrame
-                        let fpPatchBytes: [UInt8]?
-                        let fpPatchFromNativeROI: Bool
-                        let fpPatchROIGlobal: CGRect?
-                        let fpFallbackFramePatch: [UInt8]?
-                        if let pt = point, !frame.effectiveLimitedSharing {
+                        // Step 2A: Same-spot recently-confirmed disabled submit button wait (0ms on Capsule #1).
+                        if let pt = point,
+                           let prevCommit = lastConfirmedCommitAnchor,
+                           step <= prevCommit.step + 1,
+                           prevCommit.pid == frame.pid,
+                           prevCommit.windowID == frame.windowID,
+                           hypot(pt.x - prevCommit.point.x, pt.y - prevCommit.point.y) <= 24.0,
+                           prevCommit.at.duration(to: ContinuousClock.now) < .seconds(3) {
+                            if await desktop.isDisabledControlAsync(pid: frame.pid, at: pt) {
+                                try guardCurrent(id)
+                                lastConfirmedCommitAnchor = nil
+                                try await Task.sleep(for: .milliseconds(280))
+                                try guardCurrent(id)
+                                frame = try await observe(pid, id: id)
+                                try guardCurrent(id)
+                                surfaceCommitContext.reconcileSurface(with: frame)
+                                clearPointerMarker()
+                                pendingKVCommit = nil
+                                pendingStepActions.removeAll()
+                                discardActiveBatch(reason: "确认提交仍在处理中", appendTo: &history)
+                                measure(
+                                    "confirm_capsule.pre_disabled_wait",
+                                    capsuleStart,
+                                    "确认后目标按钮处于禁用处理中，已等待并重新观察",
+                                    frame: frame,
+                                    target: pt,
+                                    details: ["verb": verb]
+                                )
+                                history.append("前一步已确认的提交操作仍在处理中（按钮暂禁用），已跳过重复确认并刷新画面，请核实最新状态。")
+                                continue
+                            }
+                            try guardCurrent(id)
+                        }
+                        // Step 2B: Pre-capsule 0.04ms zero-extra-IPC freshness gate against planned `frame`
+                        // BEFORE pointer glide and BEFORE presenting ConfirmCapsule.
+                        let preCapsuleFocus: (role: String, frame: CGRect?, secure: Bool, title: String?, readable: Bool)
+                        let liveFocusSeqNow = LiveSurfaceMonitor.shared.sequenceSnapshot()
+                        if let reusedFocus = preProbedFocus,
+                           let seq = preProbedFocusSeq,
+                           (DispatchTime.now().uptimeNanoseconds &- preProbedFocusNs) < Self.preDispatchAXProbeMaxAgeNs,
+                           liveFocusSeqNow.frontmostPID == seq.frontmostPID,
+                           liveFocusSeqNow.windowTopologySeq == seq.windowTopologySeq,
+                           (point != nil || liveFocusSeqNow.focusSeq == seq.focusSeq) {
+                            preCapsuleFocus = reusedFocus
+                        } else {
+                            preCapsuleFocus = await desktop.focusCheck(pid: frame.pid)
+                            try guardCurrent(id)
+                        }
+                        let livePID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                        let liveWin = DesktopCapture.window(for: frame.pid)
+                        let preWinBounds = liveWin?.bounds ?? frame.effectiveWindowBounds
+                        var preStaleReason: String? = nil
+                        if livePID != frame.pid {
+                            preStaleReason = "pid_mismatch"
+                        } else if let lw = liveWin {
+                            if frame.windowID != 0 && lw.id != frame.windowID {
+                                preStaleReason = "window_id_mismatch"
+                            } else if !lw.bounds.close(to: frame.effectiveWindowBounds, tolerance: 2.0) {
+                                preStaleReason = "window_bounds_drifted"
+                            } else if preCapsuleFocus.secure {
+                                preStaleReason = "secure_input"
+                            } else if let liveTitle = preCapsuleFocus.title, !liveTitle.trimmed.isEmpty, liveTitle != frame.ax.windowTitle {
+                                preStaleReason = "window_title_changed"
+                            } else if point == nil {
+                                if !preCapsuleFocus.role.isEmpty,
+                                   !frame.ax.focusedRole.isEmpty,
+                                   preCapsuleFocus.role != frame.ax.focusedRole {
+                                    preStaleReason = "focused_role_changed"
+                                } else if let expF = frame.ax.focusedFrame,
+                                          let liveF = preCapsuleFocus.frame,
+                                          !expF.close(to: liveF, tolerance: 6.0) {
+                                    preStaleReason = "focused_frame_drifted"
+                                }
+                            }
+                        } else {
+                            preStaleReason = "window_id_mismatch"
+                        }
+                        let prePatchCapture: (bytes: [UInt8], fromNativeROI: Bool, roiGlobal: CGRect?)?
+                        if preStaleReason != nil {
+                            prePatchCapture = nil
+                        } else if let pt = point, !frame.effectiveLimitedSharing {
+                            let prePatchSeq = LiveSurfaceMonitor.shared.sequenceSnapshot()
                             // Local RAM-only pixel patch never leaves process memory, so always capture for click targets
                             // to verify visual stability during transient AX churn (`AXButton -> nil`/`AXStaticText`).
-                            let prePatchCapture = await captureLocalVerifyPatch(
+                            let captured = await captureLocalVerifyPatch(
                                 pid: frame.pid,
                                 windowID: frame.windowID,
                                 windowBounds: preWinBounds,
@@ -20630,9 +20776,98 @@ extension Session {
                                 in: frame
                             )
                             try guardCurrent(id)
-                            fpPatchBytes = prePatchCapture.bytes.isEmpty ? nil : prePatchCapture.bytes
-                            fpPatchFromNativeROI = prePatchCapture.fromNativeROI
-                            fpPatchROIGlobal = prePatchCapture.roiGlobal
+                            let postPatchSeq = LiveSurfaceMonitor.shared.sequenceSnapshot()
+                            if postPatchSeq.windowTopologySeq != prePatchSeq.windowTopologySeq
+                                || postPatchSeq.frontmostPID != prePatchSeq.frontmostPID
+                                || (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) != frame.pid
+                                || TurboPrivacyPolicy.isLiveSecureInputBlocked()
+                                || AudioInputGuard.shared.isScreenLocked {
+                                preStaleReason = "post_patch_surface_changed"
+                            }
+                            prePatchCapture = captured
+                        } else {
+                            prePatchCapture = nil
+                        }
+                        if preStaleReason == nil, let pt = point {
+                            if let cap = prePatchCapture,
+                               cap.fromNativeROI,
+                               let roiGlobal = cap.roiGlobal,
+                               !cap.bytes.isEmpty,
+                               !frame.effectiveLimitedSharing,
+                               let plannedROI = Self.cropPlannedROILuma88x48(from: frame, roiGlobal: roiGlobal),
+                               plannedROI.count == cap.bytes.count,
+                               !Picture.samePatch(plannedROI, cap.bytes, strict: false) {
+                                preStaleReason = "planned_roi_changed"
+                            }
+                            if preStaleReason == nil {
+                                let containerRoles: Set<String> = ["AXWebArea", "AXWindow", "AXScrollArea", "AXGroup", "AXUnknown"]
+                                let plannedItem = frame.ax.items
+                                    .filter { !$0.windowControl && !containerRoles.contains($0.role) && $0.frame.contains(pt) }
+                                    .min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) })
+                                let ctrlCheck = ConfirmTargetFingerprint.isPreCapsuleControlCompatible(
+                                    planned: plannedItem,
+                                    live: hit,
+                                    verb: verb
+                                )
+                                if !ctrlCheck.ok {
+                                    preStaleReason = ctrlCheck.reason
+                                }
+                            }
+                        }
+                        if let staleReason = preStaleReason {
+                            if preCapsuleStaleRetries < 2 {
+                                preCapsuleStaleRetries += 1
+                                clearPointerMarker()
+                                pendingKVCommit = nil
+                                pendingStepActions.removeAll()
+                                discardActiveBatch(reason: "规划期间目标界面已更新", appendTo: &history)
+                                frame = try await observe(pid, id: id)
+                                try guardCurrent(id)
+                                surfaceCommitContext.reconcileSurface(with: frame)
+                                measure(
+                                    "confirm_capsule.pre_stale_refresh",
+                                    capsuleStart,
+                                    "确认前目标界面已更新，已跳过确认并刷新画面",
+                                    frame: frame,
+                                    target: point,
+                                    details: ["verb": verb, "stale_reason": staleReason]
+                                )
+                                history.append("规划期间界面已更新（前一步操作可能已生效），基于旧画面的「\(verb)」确认已跳过且未执行，请根据最新画面核实目标是否已完成。")
+                                continue
+                            } else {
+                                clearPointerMarker()
+                                pendingKVCommit = nil
+                                pendingStepActions.removeAll()
+                                discardActiveBatch(reason: "确认前目标窗口持续变化", appendTo: &history)
+                                measure(
+                                    "confirm_capsule.pre_stale_abort",
+                                    capsuleStart,
+                                    "目标窗口持续变化，已取消自动执行",
+                                    frame: frame,
+                                    target: point,
+                                    details: ["verb": verb, "stale_reason": staleReason]
+                                )
+                                if self.attempt == id {
+                                    finish(.question, "目标窗口已变化，已取消自动执行", keepListening: listening)
+                                }
+                                return nil
+                            }
+                        }
+                        let capsuleTargetQuartz = point ?? (preCapsuleFocus.frame ?? frame.ax.focusedFrame)?.center ?? frame.effectiveWindowBounds.center
+                        let liveFocusedRole = !preCapsuleFocus.role.isEmpty ? preCapsuleFocus.role : frame.ax.focusedRole
+                        let fpHitRole: String? = point != nil
+                            ? hit?.role
+                            : (liveFocusedRole.isEmpty ? nil : liveFocusedRole)
+                        let fpHitLabel: String = point != nil ? (hit?.label ?? "") : ""
+                        let fpHitFrame: CGRect? = point != nil ? hit?.frame : (preCapsuleFocus.frame ?? frame.ax.focusedFrame)
+                        let fpPatchBytes: [UInt8]?
+                        let fpPatchFromNativeROI: Bool
+                        let fpPatchROIGlobal: CGRect?
+                        let fpFallbackFramePatch: [UInt8]?
+                        if let pt = point, let cap = prePatchCapture {
+                            fpPatchBytes = cap.bytes.isEmpty ? nil : cap.bytes
+                            fpPatchFromNativeROI = cap.fromNativeROI
+                            fpPatchROIGlobal = cap.roiGlobal
                             let framePatch = frame.picture.patch(pt, in: frame.bounds)
                             fpFallbackFramePatch = framePatch.count == 88 * 48 ? framePatch : nil
                         } else {
@@ -20644,7 +20879,7 @@ extension Session {
                         let fp = ConfirmTargetFingerprint(
                             pid: frame.pid,
                             windowID: frame.windowID,
-                            windowTitle: frame.ax.windowTitle,
+                            windowTitle: (preCapsuleFocus.title.flatMap { $0.trimmed.isEmpty ? nil : $0 }) ?? frame.ax.windowTitle,
                             modalSignature: String(frame.ax.modalSignature),
                             windowBounds: preWinBounds,
                             targetQuartz: point,
@@ -20890,6 +21125,7 @@ extension Session {
                             return nil
                         }
                         confirmCapsuleApproved = true
+                        confirmedCapsuleVerb = verb
                         confirmCapsuleTargetToNudgeAside = capsuleTargetQuartz
                         phase = .executing
                         measure(
@@ -21045,6 +21281,8 @@ extension Session {
                         frame = nextFrame
                     }
                 }
+                lastConfirmedCommitAnchor = nil
+                preCapsuleStaleRetries = 0
                 clearPointerMarker()
                 continue
             }
@@ -21092,6 +21330,7 @@ extension Session {
                     stale.reset()
                     driftExemptions = 0
                 }
+                preCapsuleStaleRetries = 0
                 var shellStagnationErr: Error? = nil
                 do {
                     _ = try policy.recordShell(exitCode: effectiveExit)
@@ -22068,6 +22307,8 @@ extension Session {
                         result = completedFrame
                     case .partialInterrupted(let refreshedFrame, let note):
                         clearPointerMarker()
+                        lastConfirmedCommitAnchor = nil
+                        preCapsuleStaleRetries = 0
                         textInputLicense = nil
                         r2DraftState = nil
                         partialDraftIntervened = true
@@ -22161,6 +22402,8 @@ extension Session {
                     clearRecentScrollMemory()
                     clearPointerMarker()
                     lastClickAnchor = nil
+                    lastConfirmedCommitAnchor = nil
+                    preCapsuleStaleRetries = 0
                     passiveMotionObservedWithoutAction = false
                     commitPendingKV(stepTag: "step-\(step)")
                     if !practiceMode && comparisonPending {
@@ -22303,6 +22546,7 @@ extension Session {
             var normalClickUsedStealthSubFrame = false
             var normalClickStealthCache: StealthFallbackCache = .shared
             if a.kind == .wait {
+                preCapsuleStaleRetries = 0
                 let waitOutcome = try await performWaitStep(
                     action: a,
                     frame: frame,
@@ -22336,6 +22580,8 @@ extension Session {
                 if pid > 0 { LiveSurfaceMonitor.shared.startObserving(pid: pid) }
                 clearRecentScrollMemory()
                 lastClickAnchor = nil
+                lastConfirmedCommitAnchor = nil
+                preCapsuleStaleRetries = 0
                 passiveMotionObservedWithoutAction = false
                 desktop.invalidateShareableCache()
                 try guardCurrent(id)
@@ -22723,6 +22969,7 @@ extension Session {
                         if activeDispatchedLedgerActionID == aid { activeDispatchedLedgerActionID = nil }
                     }
                     if a.effect {
+                        preCapsuleStaleRetries = 0
                         desktop.markActionCompleted()
                         actionDispatchNs = DispatchTime.now().uptimeNanoseconds
                         if !practiceMode {
@@ -22730,8 +22977,22 @@ extension Session {
                             if [.click, .clickElement].contains(a.kind), let pt = point {
                                 lastClickAnchor = (point: pt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds, at: ContinuousClock.now)
                                 clickAnchorForAntiLoop = lastClickAnchor
+                                if confirmCapsuleApproved {
+                                    lastConfirmedCommitAnchor = (
+                                        step: step,
+                                        pid: frame.pid,
+                                        windowID: frame.windowID,
+                                        point: pt,
+                                        verb: confirmedCapsuleVerb ?? "提交",
+                                        at: ContinuousClock.now
+                                    )
+                                }
                             } else if a.kind != .wait {
                                 lastClickAnchor = nil
+                            }
+                            if [.text, .pasteText, .pasteTable].contains(a.kind)
+                                || (a.kind == .key && (a.isPrintableCharacterKey || a.isPasteShortcut || normalizedActionChord == "CMD+W" || normalizedActionChord == "CMD+Q" || a.keys?.contains("BACKSPACE") == true || a.keys?.contains("FORWARD_DELETE") == true)) {
+                                lastConfirmedCommitAnchor = nil
                             }
                             if a.kind == .scroll {
                                 if let scrollReq = inferScrollRequest(from: a, in: frame) {
@@ -22782,6 +23043,8 @@ extension Session {
                     // and keep `liveState.pending` (`[UNSETTLED]`) armed — NEVER call `clearPending` or `dispatched`!
                     try guardCurrent(id)
                     clearPointerMarker()
+                    lastConfirmedCommitAnchor = nil
+                    preCapsuleStaleRetries = 0
                     textInputLicense = nil
                     r2DraftState = nil
                     partialDraftIntervened = true
@@ -22822,6 +23085,8 @@ extension Session {
                     // another action, never retry a partially delivered drag.
                     try guardCurrent(id)
                     clearPointerMarker()
+                    lastConfirmedCommitAnchor = nil
+                    preCapsuleStaleRetries = 0
                     textInputLicense = nil
                     lastObservedGateGeneration = LiveDispatchGate.current?.generation
                     clearRecentScrollMemory()
@@ -23192,6 +23457,7 @@ extension Session {
                 editorBand: activeOpaqueEditorBand,
                 beforeContentTextDigest: beforeContentTextDigest,
                 afterContentTextDigest: nil,
+                isConfirmedCommit: confirmCapsuleApproved && [.click, .clickElement, .key].contains(a.kind),
                 probeLight: lightPostProbe,
                 actionDispatchNs: postNotBeforeNs
             ) { [weak self] in
@@ -23268,6 +23534,7 @@ extension Session {
             }
             if !practiceMode, (frame.pid != previous.pid || frame.windowID != previous.windowID) {
                 lastClickAnchor = nil
+                lastConfirmedCommitAnchor = nil
                 passiveMotionObservedWithoutAction = false
                 consecutiveR2ZeroEvidenceClicks = 0
                 lastClickedOpaqueROI = nil
@@ -23945,7 +24212,14 @@ extension Session {
                 if repeatHint { return "[EXECUTED · 同轨迹未检测到新增笔迹]" }
                 return "[EXECUTED · 未检测到变化（可能是点偏，也可能是目标已处于预期状态）]"
             }()
-            var guidance = sending ? "已派发可能的发送操作，切勿重试。" : ""
+            var guidance: String
+            if sending {
+                guidance = "已派发可能的发送操作，切勿重试。"
+            } else if confirmCapsuleApproved && !isItemDelete {
+                guidance = "已获用户确认并派发「\(confirmedCapsuleVerb ?? "提交")」操作（可能正在异步响应中）；若页面仍在加载请先 wait 核实，切勿盲目重复点击同一确认按钮。"
+            } else {
+                guidance = ""
+            }
             if repeatHint {
                 guidance = "已连续绘制相近轨迹，请核对是否已完成。若仍需叠色或重描，填 intent=重描。"
             }
