@@ -77,6 +77,7 @@ struct ActionBatch: Sendable {
     private let startGateGeneration: UInt64?
     private let surfaceProfile: SurfaceProfile
     private let startedAsDetectedSpreadsheet: Bool
+    private let startedOnNumericKeypad: Bool
     private var awaitingFeedback: Bool
     private var lastFeedbackEvidence: ActionFeedback.Evidence?
     private var lastFeedbackChanged = true
@@ -91,6 +92,12 @@ struct ActionBatch: Sendable {
     private static func normalizedChord(of action: Action) -> String? {
         guard action.kind == .key, let keys = action.keys else { return nil }
         return LiveOperation.normalizedChord(keys)
+    }
+
+    private static func isNumericKeypadSurface(in frame: Observation) -> Bool {
+        frame.ax.axReadable
+            && !ActionFeedback.isEditableTextTarget(in: frame.ax)
+            && TextInputGate.hasPositiveNumericKeypad(in: frame)
     }
 
     private static func resolvedSurfaceProfile(_ explicit: SurfaceProfile, for frame: Observation) -> SurfaceProfile {
@@ -165,6 +172,7 @@ struct ActionBatch: Sendable {
         self.startGateGeneration = gateGeneration
         self.surfaceProfile = effectiveSurface
         self.startedAsDetectedSpreadsheet = (SurfaceProfile.detect(for: frame) == .spreadsheetGrid)
+        self.startedOnNumericKeypad = Self.isNumericKeypadSurface(in: frame)
         self.awaitingFeedback = first.effect
     }
 
@@ -195,7 +203,28 @@ struct ActionBatch: Sendable {
             let allowedFirst = isSpreadsheet
                 ? allowedFirstKeyChords.union(allowedSpreadsheetKeyChords)
                 : allowedFirstKeyChords
-            guard allowedFirst.contains(chord) else { return false }
+            let allowKeypadEscFirst: Bool = {
+                guard !isSpreadsheet,
+                      chord == "ESC",
+                      isNumericKeypadSurface(in: frame),
+                      let firstTail = tail.first,
+                      firstTail.kind == .text,
+                      let rawText = firstTail.text else {
+                    return false
+                }
+                let normalized = InputExecutor.normalizeCalculatorMathText(rawText, bundle: frame.bundle)
+                guard TextInputGate.isStrictKeypadPayload(normalized) else {
+                    return false
+                }
+                if tail.count == 1 {
+                    return true
+                }
+                if tail.count == 2 {
+                    return tail[1].kind == .key && normalizedChord(of: tail[1]) == "RETURN"
+                }
+                return false
+            }()
+            guard allowedFirst.contains(chord) || allowKeypadEscFirst else { return false }
         }
         let allActions = [first] + tail
         let allChords = allActions.compactMap(normalizedChord)
@@ -296,8 +325,13 @@ struct ActionBatch: Sendable {
         lastDispatchedKind = action.kind
         lastDispatchedChord = Self.normalizedChord(of: action)
         lastDispatchedAction = action
-        // A distant output is progress, but does not authorize queued key presses.
-        if feedback.evidence == .output {
+        let isKeypadEscBeforeText = startedOnNumericKeypad
+            && action.kind == .key
+            && Self.normalizedChord(of: action) == "ESC"
+            && remaining.first?.kind == .text
+        // A distant output is progress, but does not authorize queued key presses
+        // (except an intentional ESC clear preceding keypad expression entry).
+        if feedback.evidence == .output && !isKeypadEscBeforeText {
             return drainRemaining()
         }
         lastFeedbackEvidence = feedback.evidence
@@ -306,7 +340,7 @@ struct ActionBatch: Sendable {
             if [.click, .clickElement].contains(action.kind) && remaining.first?.kind != .wait {
                 return drainRemaining()
             }
-            if action.kind == .text || action.kind == .key || action.kind == .scroll {
+            if (action.kind == .text || action.kind == .key || action.kind == .scroll) && !isKeypadEscBeforeText {
                 return drainRemaining()
             }
         }

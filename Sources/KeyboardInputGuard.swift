@@ -322,17 +322,30 @@ enum TextInputGate {
     static func hasPositiveNumericKeypad(in frame: Observation) -> Bool {
         guard frame.ax.windowFrame != nil,
               !frame.ax.items.isEmpty,
-              (TurboPrivacyPolicy.isRuntimeUnrestricted || !frame.ax.secure),
+              !frame.ax.secure,
+              !frame.ax.focusedIsSecureTextField,
+              frame.ax.focusedRole != kAXSecureTextFieldSubrole,
+              frame.ax.focusedSubrole != kAXSecureTextFieldSubrole,
+              !frame.ax.hasModalOrSheet,
+              frame.ax.focusedRole != "AXSheet",
+              !frame.ax.focusedInsideWebArea,
+              frame.ax.webAreaFrame == nil,
               frame.ax.focusedRole != "AXWebArea",
               !nonEditableContainerRoles.contains(frame.ax.focusedRole),
-              frame.ax.focusedRole != "AXCell" else {
+              frame.ax.focusedRole != "AXCell",
+              !isEditableFocus(in: frame, secureEventInput: false),
+              !standardEditableRoles.contains(frame.ax.focusedRole),
+              frame.ax.focusedIsEditable != true,
+              !frame.ax.focusedEditableAncestor else {
             return false
         }
         let scope = frame.effectiveWindowBounds.intersection(frame.bounds)
         guard !scope.isNull, !scope.isEmpty else { return false }
         // Exclude windows that contain a browser web view or mail/file list items so web video hotkeys
         // or list shortcuts can never masquerade as a dedicated keypad.
-        if frame.ax.items.contains(where: { $0.role == "AXLink" || $0.role == "AXOutline" || $0.role == "AXBrowser" }) {
+        if frame.ax.items.contains(where: {
+            $0.role == "AXWebArea" || $0.role == "AXLink" || $0.role == "AXOutline" || $0.role == "AXBrowser"
+        }) {
             return false
         }
 
@@ -416,8 +429,10 @@ enum TextInputGate {
             return .deny(.confirmRequired)
         }
 
+        let normalizedKeypadText = InputExecutor.normalizeCalculatorMathText(text, bundle: frame.bundle)
+
         // 4. R1 Positive Numeric Keypad
-        if hasPositiveNumericKeypad(in: frame) && isStrictKeypadPayload(text) {
+        if hasPositiveNumericKeypad(in: frame) && isStrictKeypadPayload(normalizedKeypadText) {
             return .allow(.positiveKeypadWindow, numericOnly: true)
         }
 
@@ -430,7 +445,7 @@ enum TextInputGate {
                 return .allow(license.source, numericOnly: false)
             }
             if license.numericOnly {
-                if isStrictKeypadPayload(text) {
+                if isStrictKeypadPayload(normalizedKeypadText) {
                     return .allow(license.source, numericOnly: true)
                 }
                 if strictMode {

@@ -2103,15 +2103,37 @@ struct Observation: Sendable {
         let focusDescription: String = {
             let isOpaqueShellRole = ax.focusedRole.isEmpty ||
                 ["AXWindow", "AXGroup", "AXUnknown", "AXApplication"].contains(ax.focusedRole)
+            let isCleanOpaqueCanvas = isOpaqueShellRole &&
+                (!TurboPrivacyPolicy.isPrivacyEnforced || !ax.secure) && !ax.focusedEditableAncestor &&
+                ax.axReadable && ax.axTraversalComplete && ax.axFocusQueryClean &&
+                contentControls == 0 && !ax.hasNonShellAXNode &&
+                ax.scrollAreas.isEmpty && ax.textRegions.isEmpty && ax.readouts.isEmpty
+            if isCleanOpaqueCanvas, let cleanHint = opaqueInputHint.flatMap({ $0.trimmed.isEmpty ? nil : $0 }) {
+                return cleanHint
+            }
+            let isEditableInputFocus = TextInputGate.isEditableFocus(in: self, secureEventInput: false)
+                || ActionFeedback.isEditableTextTarget(in: ax)
+                || TextInputGate.standardEditableRoles.contains(ax.focusedRole)
+                || ax.focusedIsEditable == true
+                || ax.focusedEditableAncestor
+            let isPositiveNumericKeypadSurface = !isEditableInputFocus
+                && ax.axReadable
+                && ax.windowFrame != nil
+                && !ax.secure && !ax.focusedIsSecureTextField
+                && ax.focusedRole != kAXSecureTextFieldSubrole && ax.focusedSubrole != kAXSecureTextFieldSubrole
+                && !ax.hasModalOrSheet && ax.focusedRole != "AXSheet"
+                && !ax.focusedInsideWebArea && ax.webAreaFrame == nil && ax.focusedRole != "AXWebArea"
+                && !ax.items.contains(where: { $0.role == "AXWebArea" })
+                && !TextInputGate.nonEditableContainerRoles.contains(ax.focusedRole) && ax.focusedRole != "AXCell"
+                && (bundle.trimmed.lowercased() == "com.apple.calculator" || TextInputGate.hasPositiveNumericKeypad(in: self))
+            if isPositiveNumericKeypadSurface {
+                let rolePrefix = ax.focusedRole.isEmpty ? "数值键盘" : ax.focusedRole
+                return "\(rolePrefix)（数值计算界面已就绪：无需输入框焦点，请直接一步调用 text(\"12*34=\") 键入完整 ASCII 算式，不要逐个点击数字键；若屏幕已有非零旧算式先 key([\"ESC\"]) 清零；仅用户明确要求逐个点击时才 click 按键）"
+            }
+            if isCleanOpaqueCanvas {
+                return "无系统控件焦点信息（自绘窗口，本机无法读取内部焦点；若未聚焦请先 click 目标输入框一次）"
+            }
             if isOpaqueShellRole {
-                let isCleanOpaqueCanvas = (!TurboPrivacyPolicy.isPrivacyEnforced || !ax.secure) && !ax.focusedEditableAncestor &&
-                    ax.axReadable && ax.axTraversalComplete && ax.axFocusQueryClean &&
-                    contentControls == 0 && !ax.hasNonShellAXNode &&
-                    ax.scrollAreas.isEmpty && ax.textRegions.isEmpty && ax.readouts.isEmpty
-                if isCleanOpaqueCanvas {
-                    let cleanHint = opaqueInputHint.flatMap { $0.trimmed.isEmpty ? nil : $0 }
-                    return cleanHint ?? "无系统控件焦点信息（自绘窗口，本机无法读取内部焦点；若未聚焦请先 click 目标输入框一次）"
-                }
                 return ax.focusedRole
             }
             guard ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"].contains(ax.focusedRole) else {

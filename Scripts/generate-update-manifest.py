@@ -5,6 +5,7 @@
 原生代码签名及叶证书 DER 指纹，输出确定性 latest-mac.json。
 零第三方依赖，不访问任何签名私钥。
 """
+from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib

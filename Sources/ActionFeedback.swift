@@ -230,6 +230,8 @@ struct ActionFeedback: Sendable {
                         return change >= 0.025
                     }
                     return samples == 1 ? (change >= 0.018) : (change >= 0.012)
+                case .text:
+                    return true
                 case .scroll, .pasteTable, .pasteText:
                     return change >= 0.012
                 default:
@@ -1603,10 +1605,16 @@ struct ActionFeedback: Sendable {
                 let win = frame.effectiveWindowBounds.intersection(frame.bounds)
                 let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
                 self = .workspace(scope)
-            } else if action.kind == .key && !ActionFeedback.isEditableRole(frame.ax.focusedRole) {
+            } else if (try? action.target(in: frame)) == nil,
+                      (action.kind == .text || action.kind == .pasteText ||
+                       (action.kind == .key && !ActionFeedback.isEditableRole(frame.ax.focusedRole))) {
                 let win = frame.effectiveWindowBounds.intersection(frame.bounds)
                 let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
-                self = .workspace(scope)
+                if !scope.isNull && !scope.isEmpty {
+                    self = .workspace(scope)
+                } else {
+                    self = .screen
+                }
             } else if let point = try? action.target(in: frame) {
                 if action.kind == .scroll {
                     let window = frame.viewport(at: point)

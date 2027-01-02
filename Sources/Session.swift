@@ -1707,7 +1707,7 @@ final class Session: ObservableObject {
         return expanded
     }
 
-    private nonisolated static func canonicalizedKeyTokens(_ keys: [String]) -> [String] {
+    nonisolated static func canonicalizedKeyTokens(_ keys: [String]) -> [String] {
         expandKeyTokens(keys).map { raw -> String in
             let token = raw.trimmed.uppercased()
             switch token {
@@ -3164,9 +3164,16 @@ final class Session: ObservableObject {
             && !PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
     }
 
-    private static let streamingDisallowedKeyTokens: Set<String> = [
-        "RETURN", "ENTER", "DELETE", "BACKSPACE", "FORWARD_DELETE", "POWER", "EJECT"
+    private nonisolated static let streamingDisallowedKeyTokens: Set<String> = [
+        "RETURN", "ENTER", "DELETE", "BACKSPACE", "FORWARD_DELETE", "POWER", "EJECT", "ESC", "ESCAPE"
     ]
+
+    nonisolated static func isStreamingDisallowedKey(_ keys: [String]) -> Bool {
+        let upper = Self.expandKeyTokens(keys).map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+        let canonical = Self.canonicalizedKeyTokens(keys)
+        return upper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) })
+            || canonical.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) })
+    }
 
     private static let streamingDisallowedChords: Set<String> = [
         "CMD+Q", "CMD+W", "CMD+SHIFT+W", "CMD+SHIFT+D",
@@ -3343,8 +3350,7 @@ final class Session: ObservableObject {
             let upper = expanded.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
             let canonical = Self.canonicalizedKeyTokens(keys)
             guard !upper.isEmpty, !canonical.isEmpty else { return false }
-            if upper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) })
-                || canonical.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) }) {
+            if Self.isStreamingDisallowedKey(keys) {
                 return false
             }
             if let chord = LiveOperation.normalizedChord(upper),
@@ -13503,7 +13509,7 @@ extension Session {
     }
 
     private func dispatchMenuShortcut(_ keys: [String], pid: pid_t, window: DesktopCapture.Window) async throws {
-        let yieldsEscape = keys.contains("ESC")
+        let yieldsEscape = Self.canonicalizedKeyTokens(keys).contains("ESC")
         var escRestored = false
         if yieldsEscape {
             escapeStopYielded = true
@@ -17132,11 +17138,10 @@ extension Session {
                         : execAction.keys
                     if execAction.kind == .key {
                         guard let expandedUpper = streamExpandedKeys, !expandedUpper.isEmpty,
-                              let canonicalUpper = streamCanonicalKeys, !canonicalUpper.isEmpty else {
+                              streamCanonicalKeys?.isEmpty == false else {
                             return nil
                         }
-                        if expandedUpper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) })
-                            || canonicalUpper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) }) {
+                        if Self.isStreamingDisallowedKey(execAction.keys ?? []) {
                             return nil
                         }
                         if let chord = LiveOperation.normalizedChord(expandedUpper),
@@ -17284,6 +17289,18 @@ extension Session {
                     if execAction.kind == .scroll {
                         self.clearAnnotationsForScrollIfNeeded()
                     }
+                    let yieldsEscape = execAction.kind == .key && Self.canonicalizedKeyTokens(execAction.keys ?? []).contains("ESC")
+                    var escRestored = false
+                    if yieldsEscape {
+                        self.escapeStopYielded = true
+                        self.syncEscapeStop()
+                    }
+                    defer {
+                        if yieldsEscape && !escRestored {
+                            self.escapeStopYielded = false
+                            self.syncEscapeStop()
+                        }
+                    }
                     let fb = try await executor.perform(
                         execAction,
                         frame: streamBaseFrame,
@@ -17325,6 +17342,12 @@ extension Session {
                     if execAction.effect {
                         self.desktop.markActionCompleted(at: streamDispatchedAtNs)
                         self.markInteractiveActionDispatched()
+                    }
+                    if yieldsEscape {
+                        try? await Task.sleep(for: .milliseconds(45))
+                        self.escapeStopYielded = false
+                        escRestored = true
+                        self.syncEscapeStop()
                     }
                     if let pt = resolvedTargetPt, (self.prefs.showIndicator || self.isVoiceResident) {
                         self.onHighlight?(pt)
@@ -23405,7 +23428,7 @@ extension Session {
                 let preGlideEpoch = speechLedger.epochSnapshot(gate: LiveDispatchGate.current)
                 var dispatchedLedgerActionID: UUID? = nil
                 dispatchStart = .init()
-                let yieldsEscape = a.kind == .key && (a.keys?.contains("ESC") == true)
+                let yieldsEscape = a.kind == .key && Self.canonicalizedKeyTokens(a.keys ?? []).contains("ESC")
                 var escRestored = false
                 if yieldsEscape {
                     escapeStopYielded = true

@@ -25,7 +25,8 @@ enum LiveWave22CP542Tests {
         try test4Pillar4NonFabricationPromptAndDualBrainGate()
         try await test5Pillar5LumaParityCommitSettleAndPreCapsuleFreshness()
         try test6Pillar6CP544CalculatorKeyboardSemanticGateAndMemory()
-        print("PASS LiveWave22CP542Tests (6 CP5.4.2/CP5.4.3/CP5.4.4 Stealth-Restore, Confirm-Gate, Dropdown, Non-Fabrication, Luma/Commit/Freshness & Calculator/Semantic-RETURN/Memory Pillars)")
+        try test7Pillar7V073KeypadPromptESCBatchAndManifestContract()
+        print("PASS LiveWave22CP542Tests (7 CP5.4.2/CP5.4.3/CP5.4.4/v0.7.3 Stealth-Restore, Confirm-Gate, Dropdown, Non-Fabrication, Luma/Commit/Freshness, Calculator/Semantic-RETURN/Memory & Keypad/Prompt/ESC-Batch Pillars)")
     }
 
     // MARK: - Synthetic Observation & Image Helpers
@@ -1332,5 +1333,183 @@ enum LiveWave22CP542Tests {
                   "localRequestsConfirm == true must classify plain RETURN as sending")
         try check(checkPlainReturn(bundle: "com.apple.Notes", focusedRole: "AXTextField", focusedIsEditable: true, hasExplicitSendOrSubmitIntent: true),
                   "hasExplicitSendOrSubmitIntent == true must classify plain RETURN as sending")
+    }
+
+    // MARK: - Pillar 7: v0.7.3 Keypad Prompt, Focus Hint, TextInputGate, Synthetic ESC Guard, ActionBatch & Early-Exit
+
+    private static func test7Pillar7V073KeypadPromptESCBatchAndManifestContract() throws {
+        // 7A. Prompt & Schema Budget
+        try check(ModelClient.message0StaticDelta.trimmingCharacters(in: .whitespacesAndNewlines).count <= 140,
+                  "message0StaticDelta must stay <= 140 chars")
+        let stdPrompt = ModelClient.directive(
+            withElements: true, speakWhileExecuting: false, includeClickTarget: true,
+            coordinateSpace: .imagePixels, dialect: .lenientGuided
+        )
+        let slimPrompt = ModelClient.berserkSlimDirective(
+            coordinateSpace: .imagePixels, useToolCalls: true, dialect: .lenientGuided,
+            withElements: true, speakWhileExecuting: false
+        )
+        try check(slimPrompt.contains("12*34=")
+                  && slimPrompt.contains("禁逐个点数字键")
+                  && slimPrompt.contains("用户指定逐点除外"),
+                  "berserkSlimDirective must include 1-shot calculator text guidance and explicit click override")
+
+        let stdTool = ModelClient.chatTool(guideMode: false, withElements: true, siteEvidence: true, promptProfile: .standard)
+        let slimTool = ModelClient.chatTool(guideMode: false, withElements: true, siteEvidence: true, promptProfile: .berserkSlim)
+        let slimTextDesc = (((slimTool["function"] as? [String: Any])?["parameters"] as? [String: Any])?["properties"] as? [String: Any])
+            .flatMap { ($0["text"] as? [String: Any])?["description"] as? String } ?? ""
+        try check(slimTextDesc.contains("12*34="),
+                  "berserkSlim tool schema text description must include calculator example 12*34= (got '\(slimTextDesc)')")
+
+        let stdBytes = try JSONSerialization.data(withJSONObject: stdTool, options: [.sortedKeys]).count
+        let slimBytes = try JSONSerialization.data(withJSONObject: slimTool, options: [.sortedKeys]).count
+        let reduction = 1.0 - Double(slimPrompt.count + slimBytes) / Double(max(1, stdPrompt.count + stdBytes))
+        try check(reduction >= 0.45,
+                  ".berserkSlim combined prompt + schema reduction must stay >= 45% (got \(String(format: "%.1f%%", reduction * 100)))")
+
+        // 7B. Observation.modelContext Positive Numeric Keypad Focus Hint
+        let calcBounds = CGRect(x: 0, y: 0, width: 320, height: 480)
+        let keypadLabels = ["7", "8", "9", "÷", "4", "5", "6", "×", "1", "2", "3", "-", "0", "AC", "=", "+"]
+        let keypadButtons: [AXItem] = keypadLabels.enumerated().map { idx, label in
+            let col = idx % 4
+            let row = idx / 4
+            return AXItem(
+                id: 100 + idx,
+                role: "AXButton",
+                label: label,
+                frame: CGRect(x: 16 + col * 72, y: 168 + row * 72, width: 64, height: 60),
+                canPress: true
+            )
+        }
+        let calcScrollFrame = try makeObservation(
+            pid: 9101, bundle: "com.apple.calculator", windowID: 7101, windowTitle: "Calculator",
+            bounds: calcBounds, items: keypadButtons, focusedRole: "AXScrollArea", focusedIsEditable: false
+        )
+        let calcUnknownFrame = try makeObservation(
+            pid: 9101, bundle: "com.apple.calculator", windowID: 7101, windowTitle: "Calculator",
+            bounds: calcBounds, items: keypadButtons, focusedRole: "AXUnknown", focusedIsEditable: false
+        )
+        for (roleName, frame) in [("AXScrollArea", calcScrollFrame), ("AXUnknown", calcUnknownFrame)] {
+            let ctx = frame.modelContext(coordinateSpace: .imagePixels)
+            try check(ctx.contains("数值计算界面已就绪")
+                      && ctx.contains(#"text("12*34=")"#)
+                      && ctx.contains("不要逐个点击数字键")
+                      && ctx.contains("ESC"),
+                      "non-editable com.apple.calculator (\(roleName)) must emit keypad text guidance in modelContext")
+        }
+
+        let mathNotesFrame = try makeObservation(
+            pid: 9101, bundle: "com.apple.calculator", windowID: 7102, windowTitle: "Math Notes",
+            bounds: calcBounds, items: keypadButtons, focusedRole: "AXTextArea", focusedIsEditable: true
+        )
+        let mathNotesCtx = mathNotesFrame.modelContext(coordinateSpace: .imagePixels)
+        try check(!mathNotesCtx.contains("数值计算界面已就绪")
+                  && !mathNotesCtx.contains(#"text("12*34=")"#)
+                  && mathNotesCtx.contains("当前输入框已聚焦就绪"),
+                  "editable Calculator Math Notes AXTextArea must keep editable textarea guidance and NOT emit keypad hint")
+
+        let safariFrame = try makeObservation(
+            pid: 9102, bundle: "com.apple.Safari", windowID: 7103, windowTitle: "Safari",
+            bounds: calcBounds, items: [], focusedRole: "AXGroup", focusedIsEditable: false
+        )
+        let notesFrame = try makeObservation(
+            pid: 9103, bundle: "com.apple.Notes", windowID: 7104, windowTitle: "Notes",
+            bounds: calcBounds, items: [], focusedRole: "AXTextArea", focusedIsEditable: true
+        )
+        let excelCellFrame = try makeObservation(
+            pid: 9104, bundle: "com.microsoft.Excel", windowID: 7105, windowTitle: "Sheet1",
+            bounds: calcBounds, items: [], focusedRole: "AXCell", focusedIsEditable: true
+        )
+        let webCalcInsideFrame = try makeObservation(
+            pid: 9102, bundle: "com.apple.Safari", windowID: 7106, windowTitle: "Web Calculator",
+            bounds: calcBounds, items: keypadButtons, focusedRole: "AXButton", focusedIsEditable: false,
+            focusedInsideWebArea: true
+        )
+        let webCalcAreaFrame = try makeObservation(
+            pid: 9101, bundle: "com.apple.calculator", windowID: 7107, windowTitle: "Calculator Web",
+            bounds: calcBounds, items: keypadButtons, focusedRole: "AXButton", focusedIsEditable: false,
+            webAreaFrame: CGRect(x: 0, y: 88, width: 320, height: 392)
+        )
+        for (desc, frame) in [
+            ("Safari", safariFrame),
+            ("Notes", notesFrame),
+            ("Excel AXCell", excelCellFrame),
+            ("web calculator focusedInsideWebArea", webCalcInsideFrame),
+            ("web calculator webAreaFrame", webCalcAreaFrame)
+        ] {
+            let ctx = frame.modelContext(coordinateSpace: .imagePixels)
+            try check(!ctx.contains("数值计算界面已就绪") && !ctx.contains(#"text("12*34=")"#),
+                      "\(desc) must NOT emit numeric keypad guidance in modelContext")
+        }
+
+        // 7C. TextInputGate Hardening & Calculator Unicode Math Normalization
+        try check(TextInputGate.hasPositiveNumericKeypad(in: calcScrollFrame)
+                  && TextInputGate.hasPositiveNumericKeypad(in: calcUnknownFrame),
+                  "TextInputGate.hasPositiveNumericKeypad must return true for non-editable AXScrollArea/AXUnknown Calculator")
+        let webBtnBothFlags = try makeObservation(
+            pid: 9102, bundle: "com.apple.Safari", windowID: 7108, windowTitle: "Web Calculator",
+            bounds: calcBounds, items: keypadButtons, focusedRole: "AXButton", focusedIsEditable: false,
+            focusedInsideWebArea: true, webAreaFrame: CGRect(x: 0, y: 88, width: 320, height: 392)
+        )
+        try check(!TextInputGate.hasPositiveNumericKeypad(in: webBtnBothFlags)
+                  && !TextInputGate.hasPositiveNumericKeypad(in: mathNotesFrame),
+                  "TextInputGate.hasPositiveNumericKeypad must reject web-interior AXButton and editable AXTextArea")
+
+        let unicodeEval = TextInputGate.evaluate(
+            text: "333×171=", in: calcScrollFrame, license: nil, secureEventInput: false, strictMode: true
+        )
+        if case .allow(.positiveKeypadWindow, numericOnly: true) = unicodeEval {
+            // Expected path
+        } else {
+            throw DiveError("LiveWave22CP542Tests failed: TextInputGate.evaluate('333×171=') on Calculator must allow .positiveKeypadWindow numericOnly=true (got \(unicodeEval))")
+        }
+
+        // 7D. Session Synthetic ESC Streaming Guard
+        try check(Session.canonicalizedKeyTokens(["ESCAPE"]) == ["ESC"],
+                  "Session.canonicalizedKeyTokens(['ESCAPE']) must normalize to ['ESC']")
+        for disallowed in [["ESC"], ["ESCAPE"], ["esc"], ["⎋"]] {
+            try check(Session.isStreamingDisallowedKey(disallowed),
+                      "Session.isStreamingDisallowedKey(\(disallowed)) must return true to prevent stream self-abort")
+        }
+        try check(!Session.isStreamingDisallowedKey(["TAB"]),
+                  "Session.isStreamingDisallowedKey(['TAB']) must remain false")
+
+        // 7E. ActionBatch Keypad ESC Micro-Batch & Idempotent No-Op
+        let escAction = Action(kind: .key, keys: ["ESC"])
+        let exprASCII = Action(kind: .text, text: "333*171=")
+        let exprUnicode = Action(kind: .text, text: "333×171=")
+        let retAction = Action(kind: .key, keys: ["RETURN"])
+
+        guard var escBatch = ActionBatch(
+            actions: [escAction, exprASCII], in: calcScrollFrame, gateGeneration: 1, secureEventInput: false
+        ) else {
+            throw DiveError("LiveWave22CP542Tests failed: ActionBatch must accept [ESC, text('333*171=')] on Calculator keypad")
+        }
+        try check(ActionBatch(
+            actions: [escAction, exprUnicode, retAction], in: calcScrollFrame, gateGeneration: 1, secureEventInput: false
+        ) != nil, "ActionBatch must accept [ESC, text('333×171='), RETURN] on Calculator keypad")
+        try check(ActionBatch(
+            actions: [escAction, Action(kind: .text, text: "hello")], in: notesFrame, gateGeneration: 1, secureEventInput: false
+        ) == nil, "ActionBatch must reject [ESC, text('hello')] on non-keypad app (com.apple.Notes)")
+
+        let unchangedEscFeedback = ActionFeedback.compare(before: calcScrollFrame, after: calcScrollFrame, action: escAction)
+        try check(!unchangedEscFeedback.changed,
+                  "identical before/after frames must produce unchanged ESC feedback")
+        let droppedOnNoop = escBatch.observed(unchangedEscFeedback, action: escAction)
+        try check(droppedOnNoop.isEmpty && !escBatch.isEmpty,
+                  "idempotent unchanged ESC on Calculator keypad must keep text('333*171=') queued")
+        let poppedNext = escBatch.next(in: calcScrollFrame, currentGateGeneration: 1, secureEventInput: false)
+        try check(poppedNext == exprASCII,
+                  "ActionBatch.next after unchanged keypad ESC must emit queued text('333*171=')")
+
+        // 7F. ActionFeedback Calculator .text .screen & .ultraFast Early-Exit
+        try check(SpeedProfile.current == .ultraFast,
+                  "v0.7.3 Pillar 7F expects SpeedProfile.current == .ultraFast")
+        try check(ActionFeedback.Evidence.screen.canAdvanceImmediately(
+            after: .text, samples: 1, change: 0.0005, isDesktop: true
+        ), "ActionFeedback.Evidence.screen.canAdvanceImmediately must return true for .text in .ultraFast mode")
+        try check(!ActionFeedback.Evidence.screen.canAdvanceImmediately(
+            after: .key, samples: 1, change: 0.0005, isDesktop: true
+        ), "ActionFeedback.Evidence.screen.canAdvanceImmediately must stay false for .key")
     }
 }

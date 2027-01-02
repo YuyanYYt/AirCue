@@ -5169,7 +5169,7 @@ final class SkydiveRealtimeCoordinator {
                 guard self.steeringRevision == revision else { return }
 
                 // Bracket synthetic ESC so AirCue's global Esc emergency-stop hotkey never self-triggers (fixes P0-7)
-                let sendsEscape = action.kind == .key && action.keys?.contains("ESC") == true
+                let sendsEscape = action.kind == .key && Session.canonicalizedKeyTokens(action.keys ?? []).contains("ESC")
                 if sendsEscape { self.onYieldEscape?(true) }
                 defer { if sendsEscape { self.onYieldEscape?(false) } }
 
