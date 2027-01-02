@@ -126,7 +126,14 @@ jobs:
         env:
           AIRCUE_CORE_DLL: ${{ github.workspace }}\windows\artifacts\native\x86_64-pc-windows-msvc\cptdive_core.dll
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:AIRCUE_CORE_DLL)) {
+            throw "AIRCUE_CORE_DLL must be configured for native CI tests."
+          }
           dotnet test windows/tests/AirCue.Core.Tests/AirCue.Core.Tests.csproj -c Release --no-restore --blame-hang-timeout 30s --verbosity normal --logger "trx;LogFileName=aircue-core-tests.trx" --results-directory windows/artifacts/test-results
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          python windows/scripts/verify-native-tests.py windows/artifacts/test-results/aircue-core-tests.trx
 
       - name: Build AirCue.Platform.Windows (x64)
         run: dotnet build windows/src/AirCue.Platform.Windows/AirCue.Platform.Windows.csproj -c Release -p:Platform=x64 --no-restore
@@ -298,5 +305,7 @@ jobs:
         env:
           AIRCUE_CORE_DLL: ${{ github.workspace }}/windows/artifacts/native/linux-x64/libcptdive_core.so
         run: |
+          test -n "${AIRCUE_CORE_DLL//[[:space:]]/}"
           dotnet restore windows/tests/AirCue.Core.Tests/AirCue.Core.Tests.csproj
-          dotnet test windows/tests/AirCue.Core.Tests/AirCue.Core.Tests.csproj -c Release --no-restore --blame-hang-timeout 30s --verbosity normal
+          dotnet test windows/tests/AirCue.Core.Tests/AirCue.Core.Tests.csproj -c Release --no-restore --blame-hang-timeout 30s --verbosity normal --logger "trx;LogFileName=aircue-core-tests.trx" --results-directory windows/artifacts/test-results
+          python3 windows/scripts/verify-native-tests.py windows/artifacts/test-results/aircue-core-tests.trx

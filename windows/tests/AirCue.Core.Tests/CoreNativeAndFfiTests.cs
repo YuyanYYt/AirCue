@@ -15,6 +15,21 @@ namespace AirCue.Core.Tests;
 /// </summary>
 public sealed class CoreNativeAndFfiTests
 {
+    /// <summary>
+    /// An explicitly configured native library is required, even when optional live tests skip.
+    /// Keep pure managed development runs independent of an unconfigured native library.
+    /// </summary>
+    [Fact]
+    public void ExplicitNativeLibraryMustLoadWhenConfigured()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(NativeCoreProbe.EnvVarName)))
+        {
+            return;
+        }
+
+        Assert.True(NativeCoreProbe.TryResolve(out string? reason), reason);
+    }
+
     [Fact]
     public void AbiConstantsMatchApprovedHeader()
     {
