@@ -2061,7 +2061,7 @@ public sealed class AirCueSession : IAsyncDisposable
         }
 
         _dualBrain.Blackboard.BumpEpoch();
-        await StopImmediateAsync("已通过指令条调整方向。", clearWorkingMemory: false).ConfigureAwait(false);
+        await StopImmediateAsync("已通过指令条调整方向。", notifyStopped: false).ConfigureAwait(false);
         _oneShotGuideForRun = oneShotGuide;
         await LaunchGoalAsync(trimmed, target: null, guideForRun: oneShotGuide, voiceWindow: null).ConfigureAwait(false);
     }
@@ -2094,7 +2094,7 @@ public sealed class AirCueSession : IAsyncDisposable
 
     private async Task LaunchGoalAsync(string goal, AppTarget? target, bool guideForRun, PendingVoiceWindow? voiceWindow)
     {
-        await StopImmediateAsync("已切换新任务。", clearWorkingMemory: false).ConfigureAwait(false);
+        await StopImmediateAsync("已切换新任务。", notifyStopped: false).ConfigureAwait(false);
 
         var runCts = new CancellationTokenSource();
         var attempt = Guid.NewGuid();
@@ -2127,9 +2127,13 @@ public sealed class AirCueSession : IAsyncDisposable
                 }
                 EmitState();
             }
-            catch (Exception ex) when (ex is DiveError or ModelFormatError or TargetMovedException or InvalidOperationException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                string safe = TextRedaction.Redact(ex.Message);
+                // Platform capture/encoding can fail outside the domain exception types.
+                // Always settle the UI, without surfacing untrusted native or HTTP details.
+                string safe = ex is DiveError or ModelFormatError or TargetMovedException
+                    ? TextRedaction.Redact(ex.Message)
+                    : "任务执行失败，已停止。请检查目标窗口和设备状态。";
                 lock (_stateLock)
                 {
                     if (_attemptId == attempt)
@@ -2166,7 +2170,8 @@ public sealed class AirCueSession : IAsyncDisposable
         string reason,
         bool clearWorkingMemory = false,
         bool resetCrossTurnGuards = false,
-        VisualFollowStopReason followStopReason = VisualFollowStopReason.Closed)
+        VisualFollowStopReason followStopReason = VisualFollowStopReason.Closed,
+        bool notifyStopped = true)
     {
         CancellationTokenSource? cts;
         LiveDispatchGate? gate;
@@ -2215,7 +2220,7 @@ public sealed class AirCueSession : IAsyncDisposable
         await _planner.CancelActiveTurnAsync().ConfigureAwait(false);
         await _inputInjector.ReleaseAllAsync().ConfigureAwait(false);
         ClearAnnotationsInternal();
-        EmitState();
+        if (notifyStopped) EmitState();
 
         if (runTask is not null && !runTask.IsCompleted)
         {

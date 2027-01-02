@@ -111,6 +111,11 @@
                 </Grid>
                 <TextBlock
                     x:Name="OrbCaptionText"
+                    MaxLines="2"
+                    TextTrimming="CharacterEllipsis"
+                    TextWrapping="Wrap"
+                    TextAlignment="Center"
+                    AutomationProperties.LiveSetting="Polite"
                     Text="点击麦克风开始说话，或下方输入指令"
                     FontSize="12"
                     Opacity="0.82"

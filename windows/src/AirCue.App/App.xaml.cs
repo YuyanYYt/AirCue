@@ -58,6 +58,10 @@ public partial class App : Application
 
         _trayController = new MainTrayController(_host);
         _trayController.Initialize();
+        var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+        var model = Track(new ModelClient(clock: _host.Services.Clock));
+        Track(new PromptSession(_host, model, action => dispatcher.TryEnqueue(() => action()),
+            _trayController.RequestApprovalAsync));
 
         if (_host.RequiresOnboarding)
         {

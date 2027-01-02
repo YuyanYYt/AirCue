@@ -50,13 +50,7 @@ public sealed class QuickPanelViewModel : ViewModelBase
     public string QuickInput
     {
         get => _quickInput;
-        set
-        {
-            if (SetProperty(ref _quickInput, value))
-            {
-                SubmitCommand.RaiseCanExecuteChanged();
-            }
-        }
+        set => SetProperty(ref _quickInput, value);
     }
 
     /// <summary>Active preset identifier.</summary>
@@ -124,9 +118,6 @@ public sealed class QuickPanelViewModel : ViewModelBase
     /// <summary>Toggles microphone voice capture.</summary>
     public RelayCommand ToggleVoiceCommand { get; }
 
-    /// <summary>Submits the quick text instruction.</summary>
-    public RelayCommand SubmitCommand { get; }
-
     /// <summary>Toggles Floating Notes window.</summary>
     public RelayCommand ToggleNotesCommand { get; }
 
@@ -143,7 +134,6 @@ public sealed class QuickPanelViewModel : ViewModelBase
         _host = host;
 
         ToggleVoiceCommand = new RelayCommand(() => _host.RequestVoiceToggle());
-        SubmitCommand = new RelayCommand(() => TrySubmit(), () => TextRedaction.Trimmed(QuickInput).Length > 0);
         ToggleNotesCommand = new RelayCommand(() =>
         {
             NotesOpen = !NotesOpen;
@@ -179,14 +169,11 @@ public sealed class QuickPanelViewModel : ViewModelBase
         ScreenSharingDetected = _host.IsScreenSharingDetected;
     }
 
-    internal bool TrySubmit()
+    internal async Task<bool> TrySubmitAsync(long targetWindow, Func<string, bool> confirm)
     {
         string text = QuickInput;
-        if (!_host.TrySubmitPrompt(text, isSteering: false))
-        {
+        if (!await _host.TrySubmitPromptAsync(new(text, targetWindow, confirm), isSteering: false))
             return false;
-        }
-
         if (QuickInput == text) QuickInput = string.Empty;
         return true;
     }

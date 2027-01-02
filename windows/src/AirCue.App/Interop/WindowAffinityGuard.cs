@@ -10,6 +10,12 @@ namespace AirCue.App.Interop;
 /// </summary>
 public static partial class WindowAffinityGuard
 {
+    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBox(nint owner, string message, string title, uint flags);
+
+    internal static bool ConfirmTask(nint owner, string message) =>
+        MessageBox(owner, message, "AirCue · 确认本次任务", 0x04 | 0x30 | 0x100) == 6; // Yes/No, default No
+
     /// <summary>Windows 10 2004+ flag hiding the window from screen capture APIs (WGC/DXGI/GDI).</summary>
     public const uint WdaExcludeFromCapture = 0x00000011u;
 

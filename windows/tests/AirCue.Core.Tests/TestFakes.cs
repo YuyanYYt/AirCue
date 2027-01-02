@@ -393,7 +393,13 @@ internal sealed class FakeInputInjector : IInputInjector
     public void RaiseHoldToTalk(bool pressed) => HoldToTalkChanged?.Invoke(pressed);
 
     public Task MovePointerAsync(ScreenPoint pointGlobal, bool relative = false, int dx = 0, int dy = 0, double? speed = null, CancellationToken ct = default) => Task.CompletedTask;
-    public Task ClickAsync(ScreenPoint pointGlobal, PointerButton button = PointerButton.Left, int count = 1, CancellationToken ct = default) => Task.CompletedTask;
+    public List<ScreenPoint> Clicked { get; } = [];
+    public Task ClickAsync(ScreenPoint pointGlobal, PointerButton button = PointerButton.Left, int count = 1, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        Clicked.Add(pointGlobal);
+        return Task.CompletedTask;
+    }
     public Task MouseDownAsync(ScreenPoint pointGlobal, PointerButton button = PointerButton.Left, CancellationToken ct = default)
     {
         _heldButtons.Add(button);
@@ -615,6 +621,7 @@ internal sealed class FakeAccessibilityTree : IAccessibilityTree
 /// <summary>Hermetic fake <see cref="IAppWorkspace"/> enforcing self-PID exclusion.</summary>
 internal sealed class FakeAppWorkspace : IAppWorkspace
 {
+    public WindowSnapshot? Foreground { get; set; }
     public int SelfProcessId { get; } = Environment.ProcessId;
     public long SelfWindowHandle { get; } = 0x5E1F;
 
@@ -625,13 +632,13 @@ internal sealed class FakeAppWorkspace : IAppWorkspace
         Task.FromResult<IReadOnlyList<AppTarget>>([]);
 
     public Task<WindowSnapshot?> GetForegroundWindowAsync(CancellationToken ct = default) =>
-        Task.FromResult<WindowSnapshot?>(null);
+        Task.FromResult(Foreground);
 
     public Task<IReadOnlyList<WindowSnapshot>> EnumerateWindowsAsync(bool includeSelf = false, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<WindowSnapshot>>([]);
 
     public Task<WindowSnapshot?> GetWindowAsync(long windowHandle, CancellationToken ct = default) =>
-        Task.FromResult<WindowSnapshot?>(null);
+        Task.FromResult(Foreground?.WindowHandle == windowHandle ? Foreground : null);
 
     public Task<bool> ActivateAppAsync(AppTarget target, CancellationToken ct = default) =>
         Task.FromResult(true);
@@ -652,6 +659,7 @@ internal sealed class FakeAppWorkspace : IAppWorkspace
 /// <summary>Hermetic fake <see cref="IScreenCapture"/> for virtual desktop and fail-closed frame tests.</summary>
 internal sealed class FakeScreenCapture : IScreenCapture
 {
+    public PictureFrame? WindowFrame { get; set; }
     public bool SupportsMonitorCapture { get; set; } = true;
     public bool ReturnBlankOrProtected { get; set; }
     public bool ScreenSharingActive { get; set; }
@@ -678,7 +686,7 @@ internal sealed class FakeScreenCapture : IScreenCapture
         Task.FromResult(SyntheticFrameBuilder.CreateStructuredFrame((int)Math.Max(1, regionPx.Width), (int)Math.Max(1, regionPx.Height), ReturnBlankOrProtected));
 
     public Task<PictureFrame> CaptureWindowAsync(WindowSnapshot window, int? maxDimension = null, CancellationToken ct = default) =>
-        Task.FromResult(SyntheticFrameBuilder.CreateStructuredFrame(isBlank: ReturnBlankOrProtected || window.IsCloaked));
+        Task.FromResult(WindowFrame ?? SyntheticFrameBuilder.CreateStructuredFrame(isBlank: ReturnBlankOrProtected || window.IsCloaked));
 
     public Task<TimelineProbeFrame?> CaptureExactSizeProbeAsync(WindowSnapshot window, ScreenSize exactSize, CancellationToken ct = default)
     {

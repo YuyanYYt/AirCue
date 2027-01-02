@@ -205,11 +205,15 @@ public sealed class AirCueAppHost
     /// <summary>Raised whenever <see cref="CalibrationBadge"/> updates.</summary>
     public event EventHandler<CalibrationBadgeInfo>? CalibrationChanged;
 
-    /// <summary>Raised when the user submits a prompt from Quick Panel or Command Palette.</summary>
-    public event EventHandler<string>? PromptSubmitted;
-
-    /// <summary>Raised when the user submits a mid-run steering prompt from Command Palette.</summary>
-    public event EventHandler<string>? SteeringSubmitted;
+    // A submission has exactly one owner. Completing the handler acknowledges queueing,
+    // not task completion. Never clear a draft on a missing or rejected request.
+    internal event Func<PromptSubmission, Task>? PromptSubmitted;
+    internal event Func<PromptSubmission, Task>? SteeringSubmitted;
+    internal event EventHandler? StopRequested;
+    internal event EventHandler? PromptFeedbackChanged;
+    internal string PromptFeedback { get; private set; } = string.Empty;
+    internal bool TaskActive { get; private set; }
+    private bool _submitting;
 
     /// <summary>Raised when the user toggles voice listening.</summary>
     public event EventHandler? VoiceToggleRequested;
@@ -341,39 +345,57 @@ public sealed class AirCueAppHost
         RequiresOnboarding = false;
     }
 
-    /// <summary>Routes a quick-panel or command-palette submission cleanly.</summary>
-    public void SubmitPrompt(string text, bool isSteering = false) => TrySubmitPrompt(text, isSteering);
-
-    internal string PromptFeedback { get; private set; } = string.Empty;
-
-    // Synchronous delivery only. A listener returning does not mean the task has completed.
-    internal bool TrySubmitPrompt(string text, bool isSteering)
+    internal void ReportTask(AssistantUiState state, string feedback, bool active)
     {
-        PromptFeedback = string.Empty;
-        string trimmed = TextRedaction.Trimmed(text);
-        if (trimmed.Length == 0)
+        TaskActive = active;
+        SetUiState(state);
+        SetFeedback(feedback);
+    }
+
+    private void SetFeedback(string message)
+    {
+        PromptFeedback = message;
+        PromptFeedbackChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void RequestStop() => StopRequested?.Invoke(this, EventArgs.Empty);
+
+    internal async Task<bool> TrySubmitPromptAsync(PromptSubmission request, bool isSteering)
+    {
+        string text = TextRedaction.Trimmed(request.Text);
+        if (text.Length == 0 || _submitting)
         {
             return false;
         }
-
-        var handler = isSteering ? SteeringSubmitted : PromptSubmitted;
-        if (handler is null)
-        {
-            PromptFeedback = "任务服务未就绪，输入已保留。";
-            return false;
-        }
-
+        _submitting = true;
         try
         {
-            handler(this, trimmed);
+            var handler = isSteering ? SteeringSubmitted : PromptSubmitted;
+            if (handler is null || handler.GetInvocationList().Length != 1)
+                throw new DiveError("任务服务未就绪，请重新启动 AirCue。");
+            if (text.Length > 4000 || !string.Equals(text, TextRedaction.Redact(text), StringComparison.Ordinal))
+                throw new DiveError("请缩短指令并移除密钥、密码或验证码。");
+
+            await handler(request with { Text = text });
             return true;
+        }
+        catch (DiveError ex)
+        {
+            SetFeedback(TextRedaction.Redact(ex.Message));
+        }
+        catch (OperationCanceledException)
+        {
+            SetFeedback("已取消，输入已保留。");
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            Services.LogSink?.Write(LogLevel.Error, nameof(AirCueAppHost), $"Prompt delivery failed ({ex.GetType().Name}).");
-            PromptFeedback = "无法确认提交结果，输入已保留。";
-            return false;
+            SetFeedback("未能启动任务，请检查设置后重试。");
         }
+        finally
+        {
+            _submitting = false;
+        }
+        return false;
     }
 
     /// <summary>Requests toggling voice capture.</summary>

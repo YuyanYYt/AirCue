@@ -52,6 +52,9 @@
             BorderThickness="1">
             <TextBlock
                 x:Name="ReplyBubbleText"
+                MaxLines="2"
+                TextTrimming="CharacterEllipsis"
+                AutomationProperties.LiveSetting="Polite"
                 FontSize="12"
                 TextWrapping="Wrap" />
         </Border>
