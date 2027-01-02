@@ -23,7 +23,8 @@ public sealed partial class SettingsWindow : Window
     public const double WindowHeightDip = 620.0;
 
     private readonly SettingsViewModel _viewModel;
-    private bool _syncing;
+    // XAML defaults can raise ValueChanged/Toggled before the first SyncAllControls.
+    private bool _syncing = true;
 
     /// <summary>Initializes the Settings window.</summary>
     public SettingsWindow(AirCueAppHost host)
@@ -68,6 +69,7 @@ public sealed partial class SettingsWindow : Window
     {
         // The tray reuses this window. A closed WinUI Window cannot be activated again.
         args.Cancel = true;
+        if (!SaveEnableButton.IsEnabled) return;
         sender.Hide();
         ResetDraft();
     }
@@ -319,8 +321,22 @@ public sealed partial class SettingsWindow : Window
     {
         _ = sender;
         _ = e;
-        await _viewModel.SaveAndEnableAsync();
-        ApiKeyPasswordBox.Password = string.Empty;
-        SyncAllControls();
+        if (!SaveEnableButton.IsEnabled) return;
+        SaveEnableButton.IsEnabled = ResetButton.IsEnabled = MainNavView.IsEnabled = false;
+        try
+        {
+            await _viewModel.SaveAndEnableAsync();
+            if (!_viewModel.HasUnsavedChanges)
+            {
+                _syncing = true;
+                try { ApiKeyPasswordBox.Password = string.Empty; }
+                finally { _syncing = false; }
+            }
+            SyncCalibrationAndFooter();
+        }
+        finally
+        {
+            SaveEnableButton.IsEnabled = ResetButton.IsEnabled = MainNavView.IsEnabled = true;
+        }
     }
 }

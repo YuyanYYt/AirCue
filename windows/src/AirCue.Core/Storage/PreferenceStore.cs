@@ -18,6 +18,14 @@ public sealed record PreferencesEnvelope
     [JsonPropertyName("schemaVersion")]
     public int SchemaVersion { get; init; } = 1;
 
+    /// <summary>Set only by the final action in the first-run wizard.</summary>
+    [JsonPropertyName("onboardingCompleted")]
+    public bool OnboardingCompleted { get; init; }
+
+    /// <summary>Explicit manual selection, or null for automatic calibration.</summary>
+    [JsonPropertyName("coordinateOverride")]
+    public CoordinateSpace? CoordinateOverride { get; init; }
+
     /// <summary>Application preferences snapshot.</summary>
     [JsonPropertyName("preferences")]
     public required Preferences Preferences { get; init; }
@@ -35,7 +43,7 @@ public sealed record PreferencesEnvelope
 /// Honors <see cref="ISecretVaultAndPaths"/> reparse/DACL checks when supplied and rejects
 /// symlinks/reparse points in standalone directory mode.
 /// </summary>
-public sealed class PreferenceStore
+public sealed class PreferenceStore : IDisposable
 {
     /// <summary>Default TTL for cached <c>CoordinateSpaceProbe</c> entries (30 days).</summary>
     public static readonly TimeSpan CoordinateProbeTtl = TimeSpan.FromDays(30);
@@ -49,6 +57,10 @@ public sealed class PreferenceStore
     private readonly INanoClock _clock;
     private readonly ILogSink _log;
     private readonly object _gate = new();
+    private readonly SemaphoreSlim _writer = new(1, 1);
+
+    /// <inheritdoc />
+    public void Dispose() => _writer.Dispose();
 
     /// <summary>Absolute path to the backing <c>preferences.json</c> file.</summary>
     public string PreferencesPath => _preferencesPath;
@@ -135,25 +147,41 @@ public sealed class PreferenceStore
     public Preferences Load() => LoadEnvelope().Preferences;
 
     /// <summary>Saves validated <see cref="Preferences"/> atomically while preserving valid cached probes.</summary>
-    public async Task SaveAsync(Preferences preferences, CancellationToken ct = default)
+    public Task SaveAsync(Preferences preferences, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(preferences);
-        ct.ThrowIfCancellationRequested();
+        return UpdateAsync(current => current with { Preferences = preferences.Validated() }, ct);
+    }
 
-        PreferencesEnvelope next;
-        lock (_gate)
+    /// <summary>Commit the settings page without changing the first-run state or cached probes.</summary>
+    public Task SaveSettingsAsync(Preferences preferences, CoordinateSpace? coordinateOverride, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(preferences);
+        return UpdateAsync(current => current with
         {
-            PreferencesEnvelope existing = LoadEnvelopeSafeForMerge();
-            Dictionary<string, CoordinateSpaceCacheEntry> pruned = PruneExpired(existing.CoordinateSpaceCache, _clock.UtcNow);
-            next = new PreferencesEnvelope
-            {
-                SchemaVersion = 1,
-                Preferences = preferences.Validated(),
-                CoordinateSpaceCache = pruned,
-            };
-        }
+            Preferences = preferences.Validated(),
+            CoordinateOverride = coordinateOverride,
+        }, ct);
+    }
 
-        await WriteEnvelopeAtomicAsync(next, ct).ConfigureAwait(false);
+    /// <summary>Record explicit completion without committing transient session settings or an open draft.</summary>
+    public Task CompleteOnboardingAsync(CancellationToken ct = default) =>
+        UpdateAsync(current => current with { OnboardingCompleted = true }, ct);
+
+    // An atomic rename alone does not serialize two read-modify-write operations.
+    private async Task UpdateAsync(Func<PreferencesEnvelope, PreferencesEnvelope> update, CancellationToken ct)
+    {
+        await _writer.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            // Never replace an unreadable profile with defaults on a write.
+            var next = update(LoadEnvelope());
+            await WriteEnvelopeAtomicAsync(next, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writer.Release();
+        }
     }
 
     /// <summary>
@@ -219,16 +247,11 @@ public sealed class PreferenceStore
             DecisionReason = "preference_store_record",
         };
 
-        PreferencesEnvelope next;
-        lock (_gate)
+        await UpdateAsync(existing =>
         {
-            PreferencesEnvelope existing = LoadEnvelopeSafeForMerge();
-            Dictionary<string, CoordinateSpaceCacheEntry> cache = PruneExpired(existing.CoordinateSpaceCache, now);
-            cache[key] = entry;
-            next = existing with { CoordinateSpaceCache = cache };
-        }
-
-        await WriteEnvelopeAtomicAsync(next, ct).ConfigureAwait(false);
+            existing.CoordinateSpaceCache[key] = entry;
+            return existing;
+        }, ct).ConfigureAwait(false);
     }
 
     /// <summary>Removes one cached entry or clears the entire <c>CoordinateSpaceProbe</c> cache.</summary>
@@ -239,11 +262,9 @@ public sealed class PreferenceStore
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        PreferencesEnvelope next;
-        lock (_gate)
+        await UpdateAsync(existing =>
         {
-            PreferencesEnvelope existing = LoadEnvelopeSafeForMerge();
-            Dictionary<string, CoordinateSpaceCacheEntry> cache = new(existing.CoordinateSpaceCache, StringComparer.Ordinal);
+            var cache = existing.CoordinateSpaceCache;
             if (apiBase is not null && protocol.HasValue && model is not null)
             {
                 cache.Remove(BuildCoordinateProbeKey(apiBase, protocol.Value, model));
@@ -252,10 +273,8 @@ public sealed class PreferenceStore
             {
                 cache.Clear();
             }
-            next = existing with { CoordinateSpaceCache = cache };
-        }
-
-        await WriteEnvelopeAtomicAsync(next, ct).ConfigureAwait(false);
+            return existing;
+        }, ct).ConfigureAwait(false);
     }
 
     private PreferencesEnvelope LoadEnvelopeSafeForMerge()
@@ -266,7 +285,7 @@ public sealed class PreferenceStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or DiveError)
         {
-            _log.Write(LogLevel.Warning, nameof(PreferenceStore), $"Resetting unreadable preferences envelope: {TextRedaction.Redact(ex.Message)}");
+            _log.Write(LogLevel.Warning, nameof(PreferenceStore), "Cannot read the preferences cache.");
             return new PreferencesEnvelope { Preferences = new Preferences().Validated() };
         }
     }
@@ -287,11 +306,6 @@ public sealed class PreferenceStore
         }
 
         byte[] bytes = File.ReadAllBytes(_preferencesPath);
-        if (bytes.Length == 0)
-        {
-            return new PreferencesEnvelope { Preferences = new Preferences().Validated() };
-        }
-
         using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions
         {
             AllowTrailingCommas = false,
@@ -306,16 +320,16 @@ public sealed class PreferenceStore
         }
 
         // Support both wrapped PreferencesEnvelope and legacy raw Preferences JSON seamlessly.
-        if (root.TryGetProperty("preferences", out _))
+        if (root.TryGetProperty("preferences", out _) || root.TryGetProperty("schemaVersion", out _))
         {
             PreferencesEnvelope? env = JsonSerializer.Deserialize<PreferencesEnvelope>(bytes, CoreJsonOptions.Preferences);
-            if (env is null)
+            if (env?.Preferences is null || env.SchemaVersion != 1)
             {
-                return new PreferencesEnvelope { Preferences = new Preferences().Validated() };
+                throw new JsonException("Missing preferences or unsupported preferences version.");
             }
             return env with
             {
-                Preferences = env.Preferences.Validated(),
+                Preferences = ValidateLoaded(env.Preferences),
                 CoordinateSpaceCache = PruneExpired(env.CoordinateSpaceCache, _clock.UtcNow),
             };
         }
@@ -324,8 +338,18 @@ public sealed class PreferenceStore
         return new PreferencesEnvelope
         {
             SchemaVersion = 1,
-            Preferences = (rawPrefs ?? new Preferences()).Validated(),
+            Preferences = ValidateLoaded(rawPrefs ?? new Preferences()),
         };
+    }
+
+    private static Preferences ValidateLoaded(Preferences preferences)
+    {
+        var validated = preferences.Validated();
+        if (validated.Providers.Any(provider => provider is null || provider.Capabilities is null))
+        {
+            throw new JsonException("Invalid provider in preferences.");
+        }
+        return validated;
     }
 
     private async Task WriteEnvelopeAtomicAsync(PreferencesEnvelope envelope, CancellationToken ct)
