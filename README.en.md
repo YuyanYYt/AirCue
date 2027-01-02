@@ -262,7 +262,7 @@ adb install -r AirCue-Android-v0.1.1-preview.1.apk
 
 - **Permissions (`权限` tab)**: Enable **Notifications**, **Microphone**, **Display over other apps**, **Accessibility Service (required)**, and set **Battery** to Unrestricted (**MediaProjection** is single-use per session). On Xiaomi/HyperOS, OPPO, vivo, Huawei, and Samsung, lock AirCue in Recents and enable Autostart / Lock-screen whitelist to prevent Accessibility from being force-stopped by OEM cleaners. Reinstalling an APK resets Accessibility once.
 - **Model Setup (`模型方案` tab)**: Supports `Omni / Realtime 共用`, `Realtime 语音 + 独立视觉`, and `ASR + 兼容视觉模型`, with built-in presets for DeepSeek V4, Bailian Qwen-VL, Volcengine Doubao, Zhipu GLM, OpenAI, and local Ollama (`http://127.0.0.1:11434/v1`). Match coordinates (`0..1000` vs native `W×H` pixels) if taps are offset. API keys are write-only and encrypted locally with AES-256-GCM.
-- **Controls & Floating Pill**: Toggle **Guide Annotations**, **Floating Control Bar**, and persistent **Mute** (TTS off while keeping bubble replies active) from `控制台`. The draggable single-row pill shows a status dot, one-line reply bubble, and a single button (**Stop** while active / **Hide** when idle without killing the app or unbinding Accessibility). See [README.md](README.md#安卓版下载与配置) for the full Chinese walkthrough.
+- **Controls & Floating Pill**: Toggle **Guide Annotations**, **Floating Control Bar**, and persistent **Mute** (TTS off while keeping bubble replies active) from `控制台`. The draggable single-row pill shows a status dot, one-line reply bubble, and a single button (**Stop** while active / **Hide** when idle without killing the app or unbinding Accessibility). See [Android guide](docs/ANDROID.md) for the full Chinese walkthrough.
 
 ---
 
