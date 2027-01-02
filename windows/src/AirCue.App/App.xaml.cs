@@ -147,6 +147,7 @@ public partial class App : Application
                     ct),
                 DeleteNoteAsync = (id, ct) => Task.Run(() => runStore.DeleteNote(id), ct),
             };
+            if (host.SettingsStore is { } settingsStore) Track(settingsStore);
             return host;
         }
         catch

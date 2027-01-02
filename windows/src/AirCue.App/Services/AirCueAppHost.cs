@@ -2,6 +2,7 @@ using AirCue.Core.Domain;
 using AirCue.Core.Interfaces;
 using AirCue.Core.Interop;
 using AirCue.Core.Memory;
+using AirCue.Core.Storage;
 using AirCue.Platform.Windows.Input;
 using CoreAction = AirCue.Core.Domain.Action;
 
@@ -157,6 +158,14 @@ public sealed class AirCueAppHost
     /// <summary>Latest startup ABI self-test outcome.</summary>
     public CoreSelfTestResult? LastSelfTestResult { get; private set; }
 
+    internal PreferenceStore? SettingsStore { get; }
+    internal string SettingsLoadWarning { get; } = string.Empty;
+
+    internal static bool IsStorageFailure(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or DiveError
+            or System.ComponentModel.Win32Exception or System.Security.Cryptography.CryptographicException
+            or System.Security.SecurityException or ArgumentException or NotSupportedException or FormatException;
+
     /// <summary>Current validated preferences snapshot.</summary>
     public Preferences CurrentPreferences { get; private set; }
 
@@ -232,6 +241,27 @@ public sealed class AirCueAppHost
         Services = services ?? new PlatformServicesBundle();
         CoreClient = new CoreFfiClient(PlatformMode.Windows);
         CurrentPreferences = (initialPreferences ?? new Preferences()).Validated();
+        if (Services.SecretVaultAndPaths is not { } vault) return;
+
+        SettingsStore = new PreferenceStore(vault, Services.Clock, Services.LogSink);
+        try
+        {
+            var stored = SettingsStore.LoadEnvelope();
+            if (initialPreferences is null)
+                CurrentPreferences = stored.Preferences with { HighRiskConfirm = true };
+            RequiresOnboarding = !stored.OnboardingCompleted;
+            SetCoordinateOverride(stored.CoordinateOverride switch
+            {
+                CoordinateSpace.Norm1000 => CoordinateOverrideMode.Norm1000,
+                CoordinateSpace.ImagePixels => CoordinateOverrideMode.ImagePixels,
+                _ => CoordinateOverrideMode.Auto,
+            });
+        }
+        catch (Exception ex) when (IsStorageFailure(ex))
+        {
+            SettingsLoadWarning = "无法读取已保存的设置。请检查 preferences.json 和访问权限后重启，原文件已保留。";
+            Services.LogSink?.Write(LogLevel.Warning, nameof(AirCueAppHost), SettingsLoadWarning);
+        }
     }
 
     /// <summary>Runs the startup Rust ABI self-test fail-closed (never crashes UI thread on missing DLL).</summary>
@@ -303,8 +333,13 @@ public sealed class AirCueAppHost
     /// <summary>Updates screen-sharing heuristic status.</summary>
     public void SetScreenSharingDetected(bool isSharing) => IsScreenSharingDetected = isSharing;
 
-    /// <summary>Marks first-run onboarding as completed.</summary>
-    public void CompleteOnboarding() => RequiresOnboarding = false;
+    /// <summary>Only an explicit, successfully recorded wizard completion skips onboarding.</summary>
+    public async Task CompleteOnboardingAsync(CancellationToken ct = default)
+    {
+        if (SettingsLoadWarning.Length > 0) throw new DiveError(SettingsLoadWarning);
+        if (SettingsStore is not null) await SettingsStore.CompleteOnboardingAsync(ct);
+        RequiresOnboarding = false;
+    }
 
     /// <summary>Routes a quick-panel or command-palette submission cleanly.</summary>
     public void SubmitPrompt(string text, bool isSteering = false) => TrySubmitPrompt(text, isSteering);

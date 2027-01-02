@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using AirCue.App.Services;
 using AirCue.Core.Domain;
+using AirCue.Core.Protocols;
 using AirCue.Platform.Windows.Input;
 
 namespace AirCue.App.ViewModels;
@@ -267,6 +268,7 @@ public sealed class SettingsViewModel : ViewModelBase
         Hotkeys.Add(new HotkeyConfigEntry("clear", "清除屏幕标注", "Ctrl+Alt+C", true));
 
         LoadFromPreferences(host.CurrentPreferences);
+        SaveBanner = host.SettingsLoadWarning;
     }
 
     /// <summary>Reverts unsaved edits back to the host's committed preferences.</summary>
@@ -274,7 +276,8 @@ public sealed class SettingsViewModel : ViewModelBase
     {
         PendingApiKey = string.Empty;
         LoadFromPreferences(_host.CurrentPreferences);
-        SaveBanner = "已还原为当前生效配置。";
+        SaveBanner = _host.SettingsLoadWarning.Length > 0
+            ? _host.SettingsLoadWarning : "已还原为当前生效配置。";
     }
 
     /// <summary>
@@ -294,28 +297,35 @@ public sealed class SettingsViewModel : ViewModelBase
             .Select(p => p.Id == active.Id ? active : p)
             .ToArray();
 
-        if (!string.IsNullOrEmpty(PendingApiKey))
+        var vault = _host.Services.SecretVaultAndPaths;
+        if (vault is null || _host.SettingsStore is null || _host.SettingsLoadWarning.Length > 0)
         {
-            string trimmedKey = PendingApiKey.Trim();
-            PendingApiKey = string.Empty;
-            if (_host.Services.SecretVaultAndPaths is not null && !string.IsNullOrEmpty(active.BaseUrl))
+            SaveBanner = _host.SettingsLoadWarning.Length > 0
+                ? _host.SettingsLoadWarning : "本机存储不可用，设置未保存。";
+            return;
+        }
+
+        string key = PendingApiKey.Trim();
+        if (key.Length > 0 && active.BaseUrl.Length == 0)
+        {
+            SaveBanner = "请先填写接口地址，设置和密钥均未保存。";
+            return;
+        }
+
+        try
+        {
+            if (active.BaseUrl.Length > 0) _ = EndpointValidator.Normalize(active.BaseUrl);
+            if (!string.IsNullOrWhiteSpace(CustomSpeechEndpoint))
+                _ = EndpointValidator.ValidateRealtimeOverride(CustomSpeechEndpoint);
+            foreach (string model in new[] { active.Model, active.FallbackModel, CustomSpeechModel })
             {
-                string scope = _host.Services.SecretVaultAndPaths.NormalizeCredentialKey(active.BaseUrl, isSpeech: false);
-                await _host.Services.SecretVaultAndPaths.SetSecretAsync(scope, trimmedKey.AsMemory(), ct);
-                SaveBanner = "密钥已通过 Windows DPAPI 加密保存，配置已启用。";
-            }
-            else if (_host.Services.SecretVaultAndPaths is null)
-            {
-                SaveBanner = "注意：DPAPI 密钥库未连接（无明文回退），密钥未落盘。配置已更新。";
-            }
-            else
-            {
-                SaveBanner = "请先填写接口 Base URL 后再保存 API 密钥。";
+                if (!string.IsNullOrWhiteSpace(model)) _ = EndpointValidator.ValidateModelName(model);
             }
         }
-        else
+        catch (DiveError)
         {
-            SaveBanner = "配置已保存并启用。";
+            SaveBanner = "设置未保存，请检查接口地址和模型名称。密钥只能填入密钥栏。";
+            return;
         }
 
         var committed = (_draft with
@@ -326,7 +336,7 @@ public sealed class SettingsViewModel : ViewModelBase
             CustomSpeechEndpoint = TextRedaction.Trimmed(CustomSpeechEndpoint),
             CustomSpeechModel = TextRedaction.Trimmed(CustomSpeechModel),
             SpeakWhileExecuting = SpeakWhileExecuting,
-            HighRiskConfirm = HighRiskConfirm,
+            HighRiskConfirm = true,
             Strict = StrictMode,
             KeepHistory = KeepHistory,
             LongTermMemoryEnabled = LongTermMemory,
@@ -334,10 +344,39 @@ public sealed class SettingsViewModel : ViewModelBase
             MaxSteps = MaxSteps,
         }).Validated();
 
+        CoordinateSpace? manual = CoordinateOverride switch
+        {
+            CoordinateOverrideMode.Norm1000 => CoordinateSpace.Norm1000,
+            CoordinateOverrideMode.ImagePixels => CoordinateSpace.ImagePixels,
+            _ => null,
+        };
+        bool keyStored = false;
+        try
+        {
+            if (key.Length > 0)
+            {
+                string scope = vault.NormalizeCredentialKey(active.BaseUrl, isSpeech: false);
+                await vault.SetSecretAsync(scope, key.AsMemory(), ct);
+                keyStored = true;
+            }
+            await _host.SettingsStore.SaveSettingsAsync(committed, manual, ct);
+        }
+        catch (Exception ex) when (AirCueAppHost.IsStorageFailure(ex))
+        {
+            SaveBanner = keyStored
+                ? "密钥已加密保存，其他设置未保存。请检查文件权限后重试。"
+                : "设置未保存，请检查本机存储权限和磁盘空间后重试。";
+            return;
+        }
+
+        PendingApiKey = string.Empty;
         _draft = committed;
         _host.SetCoordinateOverride(CoordinateOverride);
         _host.UpdatePreferences(committed);
         HasUnsavedChanges = false;
+        SaveBanner = active.BaseUrl.Length == 0 || active.Model.Length == 0
+            ? "设置已保存到本机，使用模型前请补全接口地址和模型名称。"
+            : "设置已保存到本机，尚未验证模型连接。";
 
         if (CoordinateOverride == CoordinateOverrideMode.Auto && !string.IsNullOrEmpty(active.BaseUrl))
         {
@@ -406,5 +445,9 @@ public sealed class SettingsViewModel : ViewModelBase
         HasUnsavedChanges = false;
     }
 
-    private void MarkDirty() => HasUnsavedChanges = true;
+    private void MarkDirty()
+    {
+        HasUnsavedChanges = true;
+        SaveBanner = _host.SettingsLoadWarning;
+    }
 }

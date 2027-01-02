@@ -130,7 +130,7 @@ public sealed class LiveAndRoutingTests
         var clock = new FakeNanoClock();
         try
         {
-            var store = new PreferenceStore(tempDir, clock);
+            using var store = new PreferenceStore(tempDir, clock);
             var prefs = new Preferences { MaxSteps = 18, Strict = true };
             await store.SaveAsync(prefs);
 
@@ -157,6 +157,79 @@ public sealed class LiveAndRoutingTests
                 Directory.Delete(tempDir, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public async Task SettingsAndOnboardingCanFinishInEitherOrderWithoutLosingTheProbeCache()
+    {
+        var dir = Directory.CreateTempSubdirectory("aircue-prefs-");
+        try
+        {
+            using var store = new PreferenceStore(dir.FullName);
+            Assert.False(store.LoadEnvelope().OnboardingCompleted);
+            var prefs = new Preferences { MaxSteps = 3, Strict = true };
+            await Task.WhenAll(
+                store.SaveSettingsAsync(prefs, CoordinateSpace.ImagePixels),
+                store.CompleteOnboardingAsync(),
+                store.RecordCoordinateSpaceProbeAsync("https://example.invalid/v1", ApiProtocol.Chat, "test-vision", CoordinateSpace.Norm1000));
+
+            using var reloaded = new PreferenceStore(dir.FullName);
+            var state = reloaded.LoadEnvelope();
+            Assert.True(state.OnboardingCompleted);
+            Assert.Equal(3, state.Preferences.MaxSteps);
+            Assert.True(state.Preferences.Strict);
+            Assert.Equal(CoordinateSpace.ImagePixels, state.CoordinateOverride);
+            Assert.Single(state.CoordinateSpaceCache);
+            await reloaded.SaveSettingsAsync(prefs, null);
+            await reloaded.SaveAsync(prefs with { MaxSteps = 6 });
+            state = store.LoadEnvelope();
+            Assert.True(state.OnboardingCompleted);
+            Assert.Equal(6, state.Preferences.MaxSteps);
+            Assert.Null(state.CoordinateOverride);
+            Assert.Single(state.CoordinateSpaceCache);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("{\"maxSteps\":6}")]
+    [InlineData("{\"schemaVersion\":1,\"preferences\":{\"maxSteps\":6}}")]
+    public async Task CompletingWizardPreservesExistingSettings(string legacy)
+    {
+        var dir = Directory.CreateTempSubdirectory("aircue-legacy-");
+        try
+        {
+            using var store = new PreferenceStore(dir.FullName);
+            await File.WriteAllTextAsync(store.PreferencesPath, legacy);
+            Assert.False(store.LoadEnvelope().OnboardingCompleted);
+            await store.CompleteOnboardingAsync();
+            using var restarted = new PreferenceStore(dir.FullName);
+            var state = restarted.LoadEnvelope();
+            Assert.True(state.OnboardingCompleted);
+            Assert.Equal(6, state.Preferences.MaxSteps);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"schemaVersion\":1}")]
+    [InlineData("{")]
+    [InlineData("{\"preferences\":null}")]
+    [InlineData("{\"preferences\":{\"providers\":[null]}}")]
+    [InlineData("{\"schemaVersion\":42,\"preferences\":{}}")]
+    public async Task SaveDoesNotOverwriteUnreadableSettings(string invalid)
+    {
+        var dir = Directory.CreateTempSubdirectory("aircue-invalid-");
+        try
+        {
+            using var store = new PreferenceStore(dir.FullName);
+            await File.WriteAllTextAsync(store.PreferencesPath, invalid);
+            await Assert.ThrowsAnyAsync<JsonException>(() => store.SaveSettingsAsync(new Preferences(), null));
+            await Assert.ThrowsAnyAsync<JsonException>(() => store.CompleteOnboardingAsync());
+            Assert.Equal(invalid, await File.ReadAllTextAsync(store.PreferencesPath));
+        }
+        finally { dir.Delete(recursive: true); }
     }
 
     [Fact]

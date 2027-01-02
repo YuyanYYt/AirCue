@@ -105,6 +105,7 @@ public sealed class OnboardingDoctorViewModel : ViewModelBase
     {
         ArgumentNullException.ThrowIfNull(host);
         _host = host;
+        if (host.SettingsLoadWarning.Length > 0) StatusText = host.SettingsLoadWarning;
     }
 
     /// <summary>Executes the 5-check Windows Doctor diagnostics.</summary>
@@ -185,7 +186,7 @@ public sealed class OnboardingDoctorViewModel : ViewModelBase
     public void GoBack() => CurrentStep--;
 
     /// <summary>Advances to the next wizard step or completes onboarding.</summary>
-    public void GoNextOrComplete()
+    public async Task GoNextOrCompleteAsync()
     {
         if (CurrentStep < 2)
         {
@@ -193,7 +194,17 @@ public sealed class OnboardingDoctorViewModel : ViewModelBase
             return;
         }
 
-        _host.CompleteOnboarding();
+        try
+        {
+            await _host.CompleteOnboardingAsync();
+        }
+        catch (Exception ex) when (AirCueAppHost.IsStorageFailure(ex))
+        {
+            StatusText = _host.SettingsLoadWarning.Length > 0
+                ? _host.SettingsLoadWarning
+                : "无法保存引导进度，请检查本机存储权限后重试。";
+            return;
+        }
         Completed?.Invoke(this, EventArgs.Empty);
     }
 }

@@ -136,7 +136,7 @@ public sealed partial class OnboardingDoctorView : UserControl
         _viewModel?.GoBack();
     }
 
-    private void OnNextClick(object sender, RoutedEventArgs e)
+    private async void OnNextClick(object sender, RoutedEventArgs e)
     {
         _ = sender;
         _ = e;
@@ -146,7 +146,15 @@ public sealed partial class OnboardingDoctorView : UserControl
         }
 
         bool enterDoctor = _viewModel.CurrentStep == 0;
-        _viewModel.GoNextOrComplete();
+        NextButton.IsEnabled = false;
+        try
+        {
+            await _viewModel.GoNextOrCompleteAsync();
+        }
+        finally
+        {
+            if (IsLoaded) NextButton.IsEnabled = true;
+        }
         if (enterDoctor && _viewModel.DoctorChecks.Count == 0)
         {
             OnRunDoctorClick(sender, e);
