@@ -1135,13 +1135,18 @@ struct InputExecutor {
         return event
     }
 
-    private func keyPair(_ code: CGKeyCode, flags: CGEventFlags = [], chars: [UInt16] = []) throws -> (CGEvent, CGEvent) {
+    private func keyPair(
+        _ code: CGKeyCode,
+        flags: CGEventFlags = [],
+        chars: [UInt16] = [],
+        upFlags: CGEventFlags? = nil
+    ) throws -> (CGEvent, CGEvent) {
         guard let down = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: origin, virtualKey: code, keyDown: false) else {
             throw DiveError("无法创建键盘事件。")
         }
         down.flags = flags
-        up.flags = flags
+        up.flags = upFlags ?? flags
         if !chars.isEmpty {
             chars.withUnsafeBufferPointer { buf in
                 down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
@@ -1149,6 +1154,368 @@ struct InputExecutor {
             }
         }
         return (down, up)
+    }
+
+    private nonisolated static let editableOrWebFocusedRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXWebArea",
+        "AXDateField", "AXTimeField", "AXSecureTextField"
+    ]
+
+    private nonisolated static let extendedNativeDwellControlRoles: Set<String> = [
+        "AXButton", "AXRadioButton", "AXCheckBox", "AXSwitch", "AXTab",
+        "AXIncrementor", "AXStepper", "AXSlider"
+    ]
+
+    private nonisolated static let keypadSingleDigitLabels: Set<String> = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"
+    ]
+
+    private nonisolated static let keypadOperatorLabels: Set<String> = [
+        "+", "-", "−", "×", "*", "÷", "/", "=", ".", "%", "ac", "c", "ce",
+        "加", "减", "乘", "除", "等于", "清除", "全部清除",
+        "add", "plus", "subtract", "minus", "multiply", "times", "divide", "equals", "equal", "clear", "all clear"
+    ]
+
+    /// Normalizes Unicode/fullwidth arithmetic symbols strictly for Apple Calculator
+    /// (`com.apple.calculator`) so keyboard-first dispatch maps directly onto hardware keypad keys.
+    /// Strictly leaves text untouched for every other bundle ID.
+    nonisolated static func normalizeCalculatorMathText(_ text: String, bundle: String) -> String {
+        guard bundle.trimmed.lowercased() == "com.apple.calculator", !text.isEmpty else {
+            return text
+        }
+        var out = String()
+        out.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x00D7, 0xFF0A, 0x22C5, 0x2715: out.append("*") // ×, ＊, ⋅, ✕
+            case 0x00F7, 0xFF0F, 0x2215: out.append("/")         // ÷, ／, ∕
+            case 0x2212, 0x2013, 0x2014, 0xFF0D: out.append("-") // −, –, —, －
+            case 0xFF0B: out.append("+")                         // ＋
+            case 0xFF1D: out.append("=")                         // ＝
+            case 0xFF08: out.append("(")                         // （
+            case 0xFF09: out.append(")")                         // ）
+            case 0xFF05: out.append("%")                         // ％
+            case 0xFF0E: out.append(".")                         // ．
+            case 0xFF0C: out.append(",")                         // ，
+            case 0x00A0, 0x3000: out.append(" ")                 // NBSP, ideographic space
+            case 0xFF10...0xFF19:                                // ０–９
+                if let digit = Unicode.Scalar(0x30 + (scalar.value - 0xFF10)) {
+                    out.unicodeScalars.append(digit)
+                }
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    /// Maps a single printable ASCII scalar (`0x20...0x7E`) to its macOS hardware `CGKeyCode`
+    /// and modifier flags (`[]` or `[.maskShift]` ONLY — never Command/Control/Option).
+    /// When `preferNumericKeypad` is true, digits and arithmetic operators use numeric keypad
+    /// keycodes with `flags = []` so they are immune to Shift-timing and IME state.
+    nonisolated static func nonEditableASCIIKeySpec(
+        for scalar: Unicode.Scalar,
+        preferNumericKeypad: Bool
+    ) -> (code: CGKeyCode, flags: CGEventFlags)? {
+        let v = scalar.value
+        guard v >= 0x20 && v <= 0x7E else { return nil }
+        if preferNumericKeypad {
+            switch v {
+            case 0x30: return (CGKeyCode(kVK_ANSI_Keypad0), [])        // 0 -> 82
+            case 0x31: return (CGKeyCode(kVK_ANSI_Keypad1), [])        // 1 -> 83
+            case 0x32: return (CGKeyCode(kVK_ANSI_Keypad2), [])        // 2 -> 84
+            case 0x33: return (CGKeyCode(kVK_ANSI_Keypad3), [])        // 3 -> 85
+            case 0x34: return (CGKeyCode(kVK_ANSI_Keypad4), [])        // 4 -> 86
+            case 0x35: return (CGKeyCode(kVK_ANSI_Keypad5), [])        // 5 -> 87
+            case 0x36: return (CGKeyCode(kVK_ANSI_Keypad6), [])        // 6 -> 88
+            case 0x37: return (CGKeyCode(kVK_ANSI_Keypad7), [])        // 7 -> 89
+            case 0x38: return (CGKeyCode(kVK_ANSI_Keypad8), [])        // 8 -> 91
+            case 0x39: return (CGKeyCode(kVK_ANSI_Keypad9), [])        // 9 -> 92
+            case 0x2E: return (CGKeyCode(kVK_ANSI_KeypadDecimal), [])  // . -> 65
+            case 0x2A: return (CGKeyCode(kVK_ANSI_KeypadMultiply), []) // * -> 67
+            case 0x2B: return (CGKeyCode(kVK_ANSI_KeypadPlus), [])     // + -> 69
+            case 0x2F: return (CGKeyCode(kVK_ANSI_KeypadDivide), [])   // / -> 75
+            case 0x2D: return (CGKeyCode(kVK_ANSI_KeypadMinus), [])    // - -> 78
+            case 0x3D: return (CGKeyCode(kVK_ANSI_KeypadEquals), [])   // = -> 81
+            default: break
+            }
+        }
+        switch v {
+        case 0x20: return (CGKeyCode(kVK_Space), [])
+        case 0x21: return (CGKeyCode(kVK_ANSI_1), .maskShift)            // !
+        case 0x22: return (CGKeyCode(kVK_ANSI_Quote), .maskShift)        // "
+        case 0x23: return (CGKeyCode(kVK_ANSI_3), .maskShift)            // #
+        case 0x24: return (CGKeyCode(kVK_ANSI_4), .maskShift)            // $
+        case 0x25: return (CGKeyCode(kVK_ANSI_5), .maskShift)            // %
+        case 0x26: return (CGKeyCode(kVK_ANSI_7), .maskShift)            // &
+        case 0x27: return (CGKeyCode(kVK_ANSI_Quote), [])                // '
+        case 0x28: return (CGKeyCode(kVK_ANSI_9), .maskShift)            // (
+        case 0x29: return (CGKeyCode(kVK_ANSI_0), .maskShift)            // )
+        case 0x2A: return (CGKeyCode(kVK_ANSI_8), .maskShift)            // *
+        case 0x2B: return (CGKeyCode(kVK_ANSI_Equal), .maskShift)        // +
+        case 0x2C: return (CGKeyCode(kVK_ANSI_Comma), [])                // ,
+        case 0x2D: return (CGKeyCode(kVK_ANSI_Minus), [])                // -
+        case 0x2E: return (CGKeyCode(kVK_ANSI_Period), [])               // .
+        case 0x2F: return (CGKeyCode(kVK_ANSI_Slash), [])                // /
+        case 0x30: return (CGKeyCode(kVK_ANSI_0), [])
+        case 0x31: return (CGKeyCode(kVK_ANSI_1), [])
+        case 0x32: return (CGKeyCode(kVK_ANSI_2), [])
+        case 0x33: return (CGKeyCode(kVK_ANSI_3), [])
+        case 0x34: return (CGKeyCode(kVK_ANSI_4), [])
+        case 0x35: return (CGKeyCode(kVK_ANSI_5), [])
+        case 0x36: return (CGKeyCode(kVK_ANSI_6), [])
+        case 0x37: return (CGKeyCode(kVK_ANSI_7), [])
+        case 0x38: return (CGKeyCode(kVK_ANSI_8), [])
+        case 0x39: return (CGKeyCode(kVK_ANSI_9), [])
+        case 0x3A: return (CGKeyCode(kVK_ANSI_Semicolon), .maskShift)    // :
+        case 0x3B: return (CGKeyCode(kVK_ANSI_Semicolon), [])            // ;
+        case 0x3C: return (CGKeyCode(kVK_ANSI_Comma), .maskShift)        // <
+        case 0x3D: return (CGKeyCode(kVK_ANSI_Equal), [])                // =
+        case 0x3E: return (CGKeyCode(kVK_ANSI_Period), .maskShift)       // >
+        case 0x3F: return (CGKeyCode(kVK_ANSI_Slash), .maskShift)        // ?
+        case 0x40: return (CGKeyCode(kVK_ANSI_2), .maskShift)            // @
+        case 0x41: return (CGKeyCode(kVK_ANSI_A), .maskShift)
+        case 0x42: return (CGKeyCode(kVK_ANSI_B), .maskShift)
+        case 0x43: return (CGKeyCode(kVK_ANSI_C), .maskShift)
+        case 0x44: return (CGKeyCode(kVK_ANSI_D), .maskShift)
+        case 0x45: return (CGKeyCode(kVK_ANSI_E), .maskShift)
+        case 0x46: return (CGKeyCode(kVK_ANSI_F), .maskShift)
+        case 0x47: return (CGKeyCode(kVK_ANSI_G), .maskShift)
+        case 0x48: return (CGKeyCode(kVK_ANSI_H), .maskShift)
+        case 0x49: return (CGKeyCode(kVK_ANSI_I), .maskShift)
+        case 0x4A: return (CGKeyCode(kVK_ANSI_J), .maskShift)
+        case 0x4B: return (CGKeyCode(kVK_ANSI_K), .maskShift)
+        case 0x4C: return (CGKeyCode(kVK_ANSI_L), .maskShift)
+        case 0x4D: return (CGKeyCode(kVK_ANSI_M), .maskShift)
+        case 0x4E: return (CGKeyCode(kVK_ANSI_N), .maskShift)
+        case 0x4F: return (CGKeyCode(kVK_ANSI_O), .maskShift)
+        case 0x50: return (CGKeyCode(kVK_ANSI_P), .maskShift)
+        case 0x51: return (CGKeyCode(kVK_ANSI_Q), .maskShift)
+        case 0x52: return (CGKeyCode(kVK_ANSI_R), .maskShift)
+        case 0x53: return (CGKeyCode(kVK_ANSI_S), .maskShift)
+        case 0x54: return (CGKeyCode(kVK_ANSI_T), .maskShift)
+        case 0x55: return (CGKeyCode(kVK_ANSI_U), .maskShift)
+        case 0x56: return (CGKeyCode(kVK_ANSI_V), .maskShift)
+        case 0x57: return (CGKeyCode(kVK_ANSI_W), .maskShift)
+        case 0x58: return (CGKeyCode(kVK_ANSI_X), .maskShift)
+        case 0x59: return (CGKeyCode(kVK_ANSI_Y), .maskShift)
+        case 0x5A: return (CGKeyCode(kVK_ANSI_Z), .maskShift)
+        case 0x5B: return (CGKeyCode(kVK_ANSI_LeftBracket), [])          // [
+        case 0x5C: return (CGKeyCode(kVK_ANSI_Backslash), [])            // \
+        case 0x5D: return (CGKeyCode(kVK_ANSI_RightBracket), [])         // ]
+        case 0x5E: return (CGKeyCode(kVK_ANSI_6), .maskShift)            // ^
+        case 0x5F: return (CGKeyCode(kVK_ANSI_Minus), .maskShift)        // _
+        case 0x60: return (CGKeyCode(kVK_ANSI_Grave), [])                // `
+        case 0x61: return (CGKeyCode(kVK_ANSI_A), [])
+        case 0x62: return (CGKeyCode(kVK_ANSI_B), [])
+        case 0x63: return (CGKeyCode(kVK_ANSI_C), [])
+        case 0x64: return (CGKeyCode(kVK_ANSI_D), [])
+        case 0x65: return (CGKeyCode(kVK_ANSI_E), [])
+        case 0x66: return (CGKeyCode(kVK_ANSI_F), [])
+        case 0x67: return (CGKeyCode(kVK_ANSI_G), [])
+        case 0x68: return (CGKeyCode(kVK_ANSI_H), [])
+        case 0x69: return (CGKeyCode(kVK_ANSI_I), [])
+        case 0x6A: return (CGKeyCode(kVK_ANSI_J), [])
+        case 0x6B: return (CGKeyCode(kVK_ANSI_K), [])
+        case 0x6C: return (CGKeyCode(kVK_ANSI_L), [])
+        case 0x6D: return (CGKeyCode(kVK_ANSI_M), [])
+        case 0x6E: return (CGKeyCode(kVK_ANSI_N), [])
+        case 0x6F: return (CGKeyCode(kVK_ANSI_O), [])
+        case 0x70: return (CGKeyCode(kVK_ANSI_P), [])
+        case 0x71: return (CGKeyCode(kVK_ANSI_Q), [])
+        case 0x72: return (CGKeyCode(kVK_ANSI_R), [])
+        case 0x73: return (CGKeyCode(kVK_ANSI_S), [])
+        case 0x74: return (CGKeyCode(kVK_ANSI_T), [])
+        case 0x75: return (CGKeyCode(kVK_ANSI_U), [])
+        case 0x76: return (CGKeyCode(kVK_ANSI_V), [])
+        case 0x77: return (CGKeyCode(kVK_ANSI_W), [])
+        case 0x78: return (CGKeyCode(kVK_ANSI_X), [])
+        case 0x79: return (CGKeyCode(kVK_ANSI_Y), [])
+        case 0x7A: return (CGKeyCode(kVK_ANSI_Z), [])
+        case 0x7B: return (CGKeyCode(kVK_ANSI_LeftBracket), .maskShift)  // {
+        case 0x7C: return (CGKeyCode(kVK_ANSI_Backslash), .maskShift)    // |
+        case 0x7D: return (CGKeyCode(kVK_ANSI_RightBracket), .maskShift) // }
+        case 0x7E: return (CGKeyCode(kVK_ANSI_Grave), .maskShift)        // ~
+        default: return nil
+        }
+    }
+
+    nonisolated static func isCalculatorBundle(_ bundle: String) -> Bool {
+        let b = bundle.trimmed.lowercased()
+        return b == "com.apple.calculator" || b.hasSuffix(".calculator")
+    }
+
+    private nonisolated static func isWebElectronOrSpreadsheetBundle(_ bundle: String) -> Bool {
+        let b = bundle.trimmed.lowercased()
+        guard !b.isEmpty else { return false }
+        return Self.webElectronSpreadsheetBundlePrefixes.contains {
+            b == $0 || b.hasPrefix($0 + ".") || b.hasPrefix($0)
+        }
+    }
+
+    private nonisolated static func isCalculatorIdentity(bundle: String, appName: String) -> Bool {
+        if Self.isCalculatorBundle(bundle) { return true }
+        guard !Self.isWebElectronOrSpreadsheetBundle(bundle) else { return false }
+        let nameLower = appName.trimmed.lowercased()
+        return nameLower == "calculator" || nameLower == "计算器"
+    }
+
+    private nonisolated static func hasPositiveNumericKeypad(
+        in ax: AXContext,
+        displayBounds: CGRect
+    ) -> Bool {
+        guard let winFrame = ax.windowFrame,
+              !ax.items.isEmpty,
+              (TurboPrivacyPolicy.isRuntimeUnrestricted || !ax.secure),
+              ax.focusedRole != "AXWebArea",
+              !ax.focusedInsideWebArea,
+              ax.webAreaFrame == nil,
+              !TextInputGate.nonEditableContainerRoles.contains(ax.focusedRole),
+              ax.focusedRole != "AXCell" else {
+            return false
+        }
+        let scope = winFrame.intersection(displayBounds)
+        guard !scope.isNull, !scope.isEmpty else { return false }
+        if ax.items.contains(where: {
+            $0.role == "AXWebArea" || $0.role == "AXLink" || $0.role == "AXOutline" || $0.role == "AXBrowser"
+        }) {
+            return false
+        }
+        var foundDigits = Set<String>()
+        var foundOperators = Set<String>()
+        for item in ax.items where !item.windowControl && item.canPress && item.role == "AXButton" {
+            guard scope.insetBy(dx: -4, dy: -4).contains(item.frame.center) else { continue }
+            let raw = item.label.trimmed
+            guard !raw.isEmpty, raw.count <= 12 else { continue }
+            let lower = raw.lowercased()
+            if Self.keypadSingleDigitLabels.contains(lower) {
+                foundDigits.insert(lower)
+            } else if Self.keypadOperatorLabels.contains(lower) {
+                foundOperators.insert(lower)
+            }
+        }
+        return foundDigits.count >= 6 && foundOperators.count >= 2
+    }
+
+    private nonisolated static func isStrictASCIIArithmeticText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        var hasDigitOrOperator = false
+        for scalar in text.unicodeScalars {
+            guard scalar.isASCII else { return false }
+            switch scalar.value {
+            case 0x30...0x39,
+                 0x2B, 0x2D, 0x2A, 0x2F, 0x3D, 0x2E, 0x28, 0x29, 0x25: // + - * / = . ( ) %
+                hasDigitOrOperator = true
+            case 0x2C, 0x20: // , space
+                break
+            default:
+                return false
+            }
+        }
+        return hasDigitOrOperator
+    }
+
+    private nonisolated static func nonEditablePerKeyScalars(
+        from text: String,
+        stripFormattingSpaces: Bool
+    ) -> [Unicode.Scalar] {
+        let raw = Array(text.unicodeScalars)
+        guard stripFormattingSpaces else { return raw }
+        let hasNonSpace = raw.contains { $0.value != 0x20 }
+        guard hasNonSpace else { return raw }
+        return raw.filter { $0.value != 0x20 }
+    }
+
+    /// True ONLY when the focused surface is non-editable & non-web (never editable text fields,
+    /// editable `AXCell`, date/time/secure fields, or any `AXWebArea`), the target is a verified
+    /// calculator/numeric-keypad window (never untrusted `windowTitle`), AND the payload is strict
+    /// ASCII arithmetic so non-calculator apps never hijack numeric/OTP/formula strings.
+    nonisolated static func shouldUseNonEditablePerKeyDispatch(
+        normalizedText: String,
+        in frame: Observation
+    ) -> Bool {
+        guard DesktopText.isPurePrintableASCII(normalizedText) else { return false }
+        guard !ActionFeedback.isEditableTextTarget(in: frame.ax),
+              !TextInputGate.isEditableFocus(in: frame, secureEventInput: false),
+              !Self.editableOrWebFocusedRoles.contains(frame.ax.focusedRole),
+              frame.ax.focusedRole != kAXSecureTextFieldSubrole,
+              frame.ax.focusedIsEditable != true,
+              !frame.ax.focusedInsideWebArea,
+              frame.ax.webAreaFrame == nil,
+              !frame.ax.items.contains(where: { $0.role == "AXWebArea" }) else {
+            return false
+        }
+        let isKeypadTarget = Self.isCalculatorIdentity(bundle: frame.bundle, appName: frame.name)
+            || TextInputGate.hasPositiveNumericKeypad(in: frame)
+        return isKeypadTarget && Self.isStrictASCIIArithmeticText(normalizedText)
+    }
+
+    private nonisolated static func shouldUseNonEditablePerKeyDispatchOnDisplay(
+        normalizedText: String,
+        bundle: String,
+        appName: String,
+        ax: AXContext,
+        displayBounds: CGRect
+    ) -> Bool {
+        guard DesktopText.isPurePrintableASCII(normalizedText) else { return false }
+        guard !ActionFeedback.isEditableTextTarget(in: ax),
+              !Self.editableOrWebFocusedRoles.contains(ax.focusedRole),
+              ax.focusedRole != kAXSecureTextFieldSubrole,
+              ax.focusedIsEditable != true,
+              !ax.focusedInsideWebArea,
+              ax.webAreaFrame == nil,
+              !ax.items.contains(where: { $0.role == "AXWebArea" }) else {
+            return false
+        }
+        let isKeypadTarget = Self.isCalculatorIdentity(bundle: bundle, appName: appName)
+            || Self.hasPositiveNumericKeypad(in: ax, displayBounds: displayBounds)
+        return isKeypadTarget && Self.isStrictASCIIArithmeticText(normalizedText)
+    }
+
+    /// True when a native stealth click targets a Calculator bundle or a non-editable pressable
+    /// native control (`AXButton`, `AXRadioButton`, `AXCheckBox`, `AXSwitch`, `AXTab`,
+    /// `AXIncrementor`, `AXStepper`, `AXSlider`), selecting the 13ms `.nativeControlSubFrame`
+    /// budget while preserving 5.5ms `.nativeSubFrame` for general native clicks.
+    nonisolated static func shouldPreferExtendedNativeDwell(
+        bundle: String,
+        resolvedHit: AXItem?
+    ) -> Bool {
+        if Self.isCalculatorBundle(bundle) {
+            return true
+        }
+        guard resolvedHit?.isEditableInput != true,
+              let role = resolvedHit?.role else {
+            return false
+        }
+        return Self.extendedNativeDwellControlRoles.contains(role)
+    }
+
+    /// Builds per-character hardware `CGEvent` keyDown/keyUp pairs without emitting any standalone
+    /// `flagsChanged` modifier tap (preserving active IME state). Each `keyUp` clears aggregate
+    /// modifier flags (`[]`), and formatting ASCII spaces (`0x20`) are skipped for arithmetic
+    /// keypad strings so Full-Keyboard-Access focused buttons are never triggered accidentally.
+    func nonEditablePerKeyEvents(
+        for text: String,
+        preferNumericKeypad: Bool = true
+    ) throws -> [(down: CGEvent, up: CGEvent)] {
+        let scalars = Self.nonEditablePerKeyScalars(
+            from: text,
+            stripFormattingSpaces: preferNumericKeypad && Self.isStrictASCIIArithmeticText(text)
+        )
+        var pairs = [(down: CGEvent, up: CGEvent)]()
+        pairs.reserveCapacity(scalars.count)
+        for scalar in scalars {
+            guard let spec = Self.nonEditableASCIIKeySpec(for: scalar, preferNumericKeypad: preferNumericKeypad) else {
+                throw DiveError("包含无法映射为单键事件的字符。")
+            }
+            let pair = try keyPair(
+                spec.code,
+                flags: spec.flags,
+                chars: [UInt16(scalar.value)],
+                upFlags: []
+            )
+            pairs.append((down: pair.0, up: pair.1))
+        }
+        return pairs
     }
 
     private static func mouseTypes(for button: CGMouseButton) -> (
@@ -2354,9 +2721,14 @@ struct InputExecutor {
             )
             if ultraFast && stealthEligible && StealthClickEligibility.isPhysicalMouseStill() {
                 try Task.checkCancellation()
+                let shouldExtendNativeDwell = Self.shouldPreferExtendedNativeDwell(
+                    bundle: frame.bundle,
+                    resolvedHit: resolvedClickHit
+                )
                 let budget = StealthClickTimingBudget.budget(
                     isWebOrElectron: needsWebRestoreMargin,
-                    fallbackPromoted: false
+                    fallbackPromoted: false,
+                    preferExtendedNativeDwell: shouldExtendNativeDwell
                 )
                 let (moveEv, movePayload) = mouseEvent(.mouseMoved, clickPoint)
                 let (downEv, downPayload) = mouseEvent(spec.down, clickPoint, button: spec.button, buttonNumber: spec.number, count: 1)
@@ -2786,8 +3158,10 @@ struct InputExecutor {
             return "已派发按键，等待核对"
 
         case .text:
-            guard let text = a.text else { throw DiveError("没有要输入的文字。") }
-            guard !text.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }) else {
+            guard let rawText = a.text else { throw DiveError("没有要输入的文字。") }
+            let normalizedText = Self.normalizeCalculatorMathText(rawText, bundle: frame.bundle)
+            guard !normalizedText.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }),
+                  !normalizedText.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
                 throw DiveError("输入文本包含非法换行控制字符，已阻止发送。")
             }
             if TurboPrivacyPolicy.isPrivacyEnforced {
@@ -2795,10 +3169,104 @@ struct InputExecutor {
                     throw DiveError("安全输入已开启，无法继续。")
                 }
             }
-            let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
-            let parts = desktopText.segments(for: text)
-            let delay = desktopText.chunkDelay
             let hoistPreflight = SpeedProfile.current == .ultraFast
+            if Self.shouldUseNonEditablePerKeyDispatch(normalizedText: normalizedText, in: frame) {
+                let scalars = Self.nonEditablePerKeyScalars(
+                    from: normalizedText,
+                    stripFormattingSpaces: true
+                )
+                var keyEntries = [(scalar: Unicode.Scalar, spec: (code: CGKeyCode, flags: CGEventFlags))]()
+                keyEntries.reserveCapacity(scalars.count)
+                for scalar in scalars {
+                    guard let spec = Self.nonEditableASCIIKeySpec(for: scalar, preferNumericKeypad: true) else {
+                        throw DiveError("输入文本包含非法控制字符，已阻止发送。")
+                    }
+                    keyEntries.append((scalar: scalar, spec: spec))
+                }
+                if hoistPreflight {
+                    try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+                    try ready(frame, requiresTextFocus: true)
+                    try LiveDispatchGate.checkCommit()
+                }
+                for (index, entry) in keyEntries.enumerated() {
+                    // Set modifier flags on keyDown alongside 1-char Unicode and clear aggregate
+                    // flags (`upFlags: []`) on keyUp; never emit standalone flagsChanged(kVK_Shift)
+                    // taps that toggle IME state.
+                    let pair = try keyPair(
+                        entry.spec.code,
+                        flags: entry.spec.flags,
+                        chars: [UInt16(entry.scalar.value)],
+                        upFlags: []
+                    )
+                    do {
+                        if hoistPreflight {
+                            if index == 0 {
+                                try LiveDispatchGate.checkCommit()
+                            } else {
+                                guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+                                      (!TurboPrivacyPolicy.isPrivacyEnforced || !frame.ax.secure) else {
+                                    throw DiveError("检测到安全输入，已中止键入。")
+                                }
+                                guard !AudioInputGuard.shared.isScreenLocked else {
+                                    throw DiveError("屏幕已锁定，已中止键入。")
+                                }
+                                guard !held else {
+                                    throw DiveError("按键或鼠标仍被按住，未派发操作。")
+                                }
+                                if virtualInput.isLiveHardware && frame.pid > 0 {
+                                    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                                    guard front == frame.pid || (frame.isIsolatedUnderlay && front == getpid()) else {
+                                        throw TargetMoved.beforeDispatch
+                                    }
+                                }
+                                if let inputGeneration, let gate = LiveDispatchGate.current, gate.generation != inputGeneration {
+                                    throw TargetMoved.beforeDispatch
+                                }
+                                try LiveDispatchGate.checkCommit()
+                            }
+                        } else {
+                            try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
+                            try ready(frame, requiresTextFocus: true)
+                            try LiveDispatchGate.checkCommit()
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if index > 0 {
+                            throw PartialTextInterruptedError(
+                                dispatchedChars: index,
+                                totalChars: keyEntries.count,
+                                dispatchedSegments: index,
+                                totalSegments: keyEntries.count
+                            )
+                        }
+                        throw error
+                    }
+                    if index == 0 { onBeforeFirstSendEvent?() }
+                    try post(pair.0, frame)
+                    try post(pair.1, frame)
+                    if index + 1 < keyEntries.count {
+                        do {
+                            try await Task.sleep(for: .milliseconds(2))
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            throw PartialTextInterruptedError(
+                                dispatchedChars: index + 1,
+                                totalChars: keyEntries.count,
+                                dispatchedSegments: index + 1,
+                                totalSegments: keyEntries.count
+                            )
+                        }
+                    }
+                }
+                try await pacing.waitEffectiveQuietPeriod(.keyboard)
+                return "已输入 \(normalizedText.count) 个字符，等待核对"
+            }
+
+            let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
+            let parts = desktopText.segments(for: normalizedText)
+            let delay = desktopText.chunkDelay
             if hoistPreflight {
                 try await LiveDispatchGate.beforeInput(frame, at: nil, since: inputGeneration)
                 try ready(frame, requiresTextFocus: true)
@@ -2826,7 +3294,7 @@ struct InputExecutor {
                     if index > 0 {
                         let dispatchedSegments = index
                         let dispatchedChars = String(decoding: parts.prefix(dispatchedSegments).joined(), as: UTF16.self).count
-                        let totalChars = text.count
+                        let totalChars = normalizedText.count
                         throw PartialTextInterruptedError(
                             dispatchedChars: min(dispatchedChars, totalChars),
                             totalChars: totalChars,
@@ -2847,7 +3315,7 @@ struct InputExecutor {
                     } catch {
                         let dispatchedSegments = index + 1
                         let dispatchedChars = String(decoding: parts.prefix(dispatchedSegments).joined(), as: UTF16.self).count
-                        let totalChars = text.count
+                        let totalChars = normalizedText.count
                         throw PartialTextInterruptedError(
                             dispatchedChars: min(dispatchedChars, totalChars),
                             totalChars: totalChars,
@@ -2858,7 +3326,7 @@ struct InputExecutor {
                 }
             }
             try await pacing.waitEffectiveQuietPeriod(.keyboard)
-            return "已输入 \(text.count) 个字符，等待核对"
+            return "已输入 \(normalizedText.count) 个字符，等待核对"
 
         case .pasteText:
             guard let text = a.text, !text.isEmpty else {
@@ -3208,7 +3676,7 @@ struct InputExecutor {
                 }) ?? ax.items.first(where: {
                     ($0.role == "AXLink" || $0.role == "AXWebArea") && $0.frame.contains(point)
                 }) ?? ax.items.first(where: {
-                    $0.role == "AXButton" && $0.frame.contains(point)
+                    Self.extendedNativeDwellControlRoles.contains($0.role) && $0.frame.contains(point)
                 })
             }
             let spec = Self.mouseTypes(for: buttonName)
@@ -3237,9 +3705,14 @@ struct InputExecutor {
                 isEditorBlurToButton: isEditorBlurToButtonDisp
             )
             if ultraFastDisp && stealthEligibleDisp && StealthClickEligibility.isPhysicalMouseStill() {
+                let shouldExtendNativeDwellDisp = Self.shouldPreferExtendedNativeDwell(
+                    bundle: displayBundle,
+                    resolvedHit: resolvedDisplayHit
+                )
                 let budget = StealthClickTimingBudget.budget(
                     isWebOrElectron: isWebDisp,
-                    fallbackPromoted: false
+                    fallbackPromoted: false,
+                    preferExtendedNativeDwell: shouldExtendNativeDwellDisp
                 )
                 let (moveEv, movePayload) = mouseEvent(.mouseMoved, point)
                 let (downEv, downPayload) = mouseEvent(spec.down, point, button: spec.button, buttonNumber: spec.number, count: 1)
@@ -3624,12 +4097,102 @@ struct InputExecutor {
             return "已派发快捷键"
 
         case .text, .search:
-            guard let text = a.text, !text.isEmpty else { throw DiveError("没有要输入的文字。") }
-            guard !text.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }) else {
+            guard let rawText = a.text, !rawText.isEmpty else { throw DiveError("没有要输入的文字。") }
+            let runningApp = pid > 0 ? NSRunningApplication(processIdentifier: pid) : nil
+            let displayBundle = runningApp?.bundleIdentifier ?? ""
+            let displayAppName = runningApp?.localizedName ?? ""
+            let normalizedText = Self.normalizeCalculatorMathText(rawText, bundle: displayBundle)
+            guard !normalizedText.contains(where: { $0.isNewline || $0 == "\u{2028}" || $0 == "\u{2029}" }),
+                  !normalizedText.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
                 throw DiveError("输入文本包含非法换行控制字符，已阻止发送。")
             }
+            if a.kind == .text,
+               Self.shouldUseNonEditablePerKeyDispatchOnDisplay(
+                   normalizedText: normalizedText,
+                   bundle: displayBundle,
+                   appName: displayAppName,
+                   ax: ax,
+                   displayBounds: displayBounds
+               ) {
+                let scalars = Self.nonEditablePerKeyScalars(
+                    from: normalizedText,
+                    stripFormattingSpaces: true
+                )
+                var keyEntries = [(scalar: Unicode.Scalar, spec: (code: CGKeyCode, flags: CGEventFlags))]()
+                keyEntries.reserveCapacity(scalars.count)
+                for scalar in scalars {
+                    guard let spec = Self.nonEditableASCIIKeySpec(for: scalar, preferNumericKeypad: true) else {
+                        throw DiveError("输入文本包含非法控制字符，已阻止发送。")
+                    }
+                    keyEntries.append((scalar: scalar, spec: spec))
+                }
+                let inputGeneration = LiveDispatchGate.current?.generation
+                try await LiveDispatchGate.beforeInput(since: inputGeneration)
+                for (index, entry) in keyEntries.enumerated() {
+                    do {
+                        try Task.checkCancellation()
+                        if TurboPrivacyPolicy.isPrivacyEnforced {
+                            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !ax.secure else {
+                                throw DiveError("检测到安全输入，已中止键入。")
+                            }
+                        }
+                        guard !AudioInputGuard.shared.isScreenLocked else {
+                            throw DiveError("屏幕已锁定，已中止键入。")
+                        }
+                        guard !held else {
+                            throw DiveError("按键或鼠标仍被按住，未派发操作。")
+                        }
+                        if virtualInput.isLiveHardware && pid > 0 {
+                            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                                throw TargetMoved.beforeDispatch
+                            }
+                        }
+                        if let inputGeneration, let gate = LiveDispatchGate.current, gate.generation != inputGeneration {
+                            throw TargetMoved.beforeDispatch
+                        }
+                        try LiveDispatchGate.checkCommit()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if index > 0 {
+                            throw PartialTextInterruptedError(
+                                dispatchedChars: index,
+                                totalChars: keyEntries.count,
+                                dispatchedSegments: index,
+                                totalSegments: keyEntries.count
+                            )
+                        }
+                        throw error
+                    }
+                    if index == 0 { onBeforeFirstSendEvent?() }
+                    let pair = try keyPair(
+                        entry.spec.code,
+                        flags: entry.spec.flags,
+                        chars: [UInt16(entry.scalar.value)],
+                        upFlags: []
+                    )
+                    try post(pair.0)
+                    try post(pair.1)
+                    if index + 1 < keyEntries.count {
+                        do {
+                            try await Task.sleep(for: .milliseconds(2))
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            throw PartialTextInterruptedError(
+                                dispatchedChars: index + 1,
+                                totalChars: keyEntries.count,
+                                dispatchedSegments: index + 1,
+                                totalSegments: keyEntries.count
+                            )
+                        }
+                    }
+                }
+                try await pacing.waitEffectiveQuietPeriod(.keyboard)
+                return "已输入 \(normalizedText.count) 个字符"
+            }
             let desktopText = DesktopText(textEventMilliseconds: pacing.config.textEventMilliseconds)
-            let parts = desktopText.segments(for: text)
+            let parts = desktopText.segments(for: normalizedText)
             let delay = desktopText.chunkDelay
             for (index, chars) in parts.enumerated() {
                 try Task.checkCancellation()
@@ -3648,7 +4211,7 @@ struct InputExecutor {
                 for event in enter { try post(event) }
             }
             try await pacing.waitEffectiveQuietPeriod(.keyboard)
-            return "已输入 \(text.count) 个字符"
+            return "已输入 \(normalizedText.count) 个字符"
 
         default:
             throw DiveError("不支持在全屏 WebRTC 模式下直接执行 \(a.kind.rawValue)。")

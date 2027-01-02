@@ -297,6 +297,125 @@ enum WindowFrames {
             return match && seen.insert(app.processID).inserted
         }
     }
+    /// Strips 1..N px trailing right/bottom black letterbox bands occasionally padded by
+    /// `SCScreenshotManager.captureImage` when `displaySize` aspect differs slightly from `targetSize`,
+    /// then rescales the active content via `scaleCGImageFast` (`vImageScale_ARGB8888`, `sRGB` `BGRA8888`)
+    /// so `Picture.luma` stays on its zero-copy fast path.
+    nonisolated static func stripBlackLetterboxIfNeeded(
+        _ cg: CGImage,
+        displaySize: CGSize,
+        targetSize: CGSize
+    ) -> CGImage {
+        guard cg.width >= 8, cg.height >= 8,
+              displaySize.width.isFinite, displaySize.height.isFinite,
+              displaySize.width > 0, displaySize.height > 0,
+              targetSize.width.isFinite, targetSize.height.isFinite,
+              targetSize.width <= 32768, targetSize.height <= 32768 else {
+            return cg
+        }
+        let dispW = Double(displaySize.width)
+        let dispH = Double(displaySize.height)
+        let scale = min(Double(cg.width) / dispW, Double(cg.height) / dispH)
+        guard scale.isFinite, scale > 0 else { return cg }
+        let activeW = min(cg.width, max(1, Int((dispW * scale).rounded())))
+        let activeH = min(cg.height, max(1, Int((dispH * scale).rounded())))
+        guard activeW < cg.width || activeH < cg.height else {
+            return cg
+        }
+
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        func stripSamplesAreBlack(_ rect: CGRect) -> Bool {
+            let sw = Int(rect.width)
+            let sh = Int(rect.height)
+            guard sw > 0, sh > 0 else { return true }
+            if sw * sh <= 131_072, let strip = cg.cropping(to: rect) {
+                var buf = [UInt8](repeating: 255, count: sw * sh * 4)
+                let drew = buf.withUnsafeMutableBytes { raw -> Bool in
+                    guard let base = raw.baseAddress,
+                          let ctx = CGContext(
+                              data: base,
+                              width: sw,
+                              height: sh,
+                              bitsPerComponent: 8,
+                              bytesPerRow: sw * 4,
+                              space: cs,
+                              bitmapInfo: bitmapInfo
+                          ) else {
+                        return false
+                    }
+                    ctx.interpolationQuality = .none
+                    ctx.setBlendMode(.copy)
+                    ctx.draw(strip, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+                    return true
+                }
+                guard drew else { return false }
+                var ys = Array(stride(from: 0, to: sh, by: max(1, sh / 32)))
+                if ys.last != sh - 1 { ys.append(sh - 1) }
+                var xs = Array(stride(from: 0, to: sw, by: max(1, sw / 32)))
+                if xs.last != sw - 1 { xs.append(sw - 1) }
+                for y in ys {
+                    let rowOff = y * sw * 4
+                    for x in xs {
+                        let off = rowOff + x * 4
+                        if buf[off] > 4 || buf[off + 1] > 4 || buf[off + 2] > 4 {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            var ys = Array(stride(from: 0, to: sh, by: max(1, sh / 16)))
+            if ys.last != sh - 1 { ys.append(sh - 1) }
+            var xs = Array(stride(from: 0, to: sw, by: max(1, sw / 16)))
+            if xs.last != sw - 1 { xs.append(sw - 1) }
+            var px = [UInt8](repeating: 255, count: 4)
+            for y in ys {
+                for x in xs {
+                    let ptRect = CGRect(x: Int(rect.minX) + x, y: Int(rect.minY) + y, width: 1, height: 1)
+                    guard let dot = cg.cropping(to: ptRect) else { return false }
+                    let ok = px.withUnsafeMutableBytes { raw -> Bool in
+                        guard let base = raw.baseAddress,
+                              let ctx = CGContext(
+                                  data: base,
+                                  width: 1,
+                                  height: 1,
+                                  bitsPerComponent: 8,
+                                  bytesPerRow: 4,
+                                  space: cs,
+                                  bitmapInfo: bitmapInfo
+                              ) else {
+                            return false
+                        }
+                        ctx.interpolationQuality = .none
+                        ctx.setBlendMode(.copy)
+                        ctx.draw(dot, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                        return true
+                    }
+                    guard ok, px[0] <= 4, px[1] <= 4, px[2] <= 4 else { return false }
+                }
+            }
+            return true
+        }
+
+        if activeW < cg.width {
+            let rightRect = CGRect(x: activeW, y: 0, width: cg.width - activeW, height: activeH)
+            guard stripSamplesAreBlack(rightRect) else { return cg }
+        }
+        if activeH < cg.height {
+            let bottomRect = CGRect(x: 0, y: activeH, width: cg.width, height: cg.height - activeH)
+            guard stripSamplesAreBlack(bottomRect) else { return cg }
+        }
+
+        guard let cropped = cg.cropping(to: CGRect(x: 0, y: 0, width: activeW, height: activeH)) else {
+            return cg
+        }
+        let dstW = (targetSize.width.isFinite && targetSize.width >= 2) ? Int(targetSize.width.rounded()) : cg.width
+        let dstH = (targetSize.height.isFinite && targetSize.height >= 2) ? Int(targetSize.height.rounded()) : cg.height
+        return scaleCGImageFast(cropped, toWidth: dstW, height: dstH) ?? cropped
+    }
+
     static func captureDesktop(display:SCDisplay,available:SCShareableContent,excludedWindows:[SCWindow],
                                onlyWindow:SCWindow?=nil,ownApps precomputedOwnApps:[SCRunningApplication]?=nil,
                                size:(width:Int,height:Int),
@@ -329,8 +448,13 @@ enum WindowFrames {
                 : SCContentFilter(display:display,excludingWindows:excludedWindows)
         }
         let routePrefix = onlyWindow != nil ? "SC.underlay" : "SC.desktop"
+        let displaySize = (display.frame.width > 0 && display.frame.height > 0)
+            ? display.frame.size
+            : CGSize(width: display.width, height: display.height)
+        let targetSize = CGSize(width: size.width, height: size.height)
         do {
-            let shot=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:configuration())
+            let rawShot=try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:configuration())
+            let shot=stripBlackLetterboxIfNeeded(rawShot,displaySize:displaySize,targetSize:targetSize)
             if usable(shot) {return (shot,routePrefix,false)}
         } catch {
             guard DesktopCapture.transientCaptureError(error as NSError) != nil else {throw error}
@@ -784,13 +908,13 @@ final class FrameSlot: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Se
 }
 
 /// Persistent zero-copy display `SCStream` (`420f`) 4-slot ring buffer with adaptive rate control
-/// (`0 Hz` stopped/idle, `3 Hz` listening, `15 Hz` active task), lazy `VTCreateCGImageFromCVPixelBuffer`
+/// (`0 Hz` stopped/idle, `3 Hz` listening, `30 Hz` active task), lazy `VTCreateCGImageFromCVPixelBuffer`
 /// materialization, `Accelerate` `vImageScale_Planar8` Plane-0 `320×200` luma extraction, and
 /// synchronous privacy purge on lock, secure input, vault/blocked app switch, and display/space change.
 final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unchecked Sendable {
     static let stoppedRateHz: Double = 0
     static let listeningRateHz: Double = 3
-    static let activeTaskRateHz: Double = 15
+    static let activeTaskRateHz: Double = 30
     static let slotCount = 4
 
     private struct RingSlot {
@@ -1068,7 +1192,7 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
         }
     }
 
-    /// Adaptive frame rate control (`0 Hz` stops stream cleanly; `3 Hz` listening; `15 Hz` active task).
+    /// Adaptive frame rate control (`0 Hz` stops stream cleanly; `3 Hz` listening; `30 Hz` active task).
     func setRate(hz: Double) async {
         let normalized = (hz.isFinite && hz > 0) ? hz : 0
         let target = lock.withLock { () -> StreamTarget? in
@@ -1281,6 +1405,30 @@ final class DisplayFrameRing: NSObject, SCStreamDelegate, SCStreamOutput, @unche
             }
             try? newStream.removeStreamOutput(self, type: .screen)
             try? await newStream.stopCapture()
+        }
+    }
+
+    nonisolated func canServe(displayID: CGDirectDisplayID, bounds: CGRect, minWidth: Int, minHeight: Int) -> Bool {
+        lock.withLock {
+            guard stream != nil, activeRateHz > 0, let target = activeTarget else { return false }
+            return target.displayID == displayID
+                && target.bounds.close(to: bounds, tolerance: 1.0)
+                && target.size.width >= minWidth
+                && target.size.height >= minHeight
+        }
+    }
+
+    /// Advances `minTimestampNs` monotonically to `ticks` without wiping slots captured at or after `ticks`.
+    nonisolated func advanceMinTimestamp(to ticks: UInt64) {
+        lock.withLock {
+            if ticks > minTimestampNs {
+                minTimestampNs = ticks
+            }
+            for i in slots.indices {
+                if let slot = slots[i], slot.capturedNs < minTimestampNs {
+                    slots[i] = nil
+                }
+            }
         }
     }
 

@@ -4,13 +4,14 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 
-/// Wave 22 (CP5.4.2 / CP5.4.3 Verification Suite)
-/// Offline, deterministic regression tests covering all 5 pillars:
+/// Wave 22 (CP5.4.2 / CP5.4.3 / CP5.4.4 Verification Suite)
+/// Offline, deterministic regression tests covering all 6 pillars:
 /// 1. Zero-Tap Cursor Restore & Smooth Glide (`StealthClickEligibility`, `StealthPointerRestore`, `ClickTiming`, `InputExecutor.magneticSmallControlSnap`)
 /// 2. Confirm Gate Precision (`ConfirmKeyTapStateMachine` G1–G4, `IrreversibleActionClassifier`, `ConfirmTargetFingerprint.verify`, `Session.isBrowserAddressBarNavigation`, `Session.SurfaceCommitContext`)
 /// 3. Real Dropdown Fixes (`ActionFeedback.isEditableTextTarget`, `Evidence.canAdvanceImmediately`, `ActionFeedback.collect`, `detectComboboxBlurWithoutSelection`, `DropdownOptionSnap.snapLeftPaddingIfEligible`, `ProgressGuard`)
 /// 4. Non-Fabrication Prompt & DualBrain Gate (`ModelClient.directive`, `ModelClient.berserkSlimDirective`, `ModelClient.message0StaticDelta`, `DirectorBrainClient.isProtectedUserGateQuestion`)
 /// 5. CP5.4.3 Luma Parity, Confirmed-Commit Settle & Pre-Capsule Freshness (`Picture.luma`, `DisplayFrameRing.extractLuma320x200`, `ActionFeedback.collect(..., isConfirmedCommit:)`, `ConfirmTargetFingerprint.isPreCapsuleControlCompatible`, `ConfirmTargetFingerprint.verify`)
+/// 6. CP5.4.4 Calculator Keyboard-First, Letterbox Crop, Cross-Route Guard, Goal App-List, WorkingMemory Carryover & Semantic RETURN Gate (`WindowFrames.stripBlackLetterboxIfNeeded`, `DisplayFrameRing`, `ActionFeedback.isCrossStreamDesktopRoute`, `InputExecutor`, `StealthClickTimingBudget`, `ModelClient`, `AppTarget`, `ConversationWorkingMemory`, `Session.shouldClassifyPlainReturnAsSending`)
 @MainActor
 enum LiveWave22CP542Tests {
     private static func check(_ condition: Bool, _ message: String) throws {
@@ -23,7 +24,8 @@ enum LiveWave22CP542Tests {
         try await test3Pillar3DropdownAndProgressGuardFixes()
         try test4Pillar4NonFabricationPromptAndDualBrainGate()
         try await test5Pillar5LumaParityCommitSettleAndPreCapsuleFreshness()
-        print("PASS LiveWave22CP542Tests (5 CP5.4.2/CP5.4.3 Stealth-Restore, Confirm-Gate, Dropdown, Non-Fabrication & Luma/Commit/Freshness Pillars)")
+        try test6Pillar6CP544CalculatorKeyboardSemanticGateAndMemory()
+        print("PASS LiveWave22CP542Tests (6 CP5.4.2/CP5.4.3/CP5.4.4 Stealth-Restore, Confirm-Gate, Dropdown, Non-Fabrication, Luma/Commit/Freshness & Calculator/Semantic-RETURN/Memory Pillars)")
     }
 
     // MARK: - Synthetic Observation & Image Helpers
@@ -801,5 +803,534 @@ enum LiveWave22CP542Tests {
         )
         try check(nestedTextVerify.ok,
                   "same-size/nested AXButton('确认') -> AXStaticText('确认', 40x20) with patchMatches=true must still succeed")
+    }
+
+    // MARK: - Pillar 6: CP5.4.4 Letterbox Crop, Cross-Route Guard, Calculator Keyboard-First, Berserk App-List, Memory Carryover & Semantic RETURN Gate
+
+    private static func test6Pillar6CP544CalculatorKeyboardSemanticGateAndMemory() throws {
+        // 6A. Letterbox Crop & 30Hz Ring (WindowFrames & DisplayFrameRing)
+        let lbW = 1554, lbH = 1008
+        let displaySize = CGSize(width: 1470, height: 956)
+        let targetSize = CGSize(width: lbW, height: lbH)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let rgbaBitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
+
+        func makeLetterboxCGImage(fillRightEdgeBlack: Bool) throws -> CGImage {
+            var buf = [UInt8](repeating: 255, count: lbW * lbH * 4)
+            for y in 0..<lbH {
+                let row = y * lbW * 4
+                for x in 0..<lbW {
+                    let off = row + x * 4
+                    if fillRightEdgeBlack && x >= 1550 {
+                        buf[off] = 0; buf[off + 1] = 0; buf[off + 2] = 0; buf[off + 3] = 255
+                    } else {
+                        buf[off] = 64; buf[off + 1] = 148; buf[off + 2] = 224; buf[off + 3] = 255
+                    }
+                }
+            }
+            guard let provider = CGDataProvider(data: Data(buf) as CFData),
+                  let cg = CGImage(
+                    width: lbW, height: lbH, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: lbW * 4,
+                    space: srgb, bitmapInfo: rgbaBitmapInfo, provider: provider,
+                    decode: nil, shouldInterpolate: false, intent: .defaultIntent
+                  ) else {
+                throw DiveError("LiveWave22CP542Tests failed: unable to build \(lbW)x\(lbH) CGImage")
+            }
+            return cg
+        }
+
+        func samplePixel(_ image: CGImage, x: Int, y: Int) throws -> (r: UInt8, g: UInt8, b: UInt8) {
+            guard let dot = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else {
+                throw DiveError("LiveWave22CP542Tests failed: cropping sample pixel (\(x),\(y)) failed")
+            }
+            var px = [UInt8](repeating: 0, count: 4)
+            let ok = px.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress,
+                      let ctx = CGContext(
+                        data: base, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                        space: srgb, bitmapInfo: rgbaBitmapInfo.rawValue
+                      ) else { return false }
+                ctx.interpolationQuality = .none
+                ctx.setBlendMode(.copy)
+                ctx.draw(dot, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                return true
+            }
+            guard ok else { throw DiveError("LiveWave22CP542Tests failed: unable to read sample pixel (\(x),\(y))") }
+            return (px[0], px[1], px[2])
+        }
+
+        let barImage = try makeLetterboxCGImage(fillRightEdgeBlack: true)
+        let croppedImage = WindowFrames.stripBlackLetterboxIfNeeded(barImage, displaySize: displaySize, targetSize: targetSize)
+        try check(croppedImage.width == lbW && croppedImage.height == lbH,
+                  "stripBlackLetterboxIfNeeded must return \(lbW)x\(lbH) image after 4px pillarbar crop")
+        for sampleY in [100, 504, 900] {
+            let rightPx = try samplePixel(croppedImage, x: lbW - 1, y: sampleY)
+            try check(abs(Int(rightPx.r) - 64) <= 4 && abs(Int(rightPx.g) - 148) <= 4 && abs(Int(rightPx.b) - 224) <= 4,
+                      "rightmost column x=1553 y=\(sampleY) must match stretched content color (got \(rightPx))")
+        }
+
+        let cleanImage = try makeLetterboxCGImage(fillRightEdgeBlack: false)
+        let cleanResult = WindowFrames.stripBlackLetterboxIfNeeded(cleanImage, displaySize: displaySize, targetSize: targetSize)
+        try check(cleanResult === cleanImage,
+                  "clean 1554x1008 image with non-black right edge must take zero-copy fast path untouched")
+
+        try check(DisplayFrameRing.activeTaskRateHz == 30, "DisplayFrameRing.activeTaskRateHz must equal 30")
+        let ring = DisplayFrameRing(privacyFloor: { true }, nowNsProvider: { 10_000_000_000 })
+        let mainDisplay = CGMainDisplayID()
+        let ringBounds = CGRect(x: 0, y: 0, width: 1470, height: 956)
+        try check(!ring.canServe(displayID: mainDisplay, bounds: ringBounds, minWidth: 1280, minHeight: 720),
+                  "idle DisplayFrameRing without active stream must report canServe == false")
+
+        var ringPBOpt: CVPixelBuffer?
+        let ringPBStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault, 320, 200, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &ringPBOpt
+        )
+        guard ringPBStatus == kCVReturnSuccess, let ringPB = ringPBOpt else {
+            throw DiveError("LiveWave22CP542Tests failed: CVPixelBufferCreate for ring check failed")
+        }
+        ring.enqueuePixelBufferForTesting(ringPB, displayID: mainDisplay, bounds: ringBounds, capturedNs: 9_000_000_000)
+        ring.enqueuePixelBufferForTesting(ringPB, displayID: mainDisplay, bounds: ringBounds, capturedNs: 9_500_000_000)
+        try check(ring.bufferedSlotCount == 2, "ring must retain 2 valid slots before advanceMinTimestamp")
+        ring.advanceMinTimestamp(to: 9_200_000_000)
+        try check(ring.bufferedSlotCount == 1
+                  && ring.pullLatest(displayID: mainDisplay, notBeforeNs: 0, maxAgeNs: 2_000_000_000)?.capturedNs == 9_500_000_000,
+                  "advanceMinTimestamp(to:) must evict older slots while preserving >= timestamp slots")
+        ring.advanceMinTimestamp(to: 8_000_000_000)
+        ring.enqueuePixelBufferForTesting(ringPB, displayID: mainDisplay, bounds: ringBounds, capturedNs: 9_000_000_000)
+        try check(ring.bufferedSlotCount == 1,
+                  "advanceMinTimestamp(to:) must be monotonic and reject older frames after downgrade attempt")
+
+        // 6B. Cross-Route Guard (ActionFeedback.isCrossStreamDesktopRoute)
+        let baseRouteObs = try makeObservation()
+        func obsWithRoute(_ route: String) -> Observation {
+            var copy = baseRouteObs
+            copy.captureRoute = route
+            return copy
+        }
+        let ringObs = obsWithRoute("SC.ring")
+        let ringEarlyObs = obsWithRoute("SC.ring.early")
+        let desktopObs = obsWithRoute("SC.desktop")
+        let cp4Obs = obsWithRoute("test.cp4")
+        try check(ActionFeedback.isCrossStreamDesktopRoute(ringObs, desktopObs)
+                  && ActionFeedback.isCrossStreamDesktopRoute(desktopObs, ringObs),
+                  "SC.ring vs SC.desktop must report cross-stream desktop route")
+        try check(ActionFeedback.isCrossStreamDesktopRoute(ringEarlyObs, desktopObs)
+                  && ActionFeedback.isCrossStreamDesktopRoute(desktopObs, ringEarlyObs),
+                  "SC.ring.early vs SC.desktop must report cross-stream desktop route")
+        try check(!ActionFeedback.isCrossStreamDesktopRoute(ringObs, ringObs),
+                  "SC.ring vs SC.ring must return false")
+        try check(!ActionFeedback.isCrossStreamDesktopRoute(ringObs, ringEarlyObs)
+                  && !ActionFeedback.isCrossStreamDesktopRoute(ringEarlyObs, ringObs),
+                  "SC.ring vs SC.ring.early must return false")
+        try check(!ActionFeedback.isCrossStreamDesktopRoute(desktopObs, desktopObs),
+                  "SC.desktop vs SC.desktop must return false")
+        try check(!ActionFeedback.isCrossStreamDesktopRoute(cp4Obs, ringObs)
+                  && !ActionFeedback.isCrossStreamDesktopRoute(ringObs, cp4Obs),
+                  "test.cp4 vs SC.ring must return false")
+
+        // 6C. Calculator Keyboard-First & Native Control Dwell (InputExecutor & StealthClickTimingBudget)
+        try check(InputExecutor.normalizeCalculatorMathText("３３１×１４７－５÷２＝", bundle: "com.apple.calculator") == "331*147-5/2=",
+                  "normalizeCalculatorMathText must normalize fullwidth/Unicode math for com.apple.calculator")
+        try check(InputExecutor.normalizeCalculatorMathText("331×147", bundle: "com.apple.Notes") == "331×147",
+                  "normalizeCalculatorMathText must leave com.apple.Notes untouched")
+
+        let expectedKeypadMap: [(Unicode.Scalar, Int)] = [
+            ("0", kVK_ANSI_Keypad0), ("1", kVK_ANSI_Keypad1), ("2", kVK_ANSI_Keypad2),
+            ("3", kVK_ANSI_Keypad3), ("4", kVK_ANSI_Keypad4), ("5", kVK_ANSI_Keypad5),
+            ("6", kVK_ANSI_Keypad6), ("7", kVK_ANSI_Keypad7), ("8", kVK_ANSI_Keypad8),
+            ("9", kVK_ANSI_Keypad9), (".", kVK_ANSI_KeypadDecimal), ("*", kVK_ANSI_KeypadMultiply),
+            ("+", kVK_ANSI_KeypadPlus), ("-", kVK_ANSI_KeypadMinus), ("/", kVK_ANSI_KeypadDivide),
+            ("=", kVK_ANSI_KeypadEquals)
+        ]
+        for (scalar, expectedCode) in expectedKeypadMap {
+            let spec = InputExecutor.nonEditableASCIIKeySpec(for: scalar, preferNumericKeypad: true)
+            try check(spec?.code == CGKeyCode(expectedCode) && spec?.flags == [],
+                      "nonEditableASCIIKeySpec('\(scalar)') must map to keypad code \(expectedCode) with flags == []")
+        }
+
+        let exec = InputExecutor(isolated: true, virtualInput: VirtualInput(cgPoster: { _ in true }, transport: { _ in noErr }))
+        let keypadPairs = try exec.nonEditablePerKeyEvents(for: "331 * 147 =", preferNumericKeypad: true)
+        let expectedCodes = [
+            kVK_ANSI_Keypad3, kVK_ANSI_Keypad3, kVK_ANSI_Keypad1, kVK_ANSI_KeypadMultiply,
+            kVK_ANSI_Keypad1, kVK_ANSI_Keypad4, kVK_ANSI_Keypad7, kVK_ANSI_KeypadEquals
+        ]
+        try check(keypadPairs.count == expectedCodes.count
+                  && keypadPairs.allSatisfy { $0.down.type == .keyDown && $0.up.type == .keyUp }
+                  && keypadPairs.map { Int($0.down.getIntegerValueField(.keyboardEventKeycode)) } == expectedCodes,
+                  "nonEditablePerKeyEvents('331 * 147 =') must skip formatting spaces and emit only keyDown/keyUp keypad events")
+
+        let shiftedPairs = try exec.nonEditablePerKeyEvents(for: "(1+2)%", preferNumericKeypad: true)
+        try check(shiftedPairs.count == 6
+                  && shiftedPairs.allSatisfy { $0.down.type == .keyDown && $0.up.type == .keyUp && $0.up.flags.isEmpty }
+                  && shiftedPairs[0].down.flags.contains(.maskShift)
+                  && shiftedPairs[4].down.flags.contains(.maskShift)
+                  && shiftedPairs[5].down.flags.contains(.maskShift),
+                  "nonEditablePerKeyEvents('(1+2)%') must emit zero flagsChanged and clear every keyUp flags to []")
+
+        let calcNonEditObs = try makeObservation(
+            bundle: "com.apple.calculator", focusedRole: "AXGroup", focusedIsEditable: false
+        )
+        try check(InputExecutor.shouldUseNonEditablePerKeyDispatch(normalizedText: "331*147", in: calcNonEditObs),
+                  "non-editable com.apple.calculator with '331*147' must use per-key dispatch")
+
+        let editableTF = try makeObservation(
+            bundle: "com.apple.calculator", focusedRole: "AXTextField", focusedIsEditable: true
+        )
+        let editableCell = try makeObservation(
+            bundle: "com.microsoft.Excel", focusedRole: "AXCell", focusedIsEditable: true
+        )
+        let editableWeb = try makeObservation(
+            bundle: "com.google.Chrome", focusedRole: "AXWebArea", focusedIsEditable: true,
+            focusedEditableAncestor: true, focusedInsideWebArea: true,
+            webAreaFrame: CGRect(x: 0, y: 88, width: 1200, height: 712)
+        )
+        for (desc, obs) in [("AXTextField", editableTF), ("AXCell", editableCell), ("AXWebArea", editableWeb)] {
+            try check(!InputExecutor.shouldUseNonEditablePerKeyDispatch(normalizedText: "331*147", in: obs),
+                      "editable \(desc) must NEVER use non-editable per-key dispatch")
+        }
+
+        for nonCalcBundle in ["com.tencent.xinWeChat", "com.apple.Notes", "com.google.Chrome"] {
+            let nonCalcObs = try makeObservation(bundle: nonCalcBundle, focusedRole: "AXGroup", focusedIsEditable: false)
+            for payload in ["2026-01-02", "100"] {
+                try check(!InputExecutor.shouldUseNonEditablePerKeyDispatch(normalizedText: payload, in: nonCalcObs),
+                          "\(nonCalcBundle) with '\(payload)' must NEVER use non-editable per-key dispatch")
+            }
+        }
+
+        try check(StealthClickTimingBudget.nativeSubFrame.hoverNs == 2_000_000
+                  && StealthClickTimingBudget.nativeSubFrame.dwellNs == 2_000_000
+                  && StealthClickTimingBudget.nativeSubFrame.postUpNs == 1_500_000
+                  && StealthClickTimingBudget.nativeSubFrame.totalNs == 5_500_000,
+                  "nativeSubFrame must preserve 2/2/1.5ms (5_500_000ns)")
+        try check(StealthClickTimingBudget.nativeControlSubFrame.hoverNs == 3_000_000
+                  && StealthClickTimingBudget.nativeControlSubFrame.dwellNs == 6_000_000
+                  && StealthClickTimingBudget.nativeControlSubFrame.postUpNs == 4_000_000
+                  && StealthClickTimingBudget.nativeControlSubFrame.totalNs == 13_000_000,
+                  "nativeControlSubFrame must be 3/6/4ms (13_000_000ns)")
+        try check(StealthClickTimingBudget.budget(isWebOrElectron: false, fallbackPromoted: false, preferExtendedNativeDwell: false)
+                  == .nativeSubFrame
+                  && StealthClickTimingBudget.budget(isWebOrElectron: false, fallbackPromoted: false, preferExtendedNativeDwell: true)
+                  == .nativeControlSubFrame,
+                  "budget(preferExtendedNativeDwell:) must toggle between .nativeSubFrame and .nativeControlSubFrame")
+
+        let axBtn = AXItem(id: 1, role: "AXButton", label: "=", frame: CGRect(x: 100, y: 100, width: 44, height: 36), canPress: true)
+        let axTF = AXItem(id: 2, role: "AXTextField", label: "Title", frame: CGRect(x: 100, y: 150, width: 200, height: 32), canPress: false)
+        let axStatic = AXItem(id: 3, role: "AXStaticText", label: "Label", frame: CGRect(x: 100, y: 200, width: 100, height: 20), canPress: false)
+        try check(InputExecutor.shouldPreferExtendedNativeDwell(bundle: "com.apple.calculator", resolvedHit: nil),
+                  "Calculator bundle must prefer extended native dwell")
+        try check(InputExecutor.shouldPreferExtendedNativeDwell(bundle: "com.apple.Notes", resolvedHit: axBtn),
+                  "native AXButton must prefer extended native dwell")
+        try check(!InputExecutor.shouldPreferExtendedNativeDwell(bundle: "com.apple.Notes", resolvedHit: axTF)
+                  && !InputExecutor.shouldPreferExtendedNativeDwell(bundle: "com.apple.Notes", resolvedHit: axStatic),
+                  "native AXTextField and AXStaticText must keep 5.5ms nativeSubFrame dwell")
+
+        // 6D. Berserk Goal App-List & 64-Item Compact Native AX (ModelClient & AppTarget)
+        var plannerApps: [String] = []
+        for i in 1...85 {
+            plannerApps.append("{\"names\":[\"UtilityApp\(i)\"],\"hints\":[]}")
+        }
+        plannerApps.append("{\"names\":[\"Safari\"],\"id\":\"com.apple.Safari\",\"hints\":[\"default-browser\",\"running\"]}")
+        plannerApps.append("{\"names\":[\"Mail\"],\"id\":\"com.apple.mail\",\"hints\":[\"default-mail\",\"running\"]}")
+        plannerApps.append("{\"names\":[\"Calculator\"],\"id\":\"com.apple.calculator\",\"hints\":[]}")
+
+        for promoGoal in ["利用计算机帮我算三百三十一乘以一百四十七。", "用计算机帮我计算。"] {
+            let promoted = ModelClient.compactAppsLinesForBerserk(plannerApps, goal: promoGoal, maxChars: 760)
+            let joined = promoted.joined(separator: "\n")
+            try check(joined.count <= 760 && promoted.first == "Calculator",
+                      "compactAppsLinesForBerserk('\(promoGoal)') must promote Calculator to top within <=760 chars (got first=\(promoted.first ?? "nil"), len=\(joined.count))")
+        }
+
+        let nonCalcGoals = [
+            "重启计算机", "关闭计算机", "计算机科学", "预算审批", "核算成本",
+            "查看 5/12 会议邮件", "搜索 100-200 元耳机", "查看 v0.7.1-2 更新"
+        ]
+        for nonMathGoal in nonCalcGoals {
+            let lines = ModelClient.compactAppsLinesForBerserk(plannerApps, goal: nonMathGoal, maxChars: 760)
+            try check(lines.joined(separator: "\n").count <= 760 && lines.first != "Calculator",
+                      "compactAppsLinesForBerserk('\(nonMathGoal)') must NOT promote Calculator")
+        }
+
+        let axBoundedNative = AXContext(
+            windowTitle: "Calculator", windowFrame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            items: [], focusedRole: "AXGroup", secure: false, focusedFrame: nil,
+            axReadable: true, axTraversalComplete: true, nonWindowControlCount: 40,
+            focusedInsideWebArea: false, webAreaFrame: nil
+        )
+        let axBoundedEdge64 = AXContext(
+            windowTitle: "Calculator", windowFrame: CGRect(x: 0, y: 0, width: 320, height: 480),
+            items: [], focusedRole: "AXGroup", secure: false, focusedFrame: nil,
+            axReadable: true, axTraversalComplete: true, nonWindowControlCount: 64,
+            focusedInsideWebArea: false, webAreaFrame: nil
+        )
+        let axWeb = AXContext(
+            windowTitle: "Browser", windowFrame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            items: [], focusedRole: "AXWebArea", secure: false, focusedFrame: nil,
+            axReadable: true, axTraversalComplete: true, nonWindowControlCount: 20,
+            focusedInsideWebArea: true, webAreaFrame: CGRect(x: 0, y: 88, width: 1200, height: 712)
+        )
+        let axIncomplete = AXContext(
+            windowTitle: "Panel", windowFrame: CGRect(x: 0, y: 0, width: 600, height: 500),
+            items: [], focusedRole: "AXGroup", secure: false, focusedFrame: nil,
+            axReadable: true, axTraversalComplete: false, nonWindowControlCount: 20,
+            focusedInsideWebArea: false, webAreaFrame: nil
+        )
+        let axOversized = AXContext(
+            windowTitle: "Table", windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            items: [], focusedRole: "AXTable", secure: false, focusedFrame: nil,
+            axReadable: true, axTraversalComplete: true, nonWindowControlCount: 65,
+            focusedInsideWebArea: false, webAreaFrame: nil
+        )
+        try check(ModelClient.berserkMaxAXItems(for: axBoundedNative) == 64
+                  && ModelClient.berserkMaxAXItems(for: axBoundedEdge64) == 64,
+                  "berserkMaxAXItems must return 64 for bounded native non-web AXContext (<=64 controls)")
+        try check(ModelClient.berserkMaxAXItems(for: axWeb) == 32
+                  && ModelClient.berserkMaxAXItems(for: axIncomplete) == 32
+                  && ModelClient.berserkMaxAXItems(for: axOversized) == 32,
+                  "berserkMaxAXItems must return 32 for web, incomplete, and >64 oversized AXContext")
+
+        let calcApp = AppTarget(
+            id: "com.apple.calculator", name: "Calculator",
+            path: URL(fileURLWithPath: "/System/Applications/Calculator.app"), localNames: ["计算器"]
+        )
+        let notesApp = AppTarget(
+            id: "com.apple.Notes", name: "Notes",
+            path: URL(fileURLWithPath: "/System/Applications/Notes.app"), localNames: ["备忘录"]
+        )
+        let finderApp = AppTarget(
+            id: "com.apple.finder", name: "Finder",
+            path: URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app"), localNames: ["访达"]
+        )
+        let wechatApp = AppTarget(
+            id: "com.tencent.xinWeChat", name: "WeChat",
+            path: URL(fileURLWithPath: "/Applications/WeChat.app"), localNames: ["微信"]
+        )
+        let appCatalog = [calcApp, notesApp, finderApp, wechatApp]
+
+        for posGoal in ["利用计算机帮我算三百三十一乘以一百四十七。", "用计算机帮我计算。"] {
+            try check(AppTarget.calculatorHomophoneMatch(in: posGoal, apps: appCatalog)?.id == calcApp.id
+                      && AppTarget.explicitlyRequested(posGoal, apps: appCatalog)?.id == calcApp.id,
+                      "calculatorHomophoneMatch & explicitlyRequested must match '\(posGoal)'")
+        }
+        let negHomophoneGoals = [
+            "重启计算机",
+            "在计算机里删除文件",
+            "在计算机里添加账号",
+            "用计算机看看微信有多少条消息",
+            "借助计算机系教材学算法"
+        ]
+        for negGoal in negHomophoneGoals {
+            try check(AppTarget.calculatorHomophoneMatch(in: negGoal, apps: appCatalog) == nil
+                      && AppTarget.explicitlyRequested(negGoal, apps: appCatalog)?.id != calcApp.id,
+                      "'\(negGoal)' must NOT resolve to Calculator")
+        }
+
+        // 6E. Cross-Turn Memory & Anti-Completed-Leak (ConversationWorkingMemory & TaskThreadRouter)
+        try check(ConversationWorkingMemory.unfinishedCarryoverTTL == 180,
+                  "unfinishedCarryoverTTL must equal 180s")
+        let t0 = Date(timeIntervalSince1970: 1_760_100_000)
+        let wm = ConversationWorkingMemory()
+        wm.startNewSession(id: UUID())
+
+        // Turn 1 -> .paused (inAppEffects == 0) -> Turn 2 -> Turn 3 preserves prior without double-nesting
+        _ = wm.routeUtterance(
+            "利用计算机帮我算三百三十一乘以一百四十七。",
+            busy: false, apps: appCatalog, frontAppBundle: finderApp.id, frontAppName: finderApp.name, now: t0
+        )
+        wm.recordTurn(
+            goal: "利用计算机帮我算三百三十一乘以一百四十七。",
+            appName: calcApp.name, appBundle: calcApp.id,
+            delivered: [], state: .failed, outcome: "未完成计算", inAppEffects: 0,
+            rawUtterance: "利用计算机帮我算三百三十一乘以一百四十七。",
+            now: t0.addingTimeInterval(2)
+        )
+        try check(wm.activeThread?.status == .paused && wm.activeThread?.inAppEffects == 0,
+                  "Turn 1 failed with 0 effects must land in .paused with inAppEffects == 0")
+
+        let mode2 = wm.routeUtterance(
+            "用计算机帮我计算。",
+            busy: false, apps: appCatalog, frontAppBundle: finderApp.id, frontAppName: finderApp.name,
+            now: t0.addingTimeInterval(5)
+        )
+        let eff2 = wm.effectiveGoalText(for: "用计算机帮我计算。", now: t0.addingTimeInterval(5))
+        try check(mode2 == .refineConstraint
+                  && eff2.contains("三百三十一乘以一百四十七")
+                  && eff2.components(separatedBy: "（用户补充：").count - 1 == 1,
+                  "Turn 2 must carry over Turn 1 operands with single （用户补充： wrapper (got \(eff2))")
+
+        wm.recordTurn(
+            goal: eff2, appName: calcApp.name, appBundle: calcApp.id,
+            delivered: [], state: .failed, outcome: "未完成计算", inAppEffects: 0,
+            rawUtterance: "用计算机帮我计算。", isDisputed: true,
+            now: t0.addingTimeInterval(8)
+        )
+        let mode3 = wm.routeUtterance(
+            "用计算器。",
+            busy: false, apps: appCatalog, frontAppBundle: finderApp.id, frontAppName: finderApp.name,
+            now: t0.addingTimeInterval(12)
+        )
+        let eff3 = wm.effectiveGoalText(for: "用计算器。", now: t0.addingTimeInterval(12))
+        try check(mode3 == .refineConstraint
+                  && eff3.contains("三百三十一乘以一百四十七")
+                  && eff3.contains("用计算器。")
+                  && eff3.components(separatedBy: "（用户补充：").count - 1 == 1,
+                  "Turn 3 must preserve Turn 1 operands with ZERO double-nesting of （用户补充： (got \(eff3))")
+
+        // Replacement operands never carry old 331×147
+        for repl in ["算 5+6", "用计算器算 5+6"] {
+            let effRepl = wm.effectiveGoalText(for: repl, now: t0.addingTimeInterval(15))
+            let compRepl = ConversationWorkingMemory.composeCarryoverObjective(
+                priorObjective: "帮我算 331×147", followUp: repl, apps: appCatalog
+            )
+            try check(effRepl == repl && !effRepl.contains("三百三十一") && !effRepl.contains("一百四十七")
+                      && compRepl == repl && compRepl?.contains("331") != true && compRepl?.contains("147") != true,
+                      "replacement operand '\(repl)' must never carry old operands (eff=\(effRepl))")
+        }
+
+        // Completed Turn 1 (.completed) never resurrects 331×147
+        let wmCompleted = ConversationWorkingMemory()
+        wmCompleted.startNewSession(id: UUID())
+        _ = wmCompleted.routeUtterance(
+            "利用计算机帮我算三百三十一乘以一百四十七。",
+            busy: false, apps: appCatalog, frontAppBundle: finderApp.id, frontAppName: finderApp.name, now: t0
+        )
+        wmCompleted.recordTurn(
+            goal: "利用计算机帮我算三百三十一乘以一百四十七。",
+            appName: calcApp.name, appBundle: calcApp.id,
+            delivered: ["48657"], state: .completed, outcome: "48657", inAppEffects: 1,
+            rawUtterance: "利用计算机帮我算三百三十一乘以一百四十七。",
+            now: t0.addingTimeInterval(2)
+        )
+        try check(wmCompleted.activeThread?.status == .completed
+                  && !wmCompleted.canCarryOverObjective(from: wmCompleted.activeThread!, now: t0.addingTimeInterval(5)),
+                  "completed thread must never satisfy canCarryOverObjective")
+        for follow in ["用计算器", "打开备忘录"] {
+            let effDone = wmCompleted.effectiveGoalText(for: follow, now: t0.addingTimeInterval(5))
+            try check(effDone == follow && !effDone.contains("三百三十一") && !effDone.contains("331") && !effDone.contains("147"),
+                      "completed Turn 1 -> '\(follow)' must NEVER resurrect 331x147 (got \(effDone))")
+        }
+        let prepNotes = wmCompleted.routeUtterance(
+            "打开备忘录", busy: false, apps: appCatalog, frontAppBundle: calcApp.id, frontAppName: calcApp.name,
+            now: t0.addingTimeInterval(5)
+        )
+        try check(prepNotes == .workspacePrep(bundle: notesApp.id, name: notesApp.name)
+                  && wmCompleted.effectiveGoalText(for: "打开备忘录", now: t0.addingTimeInterval(6)) == "打开备忘录",
+                  "completed Turn 1 -> '打开备忘录' must route as .workspacePrep without resurrecting math prior")
+
+        // Stale .paused (> 180s) never carries over
+        let wmStale = ConversationWorkingMemory()
+        wmStale.startNewSession(id: UUID())
+        _ = wmStale.routeUtterance(
+            "利用计算机帮我算三百三十一乘以一百四十七。",
+            busy: false, apps: appCatalog, frontAppBundle: finderApp.id, frontAppName: finderApp.name, now: t0
+        )
+        wmStale.recordTurn(
+            goal: "利用计算机帮我算三百三十一乘以一百四十七。",
+            appName: calcApp.name, appBundle: calcApp.id,
+            delivered: [], state: .failed, outcome: "未完成计算", inAppEffects: 0,
+            rawUtterance: "利用计算机帮我算三百三十一乘以一百四十七。",
+            now: t0.addingTimeInterval(2)
+        )
+        let staleNow = t0.addingTimeInterval(183)
+        try check(!wmStale.canCarryOverObjective(from: wmStale.activeThread!, now: staleNow)
+                  && wmStale.effectiveGoalText(for: "用计算器", now: staleNow) == "用计算器"
+                  && TaskThreadRouter.classify(
+                    utterance: "用计算器", activeThread: wmStale.activeThread, busy: false,
+                    apps: appCatalog, frontAppBundle: finderApp.id, now: staleNow
+                  ) == .newTopicPivot,
+                  "stale .paused (>180s) must never carry over or classify as .refineConstraint")
+
+        // Cross-domain tool clarification ("用备忘录" after failed "帮我算 331×147") never hijacks math prior
+        let wmCross = ConversationWorkingMemory()
+        wmCross.startNewSession(id: UUID())
+        _ = wmCross.routeUtterance(
+            "帮我算 331×147",
+            busy: false, apps: appCatalog, frontAppBundle: calcApp.id, frontAppName: calcApp.name, now: t0
+        )
+        wmCross.recordTurn(
+            goal: "帮我算 331×147",
+            appName: calcApp.name, appBundle: calcApp.id,
+            delivered: [], state: .failed, outcome: "未完成计算", inAppEffects: 0,
+            rawUtterance: "帮我算 331×147",
+            now: t0.addingTimeInterval(2)
+        )
+        let crossMode = wmCross.routeUtterance(
+            "用备忘录",
+            busy: false, apps: appCatalog, frontAppBundle: calcApp.id, frontAppName: calcApp.name,
+            now: t0.addingTimeInterval(5)
+        )
+        let crossGoal = wmCross.effectiveGoalText(for: "用备忘录", now: t0.addingTimeInterval(5))
+        let crossComposed = ConversationWorkingMemory.composeCarryoverObjective(
+            priorObjective: "帮我算 331×147", followUp: "用备忘录", apps: appCatalog
+        )
+        try check(crossMode == .newTopicPivot
+                  && !crossGoal.contains("331") && !crossGoal.contains("147")
+                  && crossComposed?.contains("331") != true && crossComposed?.contains("147") != true,
+                  "cross-domain tool clarification ('用备忘录' after failed '帮我算 331×147') must NEVER hijack math prior (mode=\(crossMode), goal=\(crossGoal))")
+
+        // 6F. Semantic RETURN Confirm Gate (Session.shouldClassifyPlainReturnAsSending)
+        func checkPlainReturn(
+            bundle: String,
+            focusedRole: String?,
+            focusedIsEditable: Bool,
+            isBrowserAddrNav: Bool = false,
+            isSearchOrComboContext: Bool = false,
+            terminalAllowedKey: Bool = false,
+            hasActiveDraft: Bool = false,
+            isModalCommit: Bool = false,
+            hasSensitiveContext: Bool = false,
+            localRequestsConfirm: Bool = false,
+            hasExplicitSendOrSubmitIntent: Bool = false
+        ) -> Bool {
+            Session.shouldClassifyPlainReturnAsSending(
+                bundle: bundle,
+                focusedRole: focusedRole,
+                focusedIsEditable: focusedIsEditable,
+                isBrowserAddrNav: isBrowserAddrNav,
+                isSearchOrComboContext: isSearchOrComboContext,
+                terminalAllowedKey: terminalAllowedKey,
+                hasActiveDraft: hasActiveDraft,
+                isModalCommit: isModalCommit,
+                hasSensitiveContext: hasSensitiveContext,
+                localRequestsConfirm: localRequestsConfirm,
+                hasExplicitSendOrSubmitIntent: hasExplicitSendOrSubmitIntent
+            )
+        }
+
+        try check(!checkPlainReturn(bundle: "com.apple.calculator", focusedRole: "AXUnknown", focusedIsEditable: false),
+                  "Calculator non-editable AXUnknown plain RETURN must NOT be classified as sending")
+        try check(!checkPlainReturn(bundle: "com.apple.finder", focusedRole: "AXOutline", focusedIsEditable: false),
+                  "Finder plain RETURN without draft/modal/send intent must NOT be classified as sending")
+        try check(!checkPlainReturn(bundle: "com.apple.Notes", focusedRole: "AXTextArea", focusedIsEditable: true),
+                  "Notes plain RETURN without draft/modal/send intent must NOT be classified as sending")
+        try check(!checkPlainReturn(bundle: "com.microsoft.Excel", focusedRole: "AXCell", focusedIsEditable: true),
+                  "Excel plain RETURN without draft/modal/send intent must NOT be classified as sending")
+
+        try check(!checkPlainReturn(bundle: "com.google.Chrome", focusedRole: "AXTextField", focusedIsEditable: true, isBrowserAddrNav: true),
+                  "browser address bar RETURN must NOT be classified as sending")
+        try check(!checkPlainReturn(bundle: "com.google.Chrome", focusedRole: "AXSearchField", focusedIsEditable: true, isSearchOrComboContext: true),
+                  "search box RETURN must NOT be classified as sending")
+        try check(!checkPlainReturn(bundle: "com.apple.Terminal", focusedRole: "AXTextArea", focusedIsEditable: false, terminalAllowedKey: true),
+                  "terminal allowed RETURN must NOT be classified as sending")
+
+        try check(checkPlainReturn(bundle: "com.apple.MobileSMS", focusedRole: "AXTextField", focusedIsEditable: true),
+                  "Messages plain RETURN must be classified as sending")
+        try check(checkPlainReturn(bundle: "com.apple.mail", focusedRole: "AXTextArea", focusedIsEditable: true),
+                  "Mail plain RETURN must be classified as sending")
+        try check(checkPlainReturn(bundle: "com.tencent.xinWeChat", focusedRole: "AXTextArea", focusedIsEditable: true),
+                  "WeChat plain RETURN must be classified as sending")
+        try check(checkPlainReturn(bundle: "com.google.Chrome", focusedRole: "AXTextArea", focusedIsEditable: true),
+                  "browser editable AXTextArea web chat RETURN must be classified as sending")
+
+        try check(checkPlainReturn(bundle: "com.apple.Notes", focusedRole: "AXTextArea", focusedIsEditable: true, hasActiveDraft: true),
+                  "hasActiveDraft == true must classify plain RETURN as sending")
+        try check(checkPlainReturn(bundle: "com.apple.Notes", focusedRole: "AXTextField", focusedIsEditable: true, isModalCommit: true, hasSensitiveContext: true),
+                  "isModalCommit && hasSensitiveContext must classify plain RETURN as sending")
+        try check(checkPlainReturn(bundle: "com.apple.Notes", focusedRole: "AXTextField", focusedIsEditable: true, localRequestsConfirm: true),
+                  "localRequestsConfirm == true must classify plain RETURN as sending")
+        try check(checkPlainReturn(bundle: "com.apple.Notes", focusedRole: "AXTextField", focusedIsEditable: true, hasExplicitSendOrSubmitIntent: true),
+                  "hasExplicitSendOrSubmitIntent == true must classify plain RETURN as sending")
     }
 }

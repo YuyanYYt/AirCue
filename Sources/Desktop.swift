@@ -269,7 +269,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         if explicit {
             while remove(["我的","一下","一个","那个","这个"]) {}
         } else {
-            _=remove(["改用","换成","改成","换用","通过","去","在","使用","用","那个","这个"])
+            _=remove(["改用","换成","改成","换用","通过","去","在","使用","利用","借助","用","那个","这个"])
         }
         return (s,explicit)
     }
@@ -285,6 +285,71 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         }
         return !candidate.isEmpty && matches(candidate)
     }
+
+    /// Resolves the common ASR homophone "计算机" to `com.apple.calculator` ONLY when
+    /// arithmetic/calculation cues exist and system-control, OS, or academic markers are absent.
+    static func calculatorHomophoneMatch(in goal: String, apps: [Self]) -> Self? {
+        let calculators = apps.filter { $0.id.lowercased() == "com.apple.calculator" }
+        guard calculators.count == 1, let calc = calculators.first else { return nil }
+        let rest = launchText(goal).rest
+        guard rest.hasPrefix("计算机") else { return nil }
+        let clean = SpokenPrefix.clean(goal).trimmed.lowercased()
+        let routingCheckText = (clean.hasPrefix("换成") || clean.hasPrefix("改成")) ? String(clean.dropFirst(2)) : clean
+        guard !hasAmbiguousRoutingMarker(routingCheckText) else { return nil }
+        let blocked = [
+            "重启","关机","关闭计算机","休眠","锁定","科学","专业","网络","组成",
+            "设置","系统","桌面","屏幕","内存","存储","硬盘","电量","电池","蓝牙",
+            "文件夹","文件","终端","系","学院","教材","课程","视觉","工程"
+        ]
+        guard !blocked.contains(where: { clean.contains($0) }) else { return nil }
+
+        var after = String(rest.dropFirst("计算机".count)).trimmed
+        let suffixes = ["这个应用","这个软件","应用","软件","一下","吧"]
+        for _ in 0..<2 {
+            if let suf = suffixes.first(where: { after.hasPrefix($0) }) {
+                after = String(after.dropFirst(suf.count)).trimmed
+            } else { break }
+        }
+        if !after.isEmpty {
+            let startsWithPunct = after.first.map { "，,。；;！!：: ".contains($0) } ?? false
+            let startsWithDigit = after.first.map { $0.isASCII && $0.isNumber } ?? false
+            let calcPrefixes = [
+                "帮","给","替","请","算","计算",
+                "里算","里面算","上算","中算",
+                "里计算","里面计算","上计算","中计算",
+                "里帮","里面帮","上帮","中帮",
+                "输入","按"
+            ]
+            let isCalcNounPrefix = after.hasPrefix("计算机") || after.hasPrefix("计算器")
+            let startsWithCalcPrefix = !isCalcNounPrefix && calcPrefixes.contains(where: { after.hasPrefix($0) })
+            guard startsWithPunct || startsWithDigit || startsWithCalcPrefix else { return nil }
+        }
+
+        var remainder = clean.replacingOccurrences(of: "计算机", with: "")
+        let nonMathCompounds = [
+            "算了","打算","预算","就算","算法","算力","云计算",
+            "删除","清除","移除","解除","排除","除了",
+            "添加","加入","加载","加速","加密","追加","参加",
+            "增加","减少","减弱","减慢"
+        ]
+        for compound in nonMathCompounds {
+            remainder = remainder.replacingOccurrences(of: compound, with: "")
+        }
+        let unambiguousMathPhrases = [
+            "算一下","算一算","算个","算道","计算一下","计算下","帮我计算","帮我算",
+            "乘以","除以","加上","减去","等于","开根","开方","平方","立方","百分比"
+        ]
+        let numericGatedCues = ["算","计算","加","减","乘","除"]
+        let hasNumber = remainder.contains { $0.isASCII && $0.isNumber }
+            || remainder.contains { "零〇一二三四五六七八九十百千万亿两".contains($0) }
+        let hasDigit = remainder.contains { $0.isASCII && $0.isNumber }
+        let hasOperator = remainder.contains { "+-*/×÷=^%＋－＝".contains($0) }
+        let hasUnambiguousPhrase = unambiguousMathPhrases.contains { remainder.contains($0) }
+        let hasNumericGatedMath = hasNumber && numericGatedCues.contains { remainder.contains($0) }
+        guard hasUnambiguousPhrase || hasNumericGatedMath || (hasDigit && hasOperator) else { return nil }
+        return calc
+    }
+
     static func requestedStart(_ goal:String, apps:[Self])->Self? {
         let s=launchText(goal).rest
         guard !s.isEmpty else { return nil }
@@ -319,9 +384,11 @@ struct AppTarget: Identifiable, Hashable, Sendable {
             guard ca.count >= 3, compactRest.hasPrefix(ca) else { return nil }
             return (ca.count, app)
         } }
-        guard let bestCompact = compactMatches.max(by: { $0.0 < $1.0 }),
-              !compactMatches.contains(where: { $0.0 == bestCompact.0 && $0.1.id != bestCompact.1.id }) else { return nil }
-        return bestCompact.1
+        if let bestCompact = compactMatches.max(by: { $0.0 < $1.0 }),
+           !compactMatches.contains(where: { $0.0 == bestCompact.0 && $0.1.id != bestCompact.1.id }) {
+            return bestCompact.1
+        }
+        return calculatorHomophoneMatch(in: goal, apps: apps)
     }
 
     /// Reject local app/search fast-paths when the utterance contains inline corrections,
@@ -349,7 +416,7 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                 guard let prefix = courtesy.first(where: { s.hasPrefix($0) }) else { break }
                 s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
             }
-            guard let prep = ["改用","换成","改成","换用","通过","去","在","使用","用"].first(where: { s.hasPrefix($0) }) else { return nil }
+            guard let prep = ["改用","换成","改成","换用","通过","去","在","使用","利用","借助","用"].first(where: { s.hasPrefix($0) }) else { return nil }
             if prep == "换成" || prep == "改成" {
                 let afterPrep = String(s.dropFirst(prep.count))
                 guard !hasAmbiguousRoutingMarker(afterPrep) else { return nil }
@@ -365,7 +432,10 @@ struct AppTarget: Identifiable, Hashable, Sendable {
         let aliasLengths = app.cachedLowerAliases.compactMap { lower -> Int? in
             lower.count > 1 && rest.hasPrefix(lower) ? lower.count : nil
         }
-        if let matchedLen = aliasLengths.max() {
+        let homophoneLen: Int? = (aliasLengths.isEmpty && app.id.lowercased() == "com.apple.calculator" && rest.hasPrefix("计算机"))
+            ? "计算机".count
+            : nil
+        if let matchedLen = aliasLengths.max() ?? homophoneLen {
             var after = String(rest.dropFirst(matchedLen)).trimmed
             let appSuffixes = ["这个应用","这个软件","这个程序","那个应用","那个软件","应用程序","客户端","桌面版","播放器","浏览器","应用","软件","视频","音乐","app","一下","吧"]
             for _ in 0..<2 {
@@ -383,10 +453,14 @@ struct AppTarget: Identifiable, Hashable, Sendable {
                 let validBoundaries = ["里面","里","中","上","然后","接着","接下来","并且","并","再","去","给","帮","把","将",
                                        "搜","搜索","查找","检索","查","找","看","想看","要看","我想看","我要看","我需要看",
                                        "播放","点播","点","点击","点开","输入","新建","发","回","转","重","打开","关","退","按","滚",
+                                       "算","计算一下","记一下","记下",
                                        "打个","打一","办理","填写","提交","发起","申请",
                                        "写","做","建","填","创","删","改","登"]
+                let isCalcVerb = after.hasPrefix("计算") && !after.hasPrefix("计算机") && !after.hasPrefix("计算器")
+                let isCalcDigitExpr = app.id.lowercased() == "com.apple.calculator"
+                    && (after.first.map { $0.isASCII && $0.isNumber } ?? false)
                 let startsWithPunct = after.first.map { "，,。；;！! ".contains($0) } ?? false
-                if !startsWithPunct && !validBoundaries.contains(where: { after.hasPrefix($0) }) {
+                if !startsWithPunct && !isCalcVerb && !isCalcDigitExpr && !validBoundaries.contains(where: { after.hasPrefix($0) }) {
                     return nil
                 }
             }
@@ -1362,6 +1436,49 @@ struct DesktopCapture: Sendable {
         return pulled
     }
 
+    private func waitForHotRingFrame(
+        displayID: CGDirectDisplayID,
+        displayBounds: CGRect,
+        targetSize: (width: Int, height: Int),
+        notBeforeNs: UInt64,
+        maxWaitMs: Int = 38
+    ) async throws -> (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64, bounds: CGRect)? {
+        let minW = max(2, Int((CGFloat(targetSize.width) * 0.9).rounded(.down)))
+        let minH = max(2, Int((CGFloat(targetSize.height) * 0.9).rounded(.down)))
+        guard notBeforeNs > 0,
+              SpeedProfile.current == .ultraFast,
+              frameRing.isRunning,
+              maxWaitMs > 0,
+              frameRing.canServe(displayID: displayID, bounds: displayBounds, minWidth: minW, minHeight: minH) else {
+            return nil
+        }
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(maxWaitMs) * 1_000_000
+        while true {
+            try Task.checkCancellation()
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
+                  !AudioInputGuard.shared.isScreenLocked,
+                  Self.isCaptureRingSurfaceSafe(),
+                  frameRing.isRunning,
+                  frameRing.canServe(displayID: displayID, bounds: displayBounds, minWidth: minW, minHeight: minH) else {
+                return nil
+            }
+            if let hot = pullHotRingFrame(
+                displayID: displayID,
+                displayBounds: displayBounds,
+                targetSize: targetSize,
+                notBeforeNs: notBeforeNs
+            ) {
+                return hot
+            }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadlineNs {
+                return nil
+            }
+            let remainingMs = max(1, min(5, Int((deadlineNs - nowNs + 999_999) / 1_000_000)))
+            try await Task.sleep(for: .milliseconds(remainingMs))
+        }
+    }
+
     private final class BackdropRateLimiter: @unchecked Sendable {
         private let lock = NSLock()
         private var lastSampleByDisplay = [CGDirectDisplayID: UInt64]()
@@ -1580,7 +1697,7 @@ struct DesktopCapture: Sendable {
         return frame.bounds.contains(point) && matchesRecipient(recipient(at:point),expected:frame.windowID,pid:frame.pid)
     }
     private static func verifyDesktopTargetOwnership(_ frame:Observation,point:CGPoint) throws {
-        guard frame.isDesktop, !frame.isIsolatedUnderlay, frame.windowID != 0, frame.pid > 0 else { return }
+        guard frame.isDesktop, frame.windowID != 0, frame.pid > 0 else { return }
         guard frame.effectiveWindowBounds.contains(point) else { return }
         let ownPID = getpid()
         let hit = recipient(at: point)
@@ -1593,6 +1710,9 @@ struct DesktopCapture: Sendable {
             let hitPID = info[kCGWindowOwnerPID as String] as? pid_t ?? 0
             if hitPID == frame.pid {
                 return
+            }
+            if frame.isIsolatedUnderlay && hitPID == ownPID {
+                throw PointerObstruction(expected: frame.windowID, recipient: hit)
             }
             if hitPID != ownPID {
                 throw PointerObstruction(expected: frame.windowID, recipient: hit)
@@ -1620,6 +1740,64 @@ struct DesktopCapture: Sendable {
         try ensure(frame, point: point)
     }
 
+    private static func verifyUnderlayExternalPointPrivacy(
+        at point: CGPoint,
+        expectedWindowID: CGWindowID
+    ) throws {
+        let hit = recipient(at: point)
+        let resolvedInfo: [String: Any]
+        let resolvedWid: Int
+        if hit > 0,
+           let wid = CGWindowID(exactly: hit),
+           let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, wid) as? [[String: Any]],
+           let info = rows.first(where: { $0[kCGWindowNumber as String] as? CGWindowID == wid }) {
+            resolvedInfo = info
+            resolvedWid = hit
+        } else if let topRow = windows().first(where: { row in
+            guard let w = normalWindow(row), w.bounds.contains(point) else { return false }
+            let rowID = Int(row[kCGWindowNumber as String] as? CGWindowID ?? 0)
+            return rowID > 0 && !PassThroughWindowRegistry.contains(rowID)
+        }) {
+            resolvedInfo = topRow
+            resolvedWid = Int(topRow[kCGWindowNumber as String] as? CGWindowID ?? 0)
+        } else {
+            return
+        }
+
+        let hitPID = resolvedInfo[kCGWindowOwnerPID as String] as? pid_t ?? 0
+        if hitPID == getpid() {
+            throw PointerObstruction(expected: expectedWindowID, recipient: resolvedWid)
+        }
+        let bundle = (hitPID > 0 ? NSRunningApplication(processIdentifier: hitPID)?.bundleIdentifier : nil) ?? ""
+        if !bundle.isEmpty && AppTarget.blocked(bundle) {
+            throw DiveError("目标位置受隐私保护，无法继续。")
+        }
+        if TurboPrivacyPolicy.isPrivacyEnforced {
+            if (resolvedInfo[kCGWindowSharingState as String] as? Int) == 0 {
+                throw DiveError("目标位置受隐私保护，无法继续。")
+            }
+            let ownerName = (resolvedInfo[kCGWindowOwnerName as String] as? String ?? "").trimmed
+            let windowTitle = (resolvedInfo[kCGWindowName as String] as? String ?? "").trimmed
+            let blockedByBundle = !bundle.isEmpty && (
+                EpisodicFrameArchive.isProtectedVaultBundle(bundle)
+                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(bundle)
+            )
+            let blockedByOwner = !ownerName.isEmpty && (
+                EpisodicFrameArchive.isProtectedVaultBundle(ownerName)
+                || PrivacySurfacePolicy.isProtectedSystemAuthBundle(ownerName)
+                || ownerName.lowercased().contains("securityagent")
+                || ownerName.lowercased().contains("coreauthui")
+            )
+            let blockedByTitle = !windowTitle.isEmpty && (
+                PrivacySurfacePolicy.isSensitiveTitle(windowTitle, bundle: bundle)
+                || PrivacySurfacePolicy.isPrivateBrowserWindow(bundle: bundle, title: windowTitle)
+            )
+            if blockedByBundle || blockedByOwner || blockedByTitle {
+                throw DiveError("目标位置受隐私保护，无法继续。")
+            }
+        }
+    }
+
     static func ensure(_ frame:Observation,point:CGPoint?=nil) throws {
         try Task.checkCancellation()
         guard AXIsProcessTrusted(),CGPreflightScreenCaptureAccess() else { throw DiveError("请在「权限」开启屏幕录制和辅助功能。") }
@@ -1638,15 +1816,22 @@ struct DesktopCapture: Sendable {
                 }
             }
             if let point {
-                guard frame.bounds.contains(point), frame.effectiveWindowBounds.contains(point) else {
-                    throw DiveError(frame.isDesktop ? "目标位置已超出当前桌面范围。" : "目标位置已超出当前窗口。")
-                }
-                let hit = recipient(at: point)
-                guard hit == Int(frame.windowID) else {
-                    throw PointerObstruction(expected: frame.windowID, recipient: hit)
-                }
-                if frame.isDesktop {
+                if !frame.isDesktop {
+                    guard frame.bounds.contains(point), frame.effectiveWindowBounds.contains(point) else {
+                        throw DiveError("目标位置已超出当前窗口。")
+                    }
+                    let hit = recipient(at: point)
+                    guard hit == Int(frame.windowID) else {
+                        throw PointerObstruction(expected: frame.windowID, recipient: hit)
+                    }
+                } else {
+                    guard frame.bounds.contains(point) else {
+                        throw DiveError("目标位置已超出当前桌面范围。")
+                    }
                     try verifyDesktopTargetOwnership(frame, point: point)
+                    if !frame.effectiveWindowBounds.contains(point) {
+                        try Self.verifyUnderlayExternalPointPrivacy(at: point, expectedWindowID: frame.windowID)
+                    }
                 }
             }
             return
@@ -1747,9 +1932,9 @@ struct DesktopCapture: Sendable {
     private let shareableCache = ShareableCache()
     private let backdropShareableCache = BackdropShareableCache()
 
-    func markActionCompleted() {
+    func markActionCompleted(at ticks: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         frameSlot.invalidateCachedFrame()
-        frameRing.purge()
+        frameRing.advanceMinTimestamp(to: ticks)
     }
     func invalidateSlot() {
         frameSlot.invalidate()
@@ -1912,17 +2097,43 @@ struct DesktopCapture: Sendable {
         }
         let refPoint = frontWin?.bounds.center ?? CGEvent(source: nil)?.location ?? CGDisplayBounds(CGMainDisplayID()).center
         let ownPID = getpid()
+        var didWaitHotRing = false
         let hotDisplayID = Self.displayID(containing: refPoint) ?? CGMainDisplayID()
         let fastDisplayBounds = CGDisplayBounds(hotDisplayID)
         if !ownMenu, !fastDisplayBounds.isNull, !fastDisplayBounds.isEmpty {
             let fastWinBounds = frontWin?.bounds ?? fastDisplayBounds
             let fastSize = Self.dimensions(fastDisplayBounds, limit: limit)
-            if let hot = pullHotRingFrame(
+            let fastMinW = max(2, Int((CGFloat(fastSize.width) * 0.9).rounded(.down)))
+            let fastMinH = max(2, Int((CGFloat(fastSize.height) * 0.9).rounded(.down)))
+            let immediateHot = pullHotRingFrame(
                 displayID: hotDisplayID,
                 displayBounds: fastDisplayBounds,
                 targetSize: fastSize,
                 notBeforeNs: notBeforeNs
-            ) {
+            )
+            let hot: (image: CGImage, luma320x200: [UInt8], capturedNs: UInt64, bounds: CGRect)?
+            if let immediateHot {
+                hot = immediateHot
+            } else if notBeforeNs > 0,
+                      SpeedProfile.current == .ultraFast,
+                      frameRing.isRunning,
+                      frameRing.canServe(displayID: hotDisplayID, bounds: fastDisplayBounds, minWidth: fastMinW, minHeight: fastMinH) {
+                didWaitHotRing = true
+                hot = try await waitForHotRingFrame(
+                    displayID: hotDisplayID,
+                    displayBounds: fastDisplayBounds,
+                    targetSize: fastSize,
+                    notBeforeNs: notBeforeNs,
+                    maxWaitMs: 38
+                )
+                try Task.checkCancellation()
+                guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !AudioInputGuard.shared.isScreenLocked else {
+                    throw WindowTransition.focusUnavailable
+                }
+            } else {
+                hot = nil
+            }
+            if let hot {
                 async let context: AXContext = effectivePID > 0
                     ? snapshot(pid: effectivePID, bounds: fastWinBounds)
                     : AXContext(windowTitle: "桌面", windowFrame: fastDisplayBounds, items: [], focusedRole: "", secure: false, focusedFrame: nil)
@@ -2073,7 +2284,34 @@ struct DesktopCapture: Sendable {
             limited = false
             captureTicks = hot.capturedNs
             hotForLuma = (image: hot.image, luma320x200: hot.luma320x200, bounds: hot.bounds)
+        } else if !ownMenu,
+                  !didWaitHotRing,
+                  notBeforeNs > 0,
+                  SpeedProfile.current == .ultraFast,
+                  frameRing.isRunning,
+                  frameRing.canServe(
+                      displayID: display.displayID,
+                      bounds: displayBounds,
+                      minWidth: max(2, Int((CGFloat(size.width) * 0.9).rounded(.down))),
+                      minHeight: max(2, Int((CGFloat(size.height) * 0.9).rounded(.down)))
+                  ),
+                  let hot = try await waitForHotRingFrame(
+                      displayID: display.displayID,
+                      displayBounds: displayBounds,
+                      targetSize: size,
+                      notBeforeNs: notBeforeNs,
+                      maxWaitMs: 38
+                  ) {
+            cg = hot.image
+            route = "SC.ring"
+            limited = false
+            captureTicks = hot.capturedNs
+            hotForLuma = (image: hot.image, luma320x200: hot.luma320x200, bounds: hot.bounds)
         } else {
+            try Task.checkCancellation()
+            guard !TurboPrivacyPolicy.isLiveSecureInputBlocked(), !AudioInputGuard.shared.isScreenLocked else {
+                throw WindowTransition.focusUnavailable
+            }
             (cg, route, limited) = try await WindowFrames.captureDesktop(
                 display: display,
                 available: available,
@@ -3481,6 +3719,7 @@ struct DesktopCapture: Sendable {
     ) async -> LightPostActionProbe? {
         guard SpeedProfile.current == .ultraFast,
               frameRing.isRunning,
+              (!before.captureRoute.hasPrefix("SC.") || before.captureRoute == "SC.ring" || before.captureRoute == "SC.ring.early"),
               !TurboPrivacyPolicy.isLiveSecureInputBlocked(),
               !AudioInputGuard.shared.isScreenLocked,
               before.isDesktop,

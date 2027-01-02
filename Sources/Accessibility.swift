@@ -661,7 +661,7 @@ final class AXInspector: Sendable {
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var next = 0
         var visited = Set<AXUIElement>()
-        while next < queue.count, next < 200, result.count < 48,
+        while next < queue.count, next < 200, result.count < 64,
               DispatchTime.now() < deadline, !isCancelled() {
             let (current, depth) = queue[next]
             next += 1
@@ -733,12 +733,13 @@ final class AXInspector: Sendable {
                 traversalIncomplete = true
                 continue
             }
-            let limit = min(32, 320 - queue.count)
+            let perContainerCap = (node.role == kAXOutlineRole as String || node.role == kAXTableRole as String || node.role == kAXListRole as String) ? 32 : 64
+            let limit = min(perContainerCap, 320 - queue.count)
             let descendants = children(current, pid: pid, limit: limit, until: deadline, incomplete: &traversalIncomplete)
             if node.role=="AXToolbar" {queue.insert(contentsOf:descendants.map{($0,depth+1)},at:next)}
             else {queue.append(contentsOf: descendants.map { ($0, depth + 1) })}
         }
-        if next < queue.count || next >= 200 || result.count >= 48 || queue.count >= 320 || DispatchTime.now() >= deadline {
+        if next < queue.count || next >= 200 || result.count >= 64 || queue.count >= 320 || DispatchTime.now() >= deadline {
             traversalIncomplete = true
         }
         if TurboPrivacyPolicy.isLiveSecureInputBlocked() { return Self.empty(secure: true) }

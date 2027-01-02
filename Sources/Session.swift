@@ -798,6 +798,11 @@ final class Session: ObservableObject {
     private var lastLiveMemoryEpoch: UInt64 = 0
     var lastRoutedContinuationMode: TaskContinuationMode = .newTopicPivot
     private var priorThreadWasCompletedBeforeRoute: Bool = false
+    private var priorThreadWasBlockedOrFailedBeforeRoute: Bool = false
+    private var authRevokedThreadSnapshot: (id: UUID, objective: String)? = nil
+    private var authRevokedLiveTaskIDs: Set<UUID> = []
+    private var authRevokedLiveTaskIDOrder: [UUID] = []
+    private static let maxAuthRevokedLiveTaskIDs = 32
     var pendingRouteUtterance: String? = nil
     private var bgOCRPrewarm: (pid: pid_t, windowID: CGWindowID, alignment: ClickAlignment)? = nil
     private let shellController = ActiveShellController()
@@ -1496,7 +1501,7 @@ final class Session: ObservableObject {
             reconcileSurface(with: frame)
             switch action.kind {
             case .key:
-                let upperKeys = (action.keys ?? []).map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+                let upperKeys = Session.expandKeyTokens(action.keys ?? []).map { $0.uppercased() }
                 let chord = LiveOperation.normalizedChord(upperKeys)
                 if upperKeys.contains("ESC")
                     || upperKeys.contains("ESCAPE")
@@ -1506,6 +1511,7 @@ final class Session: ObservableObject {
                 } else if isBrowserBundle && (chord == "CMD+L" || chord == "CMD+T") {
                     cmdLPid = frame.pid
                     cmdLStep = currentStep
+                    formInputTouchedKey = nil
                 }
             case .click, .clickElement:
                 if cmdLPid > 0 && frame.pid == cmdLPid,
@@ -1517,7 +1523,7 @@ final class Session: ObservableObject {
             case .text, .pasteText:
                 let cmdLActive = isCmdLLatchActive(for: frame, atStep: currentStep)
                 if !Self.isOmniboxOrSearchInput(frame: frame, isBrowserBundle: isBrowserBundle, cmdLLatchActive: cmdLActive),
-                   Self.isEditableFormInput(frame: frame) {
+                   Self.isEditableFormInput(frame: frame, isBrowserBundle: isBrowserBundle) {
                     formInputTouchedKey = FormSurfaceKey(
                         pid: frame.pid,
                         windowID: frame.windowID
@@ -1601,7 +1607,7 @@ final class Session: ObservableObject {
             return false
         }
 
-        private static func isEditableFormInput(frame: Observation) -> Bool {
+        private static func isEditableFormInput(frame: Observation, isBrowserBundle: Bool) -> Bool {
             if frame.ax.focusedIsSecureTextField
                 || frame.ax.focusedRole == kAXSecureTextFieldSubrole
                 || frame.ax.focusedSubrole == kAXSecureTextFieldSubrole {
@@ -1611,6 +1617,9 @@ final class Session: ObservableObject {
                 return true
             }
             if frame.ax.focusedEditableAncestor || frame.ax.focusedIsEditable == true {
+                return true
+            }
+            if isBrowserBundle && (frame.ax.focusedInsideWebArea || ["AXWebArea", "AXGroup"].contains(frame.ax.focusedRole)) {
                 return true
             }
             return frame.ax.hasModalOrSheet
@@ -1665,6 +1674,401 @@ final class Session: ObservableObject {
         return HTTPSHandlerBundleCache.shared.contains(frame.bundle)
     }
 
+    /// Expands `+`/`＋`-joined shortcut tokens (matching `InputExecutor.splitShortcutTokens`)
+    /// so streaming, destructive, and confirm classifiers never miss chords like `["cmd+return"]`.
+    nonisolated static func expandKeyTokens(_ keys: [String]) -> [String] {
+        guard !keys.isEmpty else { return [] }
+        var expanded = [String]()
+        expanded.reserveCapacity(keys.count + 2)
+        for raw in keys {
+            let trimmed = raw.replacingOccurrences(of: "\u{FF0B}", with: "+").trimmed
+            guard !trimmed.isEmpty else { continue }
+            if trimmed == "+" {
+                expanded.append("=")
+                continue
+            }
+            if trimmed.contains("+") {
+                let parts = trimmed
+                    .split(separator: "+", omittingEmptySubsequences: false)
+                    .map { String($0).trimmed }
+                if parts.count >= 3,
+                   parts[parts.count - 1].isEmpty,
+                   parts[parts.count - 2].isEmpty,
+                   !parts[0..<(parts.count - 2)].contains(where: \.isEmpty) {
+                    expanded.append(contentsOf: parts[0..<(parts.count - 2)])
+                    expanded.append("=")
+                } else {
+                    expanded.append(contentsOf: parts.filter { !$0.isEmpty })
+                }
+            } else {
+                expanded.append(trimmed)
+            }
+        }
+        return expanded
+    }
+
+    private nonisolated static func canonicalizedKeyTokens(_ keys: [String]) -> [String] {
+        expandKeyTokens(keys).map { raw -> String in
+            let token = raw.trimmed.uppercased()
+            switch token {
+            case "COMMAND", "⌘": return "CMD"
+            case "CONTROL", "⌃": return "CTRL"
+            case "OPTION", "⌥": return "ALT"
+            case "⇧": return "SHIFT"
+            case "DELETE", "⌫": return "BACKSPACE"
+            case "FORWARDDELETE", "⌦": return "FORWARD_DELETE"
+            case "ENTER", "↩": return "RETURN"
+            case "ESCAPE", "⎋": return "ESC"
+            default: return token
+            }
+        }.filter { !$0.isEmpty }
+    }
+
+    private nonisolated static let messagingAndMailBundlePrefixes: [String] = [
+        "com.apple.mail",
+        "com.apple.mobilesms",
+        "com.tencent.xinwechat",
+        "com.tencent.qq",
+        "com.tencent.mqq",
+        "com.tencent.tim",
+        "com.tencent.foxmail",
+        "com.tencent.wework",
+        "com.tencent.weworkmac",
+        "com.alibaba.dingtalk",
+        "com.alibaba.dingtalkmac",
+        "com.bytedance.feishu",
+        "com.bytedance.lark",
+        "com.electron.lark",
+        "com.larksuite.lark",
+        "com.larksuite.larkapp",
+        "com.netease.163mail",
+        "com.netease.mailmaster",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "ru.keepcoder.telegram",
+        "org.telegram.desktop",
+        "net.whatsapp.whatsapp",
+        "desktop.whatsapp",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.microsoft.outlook",
+        "org.mozilla.thunderbird",
+        "com.readdle.smartemail",
+        "com.readdle.sparkdesktop",
+        "org.whispersystems.signal-desktop",
+        "org.zulip.zulip-electron",
+        "im.beeper",
+        "jp.naver.line.mac",
+        "com.skype.skype",
+        "us.zoom.xos",
+        "com.mimestream.mimestream",
+        "it.bloop.airmail",
+        "com.freron.mailmate",
+        "io.canarymail.canarymail",
+        "com.postbox-inc.postbox",
+        "com.facebook.archon",
+        "com.facebook.messenger",
+        "com.kakao.kakaotalkmac",
+        "com.viber.osx",
+        "com.mattermost.desktop",
+        "im.riot.app",
+        "io.element.desktop"
+    ]
+
+    private nonisolated static let messagingBundleSegments: Set<String> = [
+        "mail", "email", "messenger", "messages", "chat",
+        "wechat", "slack", "discord", "telegram", "whatsapp",
+        "teams", "thunderbird", "dingtalk", "dingtalkmac",
+        "lark", "feishu"
+    ]
+
+    private nonisolated static let knownBrowserBundlePrefixes: [String] = [
+        "com.apple.safari",
+        "com.google.chrome",
+        "org.mozilla.firefox",
+        "org.mozilla.librewolf",
+        "net.waterfox.waterfox",
+        "one.ablaze.floorp",
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "ai.perplexity.comet",
+        "com.perplexity.comet",
+        "com.openai.atlas",
+        "net.imput.helium",
+        "com.tencent.qqbrowser",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "com.operasoftware.opera",
+        "com.vivaldi.vivaldi",
+        "org.chromium.chromium",
+        "com.kagi.kagimac",
+        "com.kagi.orion",
+        "app.zen-browser.zen",
+        "com.sigmaos.sigmaos.macos",
+        "com.duckduckgo.macos.browser"
+    ]
+
+    nonisolated static func isMessagingOrMailBundle(_ bundle: String) -> Bool {
+        let lower = bundle.trimmed.lowercased()
+        guard !lower.isEmpty else { return false }
+        if messagingAndMailBundlePrefixes.contains(where: {
+            lower == $0 || lower.hasPrefix($0 + ".") || lower.hasPrefix($0 + "-")
+        }) {
+            return true
+        }
+        return lower.split(separator: ".").contains { messagingBundleSegments.contains(String($0)) }
+    }
+
+    nonisolated static func isKnownBrowserBundle(_ bundle: String) -> Bool {
+        let lower = bundle.trimmed.lowercased()
+        guard !lower.isEmpty else { return false }
+        if knownBrowserBundlePrefixes.contains(where: {
+            lower == $0 || lower.hasPrefix($0 + ".") || lower.hasPrefix($0 + "-")
+        }) {
+            return true
+        }
+        return HTTPSHandlerBundleCache.shared.contains(lower)
+    }
+
+    private nonisolated static func containsASCIIWordToken(_ text: String, token: String) -> Bool {
+        let lower = text.lowercased()
+        let needle = token.lowercased()
+        guard !needle.isEmpty else { return false }
+        var searchStart = lower.startIndex
+        while searchStart < lower.endIndex,
+              let range = lower.range(of: needle, range: searchStart..<lower.endIndex) {
+            let beforeOK: Bool = {
+                guard range.lowerBound > lower.startIndex else { return true }
+                let ch = lower[lower.index(before: range.lowerBound)]
+                return !(ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_"))
+            }()
+            let afterOK: Bool = {
+                guard range.upperBound < lower.endIndex else { return true }
+                let ch = lower[range.upperBound]
+                return !(ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_"))
+            }()
+            if beforeOK && afterOK { return true }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    /// Resolves the OS-trusted commit button label for `RETURN` inside a modal/sheet or focused `AXButton`.
+    nonisolated static func resolveModalReturnCommitLabel(
+        osLabel: String,
+        focusedRole: String,
+        focusedItemLabel: String,
+        hasModalOrSheet: Bool,
+        items: [AXItem]
+    ) -> String {
+        let direct = osLabel.trimmed
+        if !direct.isEmpty { return direct }
+        if focusedRole == "AXButton" {
+            let focused = focusedItemLabel.trimmed
+            if !focused.isEmpty { return focused }
+        }
+        guard hasModalOrSheet else { return "" }
+        let cancelExact: Set<String> = ["取消", "cancel", "关闭", "close", "不保存", "don't save", "dont save", "返回", "back"]
+        let tier4CJK = [
+            "清空废纸篓", "清倒废纸篓", "清空回收站", "清空最近删除", "永久删除", "彻底删除", "立即删除",
+            "抹掉", "格式化", "卸载", "注销",
+            "支付", "付款", "转账", "结账", "结算", "确认付款", "立即购买", "提交订单", "确认订单", "扣款", "汇款", "提现"
+        ]
+        let tier4ASCII = [
+            "empty trash", "empty recently deleted", "delete permanently", "permanently delete",
+            "erase", "format disk", "uninstall",
+            "pay now", "checkout", "place order", "submit order", "confirm order", "buy now", "transfer", "purchase"
+        ]
+        let tier3CJK = [
+            "移到废纸篓", "移至废纸篓", "删除", "删掉", "移除",
+            "吊销", "轮换", "重置密钥", "重置秘钥", "立即创建", "确认创建", "立即生成", "确认生成", "创建", "生成"
+        ]
+        let tier3ASCII = [
+            "move to trash", "delete", "remove", "revoke", "rotate", "regenerate", "create", "generate"
+        ]
+        let tier2CJK = ["发送", "提交", "发布", "批准", "审批"]
+        let tier2ASCII = ["send", "submit", "publish", "approve"]
+
+        var bestLabel = ""
+        var bestScore = 0
+        for item in items where !item.windowControl && item.role == "AXButton" && item.canPress {
+            let lbl = item.label.trimmed
+            guard !lbl.isEmpty, lbl.count <= 48 else { continue }
+            let lower = lbl.lowercased()
+            if cancelExact.contains(lower) || lower.hasPrefix("取消") || lower.hasPrefix("cancel ") {
+                continue
+            }
+            let score: Int
+            if tier4CJK.contains(where: { lower.contains($0) })
+                || tier4ASCII.contains(where: { containsASCIIWordToken(lower, token: $0) }) {
+                score = 4
+            } else if tier3CJK.contains(where: { lower.contains($0) })
+                || tier3ASCII.contains(where: { containsASCIIWordToken(lower, token: $0) }) {
+                score = 3
+            } else if tier2CJK.contains(where: { lower.contains($0) })
+                || tier2ASCII.contains(where: { containsASCIIWordToken(lower, token: $0) }) {
+                score = 2
+            } else {
+                score = 0
+            }
+            if score > bestScore {
+                bestScore = score
+                bestLabel = lbl
+            }
+        }
+        return bestLabel
+    }
+
+    nonisolated static func hasExplicitSendOrSubmitIntent(
+        goal: String,
+        actionLabel: String = "",
+        thought: String = "",
+        isLocalEditorContext: Bool = false
+    ) -> Bool {
+        let cleanLabel = actionLabel.trimmed.lowercased()
+        if !cleanLabel.isEmpty {
+            let labelCJK = ["发送", "提交", "发布", "回复", "批准", "审批", "删除", "移到废纸篓", "移至废纸篓", "清空废纸篓", "永久删除", "支付", "付款", "转账", "结账"]
+            if labelCJK.contains(where: { cleanLabel.contains($0) }) {
+                return true
+            }
+            let labelASCII = ["send", "submit", "publish", "reply", "approve", "delete", "empty trash", "pay", "checkout", "transfer"]
+            if labelASCII.contains(where: { containsASCIIWordToken(cleanLabel, token: $0) }) {
+                return true
+            }
+        }
+
+        if !isLocalEditorContext {
+            var cleanThought = thought.trimmed.lowercased()
+            if !cleanThought.isEmpty {
+                let keystrokeDispatchPhrases = [
+                    "发送回车", "发送enter", "发送return", "按回车提交", "回车提交",
+                    "提交算式", "提交计算", "提交单元格",
+                    "send return", "send enter", "send key", "press enter to submit",
+                    "submit expression", "submit formula", "submit calculation"
+                ]
+                for phrase in keystrokeDispatchPhrases {
+                    cleanThought = cleanThought.replacingOccurrences(of: phrase, with: "")
+                }
+                let thoughtCJK = ["发送", "提交", "发布", "回复", "批准", "审批"]
+                if thoughtCJK.contains(where: { cleanThought.contains($0) }) {
+                    return true
+                }
+                let thoughtASCII = ["send", "submit", "publish", "reply", "approve"]
+                if thoughtASCII.contains(where: { containsASCIIWordToken(cleanThought, token: $0) }) {
+                    return true
+                }
+            }
+        }
+
+        let cleanGoal = goal.trimmed
+        if !cleanGoal.isEmpty {
+            let lowerGoal = cleanGoal.lowercased()
+            if isLocalEditorContext {
+                let localNoteOrEditCues = [
+                    "备忘录", "记事本", "笔记", "记下", "记录", "写下", "写一段", "写一篇", "写个",
+                    "文档", "表格", "单元格", "重命名", "改名", "计算", "算一下", "算一算",
+                    "note", "memo", "write down", "rename", "spreadsheet", "document"
+                ]
+                let isLocalDraftingGoal = localNoteOrEditCues.contains(where: { lowerGoal.contains($0) })
+                if !isLocalDraftingGoal {
+                    if OpaqueTaskContext.isMessagingInputGoal(goal: cleanGoal) {
+                        return true
+                    }
+                    let unambiguousOutboundCJK = [
+                        "发送给", "发给", "发消息", "发一条", "发个消息", "发信息", "发微信", "发qq",
+                        "发邮件", "发短信", "发出去", "直接发", "私信", "群发", "转发", "寄出",
+                        "下单", "结账", "付款", "支付", "转账"
+                    ]
+                    if unambiguousOutboundCJK.contains(where: { lowerGoal.contains($0) }) {
+                        return true
+                    }
+                }
+                return false
+            }
+            if OpaqueTaskContext.isMessagingInputGoal(goal: cleanGoal) {
+                return true
+            }
+            let goalCJK = [
+                "发送", "发给", "发消息", "发一条", "发个消息", "发信息", "发微信", "发qq",
+                "发邮件", "发短信", "发出去", "直接发", "私信", "群发", "转发",
+                "回复", "评论", "提交", "发布", "发表", "批准", "审批",
+                "下单", "结账", "付款", "支付", "转账", "寄出"
+            ]
+            if goalCJK.contains(where: { lowerGoal.contains($0) }) {
+                return true
+            }
+            let goalASCII = ["send", "submit", "publish", "reply", "approve", "checkout", "post", "message"]
+            if goalASCII.contains(where: { containsASCIIWordToken(lowerGoal, token: $0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Semantic classifier for plain `RETURN`/`ENTER` (without Cmd/Ctrl send chords).
+    /// Eliminates false-positive send confirmations in non-messaging tools (e.g. Calculator, Finder, local editors)
+    /// while keeping messaging apps, web composers, active drafts, sensitive modals, and explicit send/submit intents gated.
+    nonisolated static func shouldClassifyPlainReturnAsSending(
+        bundle: String,
+        focusedRole: String?,
+        focusedIsEditable: Bool,
+        isBrowserAddrNav: Bool,
+        isSearchOrComboContext: Bool,
+        terminalAllowedKey: Bool,
+        hasActiveDraft: Bool,
+        isModalCommit: Bool,
+        hasSensitiveContext: Bool,
+        localRequestsConfirm: Bool,
+        hasExplicitSendOrSubmitIntent: Bool,
+        isBrowserBundle: Bool = false,
+        isFormInputTouched: Bool = false,
+        hasModalOrSheet: Bool = false,
+        isLocalNumericKeypad: Bool = false
+    ) -> Bool {
+        if isBrowserAddrNav || isSearchOrComboContext || terminalAllowedKey {
+            return false
+        }
+        let lowerBundle = bundle.trimmed.lowercased()
+        if (lowerBundle == "com.apple.calculator" || isLocalNumericKeypad)
+            && !hasModalOrSheet
+            && !hasSensitiveContext
+            && !hasActiveDraft
+            && !localRequestsConfirm {
+            return false
+        }
+        if localRequestsConfirm || hasActiveDraft || (isModalCommit && hasSensitiveContext) {
+            return true
+        }
+        if hasModalOrSheet && (isModalCommit || hasSensitiveContext || hasExplicitSendOrSubmitIntent) {
+            return true
+        }
+        if isMessagingOrMailBundle(bundle) {
+            return true
+        }
+        let role = focusedRole ?? ""
+        if (isBrowserBundle || isKnownBrowserBundle(bundle))
+            && role != "AXLink"
+            && (focusedIsEditable || isFormInputTouched || ["AXTextArea", "AXTextField"].contains(role)) {
+            return true
+        }
+        if hasExplicitSendOrSubmitIntent
+            && (focusedIsEditable || isModalCommit || ["AXTextArea", "AXTextField", "AXButton"].contains(role)) {
+            return true
+        }
+        return false
+    }
+
+    /// Caps async overlay click glide duration in `.ultraFast` mode to `30...65ms`
+    /// so pointer travel stays smooth without lagging behind fast clicks.
+    nonisolated static func effectiveAsyncOverlayGlideDurationMs(
+        _ rawMs: Int,
+        ultraFast: Bool = SpeedProfile.current == .ultraFast
+    ) -> Int {
+        guard rawMs > 0 else { return 0 }
+        guard ultraFast else { return rawMs }
+        return max(30, min(rawMs, 65))
+    }
+
     /// 5-way structural conjunction proving a plain `RETURN` targets a browser's native
     /// top-chrome address bar (never an in-page web chat composer, form, or modal dialog).
     nonisolated static func isBrowserAddressBarNavigation(
@@ -1681,7 +2085,7 @@ final class Session: ObservableObject {
               let rawKeys = action.keys, !rawKeys.isEmpty else {
             return false
         }
-        let keys = rawKeys.map(\.trimmed).filter { !$0.isEmpty }
+        let keys = Self.expandKeyTokens(rawKeys)
         guard LiveOperation.normalizedChord(keys) == "RETURN" else { return false }
 
         // 2. Single-line non-secure native text/search/combo input without editable-ancestor composer.
@@ -1856,6 +2260,12 @@ final class Session: ObservableObject {
         }
         if [.click, .clickElement].contains(action.kind), let clickPt = point {
             return hasSiblingCancelControl(near: clickPt, in: frame, completedLines: completedLines)
+        }
+        if action.kind == .key,
+           frame.ax.focusedRole == "AXButton",
+           let fRect = frame.ax.focusedFrame,
+           !fRect.isNull, !fRect.isEmpty {
+            return hasSiblingCancelControl(near: fRect.center, in: frame, completedLines: completedLines)
         }
         return false
     }
@@ -2774,7 +3184,7 @@ final class Session: ObservableObject {
     ]
 
     private static let streamingDisallowedDropdownRoles: Set<String> = [
-        "AXComboBox", "AXPopUpButton"
+        "AXComboBox", "AXPopUpButton", "AXMenuButton"
     ]
 
     private func isSafeStreamingDispatchAction(
@@ -2929,16 +3339,21 @@ final class Session: ObservableObject {
                 return false
             }
             guard let keys = action.keys, !keys.isEmpty else { return false }
-            let upper = keys.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
-            guard !upper.isEmpty else { return false }
-            if upper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) }) {
+            let expanded = Self.expandKeyTokens(keys)
+            let upper = expanded.map { $0.trimmed.uppercased() }.filter { !$0.isEmpty }
+            let canonical = Self.canonicalizedKeyTokens(keys)
+            guard !upper.isEmpty, !canonical.isEmpty else { return false }
+            if upper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) })
+                || canonical.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) }) {
                 return false
             }
             if let chord = LiveOperation.normalizedChord(upper),
                Self.streamingDisallowedChords.contains(chord) {
                 return false
             }
-            if DestructiveGuard.isItemDeleteAction(action, focusedRole: frame.ax.focusedRole, targetLabel: targetHint ?? "") {
+            var expandedAction = action
+            expandedAction.keys = canonical
+            if DestructiveGuard.isItemDeleteAction(expandedAction, focusedRole: frame.ax.focusedRole, targetLabel: targetHint ?? "") {
                 return false
             }
             return true
@@ -6115,6 +6530,28 @@ final class Session: ObservableObject {
             return classified == .confirmContinue || classified == .refineConstraint
         }()
         var request = liveState.continuing(incoming, attachAwaitingUser: shouldAttachAwaiting)
+        if !busy,
+           request.resumeFrom == nil,
+           let prior = liveState.current,
+           (prior.phase == .paused || (prior.phase == .blocked && prior.inAppEffectCount == 0)),
+           !prior.expired(at: Date(), ttl: ConversationWorkingMemory.unfinishedCarryoverTTL),
+           (incoming.decision.kind == .delegate || incoming.decision.kind == .perform || incoming.decision.kind == .steer),
+           !incoming.decision.controlsReply,
+           incoming.decision.relation != .takeover,
+           incoming.decision.relation != .new {
+            let classified = TaskThreadRouter.classify(
+                utterance: incoming.utterance,
+                activeThread: workingMemory.activeThread,
+                busy: false,
+                apps: apps,
+                frontAppBundle: realOSFrontApp()?.id ?? "",
+                currentMemoryEpoch: workingMemory.memoryEpoch
+            )
+            if (classified == .confirmContinue || classified == .refineConstraint),
+               !TaskThreadRouter.hasReplacementOperandsOrPayload(incoming.utterance, comparedTo: prior.goal) {
+                request.resumeFrom = prior
+            }
+        }
         let shouldDiscardOpaque = !request.decision.controlsReply && OpaqueTaskContext.shouldDiscard(
             for: request.utterance,
             previousGoal: activeGoal,
@@ -6253,6 +6690,9 @@ final class Session: ObservableObject {
                 presentConversationalBubble(text, autoFadeAfter: 4)
                 return
             }
+        }
+        if let prior = request.resumeFrom, isLiveCheckpointAuthRevoked(prior) {
+            recordAuthRevokedLiveTaskID(request.id)
         }
         // Boundary 3 helper: 1.6s hands-free causal echo check (shared by Boundary 3 & Boundary 5).
         let isHandsFreeCausalEcho: Bool = {
@@ -7116,7 +7556,8 @@ final class Session: ObservableObject {
             try await onGlide(from, to, ms, stepSystem)
         }
         webrtc.onAsyncOverlayGlide = { [weak self] from, to, ms in
-            self?.onAsyncOverlayGlide?(from, to, ms)
+            let cappedMs = Self.effectiveAsyncOverlayGlideDurationMs(ms)
+            self?.onAsyncOverlayGlide?(from, to, cappedMs)
         }
         webrtc.onMidSpeechPartial = { [weak self] epoch, partial in
             guard let self, self.listening else { return }
@@ -11560,10 +12001,18 @@ final class Session: ObservableObject {
         } else {
             explicitApp = AppTarget.explicitlyRequested(explicitSource, apps: apps) ?? AppTarget.requestedStart(explicitSource, apps: apps)
         }
+        let failedPriorZeroProgress = (liveJob?.resumeFrom?.phase == .blocked)
+            || (workingMemory.activeThread?.status == .paused && workingMemory.activeThread?.inAppEffects == 0)
+        let explicitReplacementApp: AppTarget? = {
+            if let explicitApp { return explicitApp }
+            guard failedPriorZeroProgress else { return nil }
+            return AppTarget.explicitlyRequested(rawRouteInput, apps: apps)
+                ?? AppTarget.requestedStart(rawRouteInput, apps: apps)
+        }()
         let allowThreadLock = !isConversationalQA
             && workingMemory.activeThread?.isUnfinished == true
             && [.confirmContinue, .refineConstraint, .correctionFeedback].contains(previewRoute)
-            && explicitApp == nil
+            && explicitReplacementApp == nil
             && (!isLive || liveJob?.decision.relation != .new)
         let threadLockedTarget: AppTarget? = {
             guard allowThreadLock, let thread = workingMemory.activeThread else { return nil }
@@ -11593,16 +12042,16 @@ final class Session: ObservableObject {
                 || liveJob?.decision.relation == .followUp
                 || (liveJob?.resumeFrom?.phase == .awaitingUser
                     && [.confirmContinue, .refineConstraint, .correctionFeedback].contains(previewRoute))
-            let resumedTarget = (!isConversationalQA && canUseResumedTarget)
+            let resumedTarget = (!isConversationalQA && canUseResumedTarget && explicitReplacementApp == nil)
                 ? liveJob?.resumeFrom?.targetBundle.flatMap { bid in apps.first(where: { $0.id == bid }) }
                 : nil
             let qaSafeFront = isConversationalQA ? osFront : liveFront
-            chosen = shortcutTarget ?? resolvedClose ?? explicitApp ?? resumedTarget ?? threadLockedTarget ?? qaSafeFront
+            chosen = shortcutTarget ?? resolvedClose ?? explicitReplacementApp ?? resumedTarget ?? threadLockedTarget ?? qaSafeFront
         } else {
             let resolvedClose = closeTarget ?? (!prefs.strict ? CloseCommand.parse(goal, apps: apps, current: fallbackTarget)?.target : nil)
             let baseTarget = threadLockedTarget ?? fallbackTarget
             let resolvedNonLive: AppTarget?
-            if isConversationalQA && explicitApp == nil {
+            if isConversationalQA && explicitReplacementApp == nil {
                 resolvedNonLive = osFront
             } else if threadLockedTarget != nil && pendingRouteUtterance != nil {
                 resolvedNonLive = baseTarget
@@ -11611,9 +12060,9 @@ final class Session: ObservableObject {
             } else {
                 resolvedNonLive = initialApp(goal, from: baseTarget)
             }
-            chosen = shortcutTarget ?? resolvedClose ?? explicitApp ?? resolvedNonLive
+            chosen = shortcutTarget ?? resolvedClose ?? explicitReplacementApp ?? resolvedNonLive
         }
-        return (chosen, previewRoute, explicitApp, liveFront, nonLiveFront, fallbackTarget)
+        return (chosen, previewRoute, explicitReplacementApp, liveFront, nonLiveFront, fallbackTarget)
     }
 
     /// A fresh run owns its own input gate. Never carry a prior speech pause
@@ -11781,11 +12230,17 @@ final class Session: ObservableObject {
                 wipeVolatileKnowledgeAndCaptureRing()
                 cancelBackgroundOCRPrewarm()
                 lastLiveMemoryEpoch = 0
+                authRevokedThreadSnapshot = nil
+                authRevokedLiveTaskIDs.removeAll()
+                authRevokedLiveTaskIDOrder.removeAll()
             }
             handleHomophoneConfirmIfNeeded(rawRouteInput)
             let osFront = osFrontAtStart
             let priorThreadBundleBeforeRoute = workingMemory.activeThread?.appBundle
             let priorThreadCompleted = (workingMemory.activeThread?.status == .completed)
+            let priorThreadBlockedOrFailed = (liveState.current?.phase == .blocked)
+                || (lastCompletedState == .failed)
+                || (workingMemory.recentTurns.last?.state == .failed)
             let routed = workingMemory.routeUtterance(
                 rawRouteInput,
                 busy: false,
@@ -11799,8 +12254,27 @@ final class Session: ObservableObject {
             switch routed {
             case .newTopicPivot, .spawnFollowUpTask:
                 priorThreadWasCompletedBeforeRoute = false
+                priorThreadWasBlockedOrFailedBeforeRoute = false
             default:
                 priorThreadWasCompletedBeforeRoute = priorThreadCompleted
+                priorThreadWasBlockedOrFailedBeforeRoute = priorThreadBlockedOrFailed
+            }
+            let isNonTaskRoute: Bool = {
+                switch routed {
+                case .conversationalQA, .workspacePrep:
+                    return true
+                default:
+                    return false
+                }
+            }()
+            if !isNonTaskRoute,
+               let snap = authRevokedThreadSnapshot,
+               let cur = workingMemory.activeThread,
+               cur.id != snap.id || cur.mainObjective != snap.objective {
+                authRevokedThreadSnapshot = nil
+            }
+            if let job = liveJob, let prior = job.resumeFrom, isLiveCheckpointAuthRevoked(prior) {
+                recordAuthRevokedLiveTaskID(job.id)
             }
             if routed != .conversationalQA {
                 if let checkpointHandoff = liveJob?.resumeFrom?.handoffState {
@@ -11841,9 +12315,22 @@ final class Session: ObservableObject {
             activeLiveHandoffState = nil
             lastRoutedContinuationMode = .newTopicPivot
             priorThreadWasCompletedBeforeRoute = false
+            priorThreadWasBlockedOrFailedBeforeRoute = false
+            authRevokedThreadSnapshot = nil
+            authRevokedLiveTaskIDs.removeAll()
+            authRevokedLiveTaskIDOrder.removeAll()
         }
         let isQA = (lastRoutedContinuationMode == .conversationalQA)
-        let authSourceForTask = (isQA ? nil : (liveJob?.decision.kind == .resume ? liveJob?.resumeFrom?.original : nil)) ?? liveOriginalUtterance ?? goal
+        let resumableAuthOriginal: String? = {
+            guard !isQA,
+                  liveJob?.decision.kind == .resume,
+                  let prior = liveJob?.resumeFrom,
+                  !isLiveCheckpointAuthRevoked(prior) else {
+                return nil
+            }
+            return prior.original
+        }()
+        let authSourceForTask = resumableAuthOriginal ?? liveOriginalUtterance ?? goal
         let discardOpaqueForRun = simulation || isQA || OpaqueTaskContext.shouldDiscard(
             for: authSourceForTask,
             previousGoal: lastOpaqueContext?.executedSummary ?? activeGoal,
@@ -12234,7 +12721,7 @@ final class Session: ObservableObject {
         let preserveSuspendedThread = !practiceMode && lastRoutedContinuationMode == .conversationalQA
         if state == .completed && !preserveSuspendedThread {
             workingMemory.activeThread?.executionCarryover.cancelAdvisory()
-        } else if (state == .question || state == .stopped) && !practiceMode && !preserveSuspendedThread {
+        } else if (state == .question || state == .stopped || state == .failed) && !practiceMode && !preserveSuspendedThread {
             workingMemory.activeThread?.executionCarryover.resetPrepStreakForQuestionTurn()
             workingMemory.activeThread?.executionCarryover.cycleCarryover?.resetPrepStreakForQuestionTurn()
         }
@@ -12304,6 +12791,16 @@ final class Session: ObservableObject {
                 continuationMode: lastRoutedContinuationMode,
                 isEphemeral: runIsEphemeral
             )
+            let isWorkspacePrepTurn: Bool = {
+                if case .workspacePrep = lastRoutedContinuationMode { return true }
+                return false
+            }()
+            if !isConversationalQA && !isWorkspacePrepTurn && (state == .failed || state == .completed) {
+                latchAuthorizationRevocation(
+                    includeActiveThread: true,
+                    liveTaskID: liveJob?.id ?? liveState.current?.id
+                )
+            }
             if !ephemeral && !runIsEphemeral {
                 longTermMemory.observeUserUtterance(userSource, enabled: prefs.longTermMemoryEnabled, store: store)
                 longTermMemories = longTermMemory.items
@@ -12707,10 +13204,54 @@ extension Session {
 
     func canResumeExplicitLiveApp(isConversationalQA: Bool) -> Bool {
         guard !isConversationalQA else { return false }
+        if let prior = liveJob?.resumeFrom, prior.phase == .blocked {
+            let utterance = liveOriginalUtterance ?? activeGoal
+            if let replacement = AppTarget.explicitlyRequested(utterance, apps: apps)
+                ?? AppTarget.requestedStart(utterance, apps: apps),
+               let priorBundle = prior.targetBundle,
+               replacement.id.caseInsensitiveCompare(priorBundle) != .orderedSame {
+                return false
+            }
+        }
         if liveJob?.decision.kind == .resume || liveJob?.decision.relation == .followUp {
             return true
         }
         return liveJob?.resumeFrom?.phase == .awaitingUser && lastRoutedContinuationMode != .newTopicPivot
+    }
+
+    private func recordAuthRevokedLiveTaskID(_ taskID: UUID) {
+        if authRevokedLiveTaskIDs.insert(taskID).inserted {
+            authRevokedLiveTaskIDOrder.append(taskID)
+            while authRevokedLiveTaskIDOrder.count > Self.maxAuthRevokedLiveTaskIDs {
+                let evicted = authRevokedLiveTaskIDOrder.removeFirst()
+                authRevokedLiveTaskIDs.remove(evicted)
+            }
+        }
+    }
+
+    private func latchAuthorizationRevocation(includeActiveThread: Bool = true, liveTaskID: UUID? = nil) {
+        if includeActiveThread, let thread = workingMemory.activeThread {
+            authRevokedThreadSnapshot = (id: thread.id, objective: thread.mainObjective)
+        }
+        if let taskID = liveTaskID {
+            recordAuthRevokedLiveTaskID(taskID)
+        }
+    }
+
+    private func isLiveCheckpointAuthRevoked(_ prior: LiveTaskState.Checkpoint) -> Bool {
+        if prior.phase == .blocked || prior.phase == .completed || prior.phase == .cancelled {
+            return true
+        }
+        if authRevokedLiveTaskIDs.contains(prior.id) {
+            return true
+        }
+        if prior.resumedFromTaskIDs.contains(where: { authRevokedLiveTaskIDs.contains($0) }) {
+            return true
+        }
+        if prior.sourceTaskIDs.contains(where: { authRevokedLiveTaskIDs.contains($0) }) {
+            return true
+        }
+        return false
     }
 
     func effectivePlanningGoal(for goal: String) -> String {
@@ -12721,31 +13262,114 @@ extension Session {
                 base += "；实时语义理解：\(String(interpreted.redacted.compact.prefix(220)))"
             }
         }
-        // Pure conversational QA must NEVER concatenate prior/suspended TaskThread objective/constraints.
-        if lastRoutedContinuationMode == .conversationalQA {
+        // Pure conversational QA and bare workspace prep must NEVER concatenate prior/suspended TaskThread objectives.
+        switch lastRoutedContinuationMode {
+        case .conversationalQA, .workspacePrep:
             return base
+        case .confirmContinue, .refineConstraint, .correctionFeedback, .spawnFollowUpTask, .newTopicPivot:
+            break
         }
-        if let prior = liveJob?.resumeFrom,
-           prior.phase == .awaitingUser,
-           lastRoutedContinuationMode == .confirmContinue {
-            let priorGoal = prior.goal.trimmed
-            if !priorGoal.isEmpty {
-                let rawReply = goal.trimmed
-                if rawReply.isEmpty
-                    || TaskThreadRouter.isEnvironmentBlockerResolution(base, apps: apps)
-                    || TaskThreadRouter.isEnvironmentBlockerResolution(rawReply, apps: apps)
-                    || Self.isPureAwaitingConfirmation(base)
-                    || Self.isPureAwaitingConfirmation(rawReply) {
+        if let prior = liveJob?.resumeFrom {
+            // NEVER resurrect completed or cancelled checkpoints.
+            if prior.phase == .completed || prior.phase == .cancelled {
+                return base
+            }
+            let rawReply = goal.trimmed
+            let priorGoal = TaskThreadRouter.stripCarryoverSupplement(prior.goal.trimmed)
+            let fallbackThreadObjective: String = {
+                guard !workingMemory.isExpired(),
+                      let thread = workingMemory.activeThread,
+                      workingMemory.canCarryOverObjective(from: thread),
+                      (prior.phase != .blocked || thread.inAppEffects == 0) else {
+                    return ""
+                }
+                return TaskThreadRouter.stripCarryoverSupplement(thread.mainObjective.trimmed)
+            }()
+            let candidatePrior: String = {
+                if !priorGoal.isEmpty
+                    && !TaskThreadRouter.isUnderspecifiedToolClarification(priorGoal, apps: apps)
+                    && !TaskThreadRouter.isUnderspecifiedRetryUtterance(priorGoal) {
                     return priorGoal
                 }
-                if base == priorGoal || base.contains(priorGoal) {
-                    return base
+                if !fallbackThreadObjective.isEmpty {
+                    return fallbackThreadObjective
                 }
-                return "\(priorGoal)（用户补充：\(base)）"
+                return priorGoal
+            }()
+            if prior.phase == .awaitingUser,
+               lastRoutedContinuationMode == .confirmContinue {
+                if !candidatePrior.isEmpty {
+                    if rawReply.isEmpty
+                        || TaskThreadRouter.isEnvironmentBlockerResolution(base, apps: apps)
+                        || TaskThreadRouter.isEnvironmentBlockerResolution(rawReply, apps: apps)
+                        || Self.isPureAwaitingConfirmation(base)
+                        || Self.isPureAwaitingConfirmation(rawReply) {
+                        return candidatePrior
+                    }
+                    if TaskThreadRouter.hasReplacementOperandsOrPayload(rawReply, comparedTo: candidatePrior) {
+                        return base
+                    }
+                    if base == candidatePrior || base.contains(candidatePrior) {
+                        return base
+                    }
+                    if let composed = ConversationWorkingMemory.composeCarryoverObjective(
+                        priorObjective: candidatePrior,
+                        followUp: base,
+                        apps: apps,
+                        priorAppBundle: prior.targetBundle
+                    ) {
+                        return composed
+                    }
+                    return "\(candidatePrior)（用户补充：\(base)）"
+                }
             }
+            let isEligibleUnfinishedPrior: Bool = {
+                switch prior.phase {
+                case .paused:
+                    return true
+                case .blocked:
+                    return prior.inAppEffectCount == 0
+                case .awaitingUser:
+                    return lastRoutedContinuationMode == .refineConstraint
+                case .running, .completed, .cancelled:
+                    return false
+                }
+            }()
+            let continuationPermitsCarryover = lastRoutedContinuationMode == .confirmContinue
+                || lastRoutedContinuationMode == .refineConstraint
+                || liveJob?.decision.kind == .resume
+                || liveJob?.decision.relation == .followUp
+            let withinCarryoverTTL: Bool = {
+                guard let stoppedAt = prior.stoppedAt else { return true }
+                return Date().timeIntervalSince(stoppedAt) <= ConversationWorkingMemory.unfinishedCarryoverTTL
+            }()
+            if isEligibleUnfinishedPrior, continuationPermitsCarryover, withinCarryoverTTL {
+                if !candidatePrior.isEmpty {
+                    if rawReply.isEmpty {
+                        return candidatePrior
+                    }
+                    if TaskThreadRouter.hasReplacementOperandsOrPayload(rawReply, comparedTo: candidatePrior) {
+                        return base
+                    }
+                    if let composed = ConversationWorkingMemory.composeCarryoverObjective(
+                        priorObjective: candidatePrior,
+                        followUp: base,
+                        apps: apps,
+                        priorAppBundle: prior.targetBundle
+                    ) {
+                        return composed
+                    }
+                    if liveJob?.decision.kind == .resume
+                        || Self.isPureAwaitingConfirmation(rawReply)
+                        || TaskThreadRouter.isEnvironmentBlockerResolution(rawReply, apps: apps) {
+                        return candidatePrior
+                    }
+                }
+            }
+            return base
         }
         // Checkpoint context is injected once via `liveJob.hint` (avoid triple-injecting stale summaries).
-        if liveJob?.resumeFrom == nil, !workingMemory.isExpired(), lastRoutedContinuationMode != .newTopicPivot {
+        if !workingMemory.isExpired(), lastRoutedContinuationMode != .newTopicPivot {
             return workingMemory.effectiveGoalText(for: base)
         }
         return base
@@ -12754,15 +13378,14 @@ extension Session {
     func effectiveAuthorizationSource(for goal: String) -> String {
         let current = liveOriginalUtterance ?? goal
         switch lastRoutedContinuationMode {
-        case .conversationalQA, .newTopicPivot, .correctionFeedback, .spawnFollowUpTask:
+        case .conversationalQA, .newTopicPivot, .correctionFeedback, .spawnFollowUpTask, .workspacePrep:
             return current
-        case .confirmContinue, .refineConstraint, .workspacePrep:
+        case .confirmContinue, .refineConstraint:
             break
         }
         if let job = liveJob {
             guard let prior = job.resumeFrom,
-                  prior.phase != .completed,
-                  prior.phase != .cancelled,
+                  !isLiveCheckpointAuthRevoked(prior),
                   job.decision.relation != .correct,
                   job.decision.relation != .takeover,
                   !prior.original.trimmed.isEmpty else {
@@ -12780,6 +13403,10 @@ extension Session {
            let thread = workingMemory.activeThread,
            thread.isUnfinished,
            !priorThreadWasCompletedBeforeRoute,
+           !priorThreadWasBlockedOrFailedBeforeRoute,
+           !(authRevokedThreadSnapshot.map { $0.id == thread.id && $0.objective == thread.mainObjective } ?? false),
+           liveState.current?.phase != .blocked,
+           workingMemory.recentTurns.last?.state != .failed,
            (lastRoutedContinuationMode == .confirmContinue || lastRoutedContinuationMode == .refineConstraint) {
             let objective = thread.mainObjective.trimmed
             if !objective.isEmpty {
@@ -13864,10 +14491,17 @@ extension Session {
            let prefLine = onDemandPreferenceLine(for: goal, appName: target?.name ?? currentApp) {
             history.append(prefLine)
         }
+        var nonInAppEffects = 0
         func recordStageEffect(_ action: Action, evidence: ActionFeedback.Evidence, inBundle bundleID: String?, previousBundle: String? = nil) {
-            _ = bundleID
-            _ = previousBundle
             completion.observed(action, evidence: evidence)
+            if action.effect && action.kind != .activate {
+                let effectiveBundle = (previousBundle?.trimmed.isEmpty == false ? previousBundle : bundleID)?.trimmed.lowercased() ?? ""
+                if effectiveBundle == "com.apple.dock" {
+                    nonInAppEffects += 1
+                }
+            }
+            lastRunEffects = completion.effects
+            lastRunInAppEffects = max(0, completion.inAppEffects - nonInAppEffects)
         }
         if !practiceMode, linkArea == nil, !speechQueue.isEmpty {
             history.append("另有独立任务排队。核实本次要求全部满足后立即结束，不要等待无关内容。打开页面或提交搜索只代表一步，不能跳过本次尚未满足的要求。")
@@ -13902,6 +14536,12 @@ extension Session {
         let allowRunInventory = (linkArea == nil)
         var actionGoal = (!practiceMode && allowLocal) ? SpokenEdit.stripLeadingCorrectionPreamble(goal) : goal
         var authorizationSource = effectiveAuthorizationSource(for: goal)
+        func isPureLaunchOnlyGoal(for app: AppTarget, candidate: String) -> Bool {
+            let hasCarriedOverRun = liveJob?.resumeFrom.map { $0.phase != .completed && $0.phase != .cancelled } == true
+            guard !hasCarriedOverRun else { return false }
+            let plannedUserClause = TaskThreadRouter.extractUserGoalClause(effectivePlanningGoal(for: actionGoal))
+            return app.onlyLaunch(candidate) && app.onlyLaunch(plannedUserClause)
+        }
         if let liveMeta = activeOpenAILiveMeta, !practiceMode {
             let initDetail = liveJob?.decision.detail ?? liveJob?.resumeFrom?.detail
             let initialTier = ResolutionTier.select(
@@ -13958,6 +14598,11 @@ extension Session {
         let explicitLiveApp: AppTarget?
         if usesLiveDelegation, !isDualBrainStage, let explicit = liveExplicitApp(for: goal) {
             explicitLiveApp = explicit
+        } else if usesLiveDelegation, !isDualBrainStage,
+                  liveJob?.resumeFrom?.phase == .blocked,
+                  let replacement = AppTarget.explicitlyRequested(liveOriginalUtterance ?? goal, apps: apps)
+                    ?? AppTarget.requestedStart(liveOriginalUtterance ?? goal, apps: apps) {
+            explicitLiveApp = replacement
         } else if canResumeExplicitLiveApp(isConversationalQA: isConversationalQA),
                   let checkpoint = liveJob?.resumeFrom,
                   let bundle = checkpoint.targetBundle {
@@ -14082,15 +14727,17 @@ extension Session {
                 currentApp = explicitApp.name
                 pendingLive = nil
                 log("沿用说话期间已就绪窗口 \(explicitApp.name)", icon: "macwindow")
-                if liveJob?.decision.kind != .resume, explicitApp.onlyLaunch(authorizationSource) {
+                if liveJob?.decision.kind != .resume, isPureLaunchOnlyGoal(for: explicitApp, candidate: authorizationSource) {
                     step += 1
                     lastRunEffects = 1
                     lastRunWasLaunchOnly = true
                     markInteractiveActionDispatched()
                     return "已打开 \(explicitApp.name)。"
                 }
-                if liveJob != nil && explicitApp.onlyLaunch(goal) && !explicitApp.onlyLaunch(authorizationSource) {
-                    actionGoal = authorizationSource
+                if liveJob != nil && explicitApp.onlyLaunch(goal) && !isPureLaunchOnlyGoal(for: explicitApp, candidate: authorizationSource) {
+                    if !explicitApp.onlyLaunch(authorizationSource) {
+                        actionGoal = authorizationSource
+                    }
                 }
             } else {
                 let opened = Timeline.Anchor()
@@ -14103,15 +14750,17 @@ extension Session {
                 pendingLive = nil
                 log("已定位 \(explicitApp.name)", icon: "macwindow")
                 measure("input.activate", opened, "前台窗口已就绪")
-                if liveJob?.decision.kind != .resume, explicitApp.onlyLaunch(authorizationSource) {
+                if liveJob?.decision.kind != .resume, isPureLaunchOnlyGoal(for: explicitApp, candidate: authorizationSource) {
                     step += 1
                     lastRunEffects = 1
                     lastRunWasLaunchOnly = true
                     markInteractiveActionDispatched()
                     return "已打开 \(explicitApp.name)。"
                 }
-                if liveJob != nil && explicitApp.onlyLaunch(goal) && !explicitApp.onlyLaunch(authorizationSource) {
-                    actionGoal = authorizationSource
+                if liveJob != nil && explicitApp.onlyLaunch(goal) && !isPureLaunchOnlyGoal(for: explicitApp, candidate: authorizationSource) {
+                    if !explicitApp.onlyLaunch(authorizationSource) {
+                        actionGoal = authorizationSource
+                    }
                 }
             }
         } else if usesLiveDelegation {
@@ -14181,7 +14830,7 @@ extension Session {
                     currentTarget = runTarget
                     currentApp = runTarget.name
                     log("沿用说话期间已就绪窗口 \(runTarget.name)", icon: "macwindow")
-                    if runTarget.onlyLaunch(goal) {
+                    if isPureLaunchOnlyGoal(for: runTarget, candidate: goal) {
                         step += 1
                         lastRunEffects = 1
                         lastRunWasLaunchOnly = true
@@ -14200,7 +14849,7 @@ extension Session {
                 try guardCurrent(id)
                 log("已定位 \(runTarget.name)",icon:"macwindow")
                 measure("input.activate",opened,"前台窗口已就绪")
-                if runTarget.onlyLaunch(goal) {
+                if isPureLaunchOnlyGoal(for: runTarget, candidate: goal) {
                     step += 1
                     lastRunEffects = 1
                     lastRunWasLaunchOnly = true
@@ -14504,8 +15153,6 @@ extension Session {
                             markInteractiveActionDispatched()
                             let outcome = ActionFeedback.compare(before: priorSearch, after: frame, action: searchAction)
                             recordStageEffect(searchAction, evidence: outcome.evidence, inBundle: frame.bundle)
-                            lastRunEffects = completion.effects
-                            lastRunInAppEffects = completion.inAppEffects
                             if let request = liveJob {
                                 liveState.dispatched(searchAction, observed: outcome.summary, owner: request.id, step: step)
                             }
@@ -15269,7 +15916,9 @@ extension Session {
                 if !singleStepGoal {
                     canOneShot = false
                 } else if a.kind == .activate {
-                    let onlyLaunch = apps.first(where: { $0.id == frame.bundle })?.onlyLaunch(authorizationSource) == true
+                    let onlyLaunch = apps.first(where: { $0.id == frame.bundle }).map {
+                        isPureLaunchOnlyGoal(for: $0, candidate: authorizationSource)
+                    } == true
                     canOneShot = onlyLaunch && changed && nonKeyEvidence.contains(postFeedback.evidence)
                 } else if a.kind == .key {
                     let isSilentSafe = a.keys.map(LiveOperation.isSilentSafeKey) == true
@@ -16055,6 +16704,10 @@ extension Session {
                 surfaceCommitContext.reconcileSurface(with: streamBaseFrame)
                 let streamCmdLLatchActive = surfaceCommitContext.isCmdLLatchActive(for: streamBaseFrame, atStep: step)
                 let streamFormInputTouched = surfaceCommitContext.isFormInputTouched(for: streamBaseFrame)
+                let streamOrdinal = ordinal
+                let streamHasEpisode = (episode != nil)
+                let streamHasLinkArea = (linkArea != nil)
+                let streamSitePending = (site != nil && !siteEntered)
                 func reconcileStreamedEffectAction(
                     _ effectAction: Action,
                     outcome effectOutcome: SerialActionPipeline.SlotOutcome,
@@ -16471,8 +17124,32 @@ extension Session {
                           !(targetPt == nil && (streamBaseFrame.ax.focusedIsSecureTextField || streamBaseFrame.ax.focusedRole == kAXSecureTextFieldSubrole)) else {
                         return nil
                     }
+                    let streamExpandedKeys: [String]? = (execAction.kind == .key)
+                        ? execAction.keys.map { Self.expandKeyTokens($0).map { $0.uppercased() } }
+                        : execAction.keys
+                    let streamCanonicalKeys: [String]? = (execAction.kind == .key)
+                        ? execAction.keys.map { Self.canonicalizedKeyTokens($0) }
+                        : execAction.keys
+                    if execAction.kind == .key {
+                        guard let expandedUpper = streamExpandedKeys, !expandedUpper.isEmpty,
+                              let canonicalUpper = streamCanonicalKeys, !canonicalUpper.isEmpty else {
+                            return nil
+                        }
+                        if expandedUpper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) })
+                            || canonicalUpper.contains(where: { Self.streamingDisallowedKeyTokens.contains($0) }) {
+                            return nil
+                        }
+                        if let chord = LiveOperation.normalizedChord(expandedUpper),
+                           Self.streamingDisallowedChords.contains(chord) {
+                            return nil
+                        }
+                    }
+                    var streamCheckAction = execAction
+                    if streamCheckAction.kind == .key {
+                        streamCheckAction.keys = streamCanonicalKeys
+                    }
                     let streamReview = try Core.review(LocalReview(
-                        action: execAction,
+                        action: streamCheckAction,
                         bundle: streamBaseFrame.bundle,
                         role: streamRole,
                         label: streamOsLabel,
@@ -16487,7 +17164,7 @@ extension Session {
                         return nil
                     }
                     let streamIsBrowserAddrNav = Self.isBrowserAddressBarNavigation(
-                        action: execAction,
+                        action: streamCheckAction,
                         frame: streamBaseFrame,
                         isBrowserBundle: self.isBrowserBundle(for: streamBaseFrame),
                         reviewLabel: streamOsLabel,
@@ -16498,12 +17175,12 @@ extension Session {
                         || EpisodicFrameArchive.isProtectedVaultBundle(streamBaseFrame.bundle)
                         || Self.isSystemSettingsBundle(streamBaseFrame.bundle)
                         || (Self.isTerminalBundle(streamBaseFrame.bundle) && streamReview.decision == .confirm)
-                    let streamOsIsDelete = DestructiveGuard.isItemDeleteAction(execAction, focusedRole: streamRole, targetLabel: streamOsLabel)
+                    let streamOsIsDelete = DestructiveGuard.isItemDeleteAction(streamCheckAction, focusedRole: streamRole, targetLabel: streamOsLabel)
                     let streamModelIsDelete = !streamModelHintLabel.isEmpty
-                        && DestructiveGuard.isItemDeleteAction(execAction, focusedRole: streamRole, targetLabel: streamModelHintLabel)
+                        && DestructiveGuard.isItemDeleteAction(streamCheckAction, focusedRole: streamRole, targetLabel: streamModelHintLabel)
                     let streamOsTier = IrreversibleActionClassifier.classify(
                         actionKind: execAction.kind,
-                        keys: execAction.keys,
+                        keys: streamCanonicalKeys,
                         label: streamOsLabel,
                         role: streamRole,
                         localDecision: streamReview.decision,
@@ -16519,7 +17196,7 @@ extension Session {
                     if !streamModelHintLabel.isEmpty {
                         let streamModelTier = IrreversibleActionClassifier.classify(
                             actionKind: execAction.kind,
-                            keys: execAction.keys,
+                            keys: streamCanonicalKeys,
                             label: streamModelHintLabel,
                             role: streamRole,
                             localDecision: streamReview.decision,
@@ -16580,7 +17257,8 @@ extension Session {
                        [.click, .clickElement].contains(execAction.kind),
                        !self.heldInput.hasHeldMouseButton {
                         let origin = self.cursorPosition ?? slotStart.mouse ?? streamBaseFrame.bounds.center
-                        let length = self.reduceMotion ? 0 : CursorRoute(start: origin, end: pt).duration(for: self.prefs.pace)
+                        let rawLength = self.reduceMotion ? 0 : CursorRoute(start: origin, end: pt).duration(for: self.prefs.pace)
+                        let length = Self.effectiveAsyncOverlayGlideDurationMs(rawLength)
                         if self.prefs.showIndicator || self.isVoiceResident {
                             if let onAsync = self.onAsyncOverlayGlide, length > 0 {
                                 onAsync(origin, pt, length)
@@ -16598,6 +17276,11 @@ extension Session {
                         claimedSlotBox.reset()
                     }
                     let streamAllowVisual = streamIsSingleLeftTap && !self.strictForRun
+                    let streamIsLinkOrInputTarget = ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(item?.role ?? "")
+                        || ["AXLink", "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(hit?.role ?? "")
+                    let streamClickByPoint = streamAllowVisual && (
+                        streamOrdinal || streamHasEpisode || streamHasLinkArea || streamIsLinkOrInputTarget || streamSitePending
+                    )
                     if execAction.kind == .scroll {
                         self.clearAnnotationsForScrollIfNeeded()
                     }
@@ -16605,7 +17288,7 @@ extension Session {
                         execAction,
                         frame: streamBaseFrame,
                         hit: hit,
-                        preferAX: false,
+                        preferAX: !streamClickByPoint && execAction.kind == .clickElement,
                         currentCursor: self.cursorPosition,
                         clickTiming: streamClickTiming,
                         verifyLink: { [weak self] in
@@ -16631,14 +17314,19 @@ extension Session {
                         }
                     )
                     let streamDispatchedAtNs = DispatchTime.now().uptimeNanoseconds
+                    let resolvedTargetPt = streamClickTiming?.resolvedClickPoint ?? targetPt
+                    let resolvedStreamHit = streamClickTiming?.resolvedClickHit ?? hit
+                    if let resolvedPt = resolvedTargetPt, [.click, .clickElement].contains(execAction.kind) {
+                        self.cursorPosition = resolvedPt
+                    }
                     let streamUsedStealthSubFrame = executor.lastClickUsedStealthSubFrame
                     let streamStealthCache = executor.stealthFallbackCache
                     self.activeRunDeliveredInput = true
                     if execAction.effect {
-                        self.desktop.markActionCompleted()
+                        self.desktop.markActionCompleted(at: streamDispatchedAtNs)
                         self.markInteractiveActionDispatched()
                     }
-                    if let pt = targetPt, (self.prefs.showIndicator || self.isVoiceResident) {
+                    if let pt = resolvedTargetPt, (self.prefs.showIndicator || self.isVoiceResident) {
                         self.onHighlight?(pt)
                         self.onPulse?()
                     }
@@ -16654,7 +17342,7 @@ extension Session {
                         slotStart,
                         "流式抢跑 slot#\(slotIndex) \(execAction.kind.rawValue) · \(fb)",
                         frame: streamBaseFrame,
-                        target: targetPt,
+                        target: resolvedTargetPt,
                         route: "stream.slot\(slotIndex)",
                         details: streamDetails,
                         clickTiming: streamClickTiming
@@ -16663,18 +17351,18 @@ extension Session {
                         slotIndex: slotIndex,
                         action: execAction,
                         feedback: fb,
-                        targetPoint: targetPt,
+                        targetPoint: resolvedTargetPt,
                         hadEffect: execAction.effect,
                         recallReceipt: nil,
-                        targetRole: streamRole,
+                        targetRole: (resolvedStreamHit?.role.isEmpty == false) ? resolvedStreamHit!.role : streamRole,
                         targetLabel: streamLabel,
-                        hitFrame: item?.frame ?? hit?.frame,
+                        hitFrame: resolvedStreamHit?.frame ?? item?.frame ?? hit?.frame,
                         riskLevel: streamReview.effectiveRisk,
-                        isWindowControlHit: item?.windowControl == true || hit?.windowControl == true,
+                        isWindowControlHit: item?.windowControl == true || resolvedStreamHit?.windowControl == true,
                         usedStealthSubFrame: streamUsedStealthSubFrame,
                         stealthFallbackCache: streamStealthCache,
                         dispatchedAtNs: streamDispatchedAtNs,
-                        hitItem: hit,
+                        hitItem: resolvedStreamHit,
                         clickTiming: streamClickTiming,
                         sensitiveContext: streamSensitiveCtx,
                         isModalOrFormCommit: streamModalCommit
@@ -17098,8 +17786,6 @@ extension Session {
                                 }
                             }
                             recordStageEffect(effectAction, evidence: streamFeedback.evidence, inBundle: frame.bundle, previousBundle: previousStreamFrame.bundle)
-                            lastRunEffects = completion.effects
-                            lastRunInAppEffects = completion.inAppEffects
                             if let req = liveJob {
                                 liveState.dispatched(effectAction, observed: streamFeedback.summary, owner: req.id, step: step)
                             }
@@ -17388,8 +18074,6 @@ extension Session {
                             }
                         }
                         recordStageEffect(effectAction, evidence: streamFeedback.evidence, inBundle: frame.bundle, previousBundle: previousStreamFrame.bundle)
-                        lastRunEffects = completion.effects
-                        lastRunInAppEffects = completion.inAppEffects
                         if let req = liveJob {
                             liveState.dispatched(effectAction, observed: streamFeedback.summary, owner: req.id, step: step)
                         }
@@ -19212,8 +19896,6 @@ extension Session {
                         desktop.markActionCompleted()
                         markInteractiveActionDispatched()
                         recordStageEffect(a, evidence: .content, inBundle: frame.bundle)
-                        lastRunEffects = completion.effects
-                        lastRunInAppEffects = completion.inAppEffects
                         if let req = liveJob {
                             liveState.dispatched(a, observed: "已读取 \(page.pageRef)（\(readRes.screensCaptured)屏）", owner: req.id, step: step)
                         }
@@ -19581,8 +20263,6 @@ extension Session {
                         preCapsuleStaleRetries = 0
                         let bindFeedback = ActionFeedback.compare(before: fresh, after: frame, action: a)
                         recordStageEffect(a, evidence: bindFeedback.evidence, inBundle: frame.bundle)
-                        lastRunEffects = completion.effects
-                        lastRunInAppEffects = completion.inAppEffects
                         if let request = liveJob {
                             liveState.dispatched(a, observed: bindFeedback.summary, owner: request.id, step: step)
                         }
@@ -20314,11 +20994,21 @@ extension Session {
                 }
                 return osLabel
             }()
-            let unverifiedTerm = a.kind == .key && (a.keys?.contains("RETURN") == true) && (latestInput.isEmpty || unverifiedTypedCommand)
+            let expandedActionKeys: [String]? = (a.kind == .key)
+                ? a.keys.map { Self.expandKeyTokens($0).map { $0.uppercased() } }
+                : a.keys
+            let canonicalActionKeys: [String]? = (a.kind == .key)
+                ? a.keys.map { Self.canonicalizedKeyTokens($0) }
+                : a.keys
+            let unverifiedTerm = a.kind == .key
+                && (expandedActionKeys?.contains(where: { $0 == "RETURN" || $0 == "ENTER" }) == true)
+                && (latestInput.isEmpty || unverifiedTypedCommand)
             let liveSecureInput = frame.ax.secure || TurboPrivacyPolicy.isLiveSecureInputBlocked()
                 || role == "AXSecureTextField" || role == (kAXSecureTextFieldSubrole as String)
             var reviewAction = a
-            if reviewAction.kind == .pasteText, let fullText = reviewAction.text, fullText.count > 16_000 {
+            if reviewAction.kind == .key {
+                reviewAction.keys = canonicalActionKeys
+            } else if reviewAction.kind == .pasteText, let fullText = reviewAction.text, fullText.count > 16_000 {
                 reviewAction.text = String(fullText.prefix(8_000)) + "\n...\n" + String(fullText.suffix(8_000))
             } else if reviewAction.kind == .pasteTable, let fullTSV = reviewAction.tsv, fullTSV.count > 64_000 {
                 reviewAction.tsv = String(fullTSV.prefix(32_000)) + "\n" + String(fullTSV.suffix(32_000))
@@ -20356,13 +21046,21 @@ extension Session {
             }()
             // Never bypass Core.review `.block` (iron security floor: catastrophic shell, vaults, secure fields).
             guard local.decision != .block else {throw DiveError(local.reason)}
-            let normalizedActionChord = (a.kind == .key && a.keys != nil) ? LiveOperation.normalizedChord(a.keys!) : nil
+            let normalizedActionChord = (a.kind == .key && expandedActionKeys != nil)
+                ? LiveOperation.normalizedChord(expandedActionKeys!)
+                : nil
             let isNewlineModifierReturn = normalizedActionChord == "SHIFT+RETURN"
                 || normalizedActionChord == "ALT+RETURN"
                 || normalizedActionChord == "SHIFT+ENTER"
                 || normalizedActionChord == "ALT+ENTER"
-            let isReturnOrSendKey = (!isNewlineModifierReturn && a.keys?.contains(where: { $0.uppercased().contains("RETURN") || $0.uppercased().contains("ENTER") }) == true) ||
+                || normalizedActionChord == "ALT+SHIFT+RETURN"
+                || normalizedActionChord == "SHIFT+ALT+RETURN"
+                || normalizedActionChord == "ALT+SHIFT+ENTER"
+                || normalizedActionChord == "SHIFT+ALT+ENTER"
+            let isReturnOrSendKey = (!isNewlineModifierReturn && expandedActionKeys?.contains(where: { $0.contains("RETURN") || $0.contains("ENTER") }) == true) ||
                 normalizedActionChord == "CMD+SHIFT+D"
+            let isPlainReturnKey = a.kind == .key && normalizedActionChord == "RETURN"
+            let isExplicitSendKeyChord = a.kind == .key && isReturnOrSendKey && !isPlainReturnKey
             let pureIconR2SendClick: Bool = {
                 guard SpeedProfile.current != .ultraFast, a.kind == .click, let pt = point else { return false }
                 if let draft = r2DraftState,
@@ -20394,7 +21092,131 @@ extension Session {
             )
             let sendKeywords = ["发送", "send", "提交", "发布", "回复", "submit", "publish"]
             let labelMatchesSend = sendKeywords.contains(where: { effectiveLabel.lowercased().contains($0) })
-            let sending = (!isBrowserAddrNav && isReturnOrSendKey) || (([.click, .clickElement].contains(a.kind)) && (labelMatchesSend || pureIconR2SendClick))
+            let clickSending = ([.click, .clickElement].contains(a.kind)) && (labelMatchesSend || pureIconR2SendClick)
+            let focusedItemLabelForTier: String = {
+                let direct = frame.ax.focusedLabel.trimmed
+                if !direct.isEmpty { return direct }
+                guard let fRect = frame.ax.focusedFrame else { return "" }
+                return frame.ax.items.first(where: { $0.frame.close(to: fRect, tolerance: 6) })?.label.trimmed ?? ""
+            }()
+            let searchOrComboCueTokens = ["搜索", "查找", "筛选", "过滤", "检索", "search", "filter", "find"]
+            let addressOnlyCueTokens = ["地址", "网址", "address", "url", "omnibox"]
+            let isReturnKeyForSearchContext = isPlainReturnKey
+            let isSearchOrComboContext: Bool = {
+                if isReturnKeyForSearchContext && ["AXSearchField", "AXComboBox"].contains(frame.ax.focusedRole) {
+                    return true
+                }
+                if [.click, .clickElement].contains(a.kind)
+                    && (["AXSearchField", "AXComboBox"].contains(item?.role ?? "")
+                        || ["AXSearchField", "AXComboBox"].contains(hit?.role ?? "")) {
+                    return true
+                }
+                let lowerSurfaceLabel = [osLabel, isReturnKeyForSearchContext ? focusedItemLabelForTier : ""]
+                    .map(\.trimmed)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                    .lowercased()
+                if !lowerSurfaceLabel.isEmpty {
+                    let matchesSearchCue = searchOrComboCueTokens.contains(where: { lowerSurfaceLabel.contains($0) })
+                    let searchCueAllowedForAction = matchesSearchCue && (
+                        !isReturnKeyForSearchContext
+                        || (frame.ax.focusedRole != "AXTextArea"
+                            && !frame.ax.focusedEditableAncestor
+                            && !(isModalCommit && sensitiveCtx == .credentialProvisioning))
+                    )
+                    let matchesAddressCueOutsideWeb = frame.ax.axReadable
+                        && frame.ax.axFocusQueryClean
+                        && frame.ax.focusAncestryResolved
+                        && !frame.ax.focusedInsideWebArea
+                        && !frame.ax.hasModalOrSheet
+                        && addressOnlyCueTokens.contains(where: { lowerSurfaceLabel.contains($0) })
+                    if (searchCueAllowedForAction || matchesAddressCueOutsideWeb)
+                        && (isReturnKeyForSearchContext || ([.click, .clickElement].contains(a.kind) && !clickSending)) {
+                        return true
+                    }
+                }
+                if isReturnKeyForSearchContext
+                    && site != nil
+                    && !siteEntered
+                    && !frame.ax.focusedEditableAncestor
+                    && frame.ax.focusedRole != "AXTextArea"
+                    && !frame.ax.hasModalOrSheet {
+                    return true
+                }
+                return false
+            }()
+            let terminalAllowedKey = Self.isTerminalBundle(frame.bundle) && local.decision == .allow && a.kind == .key
+            let currentIsBrowserBundle = isBrowserBundle(for: frame)
+            let currentFormInputTouched = surfaceCommitContext.isFormInputTouched(for: frame)
+            let currentIsLocalNumericKeypad = TextInputGate.hasPositiveNumericKeypad(in: frame)
+            let keyOSLabel = isReturnOrSendKey
+                ? Self.resolveModalReturnCommitLabel(
+                    osLabel: osLabel,
+                    focusedRole: frame.ax.focusedRole,
+                    focusedItemLabel: focusedItemLabelForTier,
+                    hasModalOrSheet: frame.ax.hasModalOrSheet,
+                    items: frame.ax.items
+                )
+                : osLabel
+            let isLocalEditorContext = !Self.isMessagingOrMailBundle(frame.bundle)
+                && !currentIsBrowserBundle
+                && !Self.isKnownBrowserBundle(frame.bundle)
+                && !frame.ax.hasModalOrSheet
+                && !isModalCommit
+            let hasActiveDraftForReturn = (r2DraftState?.matchesSurface(frame) == true)
+                || (lastOpaqueContext.map {
+                    $0.matches(frame: frame, requireHIDIdle: false)
+                        && !$0.pendingDraft.trimmed.isEmpty
+                        && !$0.completedSend
+                } == true)
+            let focusedRoleForReturn: String? = frame.ax.focusedRole.trimmed.isEmpty ? nil : frame.ax.focusedRole
+            let focusedIsEditableForReturn = frame.ax.focusedIsEditable == true
+                || frame.ax.focusedEditableAncestor
+                || TextInputGate.standardEditableRoles.contains(frame.ax.focusedRole)
+            let plainReturnOSSending = isPlainReturnKey && Self.shouldClassifyPlainReturnAsSending(
+                bundle: frame.bundle,
+                focusedRole: focusedRoleForReturn,
+                focusedIsEditable: focusedIsEditableForReturn,
+                isBrowserAddrNav: isBrowserAddrNav,
+                isSearchOrComboContext: isSearchOrComboContext,
+                terminalAllowedKey: terminalAllowedKey,
+                hasActiveDraft: hasActiveDraftForReturn,
+                isModalCommit: isModalCommit,
+                hasSensitiveContext: sensitiveCtx != .none,
+                localRequestsConfirm: local.decision == .confirm,
+                hasExplicitSendOrSubmitIntent: Self.hasExplicitSendOrSubmitIntent(
+                    goal: authorizationSource,
+                    actionLabel: keyOSLabel,
+                    isLocalEditorContext: isLocalEditorContext
+                ),
+                isBrowserBundle: currentIsBrowserBundle,
+                isFormInputTouched: currentFormInputTouched,
+                hasModalOrSheet: frame.ax.hasModalOrSheet,
+                isLocalNumericKeypad: currentIsLocalNumericKeypad
+            )
+            let plainReturnModelSending = isPlainReturnKey && Self.shouldClassifyPlainReturnAsSending(
+                bundle: frame.bundle,
+                focusedRole: focusedRoleForReturn,
+                focusedIsEditable: focusedIsEditableForReturn,
+                isBrowserAddrNav: isBrowserAddrNav,
+                isSearchOrComboContext: isSearchOrComboContext,
+                terminalAllowedKey: terminalAllowedKey,
+                hasActiveDraft: hasActiveDraftForReturn,
+                isModalCommit: isModalCommit,
+                hasSensitiveContext: sensitiveCtx != .none,
+                localRequestsConfirm: local.decision == .confirm,
+                hasExplicitSendOrSubmitIntent: Self.hasExplicitSendOrSubmitIntent(
+                    goal: authorizationSource,
+                    actionLabel: modelHintLabel.isEmpty ? keyOSLabel : modelHintLabel,
+                    thought: isLocalEditorContext ? "" : stepThoughtBox.text,
+                    isLocalEditorContext: isLocalEditorContext
+                ),
+                isBrowserBundle: currentIsBrowserBundle,
+                isFormInputTouched: currentFormInputTouched,
+                hasModalOrSheet: frame.ax.hasModalOrSheet,
+                isLocalNumericKeypad: currentIsLocalNumericKeypad
+            )
+            let sending = isExplicitSendKeyChord || plainReturnOSSending || plainReturnModelSending || clickSending
             if !practiceMode && SpeedProfile.current != .ultraFast {
                 // Re-query PhoneticMatcher against the freshest VisibleTextCache snapshot
                 // (Step-1 ClickAlignment warms VisibleTextCache during VLM RTT) so Tier C cannot
@@ -20507,63 +21329,15 @@ extension Session {
                sendAttemptLedger.hasDuplicateSend(scopeKey: submissionScope, logicalTaskID: activeLogicalSendTaskID) {
                 throw DiveError("相同内容已有一次提交操作，请手动查看结果，未再次提交。")
             }
-            let osIsDelete = DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: osLabel)
+            var expandedKeyAction = a
+            if expandedKeyAction.kind == .key {
+                expandedKeyAction.keys = canonicalActionKeys
+            }
+            let osIsDelete = DestructiveGuard.isItemDeleteAction(expandedKeyAction, focusedRole: role, targetLabel: keyOSLabel)
             let modelIsDelete = !modelHintLabel.isEmpty
-                && DestructiveGuard.isItemDeleteAction(a, focusedRole: role, targetLabel: modelHintLabel)
+                && DestructiveGuard.isItemDeleteAction(expandedKeyAction, focusedRole: role, targetLabel: modelHintLabel)
             let isItemDelete = osIsDelete || modelIsDelete
             let forceDeleteConfirm = isItemDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
-            let focusedItemLabelForTier: String = {
-                let direct = frame.ax.focusedLabel.trimmed
-                if !direct.isEmpty { return direct }
-                guard let fRect = frame.ax.focusedFrame else { return "" }
-                return frame.ax.items.first(where: { $0.frame.close(to: fRect, tolerance: 6) })?.label.trimmed ?? ""
-            }()
-            let searchOrComboCueTokens = ["搜索", "查找", "筛选", "过滤", "检索", "search", "filter", "find"]
-            let addressOnlyCueTokens = ["地址", "网址", "address", "url", "omnibox"]
-            let isReturnKeyForSearchContext = (a.kind == .key && normalizedActionChord == "RETURN")
-            let isSearchOrComboContext: Bool = {
-                if isReturnKeyForSearchContext && ["AXSearchField", "AXComboBox"].contains(frame.ax.focusedRole) {
-                    return true
-                }
-                if [.click, .clickElement].contains(a.kind)
-                    && (["AXSearchField", "AXComboBox"].contains(item?.role ?? "")
-                        || ["AXSearchField", "AXComboBox"].contains(hit?.role ?? "")) {
-                    return true
-                }
-                let lowerSurfaceLabel = [osLabel, isReturnKeyForSearchContext ? focusedItemLabelForTier : ""]
-                    .map(\.trimmed)
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " ")
-                    .lowercased()
-                if !lowerSurfaceLabel.isEmpty {
-                    let matchesSearchCue = searchOrComboCueTokens.contains(where: { lowerSurfaceLabel.contains($0) })
-                    let searchCueAllowedForAction = matchesSearchCue && (
-                        !isReturnKeyForSearchContext
-                        || (frame.ax.focusedRole != "AXTextArea"
-                            && !frame.ax.focusedEditableAncestor
-                            && !(isModalCommit && sensitiveCtx == .credentialProvisioning))
-                    )
-                    let matchesAddressCueOutsideWeb = frame.ax.axReadable
-                        && frame.ax.axFocusQueryClean
-                        && frame.ax.focusAncestryResolved
-                        && !frame.ax.focusedInsideWebArea
-                        && !frame.ax.hasModalOrSheet
-                        && addressOnlyCueTokens.contains(where: { lowerSurfaceLabel.contains($0) })
-                    if (searchCueAllowedForAction || matchesAddressCueOutsideWeb)
-                        && (isReturnKeyForSearchContext || ([.click, .clickElement].contains(a.kind) && !sending)) {
-                        return true
-                    }
-                }
-                if isReturnKeyForSearchContext
-                    && site != nil
-                    && !siteEntered
-                    && !frame.ax.focusedEditableAncestor
-                    && frame.ax.focusedRole != "AXTextArea"
-                    && !frame.ax.hasModalOrSheet {
-                    return true
-                }
-                return false
-            }()
             let interactiveSecureKinds: Set<Kind> = [.text, .pasteText, .pasteTable, .key, .click, .clickElement]
             let isSecureFieldWriteOrClick: Bool = interactiveSecureKinds.contains(a.kind) && (
                 hit?.isSecureTextField == true
@@ -20582,21 +21356,20 @@ extension Session {
                 || EpisodicFrameArchive.isProtectedVaultBundle(frame.bundle)
                 || Self.isSystemSettingsBundle(frame.bundle)
                 || (Self.isTerminalBundle(frame.bundle) && local.decision == .confirm)
-            let terminalAllowedKey = Self.isTerminalBundle(frame.bundle) && local.decision == .allow && a.kind == .key
             let osLabelMatchesSend = sendKeywords.contains(where: { osLabel.lowercased().contains($0) })
-            let osClassifierSending = ((!isBrowserAddrNav && isReturnOrSendKey)
-                || ([.click, .clickElement].contains(a.kind) && (osLabelMatchesSend || pureIconR2SendClick)))
-                && !terminalAllowedKey
+            let osClassifierSending = isExplicitSendKeyChord
+                || plainReturnOSSending
+                || ([.click, .clickElement].contains(a.kind) && (osLabelMatchesSend || pureIconR2SendClick))
             let modelSendKeywords = ["发送", "send", "提交", "发布", "submit", "publish"]
-            let modelClassifierSending = ((!isBrowserAddrNav && isReturnOrSendKey)
+            let modelClassifierSending = isExplicitSendKeyChord
+                || plainReturnModelSending
                 || ([.click, .clickElement].contains(a.kind)
-                    && (!clickThoughtSendCue.isEmpty || modelSendKeywords.contains(where: { modelHintLabel.lowercased().contains($0) }))))
-                && !terminalAllowedKey
+                    && (!clickThoughtSendCue.isEmpty || modelSendKeywords.contains(where: { modelHintLabel.lowercased().contains($0) })))
             let osForceDeleteConfirm = osIsDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
             let modelForceDeleteConfirm = modelIsDelete && itemDeletesCompleted >= 1 && !DestructiveGuard.isBatchDestructive(authorizationSource)
-            let classifyLabel = osLabel.isEmpty ? modelHintLabel : osLabel
+            let classifyLabel = keyOSLabel.isEmpty ? modelHintLabel : keyOSLabel
             // 3-Tier Classification Gate runs strictly BEFORE `ultraFastZeroBrakeBypass`.
-            // Monotonic Risk Merge: evaluate `osLabel` and untrusted `modelHintLabel` independently
+            // Monotonic Risk Merge: evaluate `keyOSLabel` and untrusted `modelHintLabel` independently
             // via `maxTier` so model hints can only escalate risk, never downgrade an OS signal.
             let confirmationTier: ActionConfirmationTier = {
                 if strictForRun {
@@ -20604,8 +21377,8 @@ extension Session {
                 }
                 let osTier = IrreversibleActionClassifier.classify(
                     actionKind: a.kind,
-                    keys: a.keys,
-                    label: osLabel,
+                    keys: canonicalActionKeys,
+                    label: keyOSLabel,
                     role: role,
                     localDecision: local.decision,
                     isSending: osClassifierSending,
@@ -20626,7 +21399,7 @@ extension Session {
                 }
                 let modelTier = IrreversibleActionClassifier.classify(
                     actionKind: a.kind,
-                    keys: a.keys,
+                    keys: canonicalActionKeys,
                     label: modelHintLabel,
                     role: role,
                     localDecision: local.decision,
@@ -20902,7 +21675,8 @@ extension Session {
                         )
                         if let pt = point, !heldInput.hasHeldMouseButton {
                             let origin = cursorPosition ?? capsuleStart.mouse ?? frame.bounds.center
-                            let length = reduceMotion ? 0 : CursorRoute(start: origin, end: pt).duration(for: prefs.pace)
+                            let rawLength = reduceMotion ? 0 : CursorRoute(start: origin, end: pt).duration(for: prefs.pace)
+                            let length = Self.effectiveAsyncOverlayGlideDurationMs(rawLength)
                             if prefs.showIndicator || isVoiceResident {
                                 if let onAsyncOverlayGlide, length > 0 {
                                     onAsyncOverlayGlide(origin, pt, length)
@@ -20942,6 +21716,10 @@ extension Session {
                                 }
                                 let deferredToVoice = confirmCapsuleSteerDeferredToVoiceRouter?.utterance == steerText
                                 confirmCapsuleSteerDeferredToVoiceRouter = nil
+                                latchAuthorizationRevocation(
+                                    includeActiveThread: true,
+                                    liveTaskID: liveJob?.id ?? liveState.current?.id
+                                )
                                 if deferredToVoice {
                                     finish(.question, "已取消，未执行\(verb)。", keepListening: listening, scheduleNext: true)
                                     return nil
@@ -20958,6 +21736,10 @@ extension Session {
                             }
                             confirmCapsuleSteerDeferredToVoiceRouter = nil
                             try guardCurrent(id)
+                            latchAuthorizationRevocation(
+                                includeActiveThread: true,
+                                liveTaskID: liveJob?.id ?? liveState.current?.id
+                            )
                             let cancelMsg: String = (capsuleDecision.resolution == .abortedSurfaceChanged || capsuleDecision.resolution == .abortedStallWatchdog)
                                 ? "目标窗口已变化，已取消自动执行"
                                 : "已取消，未执行\(verb)。"
@@ -21120,6 +21902,10 @@ extension Session {
                                 ]
                             )
                             if self.attempt == id {
+                                latchAuthorizationRevocation(
+                                    includeActiveThread: true,
+                                    liveTaskID: liveJob?.id ?? liveState.current?.id
+                                )
                                 finish(.question, "目标窗口已变化，已取消自动执行", keepListening: listening)
                             }
                             return nil
@@ -21170,7 +21956,14 @@ extension Session {
                 let ok=await approval(card)
                 try guardCurrent(id)
                 measure("confirm",asked,ok ? "用户允许":"取消",frame:frame,target:point)
-                guard ok else {finish(.stopped,"已取消，未执行待确认的动作。",keepListening:listening);return nil}
+                guard ok else {
+                    latchAuthorizationRevocation(
+                        includeActiveThread: true,
+                        liveTaskID: liveJob?.id ?? liveState.current?.id
+                    )
+                    finish(.stopped,"已取消，未执行待确认的动作。",keepListening:listening)
+                    return nil
+                }
                 if !practiceMode {
                     let ownPID = getpid()
                     for _ in 0..<8 {
@@ -21264,8 +22057,6 @@ extension Session {
                     lastCloseSummary = summary
                 }
                 recordStageEffect(a, evidence: .window, inBundle: frame.bundle)
-                lastRunEffects = completion.effects
-                lastRunInAppEffects = completion.inAppEffects
                 if closedForegroundThisStep && !DestructiveGuard.isBatchDestructive(authorizationSource) {
                     history.append("已执行：\(summary)。原前台窗口已关闭；若用户只要求关闭该窗口且无其他后续目标，请立即调用 done 结束，切勿继续关闭下层其他应用窗口。")
                 } else {
@@ -21338,8 +22129,6 @@ extension Session {
                     shellStagnationErr = error
                 }
                 recordStageEffect(a, evidence: shellRes.succeeded ? .content : .unchanged, inBundle: frame.bundle)
-                lastRunEffects = completion.effects
-                lastRunInAppEffects = completion.inAppEffects
                 if let request = liveJob {
                     liveState.dispatched(a, observed: "shell exit=\(effectiveExit)", owner: request.id, step: step)
                 }
@@ -21756,8 +22545,6 @@ extension Session {
                     afterContentTextDigest: afterFollowOCR?.contentTextDigest
                 )
                 recordStageEffect(a, evidence: samplesTracked > 0 ? .target : postFeedback.evidence, inBundle: frame.bundle)
-                lastRunEffects = completion.effects
-                lastRunInAppEffects = completion.inAppEffects
                 if let request = liveJob {
                     liveState.dispatched(a, observed: followSummary, owner: request.id, step: step)
                 }
@@ -22441,8 +23228,6 @@ extension Session {
                     }
                     phaseBoundary = searchMajorBoundary
                     recordStageEffect(a, evidence: postFeedback.evidence, inBundle: frame.bundle, previousBundle: previousSearchFrame.bundle)
-                    lastRunEffects = completion.effects
-                    lastRunInAppEffects = completion.inAppEffects
                     if let request = liveJob {
                         liveState.dispatched(a, observed: postFeedback.summary, owner: request.id, step: step)
                     }
@@ -22543,6 +23328,8 @@ extension Session {
                 }
             }
             var actionDispatchNs: UInt64 = 0
+            var resolvedActionPoint: CGPoint? = point
+            var resolvedActionHit: AXItem? = hit
             var normalClickUsedStealthSubFrame = false
             var normalClickStealthCache: StealthFallbackCache = .shared
             if a.kind == .wait {
@@ -22577,6 +23364,7 @@ extension Session {
                 if let request = liveJob { liveState.pending(a, owner: request.id, step: step) }
                 pid = try await activateDestinationWithRollback(destination, step: step)
                 actionDispatchNs = DispatchTime.now().uptimeNanoseconds
+                desktop.markActionCompleted(at: actionDispatchNs)
                 if pid > 0 { LiveSurfaceMonitor.shared.startObserving(pid: pid) }
                 clearRecentScrollMemory()
                 lastClickAnchor = nil
@@ -22590,15 +23378,13 @@ extension Session {
                 if let request = liveJob { liveState.setTarget(destination, owner: request.id) }
                 try await requestControls(pid,id:id)
                 feedback="已切换到 \(destination.name)"
-                let pureLaunchDone = destination.onlyLaunch(authorizationSource) && DesktopCapture.window(for: pid) != nil
+                let pureLaunchDone = isPureLaunchOnlyGoal(for: destination, candidate: authorizationSource) && DesktopCapture.window(for: pid) != nil
                 if (singleClick && proposal?.request.decision.kind != .perform) || pureLaunchDone {
                     fence.finish(for:stepKey)
                     commitPendingKV(stepTag: "step-\(step)")
                     markInteractiveActionDispatched()
                     recordStageEffect(a, evidence: .window, inBundle: destination.id, previousBundle: frame.bundle)
-                    lastRunEffects = completion.effects
-                    lastRunInAppEffects = completion.inAppEffects
-                    if completion.inAppEffects == 0 { lastRunWasLaunchOnly = true }
+                    if lastRunInAppEffects == 0 { lastRunWasLaunchOnly = true }
                     if let request = liveJob {
                         liveState.dispatched(a, observed: feedback, owner: request.id, step: step)
                     }
@@ -22818,7 +23604,8 @@ extension Session {
                         if useAsyncOverlayClickGlide {
                             _ = try? await previewed
                             let origin = cursorPosition ?? Timeline.Anchor().mouse ?? frame.bounds.center
-                            let length = reduceMotion ? 0 : CursorRoute(start: origin, end: point).duration(for: prefs.pace)
+                            let rawLength = reduceMotion ? 0 : CursorRoute(start: origin, end: point).duration(for: prefs.pace)
+                            let length = Self.effectiveAsyncOverlayGlideDurationMs(rawLength)
                             if prefs.showIndicator || isVoiceResident {
                                 if let onAsyncOverlayGlide, length > 0 {
                                     onAsyncOverlayGlide(origin, point, length)
@@ -22957,6 +23744,12 @@ extension Session {
                             if self.prefs.showIndicator || self.isVoiceResident { self.onHighlight?(p) }
                         }
                     )
+                    let postActionNs = DispatchTime.now().uptimeNanoseconds
+                    resolvedActionPoint = clickTiming?.resolvedClickPoint ?? point
+                    resolvedActionHit = clickTiming?.resolvedClickHit ?? hit
+                    if let snappedPt = clickTiming?.resolvedClickPoint {
+                        cursorPosition = snappedPt
+                    }
                     normalClickUsedStealthSubFrame = executor.lastClickUsedStealthSubFrame
                     normalClickStealthCache = executor.stealthFallbackCache
                     if let nudgePt = confirmCapsuleTargetToNudgeAside {
@@ -22970,11 +23763,11 @@ extension Session {
                     }
                     if a.effect {
                         preCapsuleStaleRetries = 0
-                        desktop.markActionCompleted()
-                        actionDispatchNs = DispatchTime.now().uptimeNanoseconds
+                        actionDispatchNs = postActionNs
+                        desktop.markActionCompleted(at: postActionNs)
                         if !practiceMode {
                             clickAnchorForAntiLoop = lastClickAnchor
-                            if [.click, .clickElement].contains(a.kind), let pt = point {
+                            if [.click, .clickElement].contains(a.kind), let pt = resolvedActionPoint {
                                 lastClickAnchor = (point: pt, pid: frame.pid, windowID: frame.windowID, bounds: frame.bounds, at: ContinuousClock.now)
                                 clickAnchorForAntiLoop = lastClickAnchor
                                 if confirmCapsuleApproved {
@@ -23068,8 +23861,6 @@ extension Session {
                             ])
                     history.append(note)
                     recordStageEffect(a, evidence: .unchanged, inBundle: frame.bundle)
-                    lastRunEffects = completion.effects
-                    lastRunInAppEffects = completion.inAppEffects
                     try await LiveDispatchGate.beforeInput()
                     try guardCurrent(id)
                     frame = try await observe(pid, id: id)
@@ -23116,8 +23907,6 @@ extension Session {
                     if let request = liveJob { liveState.dispatched(a, observed: note, owner: request.id, step: step) }
                     history.append(note)
                     recordStageEffect(a, evidence: .unchanged, inBundle: frame.bundle)
-                    lastRunEffects = completion.effects
-                    lastRunInAppEffects = completion.inAppEffects
                     try await LiveDispatchGate.beforeInput()
                     try guardCurrent(id)
                     frame = try await observe(pid, id: id)
@@ -23153,13 +23942,14 @@ extension Session {
                     // CRITICAL: Never clear `liveState.pending` here (covers CancellationError & mid-drag/stroke PointerObstruction).
                     if id==attempt {
                         let route=(error as? PointerObstruction)?.diagnostic ?? ""
-                        measure("input."+a.kind.rawValue+".failed",dispatchStart,error.localizedDescription.redacted.compact,frame:frame,target:point,route:route)
+                        measure("input."+a.kind.rawValue+".failed",dispatchStart,error.localizedDescription.redacted.compact,frame:frame,target:clickTiming?.resolvedClickPoint ?? point,route:route)
                     }
                     throw error
                 }
                 try guardCurrent(id)
-                if let point,(prefs.showIndicator || isVoiceResident) {onHighlight?(point);onPulse?()}
+                if let pt = resolvedActionPoint, (prefs.showIndicator || isVoiceResident) { onHighlight?(pt); onPulse?() }
             }
+            let resolvedRole = (resolvedActionHit?.role.isEmpty == false) ? resolvedActionHit!.role : role
             try guardCurrent(id)
             fence.finish(for:stepKey)
             commitPendingKV(stepTag: "step-\(step)")
@@ -23170,16 +23960,16 @@ extension Session {
             if let mode = clickTiming?.stealthTimingMode {
                 inputDetails["stealth_mode"] = mode.rawValue
             }
-            measure("input."+a.kind.rawValue,dispatchStart,a.kind == .inspect ? "只读检查":feedback,frame:frame,target:point,
-                    from:point,to:a.to?.global(in:frame.bounds) ?? point,route:practiceMode ? "practice" :
-                        (feedback.hasPrefix("已调用控件") ? "AXPress":feedback.hasPrefix("已定位输入框") ? "AXFocus":(prefs.privatePointer && point != nil ? "system.restore":"system")),
+            measure("input."+a.kind.rawValue,dispatchStart,a.kind == .inspect ? "只读检查":feedback,frame:frame,target:resolvedActionPoint,
+                    from:resolvedActionPoint,to:a.to?.global(in:frame.bounds) ?? resolvedActionPoint,route:practiceMode ? "practice" :
+                        (feedback.hasPrefix("已调用控件") ? "AXPress":feedback.hasPrefix("已定位输入框") ? "AXFocus":(prefs.privatePointer && resolvedActionPoint != nil ? "system.restore":"system")),
                     details:inputDetails,clickTiming:clickTiming)
             surfaceCommitContext.recordDispatchedAction(
                 a,
                 in: frame,
                 atStep: step,
-                point: point,
-                hit: hit,
+                point: resolvedActionPoint,
+                hit: resolvedActionHit,
                 item: item,
                 isBrowserBundle: isBrowserBundle(for: frame)
             )
@@ -23206,7 +23996,7 @@ extension Session {
                 activeRunDispatchedSendCount += 1
                 sendAttemptLedger.recordSend(scopeKey: submissionScope, logicalTaskID: activeLogicalSendTaskID)
             }
-            if sending, a.kind == .click, (pureIconR2SendClick || surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX), let pt = point {
+            if sending, a.kind == .click, (pureIconR2SendClick || surfaceTierBeforeAction == .r2VerifiedOpaqueZeroAX), let pt = resolvedActionPoint {
                 lastConservativeR2SendPoint = ConservativeR2SendPoint(
                     pid: frame.pid,
                     windowID: frame.windowID,
@@ -23234,7 +24024,7 @@ extension Session {
                 : false
             var postROI1: NativeROICapture? = nil
             var earlyCaretHit: VisualCaretResult? = nil
-            if !practiceMode, let preROI = preClickROI, let clickPt = point {
+            if !practiceMode, let preROI = preClickROI, let clickPt = resolvedActionPoint {
                 if let earlyROI = await desktop.captureNativeROI(
                     pid: previous.pid,
                     windowID: previous.windowID,
@@ -23299,7 +24089,7 @@ extension Session {
                 )
                 if specBudget.allowL2Speculative,
                    let kvSnap = sharedKV.readOnlySnapshot(matching: specSig) {
-                    let actionCompletedNs = DispatchTime.now().uptimeNanoseconds
+                    let actionCompletedNs = actionDispatchNs > 0 ? actionDispatchNs : DispatchTime.now().uptimeNanoseconds
                     let preSeq = LiveSurfaceMonitor.shared.currentWindowTopologySeq
                     let gateGen = LiveDispatchGate.current?.generation
                     let voiceRelEpoch = voiceReleaseEpoch
@@ -23332,7 +24122,7 @@ extension Session {
                         earlyWindowSeq: preSeq,
                         historyCountAtFire: stepHistory.count,
                         priorAction: a,
-                        priorActionPoint: point
+                        priorActionPoint: resolvedActionPoint
                     )
                     postActionSpecTask = Task<PostActionSpecOutcome?, Never> { [weak self] in
                         try? await Task.sleep(for: .milliseconds(80))
@@ -23453,7 +24243,7 @@ extension Session {
                 settleMS: prefs.settle,
                 practice: practiceMode,
                 clickTiming: clickTiming,
-                hit: hit,
+                hit: resolvedActionHit,
                 editorBand: activeOpaqueEditorBand,
                 beforeContentTextDigest: beforeContentTextDigest,
                 afterContentTextDigest: nil,
@@ -23496,10 +24286,10 @@ extension Session {
             if !practiceMode,
                normalClickUsedStealthSubFrame,
                Self.shouldPromoteStealthFallback(for: postFeedback, before: previous, after: frame),
-               let clickPt = point,
+               let clickPt = resolvedActionPoint,
                Self.isNonDestructiveStealthClick(
                    action: a,
-                   role: role,
+                   role: resolvedRole,
                    label: classifyLabel,
                    sending: sending,
                    isItemDelete: isItemDelete,
@@ -23595,7 +24385,7 @@ extension Session {
             if let wc = clickWindowScopedChange, wc >= 0.015 {
                 lastClickedOpaqueROI = nil
             }
-            if !practiceMode, let preROI = preClickROI, let clickPt = point, sameWindowPostClick {
+            if !practiceMode, let preROI = preClickROI, let clickPt = resolvedActionPoint, sameWindowPostClick {
                 let winChange = clickWindowScopedChange ?? Self.windowScopedChange(before: previous, after: frame)
                 let postHighRisk = TextInputGate.isHighRiskOpaqueEnvironment(
                     bundle: frame.bundle, windowTitle: frame.ax.windowTitle, goal: authorizationSource
@@ -23780,8 +24570,8 @@ extension Session {
             if !practiceMode,
                !effectiveFeedback.changed,
                [.click, .clickElement].contains(a.kind),
-               let pt = point {
-                let isWindowChrome = item?.windowControl == true || hit?.windowControl == true
+               let pt = resolvedActionPoint {
+                let isWindowChrome = item?.windowControl == true || resolvedActionHit?.windowControl == true
                 let isHighRiskOrProtected = local.effectiveRisk == .high ||
                     sending ||
                     isItemDelete ||
@@ -23798,8 +24588,8 @@ extension Session {
             let isEditorLocal = Self.isEditorLocalAction(a, evidence: effectiveFeedback.evidence)
             let isNavigationChromePrep = Self.isNavigationChromePrepClick(
                 action: a,
-                point: point,
-                hitRole: role,
+                point: resolvedActionPoint,
+                hitRole: resolvedRole,
                 in: previous,
                 evidence: effectiveFeedback.evidence
             )
@@ -23809,10 +24599,10 @@ extension Session {
                     before: previous,
                     action: a,
                     riskLevel: local.effectiveRisk,
-                    targetRole: role,
+                    targetRole: resolvedRole,
                     targetLabel: reviewLabel,
-                    hitFrame: item?.frame ?? hit?.frame,
-                    isWindowControlHit: item?.windowControl == true || hit?.windowControl == true,
+                    hitFrame: resolvedActionHit?.frame ?? item?.frame ?? hit?.frame,
+                    isWindowControlHit: item?.windowControl == true || resolvedActionHit?.windowControl == true,
                     isConditionalWait: isConditionalWait,
                     axTargetDisabled: axTargetDisabled,
                     progressTier: effectiveFeedback.progressTier,
@@ -23832,7 +24622,7 @@ extension Session {
             }
             if hitStagnationError == nil && policy.lastStepExemptedCooldown {
                 history.append("该控件可能处于短暂禁用/冷却过渡期，建议短等恢复后再点击。")
-                measure("guard.cooldown_transient", verifyStart, "点击命中短暂禁用/冷却过渡态控件，豁免本次无效计数", frame: frame, target: point)
+                measure("guard.cooldown_transient", verifyStart, "点击命中短暂禁用/冷却过渡态控件，豁免本次无效计数", frame: frame, target: resolvedActionPoint)
             }
             if hitStagnationError == nil, [.click, .clickElement].contains(a.kind),
                let toggleWarning = policy.toggleRepeatWarningIfNeeded(
@@ -23843,7 +24633,7 @@ extension Session {
                ) {
                 cancelPostActionSpeculativeTurn()
                 history.append(toggleWarning)
-                measure("guard.toggle_repeat_warning", verifyStart, "同坐标第 2 次点击开关状态核对提醒", frame: frame, target: point)
+                measure("guard.toggle_repeat_warning", verifyStart, "同坐标第 2 次点击开关状态核对提醒", frame: frame, target: resolvedActionPoint)
             }
             if hitStagnationError == nil && isConditionalWait &&
                policy.conditionalWaitPolls <= policy.conditionalWaitBudget.maxPolls {
@@ -23859,7 +24649,7 @@ extension Session {
             let cycleSecureBlocked = TurboPrivacyPolicy.isPrivacyEnforced && frame.ax.secure
             let cycleVisualSample: [UInt8]? = (frame.effectiveLimitedSharing || cycleSecureBlocked || afterEphemeral) ? nil : frame.picture.sample
             let cycleIsHighRisk = (local.effectiveRisk == .high || sending || isItemDelete)
-            let clickNormPtForCycle: CGPoint? = point.flatMap { pt in
+            let clickNormPtForCycle: CGPoint? = resolvedActionPoint.flatMap { pt in
                 guard previous.bounds.width > 0, previous.bounds.height > 0 else { return nil }
                 return CGPoint(
                     x: min(1.0, max(0.0, (pt.x - previous.bounds.minX) / previous.bounds.width)),
@@ -23875,7 +24665,7 @@ extension Session {
             }
             let isChecklistOrRowForwardClick = changed && !isNavigationChromePrep &&
                 [.click, .clickElement].contains(a.kind) &&
-                ["AXCheckBox", "AXRadioButton", "AXRow", "AXCell", "AXOutlineRow"].contains(role)
+                ["AXCheckBox", "AXRadioButton", "AXRow", "AXCell", "AXOutlineRow"].contains(resolvedRole)
             let cycleLen = isConditionalWait ? 0 : cycleDetector.record(
                 a,
                 progressed: changed,
@@ -23887,7 +24677,7 @@ extension Session {
                 workAXSet: ActionFeedback.workAXSet(from: frame.ax),
                 hasNonTrivialAX: frame.ax.nonWindowControlCount >= 3,
                 contentTextDigest: afterContentTextDigest,
-                point: point,
+                point: resolvedActionPoint,
                 pointNorm: clickNormPtForCycle,
                 evidence: effectiveFeedback.evidence,
                 strokeObservation: strokeObservation, strokeBounds: previous.bounds,
@@ -23940,10 +24730,10 @@ extension Session {
             let revisitedPrepOsc = cycleDetector.didRevisitPrepClusterThisStep && cycleDetector.prepOscillationCount >= 2
             let prepOscLoopTriggered = !isConditionalWait && (cycleLen >= 2 || revisitedPrepOsc)
             let pointerTargetForMarker: CGPoint? = [.drag, .stroke].contains(a.kind)
-                ? (a.endPoint?.global(in: previous.bounds) ?? point)
+                ? (a.endPoint?.global(in: previous.bounds) ?? resolvedActionPoint)
                 : (a.kind == .move && heldInput.hasHeldMouseButton
-                    ? (heldInput.primaryHeldLocation ?? cursorPosition ?? point)
-                    : ([.click, .clickElement, .confirm, .mouseDown].contains(a.kind) ? point : nil))
+                    ? (heldInput.primaryHeldLocation ?? cursorPosition ?? resolvedActionPoint)
+                    : ([.click, .clickElement, .confirm, .mouseDown].contains(a.kind) ? resolvedActionPoint : nil))
             var reflectedThisStep = false
             // Loop-Break Ordering (standard + isDualBrainStage):
             // 1) Lock oscillating cycle points & suppress red crosshair BEFORE resetting cycle ring
@@ -24057,7 +24847,7 @@ extension Session {
                 frame: frame,
                 feedback: effectiveFeedback,
                 changed: changed,
-                role: role,
+                role: resolvedRole,
                 cycleLen: cycleLen,
                 prepOscLoopTriggered: prepOscLoopTriggered,
                 isConditionalWait: isConditionalWait,
@@ -24065,7 +24855,7 @@ extension Session {
                 isNavigationChromePrep: isNavigationChromePrep,
                 isConversationalQA: isConversationalQA,
                 lastClickAnchor: clickAnchorForAntiLoop,
-                actionPoint: point,
+                actionPoint: resolvedActionPoint,
                 verifyStart: verifyStart,
                 policy: &policy,
                 cycleDetector: &cycleDetector,
@@ -24132,7 +24922,7 @@ extension Session {
                     try guardCurrent(id)
                     continue
                 } else {
-                    measure("verify.failed", verifyStart, stagnationErr.localizedDescription.redacted.compact, frame: frame, target: point,
+                    measure("verify.failed", verifyStart, stagnationErr.localizedDescription.redacted.compact, frame: frame, target: resolvedActionPoint,
                             change: postFeedback.change, route: postFeedback.route)
                     throw stagnationErr
                 }
@@ -24187,13 +24977,11 @@ extension Session {
                 cancelPostActionSpeculativeTurn()
             }
             recordStageEffect(a, evidence: effectiveFeedback.evidence, inBundle: frame.bundle, previousBundle: previous.bundle)
-            lastRunEffects = completion.effects
-            lastRunInAppEffects = completion.inAppEffects
             if let request = liveJob {
                 liveState.dispatched(a, observed: effectiveFeedback.summary, owner: request.id, step: step)
             }
             let outcome = effectiveFeedback.summary
-            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:point,change:effectiveFeedback.change,route:effectiveFeedback.route)
+            measure("verify",verifyStart,outcome+" · 焦点 "+previous.ax.focusedRole+" → "+frame.ax.focusedRole,frame:frame,target:resolvedActionPoint,change:effectiveFeedback.change,route:effectiveFeedback.route)
             let thoughtNote = stepThoughtBox.text.isEmpty ? "" : "（该步意图：\(String(stepThoughtBox.text.redacted.compact.prefix(72)))）"
             let stepEvidence = a.evidence(in: previous, coordinateSpace: activeCoordSpace)
             let statusTag: String = {
@@ -24230,7 +25018,7 @@ extension Session {
             if liveTap != nil, let proposal {
                 switch try await handleLivePostAction(
                     proposal, action: a, previous: previous,
-                    postFeedback: effectiveFeedback, changed: changed, hit: hit, point: point,
+                    postFeedback: effectiveFeedback, changed: changed, hit: resolvedActionHit, point: resolvedActionPoint,
                     review: review, sending: sending, verifyStart: verifyStart, elapsed: elapsed
                 ) {
                 case .returnText(let summary): return summary
@@ -24341,14 +25129,14 @@ extension Session {
                         try guardCurrent(id)
                         frame=try await observe(pid,id:id)
                     }
-                    if media == .pause,let point,
-                       previous.ax.items.contains(where:{MediaIntent.action($0.label) == .pause && $0.frame.contains(point)}),
-                       frame.ax.items.contains(where:{MediaIntent.action($0.label) == .resume && $0.frame.contains(point)}) {
-                        measure("verify.pause",verifyStart,"暂停控件已切换为播放",frame:frame,target:point,route:"AX")
+                    if media == .pause,let pt = resolvedActionPoint,
+                       previous.ax.items.contains(where:{MediaIntent.action($0.label) == .pause && $0.frame.contains(pt)}),
+                       frame.ax.items.contains(where:{MediaIntent.action($0.label) == .resume && $0.frame.contains(pt)}) {
+                        measure("verify.pause",verifyStart,"暂停控件已切换为播放",frame:frame,target:pt,route:"AX")
                         return "已暂停，控件已变为播放。"
                     }
-                    if media != .pause,PlaybackIntent.confirmed(from:previous.ax.items,to:frame.ax.items,at:point) {
-                        measure("verify.play",verifyStart,"播放控件已切换为暂停",frame:frame,target:point,route:"AX")
+                    if media != .pause,PlaybackIntent.confirmed(from:previous.ax.items,to:frame.ax.items,at:resolvedActionPoint) {
+                        measure("verify.play",verifyStart,"播放控件已切换为暂停",frame:frame,target:resolvedActionPoint,route:"AX")
                         return "已执行一次，播放控件已变为暂停。"
                     }
                 }
@@ -24365,15 +25153,15 @@ extension Session {
                 finish(.question,"已点击一次，未检测到明显变化。")
                 return nil
             }
-            if let search=simpleSearch,sending && latestInput==search.query {
+            if let search=simpleSearch, (sending || isPlainReturnKey) && latestInput==search.query {
                 try await submittedQuery(search.query,in:frame)
             }
             if !practiceMode,!strictForRun,!guide,let query=pendingQuery,
                previous.pid==frame.pid,(frame.isDesktop || previous.windowID==frame.windowID) {
-                if [.click,.clickElement].contains(a.kind),let point {
-                    lastFieldPoint=point
+                if [.click,.clickElement].contains(a.kind),let pt = resolvedActionPoint {
+                    lastFieldPoint=pt
                 }
-                if sending {pendingQuery=nil;lastFieldPoint=nil}
+                if sending || isPlainReturnKey {pendingQuery=nil;lastFieldPoint=nil}
                 else if let position=lastFieldPoint,
                    [.click,.clickElement,.text].contains(a.kind),
                    a.kind != .text || a.text?.trimmed==query.query {

@@ -39,6 +39,14 @@ struct StealthClickTimingBudget: Sendable, Equatable {
         mode: .subFramePulse
     )
 
+    /// SwiftUI/AppKit native control `.subFramePulse`: 3.0ms hover + 6.0ms dwell + 4.0ms postUp = 13.0ms total (< 1 60Hz frame).
+    static let nativeControlSubFrame = StealthClickTimingBudget(
+        hoverNs: 3_000_000,
+        dwellNs: 6_000_000,
+        postUpNs: 4_000_000,
+        mode: .subFramePulse
+    )
+
     /// Web/Electron `.subFramePulse`: 2.5ms hover + 2.5ms dwell + 2.0ms postUp = 7.0ms total.
     static let webSubFrame = StealthClickTimingBudget(
         hoverNs: 2_500_000,
@@ -55,11 +63,18 @@ struct StealthClickTimingBudget: Sendable, Equatable {
         mode: .hoverPrimedWeb
     )
 
-    static func budget(isWebOrElectron: Bool, fallbackPromoted: Bool) -> StealthClickTimingBudget {
+    static func budget(
+        isWebOrElectron: Bool,
+        fallbackPromoted: Bool,
+        preferExtendedNativeDwell: Bool = false
+    ) -> StealthClickTimingBudget {
         if fallbackPromoted {
             return .hoverPrimedWeb
         }
-        return isWebOrElectron ? .webSubFrame : .nativeSubFrame
+        if isWebOrElectron {
+            return .webSubFrame
+        }
+        return preferExtendedNativeDwell ? .nativeControlSubFrame : .nativeSubFrame
     }
 }
 

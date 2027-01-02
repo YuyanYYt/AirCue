@@ -251,6 +251,52 @@ struct ActionFeedback: Sendable {
     private let editingKey: Bool
     private(set) var strokePatch: StrokePatch? = nil
 
+    nonisolated static func isCrossStreamDesktopRoute(_ lhs: Observation, _ rhs: Observation) -> Bool {
+        guard lhs.captureRoute.hasPrefix("SC."), rhs.captureRoute.hasPrefix("SC.") else {
+            return false
+        }
+        let isRing: (String) -> Bool = { $0 == "SC.ring" || $0 == "SC.ring.early" }
+        return isRing(lhs.captureRoute) != isRing(rhs.captureRoute)
+    }
+
+    private static func crossStreamInteriorRect(before: Observation, after: Observation) -> CGRect? {
+        let commonBounds = before.bounds.intersection(after.bounds)
+        guard !commonBounds.isNull, !commonBounds.isEmpty else { return nil }
+        let winA = before.effectiveWindowBounds.intersection(commonBounds)
+        let winB = after.effectiveWindowBounds.intersection(commonBounds)
+        let rawScope = winA.intersection(winB)
+        guard !rawScope.isNull, !rawScope.isEmpty, rawScope.width >= 36, rawScope.height >= 36 else { return nil }
+        let insetRect: CGRect
+        if rawScope.close(to: commonBounds, tolerance: 2.0) {
+            let topInset: CGFloat = rawScope.height >= 160 ? 42 : min(42, rawScope.height * 0.15)
+            let bottomInset: CGFloat = rawScope.height >= 160 ? 88 : min(88, rawScope.height * 0.15)
+            insetRect = CGRect(
+                x: rawScope.minX + 6,
+                y: rawScope.minY + topInset,
+                width: rawScope.width - 12,
+                height: rawScope.height - topInset - bottomInset
+            )
+        } else {
+            insetRect = rawScope.insetBy(dx: 6, dy: 6)
+        }
+        let clipped = insetRect.intersection(commonBounds)
+        guard !clipped.isNull, !clipped.isEmpty, clipped.width >= 24, clipped.height >= 24 else {
+            return nil
+        }
+        return clipped
+    }
+
+    private static func crossStreamInteriorDelta(before: Observation, after: Observation) -> Double? {
+        guard !before.limitedSharing, !after.limitedSharing,
+              let scope = crossStreamInteriorRect(before: before, after: after),
+              let lumaA = windowLumaGrid(before, scope: scope, width: 320, height: 200),
+              let lumaB = windowLumaGrid(after, scope: scope, width: 320, height: 200),
+              lumaA.count == lumaB.count, !lumaA.isEmpty else {
+            return nil
+        }
+        return Core.change(lumaA, lumaB)
+    }
+
     private static let editableRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"
     ]
@@ -639,11 +685,13 @@ struct ActionFeedback: Sendable {
             // and focus state are unchanged, leaving samples 2 & 3 on clicks for stableOutput(before:prior:after:)
             // and preserving instant sample-1 .focusReady on already-focused editors.
             // The returned ActionFeedback.frame ALWAYS comes from a fresh post-actionDispatchNs observe().
+            // Never compare SC.ring luma probes against non-ring ScreenCaptureKit observations (`SC.desktop`, `SC.underlay`, etc.).
             if let probeLight,
                !single,
                ultraFast,
                samples <= maxLightSample,
                !isClickOnAlreadyFocusedEditor,
+               (!before.captureRoute.hasPrefix("SC.") || before.captureRoute == "SC.ring" || before.captureRoute == "SC.ring.early"),
                (prior == nil || prior?.evidence == .unchanged),
                !before.limitedSharing,
                (TurboPrivacyPolicy.isRuntimeUnrestricted || !before.ax.secure),
@@ -678,7 +726,7 @@ struct ActionFeedback: Sendable {
 
             let frame = try await observe()
             try Task.checkCancellation()
-            let result = compare(
+            var result = compare(
                 before: before,
                 after: frame,
                 kind: action.kind,
@@ -690,6 +738,37 @@ struct ActionFeedback: Sendable {
                 beforeContentTextDigest: beforeContentTextDigest,
                 afterContentTextDigest: afterContentTextDigest
             )
+            // If Sample 1 (`prior`) was `.unchanged` on the same route as `before` and Sample 2 (`frame`)
+            // switched desktop capture streams, only downgrade purely visual `.target`/`.screen` if BOTH
+            // `before -> prior` and `prior -> frame` show zero meaningful interior or AX delta, avoiding
+            // double-suppressing genuine progressive 2-stage clicks.
+            if let prior,
+               prior.evidence == .unchanged,
+               !Self.isCrossStreamDesktopRoute(before, prior.frame),
+               Self.isCrossStreamDesktopRoute(before, frame),
+               (result.evidence == .target || result.evidence == .screen),
+               before.pid == frame.pid,
+               before.windowID == frame.windowID,
+               before.ax.windowTitle == frame.ax.windowTitle,
+               before.ax.focusedRole == frame.ax.focusedRole,
+               region.controls(before) == region.controls(frame),
+               Core.change(before.picture.sample, prior.frame.picture.sample) <= 0.001 {
+                let guarded = compare(
+                    before: prior.frame,
+                    after: frame,
+                    kind: action.kind,
+                    editingKey: editingKey,
+                    navOnlyKey: navOnlyKey,
+                    region: region,
+                    samples: samples,
+                    practice: practice,
+                    beforeContentTextDigest: beforeContentTextDigest,
+                    afterContentTextDigest: afterContentTextDigest
+                )
+                if !guarded.changed && guarded.change <= 0.005 {
+                    result = guarded
+                }
+            }
             // Reuse the normally scheduled probes. Only upgrade inconclusive clicks,
             // keeping ordinary local feedback, loading, and window transitions untouched.
             if !single, let prior, case .point(let rawPoint) = region,
@@ -847,7 +926,17 @@ struct ActionFeedback: Sendable {
         beforeContentTextDigest: Int? = nil,
         afterContentTextDigest: Int? = nil
     ) -> Self {
-        let total = Core.change(before.picture.sample, after.picture.sample)
+        let crossStream = Self.isCrossStreamDesktopRoute(before, after)
+        let total: Double
+        if crossStream,
+           before.pid == after.pid,
+           before.windowID == after.windowID,
+           before.bounds.close(to: after.bounds),
+           let interiorDelta = Self.crossStreamInteriorDelta(before: before, after: after) {
+            total = interiorDelta
+        } else {
+            total = Core.change(before.picture.sample, after.picture.sample)
+        }
         let clickNormPoint: CGPoint? = {
             guard case .point(let pt) = region,
                   before.bounds.width > 0, before.bounds.height > 0 else { return nil }
@@ -920,10 +1009,10 @@ struct ActionFeedback: Sendable {
             if before.ax.items.map(\.label) != after.ax.items.map(\.label) { return result(.controls) }
             return result(.unchanged)
         }
-        if region.differs(before, after, total: total, editingKey: editingKey, strokePatch: &patch, stroke: kind == .stroke) {
+        if region.differs(before, after, total: total, editingKey: editingKey, crossStream: crossStream, strokePatch: &patch, stroke: kind == .stroke) {
             return result(region.evidence)
         }
-        if (kind == .drag || kind == .stroke), total > 0.0012 {
+        if (kind == .drag || kind == .stroke), total > (crossStream ? 0.012 : 0.0012) {
             return result(.screen)
         }
         if (kind == .pasteTable || kind == .pasteText), total >= 0.012 {
@@ -932,7 +1021,7 @@ struct ActionFeedback: Sendable {
         if !practice, tap, pureTextTarget, region.matchesFocusedEditor(in: after) {
             return result(.focusReady)
         }
-        return result(total > 0.00012 ? .background : .unchanged)
+        return result(total > (crossStream ? 0.012 : 0.00012) ? .background : .unchanged)
     }
 
     private static func regionLuma(_ frame: Observation, rect: CGRect, width: Int = 96, height: Int = 24) -> [UInt8]? {
@@ -1046,10 +1135,33 @@ struct ActionFeedback: Sendable {
     /// and a 160x120 tiled window visual fallback for zero-AX custom-rendered windows.
     /// Always classifies as `.output` so downstream batch, single-click, routing, and completion gates stay closed.
     private struct LumaGridCache {
-        private var storage: [UInt64: [UInt8]] = [:]
+        private struct Key: Hashable {
+            let imageID: ObjectIdentifier
+            let ticks: UInt64
+            let x: Int
+            let y: Int
+            let w: Int
+            let h: Int
+            let width: Int
+            let height: Int
+        }
+        private var storage: [Key: [UInt8]] = [:]
 
         mutating func grid(for frame: Observation, scope: CGRect, width: Int = 160, height: Int = 120) -> [UInt8]? {
-            let key = frame.capturedTicks
+            guard scope.minX.isFinite, scope.minY.isFinite,
+                  scope.width.isFinite, scope.height.isFinite else {
+                return nil
+            }
+            let key = Key(
+                imageID: ObjectIdentifier(frame.picture.image),
+                ticks: frame.capturedTicks,
+                x: Int(scope.minX.rounded()),
+                y: Int(scope.minY.rounded()),
+                w: Int(scope.width.rounded()),
+                h: Int(scope.height.rounded()),
+                width: width,
+                height: height
+            )
             if let hit = storage[key] {
                 return hit
             }
@@ -1100,6 +1212,10 @@ struct ActionFeedback: Sendable {
         }
 
         let visualAvailable = !before.limitedSharing && !prior.limitedSharing && !after.limitedSharing
+        let anyCrossStream = isCrossStreamDesktopRoute(before, prior)
+            || isCrossStreamDesktopRoute(before, after)
+            || isCrossStreamDesktopRoute(prior, after)
+        let visualWindow = (anyCrossStream ? crossStreamInteriorRect(before: before, after: after) : nil) ?? window
         let w = 320, h = 200
         let old = before.picture.sample, first = prior.picture.sample, last = after.picture.sample
         let validSamples = visualAvailable && old.count == w * h && first.count == old.count && last.count == old.count
@@ -1110,10 +1226,10 @@ struct ActionFeedback: Sendable {
         // (e.g., playing video while an unrelated 1 Hz clock ticks), without being disrupted by
         // background windows animating behind a floating window (e.g., Calculator).
         if validSamples {
-            let wx0 = max(0, Int((window.minX - before.bounds.minX) * sx))
-            let wx1 = min(w, Int(ceil((window.maxX - before.bounds.minX) * sx)))
-            let wy0 = max(0, Int((window.minY - before.bounds.minY) * sy))
-            let wy1 = min(h, Int(ceil((window.maxY - before.bounds.minY) * sy)))
+            let wx0 = max(0, Int((visualWindow.minX - before.bounds.minX) * sx))
+            let wx1 = min(w, Int(ceil((visualWindow.maxX - before.bounds.minX) * sx)))
+            let wy0 = max(0, Int((visualWindow.minY - before.bounds.minY) * sy))
+            let wy1 = min(h, Int(ceil((visualWindow.maxY - before.bounds.minY) * sy)))
             let windowPixels = (wx1 - wx0) * (wy1 - wy0)
             guard windowPixels > 0 else { return false }
             var windowMoving = 0
@@ -1124,7 +1240,8 @@ struct ActionFeedback: Sendable {
                     }
                 }
             }
-            guard Double(windowMoving) / Double(windowPixels) <= 0.0012 else { return false }
+            let movingFloor = isCrossStreamDesktopRoute(prior, after) ? 0.012 : 0.0012
+            guard Double(windowMoving) / Double(windowPixels) <= movingFloor else { return false }
         }
 
         // Layer 1: Stable non-timer AX readout label digest change (requires verified pressable control).
@@ -1249,8 +1366,8 @@ struct ActionFeedback: Sendable {
         }
 
         // Visual-only fallback for apps that expose zero AXStaticText textRegions (e.g., Canvas/Electron/custom views).
-        guard window.width >= 60, window.height >= 60 else { return false }
-        return settledWindowChange(before: before, mid: prior, after: after, scope: window, clickPoint: point, timerRects: timerRects, lumaCache: &lumaCache)
+        guard visualWindow.width >= 60, visualWindow.height >= 60 else { return false }
+        return settledWindowChange(before: before, mid: prior, after: after, scope: visualWindow, clickPoint: point, timerRects: timerRects, lumaCache: &lumaCache)
     }
 
     private static func windowLumaGrid(_ frame: Observation, scope: CGRect, width: Int = 160, height: Int = 120) -> [UInt8]? {
@@ -1555,19 +1672,37 @@ struct ActionFeedback: Sendable {
         }
 
         func differs(_ before: Observation, _ after: Observation, total: Double, editingKey: Bool,
-                     strokePatch: inout StrokePatch?, stroke: Bool) -> Bool {
+                     crossStream: Bool = false, strokePatch: inout StrokePatch?, stroke: Bool) -> Bool {
             switch self {
             case .point(let point):
                 let a = before.picture.patch(point, in: before.bounds)
                 let b = after.picture.patch(point, in: after.bounds)
-                if !a.isEmpty && !b.isEmpty && !Picture.samePatch(a, b, strict: true) {
-                    return true
+                let interiorScope = crossStream ? ActionFeedback.crossStreamInteriorRect(before: before, after: after) : nil
+                if !a.isEmpty && !b.isEmpty {
+                    if crossStream {
+                        let imgW = CGFloat(max(1, before.picture.image.width))
+                        let imgH = CGFloat(max(1, before.picture.image.height))
+                        let halfW = 44.0 * before.bounds.width / imgW
+                        let halfH = 24.0 * before.bounds.height / imgH
+                        let patchBounds = CGRect(x: point.x - halfW, y: point.y - halfH, width: halfW * 2, height: halfH * 2)
+                        let patchInsideInterior = interiorScope?.contains(patchBounds) ?? false
+                        if Core.change(a, b) >= 0.012 && !Picture.samePatch(a, b, strict: patchInsideInterior) {
+                            return true
+                        }
+                    } else if !Picture.samePatch(a, b, strict: true) {
+                        return true
+                    }
                 }
                 // Detect dropdowns, popovers, tab highlight switches, and adjacent grid digit updates
                 // within a bounded local UI neighborhood (-115..+115pt X, -85..+175pt Y) without bleeding into distant video panes.
                 func neighborhood(_ frame: Observation) -> [UInt8]? {
-                    let win = frame.effectiveWindowBounds.intersection(frame.bounds)
-                    let scope = (win.isNull || win.isEmpty) ? frame.bounds : win
+                    let scope: CGRect
+                    if let interiorScope {
+                        scope = interiorScope
+                    } else {
+                        let win = frame.effectiveWindowBounds.intersection(frame.bounds)
+                        scope = (win.isNull || win.isEmpty) ? frame.bounds : win
+                    }
                     let box = CGRect(x: point.x - 115, y: point.y - 85, width: 230, height: 260).intersection(scope)
                     guard box.width >= 50, box.height >= 40 else { return nil }
                     let image = frame.picture.image
@@ -1589,7 +1724,7 @@ struct ActionFeedback: Sendable {
                     var diffSum = 0
                     for i in na.indices { diffSum += abs(Int(nb[i]) - Int(na[i]) - shift) }
                     let meanAdjustedChange = Double(diffSum) / Double(na.count * 255)
-                    if meanAdjustedChange > 0.0032 {
+                    if meanAdjustedChange > (crossStream ? 0.012 : 0.0032) {
                         return true
                     }
                 }
@@ -1612,18 +1747,27 @@ struct ActionFeedback: Sendable {
                 }
                 guard let a = sample(before), let b = sample(after) else { return false }
                 let editorThreshold = editingKey ? 0.016 : 0.001
-                let changed = Core.change(a, b) > (type == .editor ? editorThreshold : 0.003)
+                let nonEditorThreshold = crossStream ? 0.012 : 0.003
+                let changed = Core.change(a, b) > (type == .editor ? editorThreshold : nonEditorThreshold)
                 if stroke && type == .target {
                     strokePatch = StrokePatch(rect: rect, before: a, after: b)
                 }
                 return changed
             case .workspace(let rect):
+                let floor = crossStream ? 0.012 : 0.00012
                 if rect.close(to: before.bounds, tolerance: 2) {
-                    return total > 0.00012
+                    return total > floor
+                }
+                let targetRect: CGRect
+                if crossStream, let interior = ActionFeedback.crossStreamInteriorRect(before: before, after: after) {
+                    let clipped = rect.intersection(interior)
+                    targetRect = (!clipped.isNull && clipped.width >= 24 && clipped.height >= 24) ? clipped : rect
+                } else {
+                    targetRect = rect
                 }
                 func sampleWorkspace(_ frame: Observation) -> [UInt8]? {
                     let image = frame.picture.image
-                    let box = rect.intersection(frame.bounds)
+                    let box = targetRect.intersection(frame.bounds)
                     guard !box.isEmpty else { return nil }
                     let scaleX = CGFloat(image.width) / frame.bounds.width
                     let scaleY = CGFloat(image.height) / frame.bounds.height
@@ -1637,11 +1781,11 @@ struct ActionFeedback: Sendable {
                     return try? Picture.luma(crop, width: 320, height: 200)
                 }
                 if let a = sampleWorkspace(before), let b = sampleWorkspace(after) {
-                    return Core.change(a, b) > 0.00012
+                    return Core.change(a, b) > floor
                 }
-                return total > 0.0012
+                return total > (crossStream ? 0.012 : 0.0012)
             case .screen:
-                return total > 0.00012
+                return total > (crossStream ? 0.012 : 0.00012)
             }
         }
     }
